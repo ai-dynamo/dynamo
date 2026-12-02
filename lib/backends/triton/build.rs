@@ -5,7 +5,8 @@
 
 use std::path::PathBuf;
 
-const PROTO_DIR: &str = "../../llm/src/grpc/protos";
+// `proto/model_config.proto` is a link to the copy in `lib/llm/src/grpc/protos`. `cargo package` stores the linked file, so the packaged crate builds outside this workspace.
+const PROTO_DIR: &str = "proto";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={PROTO_DIR}");

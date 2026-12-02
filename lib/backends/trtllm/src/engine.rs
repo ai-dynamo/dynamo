@@ -8,21 +8,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use dynamo_backend_common::args::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::{
     AsyncEngineContext, ComponentSnapshot, DisaggregationMode, DynamoError, EngineConfig,
     GenerateContext, KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt,
-    MetricsBindings, MetricsCtx, PreprocessedRequest, RuntimeConfig, WorkerConfig, usage,
+    MetricsBindings, MetricsCtx, PreprocessedRequest, WorkerConfig, usage,
 };
-use dynamo_sidecar_common::{
-    EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, SidecarStartupError, startup_deadline,
-};
+use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use crate::args::Args;
 use crate::client::{self, ModelInfo, TrtllmClient};
 use crate::convert::{
     ResponseState, build_generate_request_with_routing, validate_remote_media_urls,
@@ -83,7 +81,7 @@ fn cancelled(state: &ResponseState) -> LLMEngineOutput {
     LLMEngineOutput::cancelled().with_usage(usage(state.prompt_tokens(), state.completion_tokens()))
 }
 
-pub struct TrtllmSidecarEngine {
+pub struct TrtllmEngine {
     endpoint: GrpcEndpoint,
     transport: GrpcTransportConfig,
     model: ConfiguredModel,
@@ -105,7 +103,81 @@ pub struct TrtllmSidecarEngine {
     lost_reason: Arc<std::sync::OnceLock<String>>,
 }
 
-impl TrtllmSidecarEngine {
+/// What [`TrtllmEngine::connect`] needs beyond what TensorRT-LLM reports about
+/// itself.
+#[derive(Clone, Debug)]
+pub struct TrtllmEngineOptions {
+    /// TensorRT-LLM's OpenEngine gRPC server.
+    pub endpoint: GrpcEndpoint,
+    pub transport: GrpcTransportConfig,
+    /// Hugging Face model ID or local path used for tokenization and templates.
+    pub model_path: String,
+    /// Model maximum sequence length (input + output). Used to register the
+    /// context length and to derive a default `max_tokens` when a request
+    /// omits one. It takes precedence over the context length
+    /// `Control.GetModelInfo` reports; that report is used only when this is
+    /// unset, and a disagreement is logged at WARN.
+    pub context_length: Option<u32>,
+    /// Shared secret for signed parent-session routing hints sent to OpenEngine.
+    pub subagent_affinity_auth_key: Option<String>,
+    /// An explicit structural-tag setting. When unset, structural tags are off.
+    pub structural_tag: Option<StructuralTagFlag>,
+    /// Whether a request may carry `http://` or `https://` media URLs. The
+    /// sidecar sets it from `DYN_MM_ALLOW_REMOTE_URLS`, the shared media
+    /// policy's variable.
+    pub allow_remote_media_urls: bool,
+    /// The caller's worker settings, including its disaggregation role, which
+    /// TensorRT-LLM does not report. [`TrtllmEngine::connect`] sets
+    /// `model_name` to `model_path`, clears `served_model_name`, turns
+    /// `enable_kv_routing` on, and replaces a disaggregated role's `component`
+    /// with that role's. `structural_tag` comes from the option above, not
+    /// from this field.
+    pub worker: WorkerConfig,
+}
+
+impl TrtllmEngineOptions {
+    /// Options for TensorRT-LLM's OpenEngine server at `endpoint` serving
+    /// `model_path`, with default transport and worker settings.
+    pub fn new(endpoint: GrpcEndpoint, model_path: String) -> Self {
+        Self {
+            endpoint,
+            transport: GrpcTransportConfig::default(),
+            model_path,
+            context_length: None,
+            subagent_affinity_auth_key: None,
+            structural_tag: None,
+            allow_remote_media_urls: true,
+            worker: WorkerConfig::default(),
+        }
+    }
+
+    /// Reject settings this engine cannot serve, before contacting
+    /// TensorRT-LLM.
+    pub fn validate(&self) -> Result<(), DynamoError> {
+        self.transport.validate()?;
+        if self.model_path.trim().is_empty() {
+            return Err(client::invalid_argument("model-path must not be empty"));
+        }
+        if self.subagent_affinity_auth_key.as_deref() == Some("") {
+            return Err(client::invalid_argument(
+                "subagent-affinity-auth-key must not be empty",
+            ));
+        }
+        if self.worker.disaggregation_mode.is_encode() {
+            return Err(client::invalid_argument(
+                "encode mode is not supported by the TensorRT-LLM sidecar",
+            ));
+        }
+        if self.worker.route_to_encoder {
+            return Err(client::invalid_argument(
+                "route-to-encoder is not supported by the TensorRT-LLM sidecar",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl TrtllmEngine {
     pub(crate) fn new(
         endpoint: GrpcEndpoint,
         transport: GrpcTransportConfig,
@@ -162,88 +234,28 @@ impl TrtllmSidecarEngine {
         }
     }
 
-    pub fn from_env() -> Result<(Self, WorkerConfig), DynamoError> {
-        Self::from_parsed(<Args as clap::Parser>::parse())
-    }
-
-    pub fn from_args(argv: Vec<String>) -> Result<(Self, WorkerConfig), DynamoError> {
-        Self::try_from_args(argv).map_err(SidecarStartupError::into_dynamo)
-    }
-
-    /// Parse injected arguments while retaining Clap's structured exit error.
-    ///
-    /// Embedded callers use this to distinguish help and version output from
-    /// Dynamo startup failures without changing `from_args`'s error contract.
-    pub fn try_from_args(argv: Vec<String>) -> Result<(Self, WorkerConfig), SidecarStartupError> {
-        let args = <Args as clap::Parser>::try_parse_from(argv)?;
-        Self::from_parsed(args).map_err(Into::into)
-    }
-
-    /// Parse CLI arguments before starting the sidecar runtime.
-    pub fn from_cli() -> Result<
-        (
-            RuntimeConfig,
-            impl std::future::Future<Output = EngineBootstrapResult<Self>>,
-        ),
-        DynamoError,
-    > {
-        let parsed = Self::from_parsed(<Args as clap::Parser>::parse())?;
-        Ok((parsed.1.runtime.clone(), Self::bootstrap(parsed)))
-    }
-
-    /// Parse embedded launcher arguments now, then discover metadata after the
-    /// shared sidecar runner has started probes and connected the runtime.
-    pub fn try_from_args_async(
-        argv: Vec<String>,
-    ) -> Result<
-        (
-            RuntimeConfig,
-            impl std::future::Future<Output = EngineBootstrapResult<Self>>,
-        ),
-        SidecarStartupError,
-    > {
-        let args = <Args as clap::Parser>::try_parse_from(argv)?;
-        let initialized = Self::from_parsed(args)?;
-        Ok((initialized.1.runtime.clone(), Self::bootstrap(initialized)))
-    }
-
-    pub(crate) fn from_parsed(args: Args) -> Result<(Self, WorkerConfig), DynamoError> {
-        if args.model_path.trim().is_empty() {
-            return Err(client::invalid_argument("model-path must not be empty"));
-        }
-        if args.subagent_affinity_auth_key.as_deref() == Some("") {
-            return Err(client::invalid_argument(
-                "subagent-affinity-auth-key must not be empty",
-            ));
-        }
-        let remote_urls = std::env::var("DYN_MM_ALLOW_REMOTE_URLS")
-            .map(Some)
-            .or_else(|error| match error {
-                std::env::VarError::NotPresent => Ok(None),
-                _ => Err(client::invalid_argument(
-                    "DYN_MM_ALLOW_REMOTE_URLS must be valid UTF-8",
-                )),
-            })?;
-        let allow_remote_media_urls = crate::args::allow_remote_media_urls(remote_urls.as_deref())?;
-        let mode = args.sidecar.common.disaggregation_mode;
-        if mode.is_encode() {
-            return Err(client::invalid_argument(
-                "encode mode is not supported by the TensorRT-LLM sidecar",
-            ));
-        }
-        if args.sidecar.common.route_to_encoder {
-            return Err(client::invalid_argument(
-                "route-to-encoder is not supported by the TensorRT-LLM sidecar",
-            ));
-        }
-
-        let endpoint = args.sidecar.grpc_endpoint;
-        let transport = args.sidecar.grpc.config();
+    /// Build the engine and the worker configuration that serves it without
+    /// contacting TensorRT-LLM; `start` discovers the model.
+    pub(crate) fn from_options(
+        options: TrtllmEngineOptions,
+    ) -> Result<(Self, WorkerConfig), DynamoError> {
+        options.validate()?;
+        let TrtllmEngineOptions {
+            endpoint,
+            transport,
+            model_path,
+            context_length,
+            subagent_affinity_auth_key,
+            structural_tag,
+            allow_remote_media_urls,
+            worker: base,
+        } = options;
+        let mode = base.disaggregation_mode;
         let model = ConfiguredModel {
-            source: args.model_path,
+            source: model_path,
             // Absent unless `--context-length` supplied one; `start` falls back
             // to the server's `Control.GetModelInfo` report.
-            context_length: args.context_length,
+            context_length,
             kv_cache_block_size: None,
             total_kv_blocks: None,
             max_num_seqs: None,
@@ -252,11 +264,10 @@ impl TrtllmSidecarEngine {
             data_parallel_start_rank: None,
         };
         let mut engine = Self::new(endpoint, transport, model.clone(), mode);
-        engine.subagent_affinity_auth_key = args.subagent_affinity_auth_key;
+        engine.subagent_affinity_auth_key = subagent_affinity_auth_key;
         engine.allow_remote_media_urls = allow_remote_media_urls;
         // Off by default: TensorRT-LLM's xgrammar rejects several tag formats (NVIDIA/TensorRT-LLM#19913).
-        let structural_tag = args.sidecar.common.structural_tag(false);
-        let base = args.sidecar.common.worker_config();
+        let structural_tag = resolve_structural_tag(structural_tag.as_ref(), false);
         let config = WorkerConfig {
             component: mode.registration_component(&base.component).to_string(),
             model_name: model.source.clone(),
@@ -266,11 +277,24 @@ impl TrtllmSidecarEngine {
             // independently decide whether any event or metrics work starts.
             enable_kv_routing: true,
             route_to_encoder: false,
-            default_thinking_mode: args.default_thinking_mode,
             ..base
         };
         Ok((engine, config))
     }
+
+    /// Build the engine and the worker configuration that serves it, then
+    /// connect to TensorRT-LLM and wait for its model information, up to
+    /// `transport.startup_deadline`.
+    ///
+    /// This does not ask which node `options.endpoint` is, and an engine
+    /// connected to a follower fails in `start`. For an engine that can span
+    /// nodes, use [`TrtllmNode::connect`](crate::TrtllmNode::connect).
+    pub async fn connect(
+        options: TrtllmEngineOptions,
+    ) -> Result<(Self, WorkerConfig), DynamoError> {
+        Self::bootstrap(Self::from_options(options)?).await
+    }
+
     pub(crate) async fn bootstrap(
         (engine, config): (Self, WorkerConfig),
     ) -> Result<(Self, WorkerConfig), DynamoError> {
@@ -280,12 +304,12 @@ impl TrtllmSidecarEngine {
         // clients; it does not leave a partially loaded in-process engine.
         engine
             .connection
-            .get_or_try_init(|| engine.connect())
+            .get_or_try_init(|| engine.discover())
             .await?;
         Ok((engine, config))
     }
 
-    async fn connect(&self) -> Result<(TrtllmClient, ModelInfo), DynamoError> {
+    async fn discover(&self) -> Result<(TrtllmClient, ModelInfo), DynamoError> {
         tracing::info!(
             endpoint = %self.endpoint,
             connections = self.transport.connections.get(),
@@ -316,14 +340,14 @@ impl TrtllmSidecarEngine {
 }
 
 #[async_trait]
-impl LLMEngine for TrtllmSidecarEngine {
+impl LLMEngine for TrtllmEngine {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         if self.started.initialized() {
             return Err(client::engine_shutdown(ALREADY_STARTED));
         }
-        // Synchronous constructors retain deferred discovery; the CLI and Python
-        // sidecar launcher reuse the connection prepared by their async bootstrap.
-        let (client, info) = self.connection.get_or_try_init(|| self.connect()).await?;
+        // `connect` has already discovered the engine. Only this crate's tests,
+        // which build with `new` or `from_options`, discover here.
+        let (client, info) = self.connection.get_or_try_init(|| self.discover()).await?;
         let limits = &info.limits;
         self.started
             .set(())
@@ -337,7 +361,7 @@ impl LLMEngine for TrtllmSidecarEngine {
                 let node = crate::node::NodeMetadata::from_info(Some(&server))?;
                 if node.as_ref().is_some_and(|node| !node.leader) {
                     return Err(client::protocol_error(
-                        "Follower endpoint cannot serve inference; use the automatic sidecar launcher",
+                        "Follower endpoint cannot serve inference; connect a multi-node engine with TrtllmNode::connect",
                     ));
                 }
                 let metadata = server.extra.unwrap_or_default().fields;

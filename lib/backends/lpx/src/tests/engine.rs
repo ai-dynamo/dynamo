@@ -17,7 +17,7 @@ use crate::client::OpenEngineClient;
 use crate::pb;
 
 async fn open(
-    engine: &LpxSidecarEngine,
+    engine: &LpxEngine,
     request: PreprocessedRequest,
     context: Arc<dyn dynamo_backend_common::AsyncEngineContext>,
 ) -> futures::stream::BoxStream<'static, Result<LLMEngineOutput, DynamoError>> {
@@ -98,7 +98,7 @@ async fn unimplemented_and_not_found_end_the_wait() {
         let fake = FakeEngine::new(AGG);
         *fake.0.model_info_status.lock().unwrap() = Some(code);
         let server = FakeServer::start(fake).await;
-        let Err(error) = discover(argv(&server.endpoint, &[])).await else {
+        let Err(error) = discover(options(&server.endpoint)).await else {
             panic!("the bootstrap must fail");
         };
         assert!(error.to_string().contains("GetModelInfo"), "{error}");
@@ -113,10 +113,9 @@ async fn unimplemented_and_not_found_end_the_wait() {
 async fn the_bootstrap_rejects_a_served_model_name_the_engine_does_not_report() {
     let server = FakeServer::start(FakeEngine::new(AGG)).await;
     for name in ["llama32-3b", " "] {
-        let error = discover(argv(&server.endpoint, &["--served-model-name", name]))
-            .await
-            .err()
-            .expect("the names differ");
+        let mut options = options(&server.endpoint);
+        options.served_model_name = Some(name.to_string());
+        let error = discover(options).await.err().expect("the names differ");
         assert_backend(&error, BackendError::InvalidArgument);
         let message = error.to_string();
         for needle in [

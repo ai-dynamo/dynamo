@@ -1236,6 +1236,8 @@ pub struct PolicyQueue<T> {
     /// queued past its due time, so keys taken at different times must share one origin.
     deadline_origin: Instant,
     candidates: Vec<Option<DispatchCandidate>>,
+    /// Each class's credit as a pass began, for [`Self::extract_next_if`] to restore.
+    credit_before: Vec<usize>,
 }
 
 impl<T> PolicyQueue<T> {
@@ -1288,6 +1290,7 @@ impl<T> PolicyQueue<T> {
             expiry_queued: false,
             deadline_origin: Instant::now(),
             candidates: vec![None; class_count],
+            credit_before: Vec::with_capacity(class_count),
         }
     }
 
@@ -1622,8 +1625,46 @@ impl<T> PolicyQueue<T> {
     /// [`Self::settle`] once the admission outcome is known.
     pub fn extract_next<V: Into<LaneCheck>>(
         &mut self,
-        mut is_dispatchable: impl FnMut(usize, &PolicyClassConfig, &T) -> V,
+        is_dispatchable: impl FnMut(usize, &PolicyClassConfig, &T) -> V,
     ) -> Option<(PolicyQueueEntry<T>, DispatchCharge)> {
+        let (class_index, candidate) = self.select_next(is_dispatchable)?;
+        Some(self.extract_candidate(class_index, candidate))
+    }
+
+    /// As [`Self::extract_next`], for a host that may hold the chosen head back: `confirm`
+    /// sees the head DRR chose before it leaves. When it declines, the head stays queued and
+    /// the pass leaves class credit and the carried class as it found them, so the same head
+    /// is chosen again once the host lets it go. A host starts work for a head from here and
+    /// not from `is_dispatchable`, which is asked in visiting order, not in DRR's.
+    pub fn extract_next_if<V: Into<LaneCheck>>(
+        &mut self,
+        is_dispatchable: impl FnMut(usize, &PolicyClassConfig, &T) -> V,
+        confirm: impl FnOnce(&T) -> bool,
+    ) -> Option<(PolicyQueueEntry<T>, DispatchCharge)> {
+        let carried_class = self.carry_class;
+        self.credit_before.clear();
+        self.credit_before
+            .extend(self.classes.iter().map(|class| class.deficit));
+        let (class_index, candidate) = self.select_next(is_dispatchable)?;
+        let chosen = self.classes[class_index]
+            .lane(candidate.lane)
+            .and_then(BinaryHeap::peek)
+            .expect("chosen lane has a head");
+        if confirm(chosen.payload()) {
+            return Some(self.extract_candidate(class_index, candidate));
+        }
+        for (class, credit) in self.classes.iter_mut().zip(&self.credit_before) {
+            class.deficit = *credit;
+        }
+        self.carry_class = carried_class;
+        None
+    }
+
+    /// The DRR pass behind [`Self::extract_next`]: the class and lane whose head goes next.
+    fn select_next<V: Into<LaneCheck>>(
+        &mut self,
+        mut is_dispatchable: impl FnMut(usize, &PolicyClassConfig, &T) -> V,
+    ) -> Option<(usize, DispatchCandidate)> {
         if self.pending_count == 0 {
             self.carry_class = None;
             return None;
@@ -1638,7 +1679,7 @@ impl<T> PolicyQueue<T> {
             if let Some(candidate) = candidate
                 && candidate.cost <= class.deficit
             {
-                return Some(self.extract_candidate(class_index, candidate));
+                return Some((class_index, candidate));
             }
             self.candidates[class_index] = candidate;
             if class.ready_is_empty() {
@@ -1666,12 +1707,12 @@ impl<T> PolicyQueue<T> {
             if candidate.cost <= class.deficit {
                 // Quantum is granted per ring round, not per request. Spend
                 // carried credit before granting this class another quantum.
-                return Some(self.extract_candidate(class_index, candidate));
+                return Some((class_index, candidate));
             }
             class.deficit = class.deficit.saturating_add(class.config.quantum);
             if candidate.cost <= class.deficit {
                 // The normal single-round visit made this head affordable.
-                return Some(self.extract_candidate(class_index, candidate));
+                return Some((class_index, candidate));
             }
         }
 
@@ -1709,7 +1750,7 @@ impl<T> PolicyQueue<T> {
             if let Some(candidate) = self.candidates[class_index]
                 && candidate.cost <= class.deficit
             {
-                return Some(self.extract_candidate(class_index, candidate));
+                return Some((class_index, candidate));
             }
         }
 

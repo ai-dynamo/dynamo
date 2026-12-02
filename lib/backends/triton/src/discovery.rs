@@ -4,139 +4,71 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use anyhow::{Context, ensure};
-use clap::{CommandFactory, FromArgMatches};
-use dynamo_backend_common::{DisaggregationMode, ModelInput, RawEngine, Worker, WorkerConfig};
+use dynamo_backend_common::error::{cannot_connect, invalid_argument};
+use dynamo_backend_common::{DisaggregationMode, DynamoError, ModelInput, RawEngine, WorkerConfig};
 use dynamo_llm::grpc::service::kserve::inference;
 use dynamo_model_card::tensor_model::TensorModelConfig;
-use dynamo_runtime::DistributedRuntime;
 use prost::Message;
 use sha2::{Digest, Sha256};
-use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
-use crate::args::{Args, Task};
 use crate::client::TritonClient;
-use crate::engine::TritonModelEngine;
+use crate::engine::{Task, TritonEngineOptions, TritonModelEngine};
 use crate::pooling::{Classify, Embeddings, TextEngine, TextModel, TextTask};
 
-/// Run the sidecar from the command line until a model worker stops or the process receives SIGTERM or SIGINT.
+/// Connect to Triton, find the models to serve, and build one engine per model with the worker settings that serve it.
 ///
-/// Parses and validates the command line, then writes the resolved endpoints to their environment variables for subprocesses.
-/// Call this before starting any other thread: it modifies the process environment.
-pub fn run() -> anyhow::Result<()> {
-    let matches = Args::command().get_matches();
-    let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
-    args.validate().map_err(anyhow::Error::msg)?;
-    // Logging starts with the runtime, after parsing, so `run` logs these.
-    let parsed_values = args.parsed_values(&matches);
-    for (name, value) in args.endpoint_env() {
-        // SAFETY: `main` calls `run` first, and this runs before `run_with_drt` starts the Tokio runtime, while the process has one thread.
-        unsafe { std::env::set_var(name, value) };
-    }
-    // The shared runner races `bootstrap` against SIGTERM and SIGINT, so a signal stops the sidecar while it is still connecting to Triton.
-    dynamo_sidecar_common::run_with_drt(args.runtime.clone(), bootstrap(args, parsed_values), serve)
-}
-
-/// Triton connection and model configurations found during startup.
-struct Bootstrap {
-    args: Args,
-    client: TritonClient,
-    configs: Vec<(String, inference::ModelConfig)>,
-}
-
-/// Connect to Triton and fetch the configuration of every model to register.
-async fn bootstrap(
-    args: Args,
-    parsed_values: Vec<(&'static str, String)>,
-) -> anyhow::Result<Bootstrap> {
-    for (option, value) in parsed_values {
-        tracing::debug!(option, value, "Parsed");
-    }
+/// Waits for every enabled transport to become ready, up to `transport.startup_deadline`.
+/// Fails when Triton has no model to serve, or when a named model is decoupled or does not fit its classify or embeddings task.
+/// With no `model_names`, `connect` reads Triton's repository index, and the error is `CannotConnect` when the index has no ready model or lacks a named classify or embeddings model.
+/// A named decoupled model, every ready model being decoupled, and a model that does not fit its task are `InvalidArgument`.
+/// A failed call to Triton, such as the configuration request for a model in `model_names` that Triton has not loaded, keeps the category the client gives it.
+pub async fn connect(
+    options: TritonEngineOptions,
+) -> Result<Vec<(Arc<dyn RawEngine>, WorkerConfig)>, DynamoError> {
+    options.validate()?;
     tracing::info!(
-        grpc_endpoint = args
+        grpc_endpoint = options
             .grpc_endpoint
             .as_ref()
             .map_or("disabled", |endpoint| endpoint.as_str()),
-        http_endpoint = args
+        http_endpoint = options
             .http_endpoint
             .as_ref()
             .map_or("disabled", |endpoint| endpoint.as_str()),
         "Registered Triton Server endpoints: "
     );
-    let transport = args.grpc.config();
     let client = TritonClient::connect(
-        args.grpc_endpoint.as_ref(),
-        args.http_endpoint.as_ref(),
-        transport,
+        options.grpc_endpoint.as_ref(),
+        options.http_endpoint.as_ref(),
+        options.transport,
     )
     .await?;
     tracing::info!(protocols = ?client.protocols(), "Connected to Triton");
-    let models = discover_models(&args, &client).await?;
-    ensure!(!models.is_empty(), "Triton has no ready models to register");
+    let models = discover_models(&options, &client).await?;
+    if models.is_empty() {
+        return Err(cannot_connect("Triton has no ready models to register"));
+    }
 
     let mut configs = Vec::with_capacity(models.len());
     for model in models {
         let config = client.model_config(&model).await?;
-        let named = args.model_names.contains(&model) || args.text_models().any(|m| *m == model);
+        let named =
+            options.model_names.contains(&model) || options.text_models().any(|m| *m == model);
         if !serves_model(&model, is_decoupled(&config), named)? {
             continue;
         }
         configs.push((model, config));
     }
-    ensure!(
-        !configs.is_empty(),
-        "Triton has no models to register: every ready model is decoupled"
-    );
-    Ok(Bootstrap {
-        args,
-        client,
-        configs,
-    })
-}
-
-/// Whether Triton streams a model's responses (decoupled transaction policy).
-fn is_decoupled(config: &inference::ModelConfig) -> bool {
-    config
-        .model_transaction_policy
-        .as_ref()
-        .is_some_and(|policy| policy.decoupled)
-}
-
-/// Decide whether to register a model.
-///
-/// The sidecar sends unary inference requests, which Triton rejects for decoupled models.
-/// A decoupled model named on the command line is an error; one found by auto-discovery is skipped with a warning.
-fn serves_model(model: &str, decoupled: bool, named: bool) -> anyhow::Result<bool> {
-    if !decoupled {
-        return Ok(true);
+    if configs.is_empty() {
+        return Err(invalid_argument(
+            "Triton has no models to register: every ready model is decoupled",
+        ));
     }
-    ensure!(
-        !named,
-        "Triton model '{model}' is decoupled, and the sidecar only supports unary inference; \
-         remove it from --export, --classify, and --embeddings"
-    );
-    tracing::warn!(
-        model,
-        "Skipping decoupled Triton model; unary inference is not supported"
-    );
-    Ok(false)
-}
 
-/// Serve every model in `bootstrap` until one model worker stops or `shutdown` is cancelled.
-async fn serve(
-    drt: DistributedRuntime,
-    Bootstrap {
-        args,
-        client,
-        configs,
-    }: Bootstrap,
-    shutdown: CancellationToken,
-) -> anyhow::Result<()> {
-    let mut workers = JoinSet::new();
+    let mut engines = Vec::with_capacity(configs.len());
     let (mut tensor_models, mut classify_models, mut embeddings_models) = (0usize, 0usize, 0usize);
     for (model, config) in configs {
-        let task = args.task(&model);
+        let task = options.task(&model);
         *match task {
             Task::Tensor => &mut tensor_models,
             Task::Classify => &mut classify_models,
@@ -150,7 +82,7 @@ async fn serve(
                 Task::Classify => Classify::ENDPOINT,
                 Task::Embeddings => Embeddings::ENDPOINT,
             },
-            "Registering Triton model"
+            "Building Triton model engine"
         );
         let (engine, model_input, endpoint_types): (Arc<dyn RawEngine>, _, _) = match task {
             Task::Tensor => {
@@ -176,8 +108,6 @@ async fn serve(
             ),
         };
         let worker_config = WorkerConfig {
-            namespace: args.namespace.clone(),
-            component: args.component.clone(),
             endpoint: endpoint_slug(&model),
             model_name: String::new(),
             served_model_name: Some(model.clone()),
@@ -186,44 +116,49 @@ async fn serve(
             enable_local_indexer: false,
             enable_kv_routing: false,
             disaggregation_mode: DisaggregationMode::Aggregated,
-            runtime: args.runtime.clone(),
             metrics_labels: vec![("model".to_string(), model.clone())],
-            ..WorkerConfig::default()
+            ..options.worker.clone()
         };
-        let drt = drt.clone();
-        let shutdown = shutdown.clone();
-        workers.spawn(async move {
-            Worker::new_raw(engine, worker_config)
-                .run_with_drt(drt, shutdown)
-                .await
-                .map_err(anyhow::Error::from)
-        });
+        engines.push((engine, worker_config));
     }
 
     tracing::info!(
-        model_count = workers.len(),
+        model_count = engines.len(),
         tensor_models,
         classify_models,
         embeddings_models,
-        "Triton sidecar models registered"
+        "Triton engines built"
     );
-    let first = workers
-        .join_next()
-        .await
-        .context("Triton sidecar started without model workers")?;
-    shutdown.cancel();
-    let mut result = first.context("Triton model worker task panicked")?;
-    while let Some(joined) = workers.join_next().await {
-        match joined {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) if result.is_ok() => result = Err(error),
-            Err(error) if result.is_ok() => {
-                result = Err(anyhow::Error::new(error).context("Triton model worker task panicked"))
-            }
-            _ => {}
-        }
+    Ok(engines)
+}
+
+/// Whether Triton streams a model's responses (decoupled transaction policy).
+fn is_decoupled(config: &inference::ModelConfig) -> bool {
+    config
+        .model_transaction_policy
+        .as_ref()
+        .is_some_and(|policy| policy.decoupled)
+}
+
+/// Decide whether to register a model.
+///
+/// The sidecar sends unary inference requests, which Triton rejects for decoupled models.
+/// A decoupled model named on the command line is an error; one found by auto-discovery is skipped with a warning.
+fn serves_model(model: &str, decoupled: bool, named: bool) -> Result<bool, DynamoError> {
+    if !decoupled {
+        return Ok(true);
     }
-    result
+    if named {
+        return Err(invalid_argument(format!(
+            "Triton model '{model}' is decoupled, and the sidecar only supports unary inference; \
+             remove it from --export, --classify, and --embeddings"
+        )));
+    }
+    tracing::warn!(
+        model,
+        "Skipping decoupled Triton model; unary inference is not supported"
+    );
+    Ok(false)
 }
 
 fn text_engine<T: TextTask>(
@@ -231,7 +166,7 @@ fn text_engine<T: TextTask>(
     model: &str,
     config: &inference::ModelConfig,
     client: &TritonClient,
-) -> anyhow::Result<Arc<dyn RawEngine>> {
+) -> Result<Arc<dyn RawEngine>, DynamoError> {
     let model = TextModel::new::<T>(model, config, client.clone())?;
     Ok(Arc::new(TextEngine::new(task, model)))
 }
@@ -239,38 +174,39 @@ fn text_engine<T: TextTask>(
 /// Models to register: the `--export`, `--classify`, and `--embeddings` models when any is given, or else every ready model in Triton.
 ///
 /// Naming a classify or embeddings model without `--export` registers only the named models, so unnamed ensemble steps do not become public tensor endpoints.
-async fn discover_models(args: &Args, client: &TritonClient) -> anyhow::Result<Vec<String>> {
-    if !args.model_names.is_empty() {
-        return Ok(named_models(args));
+async fn discover_models(
+    options: &TritonEngineOptions,
+    client: &TritonClient,
+) -> Result<Vec<String>, DynamoError> {
+    if !options.model_names.is_empty() {
+        return Ok(named_models(options));
     }
 
-    let models = client
-        .ready_models()
-        .await
-        .context("query Triton repository index")?;
+    let models = client.ready_models().await?;
     tracing::info!(?models, "Discovered ready Triton models");
-    for model in args.text_models() {
-        ensure!(
-            models.contains(model),
-            "Triton model '{model}' passed to {} is not ready; ready models: {models:?}",
-            match args.task(model) {
-                Task::Classify => "--classify",
-                _ => "--embeddings",
-            }
-        );
+    for model in options.text_models() {
+        if !models.contains(model) {
+            return Err(cannot_connect(format!(
+                "Triton model '{model}' passed to {} is not ready; ready models: {models:?}",
+                match options.task(model) {
+                    Task::Classify => "--classify",
+                    _ => "--embeddings",
+                }
+            )));
+        }
     }
-    if args.text_models().next().is_some() {
-        return Ok(named_models(args));
+    if options.text_models().next().is_some() {
+        return Ok(named_models(options));
     }
     Ok(models)
 }
 
 /// The sorted, de-duplicated union of the `--export`, `--classify`, and `--embeddings` models.
-fn named_models(args: &Args) -> Vec<String> {
-    let models: Vec<String> = args
+fn named_models(options: &TritonEngineOptions) -> Vec<String> {
+    let models: Vec<String> = options
         .model_names
         .iter()
-        .chain(args.text_models())
+        .chain(options.text_models())
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -307,41 +243,28 @@ fn endpoint_slug(model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{discover_models, endpoint_slug, is_decoupled, serves_model};
-    use crate::args::Args;
     use crate::client::TritonClient;
+    use crate::engine::TritonEngineOptions;
     use crate::http::tests::{Reply, triton};
-    use clap::Parser;
+    use dynamo_backend_common::{BackendError, ErrorType};
     use dynamo_llm::grpc::service::kserve::inference;
     use serde_json::json;
 
-    fn args(models: &[&str]) -> Args {
-        Args::try_parse_from(
-            ["dynamo-triton-sidecar", "--grpc", "localhost:8001"]
-                .iter()
-                .chain(models),
-        )
-        .unwrap()
+    fn names(models: &[&str]) -> Vec<String> {
+        models.iter().map(|model| model.to_string()).collect()
     }
 
     #[tokio::test]
     async fn named_models_skip_the_repository_index() {
         // A client without transports panics if discovery reaches Triton.
         let client = TritonClient::for_tests();
-        let models = discover_models(
-            &args(&[
-                "--export",
-                "b",
-                "--export",
-                "a",
-                "--classify",
-                "c",
-                "--embeddings",
-                "a",
-            ]),
-            &client,
-        )
-        .await
-        .unwrap();
+        let options = TritonEngineOptions {
+            model_names: names(&["b", "a"]),
+            classify_models: names(&["c"]),
+            embeddings_models: names(&["a"]),
+            ..Default::default()
+        };
+        let models = discover_models(&options, &client).await.unwrap();
         assert_eq!(models, ["a", "b", "c"]);
     }
 
@@ -361,20 +284,42 @@ mod tests {
         let (client, server) = triton(vec![index(), index(), index(), index()]).await;
 
         // Without named models, every ready model is registered.
-        let models = discover_models(&args(&[]), &client).await.unwrap();
+        let models = discover_models(&TritonEngineOptions::default(), &client)
+            .await
+            .unwrap();
         assert_eq!(models, ["classifier", "encoder", "tokenizer"]);
 
         // Naming a text model registers only it, so ensemble steps are not exposed as tensor models.
-        let models = discover_models(&args(&["--classify", "classifier"]), &client)
-            .await
-            .unwrap();
+        let options = TritonEngineOptions {
+            classify_models: names(&["classifier"]),
+            ..Default::default()
+        };
+        let models = discover_models(&options, &client).await.unwrap();
         assert_eq!(models, ["classifier"]);
 
-        for flag in ["--classify", "--embeddings"] {
-            let error = discover_models(&args(&[flag, "missing"]), &client)
-                .await
-                .unwrap_err();
-            let error = format!("{error:#}");
+        let missing = names(&["missing"]);
+        for (flag, options) in [
+            (
+                "--classify",
+                TritonEngineOptions {
+                    classify_models: missing.clone(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "--embeddings",
+                TritonEngineOptions {
+                    embeddings_models: missing.clone(),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let error = discover_models(&options, &client).await.unwrap_err();
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::CannotConnect)
+            );
+            let error = error.to_string();
             assert!(
                 error.contains(&format!("'missing' passed to {flag} is not ready")),
                 "{error}"
@@ -392,8 +337,12 @@ mod tests {
         assert!(serves_model("m", false, true).unwrap());
         assert!(serves_model("m", false, false).unwrap());
         assert!(!serves_model("m", true, false).unwrap());
-        let error = serves_model("m", true, true).unwrap_err().to_string();
-        assert!(error.contains("'m' is decoupled"), "{error}");
+        let error = serves_model("m", true, true).unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(error.to_string().contains("'m' is decoupled"), "{error}");
     }
 
     #[test]

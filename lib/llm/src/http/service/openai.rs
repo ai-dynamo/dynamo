@@ -5319,12 +5319,18 @@ async fn responses(
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }
 
-    if crate::request_trace::policy().emit_request_end_records()
-        && let Some(tool_names) = response_params.tool_names.clone()
-    {
+    if crate::request_trace::policy().emit_request_end_records() {
+        if let Some(tool_names) = response_params.tool_names.clone() {
+            request.insert(
+                crate::request_trace::CLIENT_TOOL_NAMES_CONTEXT_KEY,
+                crate::request_trace::ClientToolNames(std::sync::Arc::new(tool_names)),
+            );
+        }
+        // The output conversions derive each `call_id` from the call itself,
+        // so the trace derives the same one with the final params.
         request.insert(
-            crate::request_trace::CLIENT_TOOL_NAMES_CONTEXT_KEY,
-            crate::request_trace::ClientToolNames(std::sync::Arc::new(tool_names)),
+            crate::request_trace::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY,
+            crate::request_trace::responses_client_tool_call_ids(&response_params),
         );
     }
 
