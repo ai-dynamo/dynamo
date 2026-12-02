@@ -73,7 +73,7 @@ dynamo:
   # Built from source in wheel_builder with a narrow codec allowlist and
   # --build-suffix=_dynamo, so the SONAMEs cannot collide with the FFmpeg another
   # wheel vendors. Keep in sync with native_packages.yaml's ffmpeg entry and with
-  # the ffmpeg-next/video-rs pins in lib/llm/Cargo.toml, which track the FFmpeg
+  # the ffmpeg-next/video-rs pins in lib/preprocessor/Cargo.toml, which track the FFmpeg
   # major.
   ffmpeg_version: "9.1"
   # ffmpeg build inputs (only consumed when ENABLE_MEDIA_FFMPEG=true).

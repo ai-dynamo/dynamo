@@ -21,6 +21,8 @@ use tokio::sync::watch;
 
 use crate::error::DynamoError;
 
+pub use crate::first_token::FirstTokenNotifier;
+pub use crate::kv_publisher::KvEventPublisher;
 pub use dynamo_frontend_protocols::worker::llm_backend::{
     LLMEngineOutput, LogProbs, TopLogprob, TopLogprobs,
 };
@@ -32,8 +34,6 @@ pub use dynamo_frontend_protocols::worker::preprocessor::{
 pub use dynamo_frontend_protocols::worker::{
     FinishReason, GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
 };
-pub use dynamo_llm::first_token::FirstTokenNotifier;
-pub use dynamo_llm::kv_router::publisher::KvEventPublisher;
 pub use dynamo_protocols::types::{CompletionUsage, PromptTokensDetails, StopReason};
 pub use dynamo_runtime::engine::AsyncEngineContext;
 
@@ -535,7 +535,7 @@ pub enum KvEventSource {
         image_token_id: Option<u32>,
         /// Opt-in idle heartbeat deadline; absent preserves legacy publishers.
         heartbeat_timeout: Option<std::time::Duration>,
-        /// Skip store refcounting; see `KvEventSourceConfig::Zmq` in `dynamo-llm`.
+        /// Skip store refcounting; see [`crate::kv_publisher::KvEventSourceConfig::Zmq`].
         idempotent_stores: bool,
     },
     Push {

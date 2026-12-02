@@ -13,15 +13,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_llm::admission_gate::{AdmissionEngine, WorkerAdmissionGate};
-use dynamo_llm::first_token::FirstTokenSource;
-use dynamo_llm::worker_type::WorkerType;
 use dynamo_model_card::local_model::runtime_config::{
     DisaggregatedEndpoint, ModelRuntimeConfig, StructuralTagConfig, TOPOLOGY_TAINT_PREFIX,
 };
 use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder, update_model_taints};
 use dynamo_model_card::media_config::{MediaDecoder, MediaFetcher};
 use dynamo_model_card::model_type::{ModelInput, ModelType};
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::config::HealthStatus;
 use dynamo_runtime::engine_routes::EngineRouteCallback;
 use dynamo_runtime::pipeline::network::Ingress;
@@ -33,11 +31,13 @@ use dynamo_runtime::{DistributedRuntime, Runtime};
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::{EngineAdapter, RawEngineAdapter};
+use crate::admission_gate::{AdmissionEngine, WorkerAdmissionGate};
 use crate::disagg::DisaggregationMode;
 use crate::engine::{
     EngineConfig, KvEventSource, LLMEngine, MetricsBindings, MetricsCtx, RawEngine,
 };
 use crate::error::{BackendError, DynamoError, ErrorType};
+use crate::first_token::FirstTokenSource;
 use crate::publisher::{PublisherHandles, setup_publishers};
 
 /// Default grace-period in seconds between discovery unregister and engine drain.
@@ -2249,7 +2249,7 @@ pub(crate) async fn build_local_model(
     // Publish the disaggregated bootstrap endpoint when the engine
     // returned one. Only meaningful for prefill workers — decode/agg
     // engines leave both fields `None`. The frontend's `PrefillRouter`
-    // reads this from `model_manager.get_disaggregated_endpoint(...)` to
+    // reads this from `model_manager.prefill_worker_info(...)` to
     // take its optimised "Bootstrap path" (route decode concurrent with
     // prefill instead of waiting for prefill to drain).
     let disaggregated_endpoint = match (&llm.bootstrap_host, llm.bootstrap_port) {
@@ -3771,10 +3771,23 @@ mod handoff_and_lifecycle_tests {
     async fn encode_ingress_releases_outputs_while_inference_admission_is_full() {
         use crate::engine::{GenerateContext, LLMEngineOutput};
         use dynamo_frontend_protocols::worker::FinishReason;
-        use dynamo_runtime::pipeline::{PushRouter, RouterMode, SingleIn};
+        use dynamo_runtime::pipeline::{
+            InstanceSelector, PushRouter, PushRouterOptions, RouterMode, SingleIn,
+        };
         use dynamo_runtime::protocols::{annotated::Annotated, maybe_error::MaybeError};
         use futures::StreamExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct OnlyWorker;
+        impl InstanceSelector for OnlyWorker {
+            fn reads_active_requests(&self) -> bool {
+                false
+            }
+            fn select_instance(&self, ids: &[u64], _: &dyn Fn(u64) -> u64, _: bool) -> Option<u64> {
+                assert_eq!(ids.len(), 1);
+                ids.first().copied()
+            }
+        }
 
         // The process-wide TCP listener must outlive every runtime that uses it.
         const CHILD: &str = "DYNAMO_ENCODE_INGRESS_TEST";
@@ -3896,7 +3909,10 @@ mod handoff_and_lifecycle_tests {
                     PushRouter::<PreprocessedRequest, Annotated<LLMEngineOutput>>::from_client_with_options(
                         client,
                         RouterMode::RoundRobin,
-                        dynamo_llm::kv_router::plugins::push_router_options(),
+                        PushRouterOptions {
+                            selectors: Some(Arc::new(|_| Some(Arc::new(OnlyWorker)))),
+                            ..Default::default()
+                        },
                     )
                     .await
                     .unwrap();
