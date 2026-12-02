@@ -147,6 +147,54 @@ pub struct RouterParams {
     pub itl_target: Option<f64>,
 }
 
+/// Best-effort hint that names the newly computed cache entries that a request does not keep.
+///
+/// The goal is cache-pollution control, so consumers (engines, KV offload, tokenizer
+/// caches) can ignore it. `NewBlocks` disables a superset of `DecodeOnly`. A consumer
+/// that cannot honor the requested mode can use a weaker one
+/// (`NewBlocks` -> `DecodeOnly` -> none), but never a stronger one. A stronger mode
+/// discards prompt blocks that the client wants to keep.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisableCaching {
+    /// Keep prompt blocks; do not retain blocks produced during decode.
+    DecodeOnly,
+    /// Matched blocks stay cached; no block created by this request is retained.
+    NewBlocks,
+}
+
+impl DisableCaching {
+    /// Resolve an `x-dynamo-disable-caching` header value.
+    ///
+    /// `decode-only` and `new-blocks` name a mode; any truthy value is an alias for
+    /// `new-blocks`. Every other value is not truthy and leaves caching enabled.
+    pub fn from_header_value(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("decode-only") {
+            Some(Self::DecodeOnly)
+        } else if value.eq_ignore_ascii_case("new-blocks")
+            || dynamo_runtime::config::is_truthy(value)
+        {
+            Some(Self::NewBlocks)
+        } else {
+            None
+        }
+    }
+
+    /// Worker-side reader for `PreprocessedRequest.disable_caching`.
+    ///
+    /// A value this reader does not know is dropped rather than failing the request:
+    /// the hint is best-effort, and frontends in the N-2 window can send modes that are
+    /// newer than this worker.
+    pub(crate) fn deserialize_tolerant<'de, D>(deserializer: D) -> Result<Option<Self>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+    }
+}
+
 /// Causal trigger that produced an incoming agent request.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -516,6 +564,17 @@ pub struct PreprocessedRequest {
     #[builder(default)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_reasoning: bool,
+
+    /// Best-effort cache-pollution hint from `nvext.disable_caching`.
+    /// Backends translate it to an engine option where one exists and ignore it
+    /// otherwise. See [`DisableCaching`] for the fallback rule.
+    #[builder(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "DisableCaching::deserialize_tolerant"
+    )]
+    pub disable_caching: Option<DisableCaching>,
 
     /// Router-specific parameters forwarded from `nvext.router`.
     /// Consumed by router implementations (e.g. the global router) and ignored
@@ -1406,6 +1465,35 @@ mod tests {
 
         let decoded: RoutingHints = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.cache_namespace.as_deref(), Some("tenant-a"));
+    }
+
+    #[test]
+    fn disable_caching_wire_form_and_tolerant_reader() {
+        let mut req = request_with_tokens(vec![1, 2, 3]);
+        let unset = serde_json::to_value(&req).unwrap();
+        assert!(
+            !unset.as_object().unwrap().contains_key("disable_caching"),
+            "disable_caching must be absent from wire when None; got {unset}"
+        );
+
+        req.disable_caching = Some(DisableCaching::NewBlocks);
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["disable_caching"], "new-blocks");
+        let back: PreprocessedRequest = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.disable_caching, Some(DisableCaching::NewBlocks));
+
+        // The hint is best-effort: a mode this worker does not know is ignored
+        // rather than failing the request, so newer frontends can add modes.
+        for raw in [
+            serde_json::json!("future-mode"),
+            serde_json::json!(true),
+            serde_json::json!(null),
+        ] {
+            let mut json = json.clone();
+            json["disable_caching"] = raw.clone();
+            let back: PreprocessedRequest = serde_json::from_value(json).unwrap();
+            assert_eq!(back.disable_caching, None, "wire value {raw}");
+        }
     }
 
     #[test]
