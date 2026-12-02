@@ -3222,7 +3222,7 @@ impl OpenAIPreprocessor {
                                 match resolve_routing_image_prompt_layout(
                                     tokenizer.as_ref(),
                                     kind,
-                                    routing_tokens.chat_placeholder_token_id,
+                                    routing_tokens.image_token_id,
                                 ) {
                                     Ok(layout) => Some(layout),
                                     Err(e) => {
@@ -4555,10 +4555,11 @@ impl OpenAIPreprocessor {
                                 (Self::hash_image_url(source_url), "url_fallback")
                             }
                         };
+                        // `image_tokens` is `None` for request-budgeted counters and after a failed count.
                         if let Some(counter) = self
                             .image_token_counter
                             .as_ref()
-                            .filter(|counter| !counter.uses_request_context_budget())
+                            .filter(|_| image_tokens.is_some())
                         {
                             match counter.count_tokens(w, h) {
                                 Ok(n) => {
@@ -4575,7 +4576,7 @@ impl OpenAIPreprocessor {
                                     image_tokens = checked_add_image_tokens(image_tokens, n);
                                 }
                                 Err(error) => {
-                                    tracing::warn!(
+                                    tracing::debug!(
                                         target: "mm_routing",
                                         model = counter.model_id(),
                                         %error,
@@ -4674,10 +4675,11 @@ impl OpenAIPreprocessor {
             for ((mm_hash, url), dim_res) in url_passthrough_images.into_iter().zip(dim_results) {
                 match dim_res {
                     Ok((w, h)) => {
+                        // `image_tokens` is `None` for request-budgeted counters and after a failed count.
                         if let Some(counter) = self
                             .image_token_counter
                             .as_ref()
-                            .filter(|counter| !counter.uses_request_context_budget())
+                            .filter(|_| image_tokens.is_some())
                         {
                             match counter.count_tokens(w, h) {
                                 Ok(n) => {
@@ -4694,7 +4696,7 @@ impl OpenAIPreprocessor {
                                     image_tokens = checked_add_image_tokens(image_tokens, n);
                                 }
                                 Err(error) => {
-                                    tracing::warn!(
+                                    tracing::debug!(
                                         target: "mm_routing",
                                         model = counter.model_id(),
                                         %error,
@@ -14339,43 +14341,153 @@ mod tests {
         assert!(error.to_string().contains("expected exactly one"));
     }
 
+    /// Splits the Kimi size text as the checkpoint's tokenizer does: "image",
+    /// " ", "x" and each group of up to three digits are one token.
+    #[cfg(feature = "mm-routing")]
+    struct KimiSizeTextTokenizer;
+
+    #[cfg(feature = "mm-routing")]
+    fn kimi_size_text_ids(text: &str) -> Vec<TokenIdType> {
+        let mut ids = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            if let Some(tail) = rest.strip_prefix("image") {
+                ids.push(2001);
+                rest = tail;
+            } else if let Some(tail) = rest.strip_prefix(' ') {
+                ids.push(2002);
+                rest = tail;
+            } else if let Some(tail) = rest.strip_prefix('x') {
+                ids.push(2003);
+                rest = tail;
+            } else {
+                let digits =
+                    rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                assert!(digits > 0, "unexpected size text {text:?}");
+                for group in rest.as_bytes()[..digits].chunks(3) {
+                    let value = group
+                        .iter()
+                        .fold(0, |value, digit| value * 10 + u32::from(digit - b'0'));
+                    ids.push(3000 + [0, 10, 110][group.len() - 1] + value);
+                }
+                rest = &rest[digits..];
+            }
+        }
+        ids
+    }
+
+    #[cfg(feature = "mm-routing")]
+    impl dynamo_tokenizers::traits::Encoder for KimiSizeTextTokenizer {
+        fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+            Ok(Encoding::Sp(kimi_size_text_ids(input)))
+        }
+
+        fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            inputs.iter().map(|input| self.encode(input)).collect()
+        }
+
+        fn encode_segments(
+            &self,
+            segments: &[dynamo_tokenizers::EncodeSegment<'_>],
+        ) -> anyhow::Result<Encoding> {
+            let mut ids = Vec::new();
+            for segment in segments {
+                if segment.allow_special {
+                    ids.push(match segment.text {
+                        "<|media_begin|>" => 163602,
+                        "<|media_content|>" => 163603,
+                        "<|media_end|>" => 163604,
+                        other => anyhow::bail!("unexpected control segment {other:?}"),
+                    });
+                } else {
+                    ids.extend(kimi_size_text_ids(segment.text));
+                }
+            }
+            Ok(Encoding::Sp(ids))
+        }
+    }
+
+    #[cfg(feature = "mm-routing")]
+    impl dynamo_tokenizers::traits::Decoder for KimiSizeTextTokenizer {
+        fn decode(
+            &self,
+            _token_ids: &[TokenIdType],
+            _skip_special_tokens: bool,
+        ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
+                String::new(),
+            ))
+        }
+    }
+
+    #[cfg(feature = "mm-routing")]
+    impl Tokenizer for KimiSizeTextTokenizer {}
+
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn kimi_k3_expansion_reports_reference_exact_prompt_length() {
-        let tokenizer = RoutingTestTokenizer {
-            atomic_controls: true,
-            fail_plain_text: false,
+    fn kimi_k3_routing_span_matches_the_planner_prompt_span() {
+        use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
+        use dynamo_multimodal::processor::{MediaMetadata, MmFamilyProcessor};
+        use dynamo_multimodal::registry::{ProcessorSpec, spec_from_model_dir};
+
+        let model_dir = mm_routing::dmm::tests::kimi_k3_model_dir("kimi_k3");
+        let ProcessorSpec::KimiK3(mut spec) = spec_from_model_dir(model_dir.path()).unwrap() else {
+            panic!("kimi_k3 resolves to another family");
         };
-        let layout = resolve_routing_image_prompt_layout(
-            &tokenizer,
-            mm_routing::image::ImagePromptKind::KimiK3,
-            None,
+        // The same token ids as KimiSizeTextTokenizer, as the crate's size table.
+        spec.size_tokens = Some(
+            serde_json::from_value(serde_json::json!({
+                "begin": [163602, 2001, 2002],
+                "by": [2003],
+                "content": [163603],
+                "end": [163604],
+                "digits": (3000..4110).collect::<Vec<i32>>()
+            }))
+            .unwrap(),
+        );
+        let planner = KimiK3Processor::new(spec).unwrap();
+        let counter = mm_routing::image::ImageRoutingProcessor::try_new(
+            "/models/internal-checkpoint",
+            Some("kimi_k3"),
+            model_dir.path(),
         )
         .unwrap();
-        let image = MmImageEntry {
-            mm_hash: 0x1234,
-            width: 320,
-            height: 240,
-        };
-        let dimension_token_count = "image 320x240".len();
-        let image_token_count = 3;
-
-        let (expanded, expanded_prompt_len) = expand_mm_routing_tokens(
-            &tokenizer,
-            layout,
-            None,
-            163605,
-            &[image],
-            &[image_token_count],
-            &[7, 163605, 8],
-        )
-        .unwrap();
-
-        // vLLM's K3 prompt update replaces one placeholder with:
-        // begin + dimension text + content + image tokens + end.
-        let reference_len = 2 + 3 + dimension_token_count + image_token_count;
-        assert_eq!(expanded_prompt_len, reference_len);
-        assert_eq!(expanded.len(), reference_len);
+        let tokenizer = KimiSizeTextTokenizer;
+        for (width, height) in [
+            (1, 1),
+            (13, 15),
+            (320, 240),
+            (1000, 7),
+            (1920, 1080),
+            (4097, 8193),
+        ] {
+            let layout = resolve_routing_image_prompt_layout(
+                &tokenizer,
+                mm_routing::image::ImagePromptKind::KimiK3,
+                None,
+            )
+            .unwrap();
+            let image = MmImageEntry {
+                mm_hash: 0x1234,
+                width,
+                height,
+            };
+            let (expanded, expanded_prompt_len) = expand_mm_routing_tokens(
+                &tokenizer,
+                layout,
+                None,
+                163605,
+                &[image],
+                &[counter.count_tokens(width, height).unwrap()],
+                &[7, 163605, 8],
+            )
+            .unwrap();
+            let span = planner
+                .num_media_tokens(&MediaMetadata::Image { width, height })
+                .unwrap();
+            assert_eq!(expanded_prompt_len, 2 + span, "{width}x{height}");
+            assert_eq!(expanded.len(), 2 + span, "{width}x{height}");
+        }
     }
 
     #[cfg(feature = "mm-routing")]

@@ -130,12 +130,7 @@ fn glm_count_and_layout_failures_disable_exact_routing() {
         width: 448,
         height: 448,
     }];
-    for ids in [
-        vec![],
-        vec![154854, 154854],
-        vec![154854, 154855],
-        vec![154854, u32::MAX],
-    ] {
+    for ids in [vec![], vec![154854, 154854], vec![154854, 154855]] {
         assert!(
             preprocessor
                 .build_mm_exact_routing_info(&entries, &ids, None)

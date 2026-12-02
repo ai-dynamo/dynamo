@@ -42,6 +42,7 @@ enum Planner {
 pub(super) struct DmmImageRoutingBackend {
     planner: Planner,
     image_token_id: TokenIdType,
+    video_token_id: Option<TokenIdType>,
 }
 
 impl DmmImageRoutingBackend {
@@ -49,20 +50,29 @@ impl DmmImageRoutingBackend {
         let spec = spec_from_model_dir(model_dir).with_context(|| {
             format!("mm-routing: failed to resolve the {model_type:?} image planner configuration")
         })?;
-        let (planner, image_token_id) = match spec {
+        let (planner, image_token_id, video_token_id) = match spec {
             ProcessorSpec::QwenVl(spec) => {
                 let id = spec.image_token_id;
-                (Planner::QwenVl(Box::new(QwenVlProcessor::new(spec)?)), id)
+                (
+                    Planner::QwenVl(Box::new(QwenVlProcessor::new(spec)?)),
+                    id,
+                    None,
+                )
             }
             ProcessorSpec::KimiK3(spec) => {
                 let id = spec.image_token_id;
-                (Planner::KimiK3(Box::new(KimiK3Processor::new(spec)?)), id)
+                (
+                    Planner::KimiK3(Box::new(KimiK3Processor::new(spec)?)),
+                    id,
+                    None,
+                )
             }
             ProcessorSpec::Glm5Next(spec) => {
-                let id = spec.image_token_id;
+                let (id, video_id) = (spec.image_token_id, spec.video_token_id);
                 (
                     Planner::Glm5Next(Box::new(Glm5NextProcessor::new(spec)?)),
                     id,
+                    video_id,
                 )
             }
             _ => bail!(
@@ -73,6 +83,10 @@ impl DmmImageRoutingBackend {
             planner,
             image_token_id: TokenIdType::try_from(image_token_id)
                 .context("mm-routing: image token id is negative")?,
+            video_token_id: video_token_id
+                .map(TokenIdType::try_from)
+                .transpose()
+                .context("mm-routing: video token id is negative")?,
         })
     }
 }
@@ -82,8 +96,8 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
         let image = MediaMetadata::Image { width, height };
         Ok(match &self.planner {
             Planner::QwenVl(processor) => processor.num_media_tokens(&image)?,
-            // num_media_tokens also counts the size header that the routing
-            // layout encodes itself; the pad run is the plan's token count.
+            // The routing layout encodes the size header itself, so the count is
+            // the plan's pad run.
             Planner::KimiK3(processor) => processor.plan(width, height)?.num_tokens,
             Planner::Glm5Next(processor) => processor.num_media_tokens(&image)?,
         })
@@ -94,21 +108,24 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
         token_ids: &[TokenIdType],
         dimensions: &[(u32, u32)],
     ) -> Result<()> {
-        let Planner::Glm5Next(processor) = &self.planner else {
+        let Planner::Glm5Next(_) = &self.planner else {
             return Ok(());
         };
-        let input_ids = token_ids
-            .iter()
-            .map(|&id| i32::try_from(id))
-            .collect::<Result<Vec<_>, _>>()
-            .context("mm-routing: GLM prompt token ID exceeds the planner's i32 range")?;
-        let media: Vec<_> = dimensions
-            .iter()
-            .map(|&(width, height)| MediaMetadata::Image { width, height })
-            .collect();
-        // In particular, refuse the video placeholder: GLM expands video
-        // frames with the same image token, which this adapter cannot model.
-        processor.layout_from_metadata(&input_ids, &media)?;
+        let mut placeholders = 0;
+        for &id in token_ids {
+            // GLM expands video frames with the image token, which this
+            // adapter cannot model.
+            anyhow::ensure!(
+                Some(id) != self.video_token_id,
+                "mm-routing: the prompt carries the GLM video placeholder"
+            );
+            placeholders += usize::from(id == self.image_token_id);
+        }
+        anyhow::ensure!(
+            placeholders == dimensions.len(),
+            "mm-routing: {placeholders} GLM image placeholders for {} images",
+            dimensions.len()
+        );
         Ok(())
     }
 
@@ -244,42 +261,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn qwen_vl_counts_follow_transformers() {
-        let dir = qwen3_vl_model_dir();
-        let processor = counter("qwen3_vl", dir.path());
-        // transformers 5.22.2 on this checkpoint, including thin images past
-        // 100:1 and sizes past the pixel bounds.
-        for ((w, h), expected) in [
-            ((1, 1), 64),
-            ((448, 448), 196),
-            ((1920, 1080), 2040),
-            ((15, 2048), 94),
-            ((16, 2048), 91),
-            ((4097, 8193), 16290),
-        ] {
-            assert_eq!(processor.count_tokens(w, h).unwrap(), expected, "{w}x{h}");
-        }
-        // transformers refuses an aspect ratio over 200.
-        assert!(processor.count_tokens(1, 255).is_err());
-        assert_eq!(
-            processor.routing_prompt_kind(),
-            Some(ImagePromptKind::RepeatedPad)
-        );
-        assert_eq!(
-            resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
-            Some(151655)
-        );
-    }
-
-    #[test]
     fn every_qwen_vl_model_type_counts_like_transformers() {
-        // transformers 5.22.2 on Qwen2-VL-7B, Qwen2.5-VL-7B, Qwen3-VL-30B-A3B,
-        // Qwen3.5-0.8B and Qwen3.6-35B-A3B.
+        // transformers 5.22.2 on Qwen2-VL-7B, Qwen2.5-VL-7B, Qwen3-VL-2B,
+        // Qwen3-VL-30B-A3B, Qwen3.5-0.8B and Qwen3.6-35B-A3B, including thin
+        // images past 100:1 and sizes past the pixel bounds.
         let qwen2 = [
             ((1, 1), 4),
             ((448, 448), 256),
             ((1920, 1080), 2691),
             ((15, 2048), 73),
+            ((16, 2048), 73),
             ((4097, 8193), 16290),
         ];
         let qwen3 = [
@@ -287,6 +278,7 @@ pub(crate) mod tests {
             ((448, 448), 196),
             ((1920, 1080), 2040),
             ((15, 2048), 94),
+            ((16, 2048), 91),
             ((4097, 8193), 16290),
         ];
         for (model_type, image_token_id, preprocessor, counts) in [
@@ -302,6 +294,7 @@ pub(crate) mod tests {
                 qwen2_vl_preprocessor("Qwen2_5_VLProcessor"),
                 qwen2,
             ),
+            ("qwen3_vl", 151655, qwen3_vl_preprocessor(), qwen3),
             ("qwen3_vl_moe", 151655, qwen3_vl_preprocessor(), qwen3),
             ("qwen3_5", 248056, qwen3_vl_preprocessor(), qwen3),
             ("qwen3_5_moe", 248056, qwen3_vl_preprocessor(), qwen3),
@@ -315,7 +308,13 @@ pub(crate) mod tests {
                     "{model_type} {w}x{h}"
                 );
             }
+            // transformers refuses an aspect ratio over 200.
             assert!(processor.count_tokens(1, 255).is_err(), "{model_type}");
+            assert_eq!(
+                processor.routing_prompt_kind(),
+                Some(ImagePromptKind::RepeatedPad),
+                "{model_type}"
+            );
             assert_eq!(
                 resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
                 Some(image_token_id),
@@ -427,7 +426,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn glm_layout_rejects_video_mismatches_and_out_of_range_ids() {
+    fn glm_layout_rejects_video_and_placeholder_count_mismatches() {
         let dir = glm5_next_model_dir();
         let processor = counter("glm5_next", dir.path());
         let dimensions = [(448, 448), (13, 15)];
@@ -441,7 +440,6 @@ pub(crate) mod tests {
             vec![154854],
             vec![154854, 154854, 154854],
             vec![154854, 154855, 154854],
-            vec![u32::MAX, 154854, 154854],
         ] {
             assert!(processor.validate_image_prompt(&ids, &dimensions).is_err());
         }

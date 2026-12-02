@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::traits::Tokenizer as RuntimeTokenizer;
@@ -129,30 +129,8 @@ impl ImageRoutingProcessor {
             nemotron::supports_model_type(model_type),
             "mm-routing: no image processor for model_id={model_id:?} model_type={model_type:?}"
         );
-        let cfg_path = model_dir.join("preprocessor_config.json");
-        let json = std::fs::read_to_string(&cfg_path).with_context(|| {
-            format!(
-                "mm-routing: failed to read preprocessor_config.json at {}",
-                cfg_path.display()
-            )
-        })?;
-        let config = serde_json::from_str(&json).with_context(|| {
-            format!(
-                "mm-routing: failed to parse preprocessor_config.json at {}",
-                cfg_path.display()
-            )
-        })?;
-        let model_config = read_json(model_dir, "config.json").ok_or_else(|| {
-            anyhow!(
-                "mm-routing: failed to read Nemotron Nano Omni config.json at {}",
-                model_dir.display()
-            )
-        })?;
         Ok(Self {
-            processor: Box::new(nemotron::NemotronImageTokenCounter::try_from_configs(
-                &config,
-                &model_config,
-            )?),
+            processor: Box::new(nemotron::NemotronImageTokenCounter::try_new(model_dir)?),
             model_id: model_id.to_string(),
         })
     }
@@ -185,8 +163,8 @@ impl ImageRoutingProcessor {
     }
 
     /// Return backend-exact image counts for one request. Nemotron shares the
-    /// remaining context budget across the entire image batch; registry-backed
-    /// processors count each image independently.
+    /// remaining context budget across the entire image batch; the
+    /// `dynamo-multimodal` planners count each image independently.
     pub fn count_tokens_for_images(
         &self,
         dimensions: &[(u32, u32)],
@@ -307,14 +285,10 @@ fn resolve_model_token_with_config(
 /// Built by [`resolve_routing_tokens`]; reads `config.json` and
 /// `tokenizer_config.json` at most once each.
 pub struct RoutingTokens {
-    /// Image-placeholder token id from the counter's planner, else Nemotron's
-    /// `img_context_token_id` from `config.json`. `None` disables MM-aware
-    /// routing.
+    /// Image-placeholder token id the chat template emits per image: from the
+    /// counter's planner, else Nemotron's `img_context_token_id` from
+    /// `config.json`. `None` disables MM-aware routing.
     pub image_token_id: Option<TokenIdType>,
-    /// Token id the chat template emits per image. Read from `config.json`'s
-    /// literal `image_token_id` field, falling back to `image_token_id`
-    /// above.
-    pub chat_placeholder_token_id: Option<TokenIdType>,
     /// Model-specific shape of the routing-side image prompt, derived from
     /// the same selected vision processor used for image-token counting.
     pub image_prompt_kind: Option<ImagePromptKind>,
@@ -333,14 +307,14 @@ impl RoutingTokens {
         &self,
         image_token_counter_available: bool,
     ) -> Option<TokenIdType> {
-        self.chat_placeholder_token_id
+        self.image_token_id
             .filter(|_| image_token_counter_available && self.image_prompt_kind.is_some())
     }
 }
 
 /// Resolve all routing-side token info from a model directory in a single
-/// pass. Reads `config.json` once for the per-spec image id + chat-template
-/// placeholder, and `tokenizer_config.json` once for BOS. Replaces the
+/// pass. Reads `config.json` once for the image placeholder id, and
+/// `tokenizer_config.json` once for BOS. Replaces the
 /// in-`preprocessor.rs` `read_image_token_id_from_config` /
 /// `read_bos_token_from_config` helpers so config parsing lives next to
 /// the rest of the MM-routing token resolution. `counter` is the processor
@@ -361,19 +335,14 @@ pub fn resolve_routing_tokens(
                 .as_ref()
                 .and_then(|c| resolve_model_token_with_config(model_id, c))
         });
-    let chat_placeholder_token_id = config
-        .as_ref()
-        .and_then(extract_chat_placeholder_from_config)
-        .or(image_token_id);
     let image_prompt_kind =
-        chat_placeholder_token_id.and(counter.and_then(ImageRoutingProcessor::routing_prompt_kind));
+        image_token_id.and(counter.and_then(ImageRoutingProcessor::routing_prompt_kind));
     let bos_token_string = tokenizer_config
         .as_ref()
         .and_then(extract_bos_token_from_tokenizer_config);
 
     RoutingTokens {
         image_token_id,
-        chat_placeholder_token_id,
         image_prompt_kind,
         bos_token_string,
     }
@@ -423,14 +392,6 @@ fn read_json(model_dir: &Path, filename: &str) -> Option<serde_json::Value> {
             None
         }
     }
-}
-
-/// Read the literal `image_token_id` field from a pre-parsed `config.json`.
-fn extract_chat_placeholder_from_config(config: &serde_json::Value) -> Option<TokenIdType> {
-    config
-        .get("image_token_id")
-        .and_then(|x| x.as_u64())
-        .and_then(|id| u32::try_from(id).ok())
 }
 
 /// Return the `bos_token` string from a pre-parsed `tokenizer_config.json`
@@ -626,7 +587,6 @@ mod tests {
             Some(ImagePromptKind::Nemotron)
         );
         assert_eq!(resolved.image_token_id, Some(18));
-        assert_eq!(resolved.chat_placeholder_token_id, Some(18));
         assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::Nemotron));
         assert_eq!(
             resolve_exact_routing_image_token_id(model_id, model_dir.path()),
@@ -716,7 +676,6 @@ mod tests {
             );
 
             assert_eq!(resolved.image_token_id, Some(163605));
-            assert_eq!(resolved.chat_placeholder_token_id, Some(163605));
             assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::KimiK3));
             assert_eq!(
                 resolve_exact_routing_image_token_id(
@@ -726,6 +685,25 @@ mod tests {
                 Some(163605)
             );
         }
+    }
+
+    #[test]
+    fn planner_placeholder_wins_over_a_literal_config_image_token_id() {
+        let model_dir = dmm::tests::kimi_k3_model_dir("kimi_k3");
+        std::fs::write(
+            model_dir.path().join("config.json"),
+            serde_json::json!({
+                "model_type": "kimi_k3",
+                "media_placeholder_token_id": 163605,
+                "image_token_id": 7
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_exact_routing_image_token_id("/models/internal-checkpoint", model_dir.path()),
+            Some(163605)
+        );
     }
 
     #[test]
