@@ -1414,11 +1414,6 @@ def cache_salt_processor(vllm_processor_module, monkeypatch):
     "fields,expected",
     [
         pytest.param({}, None, id="absent"),
-        pytest.param(
-            {"routing": {"backend_instance_id": 7, "cache_salt": "internal"}},
-            None,
-            id="internal-hint-is-not-public-salt",
-        ),
         pytest.param({"cache_salt": ""}, None, id="empty-legacy"),
         pytest.param({"nvext": {"cache_salt": ""}}, None, id="empty-canonical"),
         pytest.param({"cache_salt": "legacy"}, "legacy", id="legacy"),
@@ -1438,16 +1433,6 @@ def cache_salt_processor(vllm_processor_module, monkeypatch):
             id="canonical-precedence",
         ),
         pytest.param(
-            {"nvext": {"cache_salt": "tenant-a"}, "allowed_token_ids": [123]},
-            "tenant-a",
-            id="salt-with-sampling-options",
-        ),
-        pytest.param(
-            {"nvext": {"cache_salt": "canonical"}, "routing": None},
-            "canonical",
-            id="no-routing-hints",
-        ),
-        pytest.param(
             {"nvext": {"cache_salt": "dynamo-cache-salt:租户"}},
             "dynamo-cache-salt:租户",
             id="public-value-preserved",
@@ -1455,13 +1440,15 @@ def cache_salt_processor(vllm_processor_module, monkeypatch):
     ],
 )
 async def test_generator_preserves_cache_salt(cache_salt_processor, fields, expected):
-    """Preserve public salt precedence across local, router, and worker inputs."""
+    """Salt the local prompt with the public salt.
+
+    RoutedEngine.generate gives the router and the worker theirs.
+    """
     processor, routed_engine = cache_salt_processor()
     request = {
         "model": MODEL,
         "messages": [{"role": "user", "content": "Hello"}],
         "max_completion_tokens": 1,
-        "routing": {"backend_instance_id": 7, "priority": 2},
         **fields,
     }
     original = deepcopy(request)
@@ -1472,21 +1459,11 @@ async def test_generator_preserves_cache_salt(cache_salt_processor, fields, expe
     preprocessed = routed_engine.requests[0]
     renderer = processor.input_processor.renderer.process_for_engine_async
     local_prompt = renderer.await_args.args[0]
+    assert "routing" not in preprocessed
+    assert "extra_args" not in preprocessed
     if expected is None:
-        assert preprocessed["routing"] == original["routing"]
-        assert "extra_args" not in preprocessed
         assert "cache_salt" not in local_prompt
     else:
-        assert preprocessed["routing"] == {
-            **(original["routing"] or {}),
-            "cache_salt": expected,
-        }
-        expected_extra_args = {"nvext": {"cache_salt": expected}}
-        if "allowed_token_ids" in fields:
-            expected_extra_args["sampling_options"] = {
-                "allowed_token_ids": fields["allowed_token_ids"]
-            }
-        assert preprocessed["extra_args"] == expected_extra_args
         assert local_prompt["cache_salt"] == expected
 
 
@@ -1495,7 +1472,7 @@ async def test_generator_preserves_cache_salt(cache_salt_processor, fields, expe
 async def test_generator_cache_salt_survives_multimodal_metadata(
     cache_salt_processor, vllm_processor_module, monkeypatch
 ):
-    """Keep salt and multimodal metadata together without mutating the request."""
+    """Send multimodal metadata without the salt and without mutating the request."""
     feature = SimpleNamespace(
         modality="image",
         mm_hash="a" * 64,
@@ -1514,19 +1491,14 @@ async def test_generator_cache_salt_survives_multimodal_metadata(
         "messages": [{"role": "user", "content": "Hello"}],
         "max_completion_tokens": 1,
         "nvext": {"cache_salt": "canonical"},
-        "routing": {"backend_instance_id": 7, "cache_salt": "stale"},
     }
     original = deepcopy(request)
     assert [chunk async for chunk in processor._generator_inner(request)] == []
 
     assert request == original
     preprocessed = routed_engine.requests[0]
-    assert preprocessed["routing"] == {
-        "backend_instance_id": 7,
-        "cache_salt": "canonical",
-    }
+    assert "routing" not in preprocessed
     assert preprocessed["extra_args"] == {
-        "nvext": {"cache_salt": "canonical"},
         "mm_hashes": [feature.mm_hash],
         "mm_hashes_by_modality": {"image": [feature.mm_hash]},
         "mm_placeholders": [(0, 3)],
@@ -1604,6 +1576,7 @@ async def test_chat_factory_forwards_renderer_and_mm_cache_options(
         tokenizer_mode="auto",
         config_format="auto",
         trust_remote_code=False,
+        max_logprobs=-1,
         **expected_options,
     )
 
@@ -1930,12 +1903,6 @@ async def test_generator_forwards_chat_logprobs_count(
         captured["dynamo_preproc"]["output_options"]["prompt_logprobs"]
         == expected_prompt_logprobs
     )
-    sampling_passthrough = (
-        captured["dynamo_preproc"].get("extra_args", {}).get("sampling_options", {})
-    )
-    assert sampling_passthrough.get("logprob_token_ids") == request_options.get(
-        "logprob_token_ids"
-    )
 
 
 @pytest.mark.asyncio
@@ -2123,6 +2090,7 @@ async def test_include_reasoning_false_keeps_response_parser_active(
         ({}, {"top_k": 5, "min_p": 0.1}, 5, 0.1),
         ({"top_k": 20}, {"top_k": -1, "min_p": 0.0}, -1, 0.0),
         ({"top_k": 20}, {"temperature": 0.0, "top_k": -1}, 0, None),
+        ({"seed": 41, "n": 2, "min_tokens": 1}, {}, None, None),
     ],
     ids=[
         "no-defaults",
@@ -2131,9 +2099,10 @@ async def test_include_reasoning_false_keeps_response_parser_active(
         "client-enabled",
         "client-disabled",
         "greedy-client-disabled",
+        "config-seed-n-min-tokens",
     ],
 )
-async def test_generator_sends_disabled_top_k_and_min_p_as_unset(
+async def test_generator_sends_the_sampling_values_vllm_resolved(
     vllm_processor_module,
     monkeypatch,
     generation_config,
@@ -2201,6 +2170,7 @@ async def test_generator_sends_disabled_top_k_and_min_p_as_unset(
         request_id, request, dynamo_preproc, *args, **kwargs
     ):
         captured["sampling_options"] = dynamo_preproc["sampling_options"]
+        captured["stop_conditions"] = dynamo_preproc["stop_conditions"]
         yield {}
 
     monkeypatch.setattr(processor, "_generate_and_stream", capture_generate_and_stream)
@@ -2212,6 +2182,96 @@ async def test_generator_sends_disabled_top_k_and_min_p_as_unset(
 
     assert captured["sampling_options"]["top_k"] == expected_top_k
     assert captured["sampling_options"]["min_p"] == expected_min_p
+    # The worker's own generation-config defaults do not carry these, so a value
+    # the config sets reaches it only from here.
+    assert captured["sampling_options"]["seed"] == generation_config.get("seed")
+    assert captured["sampling_options"]["n"] == generation_config.get("n", 1)
+    assert captured["stop_conditions"]["min_tokens"] == generation_config.get(
+        "min_tokens", 0
+    )
+
+
+@pytest.mark.core
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop_fields,skip_validation,expected_stop,expected_stop_token_ids",
+    [
+        pytest.param({"stop": [576]}, True, [], [576], id="token-ids"),
+        pytest.param({"stop": [576]}, False, [], [576], id="token-ids-validated"),
+        pytest.param(
+            {"stop": [576], "tools": [TOOL_REQUEST["tools"][0]]},
+            True,
+            [],
+            [576],
+            id="token-ids-with-tools",
+        ),
+        pytest.param(
+            {"stop": [576], "stop_token_ids": [7]}, True, [], [7, 576], id="merged"
+        ),
+        pytest.param({"stop": ["END", "576"]}, True, ["END", "576"], [], id="strings"),
+    ],
+)
+async def test_generator_sends_integer_stop_as_stop_token_ids(
+    vllm_processor_module,
+    monkeypatch,
+    stop_fields,
+    skip_validation,
+    expected_stop,
+    expected_stop_token_ids,
+):
+    monkeypatch.setattr(prepost_module, "SKIP_REQUEST_VALIDATION", skip_validation)
+    monkeypatch.setattr(
+        vllm_processor_module.InputProcessor,
+        "assign_request_id",
+        lambda request: None,
+    )
+
+    def process_inputs(request_id, engine_inputs, sampling_params, supported_tasks):
+        # InputProcessor.process_inputs clones, which runs __post_init__ again.
+        return SimpleNamespace(
+            sampling_params=sampling_params.clone(), mm_features=None
+        )
+
+    processor = vllm_processor_module.VllmProcessor(
+        tokenizer=SimpleNamespace(eos_token_id=2, all_special_tokens=[]),
+        input_processor=SimpleNamespace(
+            generation_config_fields={},
+            renderer=SimpleNamespace(
+                render_messages_async=AsyncMock(
+                    return_value=(None, {"prompt_token_ids": [1]})
+                ),
+                process_for_engine_async=AsyncMock(return_value={}),
+            ),
+            process_inputs=process_inputs,
+            model_config=None,
+        ),
+        output_processor=object(),
+        tool_parser_class=None,
+        reasoning_parser_class=None,
+        routed_engine=object(),
+    )
+    captured = {}
+
+    async def capture_generate_and_stream(
+        request_id, request, dynamo_preproc, *args, **kwargs
+    ):
+        captured["stop_conditions"] = dynamo_preproc["stop_conditions"]
+        yield {}
+
+    monkeypatch.setattr(processor, "_generate_and_stream", capture_generate_and_stream)
+
+    async for _ in processor._generator_inner(
+        {
+            "model": "test",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_completion_tokens": 8,
+            **stop_fields,
+        }
+    ):
+        pass
+
+    assert captured["stop_conditions"]["stop"] == expected_stop
+    assert captured["stop_conditions"]["stop_token_ids"] == expected_stop_token_ids
 
 
 @pytest.mark.asyncio
@@ -2890,8 +2950,18 @@ class TestRoutedEnginePath:
         assert responses[0]["completion_usage"]["completion_tokens"] == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stream,stream_options,usage_while_held",
+        [
+            (True, None, False),
+            (True, {"include_usage": True}, False),
+            (True, {"include_usage": True, "continuous_usage_stats": True}, True),
+            # Unary responses are aggregated; usage arrives with the final chunk.
+            (False, None, False),
+        ],
+    )
     async def test_stream_usage_retains_metadata_from_suppressed_chunk(
-        self, vllm_processor_module
+        self, vllm_processor_module, stream, stream_options, usage_while_held
     ):
         class SuppressFirstDelta(_FakePostProcessor):
             def __init__(self):
@@ -2925,19 +2995,30 @@ class TestRoutedEnginePath:
             _base_preproc(),
             request={
                 "model": MODEL,
-                "stream": True,
-                "stream_options": {
-                    "include_usage": True,
-                    "continuous_usage_stats": True,
-                },
+                "stream": stream,
+                "stream_options": stream_options,
             },
             post_processors={0: SuppressFirstDelta()},
         )
-        assert "data" not in chunks[0]
-        usage = chunks[1]["data"]["usage"]
-        assert usage["completion_tokens"] == 3
-        assert usage["total_tokens"] == 6
-        assert usage["prompt_tokens_details"] == {"cached_tokens": 2}
+        assert len(chunks) == 2
+        if usage_while_held:
+            held = chunks[0]["data"]
+            assert held["choices"] == []
+            assert held["usage"]["completion_tokens"] == 2
+            assert held["usage"]["total_tokens"] == 5
+            assert held["usage"]["prompt_tokens_details"] == {"cached_tokens": 2}
+            assert held["llm_metrics"]["output_tokens"] == 2
+            assert "event" not in chunks[0]
+        else:
+            assert "data" not in chunks[0]
+            assert chunks[0]["event"] == "llm_metrics"
+        # The last chunk is unfinished, so only continuous or unary usage is due.
+        assert ("usage" in chunks[1]["data"]) == (usage_while_held or not stream)
+        if "usage" in chunks[1]["data"]:
+            usage = chunks[1]["data"]["usage"]
+            assert usage["completion_tokens"] == 3
+            assert usage["total_tokens"] == 6
+            assert usage["prompt_tokens_details"] == {"cached_tokens": 2}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

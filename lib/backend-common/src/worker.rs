@@ -15,13 +15,13 @@ use std::time::Duration;
 
 use dynamo_llm::admission_gate::{AdmissionEngine, WorkerAdmissionGate};
 use dynamo_llm::first_token::FirstTokenSource;
-use dynamo_llm::local_model::runtime_config::{
+use dynamo_llm::worker_type::WorkerType;
+use dynamo_model_card::local_model::runtime_config::{
     DisaggregatedEndpoint, ModelRuntimeConfig, StructuralTagConfig, TOPOLOGY_TAINT_PREFIX,
 };
-use dynamo_llm::local_model::{LocalModel, LocalModelBuilder, update_model_taints};
-use dynamo_llm::model_type::{ModelInput, ModelType};
-use dynamo_llm::preprocessor::media::{MediaDecoder, MediaFetcher};
-use dynamo_llm::worker_type::WorkerType;
+use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder, update_model_taints};
+use dynamo_model_card::media_config::{MediaDecoder, MediaFetcher};
+use dynamo_model_card::model_type::{ModelInput, ModelType};
 use dynamo_runtime::config::HealthStatus;
 use dynamo_runtime::engine_routes::EngineRouteCallback;
 use dynamo_runtime::pipeline::network::Ingress;
@@ -361,7 +361,7 @@ impl EngineKind {
         }
     }
 
-    fn tensor_model_config(&self) -> Option<dynamo_llm::protocols::tensor::TensorModelConfig> {
+    fn tensor_model_config(&self) -> Option<dynamo_model_card::tensor_model::TensorModelConfig> {
         match self {
             EngineKind::Llm(_) => None,
             EngineKind::Raw(engine) => engine.tensor_model_config(),
@@ -2070,7 +2070,7 @@ fn resolve_served_name(config: &WorkerConfig, engine_config: &EngineConfig) -> O
 /// carried by `WorkerType::Encode`.
 ///
 /// Everything else falls back to the parsed `endpoint_types`.
-fn resolve_model_type(config: &WorkerConfig) -> Result<ModelType, DynamoError> {
+pub(crate) fn resolve_model_type(config: &WorkerConfig) -> Result<ModelType, DynamoError> {
     if config.disaggregation_mode.is_prefill() {
         return Ok(ModelType::Prefill);
     }
@@ -2090,7 +2090,9 @@ fn resolve_model_type(config: &WorkerConfig) -> Result<ModelType, DynamoError> {
 /// `Encode` with `route_to_encoder=true`) are rejected upstream in
 /// `validate_route_to_encoder`; this function trusts that gate and only
 /// applies the flag when it is meaningful.
-fn resolve_worker_type_and_needs(config: &WorkerConfig) -> (WorkerType, Vec<Vec<WorkerType>>) {
+pub(crate) fn resolve_worker_type_and_needs(
+    config: &WorkerConfig,
+) -> (WorkerType, Vec<Vec<WorkerType>>) {
     match config.disaggregation_mode {
         DisaggregationMode::Prefill => {
             let inner = if config.route_to_encoder {
@@ -2184,24 +2186,26 @@ fn parse_endpoint_types(s: &str) -> Result<ModelType, DynamoError> {
     Ok(out)
 }
 
+/// An [`LLMEngine`] takes tokens: `model_input` must be `Tokens`.
+pub(crate) fn validate_llm_model_input(model_input: ModelInput) -> Result<(), DynamoError> {
+    if model_input == ModelInput::Tokens {
+        return Ok(());
+    }
+    Err(err(
+        ErrorType::Backend(BackendError::InvalidArgument),
+        format!(
+            "LLMEngine (token pipeline) requires ModelInput::Tokens; got '{}'. \
+             Use a RawEngine for ModelInput::Text / Tensor.",
+            model_input.as_str()
+        ),
+    ))
+}
+
 /// Check `model_input` matches the engine modality: [`LLMEngine`] needs
 /// `Tokens`; [`RawEngine`] needs `Text`/`Tensor` (no tokenizer stage).
 fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<(), DynamoError> {
     match engine {
-        EngineKind::Llm(_) => {
-            if model_input == ModelInput::Tokens {
-                Ok(())
-            } else {
-                Err(err(
-                    ErrorType::Backend(BackendError::InvalidArgument),
-                    format!(
-                        "LLMEngine (token pipeline) requires ModelInput::Tokens; got '{}'. \
-                         Use a RawEngine for ModelInput::Text / Tensor.",
-                        model_input.as_str()
-                    ),
-                ))
-            }
-        }
+        EngineKind::Llm(_) => validate_llm_model_input(model_input),
         EngineKind::Raw(_) => {
             if model_input == ModelInput::Tokens {
                 Err(err(
@@ -2217,11 +2221,11 @@ fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<
     }
 }
 
-async fn build_local_model(
+pub(crate) async fn build_local_model(
     config: &WorkerConfig,
     engine_config: &EngineConfig,
     name_only: bool,
-    tensor_model_config: Option<dynamo_llm::protocols::tensor::TensorModelConfig>,
+    tensor_model_config: Option<dynamo_model_card::tensor_model::TensorModelConfig>,
 ) -> Result<LocalModel, DynamoError> {
     let served_name = resolve_served_name(config, engine_config)
         .or_else(|| Some(engine_config.model.clone()))
@@ -2710,7 +2714,7 @@ mod tests {
 
     #[tokio::test]
     async fn build_local_model_carries_tensor_model_config() {
-        let tensor_model_config = dynamo_llm::protocols::tensor::TensorModelConfig {
+        let tensor_model_config = dynamo_model_card::tensor_model::TensorModelConfig {
             name: "identity".to_string(),
             triton_model_config: Some(vec![1, 2, 3]),
             ..Default::default()
