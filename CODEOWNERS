@@ -129,6 +129,7 @@
 
 # === backend-trtllm  (@ai-dynamo/dynamo-backend-trtllm-codeowners) ===
 /lib/sidecar/trtllm/                                                                                    @ai-dynamo/dynamo-backend-trtllm-codeowners
+/lib/backends/trtllm/                                                                                   @ai-dynamo/dynamo-backend-trtllm-codeowners
 /examples/backends/trtllm/                                                                              @ai-dynamo/dynamo-backend-trtllm-codeowners
 /components/src/dynamo/trtllm/                                                                          @ai-dynamo/dynamo-backend-trtllm-codeowners
 /components/src/dynamo/trtllm/tests/                                                                    @ai-dynamo/dynamo-backend-trtllm-codeowners
@@ -149,6 +150,7 @@
 
 # === backend-triton  (@ai-dynamo/dynamo-backend-triton-codeowners) ===
 /lib/sidecar/triton/                                                                                    @ai-dynamo/dynamo-backend-triton-codeowners
+/lib/backends/triton/                                                                                   @ai-dynamo/dynamo-backend-triton-codeowners
 /components/src/dynamo/triton/**                                                                        @ai-dynamo/dynamo-backend-triton-codeowners
 
 # === sidecar  (@ai-dynamo/dynamo-sidecar-codeowners) ===
@@ -381,6 +383,7 @@
 
 # === lpx  (@ai-dynamo/dynamo-lpx-codeowners) ===
 /lib/sidecar/lpx/                                                                                       @ai-dynamo/dynamo-lpx-codeowners
+/lib/backends/lpx/                                                                                      @ai-dynamo/dynamo-lpx-codeowners
 
 # === gms  (@ai-dynamo/dynamo-gms-codeowners) ===
 /lib/gpu_memory_service/                                                                                @ai-dynamo/dynamo-gms-codeowners
@@ -450,6 +453,7 @@
 /recipes/nemotron-3-nano-omni/                                                                          @ai-dynamo/dynamo-performance-codeowners
 /recipes/nemotron-3-super-fp8/                                                                          @ai-dynamo/dynamo-performance-codeowners
 /benchmarks/sin_load_generator/                                                                         @ai-dynamo/dynamo-performance-codeowners
+/benchmarks/request_trace/tests/                                                                        @ai-dynamo/dynamo-performance-codeowners
 /benchmarks/prefix_data_generator/                                                                      @ai-dynamo/dynamo-performance-codeowners
 /benchmarks/request_trace/README.md                                                                     @ai-dynamo/dynamo-performance-codeowners
 /components/src/dynamo/mocker/tests/                                                                    @ai-dynamo/dynamo-performance-codeowners
@@ -457,6 +461,7 @@
 /benchmarks/request_trace/__init__.py                                                                   @ai-dynamo/dynamo-performance-codeowners
 /benchmarks/mocker/bench_ais_concurrency.py                                                             @ai-dynamo/dynamo-performance-codeowners
 /benchmarks/request_trace/convert_to_perfetto.py                                                        @ai-dynamo/dynamo-performance-codeowners
+/benchmarks/request_trace/nsys_request_timeline.py                                                      @ai-dynamo/dynamo-performance-codeowners
 /benchmarks/request_trace/validate_convert_to_perfetto.py                                               @ai-dynamo/dynamo-performance-codeowners
 
 # === xpu  (@ai-dynamo/dynamo-xpu-codeowners) ===
@@ -605,6 +610,7 @@ requirements.txt                                                                
 /tests/deploy/                                                                                          @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-operator-codeowners
 /deploy/**/*lpx*                                                                                        @ai-dynamo/dynamo-operator-codeowners
 /lib/sidecar/lpx/                                                                                       @ai-dynamo/dynamo-lpx-codeowners @ai-dynamo/dynamo-sidecar-codeowners
+/lib/backends/lpx/                                                                                      @ai-dynamo/dynamo-lpx-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/sidecar/vllm/                                                                                      @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /benchmarks/router/                                                                                     @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-router-codeowners
 /lib/backends/vllm/                                                                                     @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-sidecar-codeowners
@@ -622,6 +628,8 @@ requirements.txt                                                                
 /deploy/helm/**/*lpx*                                                                                   @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-lpx-codeowners
 /dev/nats-server.conf                                                                                   @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-runtime-codeowners
 /lib/backends/sglang/                                                                                   @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-sidecar-codeowners
+/lib/backends/triton/                                                                                   @ai-dynamo/dynamo-backend-triton-codeowners @ai-dynamo/dynamo-sidecar-codeowners
+/lib/backends/trtllm/                                                                                   @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/bench/kv_router/                                                                                   @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-router-codeowners
 /lib/sidecar/testkit/                                                                                   @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /recipes/**/sglang/**                                                                                   @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-backend-sglang-codeowners

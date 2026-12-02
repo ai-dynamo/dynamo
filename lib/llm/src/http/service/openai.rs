@@ -5322,12 +5322,18 @@ async fn responses(
     }
     // Clients get public tool names and namespaces, not backend aliases;
     // request traces record them. Skip the map clone when traces are off.
-    if dynamo_telemetry::request_trace::policy().emit_request_end_records()
-        && let Some(tool_names) = response_params.tool_names.clone()
-    {
+    if dynamo_telemetry::request_trace::policy().emit_request_end_records() {
+        if let Some(tool_names) = response_params.tool_names.clone() {
+            request.insert(
+                dynamo_telemetry::request_trace::CLIENT_TOOL_NAMES_CONTEXT_KEY,
+                dynamo_telemetry::request_trace::ClientToolNames(std::sync::Arc::new(tool_names)),
+            );
+        }
+        // The output conversions derive each `call_id` from the call itself,
+        // so the trace derives the same one with the final params.
         request.insert(
-            dynamo_telemetry::request_trace::CLIENT_TOOL_NAMES_CONTEXT_KEY,
-            dynamo_telemetry::request_trace::ClientToolNames(std::sync::Arc::new(tool_names)),
+            dynamo_telemetry::request_trace::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY,
+            dynamo_telemetry::request_trace::responses_client_tool_call_ids(&response_params),
         );
     }
 
