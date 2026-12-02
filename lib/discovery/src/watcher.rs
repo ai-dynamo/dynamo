@@ -108,6 +108,24 @@ fn worker_set_key(
     .expect("serializing WorkerSet key strings cannot fail")
 }
 
+/// Unsupported backends need their own preprocessor and admitted routing targets.
+/// Missing metadata retains the legacy group, just like explicit support.
+fn worker_set_key_for_card(endpoint_id: &EndpointId, card: &ModelDeploymentCard) -> String {
+    use dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY;
+    let key = worker_set_key(endpoint_id, card.model_type, card.worker_type);
+    if card
+        .runtime_config
+        .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY)
+        .ok()
+        .flatten()
+        == Some(false)
+    {
+        format!("{key}:structural_tag_unsupported")
+    } else {
+        key
+    }
+}
+
 /// Refresh committed capability records without changing controller admission.
 fn update_member_capabilities(worker_set: &WorkerSet, members: &[DesiredInstance]) {
     worker_set.update_max_logprobs(members.iter().map(|member| &member.card));
@@ -1279,7 +1297,7 @@ impl ControllerHost for ModelWatcher {
         let endpoint_id = model_card_endpoint_id(&mcid);
         let group_key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key_for_card(&endpoint_id, &card),
         };
         let mdc_checksum = card.mdcsum().to_string();
         let projection_fingerprint = lora_projection_fingerprint(&card)?;
@@ -3192,6 +3210,64 @@ request_classifier:
     }
 
     #[tokio::test]
+    async fn normalization_separates_structural_tag_support_without_rejecting_workers() {
+        use dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY;
+        use dynamo_runtime::{Runtime, distributed::DistributedConfig};
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let watcher = ModelWatcher::new(
+            drt,
+            Arc::new(ModelManager::new()),
+            RouterConfig::default(),
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new()),
+        );
+        let mut desired = Vec::new();
+        for (id, supported) in [(1, None), (2, Some(true)), (3, Some(false))] {
+            let mut card = ModelDeploymentCard::with_name_only("mixed-guidance-model");
+            card.model_type = ModelType::Chat;
+            if let Some(supported) = supported {
+                card.runtime_config
+                    .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY, supported)
+                    .unwrap();
+            }
+            desired.push(
+                watcher
+                    .normalize(
+                        DiscoveryInstance::Model {
+                            namespace: "ns1".into(),
+                            component: "workers".into(),
+                            endpoint: "generate".into(),
+                            instance_id: id,
+                            card_json: serde_json::to_value(card).unwrap(),
+                            model_suffix: None,
+                        },
+                        &NamespaceFilter::Global,
+                    )
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(desired[0].group_key, desired[1].group_key);
+        assert_ne!(desired[0].group_key, desired[2].group_key);
+        // Support is a routing capability, not a new checksum rejection rule.
+        assert_eq!(desired[0].mdc_checksum, desired[1].mdc_checksum);
+        assert_eq!(desired[0].mdc_checksum, desired[2].mdc_checksum);
+        assert_eq!(
+            desired
+                .iter()
+                .map(|member| member.mcid.instance_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[tokio::test]
     async fn tokenizer_fallback_override_applies_to_discovered_card() {
         use dynamo_runtime::{Runtime, distributed::DistributedConfig};
 
@@ -3275,7 +3351,7 @@ request_classifier:
         let endpoint_id = model_card_endpoint_id(&mcid);
         let key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key_for_card(&endpoint_id, &card),
         };
         let desired = DesiredInstance {
             key: mcid.to_path(),
@@ -3373,7 +3449,7 @@ request_classifier:
             let endpoint_id = model_card_endpoint_id(&mcid);
             let key = GroupKey {
                 model_name: card.name().to_string(),
-                worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+                worker_set_key: worker_set_key_for_card(&endpoint_id, &card),
             };
             let desired = DesiredInstance {
                 key: mcid.to_path(),
@@ -3688,7 +3764,7 @@ request_classifier:
         let endpoint_id = model_card_endpoint_id(&mcid);
         let key = GroupKey {
             model_name: card.name().to_string(),
-            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+            worker_set_key: worker_set_key_for_card(&endpoint_id, &card),
         };
         let desired = DesiredInstance {
             key: mcid.to_path(),

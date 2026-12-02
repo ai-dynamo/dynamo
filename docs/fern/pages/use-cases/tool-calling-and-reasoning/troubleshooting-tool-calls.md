@@ -220,6 +220,27 @@ For MiniMax M3, explicit `guided_json`, `guided_regex`, `guided_choice`, or `gui
 
 Forced choices can install guided JSON or family-native structural tags. A mode requiring the V1 jail cannot silently fall back under explicit V2; unsupported combinations are rejected. See [Structural Tags](structural-tag.md) for builder availability and backend activation.
 
+## Inspect the Parser Registry
+
+Dynamo gets parser names, aliases, and capabilities from `dynamo-parsers-v2`. When that crate adds a family using capabilities Dynamo already supports, update the crate dependency and Cargo lockfiles, then rebuild Dynamo.
+
+The linked catalog describes the V2 route. `DYN_PARSER_VERSION=auto`, `1`, and `2` keep their existing selection rules; `1` uses the legacy registry where supported.
+
+Run `python -m dynamo.frontend --list-parsers` to see the families linked into your build. The command prints JSON and exits. Use a listed name with `--dyn-tool-call-parser` or `--dyn-reasoning-parser` on the worker. Deploy the same Dynamo build on the frontend and workers that serve the model.
+
+## Forced tool choice and structural-tag enforcement
+
+A parser can declare through its guidance that `required` or named choices need its structural tag. Built-in Muse Spark is one example. For such a choice the request fails with HTTP 400 before generation when:
+
+- The parser cannot build the tag: its builder fails, or returns no tag.
+- The worker reports that its backend does not enforce `structural_tag`. vLLM reports enforcement for the `auto` and `xgrammar` structured-output backends only. SGLang reports it for the default or `xgrammar` grammar backend, without `--skip-tokenizer-init`, only. TensorRT-LLM and the Rust sidecar workers report nothing, and a worker that reports nothing is treated as enforcing the tag.
+
+Workers that explicitly report no structural-tag support join a separate routing group. Workers that report support or omit the field keep the existing group. This prevents a forced choice from reaching an unsupported worker through a group configured by a supported worker.
+
+Optional tags, such as those for `tool_choice: auto`, still go to a backend that reports it does not enforce `structural_tag`, and that backend may reject the request. Builders return no tag when the request has no tools and no response schema.
+
+See [Structural Tags](structural-tag.md) for backend activation.
+
 ## Known limitations and follow-up
 
 When GPT-OSS uses its Harmony tool-call format with `--dyn-tool-call-parser gpt_oss` or `--dyn-tool-call-parser harmony` on the worker, the Chat Completions and Responses APIs return at most one tool call per response on the vLLM and SGLang backends if `tool_choice: "auto"` is set. This limit applies even when `parallel_tool_calls: true` is set.

@@ -683,6 +683,12 @@ For guidance on choosing thresholds, see [Request Rejection](../../kubernetes/fa
   Environment variable: `DYN_KV_CACHE_BLOCK_SIZE`
 </ParamField>
 
+<ParamField path="--list-parsers" type="boolean" default="false">
+  Print the statically linked parser registry as JSON and exit without starting the server.
+
+  CLI-only. There is no environment variable.
+</ParamField>
+
 ## Infrastructure
 
 <ParamField path="--discovery-backend" type="string" default="etcd">

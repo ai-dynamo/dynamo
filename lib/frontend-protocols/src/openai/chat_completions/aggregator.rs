@@ -186,6 +186,7 @@ struct DeltaChoice {
     /// The reason the completion was finished (if applicable).
     finish_reason: Option<dynamo_protocols::types::FinishReason>,
     model_eos: bool,
+    unified_parser_processed: bool,
     /// Optional log probabilities for the chat choice.
     logprobs: Option<dynamo_protocols::types::ChatChoiceLogprobs>,
     // Tool-call chunks accumulated in the order they arrived from the stream,
@@ -591,6 +592,7 @@ impl DeltaAggregator {
                                     role: choice_role,
                                     finish_reason: None,
                                     model_eos: false,
+                                    unified_parser_processed: false,
                                     logprobs: None,
                                     tool_call_chunks: BTreeMap::new(),
                                     parser_call_completion: HashMap::new(),
@@ -600,6 +602,8 @@ impl DeltaAggregator {
                                     refusal: None,
                                     content_parts: Vec::new(),
                                 });
+
+                        state_choice.unified_parser_processed |= delta.unified_parser_processed;
 
                         if state_choice.role.is_none() {
                             state_choice.role = choice_role;
@@ -781,7 +785,8 @@ impl DeltaAggregator {
         }
         if let Some(family) = selected_unified_family {
             for choice in aggregator.choices.values_mut() {
-                if choice.text.is_empty()
+                if choice.unified_parser_processed
+                    || choice.text.is_empty()
                     || choice
                         .tool_calls
                         .as_ref()
@@ -845,11 +850,12 @@ impl DeltaAggregator {
                         }
                     }
                     Err(error)
-                        if family == dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY =>
+                        if super::unified_parser::registration(family)
+                            .is_some_and(|entry| entry.descriptor.errors_are_fatal) =>
                     {
                         return Err(DynamoError::builder()
                             .class(dynamo_runtime::error::ErrorClass::Internal)
-                            .diagnostic(format!("Invalid Beam tool output: {error}"))
+                            .diagnostic(format!("Invalid {family} tool output: {error}"))
                             .build());
                     }
                     Err(error) => {
@@ -1451,6 +1457,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            unified_parser_processed: false,
             model_eos: Vec::new(),
         };
 
@@ -1503,6 +1510,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            unified_parser_processed: false,
             model_eos: Vec::new(),
         };
         Annotated {
@@ -1628,6 +1636,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            unified_parser_processed: false,
             model_eos: Vec::new(),
         };
         let annotated = Annotated {
@@ -1690,6 +1699,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            unified_parser_processed: false,
             model_eos: Vec::new(),
         };
         Annotated {
@@ -2350,6 +2360,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            unified_parser_processed: false,
             model_eos: Vec::new(),
         };
 
@@ -2610,6 +2621,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn aggregation_does_not_reparse_unified_stream_text() {
+        let text = "<think>This is literal assistant text.</think>";
+        let mut delta = create_reasoning_delta(0, text, "Prompt-derived reasoning.");
+        delta.data.as_mut().unwrap().unified_parser_processed = true;
+        let result = NvCreateChatCompletionResponse::from_annotated_stream(
+            stream::iter([delta]),
+            ParsingOptions::new(Some("qwen3_coder".into()), Some("qwen3".into())),
+        )
+        .await
+        .unwrap();
+        let message = &result.inner.choices[0].message;
+        assert_eq!(
+            message.content,
+            Some(ChatCompletionMessageContent::Text(text.into()))
+        );
+        assert_eq!(
+            message.reasoning_content.as_deref(),
+            Some("Prompt-derived reasoning.")
+        );
     }
 
     #[tokio::test]
@@ -4293,6 +4326,7 @@ mod tests {
             tool_call_chunks: BTreeMap::new(),
             parser_call_completion: HashMap::new(),
             model_eos: false,
+            unified_parser_processed: false,
             parser_confirmed_call_ids: HashSet::new(),
             tool_calls: None,
             reasoning_content: Some("Analyzing the question.".to_string()),

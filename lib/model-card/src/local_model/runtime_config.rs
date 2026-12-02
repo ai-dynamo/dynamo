@@ -84,6 +84,13 @@ pub const TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY: &str =
 pub const TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY: &str =
     "tool_call_structural_tag_reasoning_gate";
 
+/// Runtime-data key indicating whether the backend enforces a `structural_tag`
+/// guided-decoding constraint. An explicit `false` makes the frontend reject a
+/// forced tool choice whose parser requires its native tag, before generation.
+/// Absence means `true`, so workers that predate the key keep working.
+pub const TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY: &str =
+    "tool_call_structural_tag_supported";
+
 /// Runtime-data key indicating that the backend compiles a lark
 /// `guided_decoding.grammar` with llguidance, so `<[id]>` special tokens and
 /// `%json` schemas are valid. Absence means `false`.
@@ -573,10 +580,11 @@ impl ModelRuntimeConfig {
 
     /// Whether the configured grammar can replay distinct Responses phases.
     pub fn preserves_response_message_phases(&self) -> bool {
-        crate::parser_family::configured_family(
+        crate::parser_family::configured_registration(
             self.tool_call_parser.as_deref(),
             self.reasoning_parser.as_deref(),
-        ) == Some("muse_spark")
+        )
+        .is_some_and(|entry| entry.descriptor.preserve_message_phases)
     }
 
     /// Normalize older wire fields into the current policy and project it back for older readers

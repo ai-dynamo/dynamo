@@ -383,6 +383,10 @@ pub struct ToolCallCompletion {
 pub struct NvCreateChatCompletionStreamResponse {
     #[serde(skip)]
     pub message_boundary: Option<MessageBoundary>,
+    /// The unified stream parser has already interpreted this response.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub unified_parser_processed: bool,
     #[serde(flatten)]
     pub inner: dynamo_protocols::types::CreateChatCompletionStreamResponse,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_model_card::parser_family::unified_family_names;
+use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::{
+    parser_registry_json, unified_family_names,
+};
 use dynamo_parsers::reasoning::get_available_reasoning_parsers;
 use dynamo_parsers::tool_calling::parsers::get_available_tool_parsers;
 use dynamo_preprocessor::structural_tag_parser_names;
@@ -36,8 +38,16 @@ pub fn get_structural_tag_parser_names() -> Vec<&'static str> {
     structural_tag_parser_names()
 }
 
+/// The effective linked parser registry as a JSON string.
+#[pyfunction]
+pub fn get_parser_registry_json() -> PyResult<String> {
+    parser_registry_json()
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
 /// Add parsers module functions to the Python module
 pub fn add_to_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(get_parser_registry_json, m)?)?;
     m.add_function(wrap_pyfunction!(get_tool_parser_names, m)?)?;
     m.add_function(wrap_pyfunction!(get_reasoning_parser_names, m)?)?;
     m.add_function(wrap_pyfunction!(get_structural_tag_parser_names, m)?)?;

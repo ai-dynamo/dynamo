@@ -6,6 +6,7 @@
 //! that pairs the two selectors into one family. The parsers themselves live in
 //! `dynamo-parsers-v2`; routing a request to one stays with the protocol layer.
 
+use dynamo_parsers_v2::{UnifiedParserRegistration, resolve_unified_parser_pair_in};
 use std::sync::LazyLock;
 
 /// The `dynamo-parsers-v2` unified family that serves Qwen3.
@@ -31,69 +32,65 @@ pub const MUSE_SPARK_UNIFIED_FAMILY: &str = "muse_spark";
 /// with `--dyn-reasoning-parser nemotron_v3`.
 pub const NEMOTRON_V3_UNIFIED_FAMILY: &str = "nemotron_v3";
 /// The `dynamo-parsers-v2` unified family for Mistral v11+ (`[TOOL_CALLS]NAME[ARGS]{json}`).
-/// The `mistral` parser name maps to it through [`DYNAMO_FAMILY_ALIASES`], and the unified
+/// The registry maps the `mistral` parser name to it, and the unified
 /// parser rejects pre-v11 tokenizers at model setup.
 pub const MISTRAL_UNIFIED_FAMILY: &str = "mistral_4";
 
-/// A family that borrows another family's tool grammar names the owner through its
-/// reasoning half: `qwen3_coder` + `nemotron_v3` is Nemotron, not Qwen3, because the
-/// forced-reasoning default lives in the reasoning parser and the XML grammar is shared.
-fn shared_grammar_family(tool_family: &str, reasoning_family: &str) -> Option<&'static str> {
-    match (tool_family, reasoning_family) {
-        (QWEN3_UNIFIED_FAMILY, NEMOTRON_V3_UNIFIED_FAMILY) => Some(NEMOTRON_V3_UNIFIED_FAMILY),
-        _ => None,
-    }
-}
-
-const DYNAMO_FAMILY_ALIASES: &[(&str, &str)] = &[
-    ("deepseek-v4", DEEPSEEK_V4_UNIFIED_FAMILY),
-    ("deepseekv4", DEEPSEEK_V4_UNIFIED_FAMILY),
-    ("muse", MUSE_UNIFIED_FAMILY),
-    ("gemma-4", GEMMA4_UNIFIED_FAMILY),
-    ("glm45", GLM47_UNIFIED_FAMILY),
-    ("kimi_k25", KIMI_K2_UNIFIED_FAMILY),
-    ("mistral", MISTRAL_UNIFIED_FAMILY),
-];
+/// Read the statically linked catalog once after any startup registrations.
+pub static PARSER_REGISTRY: LazyLock<Vec<UnifiedParserRegistration>> =
+    LazyLock::new(dynamo_parsers_v2::unified_parser_registrations);
 
 /// Canonical family names and aliases share one route for registration, stream, and batch.
 pub fn canonical_family(parser: &str) -> Option<&'static str> {
-    let parser = DYNAMO_FAMILY_ALIASES
-        .iter()
-        .find_map(|(alias, family)| (*alias == parser).then_some(*family))
-        .unwrap_or(parser);
-    dynamo_parsers_v2::canonical_unified_family(parser)
+    registration(parser).map(|entry| entry.descriptor.family.as_str())
 }
 
+pub fn registration(selector: &str) -> Option<&'static UnifiedParserRegistration> {
+    PARSER_REGISTRY
+        .iter()
+        .find(|entry| entry.descriptor.accepts(selector))
+        .or_else(|| resolve_unified_parser_pair_in(&PARSER_REGISTRY, Some(selector), None))
+}
+
+/// Selectable names include the aliases and legacy selectors declared by each family.
 pub static FAMILY_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    let mut names = dynamo_parsers_v2::REGISTERED_UNIFIED_FAMILIES.to_vec();
-    names.extend(DYNAMO_FAMILY_ALIASES.iter().map(|(alias, _)| *alias));
+    let mut names: Vec<_> = PARSER_REGISTRY
+        .iter()
+        .flat_map(|entry| {
+            let descriptor = &entry.descriptor;
+            std::iter::once(&descriptor.family)
+                .chain(&descriptor.aliases)
+                .chain(&descriptor.legacy_configuration_selectors)
+                .map(String::as_str)
+        })
+        .collect();
     names.sort_unstable();
     names.dedup();
     names
 });
 
-/// A configured half may select a unified family, but two configured halves must agree.
+pub fn family_names() -> &'static [&'static str] {
+    &FAMILY_NAMES
+}
+
 pub fn configured_family(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
 ) -> Option<&'static str> {
-    match (tool_call_parser, reasoning_parser) {
-        (Some(tool), Some(reasoning)) => {
-            let tool_family = canonical_family(tool)?;
-            let reasoning_family = canonical_family(reasoning)?;
-            if tool_family == reasoning_family {
-                return Some(tool_family);
-            }
-            shared_grammar_family(tool_family, reasoning_family)
-        }
-        (Some(parser), None) | (None, Some(parser)) => canonical_family(parser),
-        (None, None) => None,
-    }
+    configured_registration(tool_call_parser, reasoning_parser)
+        .map(|entry| entry.descriptor.family.as_str())
 }
 
-/// Every selectable unified family name, aliases included.
+pub fn configured_registration(
+    tool_call_parser: Option<&str>,
+    reasoning_parser: Option<&str>,
+) -> Option<&'static UnifiedParserRegistration> {
+    resolve_unified_parser_pair_in(&PARSER_REGISTRY, tool_call_parser, reasoning_parser)
+}
+
+/// Every selectable linked family and alias.
 pub fn unified_family_names() -> &'static [&'static str] {
-    &FAMILY_NAMES
+    family_names()
 }
 
 #[cfg(test)]

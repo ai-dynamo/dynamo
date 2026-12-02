@@ -191,7 +191,7 @@ mod tests {
         ) {
             return;
         }
-        for selector in dynamo_model_card::parser_family::FAMILY_NAMES.iter() {
+        for selector in dynamo_model_card::parser_family::family_names().iter() {
             let family = dynamo_model_card::parser_family::canonical_family(selector).unwrap();
             for (tool, reasoning) in [
                 (Some(*selector), None),

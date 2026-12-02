@@ -13,7 +13,6 @@ use crate::structural_tag::{
 use crate::{OpenAIPreprocessor, PromptReasoningPrefill};
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
-#[cfg(test)]
 use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
 use dynamo_frontend_protocols::openai::common_ext::CommonExtProvider;
 use dynamo_frontend_protocols::openai::tools::{
@@ -168,7 +167,13 @@ impl OpenAIPreprocessor {
         // `N.0`) or the answer — so forced choices are enforced and the response keeps
         // its reasoning. Dynamo only decides when it applies (`beam_turn_grammar_constraint`)
         // and from which channel the rendered prompt leaves open.
-        let beam_constraint = if self.is_beam() {
+        let turn_builder = unified_parser::configured_registration(
+            self.tool_call_parser.as_deref(),
+            self.runtime_config.reasoning_parser.as_deref(),
+        )
+        .filter(|entry| entry.descriptor.guidance.whole_turn)
+        .and_then(|entry| entry.descriptor.structural_tag_builder);
+        let beam_constraint = if turn_builder.is_some() {
             beam_turn_grammar_constraint(request)
         } else {
             GuidedToolConstraint::None
@@ -210,7 +215,9 @@ impl OpenAIPreprocessor {
         // the first token that loses the reasoning and the channel structure.
         if !is_forced_tool_choice && beam_constraint.frames_structured_answer() {
             if let Some(schema) = request.get_guided_json()
-                && let Some(structural_tag) = beam_turn_structural_tag(
+                && let Some(builder) = turn_builder
+                && let Some(structural_tag) = whole_turn_structural_tag(
+                    builder,
                     tools,
                     &parser_tool_choice,
                     request.inner.parallel_tool_calls,
@@ -245,13 +252,16 @@ impl OpenAIPreprocessor {
             beam_constraint,
             GuidedToolConstraint::BeamTurnGrammar { .. }
         ) {
-            if let Some(structural_tag) = beam_turn_structural_tag(
-                tools,
-                &parser_tool_choice,
-                request.inner.parallel_tool_calls,
-                prompt_prefill.beam_channel,
-                None,
-            ) {
+            if let Some(builder) = turn_builder
+                && let Some(structural_tag) = whole_turn_structural_tag(
+                    builder,
+                    tools,
+                    &parser_tool_choice,
+                    request.inner.parallel_tool_calls,
+                    prompt_prefill.beam_channel,
+                    None,
+                )
+            {
                 install_structural_tag(common_request, structural_tag);
                 return Ok(beam_constraint);
             }
@@ -460,10 +470,13 @@ pub(crate) fn uses_standalone_structured_output_tag(
     reasoning_boundary: ResolvedReasoningBoundary,
     structural_tag_enabled: bool,
 ) -> bool {
+    // The parser's native envelope frames JSON even when tool calls are disabled.
+    if unified_parser::registration(parser_name)
+        .is_some_and(|entry| entry.descriptor.guidance.frames_structured_output)
+    {
+        return true;
+    }
     match parser_name {
-        // GPT-OSS's engine reasoner does not defer a bare JSON grammar.
-        // The Harmony envelope owns reasoning even without tool-call tags.
-        "gpt_oss" => true,
         // Kimi K3 opens `<|open|>think<|sep|>` in the prompt when thinking is
         // enabled. On backends that compile structural tags without an engine-side
         // reasoning gate (such as TRT-LLM with xgrammar), a bare JSON grammar forces
@@ -729,7 +742,30 @@ fn beam_turn_grammar_enabled() -> bool {
 /// `answer_schema`, holding the answer in the final channel to that JSON schema. `None`
 /// where the grammar derives nothing (see
 /// `dynamo_parsers_v2::structural_tag::builders::beam`).
+#[cfg(test)]
 fn beam_turn_structural_tag(
+    tools: &[ChatCompletionTool],
+    tool_choice: &ToolChoice,
+    parallel_tool_calls: Option<bool>,
+    prompt_channel: Option<dynamo_parsers_v2::UnifiedParserStartingState>,
+    answer_schema: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let builder =
+        unified_parser::registration(dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY)?
+            .descriptor
+            .structural_tag_builder?;
+    whole_turn_structural_tag(
+        builder,
+        tools,
+        tool_choice,
+        parallel_tool_calls,
+        prompt_channel,
+        answer_schema,
+    )
+}
+
+fn whole_turn_structural_tag(
+    builder: &dynamo_parsers_v2::structural_tag::StructuralTagBuilder,
     tools: &[ChatCompletionTool],
     tool_choice: &ToolChoice,
     parallel_tool_calls: Option<bool>,
@@ -740,9 +776,6 @@ fn beam_turn_structural_tag(
     use dynamo_parsers_v2::structural_tag::{
         PromptChannel, StructuralTagContext, StructuralTagSchemaMode, StructuralTagToolChoice,
     };
-    let builder = dynamo_parsers_v2::structural_tag_builder_for_family(
-        dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY,
-    )?;
     let v2_tools: Vec<dynamo_parsers_v2::Tool> = tools
         .iter()
         .map(|tool| dynamo_parsers_v2::Tool {
@@ -777,7 +810,7 @@ fn beam_turn_structural_tag(
     match builder.build_turn(&context, channel) {
         Ok(tag) => tag,
         Err(error) => {
-            tracing::warn!(%error, "Beam turn grammar failed to build; leaving the turn unconstrained");
+            tracing::warn!(%error, "Whole-turn grammar failed to build; leaving the turn unconstrained");
             None
         }
     }
@@ -995,7 +1028,9 @@ fn forced_choice_keeps_native_format(
     requires_native_tool_call_format(tool_call_parser, tool_choice)
         || requires_native_tool_call_format(reasoning_parser, tool_choice)
         || (matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_))
-            && unified_family == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY))
+            && unified_family
+                .and_then(unified_parser::registration)
+                .is_some_and(|entry| entry.descriptor.guidance.mistral_lark))
 }
 
 /// Whether either configured parser selects the Muse Spark native grammar.
@@ -1003,8 +1038,11 @@ pub(super) fn uses_muse_spark_parser(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
 ) -> bool {
-    dynamo_model_card::parser_family::configured_family(tool_call_parser, reasoning_parser)
-        == Some("muse_spark")
+    dynamo_frontend_protocols::openai::chat_completions::unified_parser::configured_registration(
+        tool_call_parser,
+        reasoning_parser,
+    )
+    .is_some_and(|entry| entry.descriptor.preserve_message_phases)
 }
 
 /// Map a forced `tool_choice` onto the guided-JSON parser constraint for its grammar.
@@ -1103,6 +1141,26 @@ mod tests {
         ) {
             return;
         }
+        fn factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("gpt_oss", tools)
+        }
+        for (family, alias, frames_structured_output) in [
+            ("framed_response_fixture", "framed_response_alias", true),
+            ("plain_response_fixture", "plain_response_alias", false),
+        ] {
+            let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("gpt_oss")
+                .unwrap()
+                .descriptor;
+            descriptor.family = family.into();
+            descriptor.aliases = vec![alias.into()];
+            descriptor.deprecated_aliases.clear();
+            descriptor.legacy_configuration_selectors.clear();
+            descriptor.guidance.frames_structured_output = frames_structured_output;
+            dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory)
+                .unwrap();
+        }
         for format in [
             json!({"type":"json_object"}),
             json!({"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]}}}),
@@ -1112,6 +1170,10 @@ mod tests {
                 ("harmony", StructuralTagMode::On, "auto"),
                 ("gpt_oss", StructuralTagMode::Off, "none"),
                 ("qwen3", StructuralTagMode::On, "auto"),
+                ("framed_response_fixture", StructuralTagMode::Off, "none"),
+                ("framed_response_alias", StructuralTagMode::Off, "none"),
+                ("plain_response_fixture", StructuralTagMode::Off, "none"),
+                ("plain_response_alias", StructuralTagMode::Off, "none"),
             ] {
                 let preprocessor = preprocessor(parser, mode);
                 let request = request(json!({"response_format":format,"tool_choice":choice}));
@@ -1129,7 +1191,10 @@ mod tests {
                     .apply_tool_choice_guided_decoding(&request, &mut common, false)
                     .unwrap();
                 let guided = common.sampling_options.guided_decoding.unwrap();
-                if parser == "qwen3" {
+                if matches!(
+                    parser,
+                    "qwen3" | "plain_response_fixture" | "plain_response_alias"
+                ) {
                     assert_eq!(constraint, GuidedToolConstraint::None);
                     assert_eq!(guided.json, Some(schema));
                     assert!(guided.structural_tag.is_none());
