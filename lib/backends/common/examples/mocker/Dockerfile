@@ -7,7 +7,7 @@
 #
 # Build context MUST be the dynamo workspace root so Cargo can resolve all
 # workspace crates — see docker-compose.yml in this directory, which sets
-# `context: ../../../..` for this purpose.
+# `context: ../../../../..` for this purpose.
 
 FROM rust:1-slim-bookworm AS builder
 
