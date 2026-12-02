@@ -1907,8 +1907,8 @@ async fn test_model_ready_endpoint() {
 /// *any* registered model, displayable or not.
 #[tokio::test]
 async fn test_model_ready_endpoint_non_displayable_shadow() {
-    use dynamo_llm::discovery::WorkerSet;
-    use dynamo_llm::worker_type::WorkerType;
+    use dynamo_discovery::WorkerSet;
+    use dynamo_router_protocol::worker_type::WorkerType;
 
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
@@ -4590,7 +4590,7 @@ impl ImageOmissionService {
 
 #[test]
 fn test_chat_engine_tuple_apis_stay_public() {
-    let manager = dynamo_llm::discovery::ModelManager::new();
+    let manager = dynamo_discovery::ModelManager::new();
     let card = ModelDeploymentCard::with_name_only("model");
     let checksum = card.mdcsum().to_string();
     manager

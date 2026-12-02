@@ -603,7 +603,7 @@ async fn inline_system_after_tool_is_merged_before_native_rendering() {
             let dir = mistral_model::model_dir(with_hf_config, "v15", &["low", "medium", "high"]);
             let card = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap();
             let dynamo_renderer::PromptFormatter::OAI(formatter) =
-                dynamo_llm::preprocessor::prompt::prompt_formatter_from_mdc(&card).unwrap();
+                dynamo_preprocessor::prompt::prompt_formatter_from_mdc(&card).unwrap();
             let script = load_agent_fixture("text.sse").await.unwrap();
             let svc = HarnessService::start_with_engine_and_card(
                 Arc::new(ScriptedChatEngine::new([Ok(script)])), card,

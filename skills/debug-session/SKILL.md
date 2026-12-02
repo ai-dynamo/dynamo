@@ -143,7 +143,7 @@ curl http://localhost:8000/v1/chat/completions \
 ### Dynamo Infrastructure Debugging
 
 **KV cache and routing issues:**
-- Check KV event handling in `lib/llm/src/kv_router/publisher/`
+- Check KV event handling in `lib/backend-common/src/kv_publisher/`
 - Inspect routing decisions in the KV-aware router
 
 **ZMQ / networking issues:**
