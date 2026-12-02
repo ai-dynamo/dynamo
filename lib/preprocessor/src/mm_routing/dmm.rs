@@ -8,6 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use dynamo_multimodal::models::glm5_next::Glm5NextProcessor;
 use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
+use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
 use dynamo_multimodal::models::qwen_vl::QwenVlProcessor;
 use dynamo_multimodal::processor::{MediaMetadata, MmFamilyProcessor};
 use dynamo_multimodal::registry::{ProcessorSpec, spec_from_model_dir};
@@ -23,19 +24,23 @@ const QWEN_VL_MODEL_TYPES: &[&str] = &[
     "qwen3_vl_moe",
     "qwen3_5",
     "qwen3_5_moe",
+    "qwen3_omni_moe",
 ];
 const KIMI_K3_MODEL_TYPES: &[&str] = &["kimi_k3", "kimi_k31"];
+const KIMI_K25_MODEL_TYPE: &str = "kimi_k25";
 const GLM5_NEXT_MODEL_TYPE: &str = "glm5_next";
 
 pub(super) fn supports_model_type(model_type: &str) -> bool {
     QWEN_VL_MODEL_TYPES.contains(&model_type)
         || KIMI_K3_MODEL_TYPES.contains(&model_type)
+        || model_type == KIMI_K25_MODEL_TYPE
         || model_type == GLM5_NEXT_MODEL_TYPE
 }
 
 enum Planner {
     QwenVl(Box<QwenVlProcessor>),
     KimiK3(Box<KimiK3Processor>),
+    KimiK25(Box<KimiK25Processor>),
     Glm5Next(Box<Glm5NextProcessor>),
 }
 
@@ -63,6 +68,14 @@ impl DmmImageRoutingBackend {
                 let id = spec.image_token_id;
                 (
                     Planner::KimiK3(Box::new(KimiK3Processor::new(spec)?)),
+                    id,
+                    None,
+                )
+            }
+            ProcessorSpec::KimiK25(spec) => {
+                let id = spec.image_token_id;
+                (
+                    Planner::KimiK25(Box::new(KimiK25Processor::new(spec)?)),
                     id,
                     None,
                 )
@@ -99,6 +112,7 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
             // The routing layout encodes the size header itself, so the count is
             // the plan's pad run.
             Planner::KimiK3(processor) => processor.plan(width, height)?.num_tokens,
+            Planner::KimiK25(processor) => processor.num_media_tokens(&image)?,
             Planner::Glm5Next(processor) => processor.num_media_tokens(&image)?,
         })
     }
@@ -122,7 +136,9 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
             Planner::KimiK3(_) => ImagePromptKind::KimiK3,
             // The template already supplies any begin/end delimiters; the
             // planner expands only the image placeholder.
-            Planner::QwenVl(_) | Planner::Glm5Next(_) => ImagePromptKind::RepeatedPad,
+            Planner::QwenVl(_) | Planner::KimiK25(_) | Planner::Glm5Next(_) => {
+                ImagePromptKind::RepeatedPad
+            }
         })
     }
 
@@ -337,6 +353,148 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// The shipped `preprocessor_config.json` of moonshotai/Kimi-K2.5, which
+    /// Kimi-K2.6 ships unchanged.
+    fn kimi_k25_model_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_json(
+            dir.path(),
+            "config.json",
+            &serde_json::json!({"model_type": "kimi_k25", "media_placeholder_token_id": 163605}),
+        );
+        write_json(
+            dir.path(),
+            "preprocessor_config.json",
+            &serde_json::json!({
+                "auto_map": {
+                    "AutoProcessor": "kimi_k25_processor.KimiK25Processor",
+                    "AutoImageProcessor": "kimi_k25_vision_processing.KimiK25VisionProcessor"
+                },
+                "media_proc_cfg": {
+                    "in_patch_limit": 16384,
+                    "patch_size": 14,
+                    "image_mean": [0.5, 0.5, 0.5],
+                    "image_std": [0.5, 0.5, 0.5],
+                    "merge_kernel_size": 2,
+                    "fixed_output_tokens": null,
+                    "patch_limit_on_one_side": 512,
+                    "in_patch_limit_each_frame": 4096,
+                    "in_patch_limit_video": null,
+                    "sample_fps": 2.0,
+                    "max_num_frames_each_video": null,
+                    "temporal_merge_kernel_size": 4,
+                    "timestamp_mode": "hh:mm:ss.fff",
+                    "config_type": "media_proc.processors.moonvit.MoonViTMediaProcessorConfig"
+                }
+            }),
+        );
+        dir
+    }
+
+    #[test]
+    fn kimi_k25_counts_the_pad_run_like_the_checkpoint() {
+        // The checkpoint's own navit_resize_image (moonshotai/Kimi-K2.5 94b44e57
+        // and Kimi-K2.6 7eb5002f give the same counts).
+        let dir = kimi_k25_model_dir();
+        let processor = counter("kimi_k25", dir.path());
+        for ((w, h), expected) in [
+            ((1, 1), 1),
+            ((13, 15), 1),
+            ((333, 447), 192),
+            ((448, 448), 256),
+            ((1920, 1080), 2691),
+            ((1, 255), 10),
+            ((16384, 1), 256),
+            ((4097, 8193), 4186),
+            ((32768, 32768), 4096),
+        ] {
+            assert_eq!(processor.count_tokens(w, h).unwrap(), expected, "{w}x{h}");
+        }
+        // The template writes the media markers around one pad.
+        assert_eq!(
+            processor.routing_prompt_kind(),
+            Some(ImagePromptKind::RepeatedPad)
+        );
+        assert_eq!(
+            resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
+            Some(163605)
+        );
+    }
+
+    /// Trimmed from Qwen/Qwen3-Omni-30B-A3B-Instruct: the token ids sit in
+    /// `thinker_config`, and the preprocessor file, as shipped, also holds the
+    /// audio feature extractor's knobs.
+    fn qwen3_omni_model_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_json(
+            dir.path(),
+            "config.json",
+            &serde_json::json!({
+                "model_type": "qwen3_omni_moe",
+                "thinker_config": {
+                    "model_type": "qwen3_omni_moe_thinker",
+                    "image_token_id": 151655,
+                    "video_token_id": 151656,
+                    "audio_token_id": 151675
+                }
+            }),
+        );
+        write_json(
+            dir.path(),
+            "preprocessor_config.json",
+            &serde_json::json!({
+                "dither": 0.0,
+                "feature_extractor_type": "WhisperFeatureExtractor",
+                "feature_size": 128,
+                "hop_length": 160,
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_processor_type": "Qwen2VLImageProcessor",
+                "image_std": [0.5, 0.5, 0.5],
+                "max_pixels": 12845056,
+                "merge_size": 2,
+                "min_pixels": 3136,
+                "n_fft": 400,
+                "n_samples": 4800000,
+                "nb_max_frames": 30000,
+                "padding_side": "right",
+                "padding_value": 0.0,
+                "patch_size": 16,
+                "processor_class": "Qwen3OmniMoeProcessor",
+                "return_attention_mask": true,
+                "sampling_rate": 16000,
+                "temporal_patch_size": 2
+            }),
+        );
+        dir
+    }
+
+    #[test]
+    fn qwen3_omni_counts_like_transformers_with_the_thinker_token() {
+        // transformers 5.22.2 on Qwen/Qwen3-Omni-30B-A3B-Instruct 26291f79.
+        let dir = qwen3_omni_model_dir();
+        let processor = counter("qwen3_omni_moe", dir.path());
+        for ((w, h), expected) in [
+            ((1, 1), 4),
+            ((448, 448), 196),
+            ((1920, 1080), 2040),
+            ((15, 2048), 21),
+            ((16, 2048), 20),
+            ((4097, 8193), 12482),
+        ] {
+            assert_eq!(processor.count_tokens(w, h).unwrap(), expected, "{w}x{h}");
+        }
+        // transformers refuses an aspect ratio over 200.
+        assert!(processor.count_tokens(1, 255).is_err());
+        assert_eq!(
+            processor.routing_prompt_kind(),
+            Some(ImagePromptKind::RepeatedPad)
+        );
+        assert_eq!(
+            resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
+            Some(151655)
+        );
     }
 
     #[test]

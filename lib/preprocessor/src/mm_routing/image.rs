@@ -102,8 +102,9 @@ impl ImageRoutingProcessor {
     /// Returns `Err` when the processor configuration is missing or invalid,
     /// or neither `dynamo-multimodal` nor the Nemotron adapter handles
     /// `model_type`. Every processor needs `config.json` plus
-    /// `preprocessor_config.json`; `glm5_next` and Kimi-K3 also accept the
-    /// nested `processor_config.json` when that file is absent. Callers
+    /// `preprocessor_config.json`; `glm5_next`, the Kimi families and
+    /// Qwen3-Omni also accept the nested `processor_config.json` when that file
+    /// is absent, and Qwen3-Omni reads the nested file first. Callers
     /// should treat the error as "MM-aware routing disabled for this model"
     /// rather than failing the request: the preprocessor logs a warning and
     /// routes by text prefix only.

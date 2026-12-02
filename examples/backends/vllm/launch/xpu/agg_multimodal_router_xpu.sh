@@ -8,8 +8,8 @@
 #   HTTP client
 #     -> Rust frontend
 #          - resolves the image-placeholder token id from the model's
-#            dynamo-multimodal planner (Qwen-VL, Kimi-K3, GLM-5.3-Flash) or
-#            the Nemotron adapter
+#            dynamo-multimodal planner (Qwen-VL, Qwen3-Omni, Kimi-K2.5,
+#            Kimi-K3, GLM-5.3-Flash) or the Nemotron adapter
 #          - per-image token-count math (header-only fetch for W,H)
 #          - expands placeholder -> N copies in routing_token_ids
 #          - hashes URL (xxh3) -> u64 -> 64-char hex -> extra_args["mm_hashes"]
