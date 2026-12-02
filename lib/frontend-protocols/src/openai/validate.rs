@@ -479,6 +479,23 @@ pub fn validate_stop(stop: &Option<dynamo_protocols::types::Stop>) -> Result<(),
     Ok(())
 }
 
+/// Validates the stop token IDs from `stop` and `stop_token_ids` taken together, so a
+/// request whose lists are each within the limit is still rejected when their sum is not.
+pub fn validate_merged_stop_token_ids(
+    token_ids: Option<&[crate::types::TokenIdType]>,
+) -> Result<(), anyhow::Error> {
+    if let Some(token_ids) = token_ids
+        && token_ids.len() > MAX_STOP_SEQUENCES
+    {
+        return Err(crate::worker::invalid_argument_error(format!(
+            "Maximum of {} stop token IDs allowed, got {}",
+            MAX_STOP_SEQUENCES,
+            token_ids.len()
+        )));
+    }
+    Ok(())
+}
+
 //
 // Chat Completion Specific
 //

@@ -865,6 +865,7 @@ impl NvCreateChatCompletionRequest {
         // none for seed
         validate::validate_service_tier(&self.inner.service_tier)?;
         validate::validate_stop(&self.inner.stop)?;
+        validate::validate_merged_stop_token_ids(self.get_stop_token_ids().as_deref())?;
         // none for stream
         // none for stream_options
         validate::validate_temperature(self.inner.temperature)?;
@@ -1251,7 +1252,6 @@ mod tests {
             "stop_token_ids must be accepted via PASSTHROUGH_EXTRA_FIELDS"
         );
 
-        // Both forms together: explicit `stop_token_ids` first, then integer `stop` IDs.
         let merged_stop_token_ids = json!({
             "model": "test-model",
             "messages": [{"role": "user", "content": "Hello"}],
@@ -1276,6 +1276,12 @@ mod tests {
         });
         let request: NvCreateChatCompletionRequest =
             serde_json::from_value(combined_over_limit).expect("Failed to deserialize request");
+        let err = ValidateRequest::validate(&request)
+            .expect_err("combined stop token IDs over the limit");
+        assert!(
+            err.to_string()
+                .contains("Maximum of 32 stop token IDs allowed, got 40")
+        );
         let err = request
             .extract_stop_conditions()
             .expect_err("combined stop token IDs over the limit");

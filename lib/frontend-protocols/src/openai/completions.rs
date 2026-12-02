@@ -650,6 +650,7 @@ impl NvCreateCompletionRequest {
         validate::validate_max_logprobs("Logprobs", self.inner.logprobs, max_logprobs)?;
         // none for echo
         validate::validate_stop(&self.inner.stop)?;
+        validate::validate_merged_stop_token_ids(self.get_stop_token_ids().as_deref())?;
         validate::validate_presence_penalty(self.inner.presence_penalty)?;
         validate::validate_frequency_penalty(self.inner.frequency_penalty)?;
         validate::validate_best_of(self.inner.best_of, self.inner.n)?;
@@ -1102,7 +1103,6 @@ mod tests {
             .expect("extract stop conditions");
         assert_eq!(stop_conditions.stop_token_ids, Some(vec![576]));
 
-        // Both forms together: explicit `stop_token_ids` first, then integer `stop` IDs.
         let merged_stop_token_ids = json!({
             "model": "test-model",
             "prompt": [1, 2, 3],
@@ -1117,6 +1117,22 @@ mod tests {
             .extract_stop_conditions()
             .expect("extract stop conditions");
         assert_eq!(stop_conditions.stop_token_ids, Some(vec![7, 576]));
+
+        // Each list is within the limit, but the combined list is not.
+        let combined_over_limit = json!({
+            "model": "test-model",
+            "prompt": [1, 2, 3],
+            "stop": (0..20).collect::<Vec<u32>>(),
+            "stop_token_ids": (100..120).collect::<Vec<u32>>()
+        });
+        let request: NvCreateCompletionRequest =
+            serde_json::from_value(combined_over_limit).expect("Failed to deserialize request");
+        let err = ValidateRequest::validate(&request)
+            .expect_err("combined stop token IDs over the limit");
+        assert!(
+            err.to_string()
+                .contains("Maximum of 32 stop token IDs allowed, got 40")
+        );
 
         let invalid_stop_token_ids = json!({
             "model": "test-model",
