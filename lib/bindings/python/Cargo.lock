@@ -2482,6 +2482,7 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-session-affinity",
  "dynamo-slot-tracker",
+ "dynamo-state-sync",
  "dynamo-tokenizers",
  "dynamo-tokens",
  "dynamo-worker-selection",
@@ -2824,6 +2825,7 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-sglang-sidecar",
  "dynamo-sidecar-common",
+ "dynamo-state-sync",
  "dynamo-trtllm-sidecar",
  "dynamo-vllm-sidecar",
  "dynamo-worker-selection",
@@ -3131,6 +3133,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-state-sync"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-trait",
+ "blake3",
+ "dashmap",
+ "dynamo-frontend-protocols",
+ "dynamo-kv-events",
+ "dynamo-kv-hashing",
+ "dynamo-kv-indexer",
+ "dynamo-kv-router",
+ "dynamo-metrics",
+ "dynamo-model-card",
+ "dynamo-router-protocol",
+ "dynamo-runtime",
+ "dynamo-scheduler",
+ "dynamo-slot-tracker",
+ "dynamo-tokens",
+ "futures",
+ "parking_lot",
+ "prometheus",
+ "rand 0.9.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tmq",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "dynamo-structural-tag"
 version = "0.1.2"
 source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=1740dd8a919168a67ea6da86f07ca3745e3631ff#1740dd8a919168a67ea6da86f07ca3745e3631ff"
@@ -3195,6 +3231,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-runtime",
  "dynamo-sidecar-common",
+ "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
  "prost 0.13.5",
