@@ -53,7 +53,7 @@ bytemuck = "1.22"
 flate2 = { version = "1" }
 # The S3 sink builds its own client; dynamo-lora uses the same crate for its sources.
 object_store = { version = "0.12.4", features = ["aws"], optional = true }
-rmp-serde = "1.3"
+rmp-serde = { workspace = true }
 
 [dev-dependencies]
 dynamo-runtime = { workspace = true, features = ["testing"] }

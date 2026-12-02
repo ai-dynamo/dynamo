@@ -142,7 +142,7 @@ insta = { version = "1.41", features = [
 ] }
 mockito = "1.7.0"
 rayon = "1"
-rmp-serde = "1.3"
+rmp-serde = { workspace = true }
 rstest = "0.18.2"
 serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
