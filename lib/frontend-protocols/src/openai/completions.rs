@@ -399,12 +399,20 @@ impl OpenAIStopConditionsProvider for NvCreateCompletionRequest {
     }
 
     fn get_stop_token_ids(&self) -> Option<Vec<crate::types::TokenIdType>> {
-        if let Some(ids) = self.inner.stop.as_ref().and_then(|stop| stop.token_ids()) {
-            return Some(ids);
-        }
-        self.unsupported_fields
+        // Top-level `stop_token_ids` first, then integer IDs from the OpenAI `stop`
+        // array, the same order as the Python processors.
+        let explicit = self
+            .unsupported_fields
             .get("stop_token_ids")
-            .and_then(|v| serde_json::from_value::<Vec<crate::types::TokenIdType>>(v.clone()).ok())
+            .and_then(|v| serde_json::from_value::<Vec<crate::types::TokenIdType>>(v.clone()).ok());
+        let stop_ids = self.inner.stop.as_ref().and_then(|stop| stop.token_ids());
+        match (explicit, stop_ids) {
+            (Some(mut ids), Some(stop_ids)) => {
+                ids.extend(stop_ids);
+                Some(ids)
+            }
+            (ids, None) | (None, ids) => ids,
+        }
     }
 
     fn nvext(&self) -> Option<&NvExt> {
@@ -1093,6 +1101,22 @@ mod tests {
             .extract_stop_conditions()
             .expect("extract stop conditions");
         assert_eq!(stop_conditions.stop_token_ids, Some(vec![576]));
+
+        // Both forms together: explicit `stop_token_ids` first, then integer `stop` IDs.
+        let merged_stop_token_ids = json!({
+            "model": "test-model",
+            "prompt": [1, 2, 3],
+            "stop": [576],
+            "stop_token_ids": [7]
+        });
+        let request: NvCreateCompletionRequest =
+            serde_json::from_value(merged_stop_token_ids).expect("Failed to deserialize request");
+        assert_eq!(request.get_stop_token_ids(), Some(vec![7, 576]));
+        assert!(ValidateRequest::validate(&request).is_ok());
+        let stop_conditions = request
+            .extract_stop_conditions()
+            .expect("extract stop conditions");
+        assert_eq!(stop_conditions.stop_token_ids, Some(vec![7, 576]));
 
         let invalid_stop_token_ids = json!({
             "model": "test-model",

@@ -737,14 +737,20 @@ impl OpenAIStopConditionsProvider for NvCreateChatCompletionRequest {
     }
 
     fn get_stop_token_ids(&self) -> Option<Vec<crate::types::TokenIdType>> {
-        // Token IDs may be provided in the standard OpenAI `stop` array.
-        if let Some(ids) = self.inner.stop.as_ref().and_then(|stop| stop.token_ids()) {
-            return Some(ids);
-        }
-        // Also accept top-level `stop_token_ids` from passthrough clients.
-        self.unsupported_fields
+        // Top-level `stop_token_ids` first, then integer IDs from the OpenAI `stop`
+        // array, the same order as the Python processors.
+        let explicit = self
+            .unsupported_fields
             .get("stop_token_ids")
-            .and_then(|v| serde_json::from_value::<Vec<crate::types::TokenIdType>>(v.clone()).ok())
+            .and_then(|v| serde_json::from_value::<Vec<crate::types::TokenIdType>>(v.clone()).ok());
+        let stop_ids = self.inner.stop.as_ref().and_then(|stop| stop.token_ids());
+        match (explicit, stop_ids) {
+            (Some(mut ids), Some(stop_ids)) => {
+                ids.extend(stop_ids);
+                Some(ids)
+            }
+            (ids, None) | (None, ids) => ids,
+        }
     }
 
     /// Returns a reference to the optional `NvExt` extension, if available.
@@ -1244,6 +1250,36 @@ mod tests {
             ValidateRequest::validate(&request).is_ok(),
             "stop_token_ids must be accepted via PASSTHROUGH_EXTRA_FIELDS"
         );
+
+        // Both forms together: explicit `stop_token_ids` first, then integer `stop` IDs.
+        let merged_stop_token_ids = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": [576],
+            "stop_token_ids": [7]
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(merged_stop_token_ids).expect("Failed to deserialize request");
+        assert_eq!(request.get_stop_token_ids(), Some(vec![7, 576]));
+        assert!(ValidateRequest::validate(&request).is_ok());
+        let stop_conditions = request
+            .extract_stop_conditions()
+            .expect("extract stop conditions");
+        assert_eq!(stop_conditions.stop_token_ids, Some(vec![7, 576]));
+
+        // Each list is within the limit, but the combined list is not.
+        let combined_over_limit = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": (0..20).collect::<Vec<u32>>(),
+            "stop_token_ids": (100..120).collect::<Vec<u32>>()
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(combined_over_limit).expect("Failed to deserialize request");
+        let err = request
+            .extract_stop_conditions()
+            .expect_err("combined stop token IDs over the limit");
+        assert!(err.to_string().contains("stop token IDs"));
 
         let invalid_stop_token_ids = json!({
             "model": "test-model",
