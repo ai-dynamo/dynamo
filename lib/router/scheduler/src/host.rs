@@ -34,11 +34,11 @@ pub use crate::selection::pending::SelectionCacheConfig;
 /// The service request and response DTOs a host or the composed router's HTTP server hands in
 /// and gets back.
 pub use crate::selection::types::{
-    DEFAULT_MODEL_NAME, ModelLoadResponse, OutputBlockRequest, OverlapScoresRequest,
-    PotentialLoadsRequest, ReadyResponse, ReservationRequest, ReservationResponse,
-    SelectAndReserveRequest, SelectRequest, SelectResponse, SelectionInputTrigger,
-    SelectionSessionContext, SelectionWorkerLoad, SharedCacheOverlapScore, WorkerOverlapScore,
-    WorkerPatchRequest, WorkerRequest,
+    DEFAULT_MODEL_NAME, ModelLoadInspection, ModelLoadResponse, OutputBlockRequest,
+    OverlapScoresRequest, PotentialLoadsRequest, ReadyResponse, ReservationRequest,
+    ReservationResponse, SelectAndReserveRequest, SelectRequest, SelectResponse,
+    SelectionInputTrigger, SelectionSessionContext, SelectionWorkerLoad, SharedCacheOverlapScore,
+    WorkerLoadInspection, WorkerOverlapScore, WorkerPatchRequest, WorkerRequest,
 };
 pub use crate::selection::types::{SelectionWorkerConfig, WorkerCatalogRecord, WorkerLifecycle};
 #[cfg(any(test, feature = "testing", feature = "bench"))]
