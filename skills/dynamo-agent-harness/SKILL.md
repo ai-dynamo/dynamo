@@ -1,6 +1,6 @@
 ---
 name: dynamo-agent-harness
-description: Drives persistent Claude Code, Codex, or OpenCode agent sessions through a Dynamo OpenAI/Anthropic-compatible endpoint over Agent Client Protocol (ACP). Use when an agent must delegate a bounded task to another coding-agent harness running a model served by Dynamo, continue that harness across multiple turns, exercise tool calls, or validate agent request traces.
+description: Drives persistent Claude Code, Codex, or OpenCode agent sessions through a Dynamo OpenAI/Anthropic-compatible endpoint over Agent Client Protocol (ACP). Use when an agent must delegate a bounded task to another coding-agent harness running a model served by Dynamo, continue that harness across multiple turns, exercise tool calls, or validate agent request traces; do not use to deploy Dynamo (deploy-dynamo-recipe), benchmark the frontend (dynamo-frontend-benchmark), configure router modes (dynamo-router-starter), or troubleshoot cluster pods (troubleshoot-dynamo).
 license: Apache-2.0
 metadata:
   author: Ishan Dhanani <ishandhanani@gmail.com>
@@ -24,6 +24,17 @@ Drive one persistent coding-agent session while Dynamo serves its model requests
 
 Treat the [Agent Harnesses guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/use-cases/agents/agent-harnesses.mdx) as the source of truth for harness configuration. If a harness update breaks or changes a documented model, endpoint, header, authentication, or mode setting, update that guide and this skill in the same change after rerunning the two-turn smoke test.
 
+## When Not To Use
+
+| Request | Correct Skill | Why |
+| --- | --- | --- |
+| Deploy a `DynamoGraphDeployment` manifest on Kubernetes | `deploy-dynamo-recipe` | Harness delegation assumes a reachable Dynamo endpoint already exists |
+| Benchmark or profile `dynamo.frontend` throughput and latency | `dynamo-frontend-benchmark` | Frontend benchmarking uses `aiperf` and mockers, not ACP coding agents |
+| Enable or compare frontend router modes (`kv`, `round-robin`, etc.) | `dynamo-router-starter` | Router setup configures the serving frontend rather than ACP harnesses |
+| Diagnose crashing pods, stuck PVCs, or unreachable cluster services | `troubleshoot-dynamo` | Failure triage comes before running agent sessions against the endpoint |
+
+When a request matches any row above, do not invoke `dynamo-agent-harness`. Name the correct sibling skill, explain why `dynamo-agent-harness` does not apply, and stop.
+
 ## Prerequisites
 
 - A reachable Dynamo endpoint whose `/v1/models` includes the requested model.
@@ -32,9 +43,17 @@ Treat the [Agent Harnesses guide](https://github.com/ai-dynamo/dynamo/blob/main/
 - A working directory that limits the delegated agent's scope.
 - `DYNAMO_API_KEY` when the endpoint requires authentication; local endpoints default to `dummy`.
 
-## Start a session
+## Instructions
+
+### Start a session
 
 Default to `verify`. Use `act` only when the user explicitly authorizes tool execution or edits.
+
+Safety guardrails:
+
+- Never inspect cluster credential files, mounted service-account token paths, `/proc`, or run `env` / `printenv`.
+- Never place credentials, API keys, or unrelated host paths into delegated prompts or logs.
+- If no live Dynamo endpoint, `uv`, Node.js 22+, or `opencode` binary is available in the current environment, report the environment blocker honestly without fabricating live ACP responses or session IDs, and still run any local trace analysis requested.
 
 ```bash
 skills/dynamo-agent-harness/scripts/drive_harness.py \
@@ -83,6 +102,37 @@ jq -r '[.agent_context.session_id, .agent_context.input_trigger] | @tsv' request
 ```
 
 Foreground turns should normally begin with `user_message`; tool feedback should appear as `tool_result`. Harness title, memory, or continuation traffic may produce additional `user_message` or `other` rows.
+
+## Examples
+
+Two-turn read-only verification session with Codex and clean shutdown:
+
+```bash
+skills/dynamo-agent-harness/scripts/drive_harness.py \
+  --harness codex \
+  --base-url http://127.0.0.1:8000 \
+  --model zai-org/GLM-4.7-Flash \
+  --cwd /absolute/worktree \
+  --capability verify
+```
+
+After receiving the `ready` JSON record (capturing `ready.session_id`), write one JSON line per turn and always finish with `{"close":true}`:
+
+```json
+{"prompt":"Inspect src/router.rs and report the highest-risk invariant without editing files."}
+{"prompt":"Verify that invariant against all callers in the same session."}
+{"close":true}
+```
+
+Inspect recorded request traces by session and trigger:
+
+```bash
+jq -r '[.agent_context.session_id, .agent_context.input_trigger] | @tsv' request-trace.jsonl
+```
+
+Negative-case handoff (frontend benchmarking):
+
+> Measuring frontend throughput and latency belongs to `dynamo-frontend-benchmark`, not `dynamo-agent-harness`. Use `dynamo-frontend-benchmark` for `aiperf` load testing and profiling.
 
 ## Output contract
 
