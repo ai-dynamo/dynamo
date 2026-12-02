@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+mod automatic;
+
 use super::*;
 use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
 use dynamo_kv_events::residency::StorageTier;
@@ -12,7 +14,9 @@ use dynamo_kv_hashing::{
 };
 use dynamo_kv_indexer::host::RoutingDecisionHashes;
 use dynamo_kv_indexer::testing::flush;
-use dynamo_kv_router::plugins::request_classifier::RequestClassifier;
+use dynamo_kv_router::plugins::request_classifier::{
+    ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierError, WorkerCandidates,
+};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_state_sync::indexer::{Indexer, test_util::store_event};
 use dynamo_worker_selection::host::{ConditionalDisaggDecisionInput, ConditionalDisaggPolicy};
@@ -168,6 +172,30 @@ async fn plans_media_bypass_for_the_actual_rank_and_indexed_prefix() {
             true,
         ),
         (
+            "repeated image / partial transfer / second occurrence uncovered",
+            Media::Pads(&[(1, 3), (17, 20)]),
+            1,
+            0,
+            0,
+            false,
+        ),
+        (
+            "repeated image / full transfer / both occurrences covered",
+            Media::Pads(&[(1, 3), (17, 20)]),
+            2,
+            0,
+            0,
+            true,
+        ),
+        (
+            "mixed media / block metadata and later pad",
+            Media::Pads(&[(1, 3), (17, 20)]),
+            1,
+            0,
+            0,
+            false,
+        ),
+        (
             "grouped frontend hashes",
             Media::Pads(&[(1, 3)]),
             1,
@@ -233,6 +261,40 @@ async fn plans_media_bypass_for_the_actual_rank_and_indexed_prefix() {
             request.output_options.prompt_logprobs = Some(1);
         }
         match name {
+            "repeated image / partial transfer / second occurrence uncovered"
+            | "repeated image / full transfer / both occurrences covered" => {
+                let full_transfer = device == 2;
+                let hash = format!("{:016x}{}", 200, "1".repeat(48));
+                request.mm_routing_info.as_mut().unwrap().routing_token_ids[17..20]
+                    .fill(pad_value_for_mm_hash(200));
+                let tensor_specs = vec![
+                    serde_json::json!({"field_name": "__pickled_kwargs_item__"});
+                    if full_transfer { 2 } else { 1 }
+                ];
+                request.extra_args = Some(serde_json::json!({
+                    "mm_hashes_by_modality": {"image": [&hash, &hash]},
+                    "mm_kwargs_nixl": {"tensor_specs": tensor_specs, "mm_hashes": [&hash, &hash]}
+                }));
+                if full_transfer {
+                    request.multi_modal_data = None;
+                }
+            }
+            "mixed media / block metadata and later pad" => {
+                let routing = request.mm_routing_info.as_mut().unwrap();
+                routing.routing_token_ids[1..3].copy_from_slice(&request.token_ids[1..3]);
+                routing.block_mm_infos = vec![
+                    Some(BlockExtraInfo {
+                        mm_objects: vec![BlockMmObjectInfo {
+                            mm_hash: 200,
+                            offsets: vec![(1, 3)],
+                        }],
+                    }),
+                    None,
+                ];
+                request.extra_args = Some(serde_json::json!({
+                    "mm_hashes_by_modality": {"image": ["00000000000000c8"], "video": ["00000000000000c9"]}
+                }));
+            }
             "grouped frontend hashes" => {
                 request.extra_args = Some(serde_json::json!({
                     "mm_hashes_by_modality": { "image": [format!("{:016x}{}", 200, "1".repeat(48))] }
@@ -423,12 +485,8 @@ async fn predicted_overlap_does_not_prove_media_coverage() {
 
 struct EvictDuringPolicy {
     host: Arc<RoutingHost>,
-    worker: u64,
+    worker: WorkerWithDpRank,
 }
-
-struct PassThroughClassifier;
-
-impl RequestClassifier for PassThroughClassifier {}
 
 #[async_trait]
 impl ConditionalDisaggPolicy for EvictDuringPolicy {
@@ -436,16 +494,17 @@ impl ConditionalDisaggPolicy for EvictDuringPolicy {
         true
     }
 
-    async fn should_bypass_remote_prefill(&self, _: ConditionalDisaggDecisionInput) -> bool {
+    async fn should_bypass_remote_prefill(&self, input: ConditionalDisaggDecisionInput) -> bool {
+        assert_eq!(input.decode_chosen_cached_tokens, 16);
         self.host
             .kv_router()
             .indexer()
             .try_apply_event(RouterEvent::new(
-                self.worker,
+                self.worker.worker_id,
                 KvCacheEvent {
                     event_id: 2,
                     data: KvCacheEventData::Cleared,
-                    dp_rank: 1,
+                    dp_rank: self.worker.dp_rank,
                 },
             ))
             .await
@@ -454,24 +513,224 @@ impl ConditionalDisaggPolicy for EvictDuringPolicy {
     }
 }
 
+struct ContinuationClassifier {
+    calls: Arc<AtomicUsize>,
+    terminal: tokio::sync::mpsc::UnboundedSender<ClassifyEvent>,
+}
+
+#[async_trait]
+impl RequestClassifier for ContinuationClassifier {
+    fn classify(
+        &mut self,
+        request: ClassifyRequest,
+        _: WorkerCandidates<'_>,
+    ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(request)
+    }
+
+    async fn on_event(&mut self, event: ClassifyEvent) {
+        if matches!(
+            event,
+            ClassifyEvent::Completed { .. } | ClassifyEvent::Aborted { .. }
+        ) {
+            self.terminal.send(event).unwrap();
+        }
+    }
+}
+
+async fn active_requests(host: &RoutingHost) -> usize {
+    host.kv_router()
+        .get_potential_loads(&[], None, None, None, None)
+        .await
+        .unwrap()
+        .iter()
+        .map(|load| load.active_requests)
+        .sum()
+}
+
+struct ContinuationPrefillDispatch {
+    decode: Arc<RoutingHost>,
+    dispatched: Arc<Mutex<Vec<WorkerWithDpRank>>>,
+}
+
+#[async_trait]
+impl dynamo_runtime::pipeline::StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
+    for ContinuationPrefillDispatch
+{
+    async fn generate(
+        &self,
+        request: SingleIn<dynamo_runtime::pipeline::AddressedRequest<PreprocessedRequest>>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        let (addressed, context) = request.into_parts();
+        let (request, _, instance) = addressed.into_parts();
+        assert_eq!(request.phase(), RequestPhase::Prefill);
+        assert_eq!(request.stop_conditions.max_tokens, Some(1));
+        assert_eq!(
+            active_requests(&self.decode).await,
+            0,
+            "previewed decode booking must be released before prefill"
+        );
+        let selected = WorkerWithDpRank::new(
+            instance.unwrap().id(),
+            request.routing.as_ref().unwrap().dp_rank.unwrap(),
+        );
+        self.dispatched.lock().push(selected);
+        let output = Annotated::from_data(LLMEngineOutput {
+            token_ids: vec![5],
+            finish_reason: Some(FinishReason::Length),
+            disaggregated_params: Some(Box::new(serde_json::json!({"ctx_request_id": 42}))),
+            ..Default::default()
+        });
+        Ok(ResponseStream::new(
+            Box::pin(stream::iter([output])),
+            context.context(),
+        ))
+    }
+
+    async fn generate_bidirectional(
+        &self,
+        _instance: dynamo_runtime::component::Instance,
+        _address: String,
+        _input: dynamo_runtime::pipeline::ManyIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        unreachable!("the routing host dispatches unary requests")
+    }
+}
+
+struct ContinuationDecode {
+    host: Arc<RoutingHost>,
+    prefill: WorkerWithDpRank,
+    prefill_dispatches: Arc<Mutex<Vec<WorkerWithDpRank>>>,
+}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+    for ContinuationDecode
+{
+    async fn generate(
+        &self,
+        request: SingleIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        assert_eq!(request.phase(), RequestPhase::Decode);
+        assert_eq!(self.prefill_dispatches.lock().as_slice(), &[self.prefill]);
+        assert_eq!(
+            request.routing.as_ref().unwrap().prefill_worker_id,
+            Some(self.prefill.worker_id)
+        );
+        assert!(request.staged_kv_cleanup);
+        assert_eq!(
+            request
+                .prefill_result
+                .as_ref()
+                .unwrap()
+                .disaggregated_params["ctx_request_id"],
+            42
+        );
+        self.host.generate(request).await
+    }
+}
+
+async fn continuation_prefill_host(
+    runtime: dynamo_runtime::Runtime,
+    dispatch: ContinuationPrefillDispatch,
+) -> (Arc<PrefillBinding>, WorkerWithDpRank) {
+    use crate::kv_router::{KvRouter, LlmDispatch};
+    use crate::worker_type::WorkerType;
+    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+    use dynamo_runtime::{DistributedRuntime, distributed::DistributedConfig};
+
+    let distributed = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace("media-coverage-eviction")
+        .unwrap()
+        .component("prefill")
+        .unwrap()
+        .endpoint("generate");
+    let endpoint_id = endpoint.id();
+    let client = endpoint.client().await.unwrap();
+    endpoint.register_endpoint_instance().await.unwrap();
+    let worker = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client.wait_for_instances(),
+    )
+    .await
+    .unwrap()
+    .unwrap()[0]
+        .id();
+    let (_workers_tx, workers) =
+        watch::channel(HashMap::from([(worker, ModelRuntimeConfig::default())]));
+    let parent_token = distributed.child_token();
+    let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
+        endpoint,
+        client.clone(),
+        workers,
+        None,
+        16,
+        SelectionPolicySource::Registry,
+        Some(KvRouterConfig {
+            skip_initial_worker_wait: true,
+            use_kv_events: false,
+            ..Default::default()
+        }),
+        None,
+        Some(WorkerType::Prefill),
+        "prefill",
+        None,
+        false,
+        None,
+        None,
+        dynamo_state_sync::load::SchedulerLoadSender::disabled(parent_token.child_token()),
+        parent_token,
+        false,
+    )
+    .await
+    .unwrap();
+    let router = RoutingHost::builder(client, RouterMode::KV)
+        .kv_router(Arc::new(chooser))
+        .dispatch(Arc::new(dispatch) as LlmDispatch)
+        .build()
+        .await
+        .unwrap();
+    (
+        Arc::new(PrefillBinding {
+            target_id: WorkerSetTargetId::Legacy(endpoint_id.clone()),
+            endpoint_id,
+            router: Arc::new(router),
+            prefill_router_mode: RouterMode::KV,
+        }),
+        WorkerWithDpRank::new(worker, 0),
+    )
+}
+
 #[tokio::test]
 async fn admission_rechecks_media_after_the_previewed_prefix_is_evicted() {
-    let (runtime, host, _) = conditional_test_host(true, None).await;
-    let worker = *host.available_worker_ids().iter().next().unwrap();
+    use std::time::Duration;
+
+    let (runtime, host, decode_dispatch) = conditional_test_host(true, None).await;
+    let worker = WorkerWithDpRank::new(*host.available_worker_ids().iter().next().unwrap(), 1);
     let mut request = request_with_media(Media::Pads(&[(0, 3)]), 25);
-    request.routing_mut().decode_worker_id = Some(worker);
-    request.routing_mut().dp_rank = Some(1);
-    let mut request = SingleIn::new(request);
+    request.routing_mut().decode_worker_id = Some(worker.worker_id);
+    request.routing_mut().dp_rank = Some(worker.dp_rank);
+    let request = SingleIn::new(request);
+    let request_id = request.context().id().to_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (terminal, mut terminal_events) = tokio::sync::mpsc::unbounded_channel();
     host.kv_router()
-        .install_request_classifier(Box::new(PassThroughClassifier))
+        .install_request_classifier(Box::new(ContinuationClassifier {
+            calls: calls.clone(),
+            terminal,
+        }))
         .unwrap();
     let (tokens, _) = request.block_mm_routing_info();
     let hashes = compute_block_hash_for_seq(tokens, 16, BlockHashOptions::default());
     let indexer = host.kv_router().indexer();
     indexer
         .try_apply_event(store_event(
-            worker,
-            1,
+            worker.worker_id,
+            worker.dp_rank,
             1,
             &[],
             &[hashes[0].0],
@@ -485,6 +744,17 @@ async fn admission_rechecks_media_after_the_previewed_prefix_is_evicted() {
         .await
         .unwrap();
     assert_eq!(preview.signals.overlap_blocks, 1);
+    assert_eq!(preview.signals.worker, worker);
+
+    let prefill_dispatches = Arc::new(Mutex::new(Vec::new()));
+    let (binding, prefill) = continuation_prefill_host(
+        runtime.clone(),
+        ContinuationPrefillDispatch {
+            decode: host.clone(),
+            dispatched: prefill_dispatches.clone(),
+        },
+    )
+    .await;
 
     let mut router = PrefillRouter::disabled_with_session_affinity_mode(
         Arc::new(ModelManager::new()),
@@ -498,22 +768,43 @@ async fn admission_rechecks_media_after_the_previewed_prefix_is_evicted() {
         host: host.clone(),
         worker,
     });
-    assert!(setup.decode_routing_host.set(host).is_ok());
+    assert!(setup.decode_routing_host.set(host.clone()).is_ok());
+    setup.binding.store(Some(binding.clone()));
+    setup
+        .lifecycle
+        .store(PrefillLifecycleState::Active as u8, Ordering::Release);
+
+    let downstream = Arc::new(ContinuationDecode {
+        host: host.clone(),
+        prefill,
+        prefill_dispatches,
+    });
+    let output = tokio::time::timeout(Duration::from_secs(3), async {
+        let response = router.generate(request, downstream).await.unwrap();
+        response.collect::<Vec<_>>().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(output.len(), 1);
+    assert!(output[0].error.is_none());
+    assert_eq!(output[0].data.as_ref().unwrap().token_ids, [7]);
+    assert_eq!(decode_dispatch.targets.lock().as_slice(), &[worker]);
     assert!(
-        router
-            .plan_conditional_disagg_decode(&mut request, "eviction")
-            .await
-            .unwrap()
-            .is_none()
+        !decode_dispatch.annotations.lock()[0]
+            .iter()
+            .any(|annotation| annotation == BYPASS_REMOTE_PREFILL_ANNOTATION)
     );
+
+    let result = tokio::time::timeout(Duration::from_secs(3), terminal_events.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        request
-            .migration_state
-            .as_ref()
-            .unwrap()
-            .take_request_lifecycle()
-            .is_some(),
-        "the normal prefill path must retain the logical decode classifier lifecycle"
+        matches!(result, ClassifyEvent::Completed { request_id: id, worker: target, .. } if id == request_id && target == worker)
     );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(terminal_events.try_recv().is_err());
+    assert_eq!(active_requests(&host).await, 0);
+    assert_eq!(active_requests(&binding.router).await, 0);
     runtime.shutdown();
 }

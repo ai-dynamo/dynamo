@@ -154,6 +154,11 @@ fn engine_fields_reach_envelope_with_resolved_id_and_cache_namespace() {
 
 #[test]
 fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
+    check_multimodal_routing_projection("b3BhcXVlLWI=", b"opaque-b");
+    check_multimodal_routing_projection("b3BhcXVlLWE=", b"opaque-a");
+}
+
+fn check_multimodal_routing_projection(encoded_second_image: &str, second_image: &[u8]) {
     let hash_a = "a".repeat(64);
     let hash_b = "b".repeat(64);
     let raw = serde_json::json!({
@@ -165,7 +170,7 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
                 {"offset": 2, "length": 3},
                 {"offset": 7, "length": 2}
             ]},
-            "kwargs_data": {"image": ["b3BhcXVlLWE=", "b3BhcXVlLWI="]}
+            "kwargs_data": {"image": ["b3BhcXVlLWE=", encoded_second_image]}
         }
     });
     let preprocessed = project(&raw, &routing_metadata(4, false, None));
@@ -177,7 +182,7 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
     .expect("content-derived hash");
     let hash_b = dynamo_kv_hashing::multimodal::hash_mm_identifier(&preprocessed_mm_identifier(
         "image",
-        b"opaque-b",
+        second_image,
     ))
     .expect("content-derived hash");
     let pad_a = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(hash_a);
@@ -212,7 +217,7 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
             .get("dynamo_mm_routing_hashes"),
         Some(&serde_json::json!([
             dynamo_frontend_protocols::worker::preprocessed_mm_routing_hash("image", b"opaque-a"),
-            dynamo_frontend_protocols::worker::preprocessed_mm_routing_hash("image", b"opaque-b")
+            dynamo_frontend_protocols::worker::preprocessed_mm_routing_hash("image", second_image)
         ]))
     );
 

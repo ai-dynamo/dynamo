@@ -944,6 +944,7 @@ mod tests {
     mod media_coverage;
     use super::*;
     use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_router_protocol::worker::WorkerWithDpRank;
     use dynamo_runtime::{engine::AsyncEngine, pipeline::Error};
     use dynamo_scheduler::host::RouterConfigOverride;
     use futures::StreamExt;
@@ -1496,6 +1497,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingDecodeDispatch {
         annotations: Mutex<Vec<Vec<String>>>,
+        targets: Mutex<Vec<WorkerWithDpRank>>,
     }
 
     #[async_trait]
@@ -1508,7 +1510,16 @@ mod tests {
             request: SingleIn<dynamo_runtime::pipeline::AddressedRequest<PreprocessedRequest>>,
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
             let (addressed, context) = request.transfer(());
-            let (request, _, _) = addressed.into_parts();
+            let (request, _, instance) = addressed.into_parts();
+            let worker = instance.expect("KV dispatch targets a worker").id();
+            let rank = request
+                .routing
+                .as_ref()
+                .and_then(|routing| routing.dp_rank)
+                .expect("KV dispatch sets a DP rank");
+            self.targets
+                .lock()
+                .push(WorkerWithDpRank::new(worker, rank));
             self.annotations.lock().push(request.annotations.clone());
             let output = Annotated::from_data(LLMEngineOutput {
                 token_ids: vec![7],
@@ -1568,6 +1579,7 @@ mod tests {
         let config = KvRouterConfig {
             skip_initial_worker_wait: true,
             use_kv_events,
+            conditional_disagg_enabled: true,
             router_predicted_ttl_secs: predicted_ttl_secs,
             router_event_threads: 1,
             router_track_active_blocks: false,
