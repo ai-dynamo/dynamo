@@ -737,8 +737,6 @@ impl OpenAIStopConditionsProvider for NvCreateChatCompletionRequest {
     }
 
     fn get_stop_token_ids(&self) -> Option<Vec<crate::types::TokenIdType>> {
-        // Top-level `stop_token_ids` first, then integer IDs from the OpenAI `stop`
-        // array, the same order as the Python processors.
         let explicit = self
             .unsupported_fields
             .get("stop_token_ids")
