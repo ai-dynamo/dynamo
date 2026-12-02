@@ -21,9 +21,9 @@ use tokio_util::sync::CancellationToken;
 
 use dynamo_runtime::DistributedRuntime;
 
-use crate::local_model::LocalModel;
-use crate::protocols::openai::responses::ToolNameMap;
 use crate::telemetry::bus::TelemetryBus;
+use dynamo_frontend_protocols::openai::responses::{ResponseParams, ToolNameMap};
+use dynamo_model_card::local_model::LocalModel;
 
 pub use agent_context::SharedFinishReasonMetadata;
 pub(crate) use agent_context::{
@@ -55,18 +55,59 @@ static BUS: TelemetryBus<RequestTraceRecord> = TelemetryBus::new();
 pub const DEFAULT_TOOL_EVENTS_TOPIC: &str = "agent-tool-events";
 pub(crate) const X_REQUEST_ID_CONTEXT_KEY: &str = "request_trace.x_request_id";
 
+/// Client x-request-id: distributed tracing context first, then the request context.
+pub(crate) fn x_request_id_from_context(
+    context: &dynamo_runtime::pipeline::Context<()>,
+) -> Option<String> {
+    dynamo_runtime::logging::get_distributed_tracing_context()
+        .and_then(|c| c.x_request_id)
+        .or_else(|| {
+            context
+                .get::<String>(X_REQUEST_ID_CONTEXT_KEY)
+                .ok()
+                .map(|v| v.as_ref().clone())
+        })
+}
+
 /// Context key for an endpoint that gives clients other tool-call IDs than the
 /// backend's; its value is the endpoint's [`ClientToolCallIds`].
 pub const CLIENT_TOOL_CALL_IDS_CONTEXT_KEY: &str = "request_trace.client_tool_call_ids";
 
 /// How an endpoint turns a backend tool-call ID into the ID its client
 /// receives, so `request_end` records the client's ID. Called as
-/// `derive(chat_completion_id, backend_id, occurrence)`, where `occurrence`
-/// is how many earlier tool calls in the response, suppressed or not, carried
-/// the same backend ID. Each call's ID depends only on its own identity, so
-/// the endpoint and the trace agree whatever either one filters out.
-#[derive(Clone, Copy)]
-pub struct ClientToolCallIds(pub fn(&str, &str, u32) -> String);
+/// `derive(chat_completion_id, backend_id, occurrence, backend_name)`, where
+/// `occurrence` is how many tool calls at a lower tool-call index in the
+/// response, suppressed or not, carried the same backend ID. Each call's ID
+/// depends only on its own identity, so the endpoint and the trace agree
+/// whatever either one filters out, and whichever of trace emission and unary
+/// conversion runs first.
+#[derive(Clone)]
+pub struct ClientToolCallIds(pub Arc<ClientToolCallIdFn>);
+
+pub type ClientToolCallIdFn = dyn Fn(&str, &str, u32, Option<&str>) -> String + Send + Sync;
+
+/// The Responses endpoint's [`ClientToolCallIds`]: each call's public
+/// `call_id` as the output conversions derive it from `params`, which must be
+/// final. A call with no recorded name keeps its backend ID; the converter
+/// never emits one.
+pub(crate) fn responses_client_tool_call_ids(params: &ResponseParams) -> ClientToolCallIds {
+    // Only these fields feed `public_tool_call_id`.
+    let params = ResponseParams {
+        tools: params.tools.clone(),
+        loaded_tools: params.loaded_tools.clone(),
+        tool_names: params.tool_names.clone(),
+        preserve_tool_spelling: params.preserve_tool_spelling,
+        ..Default::default()
+    };
+    ClientToolCallIds(Arc::new(
+        move |chat_id: &str, backend_id: &str, occurrence: u32, name: Option<&str>| {
+            name.map_or_else(
+                || backend_id.to_owned(),
+                |name| params.public_tool_call_id(chat_id, backend_id, occurrence, name),
+            )
+        },
+    ))
+}
 
 /// Context key for an endpoint that gives clients other tool names than the
 /// backend's; its value is the endpoint's [`ClientToolNames`].
