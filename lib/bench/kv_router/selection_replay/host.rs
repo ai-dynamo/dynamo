@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The selection service under test, built as the frontend builds its embedded
-//! selection (`lib/llm/src/kv_router/embedded.rs`), with a host-fed index in place
+//! selection (`lib/router-host/src/embedded.rs`), with a host-fed index in place
 //! of the event plane. Frontend glue (Prometheus gauges, the request lease
 //! manager, replica publishing) is reduced to no-ops; the routing code is not.
 
