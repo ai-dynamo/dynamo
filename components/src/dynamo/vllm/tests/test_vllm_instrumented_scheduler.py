@@ -8955,9 +8955,45 @@ def test_random_kda_state_manager_resolves_specs_through_group_binding():
     assert not stub._kvwarm_random_state_resolved()
 
 
+@pytest.mark.parametrize(
+    "manager_name,base,reach,policy",
+    [
+        ("FullAttentionManager", None, 0, "full"),
+        ("RSWAManager", "full_base", 0, "full"),
+        ("SinkFullAttentionManager", "full_base", 0, "full"),
+        ("SlidingWindowManager", object, 127, "window"),
+        ("DFlashSlidingWindowManager", object, 127, "window"),
+        ("CircularBufferManager", object, 0, "other"),
+    ],
+)
+def test_kv_group_policy_reads_the_manager_policy_on_newer_vllm(
+    manager_name, base, reach, policy
+):
+    """Newer vLLM groups carry no kv_cache_spec; the policy comes from the
+    group's manager class (subclasses included) and its sliding-window reach."""
+    full = instrumented_scheduler_module.FullAttentionManager
+    if base is None:
+        manager_cls = full
+    else:
+        manager_cls = type(manager_name, (full if base == "full_base" else base,), {})
+    group = SimpleNamespace(
+        kv_cache_specs={"l0": object()},
+        manager_cls=manager_cls,
+        sliding_window_reach=reach,
+    )
+    assert instrumented_scheduler_module._kv_group_policy(group) == policy
+
+
 def test_random_kda_allows_hybrid_warm_chains_without_expert_parallelism(monkeypatch):
     monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
     stub = _kvwarm_gate_stub(state_groups=("FullAttentionSpec", "MambaSpec"), ep=False)
+    # The random-state gate counts vLLM's single-type managers, one per group.
+    stub.kv_cache_manager.coordinator = SimpleNamespace(
+        single_type_managers=[
+            SimpleNamespace(kv_cache_spec=group.kv_cache_spec)
+            for group in stub.kv_cache_manager.kv_cache_config.kv_cache_groups
+        ]
+    )
     stub._bench_random_kda = True
     assert stub._kvwarm_warm_eligible()
     assert stub._kvwarm_meta["skip_reason"] is None

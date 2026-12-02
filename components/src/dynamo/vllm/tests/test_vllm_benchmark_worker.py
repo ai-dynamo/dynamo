@@ -85,7 +85,13 @@ def test_worker_initializes_only_private_kda_after_zeroing_and_disables_before_s
             static_forward_context={"kda": SimpleNamespace(kv_cache=states)}
         )
     )
-    spec = MambaSpec(block_size=16, shapes=(), dtypes=(), mamba_cache_mode="align")
+    # Newer vLLM moved mamba_cache_mode off MambaSpec.
+    mode = (
+        {"mamba_cache_mode": "align"}
+        if "mamba_cache_mode" in MambaSpec.__dataclass_fields__
+        else {}
+    )
+    spec = MambaSpec(block_size=16, shapes=(), dtypes=(), **mode)
     cache_config = SimpleNamespace(
         kv_cache_groups=[
             SimpleNamespace(kv_cache_spec=object(), layer_names=["mla"]),
@@ -150,7 +156,13 @@ def test_worker_binds_only_recurrent_layers_from_runtime_cache_groups(
     worker.model_runner = SimpleNamespace(
         _zero_block_ids=(lambda _ids: None) if has_zeroing_api else None
     )
-    spec = MambaSpec(block_size=16, shapes=(), dtypes=(), mamba_cache_mode="align")
+    # Newer vLLM moved mamba_cache_mode off MambaSpec.
+    mode = (
+        {"mamba_cache_mode": "align"}
+        if "mamba_cache_mode" in MambaSpec.__dataclass_fields__
+        else {}
+    )
+    spec = MambaSpec(block_size=16, shapes=(), dtypes=(), **mode)
     if kv_api == "group_spec":
         # Older vLLM: one kv_cache_spec per group.
         groups = [

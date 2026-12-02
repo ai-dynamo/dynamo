@@ -327,11 +327,14 @@ def _kv_group_policy(group: Any) -> str:
         if isinstance(spec, SlidingWindowSpec):
             return "window" if spec.sliding_window > 0 else "other"
         return "full" if isinstance(spec, FullAttentionSpec) else "other"
-    manager = getattr(getattr(group, "manager_cls", None), "__name__", "")
-    if manager == "FullAttentionManager":
+    if getattr(group, "sliding_window_reach", 0) > 0:
+        # Only SlidingWindowManager and its subclasses report a reach.
+        return "window"
+    manager_cls = getattr(group, "manager_cls", None)
+    if isinstance(manager_cls, type) and issubclass(manager_cls, FullAttentionManager):
+        # Subclasses (RSWAManager, SinkFullAttentionManager) count as full, as
+        # their FullAttentionSpec subclasses did on older vLLM.
         return "full"
-    if manager in ("SlidingWindowManager", "CircularBufferManager"):
-        return "window" if getattr(group, "sliding_window_reach", 0) > 0 else "other"
     return "other"
 
 
