@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from itertools import pairwise
 from typing import Any, Callable, Literal, Optional
@@ -27,6 +27,7 @@ from dynamo.common.forward_pass_metrics import (
     QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
+from dynamo.planner.core.types import PrefillKVAllocation, PrefillKVLayout
 
 MAX_CAPACITY_SEARCH_CANDIDATES = 128
 MAX_KV_HIT_RATE_DISCOUNT = 0.95
@@ -47,6 +48,8 @@ class EnginePerfLimits:
     prefill_shares_decode_budget: Optional[bool] = True
     prefill_chunk_size: Optional[int] = None
     prefill_page_size: int = 1
+    prefill_kv_allocation: Optional[PrefillKVLayout] = field(default=None, kw_only=True)
+    prefill_context_limit: Optional[int] = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -565,17 +568,25 @@ class AISCoreEnginePerfModel:
         self, request: EngineCapacityRequest
     ) -> Optional[EngineCapacity]:
         prefill_isl = _effective_prefill_isl(request)
-        max_batch = self._prefill_max_batch(prefill_isl)
+        max_batch = self._prefill_max_batch(prefill_isl, request.isl)
         if max_batch == 0:
             return None
 
         best: Optional[EngineCapacity] = None
         for batch_size in _capacity_batch_sizes(max_batch):
-            ttft_s = self._prefill_time_for_tokens(
-                _saturating_mul_u32(prefill_isl, batch_size)
-            )
+            if (
+                self._attention_dp_size > 1
+                or self._limits.prefill_chunk_size is not None
+            ):
+                ttft_s = self._standalone_agg_prefill_time(prefill_isl, batch_size)
+            else:
+                ttft_s = self._prefill_time_for_tokens(
+                    _saturating_mul_u32(prefill_isl, batch_size)
+                )
             if ttft_s is None:
-                return None
+                if self._attention_dp_size == 1:
+                    return None
+                continue
             if ttft_s == 0:
                 continue
             capacity = EngineCapacity(
@@ -839,13 +850,40 @@ class AISCoreEnginePerfModel:
             total_s = _checked_duration_add(total_s, duration_s, "prefill chunk time")
         return total_s
 
-    def _prefill_max_batch(self, isl: int) -> int:
-        if isl > self._limits.max_num_batched_tokens:
-            return 1
-        return min(
-            self._limits.max_num_seqs,
-            self._limits.max_num_batched_tokens // max(1, isl),
-        )
+    def _prefill_max_batch(self, fresh_isl: int, context_length: int) -> int:
+        context_limit = self._limits.prefill_context_limit
+        if context_limit is not None and context_length > context_limit:
+            return 0
+
+        step_budget = self._prefill_step_budget()
+        page_size = self._limits.prefill_page_size
+        admission_cost = -(-fresh_isl // page_size) * page_size
+        if self._limits.prefill_chunk_size == 0:
+            step_budget -= 1
+        slots = min(max(1, step_budget // admission_cost), self._limits.max_num_seqs)
+        allocation = self._limits.prefill_kv_allocation
+        if self._attention_dp_size == 1 or allocation is None:
+            return slots
+        if not isinstance(allocation, PrefillKVAllocation):
+            # A hybrid pool or an older worker card lacks verified per-request
+            # geometry. Do not expand the batch based on guessed full retention.
+            return min(slots, 1)
+
+        tokens = context_length + allocation.lookahead_tokens
+        if context_limit is not None:
+            tokens = min(tokens, context_limit)
+        block_size = allocation.block_size
+        blocks_per_prompt = -(-tokens // block_size)
+        if allocation.max_admission_blocks is not None:
+            blocks_per_prompt = min(blocks_per_prompt, allocation.max_admission_blocks)
+        pool_blocks = self._limits.max_kv_tokens // block_size
+        usable_blocks = pool_blocks - allocation.reserved_blocks
+        if blocks_per_prompt > usable_blocks:
+            return 0
+
+        # The first admission into an empty step can use the watermark reserve.
+        after_watermark = usable_blocks - int(pool_blocks * allocation.watermark)
+        return min(slots, max(1, after_watermark // blocks_per_prompt))
 
     def _decode_max_batch(self, context_length: int) -> int:
         if context_length == 0:

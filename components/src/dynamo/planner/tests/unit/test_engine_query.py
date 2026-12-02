@@ -15,7 +15,7 @@ from dynamo.common.forward_pass_metrics import (
     QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
-from dynamo.planner.config.planner_config import PlannerConfig
+from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
 from dynamo.planner.core.perf_model import engine_query
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
 from dynamo.planner.core.perf_model.engine_query import (
@@ -28,6 +28,8 @@ from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
     EngineCapabilities,
     FpmObservations,
+    PrefillKVAllocation,
+    PrefillKVLayout,
     WorkerCapabilities,
 )
 
@@ -76,6 +78,8 @@ def _model(
     prefill_shares_decode_budget: Optional[bool] = True,
     prefill_chunk_size: Optional[int] = None,
     prefill_page_size: int = 1,
+    prefill_kv_allocation: Optional[PrefillKVLayout] = None,
+    prefill_context_limit: Optional[int] = None,
 ) -> tuple[AISCoreEnginePerfModel, _FakeForwardPassModel]:
     forward_pass_model = _FakeForwardPassModel(estimate)
     model = AISCoreEnginePerfModel(
@@ -88,6 +92,8 @@ def _model(
             prefill_shares_decode_budget=prefill_shares_decode_budget,
             prefill_chunk_size=prefill_chunk_size,
             prefill_page_size=prefill_page_size,
+            prefill_kv_allocation=prefill_kv_allocation,
+            prefill_context_limit=prefill_context_limit,
         ),
         attention_dp_size=attention_dp_size,
         max_observations=16,
@@ -700,6 +706,283 @@ def test_aggregated_capacity_derives_ttft_itl_and_e2e():
     assert capacity.itl_s == pytest.approx(0.001)
     assert capacity.e2e_latency_s == pytest.approx(0.004)
     assert capacity.eligible
+
+
+def _prefill_query_shapes(
+    forward: _FakeForwardPassModel,
+) -> list[list[tuple[int, int]]]:
+    return [
+        [
+            (scheduled["num_prefill_requests"], scheduled["sum_prefill_tokens"])
+            for scheduled in (rank["scheduled_requests"] for rank in call)
+        ]
+        for call in forward.estimate_calls
+    ]
+
+
+@pytest.mark.parametrize(
+    ("isl", "max_num_seqs", "expected_batch"),
+    [
+        (32, 16, 4),
+        (24, 16, 4),
+        (32, 3, 4),
+        (32, 1, 2),
+    ],
+    ids=["exact-fit", "per-rank-remainder", "sequence-slack", "sequence-bound"],
+)
+def test_attention_dp_prefill_capacity_assigns_whole_requests(
+    isl: int, max_num_seqs: int, expected_batch: int
+) -> None:
+    model, forward = _model(
+        worker_type="prefill",
+        estimate=lambda _: 10.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=max_num_seqs,
+        attention_dp_size=2,
+    )
+
+    capacity = model.find_engine_capacity_rps(EngineCapacityRequest(isl=isl, osl=0))
+
+    assert capacity is not None
+    assert capacity.rps == pytest.approx(expected_batch / 0.01)
+    assert _prefill_query_shapes(forward) == [
+        [(count, count * isl)] * 2 for count in range(1, expected_batch // 2 + 1)
+    ]
+
+
+@pytest.mark.parametrize("kv_hit_rate, fresh_tokens", [(0.0, 64), (0.5, 32)])
+def test_attention_dp_prefill_capacity_respects_kv_per_rank(
+    kv_hit_rate: float, fresh_tokens: int
+) -> None:
+    model, forward = _model(
+        worker_type="prefill",
+        estimate=lambda _: 10.0,
+        max_num_batched_tokens=1024,
+        max_num_seqs=64,
+        max_kv_tokens=512,
+        prefill_kv_allocation=PrefillKVAllocation(16),
+        attention_dp_size=2,
+    )
+
+    capacity = model.find_engine_capacity_rps(
+        EngineCapacityRequest(isl=64, osl=0, kv_hit_rate=kv_hit_rate)
+    )
+
+    assert capacity is not None
+    assert capacity.rps == pytest.approx(16 / 0.01)
+    assert _prefill_query_shapes(forward)[-1] == [(8, 8 * fresh_tokens)] * 2
+
+
+@pytest.mark.parametrize(
+    ("isl", "budget", "pool", "allocation", "expected"),
+    [
+        (33, 512, 512, PrefillKVAllocation(16), 20),
+        (16384, 64, 8192, PrefillKVAllocation(16, max_admission_blocks=261), 2),
+        (64, 512, 512, PrefillKVAllocation(16, reserved_blocks=1), 14),
+        (
+            64,
+            512,
+            528,
+            PrefillKVAllocation(16, reserved_blocks=1, lookahead_tokens=4),
+            12,
+        ),
+        (64, 512, 528, PrefillKVAllocation(16, reserved_blocks=1, watermark=0.25), 12),
+    ],
+    ids=[
+        "whole-block-rounding",
+        "sliding-window-residency",
+        "reserved-null-block",
+        "speculative-lookahead",
+        "admission-watermark",
+    ],
+)
+def test_attention_dp_prefill_capacity_uses_reported_block_allocation(
+    isl, budget, pool, allocation, expected
+):
+    model, forward = _model(
+        worker_type="prefill",
+        estimate=lambda _: 10.0,
+        max_num_batched_tokens=budget,
+        max_num_seqs=64,
+        max_kv_tokens=pool,
+        attention_dp_size=2,
+        prefill_kv_allocation=allocation,
+    )
+
+    capacity = model.find_engine_capacity_rps(EngineCapacityRequest(isl=isl, osl=0))
+    assert capacity is not None and capacity.ttft_s is not None
+    assert capacity.rps * capacity.ttft_s == pytest.approx(expected)
+    assert sum(count for count, _ in _prefill_query_shapes(forward)[-1]) == expected
+
+
+@pytest.mark.parametrize(
+    ("layout", "isl", "budget", "pool"),
+    [(None, 16384, 64, 8192), ("unsupported", 64, 512, 512)],
+    ids=["legacy-sliding-window", "current-hybrid"],
+)
+def test_attention_dp_prefill_capacity_bounds_unverified_vllm_layouts(
+    layout, isl, budget, pool, monkeypatch
+):
+    monkeypatch.setattr(
+        engine_query.AISForwardPassPerfModel,
+        "best_available",
+        lambda _: _FakeForwardPassModel(lambda _: 10.0),
+    )
+    config = PlannerConfig.model_construct(
+        backend="vllm",
+        ais_perf_model=AISPerfModelSpec(
+            roles={
+                "prefill": {
+                    "model": "Qwen/Qwen3-0.6B",
+                    "system": "h200_sxm",
+                    "backend": "vllm",
+                    "attention_dp": 2,
+                }
+            }
+        ),
+    )
+    adapter = PlannerEnginePerfModel(
+        config=config,
+        worker_type="prefill",
+        capabilities=EngineCapabilities(
+            max_num_batched_tokens=budget,
+            max_num_seqs=64,
+            max_kv_tokens=pool,
+            kv_cache_block_size=16,
+            prefill_kv_allocation=layout,
+        ),
+    )
+
+    capacity = adapter.find_engine_capacity_rps(isl=isl, osl=0)
+
+    assert capacity is not None and capacity.ttft_ms is not None
+    assert capacity.rps * capacity.ttft_ms / 1000 == pytest.approx(2)
+
+
+@pytest.mark.parametrize(
+    ("isl", "watermark", "lookahead", "admitted"),
+    [(480, 0.10, 0, True), (510, 0, 4, True), (513, 0, 4, False)],
+    ids=["first-admission", "clamped-lookahead", "oversize-prompt"],
+)
+def test_attention_dp_prefill_capacity_respects_first_admission_and_context(
+    isl, watermark, lookahead, admitted
+):
+    model, forward = _model(
+        worker_type="prefill",
+        estimate=lambda _: 10.0,
+        max_num_batched_tokens=512,
+        max_num_seqs=64,
+        max_kv_tokens=33 * 16,
+        attention_dp_size=2,
+        prefill_kv_allocation=PrefillKVAllocation(
+            16, reserved_blocks=1, lookahead_tokens=lookahead, watermark=watermark
+        ),
+        prefill_context_limit=512,
+    )
+
+    capacity = model.find_engine_capacity_rps(EngineCapacityRequest(isl=isl, osl=0))
+
+    if admitted:
+        assert capacity is not None
+        assert capacity.rps == pytest.approx(2 / 0.01)
+        assert _prefill_query_shapes(forward) == [[(1, isl), (1, isl)]]
+    else:
+        assert capacity is None
+        assert not forward.estimate_calls
+
+
+def test_attention_dp_prefill_capacity_and_queue_drain_share_chunk_limit():
+    model, forward = _model(
+        worker_type="prefill",
+        estimate=lambda _: 10.0,
+        max_num_batched_tokens=1024,
+        max_num_seqs=1,
+        attention_dp_size=2,
+        prefill_shares_decode_budget=False,
+        prefill_chunk_size=256,
+    )
+    snapshots = [
+        ForwardPassMetrics(
+            dp_rank=rank,
+            queued_requests=QueuedRequestMetrics(
+                num_prefill_requests=1, sum_prefill_tokens=512
+            ),
+        )
+        for rank in range(2)
+    ]
+
+    drain_s = model.get_queued_prefill_time(snapshots)
+    capacity = model.find_engine_capacity_rps(EngineCapacityRequest(isl=512, osl=0))
+
+    assert drain_s == pytest.approx(0.02)
+    assert capacity is not None
+    assert capacity.ttft_s == pytest.approx(drain_s)
+    assert capacity.rps == pytest.approx(2 / drain_s)
+    assert _prefill_query_shapes(forward)[-1] == [(1, 256), (1, 256)]
+
+
+def test_attention_dp_prefill_capacity_keeps_long_prompt_on_one_rank() -> None:
+    model, forward = _model(
+        worker_type="prefill",
+        estimate=lambda _: 10.0,
+        max_num_batched_tokens=64,
+        attention_dp_size=2,
+    )
+
+    capacity = model.find_engine_capacity_rps(EngineCapacityRequest(isl=160, osl=0))
+
+    assert capacity is not None
+    # Two equal full chunks share one estimate, with a third round for the tail.
+    assert capacity.ttft_s == pytest.approx(0.03)
+    assert capacity.rps == pytest.approx(2 / 0.03)
+    assert _prefill_query_shapes(forward) == [
+        [(1, 64), (1, 64)],
+        [(1, 32), (1, 32)],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("ranks", "priced_batches", "expected_batch", "attempt_count"),
+    [
+        (2, (2,), 2, 2),
+        (2, (4,), 4, 2),
+        (2, (), None, 2),
+        (1, (1, 2), None, 3),
+    ],
+    ids=["larger-out-of-profile", "holes-in-profile", "no-estimates", "single-rank"],
+)
+def test_prefill_capacity_with_partial_estimator_coverage(
+    ranks: int,
+    priced_batches: tuple[int, ...],
+    expected_batch: Optional[int],
+    attempt_count: int,
+) -> None:
+    isl = 32
+    attempted: list[int] = []
+
+    def estimate(metrics_by_rank: list[dict[str, Any]]) -> Optional[float]:
+        tokens = sum(
+            rank["scheduled_requests"]["sum_prefill_tokens"] for rank in metrics_by_rank
+        )
+        batch = tokens // isl
+        attempted.append(batch)
+        return 10.0 if batch in priced_batches else None
+
+    model, _ = _model(
+        worker_type="prefill",
+        estimate=estimate,
+        max_num_batched_tokens=128 // ranks,
+        attention_dp_size=ranks,
+    )
+
+    capacity = model.find_engine_capacity_rps(EngineCapacityRequest(isl=isl, osl=0))
+
+    if expected_batch is None:
+        assert capacity is None
+    else:
+        assert capacity is not None
+        assert capacity.rps == pytest.approx(expected_batch / 0.01)
+    assert attempted == [ranks * batch for batch in range(1, attempt_count + 1)]
 
 
 def _slowest_rank_ms(metrics_by_rank: list[dict[str, Any]]) -> float:

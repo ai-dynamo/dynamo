@@ -19,6 +19,7 @@ from typing import Any, Optional
 
 from dynamo.planner.config.backend_components import WORKER_COMPONENT_NAMES
 from dynamo.planner.config.defaults import SubComponentType
+from dynamo.planner.core.types import PrefillKVLayout
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ class WorkerInfo:
     model_name: Optional[str] = None
     total_kv_blocks: Optional[int] = None
     kv_cache_block_size: Optional[int] = None
+    prefill_kv_allocation: Optional[PrefillKVLayout] = None
     max_num_seqs: Optional[int] = None
     max_num_batched_tokens: Optional[int] = None
     context_length: Optional[int] = None

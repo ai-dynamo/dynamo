@@ -249,11 +249,15 @@ class PlannerEnginePerfModel:
         if values is None:
             return None
         max_num_batched_tokens, max_num_seqs, max_kv_tokens = values
+        caps = self._capabilities
+        allocation = caps.prefill_kv_allocation if caps is not None else None
+        context_limit = (caps.context_length or None) if caps is not None else None
+        if self._config.backend == "vllm" and allocation is None:
+            allocation = "unreported"
         mixed_chunk = True
         chunk_size = None
         page_size = 1
         if self._config.backend == "sglang":
-            caps = self._capabilities
             mixed_chunk = caps.sglang_mixed_chunk if caps is not None else None
             if caps is not None:
                 chunk_size = caps.sglang_prefill_chunk_size
@@ -265,6 +269,8 @@ class PlannerEnginePerfModel:
             prefill_shares_decode_budget=mixed_chunk,
             prefill_chunk_size=chunk_size,
             prefill_page_size=page_size,
+            prefill_kv_allocation=allocation,
+            prefill_context_limit=context_limit,
         )
 
     def _build_options(self) -> dict[str, int]:

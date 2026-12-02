@@ -635,6 +635,20 @@ class PlannerEffects:
     retune_decisions: list[RetuneDecision] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class PrefillKVAllocation:
+    """Per-rank block pool and per-request admission geometry."""
+
+    block_size: int
+    max_admission_blocks: Optional[int] = None
+    reserved_blocks: int = 0
+    lookahead_tokens: int = 0
+    watermark: float = 0.0
+
+
+PrefillKVLayout = PrefillKVAllocation | Literal["unsupported", "unreported"]
+
+
 @dataclass
 class EngineCapabilities:
     """Static capabilities for a single engine stage (prefill or decode).
@@ -650,6 +664,7 @@ class EngineCapabilities:
     context_length: Optional[int] = None
     max_kv_tokens: Optional[int] = None
     kv_cache_block_size: Optional[int] = None
+    prefill_kv_allocation: Optional[PrefillKVLayout] = None
     speculative_nextn: Optional[int] = None
     sglang_mixed_chunk: Optional[bool] = None
     sglang_prefill_chunk_size: Optional[int] = None
