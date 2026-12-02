@@ -25,7 +25,7 @@ pub(crate) fn qualify(info: &EngineInfo) -> Result<(), DynamoError> {
         || info.context_length.is_none_or(|limit| limit < 2)
     {
         return Err(client::invalid_argument(
-            "--systemone-serial requires SGLang 0.5.23, max-running-requests=1, DP=1, aggregated serving, no speculative decoding or reasoning parser, and no auto-truncation",
+            "--enable-decisions requires SGLang 0.5.23, max-running-requests=1, DP=1, aggregated serving, no speculative decoding or reasoning parser, and no auto-truncation",
         ));
     }
     Ok(())

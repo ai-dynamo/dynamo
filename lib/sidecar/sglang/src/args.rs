@@ -19,8 +19,8 @@ use dynamo_sidecar_common::SidecarArgs;
 pub struct Args {
     /// Enable experimental serialized text decisions. Also launch SGLang
     /// with --max-running-requests 1 --disable-overlap-schedule.
-    #[arg(long, env = "DYN_SGLANG_SYSTEMONE_SERIAL")]
-    pub systemone_serial: bool,
+    #[arg(long, env = "DYN_SGLANG_ENABLE_DECISIONS")]
+    pub enable_decisions: bool,
     #[command(flatten)]
     pub sidecar: SidecarArgs,
 
@@ -47,7 +47,7 @@ impl Args {
     pub fn engine_options(self) -> SglangEngineOptions {
         let mut common = self.sidecar.common;
         SglangEngineOptions {
-            systemone_serial: self.systemone_serial,
+            enable_decisions: self.enable_decisions,
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
             bootstrap_host: self.bootstrap_host,
@@ -77,16 +77,16 @@ mod tests {
             !Args::try_parse_from(arguments)
                 .unwrap()
                 .engine_options()
-                .systemone_serial
+                .enable_decisions
         );
         let options = Args::try_parse_from(arguments.into_iter().chain([
-            "--systemone-serial",
+            "--enable-decisions",
             "--disaggregation-mode",
             "decode",
         ]))
         .unwrap()
         .engine_options();
-        assert!(options.systemone_serial);
+        assert!(options.enable_decisions);
         assert!(options.validate().is_err());
     }
 

@@ -1807,8 +1807,33 @@ mod tests {
     }
 
     #[test]
+    fn sglang_scoring_without_http_keeps_decisions_but_not_native_generate() {
+        use dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY;
+
+        let model = Model::new("scoring-model".into());
+        let (workers, _tx) = systemone_worker_set("ns", |card| {
+            card.runtime_config
+                .runtime_data
+                .remove(SGLANG_GENERATE_CAPABILITY);
+        });
+        let engine = workers.generate_engine.as_ref().unwrap().clone();
+        model.add_worker_set("ns".into(), workers);
+        let selected = model.get_systemone_execution_selection(2).unwrap();
+        assert!(Arc::ptr_eq(&selected.engine, &engine));
+        assert_eq!(
+            selected.backend,
+            dynamo_model_card::model_card::ScoringBackend::Sglang
+        );
+        assert!(
+            model
+                .get_generate_engine_for_capability(SGLANG_GENERATE_CAPABILITY)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn systemone_selection_distinguishes_unsupported_from_unavailable() {
-        let unsupported: [fn(&mut ModelDeploymentCard); 9] = [
+        let unsupported: [fn(&mut ModelDeploymentCard); 8] = [
             |card| {
                 card.runtime_config
                     .runtime_data
@@ -1819,11 +1844,6 @@ mod tests {
             },
             |card| {
                 card.runtime_config.max_num_seqs = Some(2);
-            },
-            |card| {
-                card.runtime_config.runtime_data.remove(
-                    dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY,
-                );
             },
             |card| {
                 card.worker_type = None;

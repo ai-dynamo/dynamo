@@ -41,7 +41,7 @@ If an output stream closes early without an error, the sidecar treats the closur
 
 ### Experimental Text Decisions
 
-Set `DYN_SGLANG_SYSTEMONE_SERIAL=true` (or pass `--systemone-serial` to `dynamo-sglang-sidecar`) to opt in to causal scoring for OpenAI `POST /v1/decisions` and Jev `POST /v1/systemone`. Decision scoring uses the Rust server's native `sglang.api.v1.SglangService.Generate` RPC with `token_ids_logprob` and `max_new_tokens=0`. It does not proxy native Decisions HTTP routes or add SGLang-native public request and response schemas. The public [decision API contracts](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/use-cases/decision-model/apis.md) remain unchanged.
+Set `DYN_SGLANG_ENABLE_DECISIONS=true` (or pass `--enable-decisions` to `dynamo-sglang-sidecar`) to opt in to causal scoring for OpenAI `POST /v1/decisions` and Jev `POST /v1/systemone`. Separately enable both frontend routes with `--enable-decisions` or `DYN_ENABLE_DECISIONS=true`. Decision scoring uses the Rust server's native `sglang.api.v1.SglangService.Generate` RPC with `token_ids_logprob` and `max_new_tokens=0`. It does not proxy native Decisions HTTP routes or add SGLang-native public request and response schemas. The public [decision API contracts](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/use-cases/decision-model/apis.md) remain unchanged.
 
 The initial profile requires SGLang `0.5.23`, `SGLANG_RUST_SERVER=1`, incremental streaming, `--max-running-requests 1`, `--disable-overlap-schedule`, DP=1, aggregated serving, no speculative decoding or engine reasoning parser, and no automatic truncation. The sidecar checks the reported runtime profile and requires a successful native scoring probe before advertising the capability. Native gRPC metadata does not report the overlap-scheduling setting; the operator must supply the required launch flag. A startup probe is not numerical or model-quality qualification.
 
@@ -50,7 +50,7 @@ Keep pipeline parallelism at one and disable text diffusion and priority preempt
 With matching native-engine and Dynamo builds, the existing launcher accepts:
 
 ```bash
-DYN_SGLANG_SYSTEMONE_SERIAL=true MAX_CONCURRENT_SEQS=1 \
+DYN_ENABLE_DECISIONS=true DYN_SGLANG_ENABLE_DECISIONS=true MAX_CONCURRENT_SEQS=1 \
   bash lib/sidecar/sglang/launch/agg.sh --disable-overlap-schedule
 ```
 

@@ -43,7 +43,7 @@ pub struct SglangEngine {
     /// bootstrap.
     table: NodeTable,
     native_http_max_event_bytes: usize,
-    systemone_serial: bool,
+    enable_decisions: bool,
     state: OnceCell<StartedState>,
     cancel: CancellationToken,
     /// Cancelled once SGLang is lost after `start`, with the reason set first.
@@ -89,7 +89,7 @@ pub enum BootstrapHostFallback {
 pub struct SglangEngineOptions {
     /// Opt in to the serialized text decision profile. The native runtime
     /// must also be launched with overlap scheduling disabled.
-    pub systemone_serial: bool,
+    pub enable_decisions: bool,
     /// A listener of the SGLang node this engine serves.
     pub endpoint: GrpcEndpoint,
     pub transport: GrpcTransportConfig,
@@ -117,7 +117,7 @@ impl SglangEngineOptions {
     /// and worker settings.
     pub fn new(endpoint: GrpcEndpoint) -> Self {
         Self {
-            systemone_serial: false,
+            enable_decisions: false,
             endpoint,
             transport: GrpcTransportConfig::default(),
             bootstrap_host: None,
@@ -131,7 +131,7 @@ impl SglangEngineOptions {
     /// Reject settings this engine cannot serve, before contacting SGLang.
     pub fn validate(&self) -> Result<(), DynamoError> {
         self.transport.validate()?;
-        if self.systemone_serial
+        if self.enable_decisions
             && (self.worker.enable_rl
                 || self.worker.disaggregation_mode != DisaggregationMode::Aggregated)
         {
@@ -165,7 +165,7 @@ impl SglangEngine {
         discovery: EngineInfo,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
         let SglangEngineOptions {
-            systemone_serial,
+            enable_decisions,
             endpoint,
             transport,
             bootstrap_host,
@@ -174,7 +174,7 @@ impl SglangEngine {
             structural_tag,
             worker,
         } = options;
-        if systemone_serial {
+        if enable_decisions {
             crate::decisions::qualify(&discovery)?;
         }
         let disaggregation_mode = discovery.disaggregation_mode;
@@ -226,7 +226,7 @@ impl SglangEngine {
                 bootstrap_host,
                 table: discovery.table,
                 native_http_max_event_bytes: native_http_max_event_bytes.get(),
-                systemone_serial,
+                enable_decisions,
                 state: OnceCell::new(),
                 cancel: CancellationToken::new(),
                 lost: CancellationToken::new(),
@@ -368,7 +368,7 @@ impl LLMEngine for SglangEngine {
         .await?;
         let infos: Vec<_> = started.iter().map(|(_, info)| info).collect();
         let node = NodeInfo::from_listeners(table, &infos, mode)?;
-        if self.systemone_serial {
+        if self.enable_decisions {
             crate::decisions::qualify(&node.engine)?;
             crate::decisions::probe(&mut started[0].0.stream_client(), deadline).await?;
         }
@@ -379,13 +379,10 @@ impl LLMEngine for SglangEngine {
             self.bootstrap_host.clone(),
             node.bootstrap_ports[0],
         )?;
-        if self.systemone_serial {
+        if self.enable_decisions {
             config
                 .runtime_data
                 .insert(SGLANG_SYSTEMONE_SERIAL_V1.into(), true.into());
-            config
-                .runtime_data
-                .insert(crate::generate_format::CAPABILITY.into(), true.into());
         }
         // Before native HTTP readiness, which may spend the rest of the
         // startup deadline: the worker group's DNS lookup needs some of it.
@@ -487,7 +484,7 @@ impl LLMEngine for SglangEngine {
             prefill_rank: dispatch.prefill_rank,
             global_dp_size: listeners.global_dp_size,
         };
-        let scoring = if self.systemone_serial {
+        let scoring = if self.enable_decisions {
             crate::decisions::request(&request, dispatched.rid())?
         } else {
             None
