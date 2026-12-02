@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Response, Version, header};
+use axum::http::{Response, StatusCode, Version, header};
 use axum::response::IntoResponse;
 
 use super::RouteDoc;
@@ -44,6 +44,7 @@ use dynamo_runtime::metrics::{
     tokio_perf::{ensure_tokio_perf_metrics_registered_prometheus, tokio_metrics_and_canary_loop},
     transport_metrics::ensure_transport_metrics_registered_prometheus,
 };
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use std::net::SocketAddr;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -179,6 +180,51 @@ async fn track_inflight_inference(
 
     let response = next.run(request).await;
     track_inflight_response(response, permit)
+}
+
+/// Bound the encoded stream before the decompressor strips Content-Length.
+async fn limit_zstd_request_body(
+    axum::extract::State(limit): axum::extract::State<usize>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let Some(encoding) = request.headers().get(header::CONTENT_ENCODING) else {
+        return next.run(request).await;
+    };
+    if !encoding.as_bytes().eq_ignore_ascii_case(b"zstd") {
+        return next.run(request).await;
+    }
+
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|length| length > limit as u64)
+    {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+
+    // tower-http expects a lowercase token.
+    request.headers_mut().insert(
+        header::CONTENT_ENCODING,
+        header::HeaderValue::from_static("zstd"),
+    );
+    let wire_limit_exceeded = Arc::new(AtomicBool::new(false));
+    let exceeded = wire_limit_exceeded.clone();
+    let request = request.map(|body| {
+        Body::new(Limited::new(body, limit).map_err(move |error| {
+            if error.is::<LengthLimitError>() {
+                exceeded.store(true, Ordering::Relaxed);
+            }
+            error
+        }))
+    });
+    let response = next.run(request).await;
+    // Body extractors can translate the decoder's read error before it reaches this layer.
+    if wire_limit_exceeded.load(Ordering::Relaxed) {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    response
 }
 
 /// HTTP service shared state
@@ -1497,17 +1543,9 @@ impl HttpServiceConfigBuilder {
         }
         inference_router = inference_router
             .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true))
-            .layer(axum::middleware::map_request(
-                |mut request: axum::extract::Request| async move {
-                    // tower-http matches lowercase bytes. HTTP content codings are case insensitive.
-                    if let Some(encoding) = request.headers_mut().get_mut(header::CONTENT_ENCODING)
-                        && encoding.as_bytes() != b"zstd"
-                        && encoding.as_bytes().eq_ignore_ascii_case(b"zstd")
-                    {
-                        *encoding = header::HeaderValue::from_static("zstd");
-                    }
-                    request
-                },
+            .layer(axum::middleware::from_fn_with_state(
+                dynamo_http_server::request::get_body_limit(),
+                limit_zstd_request_body,
             ));
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
@@ -1988,6 +2026,61 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn zstd_wire_limit_checks_declared_and_streamed_bytes() {
+        use tower::ServiceExt;
+
+        let json = b"{}";
+        let encoded = bytes::Bytes::from(zstd::stream::encode_all(json.as_slice(), 0).unwrap());
+        let limit = encoded.len() - 1;
+        let router = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::post(|body: Result<bytes::Bytes, axum::extract::rejection::BytesRejection>| async move {
+                    match body {
+                        Ok(bytes) => (StatusCode::OK, bytes).into_response(),
+                        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }),
+            )
+            .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true))
+            .layer(axum::middleware::from_fn_with_state(limit, limit_zstd_request_body));
+
+        for known_length in [true, false] {
+            let request =
+                axum::extract::Request::post("/").header(header::CONTENT_ENCODING, "Zstd");
+            let request = if known_length {
+                request.header(header::CONTENT_LENGTH, encoded.len())
+            } else {
+                request
+            };
+            let chunks = futures::stream::iter([
+                Ok::<_, std::convert::Infallible>(encoded.slice(..limit)),
+                Ok(encoded.slice(limit..)),
+            ]);
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::from_stream(chunks)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "known length: {known_length}"
+            );
+        }
+
+        let plain = vec![b' '; encoded.len()];
+        let request = axum::extract::Request::post("/")
+            .header(header::CONTENT_LENGTH, plain.len())
+            .body(Body::from(plain))
+            .unwrap();
+        assert_eq!(
+            router.oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
     }
 
     #[rstest::rstest]

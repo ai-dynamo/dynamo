@@ -51,7 +51,8 @@ zstd -q -c request.json | curl http://localhost:8000/v1/chat/completions \
   --data-binary @-
 ```
 
-The frontend applies the request body size limit after decompression.
+The frontend applies the request body size limit to both the compressed upload
+and the decompressed JSON.
 
 <ParamField path="--http-host" type="string" default="0.0.0.0">
   HTTP listen address: an IPv4 or IPv6 address, with optional brackets around IPv6. `0.0.0.0`
