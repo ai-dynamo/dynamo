@@ -423,7 +423,7 @@ By default, AIPerf results will be saved in `/tmp/bench_artifacts` of the contai
 |------------|-----------------|-------|
 | `concurrency: 48 (=12x4)` | `--concurrency 48` | Use total concurrency when benchmarking via the frontend |
 | ISL/OSL targets | `--isl 4000 --osl 500` | Match your AIC inputs |
-| - | `--num-requests 800` | Use `concurrency × 40` minimum for statistical stability |
+| - | `--num-requests 1920` | Use `concurrency × 40` minimum for statistical stability |
 | - | `--extra-inputs "ignore_eos:true"` | Ensures exact OSL tokens generated |
 
 > **Note on concurrency**: AIC reports concurrency as `total (=bs × replicas)`. When benchmarking through the frontend (which routes to all replicas), use the total value. If benchmarking a single replica directly, use the per-replica `bs` value instead.
@@ -452,7 +452,7 @@ spec:
             -u http://dynamo-agg-frontend:8000 \
             --isl 4000 --isl-stddev 0 \
             --osl 500 --osl-stddev 0 \
-            --num-requests 800 \
+            --num-requests 1920 \
             --concurrency 48 \
             --streaming \
             --extra-inputs "ignore_eos:true" \
