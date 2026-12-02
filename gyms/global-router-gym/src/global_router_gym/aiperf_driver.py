@@ -124,6 +124,20 @@ def build_aiperf_command(
                 str(src.seed),
             ]
         )
+        if src.prompt_tokens_stddev > 0:
+            cmd.extend(
+                [
+                    "--synthetic-input-tokens-stddev",
+                    str(int(round(src.prompt_tokens_stddev))),
+                ]
+            )
+        if src.output_tokens_stddev > 0:
+            cmd.extend(
+                [
+                    "--output-tokens-stddev",
+                    str(int(round(src.output_tokens_stddev))),
+                ]
+            )
 
     exec_spec = stream.execution
     if exec_spec.mode == "fixed_schedule":
@@ -215,7 +229,10 @@ def _build_worker_job_payload(
             )
             turns = src.turns_per_session
             prompt_tokens = src.prompt_tokens_mean
+            prompt_tokens_stddev = src.prompt_tokens_stddev
             output_tokens = src.output_tokens_mean
+            output_tokens_stddev = src.output_tokens_stddev
+            shared_prefix_ratio = src.shared_prefix_ratio
             tool_wait_ms = src.tool_wait_ms_mean
             seed = src.seed
         else:
@@ -225,7 +242,10 @@ def _build_worker_job_payload(
             )
             turns = 4
             prompt_tokens = 256
+            prompt_tokens_stddev = 0.0
             output_tokens = 32
+            output_tokens_stddev = 0.0
+            shared_prefix_ratio = 0.7
             tool_wait_ms = 100.0
             seed = 42
 
@@ -260,13 +280,27 @@ def _build_worker_job_payload(
                 )
                 for _ in range(turns)
             ]
+            if prompt_tokens_stddev > 0:
+                sampled_isl = int(round(rng.gauss(prompt_tokens, prompt_tokens_stddev)))
+                lo = max(16, int(round(prompt_tokens * 0.25)))
+                hi = max(lo + 16, int(round(prompt_tokens * 3.0)))
+                req_isl = max(lo, min(hi, sampled_isl))
+            else:
+                req_isl = prompt_tokens
+            if output_tokens_stddev > 0:
+                sampled_osl = int(round(rng.gauss(output_tokens, output_tokens_stddev)))
+                req_osl = max(1, min(1024, sampled_osl))
+            else:
+                req_osl = max(1, output_tokens)
             sessions.append(
                 {
                     "session_id": sid,
+                    "session_idx": s_idx,
                     "start_offset_ms": round(t_offset_ms, 2),
                     "turn_models": turn_models,
-                    "max_tokens": min(128, max(8, output_tokens)),
-                    "prompt_chars": min(4096, max(32, prompt_tokens * 3)),
+                    "max_tokens": min(1024, max(1, req_osl)),
+                    "prompt_tokens": max(16, req_isl),
+                    "shared_prefix_ratio": shared_prefix_ratio,
                     "tool_wait_ms": tool_wait_ms,
                 }
             )
@@ -298,10 +332,39 @@ def _build_worker_job_payload(
 _REMOTE_SSE_WORKER_SCRIPT = r"""
 import concurrent.futures
 import json
+import random
 import sys
 import time
 import urllib.error
 import urllib.request
+
+_VOCAB = (
+    "invoice", "shipment", "refund", "account", "billing", "latency", "upgrade",
+    "renewal", "security", "network", "support", "warranty", "schedule", "delivery",
+    "payment", "policy", "access", "portal", "service", "cluster", "region",
+    "gateway", "balance", "credit", "ticket", "status", "alert", "review",
+    "confirm", "update", "report", "metric", "order", "routing", "queue", "batch",
+)
+
+def build_prompt(sess, turn_idx):
+    target_tokens = int(sess.get("prompt_tokens") or max(16, int(sess.get("prompt_chars", 128)) // 4))
+    shared_ratio = float(sess.get("shared_prefix_ratio", 0.0))
+    # Reserve ~28 tokens for chat template + instruction framing; ~1 token per space-delimited word.
+    body_words = max(8, target_tokens - 28)
+    shared_words = int(body_words * max(0.0, min(1.0, shared_ratio)))
+    unique_words = body_words - shared_words
+    seed_val = int(sess.get("session_idx", 0)) * 1009 + turn_idx * 97 + 13
+    rng = random.Random(seed_val)
+    parts = []
+    if shared_words > 0:
+        srng = random.Random(int(sess.get("session_idx", 0)) * 31 + 7)
+        parts.append(" ".join(srng.choice(_VOCAB) for _ in range(shared_words)))
+    if unique_words > 0:
+        parts.append(" ".join(rng.choice(_VOCAB) for _ in range(unique_words)))
+    body = " ".join(parts)
+    if turn_idx == 0 and shared_ratio == 0.0:
+        return f"Classify request {sess['session_id']}: {body}. Return label:"
+    return f"[session={sess['session_id']}] {body} turn={turn_idx}: respond briefly."
 
 def scrape(url, timeout):
     if not url:
@@ -324,6 +387,7 @@ def send_turn(base_url, model, session_id, session_header, credential_id, prompt
         "messages": [{"role": "user", "content": prompt_text}],
         "max_tokens": max_tokens,
         "stream": True,
+        "stream_options": {"include_usage": True},
     }
     headers = {"Content-Type": "application/json"}
     if session_header != "none" and session_id:
@@ -341,6 +405,8 @@ def send_turn(base_url, model, session_id, session_header, credential_id, prompt
     last_tok_t = None
     chunk_times = []
     out_tokens = 0
+    usage_prompt = None
+    usage_completion = None
     status = None
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -356,26 +422,38 @@ def send_turn(base_url, model, session_id, session_header, credential_id, prompt
                     evt = json.loads(data_str)
                 except Exception:
                     continue
+                usage = evt.get("usage")
+                if isinstance(usage, dict):
+                    if usage.get("prompt_tokens") is not None:
+                        usage_prompt = int(usage["prompt_tokens"])
+                    if usage.get("completion_tokens") is not None:
+                        usage_completion = int(usage["completion_tokens"])
                 choices = evt.get("choices") or []
                 if choices:
-                    now = time.monotonic()
-                    if first_tok_t is None:
-                        first_tok_t = now
-                    else:
-                        chunk_times.append((now - last_tok_t) * 1000.0)
-                    last_tok_t = now
-                    out_tokens += 1
+                    delta = choices[0].get("delta") or {}
+                    has_content = bool(delta.get("content") or delta.get("reasoning_content"))
+                    if has_content or choices[0].get("finish_reason") is None:
+                        now = time.monotonic()
+                        if first_tok_t is None:
+                            first_tok_t = now
+                        else:
+                            chunk_times.append((now - last_tok_t) * 1000.0)
+                        last_tok_t = now
+                        if has_content:
+                            out_tokens += 1
         t_end = time.monotonic()
+        effective_out = usage_completion if usage_completion is not None else out_tokens
         ttft_ms = (first_tok_t - t0) * 1000.0 if first_tok_t is not None else (t_end - t0) * 1000.0
         itl_ms = (sum(chunk_times) / len(chunk_times)) if chunk_times else None
         return {
-            "ok": status == 200 and out_tokens > 0,
+            "ok": status == 200 and effective_out > 0,
             "status_code": status,
             "ttft_ms": round(ttft_ms, 3),
             "itl_ms": round(itl_ms, 3) if itl_ms is not None else None,
             "e2e_ms": round((t_end - t0) * 1000.0, 3),
-            "output_tokens": out_tokens,
-            "error": None if (status == 200 and out_tokens > 0) else f"status={status} chunks={out_tokens}",
+            "input_tokens": usage_prompt,
+            "output_tokens": effective_out,
+            "error": None if (status == 200 and effective_out > 0) else f"status={status} out={effective_out}",
         }
     except Exception as exc:
         t_end = time.monotonic()
@@ -386,6 +464,7 @@ def send_turn(base_url, model, session_id, session_header, credential_id, prompt
             "ttft_ms": None,
             "itl_ms": None,
             "e2e_ms": round((t_end - t0) * 1000.0, 3),
+            "input_tokens": None,
             "output_tokens": 0,
             "error": str(exc),
         }
@@ -396,11 +475,10 @@ def run_session(cohort, sess, run_start_mono, deadline_mono, timeout):
     if wait_s > 0:
         time.sleep(wait_s)
     records = []
-    prefix = f"[session={sess['session_id']}] " + ("context " * max(1, sess["prompt_chars"] // 32))
     for idx, model in enumerate(sess["turn_models"]):
         if time.monotonic() > deadline_mono:
             break
-        prompt = f"{prefix} turn={idx}: summarize status briefly."
+        prompt = build_prompt(sess, idx)
         res = send_turn(
             cohort["endpoint_url"],
             model,
@@ -411,13 +489,14 @@ def run_session(cohort, sess, run_start_mono, deadline_mono, timeout):
             sess["max_tokens"],
             timeout,
         )
+        if res.get("input_tokens") is None:
+            res["input_tokens"] = int(sess.get("prompt_tokens") or max(1, len(prompt) // 4))
         res.update({
             "stream_id": cohort["stream_id"],
             "tenant_id": cohort["tenant_id"],
             "client_region": cohort["client_region"],
             "model": model,
             "session_id": sess["session_id"],
-            "input_tokens": max(1, len(prompt) // 4),
         })
         records.append(res)
         if not res["ok"]:
@@ -439,7 +518,9 @@ def main():
     deadline_mono = run_start_mono + job["duration_ms"] / 1000.0
     all_records = []
     tasks = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+    total_sessions = sum(len(c["sessions"]) for c in job["cohorts"])
+    workers = min(256, max(32, total_sessions))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         for cohort in job["cohorts"]:
             for sess in cohort["sessions"]:
                 tasks.append(pool.submit(run_session, cohort, sess, run_start_mono, deadline_mono, job["timeout_sec"]))
@@ -653,7 +734,60 @@ def run_cohorts_aws_ssm(
         )
 
     start_at = time.time() + start_barrier_sec
-    script_b64 = base64.b64encode(_REMOTE_SSE_WORKER_SCRIPT.encode("utf-8")).decode("ascii")
+    script_gz_b64 = base64.b64encode(
+        gzip.compress(_REMOTE_SSE_WORKER_SCRIPT.encode("utf-8"))
+    ).decode("ascii")
+
+    def _ssm_run_sync(region: str, instance_id: str, command: str) -> str:
+        resp = subprocess.run(
+            [
+                "aws",
+                "ssm",
+                "send-command",
+                "--region",
+                region,
+                "--instance-ids",
+                instance_id,
+                "--document-name",
+                "AWS-RunShellScript",
+                "--parameters",
+                json.dumps({"commands": [command]}),
+                "--output",
+                "json",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cid = json.loads(resp.stdout)["Command"]["CommandId"]
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            inv = subprocess.run(
+                [
+                    "aws",
+                    "ssm",
+                    "get-command-invocation",
+                    "--region",
+                    region,
+                    "--command-id",
+                    cid,
+                    "--instance-id",
+                    instance_id,
+                    "--output",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if inv.returncode == 0:
+                d = json.loads(inv.stdout)
+                st = d.get("Status")
+                if st == "Success":
+                    return d.get("StandardOutputContent", "")
+                if st not in ("Pending", "InProgress", "Delayed"):
+                    raise RuntimeError(f"SSM helper {cid} failed: {st}: {d.get('StandardErrorContent', '')}")
+            time.sleep(1.0)
+        raise TimeoutError(f"SSM helper {cid} timed out")
 
     dispatched: list[tuple[str, str, str]] = []  # (region, instance_id, command_id)
     for region, region_plans in plans_by_region.items():
@@ -665,15 +799,19 @@ def run_cohorts_aws_ssm(
             timeout_sec=timeout_sec,
             max_sessions_per_cohort=max_sessions_per_cohort,
         )
-        job_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+        job_gz_b64 = base64.b64encode(
+            gzip.compress(json.dumps(payload).encode("utf-8"))
+        ).decode("ascii")
         shell_cmd = (
             f"python3 -c 'import base64,gzip,subprocess,sys; "
-            f"s=base64.b64decode(\"{script_b64}\").decode(); "
-            f"j=base64.b64decode(\"{job_b64}\"); "
+            f"s=gzip.decompress(base64.b64decode(\"{script_gz_b64}\")).decode(); "
+            f"j=gzip.decompress(base64.b64decode(\"{job_gz_b64}\")); "
             f"p=subprocess.run([\"python3\",\"-c\",s],input=j,capture_output=True); "
             f"open(\"/tmp/gr_gym_out.json\",\"wb\").write(p.stdout); "
             f"sys.stderr.buffer.write(p.stderr); "
-            f"sys.stdout.write(\"GZIP_B64:\" + base64.b64encode(gzip.compress(p.stdout)).decode(\"ascii\")) if p.returncode == 0 else None; "
+            f"b=base64.b64encode(gzip.compress(p.stdout)).decode(\"ascii\") if p.returncode == 0 else \"\"; "
+            f"open(\"/tmp/gr_gym_out.b64\",\"w\").write(b) if p.returncode == 0 else None; "
+            f"sys.stdout.write((\"GZIP_B64:\" + b) if len(b) <= 20000 else (\"GZIP_FILE:/tmp/gr_gym_out.b64:\" + str(len(b)))) if p.returncode == 0 else None; "
             f"sys.exit(p.returncode)'"
         )
         send_resp = subprocess.run(
@@ -751,6 +889,20 @@ def run_cohorts_aws_ssm(
             stdout = data.get("StandardOutputContent", "").strip()
             if stdout.startswith("GZIP_B64:"):
                 raw_json = gzip.decompress(base64.b64decode(stdout[len("GZIP_B64:"):])).decode("utf-8")
+                parsed = json.loads(raw_json)
+            elif stdout.startswith("GZIP_FILE:"):
+                _, remote_path, total_len_str = stdout.split(":", 2)
+                total_len = int(total_len_str)
+                chunks: list[str] = []
+                step = 18000
+                for offset in range(0, total_len, step):
+                    chunk = _ssm_run_sync(
+                        region,
+                        instance_id,
+                        f'python3 -c "s=open({remote_path!r}).read(); print(s[{offset}:{offset + step}], end=str())"',
+                    )
+                    chunks.append(chunk)
+                raw_json = gzip.decompress(base64.b64decode("".join(chunks))).decode("utf-8")
                 parsed = json.loads(raw_json)
             else:
                 parsed = json.loads(stdout)
