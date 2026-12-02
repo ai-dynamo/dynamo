@@ -108,6 +108,10 @@ def _generate_dgd_from_pick(
                     int(row["total_gpus_needed"]),
                     original_total_gpus,
                 )
+                # The generator sizes workers from the row's own total when it
+                # has one, so cap that as well.
+                row = row.copy()
+                row["total_gpus_needed"] = clamped_total_gpus
             tc.total_gpus = clamped_total_gpus
 
         k8s_overrides = _build_k8s_overrides(dgdr, tc.primary_backend_name)

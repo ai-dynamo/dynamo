@@ -200,3 +200,32 @@ class TestAutoscaleSuppressesRescale:
         assert overrides is not None
         assert overrides.get("K8sConfig", {}).get("k8s_pvc_name") == "qwen3-30b-a3b"
         assert captured["total_gpus"] == 0
+
+
+class TestGpuBudgetIsAHardCap:
+    """A picked row can ask for more GPUs than the DGDR allows."""
+
+    def test_row_over_budget_is_sized_to_the_budget(self):
+        """The generator sizes workers from the row, so the row is capped too."""
+        row = _make_picked_row()
+        row["total_gpus_needed"] = 16
+        seen: dict = {}
+
+        def fake_generate_backend_artifacts(params, **_kw):
+            seen["workers"] = params["WorkerConfig"]
+            return {"k8s_deploy.yaml": ""}
+
+        with patch(
+            "dynamo.profiler.rapid.generate_backend_artifacts",
+            side_effect=fake_generate_backend_artifacts,
+        ):
+            _generate_dgd_from_pick(
+                _make_dgdr(), row, "disagg", {"disagg": _make_task()}, "load_match"
+            )
+
+        workers = seen["workers"]
+        gpus = (
+            workers["prefill_workers"] * workers["prefill_gpus_per_worker"]
+            + workers["decode_workers"] * workers["decode_gpus_per_worker"]
+        )
+        assert gpus == 8
