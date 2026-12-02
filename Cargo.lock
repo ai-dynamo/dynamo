@@ -3209,6 +3209,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
  "utoipa 5.5.0",
  "utoipa-swagger-ui",
  "uuid",

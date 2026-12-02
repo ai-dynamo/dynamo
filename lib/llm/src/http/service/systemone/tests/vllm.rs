@@ -88,7 +88,8 @@ async fn mixed_profiles_route_the_whole_request_before_admission() {
         if backend == ScoringBackend::Vllm {
             configure_selection(&mut selected);
         } else {
-            selected.card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+            selected.card.worker_type =
+                Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
             selected.card.runtime_config.max_num_seqs = Some(1);
             selected.card.runtime_config.data_parallel_size = 1;
             for capability in ["sglang_generate", "sglang_systemone_serial_v1"] {

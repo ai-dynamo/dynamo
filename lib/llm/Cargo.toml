@@ -94,6 +94,7 @@ tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 validator = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 zmq = { workspace = true }
 

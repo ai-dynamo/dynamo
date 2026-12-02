@@ -2602,6 +2602,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "url",
  "utoipa 5.5.0",
  "utoipa-swagger-ui",
  "uuid",

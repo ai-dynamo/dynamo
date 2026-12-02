@@ -8,7 +8,6 @@ use crate::{
     entrypoint::{EngineConfig, input::common},
     grpc::service::kserve,
 };
-use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_discovery::{ModelManager, ModelWatcher, engines::StreamingEngineAdapter};
 use dynamo_frontend_protocols::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
@@ -18,6 +17,7 @@ use dynamo_model_card::{
     local_model::runtime_config::TokenizerBackend, router_config::RouterConfig,
 };
 use dynamo_runtime::DistributedRuntime;
+use dynamo_runtime::namespace::NamespaceFilter;
 
 /// Build and run an KServe gRPC service
 pub async fn run(

@@ -13,7 +13,6 @@ use crate::{
         service_v2::{self, HttpService},
     },
 };
-use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_discovery::{
     ChatEngineFactoryCallback, ModelManager, ModelUpdate, ModelWatcher,
     engines::StreamingEngineAdapter,
@@ -28,6 +27,7 @@ use dynamo_model_card::{
 use dynamo_router_host::plugins::RouterPluginBuilder;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::metrics::MetricsHierarchy;
+use dynamo_runtime::namespace::NamespaceFilter;
 
 /// Dynamo's complete discovery-backed HTTP frontend.
 ///

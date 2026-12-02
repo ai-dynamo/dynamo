@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use ::http::StatusCode;
 
-use crate::{DYN_HTTP_OVERLOAD_STATUS_CODE, DynamoError};
+use crate::{DYN_HTTP_OVERLOAD_STATUS_CODE, DynamoError, PublicDetails};
 
 fn parse_overload_status_code(value: Option<&str>) -> StatusCode {
     let default = StatusCode::from_u16(529).expect("529 is a valid HTTP status code");
@@ -300,6 +300,171 @@ impl std::fmt::Display for SanitizedError {
                 f.write_str("Internal server error")
             }
         }
+    }
+}
+
+/// Decoded context-length bounds shared by protocol renderers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextLengthDetails {
+    pub limit: u64,
+    pub actual: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+}
+
+impl ContextLengthDetails {
+    pub fn from_public_details(details: &PublicDetails) -> Option<Self> {
+        match details {
+            PublicDetails::ContextLength {
+                limit,
+                actual,
+                prompt_tokens,
+            } => Some(Self {
+                limit: *limit,
+                actual: *actual,
+                prompt_tokens: *prompt_tokens,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn context_length_details(error: &DynamoError) -> Option<ContextLengthDetails> {
+    ContextLengthDetails::from_public_details(error.public_details()?)
+}
+
+/// Protocols whose clients classify overflows by their own substrings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    OpenAi,
+    Anthropic,
+}
+
+/// Render the client-visible message for a semantic error.
+///
+/// An explicit public message wins. Otherwise a context-length rejection is
+/// rendered in the protocol's own wording; every other class keeps the
+/// class-level fallback supplied by the caller.
+pub fn public_message_for(error: &DynamoError, protocol: Protocol) -> Option<String> {
+    error
+        .public_message()
+        .map(str::to_owned)
+        .or_else(|| match protocol {
+            Protocol::OpenAi => context_length_public_message(error),
+            Protocol::Anthropic => anthropic_context_length_public_message(error),
+        })
+}
+
+/// Render the client-visible message for a context-length rejection.
+pub fn context_length_public_message(error: &DynamoError) -> Option<String> {
+    openai_context_length_message(context_length_details(error)?)
+}
+
+/// Render the OpenAI context-length sentence from structured bounds.
+pub fn openai_context_length_message(details: ContextLengthDetails) -> Option<String> {
+    let actual = details.actual.filter(|actual| *actual >= details.limit)?;
+    let limit = details.limit;
+
+    if let Some(prompt_tokens) = details.prompt_tokens {
+        if prompt_tokens >= limit {
+            return Some(if prompt_tokens == limit {
+                format!(
+                    "This model's maximum context length is {limit} tokens. However, your \
+                     messages resulted in {prompt_tokens} tokens, which leaves no room for \
+                     output. Please reduce the length of the messages.",
+                )
+            } else {
+                format!(
+                    "This model's maximum context length is {limit} tokens. However, your \
+                     messages resulted in {prompt_tokens} tokens. Please reduce the length of \
+                     the messages.",
+                )
+            });
+        }
+
+        let output = requested_output_phrase(actual.saturating_sub(prompt_tokens));
+        return Some(if actual == limit {
+            format!(
+                "This model's maximum context length is {limit} tokens. However, your request \
+                 would use {prompt_tokens} prompt tokens plus {output}, which leaves no room for \
+                 output. Please reduce the length of the messages or the requested output.",
+            )
+        } else {
+            format!(
+                "This model's maximum context length is {limit} tokens. However, your request \
+                 would use {prompt_tokens} prompt tokens plus {output} ({actual} tokens total). \
+                 Please reduce the length of the messages or the requested output.",
+            )
+        });
+    }
+
+    Some(if actual == limit {
+        format!(
+            "This model's maximum context length is {limit} tokens. However, your request \
+             resulted in {actual} tokens, which leaves no room for output. Please reduce the \
+             length of the messages.",
+        )
+    } else {
+        format!(
+            "This model's maximum context length is {limit} tokens. However, your request \
+             resulted in {actual} tokens. Please reduce the length of the messages or the \
+             requested output.",
+        )
+    })
+}
+
+/// Anthropic's wording for a context-length rejection.
+pub fn anthropic_context_length_public_message(error: &DynamoError) -> Option<String> {
+    anthropic_context_length_message(context_length_details(error)?)
+}
+
+/// Render Anthropic's context-length sentence from structured bounds.
+pub fn anthropic_context_length_message(details: ContextLengthDetails) -> Option<String> {
+    let actual = details.actual?;
+    if actual < details.limit {
+        return None;
+    }
+
+    if let Some(prompt_tokens) = details
+        .prompt_tokens
+        .filter(|count| *count >= details.limit)
+    {
+        return Some(if prompt_tokens == details.limit {
+            format!(
+                "prompt is too long: this model's maximum context length is {limit} tokens and \
+                 the prompt contains {prompt_tokens} tokens, which leaves no room for output. \
+                 Please reduce the length of the messages.",
+                limit = details.limit,
+            )
+        } else {
+            format!(
+                "prompt is too long: this model's maximum context length is {limit} tokens, but \
+                 the prompt contains {prompt_tokens} tokens. Please reduce the length of the \
+                 messages.",
+                limit = details.limit,
+            )
+        });
+    }
+
+    let budget = match details.prompt_tokens {
+        Some(prompt_tokens) => format!(
+            "the request would use {prompt_tokens} prompt tokens plus {output} ({actual} tokens \
+             total)",
+            output = requested_output_phrase(actual.saturating_sub(prompt_tokens)),
+        ),
+        None => format!("the request would use {actual} tokens"),
+    };
+    Some(format!(
+        "this model's maximum context length is {limit} tokens. However, {budget}. Please \
+         reduce the length of the messages or the requested output.",
+        limit = details.limit,
+    ))
+}
+
+fn requested_output_phrase(output_tokens: u64) -> String {
+    if output_tokens == 1 {
+        "at least one output token".to_string()
+    } else {
+        format!("{output_tokens} requested output tokens")
     }
 }
 
