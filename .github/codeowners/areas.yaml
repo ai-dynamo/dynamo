@@ -136,6 +136,7 @@ areas:
   - examples/backends/trtllm/
   - lib/mocker/servers/trtllm/
   - lib/sidecar/trtllm/
+  - lib/backends/trtllm/
 - label: backend-sglang
   github_team: '@ai-dynamo/dynamo-backend-sglang-codeowners'
   path_globs:
@@ -152,6 +153,7 @@ areas:
   - components/src/dynamo/triton/**
   - docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/triton/
   - lib/sidecar/triton/
+  - lib/backends/triton/
 - label: sidecar
   github_team: '@ai-dynamo/dynamo-sidecar-codeowners'
   path_globs:
@@ -434,6 +436,7 @@ areas:
   - deploy/operator/internal/controller/lpx/
   - deploy/operator/internal/dynamo/lpx/
   - lib/sidecar/lpx/
+  - lib/backends/lpx/
 - label: gms
   github_team: '@ai-dynamo/dynamo-gms-codeowners'
   path_globs:
@@ -1285,6 +1288,18 @@ shared:
 - glob: lib/backends/vllm/
   owners:
   - backend-vllm
+  - sidecar
+- glob: lib/backends/trtllm/
+  owners:
+  - backend-trtllm
+  - sidecar
+- glob: lib/backends/lpx/
+  owners:
+  - lpx
+  - sidecar
+- glob: lib/backends/triton/
+  owners:
+  - backend-triton
   - sidecar
 - glob: tests/serve/test_sidecar.py
   owners:

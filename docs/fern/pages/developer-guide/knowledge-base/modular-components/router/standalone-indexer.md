@@ -87,7 +87,9 @@ Native-ID sources retain a weakly consistent breadth-first snapshot of the radix
 
 For sources with `mm_request_cache_scope: true`, the service pauses ingestion between batches while it captures the index and normalization state. This keeps native aliases, namespace inheritance, and the raw-event cursor consistent with the recovered entries. Pause/resume also retains this state. A translated source discards entries from an older peer dump that lacks normalization state before processing live events.
 
-A translated source registered without a compatible checkpoint clears that rank's existing entries before starting a fresh normalizer. Its registration can therefore wait for space in the partition's reset queue. Compatible checkpoints preserve recovered state; native sources retain their existing registration behavior. Complete deregistration before replacing a source: cancelling it while an old batch is still draining can leave late updates that require a full resynchronization.
+A translated source registered without a compatible checkpoint clears that rank's existing entries before starting a fresh normalizer. Its registration can therefore wait for space in the partition's reset queue. Compatible checkpoints preserve recovered state; native sources retain their existing registration behavior.
+
+After a listener is retired, cleanup continues even if the caller disconnects. Replacement registration waits for the old listener to stop and its entries to be queued for removal.
 
 ### Peer Management
 

@@ -6,6 +6,7 @@ use crate::services::indexer::registry::WorkerRegistry;
 use crate::services::indexer::server::{AppState, create_router};
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+use dynamo_router_protocol::identity::RoutingPartitionId;
 use serde_json::json;
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
@@ -269,7 +270,7 @@ async fn replacement_waits_for_queued_removal(
 #[case::worker(true)]
 #[case::rank(false)]
 #[tokio::test]
-async fn fresh_translated_listener_clears_cancelled_removal(#[case] whole_worker: bool) {
+async fn replacement_waits_for_detached_translated_removal(#[case] whole_worker: bool) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let context = zmq::Context::new();
         let publisher = context.socket(zmq::PUB).unwrap();
@@ -308,10 +309,17 @@ async fn fresh_translated_listener_clears_cancelled_removal(#[case] whole_worker
             Poll::Pending
         ));
         assert!(!registry.has_listener(1, 0));
-        // Cancel after the old batch is drained, while reset admission waits.
+        // Drop the caller while cleanup still waits for reset queue capacity.
         drop(removal);
+        let mut replacement = Box::pin(register(&registry, &endpoint, true));
+        assert!(matches!(
+            replacement
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
         drop(permits);
-        register(&registry, &endpoint, true).await;
+        replacement.await;
         let mut live = registered_listener(&registry, &endpoint);
         assert_eq!(score(&live.indexer, &[1; 4]).await, None);
         live.apply_live_batch(
@@ -335,11 +343,14 @@ async fn fresh_translated_listener_clears_cancelled_removal(#[case] whole_worker
         cancel.cancel();
     })
     .await
-    .expect("fresh normalization discards entries left by cancelled removal");
+    .expect("replacement starts after detached removal finishes");
 }
 
+#[rstest::rstest]
+#[case::active(false)]
+#[case::cancelled(true)]
 #[tokio::test]
-async fn peer_recovery_rejects_inflight_source_removal() {
+async fn peer_recovery_rejects_inflight_source_removal(#[case] cancel_removal: bool) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let context = zmq::Context::new();
         let publisher = context.socket(zmq::PUB).unwrap();
@@ -381,15 +392,19 @@ async fn peer_recovery_rejects_inflight_source_removal() {
             unreachable!();
         };
         let permits = primary.saturate_mutation_queue_for_test().await;
-        let removal = registry.deregister(1, "model", "default");
-        tokio::pin!(removal);
+        let mut removal = Some(Box::pin(registry.deregister(1, "model", "default")));
         assert!(matches!(
             removal
+                .as_mut()
+                .unwrap()
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop())),
             Poll::Pending
         ));
         assert!(!registry.has_worker(1));
+        if cancel_removal {
+            drop(removal.take());
+        }
         let client = reqwest::Client::new();
         let error = crate::services::indexer::recovery::try_recover_from_peer(
             &client,
@@ -406,7 +421,13 @@ async fn peer_recovery_rejects_inflight_source_removal() {
         );
         assert!(registry.recovered.lock().is_empty());
         drop(permits);
-        removal.await.unwrap();
+        if let Some(removal) = removal {
+            removal.await.unwrap();
+        } else {
+            while registry.has_worker_operations() {
+                tokio::task::yield_now().await;
+            }
+        }
         crate::services::indexer::recovery::try_recover_from_peer(
             &client,
             &url,
@@ -426,12 +447,16 @@ async fn peer_recovery_rejects_inflight_source_removal() {
 }
 
 #[rstest::rstest]
-#[case::other_worker(2, 0)]
-#[case::other_rank(1, 1)]
+#[case::other_worker(2, 0, "worker", true)]
+#[case::other_rank(1, 1, "rank", true)]
+#[case::last_rank(1, 1, "last_rank", false)]
+#[case::unregistered_worker(1, 1, "unregistered_worker", false)]
 #[tokio::test]
-async fn delayed_source_registration_retains_recovered_partition(
+async fn source_removal_keeps_recovered_entries_and_metadata_aligned(
     #[case] worker_id: u64,
     #[case] dp_rank: u32,
+    #[case] removal: &str,
+    #[case] preserved: bool,
 ) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let context = zmq::Context::new();
@@ -474,19 +499,38 @@ async fn delayed_source_registration_retains_recovered_partition(
         )
         .await
         .unwrap();
-        register_worker(&recovered, 1, &endpoint, true).await;
-        if worker_id == 1 {
+        if removal == "unregistered_worker" {
             recovered
-                .deregister_dp_rank(1, 0, "model", "default")
-                .await
-                .unwrap();
+                .remove_worker_blocks(1, &RoutingPartitionId::new("model", "default"))
+                .await;
         } else {
-            recovered.deregister(1, "model", "default").await.unwrap();
+            register_worker(&recovered, 1, &endpoint, true).await;
+            if removal == "rank" {
+                register_source(&recovered, 1, 2, &endpoint, true).await;
+            }
+            if removal == "worker" {
+                recovered.deregister(1, "model", "default").await.unwrap();
+            } else {
+                recovered
+                    .deregister_dp_rank(1, 0, "model", "default")
+                    .await
+                    .unwrap();
+            }
         }
+        let dump = recovered.dump_with_normalization().await.unwrap();
+        let has_snapshot = dump["model:default"]["normalization_state"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|snapshot| snapshot["worker_id"] == worker_id && snapshot["dp_rank"] == dp_rank);
+        assert_eq!(has_snapshot, preserved);
         register_source(&recovered, worker_id, dp_rank, &endpoint, true).await;
         let mut live = registered_source_listener(&recovered, worker_id, dp_rank, &endpoint);
         let source = WorkerWithDpRank::new(worker_id, dp_rank);
-        assert_eq!(source_score(&live.indexer, source, &[1; 4]).await, Some(1));
+        assert_eq!(
+            source_score(&live.indexer, source, &[1; 4]).await,
+            preserved.then_some(1)
+        );
         live.apply_live_batch(
             1,
             &wire_rank(
@@ -501,13 +545,28 @@ async fn delayed_source_registration_retains_recovered_partition(
         .unwrap();
         assert_eq!(
             source_score(&live.indexer, source, &[1, 1, 1, 1, 2, 2, 2, 2]).await,
-            Some(2)
+            preserved.then_some(2)
         );
+        if !preserved {
+            live.apply_live_batch(
+                2,
+                &wire_rank(
+                    json!({
+                        "type": "BlockStored", "block_hashes": [200], "token_ids": [1, 1, 1, 1],
+                        "block_size": 4, "cache_salt": "tenant"
+                    }),
+                    dp_rank,
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(source_score(&live.indexer, source, &[1; 4]).await, Some(1));
+        }
         cancel.cancel();
         server.await.unwrap();
     })
     .await
-    .expect("delayed registration keeps the recovered index and normalizer together");
+    .expect("removal keeps the recovered index and normalizer together");
 }
 
 #[rstest::rstest]
