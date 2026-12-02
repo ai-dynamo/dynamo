@@ -13,7 +13,7 @@ use prometheus::{
 
 use crate::discovery::ModelManager;
 use crate::discovery::worker_inventory::{WorkerGroupObservation, WorkerGroupState};
-use crate::kv_router::metrics::WORKER_LOAD_METRICS;
+use dynamo_state_sync::metrics::WORKER_LOAD_METRICS;
 
 const GROUP_LABELS: &[&str] = &[
     "model",
