@@ -44,6 +44,10 @@ from global_router_gym.validation import (
     validate_scenario,
     validate_scenario_for_target,
 )
+from global_router_gym.virtual_runner import (
+    compile_sim_config,
+    run_virtual_scenario,
+)
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -63,6 +67,7 @@ __all__ = [
     "bridge_jsonl_trace_to_agentic_mooncake",
     "build_eval_report",
     "compile_cohort_plans",
+    "compile_sim_config",
     "diff_snapshots",
     "dump_eval_report",
     "export_cdk_environment_config",
@@ -71,6 +76,7 @@ __all__ = [
     "load_scenario",
     "parse_prometheus_text",
     "run_live_scenario",
+    "run_virtual_scenario",
     "synthesize_agentic_mooncake_rows",
     "validate_scenario",
     "validate_scenario_for_target",
