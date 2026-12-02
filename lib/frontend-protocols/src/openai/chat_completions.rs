@@ -337,8 +337,6 @@ pub enum ResponseOutputEvent {
     /// The next `n` entries arrived on reasoning or tool-call chunks. They are not
     /// output text, so a Responses projection skips them.
     HiddenScores(usize),
-    /// Generation ended within an interrupted tool call omitted from the aggregate.
-    OmittedTerminalToolCall,
 }
 
 impl ResponseOutputEvent {
@@ -348,12 +346,58 @@ impl ResponseOutputEvent {
     }
 }
 
+/// The non-empty content of one choice delta. Unary aggregation and Responses
+/// streaming read a delta through this view so both classify it the same way.
+#[derive(Clone, Copy)]
+pub(crate) struct DeltaContent<'a> {
+    pub text: Option<&'a str>,
+    pub reasoning: Option<&'a str>,
+    pub refusal: Option<&'a str>,
+    pub has_parts: bool,
+    pub has_tool_calls: bool,
+}
+
+impl<'a> DeltaContent<'a> {
+    pub fn new(delta: &'a dynamo_protocols::types::ChatCompletionStreamResponseDelta) -> Self {
+        let non_empty = |text: Option<&'a str>| text.filter(|text| !text.is_empty());
+        let (text, has_parts) = match &delta.content {
+            Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text)) => {
+                (non_empty(Some(text.as_str())), false)
+            }
+            Some(dynamo_protocols::types::ChatCompletionMessageContent::Parts(parts)) => {
+                (None, !parts.is_empty())
+            }
+            None => (None, false),
+        };
+        Self {
+            text,
+            reasoning: non_empty(delta.reasoning_content.as_deref()),
+            refusal: non_empty(delta.refusal.as_deref()),
+            has_parts,
+            has_tool_calls: delta
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty()),
+        }
+    }
+
+    /// Scores on reasoning or on a tool call without text are not output text.
+    /// A delta that mixes reasoning and text has no reliable split of its
+    /// scores, so they stay hidden too.
+    pub fn scores_hidden(&self) -> bool {
+        self.reasoning.is_some() || (self.text.is_none() && self.has_tool_calls)
+    }
+}
+
 /// A response structure for unary chat completion responses, embedding OpenAI's
 /// `CreateChatCompletionResponse` with optional NVIDIA extension metadata.
 #[derive(ToSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct NvCreateChatCompletionResponse {
     #[serde(skip)]
     pub response_events: Vec<ResponseOutputEvent>,
+    /// Generation ended within an interrupted tool call omitted from the aggregate.
+    #[serde(skip)]
+    pub omitted_terminal_tool_call: bool,
     #[serde(flatten)]
     pub inner: dynamo_protocols::types::CreateChatCompletionResponse,
     #[serde(default, skip_serializing_if = "Option::is_none")]

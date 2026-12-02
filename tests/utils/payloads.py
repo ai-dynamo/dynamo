@@ -2373,33 +2373,7 @@ class ResponsesPayload(BasePayload):
             result.get("status") == "completed"
         ), f"Expected status='completed', got {result.get('status')}"
 
-        output = result.get("output", [])
-        assert len(output) > 0, "Response output is empty"
-
-        # Reasoning items and commentary can precede the final answer.
-        messages = [item for item in output if item.get("type") == "message"]
-        assert (
-            messages
-        ), f"Expected a message output item, got types {[item.get('type') for item in output]}"
-        msg = next(
-            (
-                item
-                for item in reversed(messages)
-                if item.get("phase") == "final_answer"
-            ),
-            messages[-1],
-        )
-        assert (
-            msg.get("role") == "assistant"
-        ), f"Expected role='assistant', got {msg.get('role')}"
-
-        content_parts = msg.get("content", [])
-        assert len(content_parts) > 0, "Message content is empty"
-        assert (
-            content_parts[0].get("type") == "output_text"
-        ), f"Expected content[0].type='output_text', got {content_parts[0].get('type')}"
-
-        return content_parts[0].get("text", "")
+        return _responses_final_answer_text(result.get("output", []))
 
     def response_handler(self, response: Any) -> str:
         return ResponsesPayload.extract_content(response)
@@ -2490,10 +2464,38 @@ class ResponsesStreamPayload(BasePayload):
             not missing_done
         ), f"Missing output_text.done for items {sorted(missing_done)}"
 
-        return "".join("".join(parts) for parts in deltas.values())
+        completed = next(data for name, data in events if name == "response.completed")
+        return _responses_final_answer_text(completed["response"].get("output", []))
 
     def response_handler(self, response: Any) -> str:
         return ResponsesStreamPayload.extract_content(response)
+
+
+def _responses_final_answer_text(output: list[dict[str, Any]]) -> str:
+    """Return the text of the last final-answer message in a Responses output.
+
+    Reasoning items and commentary can precede the final answer, so only the
+    final answer is checked against expected content.
+    """
+    assert len(output) > 0, "Response output is empty"
+    messages = [item for item in output if item.get("type") == "message"]
+    assert (
+        messages
+    ), f"Expected a message output item, got types {[item.get('type') for item in output]}"
+    msg = next(
+        (item for item in reversed(messages) if item.get("phase") == "final_answer"),
+        messages[-1],
+    )
+    assert (
+        msg.get("role") == "assistant"
+    ), f"Expected role='assistant', got {msg.get('role')}"
+
+    content_parts = msg.get("content", [])
+    assert len(content_parts) > 0, "Message content is empty"
+    assert (
+        content_parts[0].get("type") == "output_text"
+    ), f"Expected content[0].type='output_text', got {content_parts[0].get('type')}"
+    return content_parts[0].get("text", "")
 
 
 def _validate_responses_logprobs(entries: Any, top_logprobs: int) -> None:

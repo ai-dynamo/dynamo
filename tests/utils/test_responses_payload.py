@@ -49,7 +49,12 @@ def test_unary_selects_last_final_answer(
     assert ResponsesPayload.extract_content(response) == expected
 
 
-def _stream_response(texts: dict[str, str], done_ids: list[str]) -> Mock:
+def _stream_response(
+    texts: dict[str, str],
+    done_ids: list[str],
+    phases: dict[str, str] | None = None,
+) -> Mock:
+    phases = phases or {}
     events: list[tuple[str, dict[str, Any]]] = [
         ("response.created", {}),
         ("response.in_progress", {}),
@@ -75,7 +80,10 @@ def _stream_response(texts: dict[str, str], done_ids: list[str]) -> Mock:
                 ("response.output_item.done", {"item": _message(item_id, text)}),
             ]
         )
-    events.append(("response.completed", {}))
+    output = [
+        _message(item_id, text, phases.get(item_id)) for item_id, text in texts.items()
+    ]
+    events.append(("response.completed", {"response": {"output": output}}))
     response = Mock(spec=requests.Response)
     response.iter_lines.return_value = iter(
         line
@@ -98,7 +106,7 @@ def test_stream_requires_one_text_done_per_item(
 ) -> None:
     response = _stream_response({"msg_1": "first", "msg_2": "second"}, done_ids)
     if error is None:
-        assert ResponsesStreamPayload.extract_content(response) == "firstsecond"
+        assert ResponsesStreamPayload.extract_content(response) == "second"
     else:
         with pytest.raises(AssertionError, match=error):
             ResponsesStreamPayload.extract_content(response)
@@ -110,3 +118,30 @@ def test_stream_accepts_empty_done_without_text_deltas() -> None:
     )
 
     assert ResponsesStreamPayload.extract_content(response) == "answer"
+
+
+def test_stream_and_unary_ignore_keyword_only_in_commentary() -> None:
+    texts = {
+        "msg_commentary": "I will check whether the answer is 42.",
+        "msg_final": "I could not determine the answer.",
+    }
+    phases = {"msg_commentary": "commentary", "msg_final": "final_answer"}
+    unary = Mock(spec=requests.Response)
+    unary.json.return_value = {
+        "object": "response",
+        "id": "resp_test",
+        "status": "completed",
+        "output": [
+            _message(item_id, text, phases[item_id]) for item_id, text in texts.items()
+        ],
+    }
+    stream = _stream_response(texts, list(texts), phases)
+    payload = ResponsesStreamPayload(body={}, expected_response=["42"], expected_log=[])
+
+    for content in (
+        ResponsesPayload.extract_content(unary),
+        ResponsesStreamPayload.extract_content(stream),
+    ):
+        assert content == texts["msg_final"]
+        with pytest.raises(AssertionError):
+            payload.validate(stream, content)

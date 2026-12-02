@@ -9,8 +9,8 @@ use dynamo_parsers::tool_calling::try_tool_call_parse_aggregate_finalize;
 
 use super::tool_call_merge::merge_tool_call_chunk;
 use super::{
-    MessageBoundary, NvCreateChatCompletionResponse, NvCreateChatCompletionStreamResponse,
-    ResponseOutputEvent,
+    DeltaContent, MessageBoundary, NvCreateChatCompletionResponse,
+    NvCreateChatCompletionStreamResponse, ResponseOutputEvent,
 };
 use crate::{
     Annotated,
@@ -582,23 +582,19 @@ impl DeltaAggregator {
                         aggregator.response_events.push(ResponseOutputEvent::Boundary(boundary.clone().unwrap()));
                     }
                     for choice in delta.inner.choices.iter().filter(|choice| choice.index == 0) {
-                        let has_reasoning = choice.delta.reasoning_content.as_deref().is_some_and(|text| !text.is_empty());
-                        let has_text = matches!(&choice.delta.content, Some(ChatCompletionMessageContent::Text(text)) if !text.is_empty());
-                        let has_calls = choice.delta.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty());
-                        if let Some(reasoning) = &choice.delta.reasoning_content && !reasoning.is_empty() {
+                        let content = DeltaContent::new(&choice.delta);
+                        if let Some(reasoning) = content.reasoning {
                             if let Some(ResponseOutputEvent::Reasoning(previous)) = last_content_event(&mut aggregator.response_events) {
                                 previous.push_str(reasoning);
                             } else {
-                                aggregator.response_events.push(ResponseOutputEvent::Reasoning(reasoning.clone()));
+                                aggregator.response_events.push(ResponseOutputEvent::Reasoning(reasoning.to_owned()));
                             }
                         }
-                        if let Some(ChatCompletionMessageContent::Text(text)) = &choice.delta.content
-                            && !text.is_empty()
-                        {
+                        if let Some(text) = content.text {
                             if let Some(ResponseOutputEvent::Text(previous)) = last_content_event(&mut aggregator.response_events) {
                                 previous.push_str(text);
                             } else {
-                                aggregator.response_events.push(ResponseOutputEvent::Text(text.clone()));
+                                aggregator.response_events.push(ResponseOutputEvent::Text(text.to_owned()));
                             }
                         }
                         let mut starts_tool_item = false;
@@ -619,13 +615,13 @@ impl DeltaAggregator {
                         }
                         // Only a new call introduces an item whose order could
                         // be ambiguous. Argument deltas continue an earlier item.
+                        let (has_reasoning, has_text) = (content.reasoning.is_some(), content.text.is_some());
                         aggregator.has_unordered_deltas |= usize::from(has_reasoning)
                             + usize::from(has_text)
                             + usize::from(starts_tool_item) > 1;
                         // Earlier ambiguous chunks can invalidate item replay while
                         // the final item is still known. Determine these independently.
-                        let has_unrecorded_content = choice.delta.refusal.as_deref().is_some_and(|text| !text.is_empty())
-                            || matches!(&choice.delta.content, Some(ChatCompletionMessageContent::Parts(parts)) if !parts.is_empty());
+                        let has_unrecorded_content = content.refusal.is_some() || content.has_parts;
                         if starts_tool_item || starts_unidentified_tool_item || has_reasoning || has_text || has_unrecorded_content {
                             aggregator.terminal_tool_call_is_known = starts_tool_item
                                 && !starts_unidentified_tool_item
@@ -644,9 +640,7 @@ impl DeltaAggregator {
                             .as_ref()
                             .and_then(|lp| lp.content.as_ref())
                             .map_or(0, Vec::len);
-                        // A mixed reasoning/text delta has no reliable assignment of its
-                        // scores to either field. Keep those scores out of Responses text.
-                        let hidden = has_reasoning || (!has_text && has_calls);
+                        let hidden = content.scores_hidden();
                         if has_text || hidden {
                             aggregator.last_scores_hidden = hidden;
                             let count = std::mem::take(&mut aggregator.unclassified_scores) + own;
@@ -1118,14 +1112,10 @@ impl DeltaAggregator {
                 .response_events
                 .retain(ResponseOutputEvent::is_score);
         }
-        if omitted_terminal_tool_call {
-            aggregator
-                .response_events
-                .push(ResponseOutputEvent::OmittedTerminalToolCall);
-        }
 
         let response = NvCreateChatCompletionResponse {
             response_events: aggregator.response_events,
+            omitted_terminal_tool_call,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: aggregator.id,
                 created: aggregator.created,
@@ -2906,10 +2896,7 @@ mod tests {
             Some(dynamo_protocols::types::FinishReason::ContentFilter)
         );
         assert!(choice.message.tool_calls.is_none());
-        assert!(matches!(
-            response.response_events.last(),
-            Some(ResponseOutputEvent::OmittedTerminalToolCall)
-        ));
+        assert!(response.omitted_terminal_tool_call);
         assert!(!serde_json::to_string(choice).unwrap().contains("Par"));
     }
 

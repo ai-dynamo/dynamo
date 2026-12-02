@@ -326,7 +326,7 @@ async fn matching_stream_and_unary_output(
     )
     .await
     .unwrap();
-    assert!(!aggregated.response_events.is_empty());
+    assert!(!aggregated.response_events.is_empty() || aggregated.omitted_terminal_tool_call);
     let unary =
         serde_json::to_value(chat_completion_to_response(aggregated, &params, None).unwrap())
             .unwrap();

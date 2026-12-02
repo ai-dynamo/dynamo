@@ -1579,6 +1579,7 @@ mod tests {
     fn test_chat_completion_to_anthropic_response() {
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
@@ -1639,6 +1640,7 @@ mod tests {
         // uncached portion (12 - 11 = 1), with cache_read reported separately.
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-cache".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
@@ -1741,6 +1743,7 @@ mod tests {
         ] {
             let chat_resp = NvCreateChatCompletionResponse {
                 response_events: Vec::new(),
+                omitted_terminal_tool_call: false,
                 inner: dynamo_protocols::types::CreateChatCompletionResponse {
                     id: "chatcmpl-cache-write".into(),
                     choices: vec![dynamo_protocols::types::ChatChoice {
@@ -1835,6 +1838,7 @@ mod tests {
     fn test_anthropic_response_emits_zero_cache_creation_when_backend_reports_no_usage() {
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-no-usage".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
@@ -1876,6 +1880,7 @@ mod tests {
     fn test_anthropic_response_does_not_emit_nvext() {
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
@@ -2973,6 +2978,7 @@ mod anthropic_types_tests {
     fn non_streaming_response_orders_thinking_text_then_tool_use() {
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-order".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
@@ -3107,6 +3113,7 @@ mod anthropic_types_tests {
             .collect();
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-wiring".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {

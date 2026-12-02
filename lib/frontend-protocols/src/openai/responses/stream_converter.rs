@@ -40,14 +40,14 @@ use serde::{
 };
 use uuid::Uuid;
 
-use dynamo_protocols::types::{ChatChoiceStream, ChatCompletionMessageContent, FinishReason};
+use dynamo_protocols::types::{ChatChoiceStream, FinishReason};
 
 use super::{
     ResponseParams, chat_logprobs_to_output_text, output_text_logprobs_to_events,
     responses_incomplete_reason, tool_call_item_id,
 };
 use crate::anthropic::types::backend_id_occurrence;
-use crate::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+use crate::openai::chat_completions::{DeltaContent, NvCreateChatCompletionStreamResponse};
 use crate::unified::ResponsesContext;
 
 /// State machine that converts a chat completion stream into Responses API events.
@@ -282,27 +282,17 @@ impl ResponseStreamConverter {
     /// content (buffered parser output, the hidden EOS) takes the class of the
     /// next content chunk, or of the last one when the stream ends, except on a
     /// message-end chunk, whose scores belong to the message that ends.
-    fn queue_choice_logprobs(&mut self, choice: &ChatChoiceStream, end_boundary: bool) {
+    fn queue_choice_logprobs(
+        &mut self,
+        choice: &ChatChoiceStream,
+        content: DeltaContent<'_>,
+        end_boundary: bool,
+    ) {
         if !self.params.logprobs_requested() {
             return;
         }
-        let delta = &choice.delta;
-        let has_text = matches!(
-            delta.content.as_ref(),
-            Some(ChatCompletionMessageContent::Text(text)) if !text.is_empty()
-        );
-        // There is no safe score split for a delta that mixes reasoning and text.
-        let hidden = delta
-            .reasoning_content
-            .as_deref()
-            .is_some_and(|text| !text.is_empty())
-            || (!has_text
-                && delta
-                    .tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| !calls.is_empty()));
         // Known-hidden scores are dropped before any projection is built.
-        if hidden {
+        if content.scores_hidden() {
             self.resolve_unclassified_logprobs(true);
             return;
         }
@@ -312,7 +302,7 @@ impl ResponseStreamConverter {
             .and_then(|lp| lp.content.as_deref())
             .map(chat_logprobs_to_output_text)
             .unwrap_or_default();
-        if has_text {
+        if content.text.is_some() {
             self.resolve_unclassified_logprobs(false);
             self.pending_logprobs.extend(own);
         } else if end_boundary {
@@ -683,15 +673,20 @@ impl ResponseStreamConverter {
         {
             self.incomplete_reason = Some(reason);
         }
+        let contents = || {
+            chunk
+                .inner
+                .choices
+                .iter()
+                .map(|choice| DeltaContent::new(&choice.delta))
+        };
         // A boundary may arrive with the last fragment of an existing call.
         // Flush that fragment before publishing the call's completion.
         let boundary_can_flush = matches!(
             &chunk.message_boundary,
             Some(super::super::chat_completions::MessageBoundary::Start(_))
-        ) || chunk.inner.choices.iter().any(|choice| {
-            matches!(choice.delta.content.as_ref(), Some(ChatCompletionMessageContent::Text(text)) if !text.is_empty())
-                || choice.delta.refusal.as_deref().is_some_and(|text| !text.is_empty())
-                || choice.delta.reasoning_content.as_deref().is_some_and(|text| !text.is_empty())
+        ) || contents().any(|content| {
+            content.text.is_some() || content.refusal.is_some() || content.reasoning.is_some()
         });
         let mut merged_arguments = HashSet::new();
         if boundary_can_flush && !self.function_call_items.is_empty() {
@@ -726,30 +721,11 @@ impl ResponseStreamConverter {
         }
         // A message whose close was deferred for trailing scores closes before
         // anything that belongs to the next item arrives.
-        let chunk_has_text = chunk.inner.choices.iter().any(|choice| {
-            matches!(choice.delta.content.as_ref(), Some(ChatCompletionMessageContent::Text(text)) if !text.is_empty())
-        });
-        let chunk_has_reasoning = chunk.inner.choices.iter().any(|choice| {
-            choice
-                .delta
-                .reasoning_content
-                .as_deref()
-                .is_some_and(|text| !text.is_empty())
-        });
+        let chunk_has_text = contents().any(|content| content.text.is_some());
+        let chunk_has_reasoning = contents().any(|content| content.reasoning.is_some());
         let chunk_has_content = chunk_has_text
             || chunk_has_reasoning
-            || chunk.inner.choices.iter().any(|choice| {
-                choice
-                    .delta
-                    .refusal
-                    .as_deref()
-                    .is_some_and(|text| !text.is_empty())
-                    || choice
-                        .delta
-                        .tool_calls
-                        .as_ref()
-                        .is_some_and(|calls| !calls.is_empty())
-            });
+            || contents().any(|content| content.refusal.is_some() || content.has_tool_calls);
         let end_boundary = matches!(
             &chunk.message_boundary,
             Some(super::super::chat_completions::MessageBoundary::End)
@@ -793,26 +769,18 @@ impl ResponseStreamConverter {
             }
             None => {}
         }
-        for choice in &chunk.inner.choices {
+        for (choice, content) in chunk.inner.choices.iter().zip(contents()) {
             let delta = &choice.delta;
 
-            self.queue_choice_logprobs(choice, end_boundary);
+            self.queue_choice_logprobs(choice, content, end_boundary);
 
-            // Handle text content deltas — extract text from the enum
-            let content_text = match &delta.content {
-                Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
-                Some(ChatCompletionMessageContent::Parts(_)) => {
-                    // Multimodal streaming not yet supported
-                    None
-                }
-                None => None,
-            }
-            .filter(|content| !content.is_empty());
-            let reasoning = delta
-                .reasoning_content
-                .as_deref()
-                .filter(|reasoning| !reasoning.is_empty());
-            let refusal = delta.refusal.as_deref().filter(|text| !text.is_empty());
+            // Multimodal streaming is not yet supported, so content parts emit no text.
+            let DeltaContent {
+                text: content_text,
+                reasoning,
+                refusal,
+                ..
+            } = content;
             // Mixed legacy deltas have no intra-delta order. Without an active
             // reasoning span, continue an open message before processing reasoning.
             let reasoning_after_text = (content_text.is_some() || refusal.is_some())
@@ -912,7 +880,7 @@ impl ResponseStreamConverter {
                             && content_text.is_none()
                             && reasoning.is_none()
                             && refusal.is_none()
-                            && !matches!(delta.content.as_ref(), Some(ChatCompletionMessageContent::Parts(parts)) if !parts.is_empty())
+                            && !content.has_parts
                         {
                             self.omitted_terminal_item =
                                 Some(OmittedTerminalItem::ParallelToolCall);

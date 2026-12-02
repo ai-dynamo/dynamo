@@ -1654,14 +1654,8 @@ pub fn chat_completion_to_response(
     let names = params.tool_name_map();
     let allowed_names = params.allowed_backend_names(&names);
     let nvext = nv_resp.nvext.clone();
-    let mut response_events = nv_resp.response_events;
-    let omitted_terminal_tool_call = matches!(
-        response_events.last(),
-        Some(ResponseOutputEvent::OmittedTerminalToolCall)
-    );
-    if omitted_terminal_tool_call {
-        response_events.pop();
-    }
+    let response_events = nv_resp.response_events;
+    let omitted_terminal_tool_call = nv_resp.omitted_terminal_tool_call;
     let chat_resp = nv_resp.inner;
     let message_id = format!("msg_{}", Uuid::new_v4().simple());
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
@@ -1721,100 +1715,56 @@ pub fn chat_completion_to_response(
             text_logprobs = project(0, raw_scores.len());
         }
 
-        // Reasoning precedes visible output so output order matches the decoded turn.
-        if let Some(reasoning_text) = choice.message.reasoning_content
-            && !reasoning_text.is_empty()
-            && params.reasoning_output_enabled()
-        {
-            output.push(params.reasoning_output(reasoning_text));
+        let tool_calls = choice.message.tool_calls.unwrap_or_default();
+        if let Some(disallowed) = tool_calls.iter().find(|tc| {
+            allowed_names
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&tc.function.name))
+        }) {
+            anyhow::bail!(
+                "Backend returned function '{}' outside allowed_tools",
+                disallowed.function.name
+            );
         }
-
-        let replay_calls = choice.message.tool_calls.clone().unwrap_or_default();
-        // Handle structured tool calls
-        let mut function_calls = Vec::new();
-        if let Some(tool_calls) = choice.message.tool_calls {
-            if let Some(disallowed) = tool_calls.iter().find(|tc| {
-                allowed_names
-                    .as_ref()
-                    .is_some_and(|allowed| !allowed.contains(&tc.function.name))
-            }) {
-                anyhow::bail!(
-                    "Backend returned function '{}' outside allowed_tools",
-                    disallowed.function.name
-                );
-            }
-            for (index, tc) in tool_calls.iter().enumerate() {
-                function_calls.push(params.tool_output(
-                    tool_call_item_id(
-                        &chat_resp.id,
-                        &tc.id,
-                        backend_id_occurrence(
-                            tool_calls[..index].iter().map(|call| call.id.as_str()),
-                            &tc.id,
-                        ),
+        // A backend ID can repeat, so the item ID counts earlier calls with it.
+        let call_output = |index: usize| {
+            let call = &tool_calls[index];
+            params.tool_output(
+                tool_call_item_id(
+                    &chat_resp.id,
+                    &call.id,
+                    backend_id_occurrence(
+                        tool_calls[..index].iter().map(|call| call.id.as_str()),
+                        &call.id,
                     ),
-                    tc.id.clone(),
-                    &tc.function.name,
-                    &tc.function.arguments,
-                    OutputStatus::Completed,
-                )?);
-            }
-        }
-        let content_text = match choice.message.content {
-            Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text)) => Some(text),
-            Some(dynamo_protocols::types::ChatCompletionMessageContent::Parts(_)) => {
-                tracing::warn!(
-                    "Multimodal content in responses API not yet supported, using placeholder"
-                );
-                Some("[multimodal content]".to_string())
-            }
-            None => None,
+                ),
+                call.id.clone(),
+                &call.function.name,
+                &call.function.arguments,
+                OutputStatus::Completed,
+            )
         };
-        let mut content = Vec::new();
-        if let Some(text) = content_text.filter(|text| !text.is_empty()) {
-            content.push(OutputMessageContent::OutputText(OutputTextContent {
-                text,
-                annotations: vec![],
-                logprobs: Some(vec![]),
-            }));
-        }
+        let reasoning_text = choice
+            .message
+            .reasoning_content
+            .filter(|text| !text.is_empty() && params.reasoning_output_enabled());
         let refusal = choice.message.refusal.filter(|refusal| !refusal.is_empty());
-        if let Some(refusal) = &refusal {
-            content.push(OutputMessageContent::Refusal(RefusalContent {
-                refusal: refusal.clone(),
-            }));
-        }
-        if !content.is_empty() {
-            // An aggregate without retained parser events cannot locate text
-            // relative to calls, so it falls back to commentary before them.
-            let phase = if function_calls.is_empty() {
-                MessagePhase::FinalAnswer
-            } else {
-                MessagePhase::Commentary
-            };
-            output.push(OutputItem::Message(OutputMessage {
-                id: message_id.clone(),
-                role: AssistantRole::Assistant,
-                status: OutputStatus::Completed,
-                phase: Some(phase),
-                content,
-            }));
-        }
-        output.extend(function_calls);
 
         if response_events.iter().any(|event| !event.is_score()) {
-            // Batch parsing can supply boundaries without ordered reasoning
-            // events. Preserve its aggregate reasoning in that case; explicit
-            // ordered events are authoritative and must not duplicate it.
-            let ordered_reasoning = response_events
+            // Ordered replay. Batch parsing can supply boundaries without ordered
+            // reasoning events; only then does the aggregate reasoning lead.
+            if !response_events
                 .iter()
-                .any(|event| matches!(event, ResponseOutputEvent::Reasoning(_)));
-            output.retain(|item| !ordered_reasoning && matches!(item, OutputItem::Reasoning(_)));
+                .any(|event| matches!(event, ResponseOutputEvent::Reasoning(_)))
+                && let Some(reasoning_text) = reasoning_text
+            {
+                output.push(params.reasoning_output(reasoning_text));
+            }
             let mut phase = None;
             let mut text = String::new();
             let mut open = false;
             // A backend ID can repeat; each event takes the next unused call with it.
-            let mut consumed = vec![false; replay_calls.len()];
+            let mut consumed = vec![false; tool_calls.len()];
             // Scores are consumed from the aggregated record in event order, so each
             // message carries the scores generated while it was open; scores from
             // reasoning or tool calls between messages ride on the next message.
@@ -1898,8 +1848,7 @@ pub fn chat_completion_to_response(
                             output.push(params.reasoning_output(reasoning));
                         }
                     }
-                    ResponseOutputEvent::Reasoning(_)
-                    | ResponseOutputEvent::OmittedTerminalToolCall => {}
+                    ResponseOutputEvent::Reasoning(_) => {}
                     ResponseOutputEvent::Text(delta) => {
                         if !delta.is_empty() {
                             text.push_str(&delta);
@@ -1915,28 +1864,14 @@ pub fn chat_completion_to_response(
                             &mut open,
                             &mut pending_scores,
                         );
-                        let index = replay_calls
+                        let index = tool_calls
                             .iter()
                             .zip(&consumed)
                             .position(|(call, consumed)| !consumed && call.id == id);
                         ends_in_omitted_item = index.is_none();
                         if let Some(index) = index {
                             consumed[index] = true;
-                            let call = &replay_calls[index];
-                            output.push(params.tool_output(
-                                tool_call_item_id(
-                                    &chat_resp.id,
-                                    &call.id,
-                                    backend_id_occurrence(
-                                        replay_calls[..index].iter().map(|c| c.id.as_str()),
-                                        &call.id,
-                                    ),
-                                ),
-                                call.id.clone(),
-                                &call.function.name,
-                                &call.function.arguments,
-                                OutputStatus::Completed,
-                            )?);
+                            output.push(call_output(index)?);
                         }
                     }
                 }
@@ -2003,6 +1938,54 @@ pub fn chat_completion_to_response(
                         content: vec![refusal],
                     }));
                 }
+            }
+        } else {
+            // Aggregate conversion. Reasoning precedes visible output so output
+            // order matches the decoded turn.
+            if let Some(reasoning_text) = reasoning_text {
+                output.push(params.reasoning_output(reasoning_text));
+            }
+            let content_text = match choice.message.content {
+                Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text)) => {
+                    Some(text)
+                }
+                Some(dynamo_protocols::types::ChatCompletionMessageContent::Parts(_)) => {
+                    tracing::warn!(
+                        "Multimodal content in responses API not yet supported, using placeholder"
+                    );
+                    Some("[multimodal content]".to_string())
+                }
+                None => None,
+            };
+            let mut content = Vec::new();
+            if let Some(text) = content_text.filter(|text| !text.is_empty()) {
+                content.push(OutputMessageContent::OutputText(OutputTextContent {
+                    text,
+                    annotations: vec![],
+                    logprobs: Some(vec![]),
+                }));
+            }
+            if let Some(refusal) = refusal {
+                content.push(OutputMessageContent::Refusal(RefusalContent { refusal }));
+            }
+            if !content.is_empty() {
+                // An aggregate cannot locate text relative to calls, so it falls
+                // back to commentary before them.
+                let phase = if tool_calls.is_empty() {
+                    MessagePhase::FinalAnswer
+                } else {
+                    MessagePhase::Commentary
+                };
+                output.push(OutputItem::Message(OutputMessage {
+                    id: message_id.clone(),
+                    role: AssistantRole::Assistant,
+                    status: OutputStatus::Completed,
+                    phase: Some(phase),
+                    content,
+                }));
+            }
+            for index in 0..tool_calls.len() {
+                output.push(call_output(index)?);
             }
         }
 
@@ -4334,6 +4317,7 @@ mod tests {
         let now = 1_726_000_000;
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
@@ -4392,6 +4376,7 @@ mod tests {
         let now = 1_726_000_000;
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
@@ -4468,6 +4453,7 @@ mod tests {
     fn test_response_with_namespaced_tool_call() {
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
                 choices: vec![dynamo_protocols::types::ChatChoice {
@@ -4700,6 +4686,7 @@ mod tests {
 
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![],
                 created: 0,
@@ -4738,6 +4725,7 @@ mod tests {
 
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![],
                 created: 0,
@@ -4768,6 +4756,7 @@ mod tests {
 
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![],
                 created: 0,
@@ -4795,6 +4784,7 @@ mod tests {
 
         let chat_resp = NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![],
                 created: 0,
@@ -4949,6 +4939,7 @@ mod tests {
         };
         NvCreateChatCompletionResponse {
             response_events: Vec::new(),
+            omitted_terminal_tool_call: false,
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 choices: vec![ChatChoice {
                     index: 0,
