@@ -16,12 +16,13 @@ use dynamo_runtime::pipeline::{Error, ManyIn, ManyOut, SingleIn};
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::StreamExt;
 
-use crate::protocols::openai::{
+use dynamo_frontend_protocols::ValidateRequest;
+use dynamo_frontend_protocols::openai::{
     chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse},
     completions::{NvCreateCompletionRequest, NvCreateCompletionResponse, prompt_to_string},
 };
-use crate::types::openai::embeddings::NvCreateEmbeddingRequest;
-use crate::types::openai::embeddings::NvCreateEmbeddingResponse;
+use dynamo_frontend_protocols::types::openai::embeddings::NvCreateEmbeddingRequest;
+use dynamo_frontend_protocols::types::openai::embeddings::NvCreateEmbeddingResponse;
 use dynamo_protocols::types::realtime::{
     DynamoRealtimeClientEvent, EventType, MaxOutputTokens, RealtimeAPIError, RealtimeClientEvent,
     RealtimeResponse, RealtimeResponseStatus, RealtimeServerEvent, RealtimeServerEventError,
@@ -94,11 +95,6 @@ impl<E> EngineDispatcher<E> {
     pub fn new(inner: E) -> Self {
         EngineDispatcher { inner }
     }
-}
-
-/// Trait on request types that allows us to validate the data
-pub trait ValidateRequest {
-    fn validate(&self) -> Result<(), anyhow::Error>;
 }
 
 /// Trait that allows handling both completion and chat completions requests

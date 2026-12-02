@@ -33,14 +33,11 @@ use super::{
     },
     service_v2,
 };
-use crate::protocols::openai::transcriptions::{
+use dynamo_frontend_protocols::openai::transcriptions::{
     NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
 };
-use dynamo_http_server::{
-    disconnect::create_connection_monitor,
-    metrics::{CancellationLabels, Endpoint, ErrorType, request_was_rejected},
-    request::get_body_limit,
-};
+use dynamo_http_server::{disconnect::create_connection_monitor, request::get_body_limit};
+use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, request_was_rejected};
 
 #[derive(Default)]
 struct TranscriptionForm {

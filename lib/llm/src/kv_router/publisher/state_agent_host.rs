@@ -30,8 +30,8 @@ use prometheus::{IntCounter, IntGaugeVec};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::direct_zmq_sub_pool::{DirectZmqSubPool, KV_ZMQ_RCVHWM};
-use crate::discovery::kv_state_agent::{
+use dynamo_state_sync::direct_zmq_sub_pool::{DirectZmqSubPool, KV_ZMQ_RCVHWM};
+use dynamo_state_sync::membership::kv_state_agent::{
     KV_STATE_ATTACHMENT_INTENT_TOPIC_V2, KV_STATE_EVENT_TOPIC_V2, KV_STATE_HOST_TOPIC_V2,
     KvStateAttachmentIntent, KvStateHostAdvertisement, KvStateHostControlRequest,
     KvStateHostStatus, KvStateIngressProtocol,
@@ -863,7 +863,9 @@ mod tests {
     use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
     use super::*;
-    use crate::discovery::kv_state_agent::{KV_STATE_SOURCE_TOPIC_V2, KvStateSourceAdvertisement};
+    use dynamo_state_sync::membership::kv_state_agent::{
+        KV_STATE_SOURCE_TOPIC_V2, KvStateSourceAdvertisement,
+    };
 
     #[test]
     fn failed_slot_returns_its_shared_socket_share() {

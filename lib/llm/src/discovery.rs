@@ -6,21 +6,9 @@ mod model;
 pub(crate) mod readiness;
 pub use model::Model;
 pub(crate) use model::{
-    GenerateEngineSelection, SystemOneExecutionSelection, SystemOneSelectionError,
+    ChatEngineSelection, GenerateEngineSelection, SystemOneExecutionSelection,
+    SystemOneSelectionError,
 };
-
-pub mod kv_source_membership;
-pub use kv_source_membership::{
-    KvEventSource, KvSourceAdvertisement, KvSourceAmbiguity, KvSourceId, KvSourceKey,
-    KvSourceMembership, KvSourceMembershipError, KvSourceMembershipView, KvSourceStatus,
-    KvSourceTransition, KvStateEndpointResolution, PublisherId, resolve_kv_state_endpoint,
-};
-
-mod kv_source_watch;
-pub(crate) use kv_source_watch::KvSourceMembershipCoordinator;
-pub use kv_source_watch::KvSourceMembershipWatch;
-
-pub mod kv_state_agent;
 
 mod model_manager;
 pub(crate) mod router_policy;
@@ -33,20 +21,12 @@ mod allocator;
 
 mod worker_set;
 pub use worker_set::WorkerSet;
-pub(crate) use worker_set::{CommittedWorkerSetTarget, WorkerSetTarget, WorkerSetTargetId};
-
-pub(crate) mod runtime_configs;
-pub use runtime_configs::{RuntimeConfigWatch, runtime_config_watch};
+pub(crate) use worker_set::{
+    CommittedWorkerSetTarget, RouterTargetState, WorkerSetTarget, WorkerSetTargetId,
+};
 
 mod endpoint_card;
 pub use endpoint_card::wait_for_endpoint_model_card;
 
 mod watcher;
 pub use watcher::{ModelUpdate, ModelWatcher};
-
-mod worker_monitor;
-pub(crate) use worker_monitor::RoutableThresholds;
-pub use worker_monitor::{
-    KvWorkerMonitor, LoadThresholdConfig, LoadThresholdHandle, WORKER_TYPE_DECODE,
-    WORKER_TYPE_PREFILL, WorkerLoadState,
-};

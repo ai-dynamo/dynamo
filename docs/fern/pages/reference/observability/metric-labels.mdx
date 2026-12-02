@@ -23,7 +23,7 @@ Each label is tagged with the scope in which it appears:
 
 ## Runtime-injected labels
 
-Added by `create_metric()` in `lib/runtime/src/metrics.rs` for every metric registered through the namespace/component/endpoint hierarchy.
+Added by `create_metric()` in `lib/metrics/src/lib.rs` for every metric registered through the namespace/component/endpoint hierarchy.
 
 <ParamField path="dynamo_namespace" type="string">
   `[Shared]` The Dynamo runtime namespace — the logical scope shared by every component (router / prefill / decode / encode) in one deployment. **Not** the Kubernetes namespace. Example: `dynamo_cloud_vllm_v1_disagg_router_071de157`.
@@ -200,7 +200,7 @@ Values you will see in the `dynamo_component` label on `dynamo_component_*` seri
 Internal subsystems (e.g. `sequences` from the KV router) also create components and may appear in `dynamo_component_*` series. The default for vLLM/SGLang can be overridden by passing `--endpoint dyn://<ns>.<component>.<endpoint>` on the worker command line.
 
 <Note>
-  The name `backend` for the decode worker is historical. The runtime has a TODO to introduce a `decode` constant and migrate to it (see `lib/runtime/src/metrics/prometheus_names.rs::component_names`).
+  The name `backend` for the decode worker is historical. The runtime has a TODO to introduce a `decode` constant and migrate to it (see `lib/metrics/src/prometheus_names.rs::component_names`).
 </Note>
 
 ### Endpoint names
@@ -247,6 +247,62 @@ The `phase` label on `dynamo_frontend_stage_requests`.
 | `decode` | The request is being handled by a decode worker in disaggregated serving. |
 | `aggregated` | Aggregated (non-disaggregated) serving — a single worker handles both prefill and decode. |
 | `""` (empty) | The stage does not distinguish phases (used by `preprocess`). |
+
+### Planner load decision reasons
+
+The label of `dynamo_planner_load_scaling_decision`, set on every load tick. The gauge is `1` for the current reason and `0` for the others.
+
+| Reason | Meaning |
+|--------|---------|
+| `unset` | The tick set no reason. Also the value before the first load tick. |
+| `disabled` | A load tick ran while load-based scaling is off. |
+| `no_fpm_data` | No ForwardPassMetrics arrived for the pool, or for either pool of a disaggregated deployment. |
+| `scaling_in_progress` | An earlier scaling change is still being applied; the Planner only observes. |
+| `worker_count_mismatch` | The workers that report ForwardPassMetrics do not match the ready replicas. |
+| `insufficient_data` | The performance model has too few observations, or no estimate, for the latency check. |
+| `no_change` | Load-based scaling asks for the current replica count. |
+| `scale_up` | Load-based scaling raises a pool. |
+| `scale_down` | Load-based scaling lowers a pool. |
+| `scale_down_capped_by_throughput` | A scale-down was limited by the throughput lower bound. |
+| `scale_down_refused_consolidation` | A scale-down was refused because the remaining replicas could not take the load. |
+| `override_by_user_plugin` | Reserved; the built-in scaling loops do not report it. |
+| `reconcile_clamped_to_floor` | Reserved; the built-in scaling loops do not report it. |
+| `reconcile_clamped_to_ceiling` | Reserved; the built-in scaling loops do not report it. |
+| `held_over` | Reserved; the built-in scaling loops do not report it. |
+| `rejected_by_plugin` | Reserved; the built-in scaling loops do not report it. |
+| `gpu_budget_guard_hold` | The GPU budget does not allow the change; the Planner holds the current count. |
+| `gpu_budget_reconcile` | The current allocation is outside the GPU budget; the Planner moves it back into the budget. |
+| `missing_engine_metadata` | The workers have not published the engine limits that the latency check needs. |
+| `scale_cooldown` | A change was held by `load_scale_cooldown_seconds`. |
+| `scale_down_pending_consecutive` | A scale-down is waiting for the consecutive ticks that `load_scale_down_hold_share_ticks` requires. |
+| `scale_down_refused_inflight_growing` | A scale-down was blocked by the in-flight veto (`load_scale_down_min_completion_ratio`). |
+| `scale_down_spacing` | A scale-down was blocked by `load_scale_down_spacing_request_factor`. |
+| `throughput_scale_down` | With `throughput_mode: feedforward`, an idle deployment stepped down to the count that throughput sizing asks for. |
+
+The last five reasons appear only when the matching [Planner configuration](../components/planner-configuration.mdx) field is set.
+
+### Planner throughput decision reasons
+
+The label of `dynamo_planner_throughput_scaling_decision`, set on every throughput tick.
+
+| Reason | Meaning |
+|--------|---------|
+| `unset` | The tick set no reason. Also the value before the first throughput tick. |
+| `disabled` | A throughput tick ran while throughput-based scaling is off. |
+| `no_traffic_data` | The traffic metrics of the interval are missing or cover no time. |
+| `predict_failed` | The load predictor returned no forecast. |
+| `model_not_ready` | The performance model has no capacity estimate yet. |
+| `set_lower_bound` | With load-based scaling on, the sized count was stored as the throughput lower bound. |
+| `scale` | With load-based scaling off, the sized count was emitted as the scaling decision. |
+| `override_by_user_plugin` | Reserved; the built-in scaling loops do not report it. |
+| `held_over` | Reserved; the built-in scaling loops do not report it. |
+| `circuit_open` | Reserved; the built-in scaling loops do not report it. |
+| `rejected_by_plugin` | Reserved; the built-in scaling loops do not report it. |
+| `gpu_budget_guard_hold` | The GPU budget does not allow the sized change; the Planner holds the current count. |
+| `no_change` | With load-based scaling off, the sized count equals the current count. |
+| `gpu_budget_reconcile` | The current allocation is outside the GPU budget; the Planner moves it back into the budget. |
+| `missing_engine_metadata` | The workers have not published the engine limits that the capacity estimate needs. |
+| `capacity_misses_sla` | With `throughput_require_eligible_capacity: true`, the capacity estimate misses the SLA and the pool is not sized. |
 
 ### EPP stage values
 

@@ -23,7 +23,10 @@ from prometheus_api_client import PrometheusApiClientException
 from requests import ConnectionError as RequestsConnectionError
 
 from dynamo import prometheus_names
-from dynamo.planner.core.throughput_scaling import ThroughputScalingMixin
+from dynamo.planner.core.throughput_scaling import (
+    PoolThroughput,
+    ThroughputScalingMixin,
+)
 from dynamo.planner.monitoring.traffic_metrics import (
     FrontendMetric,
     FrontendMetricContainer,
@@ -57,7 +60,10 @@ class _ThroughputScalingHarness(ThroughputScalingMixin):
             min_endpoint=1,
             prefill_min_endpoint=None,
             decode_min_endpoint=None,
+            throughput_require_eligible_capacity=False,
+            throughput_target_utilization=1.0,
         )
+        self._throughput_pools = {"prefill": PoolThroughput()}
         self._prefill_regression = _FixedPrefillCapacity(engine_rps)
         self._diag_throughput_metadata_available = {}
         self._diag_throughput_reason = None

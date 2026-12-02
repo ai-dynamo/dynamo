@@ -15,9 +15,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_llm::first_token::FirstTokenSource;
-use dynamo_llm::protocols::common::llm_backend::LLMEngineOutput;
-use dynamo_llm::protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_runtime::engine::AsyncEngineContext;
 use dynamo_runtime::pipeline::{
     AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
@@ -39,27 +39,18 @@ const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Test-only override count. Compiled out of release builds — tests acquire
 /// an `OtlpExportOverride` RAII guard to force-enable the recording
-/// fast-path without touching `OTEL_EXPORT_ENABLED` (which would require
-/// `unsafe { set_var }` and race with concurrent `getenv`). Multiple guards
-/// stack; the default is restored when the last drops.
+/// fast-path without initializing logging with an OTLP trace exporter.
+/// Multiple guards stack; the default is restored when the last drops.
 #[cfg(test)]
 static OTLP_EXPORT_OVERRIDES: AtomicUsize = AtomicUsize::new(0);
 
-/// OTLP-export gate. When the runtime isn't exporting traces (the operator
-/// hasn't set `OTEL_EXPORT_ENABLED=1`), the per-chunk ttft capture and
-/// terminal attribute writes are dead work — the span has nowhere to go but
-/// the local `tracing` event stream, which doesn't read these fields. The
-/// span itself still gets created so log events stay correlated with the
-/// request_id.
-///
-/// Read uncached (~tens of ns per request) — small cost, but it removes a
-/// class of test-ordering hazards that a cached version would introduce.
+/// Check if OTLP trace-export is enabled.
 fn is_otlp_export_enabled() -> bool {
     #[cfg(test)]
     if OTLP_EXPORT_OVERRIDES.load(Ordering::Relaxed) > 0 {
         return true;
     }
-    dynamo_runtime::config::env_is_truthy("OTEL_EXPORT_ENABLED")
+    dynamo_runtime::logging::otlp_traces_export_installed()
 }
 
 /// On drop, marks the `engine.generate` span as cancelled unless
@@ -322,10 +313,10 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         // Capture this worker's trace identity once, for stamping on the
         // first non-empty chunk. Yields None when `DistributedTraceIdLayer`
         // is not installed.
-        let worker_trace_link: Option<dynamo_llm::protocols::common::preprocessor::TraceLink> = {
+        let worker_trace_link: Option<dynamo_frontend_protocols::worker::preprocessor::TraceLink> = {
             let link = span.in_scope(|| {
                 dynamo_runtime::logging::get_distributed_tracing_context().map(|tc| {
-                    dynamo_llm::protocols::common::preprocessor::TraceLink {
+                    dynamo_frontend_protocols::worker::preprocessor::TraceLink {
                         trace_id: tc.trace_id,
                         span_id: tc.span_id,
                     }
@@ -733,7 +724,7 @@ mod tests {
     use super::*;
     use crate::engine::{EngineConfig, FinishReason, LLMEngineOutputExt, chunk, usage};
     use crate::error::{BackendError, DynamoError, ErrorType};
-    use dynamo_llm::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_runtime::pipeline::Context;
     use futures::StreamExt;
     use futures::stream::BoxStream;
@@ -1830,7 +1821,7 @@ mod tests {
     /// the regression.
     #[tokio::test]
     async fn auto_span_handles_malformed_hex_gracefully() {
-        use dynamo_llm::protocols::common::preprocessor::TraceLink;
+        use dynamo_frontend_protocols::worker::preprocessor::TraceLink;
 
         let (captured, _guard) = install_capture();
         let (engine, _abort) = MockEngine::new(vec![chunk::token(1), LLMEngineOutput::length()]);
@@ -1864,7 +1855,7 @@ mod tests {
     /// trace the request's migration path.
     #[tokio::test]
     async fn auto_span_records_migration_link() {
-        use dynamo_llm::protocols::common::preprocessor::TraceLink;
+        use dynamo_frontend_protocols::worker::preprocessor::TraceLink;
 
         let (captured, _guard) = install_capture();
         let (engine, _abort) = MockEngine::new(vec![chunk::token(1), LLMEngineOutput::length()]);

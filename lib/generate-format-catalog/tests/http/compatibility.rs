@@ -13,11 +13,14 @@ use axum::{
 // and serde-path drift that successful-request properties cannot detect.
 async fn legacy_rejection(request: Request<Body>, sglang: bool) -> Response {
     let error = if sglang {
-        Json::<dynamo_sglang_generate::generate::SglangGenerateRequest>::from_request(request, &())
-            .await
-            .unwrap_err()
+        Json::<dynamo_sglang::generate_format::generate::SglangGenerateRequest>::from_request(
+            request,
+            &(),
+        )
+        .await
+        .unwrap_err()
     } else {
-        Json::<dynamo_vllm_generate::generate::GenerateRequest>::from_request(request, &())
+        Json::<dynamo_vllm::generate_format::generate::GenerateRequest>::from_request(request, &())
             .await
             .unwrap_err()
     };
@@ -44,7 +47,7 @@ async fn native_parse_errors_match_the_original_http_contract() {
         let format: SharedFormat = if is_sglang {
             sglang()
         } else {
-            Arc::new(dynamo_vllm_generate::VllmFormat)
+            Arc::new(dynamo_vllm::generate_format::VllmFormat)
         };
         let valid = if is_sglang {
             r#"{"input_ids":[1]}"#
@@ -162,9 +165,9 @@ async fn formats_preserve_typed_validation_error_policy_before_and_after_dispatc
                     let format: SharedFormat = if is_sglang {
                         sglang()
                     } else {
-                        Arc::new(dynamo_vllm_generate::VllmFormat)
+                        Arc::new(dynamo_vllm::generate_format::VllmFormat)
                     };
-                    let engine: dynamo_llm::types::openai::generate::GenerateStreamingEngine =
+                    let engine: dynamo_frontend_protocols::types::openai::generate::GenerateStreamingEngine =
                         if after_dispatch {
                             let error = DynamoError::builder()
                                 .error_type(kind)
@@ -230,7 +233,7 @@ async fn early_vllm_failures_keep_metrics_and_readiness_precedence() {
         }
         let response = respond(
             state.clone(),
-            Arc::new(dynamo_vllm_generate::VllmFormat),
+            Arc::new(dynamo_vllm::generate_format::VllmFormat),
             Arc::new(ReplayEngine(vec![], false)),
             body,
             HeaderMap::new(),

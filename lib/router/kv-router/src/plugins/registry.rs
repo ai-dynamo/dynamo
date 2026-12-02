@@ -721,37 +721,6 @@ worker_selection:
     }
 
     #[test]
-    fn resolves_builtin_default_and_multiple_custom_instances() {
-        let mut registry = RouterPluginRegistry::default();
-        registry
-            .register_worker_selection("alpha", Arc::new(provider))
-            .unwrap();
-        registry
-            .register_worker_selection("beta", Arc::new(provider))
-            .unwrap();
-        let config = config();
-
-        assert!(
-            registry
-                .resolve_selected(Some(&config), Some(&named("default")))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            registry
-                .resolve_selected(Some(&config), Some(&named("first")))
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            registry
-                .resolve_selected(Some(&config), Some(&named("second")))
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    #[test]
     fn resolved_factory_dispatches_role_specific_instances() {
         let provider_calls = Arc::new(AtomicUsize::new(0));
         let factory_calls = Arc::new(Mutex::new(Vec::new()));

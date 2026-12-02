@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	nvidiacomv1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
@@ -51,7 +53,13 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-var clusterTestEnv *clusterenv.Env
+var (
+	clusterTestEnv             *clusterenv.Env
+	clusterTestOperatorVersion string
+	clusterTestDynamoVersion   string
+	clusterTestVersionsOnce    sync.Once
+	clusterTestVersionsErr     error
+)
 
 type clusterTestHardwareDiscoverer struct{}
 
@@ -72,9 +80,19 @@ func runClusterTests(m *testing.M, prepare func(context.Context, client.Client) 
 	} else {
 		logf.SetLogger(logr.Discard())
 	}
-	operatorVersion, err := clusterTestOperatorVersion()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "derive cluster-test operator version: %v\n", err)
+	// Resolve the checked-in version once before starting admission or controllers.
+	clusterTestVersionsOnce.Do(func() {
+		clusterTestOperatorVersion, clusterTestVersionsErr = operatorchart.AppVersion()
+		if clusterTestVersionsErr != nil {
+			return
+		}
+
+		// AppVersion has already validated the SemVer used for the runtime version.
+		version := semver.MustParse(clusterTestOperatorVersion)
+		clusterTestDynamoVersion = fmt.Sprintf("%d.%d.%d", version.Major(), version.Minor(), version.Patch())
+	})
+	if clusterTestVersionsErr != nil {
+		fmt.Fprintf(os.Stderr, "derive cluster-test operator version: %v\n", clusterTestVersionsErr)
 		return 1
 	}
 	operatorConfig := &configv1alpha1.OperatorConfiguration{}
@@ -105,7 +123,7 @@ func runClusterTests(m *testing.M, prepare func(context.Context, client.Client) 
 			if err := webhooksetup.Setup(mgr, webhooksetup.Options{
 				Config:            operatorConfig,
 				RuntimeConfig:     runtimeConfig,
-				OperatorVersion:   operatorVersion,
+				OperatorVersion:   clusterTestOperatorVersion,
 				OperatorPrincipal: "system:serviceaccount:dynamo-system:dynamo-operator",
 				DGDRV1beta2: webhookdefaulting.DGDRV1beta2Options{
 					Hardware: clusterTestHardwareDiscoverer{},
@@ -194,7 +212,7 @@ func TestClusterDynamoGraphDeploymentManifests(t *testing.T) {
 				env.Client(),
 				env.Namespace(),
 				filepath.Join(scenarioDir, "output.yaml"),
-				workerHashGoldenVariables(t, liveDGD),
+				clusterTestGoldenVariables(t, liveDGD),
 			)
 		})
 	}
@@ -337,7 +355,7 @@ func TestClusterDynamoGraphDeploymentRequestProfilesAndCreatesWorkloadManifests(
 				env.Client(),
 				env.Namespace(),
 				filepath.Join(scenarioDir, "output.yaml"),
-				workerHashGoldenVariables(t, &liveDGD),
+				clusterTestGoldenVariables(t, &liveDGD),
 			)
 		})
 	}
@@ -353,11 +371,6 @@ func TestClusterDynamoGraphDeploymentRequestV1beta2ProducesCandidates(t *testing
 	}
 	plannerImage := clusterenv.RequireEnv(t, "DYNAMO_CLUSTERTEST_PROFILER_IMAGE")
 	operatorImage := clusterenv.RequireEnv(t, "DYNAMO_CLUSTERTEST_OPERATOR_IMAGE")
-	operatorVersion, err := clusterTestOperatorVersion()
-	require.NoError(t, err)
-	parsedOperatorVersion, err := semver.NewVersion(operatorVersion)
-	require.NoError(t, err)
-	dynamoVersion := fmt.Sprintf("%d.%d.%d", parsedOperatorVersion.Major(), parsedOperatorVersion.Minor(), parsedOperatorVersion.Patch())
 	for _, input := range inputs {
 		scenarioDir := filepath.Dir(input)
 		t.Run(filepath.Base(scenarioDir), func(t *testing.T) {
@@ -439,7 +452,7 @@ func TestClusterDynamoGraphDeploymentRequestV1beta2ProducesCandidates(t *testing
 				return SetupDynamoGraphDeploymentRunV1beta2(mgr, DynamoGraphDeploymentRunSetupOptions{
 					SetupOptions:            setupOptions,
 					PlannerImage:            plannerImage,
-					DynamoVersion:           dynamoVersion,
+					DynamoVersion:           clusterTestDynamoVersion,
 					OperatorImage:           operatorImage,
 					OperatorImagePullPolicy: corev1.PullIfNotPresent,
 				})
@@ -602,10 +615,14 @@ func getOnlyClusterDGD(t *testing.T, ctx context.Context, c client.Client, names
 	return &dgds.Items[0]
 }
 
-func workerHashGoldenVariables(t *testing.T, dgd *nvidiacomv1beta1.DynamoGraphDeployment) golden.Variables {
+func clusterTestGoldenVariables(t *testing.T, dgd *nvidiacomv1beta1.DynamoGraphDeployment) golden.Variables {
 	t.Helper()
 
+	t.Log("Verify admission stamped the chart's operator version before deriving golden bindings")
+	require.Equal(t, clusterTestOperatorVersion, dgd.Annotations[consts.KubeAnnotationDynamoOperatorOriginVersion])
+
+	// Bind version-dependent values only after checking the independently selected origin.
 	workerHash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
 	require.NoError(t, err)
-	return golden.Variables{"worker-hash": workerHash}
+	return golden.Variables{"worker-hash": workerHash, "operator-version": clusterTestOperatorVersion}
 }

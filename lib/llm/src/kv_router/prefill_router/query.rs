@@ -32,7 +32,7 @@ impl PrefillReservation {
         self.dp_rank
     }
 
-    /// Release this booking and wait for the scheduler to acknowledge it.
+    /// Release this booking and return the release's result.
     pub async fn release(mut self) -> Result<()> {
         if let Some(booking) = self.booking.take() {
             booking.release().await?;
@@ -46,10 +46,9 @@ impl PrefillRouter {
     ///
     /// If this future is dropped while queued, the scheduler retracts its
     /// pending admission. After success, the returned reservation owns the
-    /// exact scheduler booking and enqueues cleanup when dropped; explicit
-    /// release waits for that cleanup to be acknowledged. Built-in modes retain
-    /// their existing advisory selection semantics and return an untracked
-    /// reservation.
+    /// exact scheduler booking and frees it when dropped; explicit release
+    /// returns the release's result. Built-in modes retain their existing
+    /// advisory selection semantics and return an untracked reservation.
     #[expect(clippy::too_many_arguments)]
     pub async fn reserve_prefill_worker(
         &self,
@@ -138,9 +137,9 @@ mod tests {
         time::Duration,
     };
 
-    use crate::local_model::runtime_config::ModelRuntimeConfig;
     use async_trait::async_trait;
     use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
         component::Instance,
@@ -160,13 +159,13 @@ mod tests {
     use super::*;
     use crate::{
         discovery::ModelManager,
-        kv_router::prefill_router::PrefillBinding,
-        kv_router::{KvRouter, RouterLoadSource, RoutingHost, RoutingLoadContext},
-        protocols::common::{
-            FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
-        },
+        kv_router::{KvRouter, RoutingHost, prefill_router::PrefillBinding},
         worker_type::WorkerType,
     };
+    use dynamo_frontend_protocols::worker::{
+        FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
+    };
+    use dynamo_state_sync::load::{RouterLoadSource, RoutingLoadContext};
 
     type LlmResponse = dynamo_runtime::protocols::annotated::Annotated<LLMEngineOutput>;
 
@@ -331,7 +330,7 @@ mod tests {
         let load_context = RoutingLoadContext::start(
             client.clone(),
             RouterLoadSource::Prefill,
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             &client.endpoint.drt().child_token(),
             None,
         )
@@ -631,7 +630,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_class_decode_refusal_stops_pending_prefill() {
         use super::super::handoff::PrefillTask;
-        use crate::protocols::response_merge::PrefillNeed;
+        use dynamo_frontend_protocols::response_merge::PrefillNeed;
         use dynamo_runtime::engine::AsyncEngineContextProvider;
         use dynamo_runtime::error::{DynamoError, ErrorType};
         use dynamo_runtime::pipeline::context::Controller;

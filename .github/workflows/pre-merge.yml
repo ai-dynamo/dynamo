@@ -549,10 +549,12 @@ jobs:
     - name: Run NVTX feature tests
       # Only this step and "Lint the NVTX feature" turn on the nvtx feature here.
       # The lint step and the image builds compile it but run no tests. So this
-      # step is the only one that runs the feature-on tests in lib/runtime/src/nvtx.rs
-      # and lib/runtime/tests/nvtx_payload.rs, which records what reaches NVTX.
+      # step is the only one that runs the feature-on tests in lib/runtime/src/nvtx.rs,
+      # the NVTX half of the logging callsite test, and lib/runtime/tests/nvtx_payload.rs,
+      # which records what reaches NVTX.
       run: |
-        cargo test --locked -p dynamo-runtime --features nvtx --lib nvtx::
+        cargo test --locked -p dynamo-runtime --features nvtx --lib -- nvtx:: \
+          logging::tests::disabled_callsites_stay_never_with_and_without_the_nvtx_layer
         cargo test --locked -p dynamo-runtime --features nvtx --test nvtx_payload
 
   rust-clippy:

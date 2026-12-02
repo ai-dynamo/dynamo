@@ -17,7 +17,9 @@ use tonic::codegen::Service;
 use tonic::codegen::http::Uri;
 use tonic::transport::{Channel, Endpoint};
 
-use crate::{GrpcEndpoint, GrpcTransportConfig, cannot_connect, invalid_argument};
+use dynamo_backend_common::error::{cannot_connect, invalid_argument};
+
+use crate::{GrpcEndpoint, GrpcTransportConfig};
 
 pub const DEFAULT_MAX_GRPC_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);

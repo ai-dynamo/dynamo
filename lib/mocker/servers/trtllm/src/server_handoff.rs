@@ -11,7 +11,7 @@
 //! a *plausible* session. The four attributes below exist so that each of those
 //! is caught: a string, a whole-valued double, a fractional double, and a list.
 
-use dynamo_trtllm_sidecar::proto as pb;
+use dynamo_trtllm::proto as pb;
 use prost_types::{ListValue, Struct, Value, value::Kind};
 use tonic::Status;
 

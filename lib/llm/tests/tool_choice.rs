@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_llm::protocols::common;
-use dynamo_llm::protocols::common::llm_backend::BackendOutput;
+use dynamo_frontend_protocols::worker;
+use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
 use dynamo_protocols::types::{
     ChatCompletionMessageContent, ChatCompletionNamedToolChoice, ChatCompletionRequestMessage,
     ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
@@ -17,9 +17,9 @@ fn get_text(content: &ChatCompletionMessageContent) -> &str {
         ChatCompletionMessageContent::Parts(_) => "",
     }
 }
-use dynamo_llm::protocols::openai::DeltaGeneratorExt;
-use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
-use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+use dynamo_frontend_protocols::openai::DeltaGeneratorExt;
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use dynamo_parsers::tool_calling::jail::{Annotated as JailAnnotated, JailedStream};
 
 // The jail moved to dynamo-parsers, where it operates on the shared
@@ -83,9 +83,9 @@ fn create_test_request() -> NvCreateChatCompletionRequest {
 }
 
 async fn apply_jail_transformation(
-    raw_response: dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse,
+    raw_response: dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse,
     tool_choice: Option<ChatCompletionToolChoiceOption>,
-) -> dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
+) -> dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
     use futures::StreamExt;
 
     let mut builder = JailedStream::builder();
@@ -109,10 +109,11 @@ async fn apply_jail_transformation(
 
 async fn apply_jail_transformation_streaming(
     raw_responses: Vec<
-        dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse,
+        dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse,
     >,
     tool_choice: Option<ChatCompletionToolChoiceOption>,
-) -> Vec<dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse> {
+) -> Vec<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse>
+{
     use futures::StreamExt;
 
     let mut builder = JailedStream::builder();
@@ -139,7 +140,7 @@ fn build_backend_output(text: &str) -> BackendOutput {
         cum_log_probs: None,
         log_probs: None,
         top_logprobs: None,
-        finish_reason: Some(common::FinishReason::Stop),
+        finish_reason: Some(worker::FinishReason::Stop),
         stop_reason: None,
         index: Some(0),
         completion_usage: None,
@@ -310,7 +311,7 @@ async fn test_streaming_named_tool_buffers_until_finish() {
             log_probs: None,
             top_logprobs: None,
             finish_reason: if i == chunks.len() - 1 {
-                Some(common::FinishReason::Stop)
+                Some(worker::FinishReason::Stop)
             } else {
                 None
             },
@@ -382,7 +383,7 @@ async fn test_streaming_required_tool_parallel() {
             log_probs: None,
             top_logprobs: None,
             finish_reason: if i == chunks.len() - 1 {
-                Some(common::FinishReason::Stop)
+                Some(worker::FinishReason::Stop)
             } else {
                 None
             },
@@ -494,12 +495,12 @@ fn test_no_tool_choice_outputs_normal_text() {
 fn make_text_chunk(
     text: &str,
     finish: bool,
-) -> dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
+) -> dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
     use dynamo_protocols::types::{
         ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionStreamResponseDelta, Role,
     };
     #[allow(deprecated)]
-    dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
+    dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
         message_boundary: None,
         inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
             id: "test-named-parser".to_string(),
@@ -538,11 +539,12 @@ fn make_text_chunk(
 /// Apply jail with both a tool_call_parser and a named_tool_filter, returning all chunks.
 async fn apply_jail_named_with_parser(
     chunks: Vec<
-        dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse,
+        dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse,
     >,
     parser: &str,
     named_tool: &str,
-) -> Vec<dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse> {
+) -> Vec<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse>
+{
     use futures::StreamExt;
 
     let jail = JailedStream::builder()
@@ -626,7 +628,8 @@ async fn apply_jail_with_parser_and_choice(
     payload: &str,
     parser: &str,
     tool_choice: Option<ChatCompletionToolChoiceOption>,
-) -> Vec<dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse> {
+) -> Vec<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse>
+{
     use futures::StreamExt;
 
     let chunks = vec![make_text_chunk(payload, false), make_text_chunk("", true)];
@@ -651,7 +654,8 @@ async fn apply_structural_tag_jail_with_parser_and_choice(
     payload: &str,
     parser: &str,
     tool_choice: Option<ChatCompletionToolChoiceOption>,
-) -> Vec<dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse> {
+) -> Vec<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse>
+{
     use futures::StreamExt;
 
     let chunks = vec![make_text_chunk(payload, false), make_text_chunk("", true)];
@@ -687,7 +691,7 @@ async fn apply_structural_tag_jail_with_parser_and_choice(
 
 /// Collect every emitted tool call across all chunks in the response stream.
 fn collect_tool_calls(
-    responses: &[dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse],
+    responses: &[dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse],
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for r in responses {
@@ -1162,7 +1166,7 @@ async fn test_harmony_tool_choice_named_wrong_tool_filtered() {
 }
 
 async fn assert_responses_preserves_forced_calls(response: NvCreateChatCompletionStreamResponse) {
-    use dynamo_llm::protocols::{
+    use dynamo_frontend_protocols::{
         Annotated,
         openai::{
             ParsingOptions,

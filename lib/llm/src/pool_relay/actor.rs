@@ -31,8 +31,8 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::discovery::PublisherId;
-use crate::kv_router::indexer::{RecoveryResetReason, RecoveryTarget};
+use dynamo_state_sync::indexer::{RecoveryResetReason, RecoveryTarget};
+use dynamo_state_sync::membership::PublisherId;
 
 use super::host::PoolRelayError;
 
@@ -1474,10 +1474,10 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::discovery::{
+    use dynamo_state_sync::indexer::{WorkerQueryClient, WorkerQueryTransport};
+    use dynamo_state_sync::membership::{
         KvEventSource, KvSourceMembershipView, KvSourceStatus, KvStateEndpointResolution,
     };
-    use crate::kv_router::indexer::{WorkerQueryClient, WorkerQueryTransport};
 
     struct UnusedWorkerQueryTransport;
 

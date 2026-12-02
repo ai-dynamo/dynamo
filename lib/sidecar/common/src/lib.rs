@@ -30,8 +30,7 @@ pub mod v14 {
 pub use args::{GrpcTransportArgs, GrpcTransportConfig, SidecarArgs};
 pub use endpoint::{GrpcEndpoint, HttpEndpoint};
 pub use error::{
-    SidecarStartupError, cancelled, cannot_connect, connection_timeout, engine_shutdown,
-    invalid_argument, is_broken_stream, protocol_error, status_to_dynamo, stream_incomplete,
+    SidecarStartupError, cancelled, is_broken_stream, protocol_error, status_to_dynamo,
     stream_status_to_dynamo,
 };
 pub use json::{json_to_struct, struct_to_json};

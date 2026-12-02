@@ -84,7 +84,7 @@ impl DecodedImage {
         pixels: Vec<u8>,
         limits: &ImageDecoderLimits,
     ) -> Result<Self> {
-        let expected_len = limits.validate_output(width, height, pixel_format.channels())?;
+        let expected_len = validate_output(limits, width, height, pixel_format.channels())?;
         anyhow::ensure!(
             pixels.len() == expected_len,
             "Decoded image buffer has {} bytes, expected {expected_len}",
@@ -98,6 +98,34 @@ impl DecodedImage {
             pixels,
         })
     }
+}
+
+/// Check decoded dimensions against the configured limits and return the buffer size.
+fn validate_output(
+    limits: &ImageDecoderLimits,
+    width: u32,
+    height: u32,
+    channels: usize,
+) -> Result<usize> {
+    if limits.max_image_width.is_some_and(|limit| width > limit)
+        || limits.max_image_height.is_some_and(|limit| height > limit)
+    {
+        anyhow::bail!("Image dimensions exceed configured limits: {width}x{height}");
+    }
+
+    let nbytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(channels as u64))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Image allocation size overflow for dimensions: {width}x{height}")
+        })?;
+    if let Some(limit) = limits.max_alloc
+        && nbytes > limit
+    {
+        anyhow::bail!("Image allocation {nbytes} bytes exceeds configured limit {limit} bytes");
+    }
+    usize::try_from(nbytes)
+        .map_err(|_| anyhow::anyhow!("Image allocation does not fit in usize: {nbytes} bytes"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

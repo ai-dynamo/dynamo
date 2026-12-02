@@ -82,13 +82,13 @@ pub use selection::input::{
 pub use selection::types::REQUEST_BODY_LIMIT_BYTES;
 pub use selection::{
     CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostEligibility, HostLoad, HostReplication,
-    HostTelemetry, KvEventIngress, KvIndexSource, ModelLoadResponse, OutputBlockRequest,
-    OverlapScoresRequest, PotentialLoadsRequest, PromptRequest, PromptView, ReadyResponse,
-    ReservationRequest, ReservationResponse, SelectAndReserveRequest, SelectRequest,
+    HostTelemetry, KvEventIngress, KvIndexSource, ModelLoadInspection, ModelLoadResponse,
+    OutputBlockRequest, OverlapScoresRequest, PotentialLoadsRequest, PromptRequest, PromptView,
+    ReadyResponse, ReservationRequest, ReservationResponse, SelectAndReserveRequest, SelectRequest,
     SelectResponse, SelectionCacheConfig, SelectionCore, SelectionError, SelectionHost,
     SelectionInputTrigger, SelectionPartition, SelectionScheduler, SelectionSessionContext,
     SelectionWorkerConfig, SelectionWorkerLoad, WorkerCatalogRecord, WorkerCatalogSource,
-    WorkerLifecycle, WorkerPatchRequest, WorkerRequest,
+    WorkerLifecycle, WorkerLoadInspection, WorkerPatchRequest, WorkerRequest,
 };
 #[cfg(any(test, feature = "testing", feature = "bench"))]
 pub use selector::DefaultWorkerSelector;

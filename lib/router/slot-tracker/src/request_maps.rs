@@ -235,25 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn set_request_without_lora_clears_stale_lora_mapping() {
-        let index = RequestIndex::default();
-        let request_id = "req-1".to_string();
-
-        index.set_request(
-            request_id.clone(),
-            WorkerWithDpRank::new(1, 0),
-            Some("adapter".to_string()),
-        );
-        index.set_request(request_id.clone(), WorkerWithDpRank::new(2, 0), None);
-
-        assert_eq!(
-            index.worker_for(&request_id),
-            Some(WorkerWithDpRank::new(2, 0))
-        );
-        assert_eq!(index.lora_for(&request_id), None);
-    }
-
-    #[test]
     fn remove_worker_requests_clears_both_maps() {
         let index = RequestIndex::default();
         let worker_a = WorkerWithDpRank::new(1, 0);

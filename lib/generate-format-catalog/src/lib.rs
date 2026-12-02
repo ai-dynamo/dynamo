@@ -3,7 +3,7 @@
 
 //! Default catalog of client-facing `/generate` formats.
 //!
-//! Backend maintainers own each implementation in `lib/generate-formats/`.
+//! Backend maintainers own each implementation in their backend crate under `lib/backends/`.
 //! A custom frontend replaces this dependency in `lib/bindings/python/Cargo.toml`.
 //! Its catalog can depend on this crate under an alias, call [`register`], then
 //! add formats under distinct names. The frontend installs the resulting registry.
@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 /// Register the built-in formats. Custom catalogs may extend this registry.
 pub fn register(registry: &mut Registry) -> anyhow::Result<()> {
-    registry.register(Arc::new(dynamo_sglang_generate::SglangFormat::native()))?;
-    registry.register(Arc::new(dynamo_vllm_generate::VllmFormat))?;
+    registry.register(Arc::new(
+        dynamo_sglang::generate_format::SglangFormat::native(),
+    ))?;
+    registry.register(Arc::new(dynamo_vllm::generate_format::VllmFormat))?;
     Ok(())
 }

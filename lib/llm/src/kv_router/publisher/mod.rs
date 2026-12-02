@@ -34,11 +34,11 @@ use dynamo_runtime::discovery::{DiscoverySpec, EventScope};
 use dynamo_runtime::protocols::EndpointId;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 
-use crate::discovery::KvEventSource as DiscoveredKvEventSource;
 use crate::kv_router::{
-    KV_EVENT_SUBJECT, WORKER_KV_INDEXER_BUFFER_SIZE, indexer::start_worker_kv_query_endpoint,
-    metrics::KvPublisherMetrics,
+    KV_EVENT_SUBJECT, WORKER_KV_INDEXER_BUFFER_SIZE, metrics::KvPublisherMetrics,
 };
+use dynamo_state_sync::indexer::start_worker_kv_query_endpoint;
+use dynamo_state_sync::membership::KvEventSource as DiscoveredKvEventSource;
 
 mod attachment_owner;
 mod batching;
@@ -56,15 +56,11 @@ pub use zmq_recovery::{KvStreamCommand, KvStreamStatus, ZmqRecoveryConfig};
 
 pub use attachment_owner::{KvStateAttachmentDescriptor, KvStateAttachmentOwner};
 
-pub use crate::discovery::kv_state_agent::KvStateIngressProtocol;
 use dynamo_kv_events::zmq_wire::EventDedupPolicy;
 #[cfg(test)]
 use event_processor::run_event_processor_loop;
 use event_processor::start_event_processor;
-pub use multimodal_embedding_cache::{
-    MultimodalEmbeddingCacheEvent, MultimodalEmbeddingCachePublisher,
-    MultimodalEmbeddingCacheUpdate,
-};
+pub use multimodal_embedding_cache::MultimodalEmbeddingCachePublisher;
 use sinks::EventPlanePublisher;
 pub use state_agent::{
     KvStateAgent, KvStateAgentAttachmentConfig, KvStateAgentConfig, KvStateAgentSlotConfig,

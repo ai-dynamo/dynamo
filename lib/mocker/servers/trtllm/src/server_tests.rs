@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_trtllm_sidecar::disagg::context_only_extra;
+use dynamo_trtllm::disagg::context_only_extra;
 use futures::StreamExt;
 use pb::control_server::Control;
 use pb::inference_server::Inference;

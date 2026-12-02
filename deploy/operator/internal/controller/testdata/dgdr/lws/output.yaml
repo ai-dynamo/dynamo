@@ -99,7 +99,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
       labels:
         nvidia.com/dynamo-worker-hash: $var:worker-hash
     spec:
@@ -289,6 +289,10 @@ spec:
               - -m
               - dynamo.mocker
             env:
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
               - name: DYN_COMPONENT
                 value: decode
               - name: DYN_DISCOVERY_BACKEND
@@ -412,6 +416,10 @@ spec:
               - -m
               - dynamo.mocker
             env:
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
               - name: DYN_COMPONENT
                 value: decode
               - name: DYN_DISCOVERY_BACKEND
@@ -677,7 +685,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
     spec:
       containers:
         - args:
@@ -703,7 +711,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
       labels:
         nvidia.com/dynamo-worker-hash: $var:worker-hash
     spec:

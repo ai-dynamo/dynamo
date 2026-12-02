@@ -76,10 +76,11 @@ use super::ingress::{KvEventIngress, LocalIndexIngress};
 use super::input::{PromptView, TrackingHashInput};
 use super::pending::{PendingKvCopy, PendingSelection, SelectionCache, SelectionCacheConfig};
 use super::types::{
-    ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse, PotentialLoadsRequest,
-    ReadyResponse, ReservationRequest, ReservationResponse, SelectAndReserveRequest, SelectRequest,
-    SelectResponse, SelectionWorkerConfig, SelectionWorkerLoad, WorkerCatalogRecord,
-    WorkerLifecycle, WorkerPatchRequest, WorkerRequest,
+    ModelLoadInspection, ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse,
+    PotentialLoadsRequest, ReadyResponse, ReservationRequest, ReservationResponse,
+    SelectAndReserveRequest, SelectRequest, SelectResponse, SelectionWorkerConfig,
+    SelectionWorkerLoad, WorkerCatalogRecord, WorkerLifecycle, WorkerLoadInspection,
+    WorkerPatchRequest, WorkerRequest,
 };
 use crate::replication::AffinityBindingEvent;
 use crate::types::WorkerSelectionPolicyFactory;

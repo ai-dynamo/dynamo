@@ -15,8 +15,8 @@
 //! scheduling request, eligibility, and host hooks (`dynamo-scheduler`), candidate rows
 //! (`dynamo-worker-selection`), queue rejection (`dynamo-admission`), the fullness rule and
 //! the scheduler-load replica wire (`dynamo-slot-tracker`), and the active-load message
-//! workers publish on the event plane (`dynamo-llm`, `kv_router::ActiveLoad`: its publisher
-//! and every reader live there).
+//! workers publish on the event plane (`dynamo-state-sync`, `load::ActiveLoad`: its subscribers
+//! live there and its publisher lives in `dynamo-llm`).
 
 pub mod attempt;
 pub mod columns;

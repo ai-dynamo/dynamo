@@ -10,10 +10,10 @@ use dynamo_backend_common::{
 };
 use dynamo_mocker::common::protocols::MockerConfig;
 use dynamo_sidecar_common::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
+use dynamo_vllm::proto::control_server::ControlServer;
+use dynamo_vllm::proto::inference_server::InferenceServer;
+use dynamo_vllm::{GrpcEndpoint, GrpcTransportConfig, VllmEngine, VllmEngineOptions};
 use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
-use dynamo_vllm_sidecar::VllmSidecarEngine;
-use dynamo_vllm_sidecar::proto::control_server::ControlServer;
-use dynamo_vllm_sidecar::proto::inference_server::InferenceServer;
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -104,26 +104,17 @@ fn fast_engine_args() -> MockerConfig {
     .unwrap()
 }
 
-async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> VllmSidecarEngine {
-    let mut argv = vec![
-        "dynamo-vllm-sidecar".to_string(),
-        "--grpc-endpoint".to_string(),
-        endpoint.to_string(),
-        "--grpc-connections".to_string(),
-        "1".to_string(),
-        "--grpc-startup-deadline-secs".to_string(),
-        "5".to_string(),
-        "--grpc-connect-attempt-timeout-secs".to_string(),
-        "1".to_string(),
-    ];
-    if mode != DisaggregationMode::Aggregated {
-        argv.extend(["--disaggregation-mode".to_string(), mode.to_string()]);
-    }
-    tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)))
-        .await
-        .unwrap()
-        .unwrap()
-        .0
+async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> VllmEngine {
+    let mut options =
+        VllmEngineOptions::new(GrpcEndpoint::parse(endpoint, "--grpc-endpoint").unwrap());
+    options.transport = GrpcTransportConfig {
+        connections: std::num::NonZeroUsize::new(1).unwrap(),
+        startup_deadline: std::time::Duration::from_secs(5),
+        connect_attempt_timeout: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    options.worker.disaggregation_mode = mode;
+    VllmEngine::connect(options).await.unwrap().0
 }
 
 fn request(max_tokens: u32) -> PreprocessedRequest {
@@ -149,7 +140,7 @@ fn request(max_tokens: u32) -> PreprocessedRequest {
 }
 
 async fn collect(
-    engine: &VllmSidecarEngine,
+    engine: &VllmEngine,
     request: PreprocessedRequest,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
     let context = dynamo_backend_common::testing::mock_context();

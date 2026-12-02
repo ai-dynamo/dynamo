@@ -12,8 +12,8 @@ use dynamo_runtime::{
 use dynamo_slot_tracker::host::SequencePublishQueueError;
 use tokio::sync::watch;
 
-use crate::kv_router::sequence::ActiveSequenceEventPublisher;
 use crate::worker_type::WorkerType;
+use dynamo_state_sync::sequence::ActiveSequenceEventPublisher;
 
 const COMPLETION_CHANNEL_CAPACITY: usize = 4096;
 

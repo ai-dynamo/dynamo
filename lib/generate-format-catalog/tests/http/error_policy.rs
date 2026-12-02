@@ -125,7 +125,7 @@ async fn native_error_phase_and_nested_chain_compatibility() {
                     let format: SharedFormat = if is_sglang {
                         sglang()
                     } else {
-                        Arc::new(dynamo_vllm_generate::VllmFormat)
+                        Arc::new(dynamo_vllm::generate_format::VllmFormat)
                     };
                     let body = if is_sglang {
                         serde_json::json!({"input_ids":[1],"stream":streaming})

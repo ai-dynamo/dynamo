@@ -947,10 +947,14 @@ class NativePlannerBase:
         worker_counts = None
         fpm_obs = None
         batch = None
+        request_flow = None
 
         if tick.need_traffic_metrics:
             if tick.use_full_traffic_metrics:
                 traffic = await self._collect_traffic()
+                # Flow of the window the pull covered, also without a traffic
+                # observation; the window ends at the time taken before the pull.
+                request_flow = self.environment.metrics_state().request_flow(now)
             else:
                 traffic = await self._collect_kv_hit_rate_observation(
                     tick.traffic_metrics_duration_s
@@ -989,6 +993,7 @@ class NativePlannerBase:
             worker_counts=worker_counts,
             fpm_observations=fpm_obs,
             batch=batch,
+            request_flow=request_flow,
         )
 
     async def _observe_tick(

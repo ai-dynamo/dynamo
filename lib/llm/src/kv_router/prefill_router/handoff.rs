@@ -16,11 +16,11 @@ use tracing::Instrument;
 
 use super::PrefillError;
 use crate::kv_router::UnknownPolicyClassRefusal;
-use crate::protocols::{
-    common::llm_backend::{FinishReason, LLMEngineOutput},
+use dynamo_frontend_protocols::{
     response_merge::{PREFILL_OUTPUT_ANNOTATION, PrefillNeed},
+    worker::llm_backend::{FinishReason, LLMEngineOutput},
 };
-use dynamo_http_server::metrics::request_deadline_exceeded;
+use dynamo_metrics::request::request_deadline_exceeded;
 
 /// Prefill's last `engine_data`.
 pub(super) type PrefillOutput = Option<Box<serde_json::Value>>;
