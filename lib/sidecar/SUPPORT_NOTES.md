@@ -14,7 +14,7 @@ Check the versions in your deployment.
 
 ### Experimental Text Decisions
 
-Set `DYN_VLLM_SYSTEMONE_SERIAL=true` (or pass `--systemone-serial` to `dynamo-vllm-sidecar`) to opt in to causal scoring for OpenAI `POST /v1/decisions` and Jev `POST /v1/systemone`. The sidecar uses native `Inference.GenerateStream` with explicit candidate token IDs; it does not proxy the engine's HTTP decision endpoints or require a new Decisions RPC. The public [decision API contracts](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/use-cases/decision-model/apis.md) remain unchanged.
+Set `DYN_VLLM_ENABLE_DECISIONS=true` (or pass `--enable-decisions` to `dynamo-vllm-sidecar`) to opt in to causal scoring for OpenAI `POST /v1/decisions` and Jev `POST /v1/systemone`. Separately enable both frontend routes with `--enable-decisions` or `DYN_ENABLE_DECISIONS=true`. The sidecar uses native `Inference.GenerateStream` with explicit candidate token IDs; it does not proxy the engine's HTTP decision endpoints or require a new Decisions RPC. The public [decision API contracts](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/use-cases/decision-model/apis.md) remain unchanged.
 
 The initial profile requires vLLM `0.34.0`, native protocol `0.6` or later, `--max-num-seqs 1`, DP=1, aggregated serving, no LoRA, no engine reasoning parser, and `--logprobs-mode raw_logprobs`. Reported version, parallelism, concurrency and parser settings are checked before registration. A startup scoring probe must return complete finite candidate scores and measured cache-read usage before the decision capability is published. The probe does not replace model-specific numerical or SDK qualification. Ordinary workers do not advertise decisions by default.
 
@@ -23,7 +23,7 @@ Use the standard causal generation runner and scheduler, without speculative dec
 With matching native-engine and Dynamo builds, the existing launcher accepts:
 
 ```bash
-DYN_VLLM_SYSTEMONE_SERIAL=true MAX_CONCURRENT_SEQS=1 \
+DYN_ENABLE_DECISIONS=true DYN_VLLM_ENABLE_DECISIONS=true MAX_CONCURRENT_SEQS=1 \
   bash lib/sidecar/vllm/launch/agg.sh --logprobs-mode raw_logprobs
 ```
 

@@ -39,7 +39,7 @@ async fn vllm_decisions_register_only_after_a_complete_native_probe() {
     let mut options = dynamo_vllm::VllmEngineOptions::new(
         dynamo_vllm::GrpcEndpoint::parse(&fixture.server.endpoint(), "test").unwrap(),
     );
-    options.systemone_serial = true;
+    options.enable_decisions = true;
     let engine = bounded(
         "connect decision sidecar",
         dynamo_vllm::VllmEngine::connect(options),
@@ -108,7 +108,7 @@ async fn vllm_decisions_do_not_register_when_the_native_probe_fails() {
     let mut options = dynamo_vllm::VllmEngineOptions::new(
         dynamo_vllm::GrpcEndpoint::parse(&fixture.server.endpoint(), "test").unwrap(),
     );
-    options.systemone_serial = true;
+    options.enable_decisions = true;
     let engine = bounded(
         "connect decision sidecar",
         dynamo_vllm::VllmEngine::connect(options),

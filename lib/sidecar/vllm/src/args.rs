@@ -17,8 +17,8 @@ fn parse_http_endpoint(raw: &str) -> Result<HttpEndpoint, String> {
 )]
 pub struct Args {
     /// Enable experimental serialized text decisions after native gRPC qualification.
-    #[arg(long, env = "DYN_VLLM_SYSTEMONE_SERIAL")]
-    pub systemone_serial: bool,
+    #[arg(long, env = "DYN_VLLM_ENABLE_DECISIONS")]
+    pub enable_decisions: bool,
     #[command(flatten)]
     pub sidecar: SidecarArgs,
 
@@ -42,7 +42,7 @@ impl Args {
     pub fn engine_options(self) -> VllmEngineOptions {
         let mut common = self.sidecar.common;
         VllmEngineOptions {
-            systemone_serial: self.systemone_serial,
+            enable_decisions: self.enable_decisions,
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
             http_endpoint: self.vllm_http_endpoint,
@@ -152,7 +152,7 @@ mod tests {
         assert_eq!(options.structural_tag, None);
         assert_eq!(options.http_endpoint, None);
         assert_eq!(options.rl_world_size, None);
-        assert!(!options.systemone_serial);
+        assert!(!options.enable_decisions);
     }
 
     #[test]
@@ -161,13 +161,13 @@ mod tests {
             "sidecar",
             "--grpc-endpoint",
             "worker.example:12345",
-            "--systemone-serial",
+            "--enable-decisions",
             "--disaggregation-mode",
             "decode",
         ])
         .unwrap()
         .engine_options();
-        assert!(options.systemone_serial);
+        assert!(options.enable_decisions);
         assert!(options.validate().is_err());
     }
 }

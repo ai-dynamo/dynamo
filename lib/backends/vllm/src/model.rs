@@ -58,7 +58,7 @@ impl DiscoveredModel {
             })
         {
             return Err(client::invalid_argument(
-                "--systemone-serial requires vLLM 0.34.0 with vllm-proto >=0.6, max-num-seqs=1, DP=1, no LoRA, and reasoning-parser=none",
+                "--enable-decisions requires vLLM 0.34.0 with vllm-proto >=0.6, max-num-seqs=1, DP=1, no LoRA, and reasoning-parser=none",
             ));
         }
         Ok(())

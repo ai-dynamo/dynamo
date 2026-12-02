@@ -50,7 +50,7 @@ pub struct VllmEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
-    systemone_serial: bool,
+    enable_decisions: bool,
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -62,7 +62,7 @@ fn cancelled(state: &ResponseState) -> LLMEngineOutput {
 #[derive(Clone, Debug)]
 pub struct VllmEngineOptions {
     /// Opt in to serialized causal decision scoring after a native startup probe.
-    pub systemone_serial: bool,
+    pub enable_decisions: bool,
     /// vLLM's native gRPC server.
     pub endpoint: GrpcEndpoint,
     pub transport: GrpcTransportConfig,
@@ -90,7 +90,7 @@ impl VllmEngineOptions {
     /// worker settings.
     pub fn new(endpoint: GrpcEndpoint) -> Self {
         Self {
-            systemone_serial: false,
+            enable_decisions: false,
             endpoint,
             transport: GrpcTransportConfig::default(),
             http_endpoint: None,
@@ -105,13 +105,13 @@ impl VllmEngineOptions {
         // Reject a bad transport before runtime connections; the actual
         // engine deadline starts only when discovery starts.
         self.transport.validate()?;
-        if self.systemone_serial
+        if self.enable_decisions
             && (self.worker.disaggregation_mode != DisaggregationMode::Aggregated
                 || self.worker.enable_rl
                 || self.worker.route_to_encoder)
         {
             return Err(client::invalid_argument(
-                "--systemone-serial requires aggregated serving without RL or encoder routing",
+                "--enable-decisions requires aggregated serving without RL or encoder routing",
             ));
         }
         self.rl_admin_base_url()?;
@@ -155,7 +155,7 @@ impl VllmEngine {
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
             engine_gates_reasoning: false,
-            systemone_serial: false,
+            enable_decisions: false,
         }
     }
 
@@ -179,7 +179,7 @@ impl VllmEngine {
     ) -> Result<(Self, WorkerConfig), DynamoError> {
         let rl_admin_base_url = options.rl_admin_base_url()?;
         let VllmEngineOptions {
-            systemone_serial,
+            enable_decisions,
             endpoint,
             transport,
             http_endpoint: _,
@@ -227,7 +227,7 @@ impl VllmEngine {
         let rl_world_size = rl_world_size.map(|world_size| world_size.get());
         // vLLM does not report its role, so the caller's is used.
         let mode = worker.disaggregation_mode;
-        if systemone_serial {
+        if enable_decisions {
             model.qualify_decisions()?;
         }
         if mode.is_encode() && !model.supports_multimodal {
@@ -241,7 +241,7 @@ impl VllmEngine {
             .then(|| model.rl_worker_metadata(rl_admin_base_url, rl_world_size))
             .transpose()?;
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
-        engine.systemone_serial = systemone_serial;
+        engine.enable_decisions = enable_decisions;
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
@@ -790,7 +790,7 @@ impl LLMEngine for VllmEngine {
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;
         let mut engine_config = observed.engine_config(!self.mode.is_encode())?;
-        if self.systemone_serial {
+        if self.enable_decisions {
             observed.qualify_decisions()?;
             crate::decisions::probe(&client, startup_deadline, &observed.served_name).await?;
             engine_config.runtime_data.insert(
