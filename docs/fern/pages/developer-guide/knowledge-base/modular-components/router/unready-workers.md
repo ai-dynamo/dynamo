@@ -23,6 +23,12 @@ To see which workers a frontend has discovered as unready, query its health rout
 curl "http://<frontend-address>/health?instances=true"
 ```
 
+To check that a frontend has finished its setup for a worker, query the worker admission route on that frontend. The route returns `204` once the frontend has admitted the worker, whether or not the worker is ready. See [Worker Admission](../../../../reference/observability/health-checks.mdx#worker-admission):
+
+```bash
+curl -i "http://<frontend-address>/v1/workers/<instance_id>/admitted"
+```
+
 ## Start a Worker Unready
 
 To start a worker unready, set `DYN_START_UNREADY=true` in its environment. Set it on workers only. The setting is off by default. A value that is not a boolean, such as a misspelled `tru`, stops the worker at startup. The setting has two requirements:
@@ -83,4 +89,4 @@ With Kubernetes discovery, a worker is unready while its Pod is not ready, whate
 
 In container mode (`DYN_KUBE_DISCOVERY_MODE=container`), a worker is ready when its own container is ready. A readiness gate on the Pod therefore does not keep the worker out of automatic routing.
 
-A frontend lists a new instance on its health route a moment before it can route to it, because it builds the model's pipeline after it discovers the worker. A controller that checks an unready worker through a frontend must retry the check until it succeeds.
+A frontend lists a new instance on its health route a moment before it can route to it, because it builds the model's pipeline after it discovers the worker. A controller that checks an unready worker through a frontend must retry the check until it succeeds. The worker admission route returns `503` until the frontend has built the pipeline.
