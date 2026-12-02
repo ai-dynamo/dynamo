@@ -312,6 +312,7 @@ impl RequestScope {
             continuation: _,
 
             // Set after this point, by the router and the operators around it.
+            scorer_assignment: _,
             migration_state: _,
             staged_kv_cleanup: _,
             router_config_override: _,
@@ -539,7 +540,7 @@ mod tests {
                 "backend_instance_id": 42,
                 "agent_hints": {"priority": 3, "osl": 128},
                 "cache_salt": "tenant-a",
-                "extra_fields": ["worker_id"],
+                "extra_fields": ["worker_id", "monitor_scores_handle"],
                 "annotations": ["query_instance_id"],
             },
         }));
@@ -571,7 +572,10 @@ mod tests {
         assert_eq!(
             rendered.extra_args.unwrap(),
             serde_json::json!({
-                "nvext": {"extra_fields": ["worker_id"], "cache_salt": "tenant-a"},
+                "nvext": {
+                    "extra_fields": ["worker_id", "monitor_scores_handle"],
+                    "cache_salt": "tenant-a"
+                },
                 "sampling_options": {"allowed_token_ids": [1, 2]},
             })
         );
