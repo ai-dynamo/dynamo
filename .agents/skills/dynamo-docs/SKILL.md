@@ -367,20 +367,24 @@ can list pages from several directories. Pick the directory for a new page from 
 | Tab (nav key) | Holds | Directories for new pages |
 |---|---|---|
 | Home (`home`) | The landing page. Don't add pages here | `pages/home/` |
-| Deployment (`deployment`) | Installing Dynamo and deploying a model or feature; variants **Kubernetes** and **Local** | `pages/kubernetes/`, `pages/cli/` |
+| Deployment (`deployment`) | Installing Dynamo and deploying a model or feature; a **Kubernetes** section and a **Local** section, with a toggle between them, plus Compatibility and Agent Skills | `pages/kubernetes/`, `pages/cli/` |
 | Recipes (`recipes`) | Model recipes, deployment templates, feature benchmarks | `pages/recipes/` |
 | Use Cases (`use-cases`) | Workload-shaped guides (agents, multimodal, diffusion, RL) | `pages/use-cases/` |
 | Architecture (`architecture`) | How each part works, and how to configure, verify, troubleshoot, and extend it | `pages/developer-guide/` |
-| Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure | `pages/kubernetes/operations/`, `pages/kubernetes/fault-tolerance/`, `pages/cli/operations/`, `pages/operations/` |
+| Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure; also building and testing Dynamo | `pages/kubernetes/operations/`, `pages/kubernetes/fault-tolerance/`, `pages/cli/operations/`, `pages/operations/` |
 | Reference (`reference`) | Exact contracts: APIs, CRDs, flags, metrics, releases, compatibility | `pages/reference/` |
 | Blog (`blog`) | Dated posts under a year directory | `pages/blog/` |
-| Community & Contributing (`community`) | Contributing, governance, community process, agent skills | `pages/community/`, `pages/agent-skills/` |
+| Community (`community`) | Contributing, governance, community process | `pages/community/` |
 
 **`kubernetes/` and `cli/` are parallel guides for two different readers, not a topic hierarchy.**
-They are the Kubernetes and Local variants of the Deployment tab and share most section names
-(Getting Started, Installation, Model Deployment, KV-Aware Routing, Disaggregated Serving, KV Cache
-Offloading; Kubernetes adds Auto Deployment). Their `operations/` and `fault-tolerance/` pages are
-listed in the Operations tab. Place a feature page by the surface its instructions target: manifests, Helm, CRDs,
+They are the Kubernetes and Local sections of the Deployment tab and share most section names
+(Getting Started, Installation, Model Deployment, and Performance Optimization with KV-Aware Routing,
+Disaggregated Serving and KV Cache Offloading; Kubernetes adds Cloud Platforms, Auto Deployment and
+Agent Sandboxes). A toggle at the top of the sidebar shows one section at a time. It comes from
+`components/DeploymentPathSwitch.tsx`, which every Deployment page imports once after its
+frontmatter (see that file's header comment); add the import to any new Deployment page.
+Compatibility and Agent Skills sit in Kubernetes' Getting Started, with `link` entries for them in
+Local's. Their `operations/` and `fault-tolerance/` pages are listed in the Operations tab. Place a feature page by the surface its instructions target: manifests, Helm, CRDs,
 operator behavior, or `kubectl` → `kubernetes/`; `dynamo` / `python3 -m dynamo.*` commands, local
 processes, env vars → `cli/`. If it genuinely covers both, write **two pages**, one per tab, each
 complete for its reader — never one page that branches on deployment surface halfway through. If it's
