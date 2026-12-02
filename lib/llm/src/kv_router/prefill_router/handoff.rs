@@ -106,7 +106,8 @@ impl PrefillTask {
 
     /// Observe prefill failures both during decode dispatch and while streaming.
     /// Successful decode terminals wait only for required prefill metadata.
-    /// After success, drain decode and await prefill cleanup; late failures are logged.
+    /// After success, drain decode and close without waiting for prefill; the
+    /// detached prefill task logs late failures.
     /// `output` sends prefill's output into the stream as soon as prefill
     /// finishes (`BeforeLast`), or before any decode output (`BeforeFirst`).
     pub(super) async fn forward_decode(
@@ -250,10 +251,9 @@ impl PrefillTask {
                             while let Some(output) = response.next().await {
                                 yield output;
                             }
-                            if !emit {
-                                // Success is delivered; the prefill task logs late failures.
-                                let _ = completion.await;
-                            }
+                            // Success is delivered, and decode never needs prefill again.
+                            // Dropping `completion` detaches the prefill task: it keeps
+                            // its booking until prefill ends and logs late failures.
                             return;
                         }
                     }
@@ -326,6 +326,25 @@ mod tests {
         (tx, task)
     }
 
+    /// A pending prefill whose task signals the returned receiver once it has its result.
+    fn observed_prefill() -> (
+        oneshot::Sender<Result<PrefillOutput, PrefillError>>,
+        oneshot::Receiver<()>,
+        PrefillTask,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let task = PrefillTask::spawn(
+            async move {
+                let result = rx.await.unwrap();
+                finished_tx.send(()).unwrap();
+                result
+            },
+            Arc::new(Controller::default()),
+        );
+        (tx, finished_rx, task)
+    }
+
     fn failure() -> Result<PrefillOutput, PrefillError> {
         Err(PrefillError::PrefillError(
             "prefill connection lost".to_string(),
@@ -384,9 +403,11 @@ mod tests {
         assert!(response.next().await.is_none());
     }
 
+    /// After a successful terminal, the response drains decode and closes while
+    /// prefill is still pending, without aborting the prefill task.
     #[tokio::test]
-    async fn tokens_flow_while_prefill_is_pending_but_close_waits() {
-        let (tx, task) = pending_prefill();
+    async fn close_after_decode_does_not_wait_for_prefill() {
+        let (tx, finished_rx, task) = observed_prefill();
         let context = Arc::new(Controller::default());
         let token = LLMEngineOutput {
             token_ids: vec![42],
@@ -418,21 +439,29 @@ mod tests {
             terminal.data.unwrap().finish_reason,
             Some(FinishReason::Length)
         );
+        // Decode is still open: the response keeps draining it.
         assert!(response.next().now_or_never().is_none());
-        tx.send(Ok(None)).unwrap();
         decode_tx
             .unbounded_send(Annotated::from_data(token))
             .unwrap();
         assert_eq!(response.next().await.unwrap().data.unwrap().token_ids, [42]);
         assert!(response.next().now_or_never().is_none());
+        // Decode EOF closes the response although prefill has not finished.
         drop(decode_tx);
-        assert!(response.next().await.is_none());
+        assert!(matches!(response.next().now_or_never(), Some(None)));
+        drop(response);
+        // The detached prefill task still runs to completion.
+        tx.send(Ok(None)).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), finished_rx)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!context.is_stopped());
     }
 
     #[tokio::test]
     async fn late_prefill_failure_does_not_follow_decode_success() {
-        let (tx, task) = pending_prefill();
+        let (tx, finished_rx, task) = observed_prefill();
         let context = Arc::new(Controller::default());
         let decode: ManyOut<Annotated<LLMEngineOutput>> = ResponseStream::new(
             Box::pin(stream::iter([Annotated::from_data(
@@ -443,7 +472,7 @@ mod tests {
         let mut response = task
             .forward_decode(
                 async { Ok(decode) },
-                context,
+                context.clone(),
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
             )
@@ -454,9 +483,15 @@ mod tests {
             terminal.data.unwrap().finish_reason,
             Some(FinishReason::Length)
         );
-        assert!(response.next().now_or_never().is_none());
+        // The response has already closed, so a later failure cannot follow the terminal.
+        assert!(matches!(response.next().now_or_never(), Some(None)));
         tx.send(failure()).unwrap();
-        assert!(response.next().await.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(1), finished_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        // The detached task handled the failure without stopping the request.
+        assert!(!context.is_stopped());
     }
 
     #[tokio::test]
