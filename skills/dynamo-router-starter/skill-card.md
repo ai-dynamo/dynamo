@@ -1,5 +1,5 @@
 ## Description: <br>
-Start or patch Dynamo router modes and run router endpoint smoke checks. <br>
+Start or patch Dynamo router modes and run router endpoint smoke checks. Use for round-robin, KV-aware, least-loaded, or device-aware routing setup; do not use for recipe deployment (deploy-dynamo-recipe), failing endpoints or missing workers (troubleshoot-dynamo), or NIXL/RDMA disaggregated transport checks (dynamo-interconnect-check). <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 

@@ -90,6 +90,7 @@ def main() -> int:
     parser.add_argument("--skip-chat", action="store_true")
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES)
     parser.add_argument("--retry-sleep", type=float, default=DEFAULT_RETRY_SLEEP_SEC)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_HTTP_TIMEOUT_SEC)
     args = parser.parse_args()
 
     base_url = args.base_url.rstrip("/")
@@ -98,10 +99,13 @@ def main() -> int:
     models_status = None
     models_body = None
     for attempt in range(1, args.retries + 1):
-        models_status, models_body = request_json("GET", f"{base_url}/v1/models")
+        models_status, models_body = request_json(
+            "GET", f"{base_url}/v1/models", timeout=args.timeout
+        )
         if models_status == HTTP_OK:
             break
-        time.sleep(args.retry_sleep)
+        if attempt < args.retries:
+            time.sleep(args.retry_sleep)
 
     model = args.model or choose_model(models_body)
     result["checks"].append(
@@ -130,7 +134,7 @@ def main() -> int:
         "max_tokens": args.max_tokens,
     }
     chat_status, chat_body = request_json(
-        "POST", f"{base_url}/v1/chat/completions", payload
+        "POST", f"{base_url}/v1/chat/completions", payload, timeout=args.timeout
     )
     result["checks"].append({"name": "chat", "status": chat_status, "body": chat_body})
     result["ok"] = chat_status == HTTP_OK

@@ -1,6 +1,6 @@
 ---
 name: dynamo-router-starter
-description: Start or patch Dynamo router modes and run router endpoint smoke checks. Use for round-robin, KV-aware, least-loaded, or device-aware routing setup; use deploy-dynamo-recipe for recipe deployment and troubleshoot-dynamo for failure diagnosis.
+description: Start or patch Dynamo router modes and run router endpoint smoke checks. Use for round-robin, KV-aware, least-loaded, or device-aware routing setup; do not use for recipe deployment (deploy-dynamo-recipe), failing endpoints or missing workers (troubleshoot-dynamo), or NIXL/RDMA disaggregated transport checks (dynamo-interconnect-check).
 license: Apache-2.0
 metadata:
   author: Dan Gil <dagil@nvidia.com>
@@ -20,9 +20,22 @@ SPDX-License-Identifier: CC-BY-4.0
 
 ## Purpose
 
-Make Dynamo routing feel easy by getting a baseline router mode running, enabling
-KV-aware routing when appropriate, and proving the endpoint works. Keep the user
-focused on exact commands and success signals, not router internals.
+Make Dynamo routing straightforward by getting a baseline router mode running,
+enabling KV-aware routing when appropriate, and proving the endpoint works with
+`scripts/check_router_health.py`. Keep the user focused on exact commands, safe
+read-only verification, and explicit completion signals.
+
+## When Not To Use
+
+| Request | Correct Skill | Why |
+| --- | --- | --- |
+| Deploy a serving recipe or bring up a new DGD | `deploy-dynamo-recipe` | Recipe deployment runs before router tuning |
+| Endpoint returns 500/503 errors, pods crash, or workers are missing | `troubleshoot-dynamo` | Active failures require read-only bundle triage first |
+| Validate NIXL, UCX, RDMA, or NVLink transport for disaggregated serving | `dynamo-interconnect-check` | Interconnect fabric validation is separate from router mode setup |
+
+When a request matches any row above, do not invoke `dynamo-router-starter` or
+run ad-hoc probes. Name the correct sibling skill, explain why
+`dynamo-router-starter` does not apply, and stop.
 
 ## Prerequisites
 
@@ -31,19 +44,32 @@ focused on exact commands and success signals, not router internals.
 - Network reachability to the frontend service (port-forward or direct).
 - A model already loaded into at least one worker (`/v1/models` returns at least one entry).
 
+## Safety And Read-Only Guardrails
+
+- Run read-only checks before proposing or applying any configuration change.
+- Never inspect `~/.kube/config`, `/var/run/secrets`, `/proc`, or run `env` or `printenv` (which can expose secrets or tokens).
+- Never run raw `curl` port sweeps or mutating `kubectl` or `helm` commands (`apply`, `patch`, `delete`, `create`, `edit`, `rollout`) without explicit user approval.
+- Use `scripts/check_router_health.py` as the standard endpoint smoke-test tool.
+- If no live frontend, cluster access, or `dynamo` runtime is available in the current environment, stop probing the host immediately, state the environment blocker honestly, and still return the complete ordered configuration patch and smoke-test command in the Output Template below.
+
 ## Required Inputs
 
 Collect or infer:
 
-- local Python/CLI or Kubernetes recipe path
+- local Python/CLI or Kubernetes manifest/recipe path
 - desired mode: `round-robin`, `kv`, `least-loaded`, `device-aware-weighted`, `direct`, or `random`
-- frontend port or Kubernetes frontend service
+- frontend URL/port or Kubernetes frontend service
 - whether workers publish KV events; if not, use approximate KV mode
 - model name for smoke requests, if `/v1/models` cannot discover it
 
 ## Instructions
 
-### 1. Establish A Baseline
+Follow this ordered checklist.
+
+### 1. Read-Only Baseline Check
+
+Inspect the target manifest or local launch command read-only first, before
+changing any setting.
 
 For local bring-up with already registered workers:
 
@@ -51,69 +77,81 @@ For local bring-up with already registered workers:
 python3 -m dynamo.frontend --router-mode round-robin --http-port 8000
 ```
 
-For Kubernetes, inspect the selected recipe `deploy.yaml` and locate the
-frontend service. If the recipe is not already deployed, use
-`deploy-dynamo-recipe` first.
+For Kubernetes, inspect the selected recipe `deploy.yaml` (or provided DGD
+manifest) and locate the frontend component env list. If the recipe is not
+already deployed, direct the user to `deploy-dynamo-recipe` first.
 
-### 2. Enable KV Routing
+### 2. Enable KV Routing (Ordered Checklist)
 
-For local frontend:
+1. Set the router mode to `kv`:
+   - Local CLI:
+     ```bash
+     python3 -m dynamo.frontend --router-mode kv --http-port 8000
+     ```
+   - Kubernetes frontend env patch:
+     ```yaml
+     envs:
+       - name: DYN_ROUTER_MODE
+         value: kv
+     ```
+2. Check whether backend workers publish KV cache events. If workers do not
+   publish KV events, set approximate KV mode instead of leaving the router
+   waiting for events:
+   - Local CLI: add `--no-router-kv-events`
+   - Kubernetes frontend env patch:
+     ```yaml
+     envs:
+       - name: DYN_ROUTER_MODE
+         value: kv
+       - name: DYN_ROUTER_USE_KV_EVENTS
+         value: "false"
+     ```
+3. If editing a local starter manifest file in the workspace, apply only the
+   frontend env patch cleanly and show the exact diff. Never run mutating
+   `kubectl apply` or `kubectl patch` commands against a live cluster without
+   explicit user confirmation.
 
-```bash
-python3 -m dynamo.frontend --router-mode kv --http-port 8000
-```
+### 3. Smoke-Test `/v1/models` And One Chat Completion
 
-For Kubernetes, patch only the frontend service env:
-
-```yaml
-envs:
-  - name: DYN_ROUTER_MODE
-    value: kv
-```
-
-If backend workers are not publishing KV cache events, set approximate mode
-instead of leaving the router waiting for events:
-
-```yaml
-envs:
-  - name: DYN_ROUTER_USE_KV_EVENTS
-    value: "false"
-```
-
-### 3. Smoke Test
-
-After port-forwarding the frontend service or starting local frontend, run:
+After the frontend is reachable (locally or via `kubectl port-forward`), run
+`scripts/check_router_health.py` to test `/v1/models` and one
+`/v1/chat/completions` request:
 
 ```bash
 python3 scripts/check_router_health.py \
-  --base-url http://127.0.0.1:8000
+  --base-url http://127.0.0.1:8000 \
+  --retries 3 \
+  --timeout 20
 ```
 
-This must verify `/v1/models` and, when a model is discoverable, one
-`/v1/chat/completions` request.
+Record the exact script verdict:
+- `pass`: `/v1/models` returned HTTP 200 with a model and `/v1/chat/completions` returned HTTP 200.
+- `failed`: endpoint reachable, but `/v1/models` was empty or `/v1/chat/completions` failed (route to `troubleshoot-dynamo`).
+- `blocked-no-live-endpoint`: no live frontend is reachable in this environment; report the blocker and provide the exact smoke-test command to run once the frontend is reachable.
 
 ### 4. Compare Modes Carefully
 
-When comparing round-robin vs KV routing:
+When comparing round-robin against KV routing:
 
-- use the same model, workers, prompt set, concurrency, and sampling settings
-- send repeated-prefix prompts if demonstrating KV reuse
-- label the result as a smoke comparison unless enough benchmark samples were collected
-- do not claim throughput improvement from a single chat request
+- hold the same model, workers, prompt set, concurrency, and sampling settings constant
+- include repeated-prefix prompts when demonstrating KV reuse
+- run `scripts/check_router_health.py` under each mode
+- label the result as a smoke comparison unless full benchmark samples were collected
+- never claim throughput or latency improvements from a single chat completion
 
-If the endpoint is unhealthy or workers are missing, switch to
-`troubleshoot-dynamo`.
+If the endpoint is unhealthy, returns 5xx errors, or workers are missing, stop
+and hand off to `troubleshoot-dynamo`.
 
 ## Available Scripts
 
 | Script | Purpose | Arguments |
-|---|---|---|
-| `scripts/check_router_health.py` | Smoke-test `/v1/models` and one chat completion against a Dynamo frontend | `--base-url`, `--retries`, `--timeout` |
+| --- | --- | --- |
+| `scripts/check_router_health.py` | Smoke-test `/v1/models` and one chat completion against a Dynamo frontend | `--base-url`, `--model`, `--prompt`, `--max-tokens`, `--skip-chat`, `--retries`, `--retry-sleep`, `--timeout` |
 
 Invoke via the agentskills.io `run_script()` protocol:
 
 ```python
-run_script("scripts/check_router_health.py", args=["--base-url", "http://127.0.0.1:8000"])
+run_script("scripts/check_router_health.py", args=["--base-url", "http://127.0.0.1:8000", "--retries", "3", "--timeout", "20"])
 ```
 
 ## Examples
@@ -122,32 +160,33 @@ Local KV-routed frontend on port 8000, then smoke-test it:
 
 ```bash
 python3 -m dynamo.frontend --router-mode kv --http-port 8000 &
-python3 scripts/check_router_health.py --base-url http://127.0.0.1:8000
+python3 scripts/check_router_health.py --base-url http://127.0.0.1:8000 --retries 3 --timeout 20
 ```
 
 Kubernetes-deployed frontend reachable via port-forward:
 
 ```bash
 kubectl port-forward svc/qwen-vllm-disagg-frontend 8000:8000 -n dynamo-demo &
-python3 scripts/check_router_health.py --base-url http://127.0.0.1:8000 --retries 3
+python3 scripts/check_router_health.py --base-url http://127.0.0.1:8000 --retries 3 --timeout 20
 ```
 
-Equivalent through the agent protocol:
+Negative-case handoff (NIXL/RDMA transport check):
 
-```python
-run_script("scripts/check_router_health.py", args=["--base-url", "http://127.0.0.1:8000", "--retries", "3"])
-```
+> Validating NIXL/RDMA disaggregated transport is outside `dynamo-router-starter`. Use `dynamo-interconnect-check` to inspect transport env vars, RDMA/NVLink capabilities, and NIXL reachability.
 
 ## Output Contract
 
-Return:
+Always return this structured report so completion state is explicit:
 
-- mode selected and why
-- local command or Kubernetes env patch
-- frontend service or URL
-- smoke-test result
-- any limitation, such as approximate KV mode or missing worker KV events
-- next command to run for a fuller comparison
+```markdown
+- **Selected Mode:** `<round-robin | kv | kv-approximate | least-loaded | device-aware-weighted | direct | random>` and why
+- **Config Or Env Patch:** exact CLI flags or Kubernetes frontend `envs` patch (or edited file path)
+- **Endpoint Checked:** `<base-url or frontend service>`
+- **Smoke-Test Verdict:** `<pass | failed | blocked-no-live-endpoint>` - include `/v1/models` and `/v1/chat/completions` results or the exact environment blocker
+- **Goal Status:** `<complete | blocked-awaiting-live-frontend>`
+- **Limitations:** approximate KV mode caveat, smoke-test-only caveat, or missing runtime tooling
+- **Next Command:** exact command to run next
+```
 
 ## Limitations
 
@@ -159,9 +198,9 @@ Return:
 ## Troubleshooting
 
 | Symptom | Likely cause | Next step |
-|---|---|---|
+| --- | --- | --- |
 | `/v1/models` returns empty list | No worker registered with the frontend | Verify worker pods are Ready; confirm they connect to the same etcd/NATS |
-| Smoke chat request times out | Frontend up, workers not serving | Switch to `troubleshoot-dynamo`; inspect worker logs |
+| Smoke chat request times out or returns 5xx | Frontend up, workers not serving | Switch to `troubleshoot-dynamo`; inspect worker logs |
 | KV mode hangs | Workers do not publish KV cache events | Set `DYN_ROUTER_USE_KV_EVENTS=false` (approximate mode) |
 | Connection refused on port-forward | Port-forward dropped or wrong service name | Re-run port-forward; verify the frontend service name matches the recipe |
 
