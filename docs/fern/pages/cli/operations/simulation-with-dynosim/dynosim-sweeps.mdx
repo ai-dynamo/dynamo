@@ -24,7 +24,7 @@ registers the Dynamo-owned `dgd` output adapter:
 uv venv --python 3.12 .venv
 source .venv/bin/activate
 uv pip install pip 'maturin[patchelf]'
-maturin develop --release -m lib/bindings/python/Cargo.toml
+maturin develop --release --features ais-forward-pass -m lib/bindings/python/Cargo.toml
 uv pip install -e .
 ```
 

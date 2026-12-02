@@ -183,6 +183,15 @@ fn build_model(config: &serde_json::Value) -> PyResult<RustAisCallback> {
     })
 }
 
+#[cfg(not(feature = "ais-forward-pass"))]
+const AIS_FORWARD_PASS_REQUIRED_MSG: &str = concat!(
+    "AIS perf model requires the ais-forward-pass feature; ",
+    "rebuild dynamo._core with `--features ais-forward-pass` ",
+    "(e.g. `maturin develop --release --features ais-forward-pass -m lib/bindings/python/Cargo.toml`), ",
+    "or use `timing.type: polynomial`/`fixed`, a `dynamo_profile` `.npz` timing model, ",
+    "or `aisimulate --stack engine`."
+);
+
 #[cfg_attr(not(feature = "ais-forward-pass"), allow(unused_variables))]
 pub(super) fn create_ais_callback(
     _py: Python<'_>,
@@ -194,7 +203,7 @@ pub(super) fn create_ais_callback(
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
-        "AIS perf model requires the ais-forward-pass feature",
+        AIS_FORWARD_PASS_REQUIRED_MSG,
     ))
 }
 
@@ -209,7 +218,7 @@ pub(super) fn create_ais_prefill_load_estimator(
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
-        "AIS perf model requires the ais-forward-pass feature",
+        AIS_FORWARD_PASS_REQUIRED_MSG,
     ))
 }
 
