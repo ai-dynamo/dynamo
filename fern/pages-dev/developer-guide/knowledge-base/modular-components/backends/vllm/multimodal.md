@@ -113,13 +113,13 @@ the paths below.
 |---------------|-----------------------|-----------------------|
 | Frontend work | Hashes media and calculates the routing token layout; exact video routing also samples and decodes the video | Runs vLLM's full Hugging Face multimodal processor |
 | Worker work | Processes the original multimodal input | Consumes processed `mm_kwargs` when transfer succeeds |
-| Model coverage | Models registered in Dynamo's `llm-multimodal` registry | Models supported by vLLM's multimodal processor |
+| Model coverage | The model families listed in [Multimodal KV Routing](../../../../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md#support-matrix) | Models supported by vLLM's multimodal processor |
 | Data sent to worker | Original image reference or frontend-decoded media, plus modality-grouped hashes | Processed inputs over shared memory or NIXL, with media fallback when available |
-| Best fit | Lowest frontend overhead for a registered model | Broader model coverage or centralized preprocessing |
+| Best fit | Lowest frontend overhead for a supported model | Broader model coverage or centralized preprocessing |
 
-Start with the default path when the model is in Dynamo's Rust registry. It avoids running the full Hugging Face processor in the frontend and does not require a processed-input transfer channel.
+Start with the default path when the Rust frontend supports the model. It avoids running the full Hugging Face processor in the frontend and does not require a processed-input transfer channel.
 
-Use the Python chat processor when the Rust registry does not recognize the model, when processor behavior must exactly match vLLM, or when moving preprocessing off workers is worth the added frontend CPU, memory, and transfer cost. Use shared memory for same-node deployments and NIXL for cross-node deployments.
+Use the Python chat processor when the Rust frontend does not support the model, when processor behavior must exactly match vLLM, or when moving preprocessing off workers is worth the added frontend CPU, memory, and transfer cost. Use shared memory for same-node deployments and NIXL for cross-node deployments.
 
 ### Default Rust Frontend
 
@@ -154,7 +154,7 @@ Key settings:
 
 ### Python Chat Processor
 
-Use the Python path when the model is supported by vLLM but not by the Rust model registry, or when the frontend should preprocess media:
+Use the Python path when the model is supported by vLLM but not by the Rust frontend, or when the frontend should preprocess media:
 
 ```bash
 cd $DYNAMO_HOME
