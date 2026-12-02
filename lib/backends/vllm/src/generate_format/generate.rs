@@ -598,14 +598,23 @@ fn append_completion_logprobs_from_output(
             .as_ref()
             .map_or(&[][..], |all| all[position].as_slice());
         let logprob = if raw_candidate_logprobs {
+            anyhow::ensure!(
+                (*logprob as f32).is_finite() && *logprob <= 0.0,
+                "requested selected-token logprob must be finite and nonpositive"
+            );
             *logprob as f32
         } else {
             clamp_vllm_logprob(*logprob as f32)
         };
         let mut top_logprobs =
             convert_backend_top_logprobs(backend_top_logprobs, &token, *token_id, logprob, true);
-        if !raw_candidate_logprobs {
-            for entry in &mut top_logprobs {
+        for entry in &mut top_logprobs {
+            if raw_candidate_logprobs {
+                anyhow::ensure!(
+                    entry.logprob.is_finite() && entry.logprob <= 0.0,
+                    "requested candidate logprobs must be finite and nonpositive"
+                );
+            } else {
                 entry.logprob = clamp_vllm_logprob(entry.logprob);
             }
         }

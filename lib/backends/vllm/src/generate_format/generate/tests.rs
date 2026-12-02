@@ -369,6 +369,31 @@ fn completion_logprobs_reject_malformed_output() {
 }
 
 #[test]
+fn raw_candidate_serialization_rejects_invalid_scores() {
+    for invalid in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -f64::MAX, 0.5] {
+        for selected in [false, true] {
+            let output = LLMEngineOutput {
+                token_ids: vec![100],
+                log_probs: Some(vec![if selected { invalid } else { -0.25 }]),
+                top_logprobs: Some(vec![vec![
+                    dynamo_frontend_protocols::worker::llm_backend::TopLogprob {
+                        rank: 1,
+                        token_id: 100,
+                        token: None,
+                        logprob: if selected { -0.25 } else { invalid },
+                        bytes: None,
+                    },
+                ]]),
+                ..Default::default()
+            };
+            assert!(
+                append_completion_logprobs_from_output(&output, &mut Vec::new(), true).is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn empty_completion_logprobs_do_not_modify_content() {
     let output = LLMEngineOutput {
         log_probs: Some(vec![]),
