@@ -26,7 +26,6 @@ import time
 import pytest
 import requests
 
-from lib.sidecar.trtllm.ci.run_image_test import routing_fixture
 from tests.router.helper import generate_random_suffix
 from tests.serve.common import managed_serve_deployment
 from tests.serve.test_sidecar import (
@@ -38,6 +37,7 @@ from tests.serve.test_sidecar import (
 )
 from tests.utils.engine_process import EngineConfig
 from tests.utils.gpu_args import map_cuda_visible_devices
+from tests.utils.multimodal import sidecar_image_routing_uris
 from tests.utils.router_nvext import require_router_worker_id
 
 TRTLLM_MM_MODEL = "Qwen/Qwen3-VL-2B-Instruct"
@@ -166,7 +166,7 @@ def test_trtllm_sidecar_image_cache_selection_across_two_workers(
         health_check_worker_count=2,
         env={**KV_ROUTING_ENV, **TRTLLM_MULTI_ENGINE_ENV},
     )
-    image_x, image_y, image_alias = routing_fixture()
+    image_x, image_y, image_alias = sidecar_image_routing_uris()
     frontend_port = dynamo_dynamic_ports.frontend_port
 
     with managed_serve_deployment(config, request, ports=dynamo_dynamic_ports):

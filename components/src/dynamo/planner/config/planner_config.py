@@ -20,11 +20,11 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, Dict, Literal, Optional, Protocol, cast
+from typing import Annotated, Any, Dict, Literal, Optional, Protocol, Union, cast
 from urllib.parse import parse_qsl, urlsplit
 
 import yaml
@@ -43,6 +43,7 @@ from pydantic import (
     model_validator,
 )
 
+from dynamo.common.ais_perf_model import load_document
 from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
 from dynamo.planner.config.batch_policy_config import BatchSchedulingPolicyConfig
 from dynamo.planner.config.defaults import SLAPlannerDefaults
@@ -143,6 +144,42 @@ class AISDatasetProfileSpec(BaseModel):
         return value
 
 
+def ais_perf_model_role_config(
+    worker_type: str, config: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Return the perf model config of one worker type, checked, with every default.
+
+    ``config`` holds AISimulate ``ForwardPassPerfModelConfig`` keys and no
+    ``from``. A ``worker_type`` it writes must be ``worker_type``. AISimulate
+    checks the values and reads the paths the config names, so those must
+    exist where this is called. A wrong config is a ``ValueError``.
+    """
+    # Operator schema generation imports this module without the optional
+    # estimator runtime. Require AIS only when validating an AIS config.
+    # The package root loads native APIs lazily and types them as object;
+    # import the typed native module directly.
+    from aisim_core._native import RustForwardPassPerfModel
+    from aisim_core.sdk import ForwardPassPerfModelConfig
+
+    written = deepcopy(dict(config))
+    if written.get("worker_type", worker_type) != worker_type:
+        raise ValueError(f"AIS role {worker_type!r} conflicts with worker_type")
+    written["worker_type"] = worker_type
+    try:
+        # Use the installed SDK's fields/defaults; never duplicate its
+        # expanding schema or discard an unrecognized input field.
+        request = ForwardPassPerfModelConfig(**written)
+        # AISimulate exposes native APIs lazily through module __getattr__.
+        cast(Any, RustForwardPassPerfModel).normalize_config(
+            json.dumps(request.to_dict())
+        )
+        # Keep authored roots portable and controls explicit; to_dict()
+        # resolves package/env roots on the machine doing validation.
+        return asdict(request)
+    except TypeError as error:
+        raise ValueError(f"invalid AIS config for {worker_type}: {error}") from error
+
+
 class AISPerfModelSpec(BaseModel):
     """Role-indexed AISimulate canonical configurations.
 
@@ -170,33 +207,71 @@ class AISPerfModelSpec(BaseModel):
     def validate_role_identity(
         cls, roles: dict[str, dict[str, Any]]
     ) -> dict[str, dict[str, Any]]:
-        # Operator schema generation imports this module without the optional
-        # estimator runtime. Require AIS only when validating an AIS config.
-        # The package root loads native APIs lazily and types them as object;
-        # import the typed native module directly.
-        from aisim_core._native import RustForwardPassPerfModel
-        from aisim_core.sdk import ForwardPassPerfModelConfig
+        return {
+            role: ais_perf_model_role_config(role, config)
+            for role, config in roles.items()
+        }
 
-        result = {}
-        for role, config in roles.items():
-            config = deepcopy(config)
-            if config.get("worker_type", role) != role:
-                raise ValueError(f"AIS role {role!r} conflicts with worker_type")
-            config["worker_type"] = role
-            try:
-                # Use the installed SDK's fields/defaults; never duplicate its
-                # expanding schema or discard an unrecognized input field.
-                request = ForwardPassPerfModelConfig(**config)
-                # AISimulate exposes native APIs lazily through module __getattr__.
-                cast(Any, RustForwardPassPerfModel).normalize_config(
-                    json.dumps(request.to_dict())
-                )
-                # Keep authored roots portable and controls explicit; to_dict()
-                # resolves package/env roots on the machine doing validation.
-                result[role] = asdict(request)
-            except TypeError as error:
-                raise ValueError(f"invalid AIS config for {role}: {error}") from error
-        return result
+
+# What PlannerConfig.ais_perf_model holds: the deprecated mapping with roles
+# and dataset_profiles, one perf model config, or a list of configs.
+AISPerfModelValue = Union[AISPerfModelSpec, dict[str, Any], list[dict[str, Any]]]
+
+# How messages name the form of ais_perf_model that replaces roles and
+# dataset_profiles.
+AIS_PERF_MODEL_NEW_FORM = (
+    "ais_perf_model with one perf model config or a list of configs "
+    "(one per worker_type)"
+)
+_AIS_PERF_MODEL_OLD_KEYS = frozenset({"roles", "dataset_profiles"})
+
+
+def ais_perf_model_old_form_names(value: Any) -> list[str]:
+    """Return the deprecated keys an ``ais_perf_model`` value is written with.
+
+    The list is empty for ``None`` and for one config or a list of configs.
+    """
+    if not isinstance(value, AISPerfModelSpec):
+        return []
+    names = []
+    if value.roles:
+        names.append("ais_perf_model.roles")
+    if value.dataset_profiles:
+        names.append("ais_perf_model.dataset_profiles")
+    return names or ["ais_perf_model.roles"]
+
+
+def _ais_perf_model_config_keys() -> set[str]:
+    """Return the keys one perf model config can have."""
+    try:
+        # Operator schema generation imports this module without the optional
+        # estimator runtime; without it no key can be told apart.
+        from aisim_core.sdk import ForwardPassPerfModelConfig
+    except ImportError:
+        return set()
+    return {"from", *(field.name for field in fields(ForwardPassPerfModelConfig))}
+
+
+def _reject_unknown_config_keys(value: Any, config_keys: set[str]) -> None:
+    """Raise ``ValueError`` for keys that no perf model config has.
+
+    ``value`` is one config or a list of configs that the loader accepted; a
+    key written without a value is not looked at.
+    """
+    if not config_keys:
+        # Without the estimator runtime no key can be told apart.
+        return
+    bare = isinstance(value, Mapping)
+    for position, config in enumerate([value] if bare else value, start=1):
+        unknown = sorted(
+            key
+            for key, item in config.items()
+            if item is not None and key not in config_keys
+        )
+        if unknown:
+            # Entries are counted from 1, as in the loader's own errors.
+            where = "ais_perf_model" if bare else f"ais_perf_model: entry {position}"
+            raise ValueError(f"{where}: unknown keys: {', '.join(unknown)}")
 
 
 class ExternalPluginEntry(BaseModel):
@@ -808,7 +883,9 @@ class RetuneEngineSpec(BaseModel):
 
         ``router_config`` is ``KvRouterConfig.from_json`` of the startup
         snapshot merged with ``router_overrides``; ``ais_perf_config`` is
-        rebuilt as ``AisPerfConfig``. Called inside sweep worker processes,
+        returned as ``router_ais_perf_model``, or as the deprecated
+        ``ais_perf_config`` (the native object) when its worker type is not the
+        one the replay's router reads. Called inside sweep worker processes,
         because the native objects cannot be pickled.
         """
 
@@ -816,15 +893,29 @@ class RetuneEngineSpec(BaseModel):
         # native extension; only replay workers construct these objects.
         from dynamo.llm import AisPerfConfig, KvRouterConfig
 
-        # Every field is a run_trace_replay kwarg; model_dump deep-copies.
+        # Every field but the pinned perf config is a run_trace_replay kwarg
+        # under its own name; model_dump deep-copies.
         kwargs = self.model_dump()
+        perf_config = kwargs.pop("ais_perf_config")
+        disaggregated = (
+            self.prefill_engine_args is not None or self.decode_engine_args is not None
+        )
+        router_worker_type = "prefill" if disaggregated else "aggregated"
+        if (
+            perf_config is not None
+            and perf_config.get("worker_type") != router_worker_type
+        ):
+            # Only the deprecated ais_perf_config= of the outer replay pins such
+            # a config: it takes any worker type, and router_ais_perf_model=
+            # would refuse this one.
+            kwargs["ais_perf_config"] = AisPerfConfig(config=perf_config)
+        else:
+            kwargs["router_ais_perf_model"] = perf_config
         overrides = dict(router_overrides or {})
         if self.router_config is not None or overrides:
             kwargs["router_config"] = KvRouterConfig.from_json(
                 json.dumps({**(self.router_config or {}), **overrides})
             )
-        if self.ais_perf_config is not None:
-            kwargs["ais_perf_config"] = AisPerfConfig(config=kwargs["ais_perf_config"])
         return kwargs
 
 
@@ -1630,6 +1721,42 @@ class PlannerConfig(BaseModel):
             "may override this limit."
         ),
     )
+    throughput_require_eligible_capacity: bool = Field(
+        default=SLAPlannerDefaults.throughput_require_eligible_capacity,
+        description=(
+            "Do not size a pool from a capacity estimate that misses the "
+            "SLA (reason capacity_misses_sla). While it misses, the pool has "
+            "no throughput lower bound, so load scaling may scale it down, "
+            "and the other pool of a disaggregated deployment is still "
+            "sized. An estimate at the SLA boundary can flip between ticks. "
+            "When false (default) the estimate is used and a warning is "
+            "logged."
+        ),
+    )
+    throughput_target_utilization: float = Field(
+        default=SLAPlannerDefaults.throughput_target_utilization,
+        gt=0,
+        le=2,
+        description=(
+            "Share of the per-worker capacity throughput sizing plans for: "
+            "replicas = ceil(demand / (utilization * capacity)). Below 1 "
+            "leaves headroom. Above 1 plans fewer replicas than the perf "
+            "model asks for, for a model that underestimates the capacity. "
+            "1.0 (default) sizes at the capacity."
+        ),
+    )
+    throughput_mode: Literal["floor", "feedforward"] = Field(
+        default=SLAPlannerDefaults.throughput_mode,
+        description=(
+            "How throughput scaling acts next to load scaling. 'floor' "
+            "(default): the replica count sized on a throughput tick is a "
+            "lower bound for load scaling. 'feedforward': that count is "
+            "applied only when load scaling scales a pool up or the demand "
+            "has risen, and an idle deployment steps down to it. Requires "
+            "mode 'disagg' or 'agg', optimization_target 'sla', "
+            "enable_throughput_scaling and enable_load_scaling."
+        ),
+    )
     max_gpu_budget: int = Field(default=SLAPlannerDefaults.max_gpu_budget, ge=-1)
     min_gpu_budget: int = Field(default=SLAPlannerDefaults.min_gpu_budget, ge=-1)
     """Per-DGD GPU floor enforced by the local planner. -1 disables (default).
@@ -1712,22 +1839,67 @@ class PlannerConfig(BaseModel):
             "the legacy profile_results_dir file loader)."
         ),
     )
-    ais_perf_model: Optional[AISPerfModelSpec] = Field(
+    ais_perf_model: Optional[AISPerfModelValue] = Field(
         default=None,
         description=(
-            "Role-indexed AISimulate ForwardPassPerfModelConfig mappings. "
-            "The SDK owns estimator selection, tuning, and validation; "
-            "new configs default to auto selection with fallback denied."
+            "AISimulate perf model of the workers the Planner scales: one perf "
+            "model config (a mapping), or a list of configs with one "
+            "worker_type each (prefill, decode or aggregated). A config holds "
+            "AISimulate ForwardPassPerfModelConfig keys, or `from` to take "
+            "them from a template file, a dataset or a state snapshot. The "
+            "value is stored as written. A config without `from` is checked "
+            "when the Planner config is loaded; a config with `from` is read "
+            "and checked when the Planner first needs the model. The SDK owns "
+            "estimator selection, tuning, and validation; new configs default "
+            "to auto selection with fallback denied. The older mapping with "
+            "`roles` and `dataset_profiles` is deprecated."
         ),
     )
+
+    @field_validator("ais_perf_model", mode="before")
+    @classmethod
+    def read_ais_perf_model_form(cls, value: Any) -> Any:
+        if value is None or isinstance(value, AISPerfModelSpec):
+            return value
+        if isinstance(value, str):
+            raise ValueError(
+                "ais_perf_model must be a perf model config (a mapping) or a list "
+                "of configs, not a string; a file path is not read here"
+            )
+        if isinstance(value, Mapping):
+            other_keys = value.keys() - _AIS_PERF_MODEL_OLD_KEYS
+            if not other_keys:
+                return AISPerfModelSpec.model_validate(value)
+            config_keys = _ais_perf_model_config_keys()
+            if _AIS_PERF_MODEL_OLD_KEYS & value.keys():
+                if other_keys & config_keys:
+                    raise ValueError(
+                        "ais_perf_model mixes the old form (roles, dataset_profiles) "
+                        f"with other keys ({', '.join(sorted(map(str, other_keys)))}); "
+                        "write one form"
+                    )
+                # A misspelled key of the old form keeps that form's error.
+                return AISPerfModelSpec.model_validate(value)
+            if config_keys and not other_keys & config_keys:
+                # No key of either form: the old form's error names each key.
+                return AISPerfModelSpec.model_validate(value)
+        elif isinstance(value, list):
+            config_keys = _ais_perf_model_config_keys()
+        else:
+            return AISPerfModelSpec.model_validate(value)
+        # Only the syntax and the names of the keys are checked here: no file
+        # the value names is opened. The values of the configs the mode uses
+        # are checked with the mode, in _validate_config.
+        load_document(value)
+        _reject_unknown_config_keys(value, config_keys)
+        return deepcopy(value)
 
     @model_validator(mode="before")
     @classmethod
     def reject_retired_perf_model_config(cls, values):
         if isinstance(values, dict) and "aic_perf_model" in values:
             raise ValueError(
-                "aic_perf_model is no longer supported; use ais_perf_model.roles "
-                "with canonical AISimulate configurations"
+                f"aic_perf_model is no longer supported; use {AIS_PERF_MODEL_NEW_FORM}"
             )
         return values
 
@@ -1943,6 +2115,69 @@ class PlannerConfig(BaseModel):
         ),
     )
     load_min_observations: int = SLAPlannerDefaults.load_min_observations
+
+    # --- Load-scaling gates (0 / None = off) and the aggregated ITL estimate ---
+    load_agg_itl_estimate: Literal["worst_case", "expected"] = Field(
+        default=SLAPlannerDefaults.load_agg_itl_estimate,
+        description=(
+            "Aggregated ITL estimate used by SLA load scaling. 'worst_case' "
+            "(default) is the duration of a forward pass that carries a typical "
+            "prefill. 'expected' estimates the mean inter-token latency as "
+            "1 / ((1 - s) / T_decode_only + s / T_mixed), where s is the share "
+            "of the decode passes sampled on recent load ticks (the last "
+            "completed pass of each engine) that carried prefill. On average "
+            "the estimate is at or below the mean inter-token latency, and "
+            "closer to it as runs of passes with prefill get longer."
+        ),
+    )
+    load_scale_cooldown_seconds: float = Field(
+        default=SLAPlannerDefaults.load_scale_cooldown_seconds,
+        ge=0,
+        description=(
+            "After a load-scaling change of a pool, hold further "
+            "load-scaling changes of that pool (scale-ups included) for this "
+            "many seconds. Each pool of a disaggregated deployment has its "
+            "own cooldown. A raise to the throughput lower bound is not held "
+            "by the cooldown and restarts it. 0 disables."
+        ),
+    )
+    load_scale_down_min_completion_ratio: Optional[float] = Field(
+        default=SLAPlannerDefaults.load_scale_down_min_completion_ratio,
+        gt=0,
+        le=1,
+        description=(
+            "Hold load-driven scale-downs while in-flight work is growing: "
+            "over the last traffic window (one throughput adjustment "
+            "interval, at least a minute) fewer requests completed than this "
+            "fraction of the requests that arrived, with at least 20 "
+            "arrivals. Idle pools are exempt. Needs request arrival and "
+            "completion counts; without them the check never applies. None "
+            "disables."
+        ),
+    )
+    load_scale_down_spacing_request_factor: float = Field(
+        default=SLAPlannerDefaults.load_scale_down_spacing_request_factor,
+        ge=0,
+        description=(
+            "Minimum time between two load-driven scale-downs of the same "
+            "pool, as a multiple of the observed mean request duration (at "
+            "most 600 s). Idle pools are exempt. No spacing until a request "
+            "duration has been observed. 0 disables."
+        ),
+    )
+    load_scale_down_hold_share_ticks: float = Field(
+        default=SLAPlannerDefaults.load_scale_down_hold_share_ticks,
+        ge=0,
+        le=100,
+        description=(
+            "A load-driven scale-down of a pool must be asked for on "
+            "floor(k * G / g) consecutive load ticks, with k this value, G "
+            "the GPUs of the ready fleet and g the GPUs of one replica of the "
+            "pool: the smaller a replica's share of the fleet, the longer "
+            "the hold. Idle pools are exempt. 0 disables."
+        ),
+    )
+
     speculative_nextn: int = Field(
         default=SLAPlannerDefaults.speculative_nextn,
         ge=0,
@@ -2394,15 +2629,42 @@ class PlannerConfig(BaseModel):
                 "decode": ("decode",),
                 "agg": ("aggregated",),
             }[self.mode]
-            for role in required_roles:
-                if (
-                    role not in self.ais_perf_model.roles
-                    and role not in self.ais_perf_model.dataset_profiles
-                ):
-                    raise ValueError(
-                        f"ais_perf_model.roles.{role} or dataset_profiles.{role} "
-                        f"is required for mode={self.mode!r}"
-                    )
+            if isinstance(self.ais_perf_model, AISPerfModelSpec):
+                for role in required_roles:
+                    if (
+                        role not in self.ais_perf_model.roles
+                        and role not in self.ais_perf_model.dataset_profiles
+                    ):
+                        raise ValueError(
+                            f"ais_perf_model.roles.{role} or dataset_profiles.{role} "
+                            f"is required for mode={self.mode!r}"
+                        )
+            else:
+                document = load_document(self.ais_perf_model)
+                entries = {}
+                for role in required_roles:
+                    try:
+                        entries[role] = document.select(role)
+                    except ValueError as error:
+                        written = ", ".join(document.worker_types)
+                        raise ValueError(
+                            f"ais_perf_model: mode={self.mode!r} needs an entry for "
+                            f"worker type {role!r}; it has: "
+                            f"{written or 'one config without worker_type'}"
+                        ) from error
+                for role, entry in entries.items():
+                    if "from" in entry:
+                        # Its source is read when the Planner first needs the
+                        # model: the file need not exist where this runs.
+                        continue
+                    try:
+                        ais_perf_model_role_config(role, entry)
+                    # AISimulate reports perf data it cannot find as a
+                    # RuntimeError.
+                    except (ValueError, OSError, RuntimeError) as error:
+                        raise ValueError(
+                            f"ais_perf_model entry for {role}: {error}"
+                        ) from error
 
         intervals = [float(self.load_adjustment_interval_seconds)]
         if self.enable_throughput_scaling:
@@ -2432,6 +2694,35 @@ class PlannerConfig(BaseModel):
                         "Load-based scaling is the fast reactive loop; throughput-based is the "
                         "slow predictive loop."
                     )
+
+        # Load gates and throughput options, checked against the enable
+        # flags the planner runs with (the easy-mode rewrite has run).
+        for name, value in (
+            ("load_scale_cooldown_seconds", self.load_scale_cooldown_seconds),
+            (
+                "load_scale_down_spacing_request_factor",
+                self.load_scale_down_spacing_request_factor,
+            ),
+        ):
+            # A lower bound alone lets inf through.
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+        if self.throughput_mode == "feedforward":
+            if self.optimization_target != "sla":
+                # Any other target runs load scaling alone.
+                raise ValueError(
+                    "throughput_mode='feedforward' requires optimization_target='sla'"
+                )
+            if not (self.enable_throughput_scaling and self.enable_load_scaling):
+                # The model sizes what the load loop triggers.
+                raise ValueError(
+                    "throughput_mode='feedforward' requires "
+                    "enable_throughput_scaling and enable_load_scaling"
+                )
+            if self.mode not in ("disagg", "agg"):
+                raise ValueError(
+                    "throughput_mode='feedforward' requires mode 'disagg' or 'agg'"
+                )
 
         if self.retune is not None:
             self._validate_retune(self.retune)

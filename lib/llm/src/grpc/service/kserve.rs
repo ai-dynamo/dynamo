@@ -7,15 +7,15 @@ use std::sync::Arc;
 use crate::grpc::service::kserve::inference::DataType;
 use crate::grpc::service::kserve::inference::ModelInput;
 use crate::grpc::service::kserve::inference::ModelOutput;
-use crate::http::service::Metrics;
 use crate::http::service::service_v2 as http_service;
+use dynamo_metrics::request::Metrics;
 
 use crate::discovery::ModelManager;
-use crate::protocols::tensor::TensorModelConfig;
-use crate::protocols::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
-use crate::request_template::{RequestTemplate, resolve_request_model};
 use anyhow::Result;
 use derive_builder::Builder;
+use dynamo_frontend_protocols::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
+use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
+use dynamo_model_card::tensor_model::TensorModelConfig;
 use dynamo_runtime::config::environment_names::llm::metrics as env_metrics;
 use futures::pin_mut;
 use tokio::task::JoinHandle;
@@ -68,12 +68,13 @@ impl GrpcTuningConfig {
 use crate::grpc::service::dispatch_error_status;
 use crate::grpc::service::openai::completion_response_stream;
 use crate::grpc::service::tensor::{
-    ExtendedNvCreateTensorResponse, kserve_metadata_shape, tensor_response_stream,
+    ExtendedNvCreateTensorResponse, data_type_to_kserve, kserve_metadata_shape,
+    tensor_response_stream,
 };
 use std::convert::{TryFrom, TryInto};
 use tonic::{Request, Response, Status, transport::Server};
 
-use crate::protocols::openai::completions::{
+use dynamo_frontend_protocols::openai::completions::{
     NvCreateCompletionRequest, NvCreateCompletionResponse,
 };
 
@@ -83,7 +84,8 @@ pub mod inference {
 use inference::grpc_inference_service_server::{GrpcInferenceService, GrpcInferenceServiceServer};
 use inference::{
     ModelConfig, ModelConfigRequest, ModelConfigResponse, ModelInferRequest, ModelInferResponse,
-    ModelMetadataRequest, ModelMetadataResponse, ModelStreamInferResponse,
+    ModelMetadataRequest, ModelMetadataResponse, ModelStreamInferResponse, RepositoryIndexRequest,
+    RepositoryIndexResponse,
 };
 
 use prost::Message;
@@ -190,7 +192,9 @@ pub struct KserveServiceConfig {
     #[builder(default = "None")]
     http_cancel_token: Option<CancellationToken>,
 
-    /// Distributed runtime used to publish frontend load to the Pool Relay.
+    /// Distributed runtime. Used to publish frontend load to the Pool Relay,
+    /// and to attach the metrics HTTP service's registry to the DRT tree, so
+    /// `/metrics` serves the whole tree and OTLP exports the frontend families.
     #[builder(default = "None")]
     runtime: Option<dynamo_runtime::DistributedRuntime>,
 
@@ -280,11 +284,18 @@ impl KserveServiceConfigBuilder {
         // Create HTTP service with only non-inference endpoints (metrics, health, models list)
         // This provides the metrics endpoint, the shared metrics object, and the
         // frontend load publisher.
+        // With a runtime, attach the HTTP service's registry to the DRT tree,
+        // as the HTTP frontend does, so OTLP exports the frontend families
+        // that /metrics serves.
+        let drt_metrics = config.runtime.as_ref().map(|drt| {
+            dynamo_runtime::metrics::MetricsHierarchy::get_metrics_registry(drt).clone()
+        });
         let http_service = http_service::HttpService::builder()
             .port(config.http_metrics_port)
             .host(config.http_metrics_host.clone())
             .metrics_prefix(config.metrics_prefix)
             .cancel_token(config.http_cancel_token)
+            .drt_metrics(drt_metrics)
             .runtime(config.runtime)
             .namespace(config.namespace)
             // Disable all inference endpoints - only use for metrics/health
@@ -795,6 +806,15 @@ impl GrpcInferenceService for KserveService {
         )))
     }
 
+    async fn repository_index(
+        &self,
+        _request: Request<RepositoryIndexRequest>,
+    ) -> Result<Response<RepositoryIndexResponse>, Status> {
+        Err(Status::unimplemented(
+            "RepositoryIndex is a Triton extension and is not served by Dynamo",
+        ))
+    }
+
     async fn model_config(
         &self,
         request: Request<ModelConfigRequest>,
@@ -829,7 +849,7 @@ impl GrpcInferenceService for KserveService {
                                 .iter()
                                 .map(|input| ModelInput {
                                     name: input.name.clone(),
-                                    data_type: input.data_type.to_kserve(),
+                                    data_type: data_type_to_kserve(&input.data_type),
                                     dims: input.shape.clone(),
                                     ..Default::default()
                                 })
@@ -839,7 +859,7 @@ impl GrpcInferenceService for KserveService {
                                 .iter()
                                 .map(|output| ModelOutput {
                                     name: output.name.clone(),
-                                    data_type: output.data_type.to_kserve(),
+                                    data_type: data_type_to_kserve(&output.data_type),
                                     dims: output.shape.clone(),
                                     ..Default::default()
                                 })
@@ -938,8 +958,8 @@ mod readiness_gate_tests {
     use super::inference::{ModelReadyRequest, ServerReadyRequest};
     use super::*;
     use crate::discovery::WorkerSet;
-    use crate::model_card::ModelDeploymentCard;
     use crate::worker_type::WorkerType;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use tonic::Request;
 
     /// A WorkerSet with an explicit role/needs, a live worker, and a chat engine
@@ -1044,7 +1064,7 @@ mod readiness_gate_tests {
 #[cfg(test)]
 mod infer_dispatch_tests {
     use super::*;
-    use crate::protocols::openai::completions::NvCreateCompletionRequest;
+    use dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest;
     use inference::ModelInferRequest;
     use inference::model_infer_request::InferInputTensor;
 

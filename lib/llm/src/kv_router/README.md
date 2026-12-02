@@ -49,6 +49,11 @@ RoutingHost
  └─ request_metrics
 ```
 
+The state a `RoutingHost` reads (the index, the slot-tracker replicas, worker load, KV
+event-source membership, per-worker runtime configs) is kept up to date by the crate
+`dynamo-state-sync` ([`lib/state-sync`](../../../state-sync/AGENTS.md)), which is below this one and imports
+neither this module nor `discovery`.
+
 An optional hosted candidate policy selects a worker before dispatch. The legacy LoRA policy intersects eligible workers with currently available capacity and keeps its attempt lease in the request guard; transport fallback stays within those candidates. Hosted requests without a policy selection continue through the usual affinity and occupancy paths. KV routing uses a separate admission policy in its availability callback; the KV routing host holds no hosted candidate policy.
 
 What a KV request does in `RoutingHost::generate` (call order):
@@ -92,7 +97,7 @@ sequenceDiagram
     G->>L: output progress keeps the lease alive
     G->>L: stream end or error calls finish()
     L->>K: release the scheduler booking
-    K-->>L: acknowledgement (finish waits, drop does not)
+    K-->>L: release result (logged if it fails)
 ```
 
 Discovery builds the pipeline once per Decode or Aggregated worker set
@@ -118,6 +123,8 @@ hops.
   decode is routed immediately. Otherwise the hop waits for `disaggregated_params`.
 - A prefill that finishes the whole request (for example EOS on the one-token step) is returned
   directly; decode does not run.
+- Its KV router tracks neither active nor output blocks, whatever the prefill card, the decode
+  set or the policy file's `router` section configures: prefill load is prompt-side.
 - `into_decode_request` writes the handoff into the decode request: `bootstrap_info` or
   `prefill_result`, `routing.prefill_worker_id`, `migration_link`, and `staged_kv_cleanup = true`.
 - Merges the prefill worker's KV-transfer topology constraints into the decode request's
@@ -156,6 +163,7 @@ errors, which return to the client.
 | Excluded workers, parked classifier lifecycle | `PreprocessedRequest::migration_state` |
 | Staged KV that only this decode can release | `PreprocessedRequest::staged_kv_cleanup` |
 | Query-only selection (KV plane) | annotation `query_instance_id` in `PreprocessedRequest::annotations` |
+| Decode progress (experimental picker input) | Original streamed-output observations in this frontend's native bookings; enabled by the policy's `DECODE_PROGRESS` declaration, independent of output-block accounting. The standalone EPP has no producer and supplies none. |
 
 The token-only Runtime EPP selection API has no output options and retains its existing cache
 behavior. Worker sampling options are unaffected by this conservative accounting rule.
@@ -189,11 +197,15 @@ releasing it.
    on. A `RoutePlan` (preview or plan path) holds this cleanup until dispatch.
 3. **Track.** At dispatch, `RequestGuard` takes ownership. The first output tokens mark prefill
    complete on the booking, and output progress keeps the lease alive.
-4. **Release.** Stream end, error, or drop releases the lease, which enqueues the scheduler
-   release. `finish()` waits for the scheduler to acknowledge it.
+4. **Release.** Stream end, error, or drop releases the lease, which frees the scheduler
+   booking on the releasing task before it returns (logging if it fails). `finish()` also
+   waits for the approximate-LRU lease release when the approximate indexer is on.
 5. **Expire.** The reaper scans once per active-request expiry interval with a second-chance
    clock: one scan marks an idle lease quiet and the next reclaims it. A lease is reclaimed one
-   to two intervals after its last progress.
+   to two intervals after its last progress. With replica sync on, a second timer runs every
+   half interval and re-sends the prefill-complete event for each booking this router made
+   that is past prefill. Peer routers count that event as progress on their mirrored lease, so
+   a long stream is not reclaimed there. A booking still in prefill gets no keepalive.
 
 `register_detached` is the other registration: the booking is tracked by request id and
 released by `KvRouter::free`, not by a handle. `KvRouter::add_request` uses it.

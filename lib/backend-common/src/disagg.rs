@@ -70,6 +70,16 @@ impl DisaggregationMode {
         }
     }
 
+    /// The component a worker in this role registers under. An aggregated
+    /// worker keeps `configured`; each disaggregated role registers under its
+    /// own fixed component, which is how the frontend finds each pool.
+    pub fn registration_component<'a>(&self, configured: &'a str) -> &'a str {
+        match self {
+            Self::Aggregated => configured,
+            role => role.discovery_component(),
+        }
+    }
+
     /// `true` when this worker only runs the prefill phase.
     pub fn is_prefill(&self) -> bool {
         matches!(self, Self::Prefill)
@@ -169,6 +179,24 @@ mod tests {
         ] {
             let printed = mode.to_string();
             assert_eq!(printed.parse::<DisaggregationMode>().unwrap(), mode);
+        }
+    }
+
+    #[test]
+    fn only_an_aggregated_worker_keeps_its_configured_component() {
+        assert_eq!(
+            DisaggregationMode::Aggregated.registration_component("custom"),
+            "custom"
+        );
+        for role in [
+            DisaggregationMode::Prefill,
+            DisaggregationMode::Decode,
+            DisaggregationMode::Encode,
+        ] {
+            assert_eq!(
+                role.registration_component("custom"),
+                role.discovery_component()
+            );
         }
     }
 
