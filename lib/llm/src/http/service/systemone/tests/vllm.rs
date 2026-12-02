@@ -57,7 +57,11 @@ pub(super) fn terminal(
 }
 
 pub(super) fn configure_selection(selected: &mut SystemOneExecutionSelection) {
-    selected.execution = DecisionExecution::DynamoFrontend(ScoringBackend::Vllm);
+    let crate::discovery::DecisionEngine::DynamoFrontend { backend, .. } = &mut selected.engine
+    else {
+        panic!("expected frontend scoring engine");
+    };
+    *backend = ScoringBackend::Vllm;
     selected.capabilities = ScoringBackend::Vllm.decision_capabilities();
     selected.card.runtime_config.max_num_seqs = Some(1);
     selected.card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
@@ -101,8 +105,16 @@ async fn mixed_profiles_route_the_whole_request_before_admission() {
         assert_eq!(selected.card.systemone_backend(), Some(backend));
         let mut workers =
             crate::discovery::WorkerSet::new(namespace.into(), namespace.into(), selected.card);
-        workers.generate_engine = Some(selected.engine);
-        workers.systemone_preprocessor = selected.preprocessor;
+        let crate::discovery::DecisionEngine::DynamoFrontend {
+            engine: selected_engine,
+            preprocessor,
+            ..
+        } = selected.engine
+        else {
+            panic!("expected frontend decision engine");
+        };
+        workers.generate_engine = Some(selected_engine);
+        workers.systemone_preprocessor = Some(preprocessor);
         let (members, receiver) = tokio::sync::watch::channel(vec![41]);
         workers.set_instance_watcher(receiver);
         assert!(
@@ -162,7 +174,7 @@ async fn mixed_profiles_route_the_whole_request_before_admission() {
                     .unwrap();
                 assert_eq!(selected.canonical_model, "test-model");
                 assert_eq!(
-                    selected.execution.scoring_backend().unwrap(),
+                    selected.execution().scoring_backend().unwrap(),
                     if sglang_live {
                         ScoringBackend::Sglang
                     } else {
@@ -201,8 +213,16 @@ async fn candidate_limit_is_reported_and_rejected_before_admission() {
     configure_selection(&mut selected);
     let mut workers =
         crate::discovery::WorkerSet::new("worker".into(), "worker".into(), selected.card);
-    workers.generate_engine = Some(selected.engine);
-    workers.systemone_preprocessor = selected.preprocessor;
+    let crate::discovery::DecisionEngine::DynamoFrontend {
+        engine: selected_engine,
+        preprocessor,
+        ..
+    } = selected.engine
+    else {
+        panic!("expected frontend decision engine");
+    };
+    workers.generate_engine = Some(selected_engine);
+    workers.systemone_preprocessor = Some(preprocessor);
     let (_members, receiver) = tokio::sync::watch::channel(vec![41]);
     workers.set_instance_watcher(receiver);
     assert!(

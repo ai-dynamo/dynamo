@@ -1007,13 +1007,9 @@ async def register_vllm_model(
     if native_generate_supported:
         logging.info("Published vLLM engine-native generate capability")
     if worker_decision_capabilities is not None:
-        if (
-            model_input != ModelInput.Tokens
-            or worker_type != WorkerType.Aggregated
-            or any(needs or ())
-        ):
+        if worker_type != WorkerType.Aggregated or any(needs or ()):
             raise ValueError(
-                "canonical decisions require an aggregated token-input worker"
+                "canonical decisions require an aggregated worker without peers"
             )
         runtime_config.set_engine_specific(
             WORKER_CANONICAL_V1, json.dumps(worker_decision_capabilities)

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use super::{DecisionExecution, PreparedDecision};
+use super::PreparedDecision;
 use crate::protocols::systemone::ScoringBackend;
 use async_trait::async_trait;
 use axum::{body::to_bytes, http::StatusCode, response::Response};
@@ -737,12 +737,14 @@ fn selection(engine: Arc<TestEngine>) -> SystemOneExecutionSelection {
     card.runtime_config.data_parallel_size = 4;
     let preprocessor = OpenAIPreprocessor::new(card.clone()).unwrap();
     SystemOneExecutionSelection {
-        execution: DecisionExecution::DynamoFrontend(ScoringBackend::Sglang),
+        engine: crate::discovery::DecisionEngine::DynamoFrontend {
+            backend: ScoringBackend::Sglang,
+            engine,
+            preprocessor,
+        },
         capabilities: ScoringBackend::Sglang.decision_capabilities(),
         canonical_model: "test-model".to_string(),
-        engine,
         card,
-        preprocessor: Some(preprocessor),
         admitted_ids: None,
         lifecycle_cancellation: None,
     }

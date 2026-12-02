@@ -10,7 +10,13 @@ mod worker;
 pub use native::{build_native_score_request, parse_candidate_scores};
 pub(crate) use vllm::VllmScoreCollector;
 pub use vllm::causal_scoring_request;
-pub(crate) use worker::{WORKER_CANONICAL_V1, WorkerDecisionCapabilities, WorkerDecisionResult};
+pub(crate) use worker::{
+    CanonicalDecisionProtocol, CanonicalDecisionWorkerRequest, CanonicalDecisionWorkerResponse,
+    WORKER_CANONICAL_V1, WorkerDecisionCapabilities,
+};
+
+#[cfg(test)]
+pub(crate) use worker::WorkerDecisionOutcome;
 
 /// Backend adapter for label scoring orchestrated by Dynamo's frontend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

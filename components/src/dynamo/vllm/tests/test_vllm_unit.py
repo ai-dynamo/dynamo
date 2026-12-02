@@ -2828,26 +2828,27 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
     assert freeze.call_count == (1 if enabled else 0)
 
 
-@pytest.mark.asyncio
-async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch):
+@pytest.fixture
+def model_registration(monkeypatch):
     vllm_main = _load_vllm_main()
     order: list[str] = []
+    registrations = []
     monkeypatch.setattr(
         vllm_main, "freeze_gc_heap", lambda: order.append("freeze_gc_heap")
     )
     monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
 
-    async def fake_register_model(*_args, **_kwargs):
+    async def fake_register_model(*args, **kwargs):
         order.append("register_model")
+        registrations.append((args, kwargs))
 
     monkeypatch.setattr(vllm_main, "register_model", fake_register_model)
-    # Stub everything register_vllm_model calls before register_model; this
-    # test covers only the freeze ordering.
     for name in (
         "ModelRuntimeConfig",
         "publish_vllm_structural_tag_reasoning_policy",
         "publish_vllm_qwen_video_processor_contract",
         "publish_vllm_nemotron_video_processor_contract",
+        "publish_vllm_decision_capability",
         "apply_data_parallel_runtime_config",
         "publish_kv_hint_capabilities",
         "publish_vllm_token_budget",
@@ -2879,18 +2880,86 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
             "kv_event_block_size": 16,
         },
     )
+    return SimpleNamespace(
+        module=vllm_main,
+        config=Mock(freeze_gc_after_init=True, dyn_default_thinking_mode=None),
+        vllm_config=Mock(lora_config=None),
+        order=order,
+        registrations=registrations,
+    )
 
-    config = Mock(freeze_gc_after_init=True, dyn_default_thinking_mode=None)
-    vllm_config = Mock(lora_config=None)
 
-    await vllm_main.register_vllm_model(
+@pytest.mark.asyncio
+async def test_register_vllm_model_freezes_gc_before_register_model(model_registration):
+    registration = model_registration
+    await registration.module.register_vllm_model(
         dynamo_llm.ModelInput.Tokens,
         dynamo_llm.ModelType.Chat,
         Mock(),
-        config,
+        registration.config,
         Mock(),
-        vllm_config,
+        registration.vllm_config,
         worker_type=dynamo_llm.WorkerType.Aggregated,
     )
+    assert registration.order == ["freeze_gc_heap", "register_model"]
+    registration.module.publish_vllm_decision_capability.assert_called_once()
 
-    assert order == ["freeze_gc_heap", "register_model"]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_input", [dynamo_llm.ModelInput.Tokens, dynamo_llm.ModelInput.Text]
+)
+async def test_canonical_capability_registration_is_independent_of_model_input(
+    model_registration, model_input
+):
+    registration = model_registration
+    capabilities = {
+        "max_questions": 8,
+        "max_candidates": 26,
+        "question_types": ["Predicate", "Choice", "Score"],
+        "measured_cache_reads": True,
+        "prompt_format_version": 1,
+    }
+    await registration.module.register_vllm_model(
+        model_input,
+        dynamo_llm.ModelType.Chat,
+        Mock(),
+        registration.config,
+        Mock(),
+        registration.vllm_config,
+        worker_type=dynamo_llm.WorkerType.Aggregated,
+        worker_decision_capabilities=capabilities,
+    )
+    args, kwargs = registration.registrations[0]
+    assert args[0] == model_input
+    kwargs["runtime_config"].set_engine_specific.assert_any_call(
+        registration.module.WORKER_CANONICAL_V1, json.dumps(capabilities)
+    )
+    registration.module.publish_vllm_decision_capability.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker_type, needs",
+    [
+        (dynamo_llm.WorkerType.Decode, []),
+        (dynamo_llm.WorkerType.Aggregated, [[dynamo_llm.WorkerType.Encode]]),
+    ],
+)
+async def test_canonical_capability_registration_requires_an_independent_worker(
+    model_registration, worker_type, needs
+):
+    registration = model_registration
+    with pytest.raises(ValueError, match="aggregated worker without peers"):
+        await registration.module.register_vllm_model(
+            dynamo_llm.ModelInput.Text,
+            dynamo_llm.ModelType.Chat,
+            Mock(),
+            registration.config,
+            Mock(),
+            registration.vllm_config,
+            worker_type=worker_type,
+            needs=needs,
+            worker_decision_capabilities={},
+        )
+    assert not registration.registrations

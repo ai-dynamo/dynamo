@@ -39,7 +39,7 @@ use crate::{
         OpenAIPreprocessor, PreprocessedEmbeddingRequest, prompt::prompt_formatter_from_mdc,
     },
     protocols::{
-        common::llm_backend::{EmbeddingsEngineOutput, LLMEngineOutput, PreprocessedRequest},
+        common::llm_backend::EmbeddingsEngineOutput,
         openai::{
             audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
             chat_completions::{
@@ -54,6 +54,7 @@ use crate::{
             transcriptions::{NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest},
             videos::{NvCreateVideoRequest, NvVideosResponse},
         },
+        systemone::{CanonicalDecisionWorkerRequest, CanonicalDecisionWorkerResponse},
         tensor::{NvCreateTensorRequest, NvCreateTensorResponse},
     },
     types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent},
@@ -593,13 +594,19 @@ impl ModelWatcher {
                 router_config.router_mode
             };
             worker_set.canonical_decision_engine = Some(Arc::new(
-                PushRouter::<PreprocessedRequest, Annotated<LLMEngineOutput>>::from_client_with_options(
+                PushRouter::<
+                    CanonicalDecisionWorkerRequest,
+                    Annotated<CanonicalDecisionWorkerResponse>,
+                >::from_client_with_options(
                     client.clone(),
                     mode,
                     crate::kv_router::plugins::push_router_options(),
                 )
                 .await?,
             ));
+        }
+        if worker_decision && card.model_type.is_empty() {
+            return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
         }
         if card.model_input == ModelInput::Tokens
             && (card.model_type.supports_chat() || card.model_type.supports_completions())
@@ -1760,6 +1767,11 @@ mod tests {
     use crate::discovery::Model;
     use crate::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
     use crate::model_card::ModelDeploymentCard;
+    use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+    use crate::protocols::systemone::{
+        CanonicalDecisionProtocol, CanonicalDecisionWorkerRequest, CanonicalDecisionWorkerResponse,
+        WORKER_CANONICAL_V1,
+    };
     use crate::session_affinity::SessionAffinityMode;
     use dynamo_runtime::discovery::DiscoveryEvent;
     use dynamo_runtime::engine::AsyncEngine;
@@ -1955,9 +1967,25 @@ mod tests {
         }
     }
 
+    fn canonical_worker_request(model: &str, input: &str) -> CanonicalDecisionWorkerRequest {
+        let request = dynamo_decisions::parse_request(
+            &serde_json::to_vec(&serde_json::json!({
+                "model": model, "input": input,
+                "questions": [{"type": "predicate", "instructions": "Is this a test?"}]
+            }))
+            .unwrap(),
+            dynamo_decisions::Route::Decisions,
+        )
+        .unwrap();
+        CanonicalDecisionWorkerRequest {
+            protocol: CanonicalDecisionProtocol::V1,
+            request: Arc::new(request),
+            max_input_tokens: 1024,
+        }
+    }
+
     #[tokio::test]
     async fn canonical_decision_dispatch_is_independent_of_frontend_routing() {
-        use crate::protocols::systemone::WORKER_CANONICAL_V1;
         use dynamo_runtime::engine::AsyncEngineContextProvider;
         use dynamo_runtime::pipeline::{ResponseStream, network::Ingress};
 
@@ -1979,17 +2007,23 @@ mod tests {
         #[derive(Debug)]
         struct CanonicalWorker;
         #[async_trait]
-        impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
-            for CanonicalWorker
+        impl
+            AsyncEngine<
+                SingleIn<CanonicalDecisionWorkerRequest>,
+                ManyOut<Annotated<CanonicalDecisionWorkerResponse>>,
+                Error,
+            > for CanonicalWorker
         {
             async fn generate(
                 &self,
-                request: SingleIn<PreprocessedRequest>,
-            ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
-                assert!(request.token_ids.is_empty());
-                let output = LLMEngineOutput {
-                    extra_args: request.extra_args.clone().map(Box::new),
-                    ..Default::default()
+                request: SingleIn<CanonicalDecisionWorkerRequest>,
+            ) -> Result<ManyOut<Annotated<CanonicalDecisionWorkerResponse>>, Error> {
+                assert_eq!(request.request.input, "unrendered");
+                assert_eq!(request.max_input_tokens, 1024);
+                let output = CanonicalDecisionWorkerResponse {
+                    protocol: CanonicalDecisionProtocol::V1,
+                    outcomes: Vec::new(),
+                    usage: Default::default(),
                 };
                 Ok(ResponseStream::new(
                     Box::pin(futures::stream::iter([Annotated::from_data(output)])),
@@ -2007,7 +2041,7 @@ mod tests {
             .await
             .unwrap();
         let mut card = ModelDeploymentCard::with_name_only(fixture.spec.representative.card.name());
-        card.model_input = ModelInput::Tokens;
+        card.model_input = ModelInput::Text;
         card.worker_type = Some(WorkerType::Aggregated);
         card.runtime_config.runtime_data.insert(
             WORKER_CANONICAL_V1.into(),
@@ -2038,6 +2072,7 @@ mod tests {
         };
         fixture.watcher.set_systemone_enabled(true);
         let model_name = fixture.spec.representative.card.name().to_string();
+        let canonical_request = canonical_worker_request(&model_name, "unrendered");
         for mode in [
             RouterMode::RoundRobin,
             RouterMode::KV,
@@ -2062,21 +2097,7 @@ mod tests {
             let workers = prepared.worker_set.as_ref().unwrap();
             assert!(workers.systemone_preprocessor.is_none());
             assert!(!workers.has_chat_engine());
-            let request = || {
-                SingleIn::new(
-                    PreprocessedRequest::builder()
-                        .model(model_name.clone())
-                        .token_ids(Vec::<u32>::new())
-                        .stop_conditions(Default::default())
-                        .sampling_options(Default::default())
-                        .output_options(Default::default())
-                        .extra_args(Some(
-                            serde_json::json!({WORKER_CANONICAL_V1: {"request":"unrendered"}}),
-                        ))
-                        .build()
-                        .unwrap(),
-                )
-            };
+            let request = || SingleIn::new(canonical_request.clone());
             assert!(!workers.has_generate_engine());
             assert!(workers.has_any_serving_engine());
             let engine = workers.canonical_decision_engine.as_ref().unwrap();
@@ -2103,10 +2124,7 @@ mod tests {
                 .unwrap()
                 .into_data()
                 .unwrap();
-            assert_eq!(
-                frame.unwrap().extra_args.unwrap()[WORKER_CANONICAL_V1]["request"],
-                "unrendered"
-            );
+            assert!(frame.unwrap().outcomes.is_empty());
             fixture._admission_tx.send_replace(Vec::new());
             tokio::time::timeout(Duration::from_secs(5), async {
                 while workers.worker_count() != 0 {
@@ -2153,7 +2171,6 @@ mod tests {
     }
 
     async fn check_canonical_surface_coexistence(test_name: &str, surface: ModelType) {
-        use crate::protocols::systemone::WORKER_CANONICAL_V1;
         use dynamo_runtime::engine::AsyncEngineContextProvider;
         use dynamo_runtime::pipeline::{ResponseStream, network::Ingress};
 
@@ -2179,12 +2196,24 @@ mod tests {
                 &self,
                 request: SingleIn<serde_json::Value>,
             ) -> Result<ManyOut<Annotated<serde_json::Value>>, Error> {
-                let output = if request["extra_args"].is_object() {
-                    serde_json::to_value(LLMEngineOutput {
-                        extra_args: Some(Box::new(request["extra_args"].clone())),
-                        ..Default::default()
-                    })
-                    .unwrap()
+                let output = if request["type"] == WORKER_CANONICAL_V1 {
+                    assert_eq!(request["max_input_tokens"], 1024);
+                    let mut output = serde_json::json!({
+                        "type": WORKER_CANONICAL_V1,
+                        "outcomes": [],
+                        "usage": {"input_tokens": 0, "output_tokens": 0,
+                            "cached_tokens": null, "reasoning_tokens": 0}
+                    });
+                    match request["request"]["input"].as_str().unwrap() {
+                        "wrong-protocol" => output["type"] = "unsupported_decision_version".into(),
+                        "missing-protocol" => {
+                            output.as_object_mut().unwrap().remove("type");
+                        }
+                        "malformed-response" => output["outcomes"] = "not an outcome list".into(),
+                        "unrendered" => {}
+                        input => panic!("unexpected canonical input: {input}"),
+                    }
+                    output
                 } else if request["sampling_options"].is_object() {
                     serde_json::to_value(LLMEngineOutput {
                         token_ids: vec![self.0],
@@ -2384,28 +2413,22 @@ mod tests {
                 .unwrap();
             }
             let canonical = workers.canonical_decision_engine.as_ref().unwrap();
-            if let Some(native) = &workers.generate_engine {
-                assert!(!Arc::ptr_eq(canonical, native));
-            }
             tokio::time::timeout(Duration::from_secs(5), async {
-                let request = PreprocessedRequest::builder()
-                    .model(card.name().to_string())
-                    .token_ids(Vec::<u32>::new())
-                    .stop_conditions(Default::default())
-                    .sampling_options(Default::default())
-                    .output_options(Default::default())
-                    .extra_args(Some(
-                        serde_json::json!({WORKER_CANONICAL_V1:{"request":"unrendered"}}),
-                    ))
-                    .build()
-                    .unwrap();
+                let request = canonical_worker_request(card.name(), "unrendered");
                 let mut response = canonical.generate(SingleIn::new(request)).await.unwrap();
                 let frame = response.next().await.unwrap().into_data().unwrap().unwrap();
-                assert_eq!(
-                    frame.extra_args.unwrap()[WORKER_CANONICAL_V1]["request"],
-                    "unrendered"
-                );
+                assert!(frame.outcomes.is_empty());
                 while response.next().await.is_some() {}
+                for input in ["wrong-protocol", "missing-protocol", "malformed-response"] {
+                    let request = canonical_worker_request(card.name(), input);
+                    let mut response = canonical.generate(SingleIn::new(request)).await.unwrap();
+                    let error = response.next().await.unwrap().into_data().unwrap_err();
+                    assert_eq!(
+                        error.class(),
+                        dynamo_runtime::error::ErrorClass::BackendProtocol
+                    );
+                    assert!(response.next().await.is_none());
+                }
             })
             .await
             .unwrap();

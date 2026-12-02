@@ -20,9 +20,11 @@ use crate::local_model::runtime_config::VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME
 use crate::model_card::ModelDeploymentCard;
 use crate::preprocessor::OpenAIPreprocessor;
 use crate::protocols::openai::ParsingOptions;
+use crate::protocols::systemone::{DecisionExecution, ScoringBackend};
 
 use crate::types::{
     RealtimeBidirectionalEngine,
+    decision::CanonicalDecisionStreamingEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
         audios::OpenAIAudiosStreamingEngine,
@@ -91,20 +93,37 @@ pub(crate) struct GenerateEngineSelection {
     pub(crate) tower_connector_lora_enabled: bool,
 }
 
-/// Scoring engine and model assets selected from one WorkerSet snapshot.
+#[derive(Clone)]
+pub(crate) enum DecisionEngine {
+    DynamoFrontend {
+        backend: ScoringBackend,
+        engine: GenerateStreamingEngine,
+        preprocessor: Arc<OpenAIPreprocessor>,
+    },
+    WorkerCanonicalV1(CanonicalDecisionStreamingEngine),
+}
+
+/// Decision engine and model assets selected from one WorkerSet snapshot.
 #[derive(Clone)]
 pub(crate) struct SystemOneExecutionSelection {
-    pub(crate) execution: crate::protocols::systemone::DecisionExecution,
     pub(crate) capabilities: dynamo_decisions::Capabilities,
     pub(crate) canonical_model: String,
-    pub(crate) engine: GenerateStreamingEngine,
+    pub(crate) engine: DecisionEngine,
     pub(crate) card: ModelDeploymentCard,
-    pub(crate) preprocessor: Option<Arc<OpenAIPreprocessor>>,
     pub(crate) admitted_ids: Option<tokio::sync::watch::Receiver<Vec<u64>>>,
     pub(crate) lifecycle_cancellation: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl SystemOneExecutionSelection {
+    pub(crate) fn execution(&self) -> DecisionExecution {
+        match &self.engine {
+            DecisionEngine::DynamoFrontend { backend, .. } => {
+                DecisionExecution::DynamoFrontend(*backend)
+            }
+            DecisionEngine::WorkerCanonicalV1(_) => DecisionExecution::WorkerCanonicalV1,
+        }
+    }
+
     pub(crate) fn validate_dispatch(
         &self,
         pinned_worker: Option<u64>,
@@ -851,22 +870,21 @@ impl Model {
     ) -> Option<SystemOneExecutionSelection> {
         let card = worker_set.card();
         let (execution, capabilities) = card.decision_profile()?;
-        let (engine, preprocessor) = match execution {
-            crate::protocols::systemone::DecisionExecution::WorkerCanonicalV1 => {
-                (worker_set.canonical_decision_engine.clone()?, None)
+        let engine = match execution {
+            DecisionExecution::WorkerCanonicalV1 => {
+                DecisionEngine::WorkerCanonicalV1(worker_set.canonical_decision_engine.clone()?)
             }
-            crate::protocols::systemone::DecisionExecution::DynamoFrontend(_) => (
-                worker_set.generate_engine.clone()?,
-                Some(worker_set.systemone_preprocessor.clone()?),
-            ),
+            DecisionExecution::DynamoFrontend(backend) => DecisionEngine::DynamoFrontend {
+                backend,
+                engine: worker_set.generate_engine.clone()?,
+                preprocessor: worker_set.systemone_preprocessor.clone()?,
+            },
         };
         Some(SystemOneExecutionSelection {
-            execution,
             capabilities,
             canonical_model: self.name.clone(),
             engine,
             card: card.clone(),
-            preprocessor,
             admitted_ids: worker_set.decision_admissions().cloned(),
             lifecycle_cancellation: worker_set.lifecycle_cancellation(),
         })
@@ -1188,6 +1206,39 @@ mod tests {
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
             unimplemented!("stub for generate engine selection tests only")
         }
+    }
+
+    #[async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<crate::protocols::systemone::CanonicalDecisionWorkerRequest>,
+            ManyOut<Annotated<crate::protocols::systemone::CanonicalDecisionWorkerResponse>>,
+            Error,
+        > for StubGenerateEngine
+    {
+        async fn generate(
+            &self,
+            _request: SingleIn<crate::protocols::systemone::CanonicalDecisionWorkerRequest>,
+        ) -> Result<
+            ManyOut<Annotated<crate::protocols::systemone::CanonicalDecisionWorkerResponse>>,
+            Error,
+        > {
+            unimplemented!("stub for canonical engine selection tests only")
+        }
+    }
+
+    fn frontend_assets(
+        selection: &SystemOneExecutionSelection,
+    ) -> (&GenerateStreamingEngine, &Arc<OpenAIPreprocessor>) {
+        let DecisionEngine::DynamoFrontend {
+            engine,
+            preprocessor,
+            ..
+        } = &selection.engine
+        else {
+            panic!("expected frontend decision engine");
+        };
+        (engine, preprocessor)
     }
 
     fn make_worker_set(namespace: &str, mdcsum: &str) -> Arc<WorkerSet> {
@@ -1595,8 +1646,10 @@ mod tests {
         worker_set.generate_engine = Some(Arc::new(StubGenerateEngine));
         model.add_worker_set("ns".into(), Arc::new(worker_set));
         let selection = model.get_systemone_execution_selection(|_| true).unwrap();
-        assert!(Arc::ptr_eq(&selection.engine, &canonical));
-        assert!(selection.preprocessor.is_none());
+        let DecisionEngine::WorkerCanonicalV1(engine) = &selection.engine else {
+            panic!("expected canonical decision engine");
+        };
+        assert!(Arc::ptr_eq(engine, &canonical));
     }
 
     #[test]
@@ -1615,11 +1668,11 @@ mod tests {
             .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
             .unwrap();
         assert!(Arc::ptr_eq(
-            &selection_a.engine,
+            frontend_assets(&selection_a).0,
             worker_set_a.generate_engine.as_ref().unwrap()
         ));
         assert!(Arc::ptr_eq(
-            selection_a.preprocessor.as_ref().unwrap(),
+            frontend_assets(&selection_a).1,
             worker_set_a.systemone_preprocessor.as_ref().unwrap()
         ));
         assert_eq!(selection_a.card.kv_cache_block_size, 16);
@@ -1631,11 +1684,11 @@ mod tests {
             .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
             .unwrap();
         assert!(Arc::ptr_eq(
-            &selection_b.engine,
+            frontend_assets(&selection_b).0,
             worker_set_b.generate_engine.as_ref().unwrap()
         ));
         assert!(Arc::ptr_eq(
-            selection_b.preprocessor.as_ref().unwrap(),
+            frontend_assets(&selection_b).1,
             worker_set_b.systemone_preprocessor.as_ref().unwrap()
         ));
         assert_eq!(selection_b.card.kv_cache_block_size, 32);
@@ -1655,7 +1708,7 @@ mod tests {
             .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
             .unwrap();
         assert_eq!(
-            selected.execution,
+            selected.execution(),
             crate::protocols::systemone::DecisionExecution::DynamoFrontend(
                 crate::protocols::systemone::ScoringBackend::Sglang
             )
@@ -1842,7 +1895,7 @@ mod tests {
             .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
             .unwrap();
         assert!(Arc::ptr_eq(
-            &selection.engine,
+            frontend_assets(&selection).0,
             available.generate_engine.as_ref().unwrap()
         ));
         admitted_tx.send(vec![1, 2]).unwrap();
@@ -1861,7 +1914,7 @@ mod tests {
             .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
             .unwrap();
         assert!(Arc::ptr_eq(
-            &selection.engine,
+            frontend_assets(&selection).0,
             available.generate_engine.as_ref().unwrap()
         ));
         runtime.shutdown();

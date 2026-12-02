@@ -2,45 +2,45 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::protocols::systemone::{WORKER_CANONICAL_V1, WorkerDecisionResult};
+use crate::{
+    discovery::DecisionEngine,
+    protocols::systemone::{CanonicalDecisionProtocol, CanonicalDecisionWorkerRequest},
+};
 
 pub(super) fn prepare(
-    request: &CanonicalRequest,
-    model: &str,
+    request: Arc<CanonicalRequest>,
     max_input_tokens: usize,
-) -> Result<PreprocessedRequest, (StatusCode, String)> {
-    PreprocessedRequest::builder()
-        .model(model.to_string())
-        .token_ids(Vec::<u32>::new())
-        .stop_conditions(Default::default())
-        .sampling_options(Default::default())
-        .output_options(Default::default())
-        .extra_args(Some(serde_json::json!({WORKER_CANONICAL_V1: {
-            "request": request, "max_input_tokens": max_input_tokens
-        }})))
-        .build()
-        .map_err(|cause| (StatusCode::INTERNAL_SERVER_ERROR, cause.to_string()))
+) -> CanonicalDecisionWorkerRequest {
+    CanonicalDecisionWorkerRequest {
+        protocol: CanonicalDecisionProtocol::V1,
+        request,
+        max_input_tokens,
+    }
 }
 
 pub(super) async fn execute(
     selection: &SystemOneExecutionSelection,
-    request: &CanonicalRequest,
-    native: PreprocessedRequest,
+    worker_request: CanonicalDecisionWorkerRequest,
     request_id: &str,
     parent: Arc<dyn AsyncEngineContext>,
-    max_input_tokens: usize,
 ) -> Result<(Vec<QuestionOutcome>, Usage), DispatchError> {
     selection.validate_dispatch(None).map_err(|_| {
         DispatchError::unavailable("selected worker revision is no longer available")
     })?;
-    let context = Context::with_id_and_metadata(native, request_id.to_string(), Default::default());
+    let DecisionEngine::WorkerCanonicalV1(engine) = &selection.engine else {
+        return Err(DispatchError::malformed("incorrect worker execution mode"));
+    };
+    let request = worker_request.request.clone();
+    let max_input_tokens = worker_request.max_input_tokens;
+    let context =
+        Context::with_id_and_metadata(worker_request, request_id.to_string(), Default::default());
     let child = context.context();
     parent.link_child(child.clone());
     if parent.is_killed() {
         child.kill();
         return Err(DispatchError::cancelled());
     }
-    let mut stream = run_until_killed(parent.as_ref(), selection.engine.generate(context))
+    let mut stream = run_until_killed(parent.as_ref(), engine.generate(context))
         .await
         .ok_or_else(DispatchError::cancelled)?
         .map_err(|cause| backend_error::classify(cause.as_ref()))?;
@@ -50,7 +50,7 @@ pub(super) async fn execute(
         child.kill();
         return Err(DispatchError::cancelled());
     }
-    let mut terminal = None;
+    let mut result = None;
     loop {
         let frame = run_until_killed(parent.as_ref(), stream.next())
             .await
@@ -59,49 +59,17 @@ pub(super) async fn execute(
         let Some(output) = frame.into_data().map_err(stream_error)? else {
             continue;
         };
-        match &output.finish_reason {
-            Some(FinishReason::Cancelled) => {
-                return Err(DispatchError::unavailable(
-                    "native scoring worker cancelled",
-                ));
-            }
-            Some(FinishReason::Error(detail)) => {
-                return Err(DispatchError::worker_failed(detail.clone()));
-            }
-            _ => {}
-        }
-        if terminal.is_some()
-            || output.finish_reason != Some(FinishReason::Stop)
-            || !output.token_ids.is_empty()
-            || output.index.is_some_and(|i| i != 0)
-        {
+        if result.replace(output).is_some() {
             return Err(DispatchError::malformed(
-                "invalid canonical worker terminal frame",
+                "multiple canonical worker execution results",
             ));
         }
-        let Some(serde_json::Value::Object(mut extra)) = output.extra_args.map(|value| *value)
-        else {
-            return Err(DispatchError::malformed(
-                "missing canonical worker execution result",
-            ));
-        };
-        if extra.len() != 1 {
-            return Err(DispatchError::malformed(
-                "unexpected canonical worker result fields",
-            ));
-        }
-        terminal = Some(extra.remove(WORKER_CANONICAL_V1).ok_or_else(|| {
-            DispatchError::malformed("unsupported canonical worker execution version")
-        })?);
     }
     if parent.is_killed() {
         return Err(DispatchError::cancelled());
     }
-    let result: WorkerDecisionResult = serde_json::from_value(
-        terminal
-            .ok_or_else(|| DispatchError::malformed("missing canonical worker terminal frame"))?,
-    )
-    .map_err(|cause| DispatchError::malformed(cause.to_string()))?;
+    let result = result
+        .ok_or_else(|| DispatchError::malformed("missing canonical worker execution result"))?;
     if result.outcomes.len() != request.questions.len()
         || result.usage.input_tokens > max_input_tokens as u64
         || result
@@ -144,11 +112,16 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocols::systemone::{
+        CanonicalDecisionWorkerResponse, DecisionExecution, WORKER_CANONICAL_V1,
+        WorkerDecisionOutcome,
+    };
     use async_trait::async_trait;
     use axum::{
         body::{Body, to_bytes},
         http::Request,
     };
+    use dynamo_decisions::Distribution;
     use dynamo_runtime::{
         engine::AsyncEngine,
         pipeline::{Error, ResponseStream, SingleIn},
@@ -162,6 +135,7 @@ mod tests {
         Good,
         Duplicate,
         Missing,
+        ErrorAfterResult,
         InvalidDistribution,
         WrongOrdinal,
         InvalidUsage,
@@ -188,16 +162,18 @@ mod tests {
     }
 
     #[async_trait]
-    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
-        for CanonicalWorker
+    impl
+        AsyncEngine<
+            SingleIn<CanonicalDecisionWorkerRequest>,
+            ManyOut<Annotated<CanonicalDecisionWorkerResponse>>,
+            Error,
+        > for CanonicalWorker
     {
         async fn generate(
             &self,
-            request: SingleIn<PreprocessedRequest>,
-        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
-            assert!(request.token_ids.is_empty());
-            let envelope = &request.extra_args.as_ref().unwrap()[WORKER_CANONICAL_V1];
-            assert!(envelope["max_input_tokens"].as_u64().unwrap() > 0);
+            request: SingleIn<CanonicalDecisionWorkerRequest>,
+        ) -> Result<ManyOut<Annotated<CanonicalDecisionWorkerResponse>>, Error> {
+            assert!(request.max_input_tokens > 0);
             if let Some(parent) = &self.parent {
                 let child = Context::new(()).context();
                 *self.stream_context.lock().unwrap() = Some(child.clone());
@@ -207,24 +183,58 @@ mod tests {
                     child,
                 ));
             }
-            let questions = envelope["request"]["questions"].as_array().unwrap();
-            let outcomes: Vec<_> = questions.iter().map(|q| json!({
-                "ordinal": if matches!(self.reply, Reply::WrongOrdinal) { 999 } else { q["ordinal"].as_u64().unwrap() },
-                "outcome": if matches!(self.reply, Reply::Refusal) { json!({"Refusal":"policy"}) } else { json!({"Answer": {
-                    "probabilities": if matches!(self.reply, Reply::InvalidDistribution) { vec![0.8,0.3] }
-                        else if q["candidates"].as_array().unwrap().len() == 2 { vec![0.8,0.2] }
-                        else { vec![1.0/q["candidates"].as_array().unwrap().len() as f64;q["candidates"].as_array().unwrap().len()] },
-                    "label_mass": null
-                }}) }
-            })).collect();
-            let output = LLMEngineOutput {
-                finish_reason: Some(FinishReason::Stop),
-                extra_args: Some(Box::new(json!({WORKER_CANONICAL_V1:{"outcomes":outcomes,
-                    "usage":{"input_tokens":10,"output_tokens":if matches!(self.reply, Reply::ZeroOutput) {0} else {7},
-                    "cached_tokens":if matches!(self.reply, Reply::MissingCache) { serde_json::Value::Null }
-                        else if matches!(self.reply, Reply::InvalidUsage) {json!(11)} else {json!(2)},
-                    "reasoning_tokens":if matches!(self.reply, Reply::ZeroOutput) {0} else {3}}}}))),
-                ..Default::default()
+            let outcomes = request
+                .request
+                .questions
+                .iter()
+                .map(|question| {
+                    let probabilities = if matches!(self.reply, Reply::InvalidDistribution) {
+                        vec![0.8, 0.3]
+                    } else if question.candidates.len() == 2 {
+                        vec![0.8, 0.2]
+                    } else {
+                        vec![1.0 / question.candidates.len() as f64; question.candidates.len()]
+                    };
+                    WorkerDecisionOutcome {
+                        ordinal: if matches!(self.reply, Reply::WrongOrdinal) {
+                            999
+                        } else {
+                            question.ordinal
+                        },
+                        outcome: if matches!(self.reply, Reply::Refusal) {
+                            QuestionOutcome::Refusal("policy".into())
+                        } else {
+                            QuestionOutcome::Answer(Distribution {
+                                probabilities,
+                                label_mass: None,
+                            })
+                        },
+                    }
+                })
+                .collect();
+            let output = CanonicalDecisionWorkerResponse {
+                protocol: CanonicalDecisionProtocol::V1,
+                outcomes,
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: if matches!(self.reply, Reply::ZeroOutput) {
+                        0
+                    } else {
+                        7
+                    },
+                    cached_tokens: if matches!(self.reply, Reply::MissingCache) {
+                        None
+                    } else if matches!(self.reply, Reply::InvalidUsage) {
+                        Some(11)
+                    } else {
+                        Some(2)
+                    },
+                    reasoning_tokens: if matches!(self.reply, Reply::ZeroOutput) {
+                        0
+                    } else {
+                        3
+                    },
+                },
             };
             let frames = match self.reply {
                 Reply::Duplicate => vec![
@@ -232,6 +242,10 @@ mod tests {
                     Annotated::from_data(output),
                 ],
                 Reply::Missing => vec![],
+                Reply::ErrorAfterResult => vec![
+                    Annotated::from_data(output),
+                    Annotated::from_error("worker failed after its result"),
+                ],
                 _ => vec![Annotated::from_data(output)],
             };
             Ok(ResponseStream::new(
@@ -457,9 +471,8 @@ mod tests {
             .manager()
             .get_systemone_execution_selection("public-model", |caps| caps.max_candidates >= 40)
             .unwrap();
-        assert_eq!(selection.execution, DecisionExecution::WorkerCanonicalV1);
+        assert_eq!(selection.execution(), DecisionExecution::WorkerCanonicalV1);
         assert_eq!(selection.capabilities.max_candidates, 64);
-        assert!(selection.preprocessor.is_none());
         let mut request = dynamo_decisions::parse_request(&serde_json::to_vec(&json!({
             "model":"public-model","input":"test","questions":[{"type":"choice","instructions":"Choose",
             "choices":(0..40).map(|i| json!({"value":i.to_string()})).collect::<Vec<_>>()}]
@@ -468,16 +481,9 @@ mod tests {
         request
             .chat_template_kwargs
             .insert("worker_policy".into(), json!(true));
-        let prepared = prepare(&request, "test-model", 100).unwrap();
-        assert_eq!(
-            prepared.extra_args.as_ref().unwrap()[WORKER_CANONICAL_V1]["request"]["temperature"],
-            2.0
-        );
-        assert_eq!(
-            prepared.extra_args.as_ref().unwrap()[WORKER_CANONICAL_V1]["request"]["chat_template_kwargs"]
-                ["worker_policy"],
-            true
-        );
+        let prepared = prepare(Arc::new(request.clone()), 100);
+        assert_eq!(prepared.request.temperature, 2.0);
+        assert_eq!(prepared.request.chat_template_kwargs["worker_policy"], true);
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             super::super::handle_request(state.clone(), "generic-policy".into(), request),
@@ -620,6 +626,7 @@ mod tests {
         for reply in [
             Reply::Duplicate,
             Reply::Missing,
+            Reply::ErrorAfterResult,
             Reply::InvalidDistribution,
             Reply::WrongOrdinal,
             Reply::InvalidUsage,
@@ -635,17 +642,17 @@ mod tests {
             let request = canonical_request();
             let result = execute(
                 &selection,
-                &request,
-                prepare(&request, "test-model", 100).unwrap(),
+                prepare(Arc::new(request), 100),
                 "test",
                 Context::new(()).context(),
-                100,
             )
             .await;
-            assert_eq!(
-                result.err().unwrap().status,
+            let expected = if matches!(reply, Reply::ErrorAfterResult) {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
                 StatusCode::INTERNAL_SERVER_ERROR
-            );
+            };
+            assert_eq!(result.err().unwrap().status, expected);
         }
     }
 
@@ -663,14 +670,7 @@ mod tests {
         let request = canonical_request();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            execute(
-                &selection,
-                &request,
-                prepare(&request, "test-model", 100).unwrap(),
-                "test",
-                parent,
-                100,
-            ),
+            execute(&selection, prepare(Arc::new(request), 100), "test", parent),
         )
         .await
         .unwrap();
@@ -686,61 +686,69 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn canonical_preflight_waits_and_releases_admission_on_cancellation() {
-        for cancel in [false, true] {
-            let service = service_v2::HttpService::builder().build().unwrap();
-            let state = service.state_clone();
-            let _members = register(&state, CanonicalWorker::new(Reply::Good, None));
-            let (_, app) = super::super::router(state.clone(), None);
-            let preflight = state.systemone_preflight_admission();
-            let held = preflight
-                .clone()
-                .acquire_many_owned(preflight.available_permits() as u32)
-                .await
-                .unwrap();
-            let admission = state.systemone_admission();
-            let available = admission.available_permits();
-            let response = tokio::spawn(
-                app.oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/v1/decisions")
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            serde_json::to_vec(&json!({
-                                "model":"public-model", "input":"test", "questions":[{
-                                    "type":"predicate", "instructions":"Is this a test?"
-                                }]
-                            }))
-                            .unwrap(),
-                        ))
-                        .unwrap(),
-                ),
-            );
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while admission.available_permits() == available && !response.is_finished() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
+    async fn canonical_requests_bypass_frontend_preprocessing_but_keep_question_admission() {
+        let service = service_v2::HttpService::builder().build().unwrap();
+        let state = service.state_clone();
+        let _members = register(&state, CanonicalWorker::new(Reply::Good, None));
+        let (_, app) = super::super::router(state.clone(), None);
+        let preflight = state.systemone_preflight_admission();
+        let _preprocessing = preflight
+            .clone()
+            .try_acquire_many_owned(preflight.available_permits() as u32)
             .unwrap();
-            assert!(!response.is_finished());
-            assert_eq!(admission.available_permits(), available - 1);
-            if cancel {
-                response.abort();
-                assert!(response.await.unwrap_err().is_cancelled());
-                assert_eq!(admission.available_permits(), available);
-                drop(held);
-                continue;
-            }
-            drop(held);
-            let response = tokio::time::timeout(std::time::Duration::from_secs(2), response)
+        let admission = state.systemone_admission();
+        let available = admission.available_permits();
+        let request = || {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/decisions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model":"public-model", "input":"test", "questions":[{
+                            "type":"predicate", "instructions":"Is this a test?"
+                        }]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap()
+        };
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app.clone().oneshot(request()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(admission.available_permits(), available);
+        assert_eq!(preflight.available_permits(), 0);
+
+        let held_admission = admission
+            .clone()
+            .try_acquire_many_owned(available as u32)
+            .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app.clone().oneshot(request()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            response.status(),
+            dynamo_error::http::overload_status_code()
+        );
+        assert_eq!(admission.available_permits(), 0);
+
+        drop(held_admission);
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(2), app.oneshot(request()))
                 .await
                 .unwrap()
-                .unwrap()
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(admission.available_permits(), available);
-        }
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(admission.available_permits(), available);
+        assert_eq!(preflight.available_permits(), 0);
     }
 }

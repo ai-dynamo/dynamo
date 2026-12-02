@@ -27,7 +27,7 @@ use super::{
     service_v2,
 };
 use crate::{
-    discovery::{SystemOneExecutionSelection, SystemOneSelectionError},
+    discovery::{DecisionEngine, SystemOneExecutionSelection, SystemOneSelectionError},
     generate_format::{Bound, ClientRequest, GenerateExchange, Worker},
     protocols::{
         Annotated,
@@ -37,8 +37,8 @@ use crate::{
         },
         response_merge::PREFILL_OUTPUT_ANNOTATION,
         systemone::{
-            DecisionExecution, ScoringBackend, VllmScoreCollector, build_native_score_request,
-            causal_scoring_request, parse_candidate_scores,
+            CanonicalDecisionWorkerRequest, ScoringBackend, VllmScoreCollector,
+            build_native_score_request, causal_scoring_request, parse_candidate_scores,
         },
     },
 };
@@ -83,10 +83,7 @@ fn metric_endpoint(dialect: Dialect) -> Endpoint {
 
 enum PreparedDecision {
     DynamoFrontend(Vec<PreparedBranch>),
-    WorkerCanonicalV1 {
-        request: Box<PreprocessedRequest>,
-        max_input_tokens: usize,
-    },
+    WorkerCanonicalV1(CanonicalDecisionWorkerRequest),
 }
 
 struct PreparedBranch {
@@ -298,66 +295,58 @@ async fn handle_request(
     };
 
     let max_input_tokens = state.systemone_max_input_tokens();
-    let preflight = state.systemone_preflight_admission();
-    // Worker-owned execution already holds bounded admission. Queue envelope
-    // preparation within the request deadline rather than rejecting a burst.
-    let preflight = if selection.execution == DecisionExecution::WorkerCanonicalV1 {
-        match tokio::time::timeout_at(deadline, preflight.acquire_owned()).await {
-            Ok(permit) => permit.map_err(|_| ()),
-            Err(_) => {
-                return error(
-                    dialect,
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "decision request deadline exceeded",
-                );
-            }
-        }
-    } else {
-        preflight.try_acquire_owned().map_err(|_| ())
-    };
-    let preflight_permit = match preflight {
-        Ok(permit) => permit,
-        Err(()) => {
-            return response::capacity_error(
-                dialect,
-                dynamo_error::http::overload_status_code(),
-                "System One preprocessing capacity is exhausted",
-            );
-        }
-    };
-    let preflight_started = Instant::now();
-    let selection_for_preflight = selection.clone();
     let request = Arc::new(request);
-    let preflight_request = request.clone();
-    let (branches, admission_permit) = match tokio::time::timeout_at(
-        deadline,
-        spawn_blocking_with_permit(admission_permit, move || {
-            let _preflight_permit = preflight_permit;
-            prepare_decision(
-                &preflight_request,
-                &selection_for_preflight,
-                max_input_tokens,
+    let preflight_started = Instant::now();
+    let (branches, admission_permit) = match &selection.engine {
+        DecisionEngine::WorkerCanonicalV1(_) => (
+            PreparedDecision::WorkerCanonicalV1(worker::prepare(request.clone(), max_input_tokens)),
+            admission_permit,
+        ),
+        DecisionEngine::DynamoFrontend { .. } => {
+            let preflight_permit = match state.systemone_preflight_admission().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return response::capacity_error(
+                        dialect,
+                        dynamo_error::http::overload_status_code(),
+                        "System One preprocessing capacity is exhausted",
+                    );
+                }
+            };
+            let selection_for_preflight = selection.clone();
+            let preflight_request = request.clone();
+            match tokio::time::timeout_at(
+                deadline,
+                spawn_blocking_with_permit(admission_permit, move || {
+                    let _preflight_permit = preflight_permit;
+                    prepare_branches(
+                        &preflight_request,
+                        &selection_for_preflight,
+                        max_input_tokens,
+                    )
+                    .map(PreparedDecision::DynamoFrontend)
+                }),
             )
-        }),
-    )
-    .await
-    {
-        Ok(Ok(Ok(prepared))) => prepared,
-        Ok(Ok(Err((status, message)))) => return error(dialect, status, message),
-        Err(_) => {
-            return error(
-                dialect,
-                StatusCode::GATEWAY_TIMEOUT,
-                "decision request deadline exceeded",
-            );
-        }
-        Ok(Err(cause)) => {
-            tracing::error!(error = %cause, "System One preflight task failed");
-            return error(
-                dialect,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal server error",
-            );
+            .await
+            {
+                Ok(Ok(Ok(prepared))) => prepared,
+                Ok(Ok(Err((status, message)))) => return error(dialect, status, message),
+                Err(_) => {
+                    return error(
+                        dialect,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "decision request deadline exceeded",
+                    );
+                }
+                Ok(Err(cause)) => {
+                    tracing::error!(error = %cause, "System One preflight task failed");
+                    return error(
+                        dialect,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal server error",
+                    );
+                }
+            }
         }
     };
 
@@ -407,35 +396,23 @@ async fn handle_request(
     response
 }
 
-fn prepare_decision(
-    request: &CanonicalRequest,
-    selection: &SystemOneExecutionSelection,
-    max_input_tokens: usize,
-) -> Result<PreparedDecision, (StatusCode, String)> {
-    if selection.execution == DecisionExecution::WorkerCanonicalV1 {
-        return Ok(PreparedDecision::WorkerCanonicalV1 {
-            request: Box::new(worker::prepare(
-                request,
-                &selection.canonical_model,
-                max_input_tokens,
-            )?),
-            max_input_tokens,
-        });
-    }
-    prepare_branches(request, selection, max_input_tokens).map(PreparedDecision::DynamoFrontend)
-}
-
 fn prepare_branches(
     request: &CanonicalRequest,
     selection: &SystemOneExecutionSelection,
     max_input_tokens: usize,
 ) -> Result<Vec<PreparedBranch>, (StatusCode, String)> {
-    let backend = selection.execution.scoring_backend().ok_or_else(|| {
-        (
+    let DecisionEngine::DynamoFrontend {
+        backend,
+        preprocessor,
+        ..
+    } = &selection.engine
+    else {
+        return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "incorrect frontend execution mode".to_string(),
-        )
-    })?;
+        ));
+    };
+    let backend = *backend;
     let context_length = selection.card.effective_context_length() as usize;
     let mut total_input_tokens = 0_usize;
     let mut remaining_tokenization_work = tokenization_work_limit(
@@ -465,8 +442,7 @@ fn prepare_branches(
             remaining_tokenization_work,
             rendered.labels.len(),
         ));
-        let (prompt_ids, label_ids, encoding_bytes) = selection
-            .preprocessor.as_ref().ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "frontend decision preprocessor is unavailable".to_string()))?
+        let (prompt_ids, label_ids, encoding_bytes) = preprocessor
             .render_systemone_question(
                 &selection.canonical_model,
                 &rendered.content,
@@ -573,20 +549,10 @@ async fn dispatch(
             )
             .await
         }
-        PreparedDecision::WorkerCanonicalV1 {
-            request: native,
-            max_input_tokens,
-        } => {
+        PreparedDecision::WorkerCanonicalV1(native) => {
             let started = Instant::now();
-            let result = worker::execute(
-                &selection,
-                &request,
-                *native,
-                &request_id,
-                parent_context.clone(),
-                max_input_tokens,
-            )
-            .await;
+            let result =
+                worker::execute(&selection, native, &request_id, parent_context.clone()).await;
             metrics.observe_systemone_phase(
                 &selection.canonical_model,
                 SystemOnePhase::FirstBranch,
@@ -627,7 +593,7 @@ async fn dispatch_frontend(
     metrics: Arc<Metrics>,
 ) -> Result<(Vec<QuestionOutcome>, Usage), DispatchError> {
     let backend = selection
-        .execution
+        .execution()
         .scoring_backend()
         .ok_or_else(|| DispatchError::malformed("incorrect frontend execution mode"))?;
     let mut salt_bytes = [0_u8; 16];
@@ -756,10 +722,15 @@ async fn run_branch(
     parent_context: Arc<dyn AsyncEngineContext>,
     metrics: Arc<Metrics>,
 ) -> Result<BranchResult, DispatchError> {
-    let backend = selection
-        .execution
-        .scoring_backend()
-        .ok_or_else(|| DispatchError::malformed("incorrect frontend execution mode"))?;
+    let DecisionEngine::DynamoFrontend {
+        backend, engine, ..
+    } = &selection.engine
+    else {
+        return Err(DispatchError::malformed(
+            "incorrect frontend execution mode",
+        ));
+    };
+    let backend = *backend;
     selection
         .validate_dispatch(pinned.map(|placement| placement.worker_id))
         .map_err(|_| {
@@ -800,7 +771,7 @@ async fn run_branch(
         branch_context.kill();
         return Err(DispatchError::cancelled());
     }
-    let stream = run_until_killed(parent_context.as_ref(), selection.engine.generate(context))
+    let stream = run_until_killed(parent_context.as_ref(), engine.generate(context))
         .await
         .ok_or_else(DispatchError::cancelled)?
         .map_err(|cause| backend_error::classify(cause.as_ref()))?;

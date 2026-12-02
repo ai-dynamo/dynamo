@@ -1384,7 +1384,6 @@ impl ModelDeploymentCard {
                 || self.runtime_config.supports_runtime_capability(
                     crate::local_model::runtime_config::VLLM_CAUSAL_DECISION_V1,
                 )
-                || self.model_input != ModelInput::Tokens
                 || self.worker_type != Some(crate::worker_type::WorkerType::Aggregated)
                 || !self.needs.is_empty()
             {
@@ -4667,6 +4666,14 @@ mod worker_type_tests {
         let descriptor = serde_json::json!({"max_questions":8,"max_candidates":64,
             "question_types":["Predicate","Choice"],"measured_cache_reads":false,
             "prompt_format_version":1});
+        for input in [ModelInput::Tokens, ModelInput::Text, ModelInput::Tensor] {
+            let mut independent = card(descriptor.clone());
+            independent.model_input = input;
+            assert!(matches!(
+                independent.decision_profile(),
+                Some((DecisionExecution::WorkerCanonicalV1, _))
+            ));
+        }
         let object = card(descriptor.clone());
         let string = card(serde_json::json!(
             serde_json::to_string(&descriptor).unwrap()
