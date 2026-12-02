@@ -12,14 +12,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dynamo_kv_router::plugins::experimental::hints::{
-    Commitments, HintContext, HintHost, HintPolicy, HintPolicyConstructor, HintPolicyError,
-    HintPolicyProviderError, HintPolicyRegistryError, KvCopySource, KvHintAction,
-    KvSourceLocationsPayload,
-};
-use dynamo_kv_router::plugins::*;
+use dynamo_kv_hints::KvSourceLocationsPayload;
+use dynamo_scheduler::KvCopySource;
 
-use crate::KVCR_POLICY_TYPE;
+use super::{
+    Commitments, HintContext, HintHost, HintPolicy, HintPolicyConstructor, HintPolicyError,
+    HintPolicyProviderError, HintPolicyRegistryError, KvHintAction,
+};
+use crate::plugins::{RouterPluginRegistry, WorkerInputs};
+
+const KVCR_POLICY_TYPE: &str = "kvcr";
 
 /// Hint-policy type listed as `worker_selection.<role>.hints[].type`.
 pub const POLICY_TYPE: &str = "kv_fetch";
@@ -138,8 +140,8 @@ pub(crate) fn register(registry: &mut RouterPluginRegistry) -> Result<(), HintPo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dynamo_kv_hashing::ExternalSequenceBlockHash;
     use dynamo_kv_hints::KvHint;
-    use dynamo_kv_router::plugins::experimental::hints::ExternalSequenceBlockHash;
 
     /// The wire shape engines and KVCR read: field names and values are N-2 compatible.
     #[test]
