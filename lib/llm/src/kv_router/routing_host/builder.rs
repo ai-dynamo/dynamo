@@ -13,7 +13,8 @@
 use std::sync::Arc;
 
 use dynamo_kv_router::config::KvRouterConfig;
-use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
+use dynamo_kv_router::plugins::host::{RouterPluginRegistryHostExt, WorkerSelectionPolicyHostExt};
+use dynamo_kv_router::plugins::worker_selection::{WorkerInputs, WorkerSelectionPolicyContext};
 use dynamo_router_policies::router_modes;
 use dynamo_router_protocol::WorkerType;
 use dynamo_router_protocol::identity::RoutingPartitionRef;
@@ -29,13 +30,14 @@ use dynamo_worker_selection::host::{HostedWorkerPicker, SelectionConfig};
 
 use super::{HostedOccupancy, RoutingHost, RoutingPolicy};
 use crate::{
-    kv_router::{KvRouter, RoutingLoadContext, metrics::RouterRequestMetrics},
+    kv_router::{KvRouter, metrics::RouterRequestMetrics},
     lora::{LoadEstimator, LoraFilter},
-    preprocessor::PreprocessedRequest,
-    protocols::common::llm_backend::LLMEngineOutput,
     routing_policy::HostedCandidatePolicy,
     session_affinity::AffinityCoordinator,
 };
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_state_sync::load::RoutingLoadContext;
 
 /// The transport a [`RoutingHost`] sends through.
 type LlmPushRouter = PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>;
@@ -272,11 +274,11 @@ pub(crate) fn hosted_picker(mode: RouterMode) -> anyhow::Result<HostedWorkerPick
     };
     let factory = crate::kv_router::plugins::router_plugin_registry().resolve_type(policy_type)?;
     // Routing-mode policies read neither the role nor the partition.
-    let policy = factory(
+    let policy = factory(WorkerSelectionPolicyContext::new(
         &SelectionConfig::default(),
         WorkerType::Aggregated,
         RoutingPartitionRef::new("", ""),
-    );
+    ));
     policy
         .into_hosted_picker()
         .map_err(|_| anyhow::anyhow!("{policy_type} policy cannot run without KV routing"))
