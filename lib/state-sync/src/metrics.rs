@@ -6,7 +6,7 @@
 //! - [`WorkerLoadMetrics`]: Per-worker active decode blocks, prefill tokens, and
 //!   active requests by request phase.
 //!   Registered on the frontend's own `prometheus::Registry` (default port 8000).
-//!   Populated by `SenderLoadSink` in `dynamo_llm::kv_router::embedded` from local
+//!   Populated by `SenderLoadSink` in `dynamo_router_host::embedded` from local
 //!   `ActiveSequencesMultiWorker` load updates, and cleaned up by `KvWorkerMonitor` when workers
 //!   disappear.
 //!   - Frontend (aggregated and disaggregated): available on default port 8000
@@ -20,7 +20,7 @@
 //!
 //! - [`RemoteIndexerMetrics`]: failed queries and writes against a remote indexer.
 //!
-//! The request path's metrics are in `dynamo_llm::kv_router::metrics`.
+//! The request path's metrics are in `dynamo_router_host::metrics`.
 
 use std::sync::{Arc, LazyLock, OnceLock};
 

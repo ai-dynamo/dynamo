@@ -13,7 +13,7 @@
 use dynamo_backend_common::FirstTokenNotifier;
 use dynamo_frontend_protocols::nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId};
 use dynamo_llm::http::service::response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders};
-use dynamo_llm::preprocessor::request_envelope::RequestScope;
+use dynamo_preprocessor::request_envelope::RequestScope;
 use dynamo_runtime::logging::DistributedTraceContext;
 pub use dynamo_runtime::pipeline::AsyncEngineContext;
 use dynamo_runtime::pipeline::Context as PipelineContext;
@@ -256,7 +256,7 @@ impl Context {
 
     pub(crate) fn bind_first_token_source(
         &mut self,
-        source: &dynamo_llm::first_token::FirstTokenSource,
+        source: &dynamo_backend_common::first_token::FirstTokenSource,
         dp_rank: Option<u32>,
     ) {
         let Some(dp_rank) = dp_rank else {
