@@ -26,15 +26,16 @@ pub(super) enum ActivationSnapshot {
     Untargeted,
 }
 use crate::{
-    discovery::{LoadThresholdHandle, ModelManager, WorkerSetTarget},
+    discovery::{ModelManager, WorkerSetTarget},
     kv_router::{
-        RouterLoadSource, RoutingHost, RoutingLoadContext, SelectionPolicySource,
+        RoutingHost, SelectionPolicySource,
         role_routing::{self, DecodeRouting},
     },
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
 };
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL;
 use dynamo_model_card::{model_card::ModelDeploymentCard, router_config::RouterConfig};
+use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
 
 /// What the prefill worker set's cards say about how to route to it.
 #[derive(Debug)]

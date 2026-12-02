@@ -22,10 +22,9 @@ use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::{
     backend::Backend,
-    discovery::{LoadThresholdHandle, RuntimeConfigWatch, WorkerSet},
+    discovery::WorkerSet,
     entrypoint::{self, ChatEngineFactoryCallback},
-    kv_router::plugins::RouterPluginBuilder,
-    kv_router::{EncoderRouter, PrefillRouter, RouterLoadSource, RoutingLoadContext, role_routing},
+    kv_router::{EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing},
     preprocessor::OpenAIPreprocessor,
     worker_type::WorkerType,
 };
@@ -61,6 +60,10 @@ use dynamo_model_card::{
     model_card::ModelDeploymentCard,
     model_type::{ModelInput, ModelType},
     router_config::RouterConfig,
+};
+use dynamo_state_sync::{
+    load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext},
+    runtime_configs::RuntimeConfigWatch,
 };
 
 use super::readiness::normalize_legacy_prefill_topology;
