@@ -45,7 +45,9 @@ not wire-compatibility aliases. Prefer `DYN_REQUEST_TRACE_*` for new deployments
 The `jsonl_gz` format writes numbered segments such as `/tmp/dynamo-request-trace.000000.jsonl.gz`.
 A segment closes when it reaches `DYN_REQUEST_TRACE_FILE_ROLL_BYTES`,
 `DYN_REQUEST_TRACE_FILE_ROLL_LINES`, or `DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS`, whichever comes
-first. The plain `jsonl` format never rolls.
+first. The size and line limits are checked only when a record arrives, so a segment that reached
+one of them stays open until the next record. The age limit is also checked on every flush tick.
+The plain `jsonl` format never rolls.
 
 Set `DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS` on low-traffic models so closed segments appear
 without waiting for the size or line limit. The age is measured from the segment's first record

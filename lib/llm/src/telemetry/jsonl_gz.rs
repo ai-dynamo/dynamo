@@ -230,8 +230,6 @@ impl<T: Serialize> GzipBatchWriter<T> {
         self.options.roll_interval.is_some() && self.segment_expired(Instant::now())
     }
 
-    /// True when `roll_interval` is set and the non-empty active segment
-    /// received its first record at least `roll_interval` before `now`.
     fn segment_expired(&self, now: Instant) -> bool {
         match (self.options.roll_interval, self.segment_started) {
             (Some(interval), Some(started)) if self.segment_lines > 0 => {
@@ -336,11 +334,11 @@ async fn run_gzip_writer<T: Serialize>(
                 }
                 return first_error.map_or(Ok(()), Err);
             }
-            now = flush_tick.tick() => {
+            _ = flush_tick.tick() => {
                 if let Err(err) = writer.flush_batch().await {
                     tracing::warn!("gzip jsonl sink failed flush: {err}");
                     first_error.get_or_insert(err);
-                } else if let Err(err) = writer.roll_if_expired(now.into_std()).await {
+                } else if let Err(err) = writer.roll_if_expired(Instant::now()).await {
                     tracing::warn!("gzip jsonl sink failed age roll: {err}");
                     first_error.get_or_insert(err);
                 }
@@ -739,8 +737,8 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             while !(first.exists()
-                && read_gzip_jsonl(&first).contains("\"name\":\"first\"")
-                && !held_open(&first))
+                && !held_open(&first)
+                && read_gzip_jsonl(&first).contains("\"name\":\"first\""))
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
