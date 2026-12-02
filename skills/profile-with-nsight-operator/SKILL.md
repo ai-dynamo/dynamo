@@ -59,10 +59,10 @@ not repeat them.
 ### 1. Preflight
 
 - Pin `--context` and `-n` on every `kubectl` call, as the commands below do, and bound every wait with a timeout.
-- `nsight_operator_dynamo.py` and `nsight_operator.py` have no `--context` option; they use the kubeconfig's current
+- `nsight_operator_dynamo.py` and `nsight_operator.py` have no `--context` option; they use the active Kubernetes client
   context. Before each call to either script, check that `kubectl config current-context` prints `<context>`. If it
-  does not, stop and ask the user: do not switch the shared kubeconfig's context on your own. With the user's approval,
-  run the scripts with `KUBECONFIG` set to a kubeconfig whose current context is `<context>`.
+  does not, stop and ask the user: do not switch the shared client context on your own. With the user's approval,
+  run the scripts with an isolated client configuration file whose current context is `<context>`.
 - Check that the operator is 26.3 or newer:
   `kubectl --context <context> -n <namespace> explain nsightoperatorprofileconfig.spec.injectionRules.podObjectSelector`
   must succeed, and `python3 nsight_operator.py profiler-start --help` must list `--delay` and `--duration`. If either
