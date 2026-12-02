@@ -45,3 +45,38 @@ pub fn parse_structural_tag(value: &str) -> Result<StructuralTagFlag, String> {
         .map(|config| StructuralTagFlag(Some(config)))
         .map_err(|error| error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_json_objects_and_rejects_other_json() {
+        let auto = StructuralTagConfig {
+            tool_arguments_any_order: true,
+            ..Default::default()
+        };
+        // `None` is a rejected value.
+        for (value, expected) in [
+            // A missing scope is `always`, not the wire type's `auto`.
+            ("{}", Some(always_on())),
+            (
+                r#"{"scope": "auto", "tool_arguments_any_order": true}"#,
+                Some(auto),
+            ),
+            // Strict: the wire type would ignore an unknown field.
+            (r#"{"scopes": "always"}"#, None),
+            // JSON, but not an object.
+            ("[]", None),
+            ("7", None),
+            ("not json", None),
+        ] {
+            let parsed = parse_structural_tag(value).ok();
+            assert_eq!(
+                parsed,
+                expected.map(|config| StructuralTagFlag(Some(config))),
+                "{value}"
+            );
+        }
+    }
+}
