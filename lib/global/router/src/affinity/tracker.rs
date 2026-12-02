@@ -70,6 +70,63 @@ impl StoreBackedSessionAffinity {
         }
         Ok(Self { store, idle, stats })
     }
+
+    /// Evaluates whether a stored binding is still live at `now` (since Unix epoch).
+    pub fn snapshot_from_binding_at(
+        binding: Option<AffinityBinding>,
+        now: Duration,
+    ) -> AffinitySnapshot {
+        let Some(binding) = binding else {
+            return AffinitySnapshot::default();
+        };
+        let live = binding.expires_at > now.as_secs();
+        AffinitySnapshot {
+            pool: live.then_some(binding.pool),
+            expires_at: live.then_some(binding.expires_at),
+            expected: Expected::Revision(binding.revision),
+        }
+    }
+
+    /// Decides whether `bind` needs a store write at `now` (since Unix epoch),
+    /// updating stats identically to the async request path.
+    ///
+    /// Returns `Ok(None)` when `observed` already pins `pool` with more than half
+    /// of `idle` remaining (write skipped).
+    pub fn prepare_bind_at(
+        observed: &AffinitySnapshot,
+        pool: &PoolId,
+        idle: Duration,
+        stats: &AffinityStats,
+        now: Duration,
+        revision: String,
+    ) -> Result<Option<AffinityBinding>, AffinityError> {
+        let counter = match (&observed.expected, &observed.pool, observed.expires_at) {
+            (Expected::Unreadable, ..) => &stats.repairs,
+            (_, Some(pinned), Some(expires_at)) if pinned == pool => {
+                // Rewriting a pin that already says this would cost a write
+                // per request and make parallel requests of one session
+                // conflict with each other. It is rewritten only once half
+                // its idle window has passed, which keeps an active session
+                // from expiring, so most requests only read.
+                if expires_at.saturating_sub(now.as_secs()).saturating_mul(2) > idle.as_secs() {
+                    return Ok(None);
+                }
+                &stats.refreshes
+            }
+            (_, Some(_), _) => &stats.moves,
+            (_, None, _) => &stats.creates,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        let deadline = now.checked_add(idle).ok_or_else(|| {
+            AffinityError::Configuration("session idle TTL overflows the timestamp".into())
+        })?;
+        Ok(Some(AffinityBinding {
+            pool: pool.clone(),
+            revision,
+            updated_at: now.as_secs(),
+            expires_at: expiry_seconds(deadline),
+        }))
+    }
 }
 
 /// Now, at full resolution, as a duration since the Unix epoch.
@@ -89,8 +146,7 @@ fn expiry_seconds(deadline: Duration) -> u64 {
 impl SessionAffinity for StoreBackedSessionAffinity {
     async fn lookup(&self, key: &AffinityKey) -> Result<AffinitySnapshot, AffinityError> {
         let binding = match self.store.read(key).await {
-            Ok(Some(binding)) => binding,
-            Ok(None) => return Ok(AffinitySnapshot::default()),
+            Ok(binding) => binding,
             // A record this build cannot decode, from a newer schema or a
             // damaged write, would otherwise pin the session to fail-open
             // forever: no revision to match, and `Absent` never matches a
@@ -104,12 +160,7 @@ impl SessionAffinity for StoreBackedSessionAffinity {
             }
             Err(error) => return Err(error),
         };
-        let live = binding.expires_at > unix_now()?.as_secs();
-        Ok(AffinitySnapshot {
-            pool: live.then_some(binding.pool),
-            expires_at: live.then_some(binding.expires_at),
-            expected: Expected::Revision(binding.revision),
-        })
+        Ok(Self::snapshot_from_binding_at(binding, unix_now()?))
     }
 
     async fn bind(
@@ -119,32 +170,16 @@ impl SessionAffinity for StoreBackedSessionAffinity {
         pool: &PoolId,
     ) -> Result<WriteOutcome, AffinityError> {
         let now = unix_now()?;
-        let counter = match (&observed.expected, &observed.pool, observed.expires_at) {
-            (Expected::Unreadable, ..) => &self.stats.repairs,
-            (_, Some(pinned), Some(expires_at)) if pinned == pool => {
-                // Rewriting a pin that already says this would cost a write
-                // per request and make parallel requests of one session
-                // conflict with each other. It is rewritten only once half
-                // its idle window has passed, which keeps an active session
-                // from expiring, so most requests only read.
-                if expires_at.saturating_sub(now.as_secs()).saturating_mul(2) > self.idle.as_secs()
-                {
-                    return Ok(WriteOutcome::Applied);
-                }
-                &self.stats.refreshes
-            }
-            (_, Some(_), _) => &self.stats.moves,
-            (_, None, _) => &self.stats.creates,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        let deadline = now.checked_add(self.idle).ok_or_else(|| {
-            AffinityError::Configuration("session idle TTL overflows the timestamp".into())
-        })?;
-        let binding = AffinityBinding {
-            pool: pool.clone(),
-            revision: Uuid::new_v4().to_string(),
-            updated_at: now.as_secs(),
-            expires_at: expiry_seconds(deadline),
+        let Some(binding) = Self::prepare_bind_at(
+            observed,
+            pool,
+            self.idle,
+            &self.stats,
+            now,
+            Uuid::new_v4().to_string(),
+        )?
+        else {
+            return Ok(WriteOutcome::Applied);
         };
         self.store
             .compare_exchange(key, &observed.expected, &binding)
