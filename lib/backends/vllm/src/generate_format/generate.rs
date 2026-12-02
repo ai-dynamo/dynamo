@@ -134,8 +134,10 @@ impl GenerateContentPart {
 
 impl GenerateRequest {
     pub(crate) fn response_options(&self) -> GenerateResponseOptions {
+        let raw_candidate_logprobs = self.sampling_params.logprob_token_ids.is_some();
         GenerateResponseOptions {
-            include_logprobs: self.sampling_params.logprobs().is_some(),
+            include_logprobs: self.sampling_params.logprobs().is_some() || raw_candidate_logprobs,
+            raw_candidate_logprobs,
             include_prompt_logprobs: self.sampling_params.prompt_logprobs().is_some(),
             include_prompt_token_ids: self.return_token_ids.unwrap_or(false),
         }
@@ -337,7 +339,8 @@ impl SamplingParams {
 
     pub(crate) fn project_output_options(&self) -> Result<OutputOptions, String> {
         Ok(OutputOptions {
-            logprobs: project_logprob_count(self.logprobs, "logprobs")?,
+            logprobs: project_logprob_count(self.logprobs, "logprobs")?
+                .or_else(|| self.logprob_token_ids.as_ref().map(|ids| ids.len() as u32)),
             prompt_logprobs: project_logprob_count(self.prompt_logprobs, "prompt_logprobs")?,
             skip_special_tokens: self.skip_special_tokens,
             ..Default::default()
@@ -454,6 +457,7 @@ pub struct GenerateResponse {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct GenerateResponseOptions {
     include_logprobs: bool,
+    raw_candidate_logprobs: bool,
     include_prompt_logprobs: bool,
     include_prompt_token_ids: bool,
 }
@@ -491,7 +495,11 @@ impl GenerateChoiceAcc {
             }
         }
         if options.include_logprobs {
-            let has_logprobs = append_completion_logprobs_from_output(output, &mut self.logprobs)?;
+            let has_logprobs = append_completion_logprobs_from_output(
+                output,
+                &mut self.logprobs,
+                options.raw_candidate_logprobs,
+            )?;
             if !has_logprobs && !output.token_ids.is_empty() {
                 anyhow::bail!(
                     "generate choice {} requested logprobs but a token-bearing delta returned none",
@@ -555,6 +563,7 @@ fn clamp_vllm_logprob(logprob: f32) -> f32 {
 fn append_completion_logprobs_from_output(
     output: &LLMEngineOutput,
     content: &mut Vec<ChatCompletionTokenLogprob>,
+    raw_candidate_logprobs: bool,
 ) -> Result<bool> {
     let Some(log_probs) = output.log_probs.as_ref() else {
         anyhow::ensure!(
@@ -588,11 +597,26 @@ fn append_completion_logprobs_from_output(
             .top_logprobs
             .as_ref()
             .map_or(&[][..], |all| all[position].as_slice());
-        let logprob = clamp_vllm_logprob(*logprob as f32);
+        let logprob = if raw_candidate_logprobs {
+            anyhow::ensure!(
+                (*logprob as f32).is_finite() && *logprob <= 0.0,
+                "requested selected-token logprob must be finite and nonpositive"
+            );
+            *logprob as f32
+        } else {
+            clamp_vllm_logprob(*logprob as f32)
+        };
         let mut top_logprobs =
             convert_backend_top_logprobs(backend_top_logprobs, &token, *token_id, logprob, true);
         for entry in &mut top_logprobs {
-            entry.logprob = clamp_vllm_logprob(entry.logprob);
+            if raw_candidate_logprobs {
+                anyhow::ensure!(
+                    entry.logprob.is_finite() && entry.logprob <= 0.0,
+                    "requested candidate logprobs must be finite and nonpositive"
+                );
+            } else {
+                entry.logprob = clamp_vllm_logprob(entry.logprob);
+            }
         }
         content.push(ChatCompletionTokenLogprob {
             bytes: token_to_utf8_bytes(&token),

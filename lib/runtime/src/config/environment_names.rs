@@ -373,7 +373,10 @@ pub mod llm {
     /// Enable the experimental Anthropic Messages API endpoint (/v1/messages)
     pub const DYN_ENABLE_ANTHROPIC_API: &str = "DYN_ENABLE_ANTHROPIC_API";
 
-    /// Enable the experimental System One typed-decisions endpoint (/v1/systemone)
+    /// Enable the experimental Decisions and System One endpoints.
+    pub const DYN_ENABLE_DECISIONS: &str = "DYN_ENABLE_DECISIONS";
+
+    /// Legacy alias for DYN_ENABLE_DECISIONS.
     pub const DYN_ENABLE_SYSTEMONE_API: &str = "DYN_ENABLE_SYSTEMONE_API";
 
     /// Maximum concurrent System One question branches (default 256, ceiling 4,096).
@@ -1211,6 +1214,7 @@ mod tests {
             llm::DYN_LORA_S3_TLS_INSECURE,
             llm::DYN_ENABLE_ANTHROPIC_API,
             llm::DYN_SERVING_LOAD_PUBLISH,
+            llm::DYN_ENABLE_DECISIONS,
             llm::DYN_ENABLE_SYSTEMONE_API,
             llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             llm::DYN_SYSTEMONE_MAX_INPUT_TOKENS,

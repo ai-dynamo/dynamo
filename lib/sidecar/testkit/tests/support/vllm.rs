@@ -22,7 +22,7 @@ use dynamo_vllm::proto::{
     inference_server::{Inference, InferenceServer},
 };
 use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
-use futures::stream::BoxStream;
+use futures::{StreamExt, stream::BoxStream};
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::server::NamedService;
@@ -44,12 +44,16 @@ pub struct Fixture {
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateResponse>>>>,
     served_model_name: Arc<Mutex<Option<String>>>,
     reasoning_parser: Arc<Mutex<String>>,
+    decision_profile: Arc<Mutex<bool>>,
     readiness: watch::Sender<Option<bool>>,
     health_received: watch::Receiver<bool>,
     health: tonic_health::server::HealthReporter,
 }
 
 impl Fixture {
+    pub fn enable_decision_profile(&self) {
+        *self.decision_profile.lock().unwrap() = true;
+    }
     /// Sets what `Watch` reports for overall health (`""`); `Check` follows
     /// `set_health` instead.
     pub async fn set_overall_serving(&self, is_serving: bool) {
@@ -101,12 +105,14 @@ impl SidecarFixture for Fixture {
         let scripted = Arc::new(Mutex::new(HashMap::new()));
         let served_model_name = Arc::new(Mutex::new(None));
         let reasoning_parser = Arc::new(Mutex::new(String::new()));
+        let decision_profile = Arc::new(Mutex::new(false));
         let controlled = ControlledService {
             inner: service.clone(),
             control,
             scripted: scripted.clone(),
             served_model_name: served_model_name.clone(),
             reasoning_parser: reasoning_parser.clone(),
+            decision_profile: decision_profile.clone(),
         };
         let control_service = controlled.clone();
         let health = tonic_health::server::HealthReporter::new();
@@ -147,6 +153,7 @@ impl SidecarFixture for Fixture {
             scripted,
             served_model_name,
             reasoning_parser,
+            decision_profile,
             readiness,
             health_received,
             health,
@@ -360,6 +367,7 @@ struct ControlledService {
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateResponse>>>>,
     served_model_name: Arc<Mutex<Option<String>>>,
     reasoning_parser: Arc<Mutex<String>>,
+    decision_profile: Arc<Mutex<bool>>,
 }
 
 impl ControlledService {
@@ -398,8 +406,29 @@ impl Inference for ControlledService {
             )))));
         }
         self.normalize_model_alias(request.get_mut());
+        // The fake scheduler has no prefix cache; capture the real wire salt above,
+        // then omit it from the Mocker's deliberately smaller request contract.
+        if *self.decision_profile.lock().unwrap()
+            && let Some(kv) = request.get_mut().kv.as_mut()
+        {
+            kv.cache_salt.clear();
+        }
         let response = self.inner.generate_stream(request).await?;
-        Ok(Response::new(opened.wrap(response.into_inner())))
+        let decision_profile = *self.decision_profile.lock().unwrap();
+        let stream = response.into_inner().map(move |response| {
+            response.map(|mut response| {
+                if decision_profile
+                    && let Some(finish) = response
+                        .outputs
+                        .as_mut()
+                        .and_then(|output| output.finish_info.as_mut())
+                {
+                    finish.num_cached_tokens = Some(0);
+                }
+                response
+            })
+        });
+        Ok(Response::new(opened.wrap(Box::pin(stream))))
     }
 }
 
@@ -407,6 +436,16 @@ macro_rules! delegate_control {
     ($($method:ident($request:ty) -> $response:ty;)*) => {
         #[tonic::async_trait]
         impl Control for ControlledService {
+            async fn get_server_info(&self, request: Request<pb::GetServerInfoRequest>) -> Result<Response<pb::ServerInfo>, Status> {
+                let mut response = self.inner.get_server_info(request).await?;
+                if *self.decision_profile.lock().unwrap() {
+                    let server = response.get_mut();
+                    server.engine_version = "0.34.0".into();
+                    server.max_running_requests = 1;
+                    server.max_model_len = 8192;
+                }
+                Ok(response)
+            }
             async fn get_model_info(
                 &self,
                 request: Request<pb::GetModelInfoRequest>,
@@ -432,7 +471,6 @@ macro_rules! delegate_control {
 }
 
 delegate_control! {
-    get_server_info(pb::GetServerInfoRequest) -> pb::ServerInfo;
     abort(pb::AbortRequest) -> pb::AbortResponse;
     shutdown(pb::ShutdownRequest) -> pb::ShutdownResponse;
     load_lora(pb::LoadLoraRequest) -> pb::LoadLoraResponse;

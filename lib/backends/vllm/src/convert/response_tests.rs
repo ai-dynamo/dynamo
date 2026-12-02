@@ -399,6 +399,50 @@ fn nonfinite_and_underflowing_logprobs_keep_associations() {
 }
 
 #[test]
+fn requested_candidate_logprobs_preserve_finite_values_and_reject_invalid_scores() {
+    let mut request = request();
+    request.extra_args =
+        Some(json!({"vllm_tito": {"sampling_params": {"logprob_token_ids": [42, 43]}}}));
+    let mut response = sequence_response(true, true, None);
+    let output = response.outputs.as_mut().unwrap();
+    output.logprobs[0] = -10000.0;
+    output.candidate_tokens[0].tokens[0].logprob = -10000.0;
+    output.candidate_tokens[0].tokens[1].logprob = -10001.0;
+    let mapped = ResponseState::new(&request, DisaggregationMode::Aggregated)
+        .convert(response)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mapped.log_probs, Some(vec![-10000.0]));
+    assert_eq!(
+        mapped.top_logprobs.unwrap()[0]
+            .iter()
+            .map(|token| token.logprob)
+            .collect::<Vec<_>>(),
+        vec![-10000.0, -10001.0]
+    );
+
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5] {
+        for selected in [false, true] {
+            let mut response = sequence_response(true, true, None);
+            let output = response.outputs.as_mut().unwrap();
+            if selected {
+                output.logprobs[0] = invalid;
+            } else {
+                output.candidate_tokens[0].tokens[0].logprob = invalid;
+            }
+            let error = ResponseState::new(&request, DisaggregationMode::Aggregated)
+                .convert(response)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("candidate scores must be finite raw logprobs")
+            );
+        }
+    }
+}
+
+#[test]
 fn prefill_handoff_is_required_only_for_successful_native_terminals() {
     let request = request();
     for reason in [

@@ -80,6 +80,12 @@ pub(crate) fn build_generate_request(
 ) -> Result<pb::GenerateRequest, DynamoError> {
     validate_request(&request, mode)?;
     validate_multimodal_cache_uuids(&request)?;
+    let candidate_ids = requested_candidate_ids(&request.extra_args)?;
+    if candidate_ids.is_some() && mode != DisaggregationMode::Aggregated {
+        return Err(client::invalid_argument(
+            "requested candidate scoring requires aggregated serving",
+        ));
+    }
     // Native envelopes may only carry controls preserved by the typed request.
     if !mode.is_prefill()
         && !mode.is_encode()
@@ -90,7 +96,7 @@ pub(crate) fn build_generate_request(
                 "extra_args.vllm_tito.sampling_params.return_token_ids must be true for vLLM gRPC",
             ));
         }
-        if let Some(key) = sampling.keys().find(|key| {
+        if let Some((key, _)) = sampling.iter().find(|(key, value)| {
             !matches!(
                 key.as_str(),
                 "temperature"
@@ -107,11 +113,23 @@ pub(crate) fn build_generate_request(
                     | "ignore_eos"
                     | "logprobs"
                     | "prompt_logprobs"
+                    | "logprob_token_ids"
                     // Accepted but unused: the frontend decodes output.
                     | "skip_special_tokens"
                     | "return_token_ids"
                     | "skip_reading_prefix_cache"
-            )
+            ) && !match key.as_str() {
+                "n" => value.as_u64() == Some(1),
+                "detokenize" => value.as_bool() == Some(false),
+                "stop" | "bad_words" => {
+                    value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+                }
+                "logit_bias" => {
+                    value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty)
+                }
+                "allowed_token_ids" | "structured_outputs" => value.is_null(),
+                _ => false,
+            }
         }) {
             return Err(client::invalid_argument(format!(
                 "extra_args.vllm_tito.sampling_params.{key} is not supported by the sidecar; use the chat/completions API"
@@ -280,7 +298,12 @@ pub(crate) fn build_generate_request(
             output_text: Some(false),
             output_token_ids: true,
             output_logprobs: output_logprobs.is_some(),
-            output_candidates: output_logprobs.map(top_n_candidates).transpose()?,
+            output_candidates: match candidate_ids {
+                Some(ids) => Some(pb::CandidateTokens {
+                    select: Some(pb::candidate_tokens::Select::TokenIds(pb::TokenIds { ids })),
+                }),
+                None => output_logprobs.map(top_n_candidates).transpose()?,
+            },
             // Only vLLM's text uses this; the frontend applies the request's
             // skip_special_tokens when it decodes.
             skip_special_tokens: None,
@@ -331,6 +354,39 @@ fn vllm_tito_sampling(
         ));
     };
     Ok(Some(sampling))
+}
+
+fn requested_candidate_ids(
+    extra_args: &Option<serde_json::Value>,
+) -> Result<Option<Vec<u32>>, DynamoError> {
+    let Some(sampling) = vllm_tito_sampling(extra_args)? else {
+        return Ok(None);
+    };
+    let Some(value) = sampling
+        .get("logprob_token_ids")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    if sampling
+        .get("logprobs")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(client::invalid_argument(
+            "logprob_token_ids and logprobs are mutually exclusive",
+        ));
+    }
+    let ids: Vec<u32> = serde_json::from_value(value.clone())
+        .map_err(|_| client::invalid_argument("logprob_token_ids must contain token IDs"))?;
+    if ids.is_empty()
+        || ids.len() > 128
+        || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
+    {
+        return Err(client::invalid_argument(
+            "logprob_token_ids requires 1–128 unique token IDs",
+        ));
+    }
+    Ok(Some(ids))
 }
 
 fn sampling_bool(
@@ -1323,6 +1379,7 @@ pub(crate) struct ResponseState {
     /// The prefill leg's prefix-cache hit count, when it reported one.
     prefill_cached_tokens: Option<u32>,
     output_logprobs: Option<u32>,
+    requires_raw_candidate_scores: bool,
     expect_prompt_logprobs: bool,
     prompt_info: Option<pb::PromptInfo>,
     user_stop_token_ids: Vec<u32>,
@@ -1346,6 +1403,13 @@ impl ResponseState {
                 .and_then(|prefill| prefill.prompt_tokens_details.as_ref())
                 .and_then(|details| details.cached_tokens),
             output_logprobs: request.output_options.logprobs,
+            requires_raw_candidate_scores: request
+                .extra_args
+                .as_ref()
+                .and_then(|extra| extra.get("vllm_tito"))
+                .and_then(|extra| extra.get("sampling_params"))
+                .and_then(|sampling| sampling.get("logprob_token_ids"))
+                .is_some_and(|ids| !ids.is_null()),
             expect_prompt_logprobs: request.output_options.prompt_logprobs.is_some(),
             prompt_info: None,
             user_stop_token_ids: request
@@ -1422,11 +1486,28 @@ impl ResponseState {
             ));
         }
 
+        if self.requires_raw_candidate_scores
+            && output
+                .candidate_tokens
+                .iter()
+                .flat_map(|row| &row.tokens)
+                .map(|token| &token.logprob)
+                .chain(&output.logprobs)
+                .any(|logprob| !logprob.is_finite() || *logprob > 0.0)
+        {
+            return Err(client::protocol_error(
+                "candidate scores must be finite raw logprobs",
+            ));
+        }
         let mapped_logprobs = if let Some(count) = self.output_logprobs
             && !self.mode.is_prefill()
             && !self.mode.is_encode()
         {
-            Some(map_output_logprobs(&output, count > 0)?)
+            Some(map_output_logprobs(
+                &output,
+                count > 0,
+                self.requires_raw_candidate_scores,
+            )?)
         } else {
             None
         };
@@ -1682,6 +1763,7 @@ struct OutputLogprobs {
 fn map_output_logprobs(
     output: &pb::SequenceOutput,
     include_top_logprobs: bool,
+    raw_candidate_logprobs: bool,
 ) -> Result<OutputLogprobs, DynamoError> {
     let count = output.token_ids.len();
     if output.logprobs.len() != count
@@ -1696,12 +1778,14 @@ fn map_output_logprobs(
             output.candidate_tokens.len(),
         )));
     }
-    let log_probs = output
-        .logprobs
-        .iter()
-        .copied()
-        .map(normalize_logprob)
-        .collect();
+    let normalize = |logprob| {
+        if raw_candidate_logprobs {
+            f64::from(logprob)
+        } else {
+            normalize_logprob(logprob)
+        }
+    };
+    let log_probs = output.logprobs.iter().copied().map(normalize).collect();
     // vLLM sends the true top N, including the sampled token when it ranks there.
     let top_logprobs = include_top_logprobs.then(|| {
         output
@@ -1715,7 +1799,7 @@ fn map_output_logprobs(
                         rank: candidate.rank,
                         token_id: candidate.id,
                         token: None,
-                        logprob: normalize_logprob(candidate.logprob),
+                        logprob: normalize(candidate.logprob),
                         bytes: None,
                     })
                     .collect()

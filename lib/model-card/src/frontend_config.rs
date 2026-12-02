@@ -365,7 +365,13 @@ impl Default for FrontendApiConfig {
     fn default() -> Self {
         Self {
             anthropic: Default::default(),
-            systemone_enabled: env_is_truthy(env_llm::DYN_ENABLE_SYSTEMONE_API),
+            systemone_enabled: env_is_truthy(
+                if std::env::var_os(env_llm::DYN_ENABLE_DECISIONS).is_some() {
+                    env_llm::DYN_ENABLE_DECISIONS
+                } else {
+                    env_llm::DYN_ENABLE_SYSTEMONE_API
+                },
+            ),
             streaming_dispatch: Default::default(),
             reasoning_field: default_reasoning_field(),
             media_rejection: Default::default(),
@@ -468,6 +474,24 @@ mod tests {
                 assert_eq!(config.reasoning_field(), ReasoningField::Reasoning);
             },
         );
+    }
+
+    #[test]
+    fn decisions_env_overrides_legacy_frontend_alias() {
+        for (canonical, legacy, enabled) in [
+            (None, None, false),
+            (None, Some("1"), true),
+            (Some("0"), Some("1"), false),
+            (Some("1"), Some("0"), true),
+        ] {
+            temp_env::with_vars(
+                [
+                    (env_llm::DYN_ENABLE_DECISIONS, canonical),
+                    (env_llm::DYN_ENABLE_SYSTEMONE_API, legacy),
+                ],
+                || assert_eq!(FrontendApiConfig::default().systemone_enabled(), enabled),
+            );
+        }
     }
 
     #[test]

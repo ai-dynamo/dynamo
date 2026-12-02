@@ -48,7 +48,7 @@ def systemone_server(
     enabled = config.get("enabled", True)
     extra_args = ["--http-host", "127.0.0.1"]
     if enabled:
-        extra_args.append("--enable-systemone-api")
+        extra_args.append("--enable-decisions")
     extra_env = {
         "DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES": str(config.get("branch_limit", 256)),
         "DYN_HTTP_OVERLOAD_STATUS_CODE": str(config.get("overload_status", 529)),

@@ -819,17 +819,30 @@ class FrontendArgGroup(ArgGroup):
             ),
             env=self.env,
         )
+        decision_env = os.environ if self.env is None else self.env.environ
+        decision_env_var = "DYN_ENABLE_DECISIONS"
+        if (
+            decision_env_var not in decision_env
+            and "DYN_ENABLE_SYSTEMONE_API" in decision_env
+        ):
+            decision_env_var = "DYN_ENABLE_SYSTEMONE_API"
         add_negatable_bool_argument(
             g,
-            flag_name="--enable-systemone-api",
-            env_var="DYN_ENABLE_SYSTEMONE_API",
+            flag_name="--enable-decisions",
+            obsolete_flag="--enable-systemone-api",
+            env_var=decision_env_var,
+            dest="enable_systemone_api",
             default=False,
             help=(
                 "[EXPERIMENTAL] Enable typed decision APIs (/v1/decisions and "
-                "/v1/systemone) for qualified aggregate SGLang models."
+                "/v1/systemone) for qualified aggregated SGLang and vLLM workers. "
+                "DYN_ENABLE_DECISIONS overrides the legacy DYN_ENABLE_SYSTEMONE_API."
             ),
             env=self.env,
         )
+        if self.env is not None:
+            for name in ("DYN_ENABLE_DECISIONS", "DYN_ENABLE_SYSTEMONE_API"):
+                self.env.env_dests[name] = "enable_systemone_api"
         add_negatable_bool_argument(
             g,
             flag_name="--strip-anthropic-preamble",

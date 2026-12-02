@@ -291,7 +291,7 @@ fn completion_logprobs_match_typed_wire_shape() {
     let mut content = Vec::new();
 
     assert!(
-        append_completion_logprobs_from_output(&output, &mut content)
+        append_completion_logprobs_from_output(&output, &mut content, false)
             .expect("build completion logprobs")
     );
 
@@ -357,7 +357,7 @@ fn completion_logprobs_reject_malformed_output() {
             json!({"token": "existing", "logprob": 0.0, "bytes": null, "top_logprobs": []});
         let mut content = vec![serde_json::from_value(existing.clone()).unwrap()];
 
-        let error = append_completion_logprobs_from_output(&output, &mut content)
+        let error = append_completion_logprobs_from_output(&output, &mut content, false)
             .expect_err("malformed output must fail");
 
         assert!(
@@ -365,6 +365,31 @@ fn completion_logprobs_reject_malformed_output() {
             "unexpected error: {error}"
         );
         assert_eq!(serde_json::to_value(content).unwrap(), json!([existing]));
+    }
+}
+
+#[test]
+fn raw_candidate_serialization_rejects_invalid_scores() {
+    for invalid in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -f64::MAX, 0.5] {
+        for selected in [false, true] {
+            let output = LLMEngineOutput {
+                token_ids: vec![100],
+                log_probs: Some(vec![if selected { invalid } else { -0.25 }]),
+                top_logprobs: Some(vec![vec![
+                    dynamo_frontend_protocols::worker::llm_backend::TopLogprob {
+                        rank: 1,
+                        token_id: 100,
+                        token: None,
+                        logprob: if selected { -0.25 } else { invalid },
+                        bytes: None,
+                    },
+                ]]),
+                ..Default::default()
+            };
+            assert!(
+                append_completion_logprobs_from_output(&output, &mut Vec::new(), true).is_err()
+            );
+        }
     }
 }
 
@@ -379,7 +404,7 @@ fn empty_completion_logprobs_do_not_modify_content() {
     let mut content = vec![serde_json::from_value(existing.clone()).unwrap()];
 
     assert!(
-        !append_completion_logprobs_from_output(&output, &mut content)
+        !append_completion_logprobs_from_output(&output, &mut content, false)
             .expect("empty output is valid")
     );
     assert_eq!(serde_json::to_value(content).unwrap(), json!([existing]));
@@ -455,6 +480,7 @@ fn generate_response_accumulates_engine_deltas() {
             include_logprobs: true,
             include_prompt_logprobs: true,
             include_prompt_token_ids: false,
+            ..Default::default()
         },
     )
     .expect("aggregate engine deltas");
@@ -949,6 +975,7 @@ fn generate_response_clamps_logprobs_to_vllm_floor() {
             include_logprobs: true,
             include_prompt_logprobs: true,
             include_prompt_token_ids: false,
+            ..Default::default()
         },
     )
     .expect("aggregate clamped logprobs");

@@ -71,6 +71,58 @@ fn causal_scoring_request_survives_the_native_format_boundary() {
 }
 
 #[test]
+fn requested_candidates_survive_native_generate_exchange() {
+    for (logprobs, scores) in [
+        (None, [-0.25_f32, -0.5]),
+        (Some(Value::Null), [-0.25, -0.5]),
+        (None, [-10000.0, -10001.0]),
+    ] {
+        let mut raw = json!({
+            "token_ids": [1, 2, 3],
+            "sampling_params": {"max_tokens": 1, "logprob_token_ids": [42, 43]}
+        });
+        if let Some(logprobs) = logprobs {
+            raw["sampling_params"]["logprobs"] = logprobs;
+        }
+        let body = serde_json::to_vec(&raw).unwrap();
+        let headers = [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )]
+        .into_iter()
+        .collect();
+        let opened = VllmFormat
+            .open(ClientRequest {
+                body: &body,
+                headers: &headers,
+                default_request_id: "candidate-request",
+            })
+            .unwrap();
+        opened.validation.unwrap();
+        let mut bound = (opened.bind)(&routing_metadata(16, false, None)).unwrap();
+        let mut native_response = crate::test_fixtures::sequence_response(true, true, None);
+        let sequence = native_response.outputs.as_mut().unwrap();
+        sequence.logprobs[0] = scores[0];
+        for (candidate, score) in sequence.candidate_tokens[0].tokens.iter_mut().zip(scores) {
+            candidate.logprob = score;
+        }
+        let output = crate::convert::ResponseState::new(
+            &bound.request,
+            dynamo_backend_common::DisaggregationMode::Aggregated,
+        )
+        .convert(native_response)
+        .unwrap()
+        .unwrap();
+        bound.exchange.chunk(output, false, &mut |_| {}).unwrap();
+        let response = bound.exchange.finish().unwrap().unwrap();
+        let content = &response["choices"][0]["logprobs"]["content"][0];
+        assert_eq!(content["logprob"], scores[0]);
+        assert_eq!(content["top_logprobs"][0]["logprob"], scores[0]);
+        assert_eq!(content["top_logprobs"][1]["logprob"], scores[1]);
+    }
+}
+
+#[test]
 fn model_alias_is_canonicalized_only_when_the_client_supplies_a_model() {
     for model in [None, Some("public-alias")] {
         let mut body = json!({"token_ids":[1], "sampling_params":{}});
