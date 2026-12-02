@@ -1451,6 +1451,7 @@ policy_classes:
         class_index,
         ..timed(1, None, at(millis))
     };
+    assert_eq!(queue.next_expiry(), None);
     push(&mut queue, in_class(0, 300), "later");
     assert_eq!(queue.next_due_at(0), at(300));
     push(&mut queue, in_class(0, 100), "earlier");
@@ -1459,8 +1460,11 @@ policy_classes:
         (queue.next_due_at(0), queue.next_due_at(1)),
         (at(100), at(200))
     );
+    // The queue's next expiry is the earliest of its classes'.
+    assert_eq!(queue.next_expiry(), at(100));
     queue.retain(|payload| *payload != "earlier");
     assert_eq!(queue.next_due_at(0), at(300));
+    assert_eq!(queue.next_expiry(), at(200));
     queue.retain(|payload| *payload != "later");
     assert_eq!(queue.next_due_at(0), None);
     push(&mut queue, in_class(0, 400), "refill");
@@ -1468,6 +1472,7 @@ policy_classes:
         (queue.next_due_at(0), queue.next_due_at(1)),
         (at(400), at(200))
     );
+    assert_eq!(queue.next_expiry(), at(200));
     // Expiring one class leaves the other's due time alone.
     assert_eq!(
         take_expired_payloads(&mut queue, 1, now + std::time::Duration::from_millis(500)),
@@ -1477,6 +1482,7 @@ policy_classes:
         (queue.next_due_at(0), queue.next_due_at(1)),
         (at(400), None)
     );
+    assert_eq!(queue.next_expiry(), at(400));
 }
 
 #[test]
@@ -1531,6 +1537,60 @@ policy_classes:
         drain_all(&mut fill()),
         ["refused", "other", "successor", "last"]
     );
+}
+
+/// A host that declines the head DRR chose leaves the pass without a trace: the head stays,
+/// and the credit and the carried class are what a queue that was never asked would have.
+#[test]
+fn a_declined_pick_leaves_class_credit_and_the_carried_class_untouched() {
+    let fill = || {
+        let mut queue = PolicyQueue::new(&profile(
+            r#"
+default_policy_class: heavy
+policy_classes:
+  - name: heavy
+    quantum: 30
+  - name: light
+    quantum: 10
+"#,
+        ));
+        for index in 0..6 {
+            for class_index in [0, 1] {
+                let metadata = QueueMetadata {
+                    class_index,
+                    ..timed(8, None, None)
+                };
+                push(&mut queue, metadata, (class_index, index));
+            }
+        }
+        queue
+    };
+    let credit =
+        |queue: &PolicyQueue<(usize, i32)>| [queue.class_deficit(0), queue.class_deficit(1)];
+
+    // Every pick is declined once before it is taken.
+    let (mut declined, mut plain) = (fill(), fill());
+    while let Some((expected, charge)) = plain.extract_next(|_, _, _| true) {
+        plain.settle(charge, true);
+        let before = credit(&declined);
+        let mut shown = None;
+        let held = declined.extract_next_if(
+            |_, _, _| true,
+            |payload| {
+                shown = Some(*payload);
+                false
+            },
+        );
+        assert!(held.is_none());
+        assert_eq!(shown, Some(*expected.payload()));
+        assert_eq!(credit(&declined), before);
+
+        let (entry, charge) = declined.extract_next_if(|_, _, _| true, |_| true).unwrap();
+        declined.settle(charge, true);
+        assert_eq!(entry.into_payload(), expected.into_payload());
+        assert_eq!(credit(&declined), credit(&plain));
+    }
+    assert_eq!(declined.pending_count(), 0);
 }
 
 #[test]
