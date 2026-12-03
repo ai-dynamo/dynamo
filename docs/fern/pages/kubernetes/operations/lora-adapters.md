@@ -44,7 +44,7 @@ See the [feature support matrix](../../reference/general/compatibility.mdx#featu
         ManagerNode --> HF["hf://<br/>(custom)"]
     ```
 
-    - **Rust core** (`lib/llm/src/lora/`): Downloading, caching, and validation
+    - **Rust core** (`lib/lora/`): Downloading, caching, and validation
     - **Python manager** (`components/src/dynamo/common/lora/`): Custom source support
     - **Worker handlers** (`components/src/dynamo/vllm/handlers.py` and `components/src/dynamo/sglang/request_handlers/handler_base.py`): Backend load/unload and inference integration
   </Accordion>
@@ -418,7 +418,7 @@ This section describes the validated vLLM path. KV-aware routing with SGLang LoR
     - **Prefix sharing within the same adapter**: Requests targeting the same LoRA adapter reuse KV prefix blocks like base-model requests.
     - **No extra configuration**: The LoRA name propagates through KV events (`BlockStored`) from the engine to the router. The router uses the `lora_name` field to route requests to workers with matching cached blocks.
 
-    This works across the publisher pipeline, the KV consolidator, and the routing query path.
+    This works across the publisher pipeline and the routing query path.
 
     For a local two-worker demo with KV-aware routing, run [`agg_lora_router.sh`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/lora/agg_lora_router.sh) and load the adapter on both worker system ports.
   </Accordion>

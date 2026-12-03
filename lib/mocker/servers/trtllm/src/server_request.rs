@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use dynamo_mocker::common::protocols::DirectRequest;
 use dynamo_mocker::live::{DeterministicTokenGenerator, stable_request_uuid};
-use dynamo_trtllm_sidecar::proto as pb;
+use dynamo_trtllm::proto as pb;
 use prost_types::{Struct, Value, value::Kind};
 use tonic::Status;
 use uuid::Uuid;
@@ -409,6 +409,9 @@ fn reject_unsupported(request: &pb::GenerateRequest) -> BoxedStatusResult<()> {
     }
     if !request.media.is_empty() {
         return unsupported("multimodal media");
+    }
+    if request.encoded_media.is_some() {
+        return unsupported("encoder handoffs");
     }
     if !request.lora_name.is_empty() {
         return unsupported("LoRA selection");

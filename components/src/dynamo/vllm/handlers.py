@@ -6,7 +6,6 @@ import base64
 import binascii
 import functools
 import importlib
-import inspect
 import logging
 import math
 import os
@@ -19,6 +18,7 @@ from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, nullcontext
+from dataclasses import replace
 from typing import (
     Any,
     AsyncIterator,
@@ -48,6 +48,7 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
 )
 from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
 from dynamo._core import Context
 from dynamo.common.backend import logprobs as _shared_logprobs
@@ -77,7 +78,13 @@ from dynamo.common.utils.input_params import (
     InputParamManager,
     resolve_thinking_token_budget,
 )
-from dynamo.common.utils.structural_tag import serialize_structural_tag
+from dynamo.common.utils.structural_tag import (
+    publish_vllm_structural_tag_backend,
+    publish_vllm_structural_tag_reasoning_policy,
+    serialize_structural_tag,
+    structural_tag_backend_compatible,
+    structural_tag_backend_error,
+)
 from dynamo.common.utils.time_section import time_and_log_code_section
 from dynamo.common.utils.token_ids import normalize_request_token_ids
 from dynamo.llm import (
@@ -114,6 +121,7 @@ from .engine_generate import (
     adapt_engine_generate_request,
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
+    response_mm_placeholders,
 )
 from .engine_monitor import VllmEngineMonitor
 from .lora_state import LoRAState
@@ -147,7 +155,6 @@ _FULL_VOCAB_LOGPROBS_SENTINEL = 2**32 - 1
 # expecting KV-transfer metadata from an upstream prefill worker.
 BYPASS_REMOTE_PREFILL_ANNOTATION = "x-bypass-remote-prefill"
 
-_GENERATE_REASONING_SUPPORT_CACHE_ATTR = "_dynamo_generate_reasoning_support"
 _DELTA_REQUEST_OUTPUT_KIND = RequestOutputKind.DELTA
 _RL_INIT_WEIGHTS_TIMEOUT_ENV = "DYN_RL_INIT_WEIGHTS_TIMEOUT_S"
 _RL_INIT_WEIGHTS_TIMEOUT_DEFAULT_S = 30.0
@@ -431,7 +438,7 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
     )
 
 
-# Must match DYNAMO_CACHE_SALT_PREFIX in lib/kv-events/src/zmq_wire/extra_keys.rs.
+# Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
 _DYNAMO_CACHE_SALT_PREFIX = "dynamo-cache-salt:"
 
 
@@ -734,14 +741,10 @@ def build_sampling_params(
         ):
             existing = sampling_params.stop_token_ids or []
             sampling_params.stop_token_ids = list(set(existing).union(value))
-        # Dynamo's StopConditions uses `max_thinking_tokens`; vLLM 0.20+ exposes
-        # the same concept as `thinking_token_budget` on SamplingParams and
+        # Dynamo's StopConditions uses `max_thinking_tokens`; vLLM exposes the
+        # same concept as `thinking_token_budget` on SamplingParams and
         # enforces it via the builtin thinking-budget logits processor.
-        if (
-            key == "max_thinking_tokens"
-            and value is not None
-            and hasattr(sampling_params, "thinking_token_budget")
-        ):
+        if key == "max_thinking_tokens" and value is not None:
             sampling_params.thinking_token_budget = value
 
     # Apply output_options (logprobs, prompt_logprobs, etc.)
@@ -775,7 +778,7 @@ def build_sampling_params(
     # skip_special_tokens is intentionally NOT forwarded to vLLM here: this path
     # forces detokenize=False (below), so vLLM never detokenizes and ignores it.
     # Dynamo detokenizes in the Rust backend, which reads skip_special_tokens
-    # directly from the request output_options (lib/llm/src/backend.rs).
+    # directly from the request output_options (lib/frontend/preprocessor/src/backend.rs).
 
     # Legacy completions use SamplingParams defaults; chat and Responses use
     # the remaining context when the model has no generation limit.
@@ -831,37 +834,13 @@ def _update_kv_transfer_params(
     sampling_params.extra_args = extra_args
 
 
-@functools.cache
-def _vllm_kv_hints_types() -> tuple[type[Any], type[Any]] | None:
-    """Load vLLM's first-class KV hint types when the API is available."""
-    try:
-        module = importlib.import_module("vllm.v1.kv_hints")
-    except ModuleNotFoundError as exc:
-        if exc.name != "vllm.v1.kv_hints":
-            raise
-        return None
-
-    action_type = getattr(module, "KvHintAction", None)
-    envelope_type = getattr(module, "KvHintsEnvelope", None)
-    if action_type is None or envelope_type is None:
-        return None
-    return action_type, envelope_type
-
-
-def _build_vllm_kv_hints(request: Mapping[str, Any]) -> Any | None:
+def _build_vllm_kv_hints(request: Mapping[str, Any]) -> KvHintsEnvelope | None:
     """Convert Dynamo's typed KV hint message to vLLM's envelope type."""
     raw_envelope = request.get("kv_hint")
     if raw_envelope is None:
         return None
     if not isinstance(raw_envelope, Mapping):
         raise ValueError("kv_hint must be an object")
-
-    kv_hints_types = _vllm_kv_hints_types()
-    if kv_hints_types is None:
-        raise RuntimeError(
-            "This vLLM version does not support first-class KV hint request metadata"
-        )
-    action_type, envelope_type = kv_hints_types
 
     raw_actions = raw_envelope.get("actions")
     if not isinstance(raw_actions, list):
@@ -874,7 +853,7 @@ def _build_vllm_kv_hints(request: Mapping[str, Any]) -> Any | None:
         if not isinstance(payload, Mapping):
             raise ValueError("kv_hint action payload must be an object")
         actions.append(
-            action_type(
+            KvHintAction(
                 action_id=str(raw_action["action_id"]),
                 action_type=str(raw_action["action_type"]),
                 action_version=str(raw_action["action_version"]),
@@ -882,13 +861,22 @@ def _build_vllm_kv_hints(request: Mapping[str, Any]) -> Any | None:
             )
         )
 
-    envelope = envelope_type(
+    envelope = KvHintsEnvelope(
         protocol_version=str(raw_envelope["protocol_version"]),
         message_id=str(raw_envelope["message_id"]),
         actions=actions,
     )
 
     return envelope
+
+
+@functools.lru_cache(maxsize=1)
+def _response_format_type_adapter():
+    # Optional SDK protocol imports must not run during lightweight discovery.
+    from pydantic import TypeAdapter
+    from vllm.entrypoints.generate.base.protocol import AnyResponseFormat
+
+    return TypeAdapter(AnyResponseFormat)
 
 
 def build_sampling_params_openai(
@@ -907,6 +895,59 @@ def build_sampling_params_openai(
     """
     sampling_params = SamplingParams(**default_sampling_params)
     sampling_params.detokenize = True
+    if sampling_params.structured_outputs is not None:
+        # Native validation records backend selection on this per-request object.
+        sampling_params.structured_outputs = replace(sampling_params.structured_outputs)
+
+    response_format = request.get("response_format")
+    if response_format is not None:
+        # Text workers bypass the Rust response_format -> guided_decoding mapping.
+        from pydantic import ValidationError
+        from vllm.entrypoints.generate.base.protocol import (
+            structured_outputs_from_response_format,
+        )
+
+        try:
+            typed_format = _response_format_type_adapter().validate_python(
+                response_format
+            )
+        except ValidationError as exc:
+            raise InvalidArgument("Invalid response_format") from exc
+        if typed_format.type == "json_schema" and (
+            typed_format.json_schema is None
+            or typed_format.json_schema.json_schema is None
+        ):
+            raise InvalidArgument("Invalid response_format")
+        sampling_params.structured_outputs = structured_outputs_from_response_format(
+            sampling_params.structured_outputs, typed_format
+        )
+
+    legacy = {
+        key: value
+        for key in ("json", "regex", "grammar", "choice")
+        if (value := request.get(f"guided_{key}")) is not None
+        and not (key == "choice" and value == [])
+    }
+    if "json" in legacy:
+        # Match Rust get_guided_json: an explicit legacy schema wins response_format.
+        legacy["json_object"] = None
+    outputs = sampling_params.structured_outputs
+    if legacy or outputs is not None:
+        if (whitespace := request.get("guided_whitespace_pattern")) is not None:
+            legacy["whitespace_pattern"] = whitespace
+        if legacy:
+            sampling_params.structured_outputs = (
+                replace(outputs, **legacy)
+                if outputs is not None
+                else StructuredOutputsParams(**legacy)
+            )
+    if (
+        sampling_params.structured_outputs is not None
+        and sampling_params.structured_outputs.json is not None
+    ):
+        reject_nonprogressing_guided_json_ref_cycles(
+            sampling_params.structured_outputs.json
+        )
 
     # Map common OpenAI parameters to SamplingParams
     openai_mapping = {
@@ -945,9 +986,7 @@ def build_sampling_params_openai(
         sampling_params.min_tokens = request["min_tokens"]
 
     thinking_token_budget = resolve_thinking_token_budget(request)
-    if thinking_token_budget is not None and hasattr(
-        sampling_params, "thinking_token_budget"
-    ):
+    if thinking_token_budget is not None:
         sampling_params.thinking_token_budget = thinking_token_budget
 
     # Same setattr gap as in build_sampling_params.
@@ -956,62 +995,15 @@ def build_sampling_params_openai(
 
 
 def _engine_generate_reasoning_kwargs(
-    engine_client: Any,
     reasoning_ended: bool | None,
     reasoning_parser_kwargs: dict[str, Any] | None,
 ) -> dict[str, Any]:
     if reasoning_ended is None and reasoning_parser_kwargs is None:
         return {}
-
-    support = _engine_generate_reasoning_support(engine_client)
-    if support is None:
-        return {}
-    accepts_reasoning_ended, accepts_reasoning_parser_kwargs = support
-
-    kwargs: dict[str, Any] = {}
-    if accepts_reasoning_ended:
-        kwargs["reasoning_ended"] = reasoning_ended
-    if accepts_reasoning_parser_kwargs:
-        kwargs["reasoning_parser_kwargs"] = reasoning_parser_kwargs
-
-    if not kwargs:
-        logger.debug(
-            "vLLM generate does not accept reasoning parser kwargs; "
-            "running without request-local reasoning parser metadata"
-        )
-    return kwargs
-
-
-def _engine_generate_reasoning_support(
-    engine_client: Any,
-) -> tuple[bool, bool] | None:
-    try:
-        cached = vars(engine_client).get(_GENERATE_REASONING_SUPPORT_CACHE_ATTR)
-    except TypeError:
-        cached = None
-    if cached is not None:
-        return cached
-
-    try:
-        parameters = inspect.signature(engine_client.generate).parameters
-    except (TypeError, ValueError):
-        logger.debug(
-            "Unable to inspect vLLM generate signature; dropping reasoning parser kwargs"
-        )
-        return None
-
-    accepts_kwargs = any(
-        param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()
-    )
-    support = (
-        accepts_kwargs or "reasoning_ended" in parameters,
-        accepts_kwargs or "reasoning_parser_kwargs" in parameters,
-    )
-    try:
-        setattr(engine_client, _GENERATE_REASONING_SUPPORT_CACHE_ATTR, support)
-    except Exception:
-        pass
-    return support
+    return {
+        "reasoning_ended": reasoning_ended,
+        "reasoning_parser_kwargs": reasoning_parser_kwargs,
+    }
 
 
 def _request_reasoning_metadata(
@@ -1052,19 +1044,15 @@ RequestT = TypeVar("RequestT")
 ResponseT = TypeVar("ResponseT")
 
 
-async def _translate_vllm_client_errors(
+def _translate_vllm_client_errors(
     generator: AsyncIterator[ResponseT],
+    request: dict[str, Any] | None = None,
+    request_id: str = "",
 ) -> AsyncIterator[ResponseT]:
-    """Keep request-side vLLM errors client-visible on worker endpoints."""
-    from vllm.exceptions import VLLMClientError
+    # Keep exception imports lazy for optional-SDK module discovery.
+    from .errors import _translate_vllm_client_errors as translate
 
-    from .errors import vllm_client_error_to_http_error
-
-    try:
-        async for chunk in generator:
-            yield chunk
-    except VLLMClientError as exc:
-        raise vllm_client_error_to_http_error(exc) from exc
+    return translate(generator, request, request_id)
 
 
 def _as_exact_int(value: object) -> Optional[int]:
@@ -1108,6 +1096,19 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
     _ep_capacity_inflight: Optional["asyncio.Future[dict]"] = None
     _ep_capacity_executor: Optional[ThreadPoolExecutor] = None
+
+    def _validate_structural_tag_backend(self, sampling_params: SamplingParams) -> None:
+        structured_outputs = sampling_params.structured_outputs
+        if structured_outputs is None or not structured_outputs.structural_tag:
+            return
+
+        # The selected worker knows the effective backend, even when workers
+        # serving the same model have different structured-output settings.
+        backend = self.engine_client.vllm_config.structured_outputs_config.backend
+        if not structural_tag_backend_compatible(
+            structured_outputs.structural_tag, backend
+        ):
+            raise InvalidArgument(structural_tag_backend_error(backend))
 
     @property
     def loaded_loras(self) -> dict[str, LoRAInfo]:
@@ -2492,6 +2493,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         )
         runtime_config.tool_call_parser = self.config.dyn_tool_call_parser
         runtime_config.reasoning_parser = self.config.dyn_reasoning_parser
+        publish_vllm_structural_tag_backend(
+            runtime_config, self.engine_client.vllm_config
+        )
+        publish_vllm_structural_tag_reasoning_policy(
+            runtime_config, self.engine_client.vllm_config
+        )
 
         if lora_worker_type in (WorkerType.Aggregated, WorkerType.Decode):
             lora_config = self.engine_client.vllm_config.lora_config
@@ -3348,7 +3355,6 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     session_id=session_id,
                     **({"kv_hints": kv_hints} if kv_hints is not None else {}),
                     **_engine_generate_reasoning_kwargs(
-                        self.engine_client,
                         reasoning_ended,
                         reasoning_parser_kwargs,
                     ),
@@ -3640,7 +3646,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 # Token-in-token-out mode: internal protocol format
                 generator = self._generate_token_mode(request, context, request_id)
 
-            async for chunk in _translate_vllm_client_errors(generator):
+            async for chunk in _translate_vllm_client_errors(
+                generator, request, request_id
+            ):
                 if first_token:
                     decode_timer.stop_interval()
                     first_token = False
@@ -3841,7 +3849,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             multi_modal_data = None
             mm_processor_kwargs = None
             pre_rendered = None
-        elif engine_generate_input is not None:
+        elif engine_generate_input is not None and not has_mm_data:
             multi_modal_data = None
             mm_processor_kwargs = None
             pre_rendered = engine_generate_input.prompt
@@ -3926,6 +3934,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 enable_rl=self.config.enable_rl,
             )
         )
+        self._validate_structural_tag_backend(sampling_params)
 
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
@@ -4060,6 +4069,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     raise InvalidArgument(str(exc)) from None
                 raise
 
+        return_token_ids = (
+            engine_generate_input is not None and engine_generate_input.return_token_ids
+        )
+        if return_token_ids and prompt.get("multi_modal_data"):
+            # Expand the images to return their token positions in the prompt.
+            # This caches the images, so only do it once all checks passed.
+            (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+
         with (
             closing(artifact_session) if artifact_session is not None else nullcontext()
         ):
@@ -4079,6 +4096,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     if want_engine_data
                     else None
                 )
+                response_placeholders = (
+                    response_mm_placeholders(prompt) if return_token_ids else None
+                )
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
@@ -4096,7 +4116,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         # Transferred prefill KV counts as cached in vLLM, so a
                         # decode attempt's count would not be local reuse.
                         report_kv_cache_hit=kv_params is None,
-                        want_engine_data=want_engine_data,
+                        want_engine_data=want_engine_data or return_token_ids,
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
                         emit_routed_experts=(
@@ -4129,6 +4149,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                                 accumulated_token_ids,
                                 accumulated_log_probs,
                             )
+                        if response_placeholders is not None:
+                            tok.setdefault("engine_data", {})[
+                                "mm_placeholders"
+                            ] = response_placeholders
+                            response_placeholders = None
                         yield tok
                 except EngineDeadError as e:
                     logger.error(f"vLLM EngineDeadError: {e}")
@@ -4293,7 +4318,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         # Token-in-token-out mode: internal protocol format
         with time_and_log_code_section(f"[PREFILL] request: {request_id} generate"):
             generator = self._generate_token_mode(request, context, request_id)
-            async for chunk in _translate_vllm_client_errors(generator):
+            async for chunk in _translate_vllm_client_errors(
+                generator, request, request_id
+            ):
                 yield chunk
 
     def _prefill_kv_protocol(
@@ -4382,6 +4409,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             self.model_max_len,
             enable_rl=self.config.enable_rl,
         )
+        self._validate_structural_tag_backend(sampling_params)
 
         kv_protocol = self._prefill_kv_protocol(is_local_probe, sampling_params)
 
@@ -4422,7 +4450,6 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                         session_id=session_id,
                         **({"kv_hints": kv_hints} if kv_hints is not None else {}),
                         **_engine_generate_reasoning_kwargs(
-                            self.engine_client,
                             reasoning_ended,
                             reasoning_parser_kwargs,
                         ),
@@ -4876,7 +4903,7 @@ class EmbeddingWorkerHandler:
                 # Input vLLM rejects here (e.g. a conversation that renders
                 # to an empty prompt) is a client error, as with ``vllm serve``.
                 async for out in _translate_vllm_client_errors(
-                    self.engine_client.encode(**encode_kwargs)
+                    self.engine_client.encode(**encode_kwargs), request, request_id
                 ):
                     final_output = out
             if final_output is None:

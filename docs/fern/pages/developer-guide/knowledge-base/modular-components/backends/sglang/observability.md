@@ -408,7 +408,6 @@ The dashboard is organized into five sections:
 Other available dashboards:
 - **Dynamo Dashboard** (`dynamo.json`) - Frontend and component metrics
 - **DCGM Metrics** (`dcgm-metrics.json`) - GPU utilization, memory, power
-- **KVBM** (`kvbm.json`) - KV block manager metrics
 - **Disagg Dashboard** (`disagg-dashboard.json`) - Disaggregated serving metrics
 
 ---
@@ -496,6 +495,6 @@ This is useful for automated benchmarking pipelines where you want to capture me
 - [Local Observability Guide](../../../../../cli/operations/observability.mdx#inspect-traces-and-exported-logs) - Distributed tracing with OpenTelemetry and Tempo
 - [Metrics and Dashboards](../../../../../cli/operations/observability.mdx#view-metrics-and-dashboards) - Visualization walkthrough
 - Dynamo runtime metrics (prefixed with `dynamo_*`) are available at the same `/metrics` endpoint alongside SGLang metrics
-  - Implementation: `lib/runtime/src/metrics.rs` (Rust runtime metrics)
-  - Metric names: `lib/runtime/src/metrics/prometheus_names.rs` (metric name constants)
+  - Implementation: `lib/metrics/src/lib.rs` (Rust runtime metrics)
+  - Metric names: `lib/metrics/src/prometheus_names.rs` (metric name constants)
   - Integration code: `components/src/dynamo/common/utils/prometheus.py` - Prometheus utilities and callback registration

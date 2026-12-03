@@ -38,6 +38,8 @@ global:
     # Automatically enabled when install=true. The operator uses this to decide whether to
     # inject schedulerName and queue labels into pod templates.
     enabled: false
+    # -- Scheduler name the operator sets on Grove pods when KAI integration is enabled. A custom name requires install=false and a Grove version that maps the name to its KAI backend; this setting does not reconfigure Grove or KAI.
+    schedulerName: kai-scheduler
 
   volcano-scheduler:
     # -- EXPERIMENTAL: Whether to enable Volcano scheduler integration for Grove PodCliqueSets.
@@ -122,20 +124,6 @@ dynamo-operator:
         # -- Target minor (N.M) allowed for an otherwise unsupported downgrade.
         # The value is ignored for other target minors and never bypasses other checks.
         unsupportedDowngradeOverride: ""
-
-  dgdrV1Beta2:
-    # -- EXPERIMENTAL, DEVELOPMENT CLUSTERS ONLY: Serve the unfinished DGDR v1beta2
-    # Request API with conversion and install the Run and Candidate APIs. Run and
-    # Candidate objects are persisted in etcd; incompatible schema changes may make
-    # them unreadable or block future CRD upgrades. When true, the operator
-    # reconciles v1beta2 Requests into Runs and executes each Run as an AISimulate
-    # planner Job with a publisher sidecar that persists deployment Candidates.
-    enabled: false
-    # -- EXPERIMENTAL, DEVELOPMENT CLUSTERS ONLY: With dgdrV1Beta2.enabled, grant every
-    # Planner ServiceAccount what Planner live retune (retune.executor: dgdr) needs:
-    # create, read and delete DGDR v1beta2 Requests, read their Runs and Candidates,
-    # and read, create, update and delete any Lease in the namespace.
-    plannerLiveRetune: false
 
   # Environment variables to pass to operator Deployment.
   env: []
@@ -281,6 +269,18 @@ dynamo-operator:
         # certificates used to verify the EPP server certificate. Used only
         # when tlsMode is "MUTUAL".
         caCertificates: ""
+
+    # Exports of Global Router pools through the Kubernetes Multi-Cluster
+    # Services (MCS) API, for the Global Discovery Service's Kubernetes stores.
+    multiCluster:
+      # -- MCS implementation that imports the exports: "mcs" for the SIG
+      # Multicluster API or "karmada". For each DGD with a DynamoPoolRelay of
+      # the same name, the operator then creates a ServiceExport for
+      # `<DGD name>-pool-relay` and for each frontend component's Service.
+      # Needs the multicluster.x-k8s.io/v1alpha1 ServiceExport API in this
+      # cluster. Empty exports nothing; clearing it leaves earlier exports in
+      # place until their DynamoPoolRelays are deleted.
+      mcsImplementation: ""
 
     # Metrics configuration
     metrics:

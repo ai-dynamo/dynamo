@@ -570,7 +570,7 @@ pub enum DiscoverySpec {
         component: String,
         endpoint: String,
         /// ModelDeploymentCard serialized as JSON
-        /// This allows lib/runtime to remain independent of lib/llm types
+        /// This allows lib/runtime to remain independent of lib/frontend/llm types
         /// DiscoverySpec.from_model() and DiscoveryInstance.deserialize_model() are ergonomic helpers to create and deserialize the model card.
         card_json: serde_json::Value,
         /// Optional suffix appended after instance_id in the key path (e.g., for LoRA adapters)
@@ -720,7 +720,7 @@ pub enum DiscoveryInstance {
         endpoint: String,
         instance_id: u64,
         /// ModelDeploymentCard serialized as JSON
-        /// This allows lib/runtime to remain independent of lib/llm types
+        /// This allows lib/runtime to remain independent of lib/frontend/llm types
         card_json: serde_json::Value,
         /// Optional suffix appended after instance_id in the key path (e.g., for LoRA adapters)
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1638,6 +1638,16 @@ pub trait Discovery: Send + Sync {
 
     /// Backend-specific raw registration implementation.
     async fn register_internal(&self, spec: DiscoverySpec) -> Result<DiscoveryInstance>;
+
+    /// Register `instance` under its own instance id instead of this client's.
+    ///
+    /// A process that serves engines it does not run (the frontend's direct-engine
+    /// mode) publishes one endpoint and model card per engine this way. Backends
+    /// that only publish their own identity reject it.
+    async fn register_instance(&self, instance: DiscoveryInstance) -> Result<DiscoveryInstance> {
+        let _ = instance;
+        anyhow::bail!("this discovery backend registers only its own instance id")
+    }
 
     /// Replace the caller-managed taints of this worker's existing base model card.
     async fn update_model_taints(

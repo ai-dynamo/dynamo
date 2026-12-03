@@ -22,6 +22,7 @@ from dynamo.common.configuration.groups.kv_router_args import (
 from dynamo.common.configuration.groups.router_args import (
     RouterArgGroup,
     RouterConfigBase,
+    resolve_router_mode,
 )
 from dynamo.common.configuration.utils import (
     ArgEnv,
@@ -40,6 +41,17 @@ _MAX_SESSION_AFFINITY_TTL_SECS = 31_536_000
 # --dyn-chat-processor values Dynamo implements; any other value names a custom
 # chat processor, resolved by dynamo.frontend.main.
 BUILTIN_CHAT_PROCESSORS = ("dynamo", "vllm", "sglang")
+
+
+class _ReplaceEnvList(argparse.Action):
+    """Collect a repeatable flag into a list. The first value on the command
+    line replaces the list from the environment variable; argparse's ``append``
+    would add to it."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        current = getattr(namespace, self.dest)
+        given = [] if current is self.default else current
+        setattr(namespace, self.dest, [*given, values])
 
 
 def _parse_chat_template_kwargs(value: str) -> Dict[str, Any]:
@@ -228,7 +240,10 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
 
     discovery_backend: str
     request_plane: str
-    response_plane: str = "tcp"
+    direct: bool
+    direct_backend: str
+    engine_urls: list[str]
+    response_plane: Optional[str] = None
     event_plane: Optional[str] = None
     chat_processor: str
     chat_processor_config: Optional[Dict[str, Any]] = None
@@ -279,6 +294,11 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
         elif self.preprocess_workers < 0:
             raise ValueError("--dyn-preprocess-workers must be >= 0")
 
+        # Check what was asked for before --load-aware forces KV routing, so a
+        # policy file with a conflicting --router-mode still fails.
+        self.router_mode = resolve_router_mode(
+            self.router_mode, self.router_policy_config
+        )
         if self.load_aware:
             self.router_mode = "kv"
         self.apply_router_config()
@@ -319,6 +339,28 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             raise ValueError(
                 f"--migration-limit must be between 0 and {_U32_MAX} (0=disabled)"
             )
+        if self.direct:
+            if not self.engine_urls:
+                raise ValueError("--direct requires at least one --engine-url")
+            if self.interactive or self.kserve_grpc_server:
+                mode_flag = (
+                    "--interactive" if self.interactive else "--kserve-grpc-server"
+                )
+                raise ValueError(
+                    "--direct is only supported by the HTTP frontend, "
+                    f"so it cannot be combined with {mode_flag}"
+                )
+            if self.serve_indexer or self.use_remote_indexer:
+                indexer_flag = (
+                    "--serve-indexer" if self.serve_indexer else "--use-remote-indexer"
+                )
+                # Direct mode's discovery is process-local: no other router can
+                # find a served index, and this one cannot find a remote one.
+                raise ValueError(f"--direct cannot be combined with {indexer_flag}")
+            # Direct engines are registered in the frontend's own discovery.
+            self.discovery_backend = "mem"
+        elif self.engine_urls:
+            raise ValueError("--engine-url requires --direct")
         if self.migration_max_seq_len is not None and (
             self.migration_max_seq_len < 1 or self.migration_max_seq_len > _U32_MAX
         ):
@@ -624,7 +666,7 @@ class FrontendArgGroup(ArgGroup):
 
         # Router options (shared with dynamo.router)
         RouterArgGroup(
-            default_router_mode="round-robin",
+            default_router_mode=None,
             include_frontend_only=True,
             env=self.env,
         ).add_arguments(parser)
@@ -753,6 +795,52 @@ class FrontendArgGroup(ArgGroup):
             env=self.env,
         )
 
+        add_negatable_bool_argument(
+            g,
+            flag_name="--direct",
+            env_var="DYN_DIRECT",
+            default=False,
+            help=(
+                "Dial inference engines directly over their native gRPC API, with no "
+                "Dynamo sidecar beside them, instead of discovering Dynamo workers. "
+                "Requires --engine-url. Routing, disaggregated prefill/decode serving "
+                "and request migration work as they do with sidecars. Uses in-process "
+                "discovery, so --discovery-backend is ignored. The switch is explicit so that a "
+                "stray DYN_ENGINE_URLS fails startup instead of changing how the "
+                "frontend discovers workers."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--direct-backend",
+            env_var="DYN_DIRECT_BACKEND",
+            default="sglang",
+            choices=["sglang"],
+            help=(
+                "Engine family behind --engine-url in --direct mode: SGLang's Rust "
+                "server (SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
+                "--incremental-streaming-output."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--engine-url",
+            env_var="DYN_ENGINE_URLS",
+            default=[],
+            dest="engine_urls",
+            action=_ReplaceEnvList,
+            help=(
+                "Engine gRPC endpoint to route to in --direct mode, as host:port, "
+                "http://host:port or grpc://host:port. May be repeated; list one URL "
+                "per SGLang node. Each engine reports its own role "
+                "(aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
+                "whitespace-separated values, and is ignored when --engine-url is given."
+            ),
+            env=self.env,
+        )
+
         add_argument(
             g,
             flag_name="--discovery-backend",
@@ -782,8 +870,12 @@ class FrontendArgGroup(ArgGroup):
             g,
             flag_name="--response-plane",
             env_var="DYN_RESPONSE_PLANE",
-            default="tcp",
-            help="Select the response transport. Frontend and workers must match.",
+            default=None,
+            help=(
+                "Select the response transport. Frontend and workers must match. "
+                "When unset, the runtime uses tcp. velo has no TLS, so it falls "
+                "back to tcp while any DYN_TCP_TLS_* setting is present."
+            ),
             choices=["tcp", "quic", "velo"],
             env=self.env,
         )
@@ -985,7 +1077,7 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "[EXPERIMENTAL] Enable performance instrumentation for diagnosing preprocessing bottlenecks. "
                 "Logs per-function timing, request concurrency, and hot-path section durations. "
-                "Supported with '--dyn-chat-processor vllm' and '--dyn-chat-processor sglang'."
+                "Supported with '--dyn-chat-processor sglang' only; ignored by other processors."
             ),
             env=self.env,
         )
