@@ -71,7 +71,7 @@ async fn fixture(mode: DisaggregationMode) -> (Fixture, Controller<Adapter>) {
         supports_text_input: Some(true),
         supports_token_ids_input: Some(true),
         extra: Some(
-            dynamo_sidecar_common::json_to_struct(
+            dynamo_backend_common::transport::json_to_struct(
                 json!({"trtllm_supported_modalities": ["image"]}),
                 "test capabilities",
             )
@@ -111,7 +111,7 @@ fn node_info(leader: bool) -> pb::ServerInfo {
         ..Default::default()
     });
     info.extra = Some(
-        dynamo_sidecar_common::json_to_struct(
+        dynamo_backend_common::transport::json_to_struct(
             json!({"trtllm_node": {
                 "version": 1, "engine_id": "encoder-engine",
                 "node_id": if leader { "leader" } else { "follower" },
@@ -126,7 +126,7 @@ fn node_info(leader: bool) -> pb::ServerInfo {
 }
 
 fn restart(fixture: &Fixture) {
-    let mut value = dynamo_sidecar_common::struct_to_json(
+    let mut value = dynamo_backend_common::transport::struct_to_json(
         fixture
             .discovery
             .server_info
@@ -149,7 +149,8 @@ fn restart(fixture: &Fixture) {
         .unwrap()
         .as_mut()
         .unwrap()
-        .extra = Some(dynamo_sidecar_common::json_to_struct(value, "test node").unwrap());
+        .extra =
+        Some(dynamo_backend_common::transport::json_to_struct(value, "test node").unwrap());
 }
 
 #[tokio::test]
@@ -758,7 +759,7 @@ async fn encoder_leader_publishes_and_monitors_identity_without_kv_telemetry() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (mut fixture, _) = fixture(DisaggregationMode::Encode).await;
         let info = node_info(true);
-        let node = dynamo_sidecar_common::struct_to_json(info.extra.clone().unwrap(), "test", "node").unwrap()["trtllm_node"].clone();
+        let node = dynamo_backend_common::transport::struct_to_json(info.extra.clone().unwrap(), "test", "node").unwrap()["trtllm_node"].clone();
         *fixture.discovery.server_info.lock().unwrap() = Some(info);
         let encoder = fixture.engine().await;
         let config = encoder.start(0).await.unwrap();
