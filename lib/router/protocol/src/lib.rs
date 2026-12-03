@@ -21,6 +21,7 @@
 pub mod attempt;
 pub mod columns;
 pub mod identity;
+pub mod lora;
 pub mod session;
 pub mod worker;
 pub mod worker_type;

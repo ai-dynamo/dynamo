@@ -2726,7 +2726,6 @@ dependencies = [
  "dynamo-admission",
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
- "dynamo-lora",
  "dynamo-model-card",
  "dynamo-parsers",
  "dynamo-parsers-v2",

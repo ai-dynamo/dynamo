@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+/// The worker request carries this type, so it lives in `dynamo-router-protocol`.
+pub use dynamo_router_protocol::lora::RuntimeLoraSourceUri;
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::host::RoutingConstraints;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const RUNTIME_LORA_PROTOCOL_VERSION: u16 = 2;
@@ -186,26 +187,6 @@ pub fn constrain_runtime_lora_workers<
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeLoraConfig {
     pub enabled: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RuntimeLoraSourceUri(String);
-
-impl RuntimeLoraSourceUri {
-    pub fn new(value: String) -> Self {
-        Self(value)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for RuntimeLoraSourceUri {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("<redacted-runtime-lora-uri>")
-    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -790,18 +771,6 @@ mod tests {
             Err(RuntimeLoraError::BaseModelUnsupported(
                 "unsupported".to_string()
             ))
-        );
-    }
-
-    #[test]
-    fn source_uri_debug_is_redacted_but_serde_preserves_wire_value() {
-        let source = RuntimeLoraSourceUri::new(
-            "wandb-artifact:///team/private/adapter:v7?harmless=value".to_string(),
-        );
-        assert_eq!(format!("{source:?}"), "<redacted-runtime-lora-uri>");
-        assert_eq!(
-            serde_json::to_string(&source).unwrap(),
-            "\"wandb-artifact:///team/private/adapter:v7?harmless=value\""
         );
     }
 

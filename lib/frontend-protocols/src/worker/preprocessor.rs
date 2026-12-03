@@ -10,7 +10,7 @@ use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 pub use dynamo_kv_hints::{
     KV_HINT_TRANSFER_CAPABILITY_KEY, KvHint, KvHintAction, KvSourceLocationsPayload,
 };
-use dynamo_lora::runtime::RuntimeLoraSourceUri;
+use dynamo_router_protocol::lora::RuntimeLoraSourceUri;
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::host::{RouterConfigOverride, RoutingConstraints};
 use serde::{Deserialize, Serialize};
