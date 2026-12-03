@@ -11,7 +11,8 @@ use std::time::Instant;
 use anyhow::{Error, Result};
 use futures::{Stream, stream::StreamExt};
 
-use crate::session_affinity::explicit_target;
+use crate::prefill_router::prefill_hop_target;
+use crate::session_affinity::{AffinityTarget, explicit_target};
 use dynamo_frontend_protocols::{
     TokenIdType,
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
@@ -171,7 +172,7 @@ fn is_migratable_for_request(
         return false;
     }
 
-    let allows_phase = |phase| match explicit_target(request, phase) {
+    let allows = |phase, target: Result<Option<AffinityTarget>>| match target {
         Ok(None) => true,
         Ok(Some(target)) => {
             tracing::debug!(
@@ -197,11 +198,19 @@ fn is_migratable_for_request(
             RequestPhase::Aggregated,
         ]
         .into_iter()
-        .all(allows_phase);
+        .all(|phase| allows(phase, explicit_target(request, phase)));
     };
 
+    // A tracker enters the prefill phase only on the hop of the prefill router, whose
+    // request names a prefill worker with `prefill_worker_id` alone. A generic worker ID
+    // names the decode worker there, as `decode_worker_id` does, so a failed prefill worker
+    // that the router selected can be retried on another one.
     let phase = tracker.phase();
-    allows_phase(phase)
+    let target = match phase {
+        RequestPhase::Prefill => prefill_hop_target(request),
+        RequestPhase::Decode | RequestPhase::Aggregated => explicit_target(request, phase),
+    };
+    allows(phase, target)
 }
 
 // Includes the initial dispatch; a migration limit of zero still permits one worker.
@@ -1366,11 +1375,7 @@ mod tests {
             ..Default::default()
         });
 
-        for phase in [
-            RequestPhase::Aggregated,
-            RequestPhase::Prefill,
-            RequestPhase::Decode,
-        ] {
+        for phase in [RequestPhase::Aggregated, RequestPhase::Decode] {
             let permit = tracker.set_phase(phase).await;
             for error_type in [ErrorType::Disconnected, ErrorType::WorkerOverloaded] {
                 let error = migratable_error(error_type);
@@ -1381,6 +1386,19 @@ mod tests {
             }
             drop(permit);
         }
+
+        // The generic ID names the decode or aggregated worker. The prefill hop reads
+        // `prefill_worker_id` alone, so the router selected the prefill worker that failed
+        // and may select another.
+        let permit = tracker.set_phase(RequestPhase::Prefill).await;
+        for error_type in [ErrorType::Disconnected, ErrorType::WorkerOverloaded] {
+            let error = migratable_error(error_type);
+            assert!(
+                is_migratable_for_request(&request, &error),
+                "backend pin must not block {error_type:?} migration of the prefill hop"
+            );
+        }
+        drop(permit);
     }
 
     #[tokio::test]
@@ -1413,6 +1431,36 @@ mod tests {
         drop(permit);
         let permit = decode_tracker.set_phase(RequestPhase::Decode).await;
         assert!(!is_migratable_for_request(&decode_pinned, &error));
+        drop(permit);
+
+        // The worker header names the decode worker with the generic ID too, and sends its
+        // rank. Neither pins the prefill hop, so its failure is retried as for the body field.
+        let header_tracker = Arc::new(RequestTracker::new());
+        let mut header_pinned = create_mock_request(1);
+        header_pinned.tracker = Some(header_tracker.clone());
+        header_pinned.routing = Some(RoutingHints {
+            backend_instance_id: Some(22),
+            decode_worker_id: Some(22),
+            dp_rank: Some(1),
+            ..Default::default()
+        });
+        // Read through the fallback for a direct prefill-phase request, the generic ID is a
+        // prefill pin. That reading stopped the retry.
+        let fallback = explicit_target(&header_pinned, RequestPhase::Prefill).unwrap();
+        assert_eq!(fallback.map(|target| target.worker_id), Some(22));
+        let permit = header_tracker.set_phase(RequestPhase::Prefill).await;
+        assert!(is_migratable_for_request(&header_pinned, &error));
+        drop(permit);
+        for phase in [RequestPhase::Decode, RequestPhase::Aggregated] {
+            let permit = header_tracker.set_phase(phase).await;
+            assert!(!is_migratable_for_request(&header_pinned, &error));
+            drop(permit);
+        }
+
+        // With a prefill worker named as well, the hop is pinned and is not retried.
+        header_pinned.routing.as_mut().unwrap().prefill_worker_id = Some(11);
+        let permit = header_tracker.set_phase(RequestPhase::Prefill).await;
+        assert!(!is_migratable_for_request(&header_pinned, &error));
         drop(permit);
     }
 

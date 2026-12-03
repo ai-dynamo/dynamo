@@ -4412,7 +4412,7 @@ async fn chat_completions(
     let (model, engine_selection) = if dynamo_preprocessor::has_custom_content(request.content()) {
         state
             .manager()
-            .get_chat_completions_selection_for_capability(
+            .get_named_chat_completions_selection_for_capability(
                 &model,
                 dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
                 NamedWorkers::from_nvext(request.nvext.as_ref()),
@@ -4420,7 +4420,7 @@ async fn chat_completions(
     } else {
         state
             .manager()
-            .get_chat_completions_selection(
+            .get_named_chat_completions_selection(
                 &model,
                 NamedWorkers::from_nvext(request.nvext.as_ref()),
             )
@@ -5242,9 +5242,10 @@ async fn responses(
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
-    let engine_selection = state
-        .manager()
-        .get_chat_completions_selection(&model, NamedWorkers::from_nvext(request.nvext.as_ref()));
+    let engine_selection = state.manager().get_named_chat_completions_selection(
+        &model,
+        NamedWorkers::from_nvext(request.nvext.as_ref()),
+    );
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
     }
@@ -9770,9 +9771,9 @@ mod tests {
         );
     }
 
-    /// A request that names a worker that has left, or that local fault detection has
-    /// inhibited, fails with `CannotConnect` before anything is sent. The client gets a
-    /// retryable 503, not a 500.
+    /// A request that names a worker that local fault detection has inhibited, or that
+    /// leaves before dispatch, fails with `CannotConnect` before anything is sent. The
+    /// client gets a retryable 503, not a 500.
     #[test]
     fn test_unreachable_named_worker_is_service_unavailable() {
         use dynamo_runtime::error::{DynamoError, ErrorType};

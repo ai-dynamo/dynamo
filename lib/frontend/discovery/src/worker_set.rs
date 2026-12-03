@@ -600,6 +600,20 @@ impl WorkerSet {
         }
     }
 
+    /// Whether `worker_id` is a worker of this set, dispatchable or not. True for a worker
+    /// that local fault detection has inhibited, which [`Self::has_dispatchable_worker`]
+    /// leaves out: the set still owns it, and a request that names it is refused here
+    /// instead of selected elsewhere.
+    ///
+    /// A set with no dispatch watcher reads its routable workers, the only view it has.
+    pub(crate) fn owns_worker(&self, worker_id: u64) -> bool {
+        match (&self.dispatch_rx, &self.instance_count_rx) {
+            (Some(rx), _) => rx.borrow().is_discovered(worker_id),
+            (None, Some(rx)) => rx.borrow().contains(&worker_id),
+            (None, None) => false,
+        }
+    }
+
     /// Whether this set follows discovered workers. Its engines then go through a routing
     /// host that checks the worker a request names. An in-process engine does not.
     pub(crate) fn is_discovered(&self) -> bool {

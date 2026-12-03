@@ -28,7 +28,7 @@ use crate::{
     RoutingHost, SelectionPolicySource,
     encoder_router::EncoderResultReleaseSupported,
     routing_host::{PrefillDispatch, cancelled_error},
-    session_affinity::{AffinityTarget, SessionAffinityMode},
+    session_affinity::{AffinityTarget, SessionAffinityMode, explicit_target_of},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
 };
 use dynamo_frontend_protocols::response_merge::{
@@ -39,7 +39,9 @@ use dynamo_frontend_protocols::{
     request_state::tracker::RequestPhase,
     worker::{
         llm_backend::{LLMEngineOutput, PreprocessedRequest},
-        preprocessor::{BootstrapInfo, ENCODER_RESULT_RELEASE_SUPPORTED, PrefillResult, TraceLink},
+        preprocessor::{
+            BootstrapInfo, ENCODER_RESULT_RELEASE_SUPPORTED, PrefillResult, RoutingHints, TraceLink,
+        },
     },
 };
 
@@ -345,24 +347,51 @@ struct PrefillBuildContext {
     task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
 }
 
-/// The request of the prefill hop: the decode request, limited to one token, that names a
-/// prefill worker with `prefill_worker_id` alone.
+/// Limit routing hints to what the prefill hop reads: `prefill_worker_id` alone names its
+/// worker.
 ///
 /// `backend_instance_id` names the decode worker here: the worker header sets it together
 /// with `decode_worker_id`. The prefill host falls back to it when the request names no
 /// prefill worker, so a request that names only its decode worker would pin the prefill
 /// hop to that ID as well, while engine selection treats the prefill worker as unnamed. A
 /// rank that came without a prefill worker belongs to the decode worker too.
+///
+/// The hop's request, the load probe that previews the hop and the retry check for a
+/// failed hop all read the hints through this one rule.
+fn prefill_hop_hints(routing: &mut RoutingHints) {
+    routing.backend_instance_id = None;
+    if routing.prefill_worker_id.is_none() {
+        routing.dp_rank = None;
+    }
+}
+
+/// The request of the prefill hop: the decode request, limited to one token, with the
+/// routing hints of [`prefill_hop_hints`].
 fn prefill_hop_request(req: &PreprocessedRequest) -> PreprocessedRequest {
     let mut prefill_req = req.clone();
     prefill_req.stop_conditions.max_tokens = Some(1);
     if let Some(routing) = prefill_req.routing.as_mut() {
-        routing.backend_instance_id = None;
-        if routing.prefill_worker_id.is_none() {
-            routing.dp_rank = None;
-        }
+        prefill_hop_hints(routing);
     }
     prefill_req
+}
+
+/// The worker that the prefill hop of `request` is pinned to, read from the request as the
+/// client sent it. `None` when the router selects the prefill worker.
+pub(crate) fn prefill_hop_target(request: &PreprocessedRequest) -> Result<Option<AffinityTarget>> {
+    let Some(routing) = request.routing.as_ref() else {
+        return Ok(None);
+    };
+    let mut hop = RoutingHints {
+        backend_instance_id: routing.backend_instance_id,
+        prefill_worker_id: routing.prefill_worker_id,
+        decode_worker_id: routing.decode_worker_id,
+        dp_rank: routing.dp_rank,
+        prefill_dp_rank: routing.prefill_dp_rank,
+        ..Default::default()
+    };
+    prefill_hop_hints(&mut hop);
+    explicit_target_of(Some(&hop), RequestPhase::Prefill)
 }
 
 pub trait PrefillRouterLifecycle: Send + Sync {
@@ -372,8 +401,11 @@ pub trait PrefillRouterLifecycle: Send + Sync {
     }
 
     /// Whether the prefill hop of this router is bound to the group, whatever the state of
-    /// its binding.
-    fn targets_group(&self, group_id: &str, endpoint: &EndpointId) -> bool;
+    /// its binding. The default reads [`Self::available_worker_ids_for`], which answers
+    /// `Some` for a group the router targets, also while its binding is pending.
+    fn targets_group(&self, group_id: &str, endpoint: &EndpointId) -> bool {
+        self.available_worker_ids_for(group_id, endpoint).is_some()
+    }
     /// Returns `None` when this router does not target the group, and an empty
     /// set when it targets the endpoint but its binding is not yet available.
     fn available_worker_ids_for(
@@ -533,13 +565,12 @@ impl
             && !requires_prefill
             && !(req.encoder_result.is_some() && engine_ctx.is_stopped())
         {
-            let conditional_request = context.map(|_| req);
+            let mut conditional_request = context.map(|_| req);
             match self
-                .plan_conditional_disagg_decode(&conditional_request, &request_id)
+                .plan_conditional_disagg_decode(&mut conditional_request, &request_id)
                 .await
             {
                 Ok(Some(decision)) => {
-                    let mut conditional_request = conditional_request;
                     conditional_request.ensure_tracker();
                     if let Some(ref tracker) = conditional_request.tracker {
                         let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;

@@ -488,7 +488,7 @@ async fn handler_anthropic_messages(
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
-    let engine_selection = state.manager().get_chat_completions_selection(
+    let engine_selection = state.manager().get_named_chat_completions_selection(
         resolved_model,
         named_workers(&request, &headers, state.nvext_enabled()),
     );
@@ -1387,13 +1387,14 @@ fn apply_anthropic_template_args(
 /// The workers the request names, read before its `nvext` is converted. Only the worker IDs
 /// are read: the rest of the extension, which can carry every prompt token, is neither
 /// copied nor parsed here. A malformed `nvext` names nothing and is rejected by the
-/// conversion that follows.
+/// conversion that follows. A positional `nvext` is parsed whole, so the lookup names the
+/// worker that the conversion dispatches to.
 fn named_workers(
     request: &AnthropicCreateMessageRequest,
     headers: &HeaderMap,
     nvext_enabled: bool,
 ) -> dynamo_discovery::NamedWorkers {
-    use dynamo_frontend_protocols::nvext::NvExt;
+    use dynamo_frontend_protocols::nvext::{NvExt, parse_nvext};
     use serde::Deserialize;
 
     #[derive(Deserialize)]
@@ -1403,16 +1404,20 @@ fn named_workers(
         prefill_worker_id: Option<u64>,
     }
 
-    let nvext = request
-        .nvext
-        .as_ref()
-        .and_then(|nvext| WorkerIds::deserialize(nvext).ok())
-        .map(|ids| NvExt {
+    let nvext = request.nvext.as_ref().and_then(|nvext| {
+        // The two structs agree on a JSON object. They read a positional `nvext` by field
+        // order, which differs, so that rare shape is parsed whole, as the conversion does.
+        if !nvext.is_object() {
+            return parse_nvext(Some(nvext.clone())).ok().flatten();
+        }
+        let ids = WorkerIds::deserialize(nvext).ok()?;
+        Some(NvExt {
             backend_instance_id: ids.backend_instance_id,
             decode_worker_id: ids.decode_worker_id,
             prefill_worker_id: ids.prefill_worker_id,
             ..Default::default()
-        });
+        })
+    });
     dynamo_discovery::NamedWorkers::from_request(nvext.as_ref(), headers, nvext_enabled)
 }
 
@@ -1669,9 +1674,7 @@ mod tests {
                 .unwrap();
         }
         assert!(state.manager().register_alias("alias", "original"));
-        let selection = state
-            .manager()
-            .get_chat_completions_selection("alias", dynamo_discovery::NamedWorkers::default());
+        let selection = state.manager().get_chat_completions_selection("alias");
         state
             .manager()
             .unregister_alias_if_empty("alias", "original");
@@ -1793,6 +1796,30 @@ mod tests {
             NamedWorkers::default()
         );
         request.nvext = Some(serde_json::json!("not an object"));
+        assert_eq!(
+            named_workers(&request, &headers, true),
+            NamedWorkers::default()
+        );
+
+        // A positional `nvext` names the worker that the conversion will dispatch to. Its
+        // fourth element is `backend_instance_id`.
+        request.nvext = Some(serde_json::json!([null, null, null, 42]));
+        let nvext = dynamo_frontend_protocols::nvext::parse_nvext(request.nvext.clone()).unwrap();
+        assert_eq!(nvext.as_ref().unwrap().backend_instance_id, Some(42));
+        assert_eq!(
+            named_workers(&request, &headers, true),
+            NamedWorkers::from_nvext(nvext.as_ref())
+        );
+        assert_eq!(
+            named_workers(&request, &headers, true),
+            NamedWorkers {
+                worker: Some(42),
+                prefill: None,
+            }
+        );
+        // One the conversion rejects names nothing.
+        request.nvext = Some(serde_json::json!([7, null, null]));
+        assert!(dynamo_frontend_protocols::nvext::parse_nvext(request.nvext.clone()).is_err());
         assert_eq!(
             named_workers(&request, &headers, true),
             NamedWorkers::default()

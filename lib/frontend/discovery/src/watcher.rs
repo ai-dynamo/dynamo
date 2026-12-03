@@ -13,6 +13,7 @@ use dynamo_runtime::{
     DistributedRuntime,
     discovery::{DiscoveryInstance, DiscoveryQuery, DiscoveryStream, ModelCardInstanceId},
     engine::{AsyncEngine, Data},
+    error::{DynamoError, ErrorType},
     pipeline::{
         Error, ManyOut, Operator, RouterMode, SegmentSource, ServiceBackend, SingleIn, Source,
         network::egress::push_router::PushRouter,
@@ -182,8 +183,9 @@ fn supports_enabled_engine_generate(card: &ModelDeploymentCard, capabilities: &[
 ///
 /// `PushRouter::generate` selects a worker by router mode and does not read the request, so
 /// another worker of the set could answer a request that names its worker. A request that
-/// names a worker goes to that worker or fails, as it does through the routing host: the
-/// worker must be dispatchable, and the request is booked against it until its stream ends.
+/// names a worker goes to that worker or fails, as it does through the routing host: a
+/// worker that discovery does not list is a client error, the worker must be dispatchable,
+/// and the request is booked against it until its stream ends.
 struct NamedWorkerEngine<Req, Resp>(PushRouter<Req, Resp>)
 where
     Req: Data + Serialize,
@@ -196,14 +198,28 @@ where
     Resp: Data + for<'de> Deserialize<'de> + MaybeError,
 {
     async fn generate(&self, request: SingleIn<Req>) -> Result<ManyOut<Resp>, Error> {
-        match NamedWorkers::from_nvext(request.nvext()).worker {
-            Some(worker_id) => self
-                .0
-                .select_and_dispatch_exact(request, Some(worker_id), |_, _| Ok(()))
-                .await
-                .map(|((), stream)| stream),
-            None => self.0.generate(request).await,
+        let Some(worker_id) = NamedWorkers::from_nvext(request.nvext()).worker else {
+            return self.0.generate(request).await;
+        };
+        // Exact dispatch answers `CannotConnect` for any worker it cannot reach. A worker
+        // discovery never listed is the caller's error, not an unavailable worker.
+        if !self.0.client.is_instance_discovered(worker_id) {
+            let field = match request.nvext() {
+                Some(nvext) if nvext.decode_worker_id.is_some() => "decode_worker_id",
+                _ => "backend_instance_id",
+            };
+            return Err(DynamoError::builder()
+                .error_type(ErrorType::InvalidArgument)
+                .message(format!(
+                    "nvext.{field}={worker_id} does not identify a known worker"
+                ))
+                .build()
+                .into());
         }
+        self.0
+            .select_and_dispatch_exact(request, Some(worker_id), |_, _| Ok(()))
+            .await
+            .map(|((), stream)| stream)
     }
 }
 
@@ -5058,13 +5074,37 @@ request_classifier:
         );
         assert_eq!(sent(serde_json::json!({})).await, [8; 4]);
 
-        // A name the set does not know fails. It is not sent to another worker.
-        assert!(
-            engine
-                .generate(request(serde_json::json!({"backend_instance_id": 9})))
-                .await
-                .is_err()
-        );
+        // A name discovery does not list is the caller's error, which the HTTP service maps
+        // to 400 as it does for a token-input request. It is not sent to another worker.
+        for (nvext, field) in [
+            (
+                serde_json::json!({"backend_instance_id": 9}),
+                "backend_instance_id",
+            ),
+            (
+                serde_json::json!({"decode_worker_id": 9, "backend_instance_id": 8}),
+                "decode_worker_id",
+            ),
+        ] {
+            let error = match engine.generate(request(nvext)).await {
+                Err(error) => error,
+                Ok(_) => panic!("a request was sent for unknown worker 9"),
+            };
+            assert!(
+                dynamo_runtime::error::match_error_chain(
+                    error.as_ref(),
+                    &[dynamo_runtime::error::ErrorType::InvalidArgument],
+                    &[]
+                ),
+                "{error:#}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("nvext.{field}=9 does not identify a known worker")),
+                "{error:#}"
+            );
+        }
         assert!(destinations.0.lock().unwrap().is_empty());
 
         // Local fault detection inhibits worker 7 while discovery still lists it. The named

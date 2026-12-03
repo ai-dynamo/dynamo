@@ -588,6 +588,82 @@ fn a_named_worker_is_served_by_the_worker_set_with_the_requested_endpoint() {
     }
 }
 
+/// A worker that local fault detection has inhibited keeps its owner. A request that names it
+/// is refused there: it is not selected among the other worker sets, whose routing host would
+/// reject the worker as unknown, and the model does not report a worker it lacks.
+#[test]
+fn a_named_worker_that_fault_detection_inhibited_keeps_its_owner() {
+    use dynamo_runtime::component::DispatchableInstances;
+
+    let model = Model::new("llama".to_string());
+    let (old, _old_routable, _old_dispatch) =
+        ws_with_unready("old", WorkerType::Aggregated, vec![], vec![1], vec![]);
+    let (new, _new_routable, new_dispatch) =
+        ws_with_unready("new", WorkerType::Aggregated, vec![], vec![], vec![7]);
+    model.add_worker_set("old".to_string(), old);
+    model.add_worker_set("new".to_string(), new.clone());
+    assert_eq!(
+        model
+            .select_worker_set_for(named(7), namespace_of)
+            .as_deref(),
+        Some("new")
+    );
+
+    // Fault detection inhibits worker 7: discovered, and not dispatchable until it ends.
+    new_dispatch
+        .send(DispatchableInstances::new(vec![], vec![]).with_inhibited(vec![7]))
+        .unwrap();
+    assert!(new.owns_worker(7) && !new.has_dispatchable_worker(7));
+    assert!(model.has_ready_workers());
+    assert!(!model.has_ready_workers_for(named(7)));
+    for _ in 0..50 {
+        assert_eq!(model.select_worker_set_for(named(7), namespace_of), None);
+    }
+    assert!(matches!(
+        model.get_named_chat_engine_with_parsing(named(7)),
+        Err(ModelManagerError::ModelUnavailable(_))
+    ));
+    // A request that names no worker, or one nothing owns, is selected as before.
+    assert_eq!(
+        model.select_worker_set_with(namespace_of).as_deref(),
+        Some("old")
+    );
+    assert_eq!(
+        model
+            .select_worker_set_for(named(99), namespace_of)
+            .as_deref(),
+        Some("old")
+    );
+
+    // The only ready namespace has no chat engine. The named worker is still unavailable,
+    // not unknown.
+    model.remove_worker_set("old");
+    let mut card = ModelDeploymentCard::default();
+    card.worker_type = Some(WorkerType::Aggregated);
+    let (_other_routable, other_routable_rx) = watch::channel(vec![9]);
+    let mut other = WorkerSet::new("other".to_string(), "mdc-other".to_string(), card);
+    other.set_instance_watcher(other_routable_rx);
+    model.add_worker_set("other".to_string(), Arc::new(other));
+    assert!(model.has_ready_workers());
+    assert!(!model.has_ready_workers_for(named(7)));
+    assert!(matches!(
+        model.get_named_chat_engine_with_parsing(named(7)),
+        Err(ModelManagerError::ModelUnavailable(_))
+    ));
+
+    // The inhibition ends, and the owner serves the request again.
+    new_dispatch
+        .send(DispatchableInstances::new(vec![7], vec![7]))
+        .unwrap();
+    assert!(model.has_ready_workers_for(named(7)));
+    assert_eq!(
+        model
+            .select_worker_set_for(named(7), namespace_of)
+            .as_deref(),
+        Some("new")
+    );
+}
+
 /// A decode and a prefill endpoint of one runtime share an instance ID. Naming the worker
 /// for one phase does not count its unready workers for the other phase, which is selected
 /// automatically.

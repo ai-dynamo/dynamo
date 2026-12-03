@@ -1703,6 +1703,14 @@ impl ModelManager {
     pub fn get_chat_completions_selection(
         &self,
         model: &str,
+    ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
+        self.get_named_chat_completions_selection(model, NamedWorkers::default())
+    }
+
+    /// [`Self::get_chat_completions_selection`] for a request that may name its worker.
+    pub fn get_named_chat_completions_selection(
+        &self,
+        model: &str,
         named: NamedWorkers,
     ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
         let catalog = self.catalog.load();
@@ -1720,6 +1728,20 @@ impl ModelManager {
     }
 
     pub fn get_chat_completions_selection_for_capability(
+        &self,
+        model: &str,
+        capability: &str,
+    ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
+        self.get_named_chat_completions_selection_for_capability(
+            model,
+            capability,
+            NamedWorkers::default(),
+        )
+    }
+
+    /// [`Self::get_chat_completions_selection_for_capability`] for a request that may name its
+    /// worker.
+    pub fn get_named_chat_completions_selection_for_capability(
         &self,
         model: &str,
         capability: &str,

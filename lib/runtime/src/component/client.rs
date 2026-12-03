@@ -134,6 +134,10 @@ pub struct DispatchableInstances {
     ids: Vec<u64>,
     /// Sorted subset of `ids` that is unready.
     unready: Vec<u64>,
+    /// Sorted IDs of discovered instances that local fault detection has inhibited. Disjoint
+    /// from `ids`: such an instance is still one of the endpoint's, and takes no request
+    /// until the inhibition ends.
+    inhibited: Vec<u64>,
 }
 
 impl DispatchableInstances {
@@ -145,7 +149,21 @@ impl DispatchableInstances {
         unready.sort_unstable();
         unready.dedup();
         unready.retain(|id| ids.binary_search(id).is_ok());
-        Self { ids, unready }
+        Self {
+            ids,
+            unready,
+            inhibited: Vec::new(),
+        }
+    }
+
+    /// Add the discovered instances that local fault detection has inhibited, in any order.
+    /// An ID that is in [`Self::ids`] is dropped.
+    pub fn with_inhibited(mut self, mut inhibited: Vec<u64>) -> Self {
+        inhibited.sort_unstable();
+        inhibited.dedup();
+        inhibited.retain(|id| self.ids.binary_search(id).is_err());
+        self.inhibited = inhibited;
+        self
     }
 
     /// The IDs of the dispatchable instances, sorted.
@@ -159,6 +177,13 @@ impl DispatchableInstances {
 
     pub fn is_unready(&self, instance_id: u64) -> bool {
         self.unready.binary_search(&instance_id).is_ok()
+    }
+
+    /// Whether discovery lists the instance for this endpoint, dispatchable or not. True for
+    /// an instance that local fault detection has inhibited, which [`Self::contains`] leaves
+    /// out.
+    pub fn is_discovered(&self, instance_id: u64) -> bool {
+        self.contains(instance_id) || self.inhibited.binary_search(&instance_id).is_ok()
     }
 }
 
@@ -332,6 +357,12 @@ impl RoutingInstances {
                 .iter()
                 .copied()
                 .filter(|id| self.dispatchable_ids.binary_search(id).is_ok())
+                .collect(),
+            inhibited: self
+                .discovered_ids
+                .iter()
+                .copied()
+                .filter(|id| self.dispatchable_ids.binary_search(id).is_err())
                 .collect(),
             ids: self.dispatchable_ids.to_vec(),
         }
@@ -1521,6 +1552,18 @@ mod tests {
         assert!(instances.contains(7) && instances.contains(8));
         assert!(instances.is_unready(8));
         assert!(!instances.contains(9) && !instances.is_unready(9));
+
+        // An inhibited instance is discovered and not dispatchable. One that is dispatchable
+        // is not inhibited.
+        let instances = instances.with_inhibited(vec![5, 3, 8, 5]);
+        assert!(instances.is_discovered(3) && instances.is_discovered(5));
+        assert!(!instances.contains(3) && !instances.contains(5));
+        assert!(instances.is_discovered(7) && instances.is_discovered(8));
+        assert!(!instances.is_discovered(9));
+        assert_eq!(
+            instances,
+            DispatchableInstances::new(vec![7, 8], vec![8]).with_inhibited(vec![3, 5])
+        );
     }
 
     #[test]
@@ -2622,10 +2665,7 @@ mod tests {
         assert!(!instances.is_unready(1));
         assert_eq!(
             instances.dispatchable_instances(),
-            DispatchableInstances {
-                ids: vec![1, 2, 3],
-                unready: vec![2],
-            }
+            DispatchableInstances::new(vec![1, 2, 3], vec![2])
         );
         assert_eq!(
             instances.counts(),
@@ -2648,6 +2688,12 @@ mod tests {
         assert_eq!(inhibited.dispatchable_ids(), &[1, 3]);
         assert!(inhibited.is_unready(2));
         assert!(inhibited.dispatchable_instances().unready.is_empty());
+        // The inhibited instance is still one of the endpoint's.
+        assert_eq!(
+            inhibited.dispatchable_instances(),
+            DispatchableInstances::new(vec![1, 3], vec![]).with_inhibited(vec![2])
+        );
+        assert!(inhibited.dispatchable_instances().is_discovered(2));
 
         // A worker that turns ready is the same discovery snapshot without the unready mark.
         let now_ready = instances.reconcile_discovered(vec![1, 2, 3], vec![]);
@@ -2760,10 +2806,7 @@ mod tests {
         let mut dispatchable = client.instance_dispatch_watcher();
         assert_eq!(
             *dispatchable.borrow_and_update(),
-            DispatchableInstances {
-                ids: vec![1, 2],
-                unready: vec![2],
-            }
+            DispatchableInstances::new(vec![1, 2], vec![2])
         );
         assert_eq!(client.instance_ids_avail(), vec![1]);
         assert_eq!(client.instance_ids_free(), vec![1]);
@@ -2772,10 +2815,7 @@ mod tests {
         assert!(dispatchable.has_changed().unwrap());
         assert_eq!(
             *dispatchable.borrow_and_update(),
-            DispatchableInstances {
-                ids: vec![1, 2],
-                unready: vec![],
-            }
+            DispatchableInstances::new(vec![1, 2], vec![])
         );
         assert_eq!(client.instance_ids_avail(), vec![1, 2]);
         assert_eq!(client.instance_ids_free(), vec![1, 2]);

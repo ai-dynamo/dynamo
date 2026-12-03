@@ -234,17 +234,32 @@ impl NamedWorkers {
         self.worker.is_none() && self.prefill.is_none()
     }
 
-    /// Whether the request names a worker of `worker_set` for the role of that set: a
-    /// Prefill WorkerSet by the prefill worker, any other by the decode or aggregated
-    /// worker. An instance ID belongs to a runtime, and one runtime can serve both roles, so
-    /// the ID alone does not say which role the request names.
-    fn names(&self, worker_set: &WorkerSet) -> bool {
-        let named = if is_prefill_set(worker_set) {
+    /// The worker the request names for the role of `worker_set`: the prefill worker for a
+    /// Prefill WorkerSet, the decode or aggregated worker for any other. An instance ID
+    /// belongs to a runtime, and one runtime can serve both roles, so the ID alone does not
+    /// say which role the request names.
+    fn named_for(&self, worker_set: &WorkerSet) -> Option<u64> {
+        if is_prefill_set(worker_set) {
             self.prefill
         } else {
             self.worker
-        };
-        named.is_some_and(|worker_id| worker_set.has_dispatchable_worker(worker_id))
+        }
+    }
+
+    /// Whether `worker_set` owns the worker the request names for its role. Ownership is
+    /// discovery membership, so a worker that local fault detection has inhibited keeps its
+    /// owner: the owner refuses the request, and no WorkerSet that does not know the worker
+    /// is selected in its place.
+    fn owned_by(&self, worker_set: &WorkerSet) -> bool {
+        self.named_for(worker_set)
+            .is_some_and(|worker_id| worker_set.owns_worker(worker_id))
+    }
+
+    /// Whether the request names, for the role of `worker_set`, a worker of that set it can
+    /// be dispatched to.
+    fn names(&self, worker_set: &WorkerSet) -> bool {
+        self.named_for(worker_set)
+            .is_some_and(|worker_id| worker_set.has_dispatchable_worker(worker_id))
     }
 
     /// How many workers of `worker_set` this request can use: the routable ones, and the
@@ -270,7 +285,7 @@ enum NamedSelection<'a> {
     /// worker it names, so the request is selected as any other.
     Unowned,
     /// The WorkerSets that serve the request. Empty when the WorkerSets that own the named
-    /// workers cannot serve it.
+    /// workers cannot serve it, as when local fault detection has inhibited a named worker.
     Owned(Vec<&'a WorkerSet>),
 }
 
@@ -691,6 +706,11 @@ impl Model {
     /// that the runtime serves. All of them stay candidates, and the engine lookup chooses
     /// the ones with the requested endpoint.
     ///
+    /// A WorkerSet owns a worker it has discovered. It is a candidate only while it can
+    /// dispatch to that worker. A named worker that local fault detection has inhibited in
+    /// every owner leaves the request with no candidate: its owner refuses it, and it is not
+    /// selected as a request for a worker nothing owns.
+    ///
     /// Readiness is evaluated in the owners' namespaces alone, with the unready workers of the
     /// named WorkerSets counted. See [`NamedWorkers::usable_workers`]. The WorkerSets that
     /// own the named decode or aggregated worker serve the request. A request that names
@@ -706,29 +726,34 @@ impl Model {
         worker_sets: &'a WorkerSetMap,
         named: NamedWorkers,
     ) -> NamedSelection<'a> {
+        // The owners that can dispatch to the worker the request names for their role.
         let mut serving_owners = Vec::new();
         let mut prefill_owners = Vec::new();
+        // Whether a WorkerSet owns the named decode or aggregated worker, dispatchable or not.
+        let mut worker_is_owned = false;
         // Grouped in the same traversal that finds the owners, for the readiness of the
         // owners' namespaces below.
-        let mut by_namespace: Vec<(&str, Vec<&WorkerSet>)> = Vec::new();
+        let mut by_namespace: HashMap<&str, Vec<&WorkerSet>> = HashMap::new();
         for ws in worker_sets.values().map(Arc::as_ref) {
-            match by_namespace
-                .iter_mut()
-                .find(|(namespace, _)| *namespace == ws.namespace())
-            {
-                Some((_, sets)) => sets.push(ws),
-                None => by_namespace.push((ws.namespace(), vec![ws])),
+            by_namespace.entry(ws.namespace()).or_default().push(ws);
+            if !named.owned_by(ws) {
+                continue;
             }
+            let prefill = is_prefill_set(ws);
+            worker_is_owned |= !prefill;
             if !named.names(ws) {
                 continue;
             }
-            if is_prefill_set(ws) {
+            if prefill {
                 prefill_owners.push(ws);
             } else {
                 serving_owners.push(ws);
             }
         }
         if named.prefill.is_some() && prefill_owners.is_empty() {
+            return NamedSelection::Owned(Vec::new());
+        }
+        if worker_is_owned && serving_owners.is_empty() {
             return NamedSelection::Owned(Vec::new());
         }
         let owners = if serving_owners.is_empty() {
@@ -745,11 +770,7 @@ impl Model {
 
         let mut serving = Vec::new();
         for namespace in namespaces {
-            let in_namespace = by_namespace
-                .iter_mut()
-                .find(|(grouped, _)| *grouped == namespace)
-                .map(|(_, sets)| std::mem::take(sets))
-                .unwrap_or_default();
+            let in_namespace = by_namespace.remove(namespace).unwrap_or_default();
             if !self
                 .evaluate_namespace_counting(&in_namespace, |ws| named.usable_workers(ws))
                 .ready

@@ -13,7 +13,7 @@ use std::{sync::Arc, time::Duration};
 #[cfg(test)]
 use super::replica_sync::SessionAffinityUpdate;
 use super::{SessionAffinityMode, replica_sync::ReplicaSyncRuntime};
-use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::worker::preprocessor::{PreprocessedRequest, RoutingHints};
 use dynamo_frontend_protocols::{
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::tracker::RequestPhase,
@@ -281,7 +281,16 @@ pub fn explicit_target(
     request: &PreprocessedRequest,
     phase: RequestPhase,
 ) -> Result<Option<AffinityTarget>, Error> {
-    let Some(routing) = request.routing.as_ref() else {
+    explicit_target_of(request.routing.as_ref(), phase)
+}
+
+/// [`explicit_target`] for routing hints that are not a request's own, such as the hints of
+/// the prefill hop.
+pub(crate) fn explicit_target_of(
+    routing: Option<&RoutingHints>,
+    phase: RequestPhase,
+) -> Result<Option<AffinityTarget>, Error> {
+    let Some(routing) = routing else {
         return Ok(None);
     };
     let (worker_id, dp_rank) = match phase {
