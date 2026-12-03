@@ -156,9 +156,7 @@ whole lease. See [#16155](https://github.com/ai-dynamo/dynamo/issues/16155) and
 ### Reproducing the Benchmark Results
 
 The reported performance results come from a text-only workload and were measured without these
-multimodal options. These steps restore the text-only settings but not the measured release: the
-results come from the 1.7.0 images, and these manifests use 1.7.1. To restore the text-only
-settings, remove these settings from the manifest before you deploy:
+multimodal options. To reproduce them, remove these settings from the manifest before you deploy:
 
 - On every worker, the `--mm-ipc-gpu-memory-gb` argument and its `"10"` value.
 - On the frontend and every worker, `DYN_TCP_MAX_MESSAGE_SIZE`, `DYN_MM_MAX_DATA_URL_MB`, and, on

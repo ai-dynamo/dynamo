@@ -193,14 +193,14 @@ targets:
     asset: recipes/nemotron-3.5-super-vl-120b-a12b/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 1,411.0 output tok/s/GPU, 74.75 user tok/s P50, TTFT P50 0.369 s at concurrency 128 (4 workers,
+    summary: 1,429.0 output tok/s/GPU, 74.02 user tok/s P50, TTFT P50 0.371 s at concurrency 128 (4 workers,
       text-only SWE-bench Pro replay, synthetic MTP acceptance 4.06; the recipe defaults to natural acceptance).
   badge: nvidia-certified
   certification:
     source: nim-factory
-    ref: 01M7PXDSP2S8A2X2EPVD8Z200M
-    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.7.0
-    date: "2026-11-18"
+    ref: 01M8W8AD7X903XW1X18844NHN8
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.7.1
+    date: "2026-12-02"
 - id: vllm-disagg-b200-certified
   recommended: false
   hardware:
@@ -226,14 +226,14 @@ targets:
     asset: recipes/nemotron-3.5-super-vl-120b-a12b/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 1,163.6 output tok/s/GPU, 82.73 user tok/s P50, TTFT P50 0.990 s at concurrency 128 (3P2D,
+    summary: 1,147.5 output tok/s/GPU, 75.20 user tok/s P50, TTFT P50 0.938 s at concurrency 128 (3P2D,
       text-only SWE-bench Pro replay, synthetic MTP acceptance 4.06; the recipe defaults to natural acceptance).
   badge: nvidia-certified
   certification:
     source: nim-factory
-    ref: 01M7PXDSP2S8A2X2EPVD8Z200M
-    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.7.0
-    date: "2026-11-18"
+    ref: 01M8W8AD7X903XW1X18844NHN8
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.7.1
+    date: "2026-12-02"
 - id: vllm-agg-gb200
   recommended: false
   hardware:
