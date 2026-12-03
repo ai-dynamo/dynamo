@@ -124,7 +124,7 @@ These histograms carry a `model` label.
 | `dynamo_frontend_images_per_request` | histogram | — | `image_url` content parts per request. Text-only requests record 0. | |
 | `dynamo_frontend_videos_per_request` | histogram | — | `video_url` content parts per request. | |
 | `dynamo_frontend_audio_per_request` | histogram | — | `audio_url` content parts per request. | |
-| `dynamo_frontend_image_tokens_per_request` | histogram | — | Image placeholder tokens per request that contains images. Recorded only when every image resolves and no processor override is set. | |
+| `dynamo_frontend_image_tokens_per_request` | histogram | — | Image placeholder tokens per request that contains images. Recorded only when the model family has a Rust image token counter (see the [support matrix](../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md#support-matrix)), every image resolves, and no processor override is set. | |
 
 ### Migration
 

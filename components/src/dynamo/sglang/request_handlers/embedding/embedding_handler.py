@@ -29,7 +29,7 @@ def _encode_floats_to_base64(floats: List[float]) -> str:
     are concatenated and base64-encoded with the standard alphabet.
 
     The frontend decodes this format with the Rust
-    ``decode_base64_to_floats`` helper in ``lib/preprocessor/src/lib.rs``.
+    ``decode_base64_to_floats`` helper in ``lib/frontend/preprocessor/src/lib.rs``.
     """
     packed = struct.pack(f"<{len(floats)}f", *floats)
     return base64.b64encode(packed).decode("ascii")
