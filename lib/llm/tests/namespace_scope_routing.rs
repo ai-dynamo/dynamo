@@ -7,22 +7,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use dynamo_llm::discovery::{ModelManager, ModelWatcher};
-use dynamo_llm::entrypoint::RouterConfig;
-use dynamo_llm::http::service::service_v2::HttpService;
-use dynamo_llm::model_card::ModelDeploymentCard;
-use dynamo_llm::model_type::{ModelInput, ModelType};
-use dynamo_llm::namespace::{NamespaceFilter, NamespacePrefixMode};
-use dynamo_llm::protocols::Annotated;
-use dynamo_llm::protocols::openai::chat_completions::{
+use dynamo_discovery::{ModelManager, ModelWatcher};
+use dynamo_frontend_protocols::Annotated;
+use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
-use dynamo_llm::worker_type::WorkerType;
+use dynamo_llm::http::service::service_v2::HttpService;
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_model_card::model_type::{ModelInput, ModelType};
+use dynamo_model_card::router_config::RouterConfig;
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::component::StartedEndpoint;
 use dynamo_runtime::discovery::{
     DiscoveryInstance, DiscoveryQuery, DiscoverySpec, EventTransportKind,
 };
 use dynamo_runtime::distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode};
+use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
 use dynamo_runtime::pipeline::network::Ingress;
 use dynamo_runtime::pipeline::{
     AsyncEngine, AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn, async_trait,
