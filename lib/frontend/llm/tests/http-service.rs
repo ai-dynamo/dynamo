@@ -387,13 +387,20 @@ impl
 {
     async fn generate(
         &self,
-        request: SingleIn<NvCreateChatCompletionRequest>,
+        mut request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         self.nvext.lock().unwrap().replace(request.nvext.clone());
         self.messages
             .lock()
             .unwrap()
             .replace(serde_json::to_value(&request.inner.messages)?);
+        if let Ok(payload) = request
+            .take_unique::<dynamo_telemetry::request_trace::payload::RequestPayloadHandle>(
+                dynamo_telemetry::request_trace::payload::HANDLE_CONTEXT_KEY,
+            )
+        {
+            payload.emit(None, Some("test_capture".to_string()));
+        }
         CounterEngine {}.generate(request).await
     }
 }
@@ -4618,6 +4625,39 @@ fn test_chat_engine_tuple_apis_stay_public() {
 
 #[tokio::test]
 async fn test_image_omission_replaces_images_only_for_text_only_models() {
+    // The trace policy is cached process-wide; isolate its configuration.
+    if std::env::var_os("DYNAMO_TEST_IMAGE_OMISSION_TRACE").is_none() {
+        let output = tempfile::tempdir().unwrap();
+        let status = timeout(
+            std::time::Duration::from_secs(40),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "test_image_omission_replaces_images_only_for_text_only_models",
+                    "--nocapture",
+                ])
+                .env("DYNAMO_TEST_IMAGE_OMISSION_TRACE", "1")
+                .env("DYN_REQUEST_TRACE", "1")
+                .env("DYN_REQUEST_TRACE_RECORDS", "request_payload")
+                .env("DYN_REQUEST_TRACE_SINKS", "file")
+                .env(
+                    "DYN_REQUEST_TRACE_FILE_PATH",
+                    output.path().join("trace.jsonl"),
+                )
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .expect("image omission test timed out")
+        .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let trace_shutdown = CancellationToken::new();
+    dynamo_telemetry::request_trace::init_from_env_with_shutdown(trace_shutdown.clone())
+        .await
+        .unwrap();
+    let mut traces = dynamo_telemetry::request_trace::subscribe();
     let ImageOmissionService {
         port,
         engine,
@@ -4686,6 +4726,15 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
             );
             assert!(captured.contains("before") && captured.contains("after"));
             if name == "text-only" {
+                let record = timeout(std::time::Duration::from_secs(5), traces.recv())
+                    .await
+                    .expect("HTTP handler did not preserve the image payload")
+                    .unwrap();
+                let payload = record.payload.unwrap();
+                let snapshot = serde_json::to_string(&payload.request.unwrap()).unwrap();
+                assert!(snapshot.contains("image_url"), "{path}: {snapshot}");
+                assert!(snapshot.contains("AAAA"), "{path}: {snapshot}");
+                assert!(!snapshot.contains("[image omitted]"), "{path}: {snapshot}");
                 assert!(
                     captured.find("before").unwrap() < captured.find("[image omitted]").unwrap()
                 );
@@ -4697,6 +4746,7 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
     }
     cancel.cancel();
     join.await.unwrap().unwrap();
+    trace_shutdown.cancel();
 }
 
 #[tokio::test]
