@@ -102,7 +102,7 @@ storage/events plane 负责缓存状态可见性和移动：
 - Planner 计算 prefill/decode 目标。
 - Connector layer 将目标应用到运行时资源。
 
-Planner 支持基于吞吐量和基于负载的策略。请参阅 [Planner 设计](/dynamo/zh-CN/dev/knowledge-base/modular-components/planner/planner-design)。
+Planner 支持基于吞吐量和基于负载的策略。请参阅 [Planner 设计](/dynamo/dev/knowledge-base/modular-components/planner/planner-design)。
 
 ### Resilience Loop
 
@@ -165,7 +165,7 @@ NIXL 通过优化跨异构内存的 worker 间传输行为，降低分布式服�
 
 - [Architecture](/dynamo/dev/knowledge-base/concepts/architecture)
 - [Router Design](/dynamo/dev/knowledge-base/modular-components/router/router-design)
-- [Planner 设计](/dynamo/zh-CN/dev/knowledge-base/modular-components/planner/planner-design)
+- [Planner 设计](/dynamo/dev/knowledge-base/modular-components/planner/planner-design)
 - [Simulation](/dynamo/dev/knowledge-base/concepts/simulation/dyno-sim-architecture)
 - [Fault Tolerance](/dynamo/dev/kubernetes/fault-tolerance/overview)
 - [多节点编排](/dynamo/dev/kubernetes/installation/multinode-orchestration)

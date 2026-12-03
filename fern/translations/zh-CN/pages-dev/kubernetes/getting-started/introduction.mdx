@@ -112,9 +112,9 @@ Dynamo 的 [AISimulate](https://pypi.org/project/aisim/) 可以离线预测聚�
 
 一旦通过 AISimulate 或 DGDR 找到离线配置，开发者就可以将所需模型部署到生产环境。然而，生产流量在线上可能变化很大，离线确定的静态配置将无法充分处理流量峰值。
 
-Dynamo 提供 [Planner](/dynamo/zh-CN/dev/knowledge-base/modular-components/planner/planner-design) 来规避这个问题。开发者只需用 TTFT 和 Time Per Output Token (TPOT) 设置 SLA。Planner 会检查在线流量，并自动决定如何扩展 prefill 和 decode worker，从而在维持指定 SLA 的同时有效处理流量峰值。
+Dynamo 提供 [Planner](/dynamo/dev/knowledge-base/modular-components/planner/planner-design) 来规避这个问题。开发者只需用 TTFT 和 Time Per Output Token (TPOT) 设置 SLA。Planner 会检查在线流量，并自动决定如何扩展 prefill 和 decode worker，从而在维持指定 SLA 的同时有效处理流量峰值。
 
-最近，Planner 已扩展到处理更复杂的场景，例如在相同 SLA 下 Input Sequence Length (ISL) 剧烈变化。请参阅 [Planner documentation](/dynamo/zh-CN/dev/knowledge-base/modular-components/planner/planner-guide) 了解更多详细信息。
+最近，Planner 已扩展到处理更复杂的场景，例如在相同 SLA 下 Input Sequence Length (ISL) 剧烈变化。请参阅 [Planner documentation](/dynamo/dev/knowledge-base/modular-components/planner/overview) 了解更多详细信息。
 
 ### 使用 Grove 应用拓扑感知的层级式 Gang Scheduling
 
@@ -143,7 +143,7 @@ Kubernetes 自带一些容错功能，但 LLM 部署需要专门的容错和韧�
 
 ### 可观测性
 
-Dynamo 提供内置指标、分布式追踪和日志，用于监控推理部署。请参阅 [Observability Guide](https://github.com/ai-dynamo/dynamo/blob/081bdc51fc5140a79dec62118cdb4cf674955e1d/docs/fern/pages/kubernetes/installation/observability.md) 了解设置详情。
+Dynamo 提供内置指标、分布式追踪和日志，用于监控推理部署。请参阅 [Observability Guide](https://github.com/ai-dynamo/dynamo/blob/9be5413f9c51bf261e01b3d022cf3b79915383e1/docs/fern/pages/kubernetes/installation/observability.md) 了解设置详情。
 
 ## 接下来做什么？
 
@@ -152,7 +152,7 @@ Dynamo 提供内置指标、分布式追踪和日志，用于监控推理部署�
 - [Recipes](https://github.com/ai-dynamo/dynamo/tree/main/recipes) -- 组合分离式服务、路由和卸载
 - [KV Cache-Aware Routing](/dynamo/dev/knowledge-base/modular-components/router/router-guide) -- 配置智能请求路由
 - [KV Cache Offloading](/dynamo/dev/kubernetes/kv-cache-offloading/overview) -- 设置多层内存管理
-- [Planner](/dynamo/zh-CN/dev/knowledge-base/modular-components/planner/planner-guide) -- 配置基于 SLA 的自动扩缩容
+- [Planner](/dynamo/dev/knowledge-base/modular-components/planner/overview) -- 配置基于 SLA 的自动扩缩容
 - [Kubernetes Deployment](/dynamo/dev/kubernetes/getting-started/quickstart) -- 使用 Grove 进行大规模部署
 - [Overall Architecture](/dynamo/zh-CN/dev/knowledge-base/overview) -- 完整技术设计
 - [Support Matrix](/dynamo/dev/reference/compatibility) -- 检查硬件和引擎兼容性
