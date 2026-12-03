@@ -433,6 +433,9 @@ pub fn query_lower_tiers_with_options_and_snapshot(
 /// The lower-tier walk for a lookup with hybrid workers. `continuations` is
 /// where each worker's walk starts, from the evaluator's Device resume
 /// points; `device_candidates` are the Device hint candidates, borrowed.
+///
+/// The caller has read the tier list and found a tier, so it is not read
+/// again here.
 pub(crate) fn query_lower_tiers_with_hybrid(
     indexers: &LowerTierIndexers,
     sequence: &[LocalBlockHash],
@@ -442,9 +445,6 @@ pub(crate) fn query_lower_tiers_with_hybrid(
     snapshot: Arc<ResidencyRoutingSnapshot>,
     evaluator: &mut super::hybrid_prefix::HybridPrefixEvaluator,
 ) -> HashMap<StorageTier, LowerTierMatchDetails> {
-    if indexers.is_empty() {
-        return HashMap::new();
-    }
     query_lower_tiers_inner(
         indexers,
         sequence,
