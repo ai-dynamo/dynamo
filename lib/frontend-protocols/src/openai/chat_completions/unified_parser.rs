@@ -35,6 +35,7 @@
 //! to preserve, so every [`UnifiedParserEvent`] becomes its own chunk.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 use async_stream::stream;
 use dynamo_parsers::tool_calling::ToolDefinition;
@@ -360,9 +361,10 @@ impl UnifiedRequestPolicy {
         family: &str,
         content: &str,
     ) -> anyhow::Result<UnifiedParserStartingState> {
-        let inferred = if self.structured_response
-            && structured_json_response_prefill(family, content, true)?
-                == Some(UnifiedParserStartingState::Response)
+        let inferred = if !self.structured_response {
+            detect_prefill_with(family, content, quote_aware_parsing())?
+        } else if structured_json_response_prefill(family, content, true)?
+            == Some(UnifiedParserStartingState::Response)
         {
             UnifiedParserStartingState::Response
         } else {
@@ -1008,21 +1010,53 @@ fn bare_json_starting_state(family: &str) -> UnifiedParserStartingState {
 /// itself; a bare `</think>` with no opener means the prompt had already opened it; and
 /// neither marker means reasoning never ran for this turn.
 fn detect_prefill(family: &str, content: &str) -> anyhow::Result<UnifiedParserStartingState> {
+    detect_prefill_with(family, content, true)
+}
+
+/// [`detect_prefill`] under an explicit quote policy for plain batch output.
+///
+/// `quote_aware` affects only the `<think>`-marker families: with every marker quoted
+/// they would classify as `Response`, so the parser never sees markers that the
+/// streaming parser treats as controls. The other detectors classify a quoted
+/// opener-closer pair as `None`, which leaves it to the parser; they still read a lone
+/// quoted closer as `None` rather than a prompt-opened thought.
+fn detect_prefill_with(
+    family: &str,
+    content: &str,
+    quote_aware: bool,
+) -> anyhow::Result<UnifiedParserStartingState> {
     match family {
         "qwen3" | "deepseek_v4" | "deepseek_v41" | "glm47" | "kimi_k2" | "minimax_m3"
         | "nemotron_v3" | "hermes" => {
             let (opener_marker, closer_marker) = reasoning_marker_pair(family)
                 .expect("think-marker families have a configured reasoning pair");
+            let marker_position = |marker: &str| {
+                if quote_aware {
+                    first_unquoted_marker_position(content, marker)
+                } else {
+                    content.find(marker)
+                }
+            };
             // Compare FIRST-occurrence positions, not mere presence: a prompt that
             // pre-opened reasoning produces a leading `</think>` with no opener before
             // it, but a later `<think>...</think>` pair from the model can still follow
             // in the same output (e.g. after a tool-call gap). Testing "does an opener
             // exist anywhere" before "does a closer exist anywhere" would misclassify
             // that case as `None` instead of `Reasoning`.
-            let opener = first_unquoted_marker_position(content, opener_marker);
-            let closer = first_unquoted_marker_position(content, closer_marker);
+            let opener = marker_position(opener_marker);
+            let closer = marker_position(closer_marker);
+            let tool_marker = if quote_aware {
+                first_unquoted_native_tool_call_marker(content, family)
+            } else {
+                native_tool_call_start_tokens(family).and_then(|markers| {
+                    markers
+                        .iter()
+                        .filter_map(|marker| content.find(marker))
+                        .min()
+                })
+            };
             if family == "minimax_m3"
-                && first_unquoted_native_tool_call_marker(content, family).is_some_and(|tool_at| {
+                && tool_marker.is_some_and(|tool_at| {
                     opener
                         .into_iter()
                         .chain(closer)
@@ -1156,6 +1190,30 @@ fn infer_marker_prefill(content: &str, opener: &str, closer: &str) -> UnifiedPar
         (Some(open), Some(close)) if close < open => UnifiedParserStartingState::Reasoning,
         _ => UnifiedParserStartingState::None,
     }
+}
+
+const DISABLE_QUOTE_AWARE_PARSING_ENV: &str = "DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING";
+
+/// Whether quoted prose can make a control marker literal text.
+///
+/// Mirrors `dynamo-parsers-v2`, which keeps its reading private: disabled when the
+/// variable is unset or truthy, enabled by an explicit nontruthy value. Batch prose
+/// classification must apply the parser's policy, or a batch response keeps quoted
+/// markers as text while the same output streamed treats them as controls. Markers
+/// inside JSON strings stay data under either policy.
+pub(crate) fn quote_aware_parsing() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        quote_aware_setting(std::env::var_os(DISABLE_QUOTE_AWARE_PARSING_ENV).as_deref())
+    })
+}
+
+fn quote_aware_setting(disable: Option<&std::ffi::OsStr>) -> bool {
+    disable.is_some_and(|value| {
+        !value
+            .to_str()
+            .is_some_and(dynamo_parsers_v2::tool_calling::debug::is_truthy)
+    })
 }
 
 /// Marker-looking text quoted as prose is visible content, not parser control syntax.
@@ -1499,9 +1557,17 @@ fn glm_unfinished_call(input: &str) -> anyhow::Result<Option<usize>> {
     prose.push_str(&pending);
     let markers = native_tool_call_start_tokens(GLM47_UNIFIED_FAMILY)
         .expect("registered GLM native grammar has start tokens");
+    // Without quote awareness the parser opened a call at a quoted marker too.
+    let quote_aware = quote_aware_parsing();
     Ok(markers
         .iter()
-        .filter_map(|marker| first_unquoted_marker_position_after(&prose, marker, pending_offset))
+        .filter_map(|marker| {
+            if quote_aware {
+                first_unquoted_marker_position_after(&prose, marker, pending_offset)
+            } else {
+                pending.find(marker).map(|at| pending_offset + at)
+            }
+        })
         .min()
         .map(|start| prefix.len() + start - pending_offset))
 }
@@ -4810,11 +4876,6 @@ pub(crate) mod tests {
     };
     use futures::FutureExt;
     use futures::stream;
-
-    /// Opt into the parser's quote-aware compatibility policy. The setting is cached
-    /// per process, so tests that use it run in an isolated child.
-    pub(crate) const QUOTE_AWARE_PARSING_COMPAT: &[(&str, &str)] =
-        &[("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "0")];
 
     struct PartialCommitParser {
         recovered: String,
@@ -11476,7 +11537,12 @@ pub(crate) mod tests {
         );
     }
 
-    async fn assert_quoted_literal_streams_as_text(family: &'static str, literal: &str) {
+    async fn assert_quoted_literal_streams_as(
+        family: &'static str,
+        literal: &str,
+        expected_text: &str,
+        expected_reasoning: &str,
+    ) {
         for split in literal
             .char_indices()
             .map(|(offset, _)| offset)
@@ -11508,11 +11574,8 @@ pub(crate) mod tests {
                 .iter()
                 .filter_map(|choice| choice.delta.reasoning_content.as_deref())
                 .collect::<String>();
-            assert_eq!(streamed, literal, "{family} split {split}");
-            assert!(
-                reasoning.is_empty(),
-                "{family} split {split}: {reasoning:?}"
-            );
+            assert_eq!(streamed, expected_text, "{family} split {split}");
+            assert_eq!(reasoning, expected_reasoning, "{family} split {split}");
             assert!(
                 choices
                     .iter()
@@ -11522,38 +11585,53 @@ pub(crate) mod tests {
         }
     }
 
-    // TODO: Cover literal native tool-call opener text separately from reasoning controls.
-    #[tokio::test]
-    async fn quoted_control_markers_stay_visible_in_batch_and_streaming() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::quoted_control_markers_stay_visible_in_batch_and_streaming"
-            ),
-            QUOTE_AWARE_PARSING_COMPAT,
-        ) {
-            return;
+    /// Quoted controls stay visible text only under quote-aware parsing. By default
+    /// they are controls: the quoted span becomes reasoning in batch and streaming alike.
+    fn expected_quoted_control_output(literal: &str, control: &str) -> (String, String) {
+        if quote_aware_parsing() {
+            (literal.to_string(), String::new())
+        } else {
+            (literal.replacen(control, "", 1), "private".to_string())
         }
+    }
+
+    #[test]
+    fn quote_aware_setting_matches_the_parser_default() {
+        // Mirrors `dynamo-parsers-v2`: unset or truthy disables quote awareness.
+        for (value, quote_aware) in [
+            (None, false),
+            (Some("1"), false),
+            (Some("TRUE"), false),
+            (Some("on"), false),
+            (Some("yes"), false),
+            (Some("0"), true),
+            (Some("false"), true),
+            (Some(""), true),
+        ] {
+            assert_eq!(
+                quote_aware_setting(value.map(std::ffi::OsStr::new)),
+                quote_aware,
+                "{value:?}"
+            );
+        }
+    }
+
+    // TODO: Cover a quoted native tool-call opener under each quote policy, separately
+    // from reasoning controls.
+    #[tokio::test]
+    async fn quoted_control_markers_follow_quote_policy_in_batch_and_streaming() {
         assert_quoted_control_markers(true, true).await;
     }
 
     #[tokio::test]
-    async fn quoted_control_markers_stay_visible_in_batch() {
+    async fn quoted_control_markers_follow_quote_policy_in_batch() {
         assert_quoted_control_markers(false, false).await;
     }
 
-    // TODO: Cover literal native tool-call opener text in native-channel batch responses.
+    // TODO: Cover a quoted native tool-call opener in native-channel batch responses
+    // under each quote policy.
     #[tokio::test]
-    async fn native_channel_quoted_control_markers_stay_visible_in_batch() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::native_channel_quoted_control_markers_stay_visible_in_batch"
-            ),
-            QUOTE_AWARE_PARSING_COMPAT,
-        ) {
-            return;
-        }
+    async fn native_channel_quoted_control_markers_follow_quote_policy_in_batch() {
         assert_quoted_control_markers(false, true).await;
     }
 
@@ -11577,26 +11655,25 @@ pub(crate) mod tests {
                 _ => reasoning_marker_pair(family).unwrap(),
             };
             for quote in ['"', '\'', '`'] {
-                let literal =
-                    format!("{quote}The literal {opener}private{closer}{quote} stays visible.");
+                let control = format!("{opener}private{closer}");
+                let literal = format!("{quote}The literal {control}{quote} stays visible.");
+                let (text, reasoning) = expected_quoted_control_output(&literal, &control);
                 let parsed =
                     parse_complete(family, &literal, &GuidedToolConstraint::None, &[]).unwrap();
-                assert_eq!(parsed.text, literal, "{family} quote {quote}");
-                assert!(
-                    parsed.reasoning.is_empty(),
-                    "{family} quote {quote}: {:?}",
-                    parsed.reasoning
-                );
+                assert_eq!(parsed.text, text, "{family} quote {quote}");
+                assert_eq!(parsed.reasoning, reasoning, "{family} quote {quote}");
+                assert!(parsed.tool_calls.is_empty(), "{family} quote {quote}");
 
                 if check_streaming {
-                    assert_quoted_literal_streams_as_text(family, &literal).await;
+                    assert_quoted_literal_streams_as(family, &literal, &text, &reasoning).await;
                 }
             }
         }
 
         for quote in ['\'', '`'] {
-            let literal =
-                format!("The literal {quote}<think>private</think>{quote} stays visible.");
+            let control = "<think>private</think>";
+            let literal = format!("The literal {quote}{control}{quote} stays visible.");
+            let (text, reasoning) = expected_quoted_control_output(&literal, control);
             let parsed = parse_complete(
                 QWEN3_UNIFIED_FAMILY,
                 &literal,
@@ -11604,37 +11681,45 @@ pub(crate) mod tests {
                 &[],
             )
             .unwrap();
-            assert_eq!(parsed.text, literal, "quote {quote}");
-            assert!(parsed.reasoning.is_empty(), "quote {quote}");
+            assert_eq!(parsed.text, text, "quote {quote}");
+            assert_eq!(parsed.reasoning, reasoning, "quote {quote}");
             if check_streaming {
-                assert_quoted_literal_streams_as_text(QWEN3_UNIFIED_FAMILY, &literal).await;
+                assert_quoted_literal_streams_as(QWEN3_UNIFIED_FAMILY, &literal, &text, &reasoning)
+                    .await;
             }
         }
     }
 
     #[test]
-    fn marker_looking_visible_text_stays_visible_in_batch() {
-        let literal = "The literal \"</think>\" closes reasoning.";
-        let parsed = parse_complete(
-            QWEN3_UNIFIED_FAMILY,
-            literal,
-            &GuidedToolConstraint::None,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(parsed.text, literal);
-        assert!(parsed.reasoning.is_empty());
-
-        let embedded = "The string \"a </think> token\" stays visible.";
-        let parsed = parse_complete(
-            QWEN3_UNIFIED_FAMILY,
-            embedded,
-            &GuidedToolConstraint::None,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(parsed.text, embedded);
-        assert!(parsed.reasoning.is_empty());
+    fn quoted_closer_follows_quote_policy_in_batch() {
+        // By default a quoted closer still closes a prompt-opened thought.
+        for (input, reasoning, text) in [
+            (
+                "The literal \"</think>\" closes reasoning.",
+                "The literal \"",
+                "\" closes reasoning.",
+            ),
+            (
+                "The string \"a </think> token\" stays visible.",
+                "The string \"a ",
+                " token\" stays visible.",
+            ),
+        ] {
+            let parsed = parse_complete(
+                QWEN3_UNIFIED_FAMILY,
+                input,
+                &GuidedToolConstraint::None,
+                &[],
+            )
+            .unwrap();
+            if quote_aware_parsing() {
+                assert_eq!(parsed.text, input);
+                assert!(parsed.reasoning.is_empty());
+            } else {
+                assert_eq!(parsed.reasoning, reasoning);
+                assert_eq!(parsed.text, text);
+            }
+        }
     }
 
     #[test]
@@ -13568,18 +13653,15 @@ pub(crate) mod tests {
 
     #[test]
     fn muse_prefilled_reasoning_does_not_treat_prose_as_a_header() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::muse_prefilled_reasoning_does_not_treat_prose_as_a_header"
-            ),
-            QUOTE_AWARE_PARSING_COMPAT,
-        ) {
-            return;
-        }
-        for reasoning in [
-            "map x to=y before answering",
-            "literal \"<|message|>\" in a thought",
+        // By default a quoted `<|message|>` is still the control token, not reasoning text.
+        let quoted_reasoning = if quote_aware_parsing() {
+            "literal \"<|message|>\" in a thought"
+        } else {
+            "literal \"\" in a thought"
+        };
+        for (reasoning, expected_reasoning) in [
+            ("map x to=y before answering", "map x to=y before answering"),
+            ("literal \"<|message|>\" in a thought", quoted_reasoning),
         ] {
             let input =
                 format!("{reasoning}<|eom|><|start|>assistant to=user<|message|>answer<|eot|>");
@@ -13590,7 +13672,7 @@ pub(crate) mod tests {
                 &[],
             )
             .unwrap();
-            assert_eq!(result.reasoning, reasoning);
+            assert_eq!(result.reasoning, expected_reasoning);
             assert_eq!(result.text, "answer");
         }
     }
@@ -15442,15 +15524,6 @@ pub(crate) mod tests {
 
     #[test]
     fn malformed_guided_zero_call_native_channels_recover_for_every_family() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::malformed_guided_zero_call_native_channels_recover_for_every_family"
-            ),
-            QUOTE_AWARE_PARSING_COMPAT,
-        ) {
-            return;
-        }
         for (family, raw) in [
             ("deepseek_v4", "<think>private</think>answer"),
             ("deepseek_v41", "<think>private</think>answer"),
@@ -15489,17 +15562,28 @@ pub(crate) mod tests {
                     !contains_native_envelope(&quoted, family),
                     "{family} quoted control"
                 );
-                assert!(
-                    parse_complete_with_policy(
-                        family,
-                        &quoted,
-                        &constraint,
-                        &weather_tools(),
-                        UnifiedRequestPolicy::default()
-                    )
-                    .is_err(),
-                    "{family} malformed JSON string must keep its error"
+                let quoted_result = parse_complete_with_policy(
+                    family,
+                    &quoted,
+                    &constraint,
+                    &weather_tools(),
+                    UnifiedRequestPolicy::default(),
                 );
+                if quote_aware_parsing() {
+                    assert!(
+                        quoted_result.is_err(),
+                        "{family} malformed JSON string must keep its error"
+                    );
+                } else {
+                    // By default the parser reads the quoted envelope as controls.
+                    let quoted_batch = quoted_result.unwrap();
+                    assert!(
+                        !quoted_batch.reasoning.is_empty(),
+                        "{family} {constraint:?}"
+                    );
+                    assert_eq!(quoted_batch.text, "\"answer\"", "{family} {constraint:?}");
+                    assert!(quoted_batch.tool_calls.is_empty());
+                }
             }
         }
     }
@@ -15766,6 +15850,15 @@ pub(crate) mod tests {
     fn review_glm_pending_markers_keep_prose_quotes_and_native_payload_ownership() {
         let complete = r#"<tool_call>write_file<arg_key>content</arg_key><arg_value>say "hi</arg_value></tool_call>"#;
         let incomplete = r#"<tool_call>write_file<arg_key>content</arg_key><arg_value>"unfinished"#;
+        // By default a quoted marker in prose after the last completed call opens the
+        // unfinished call itself.
+        let quoted_marker_start = |input: &str| {
+            let after = input.strip_prefix(complete).map_or(0, |_| complete.len());
+            input[after..]
+                .find("\"<tool_call>")
+                .map(|at| after + at + 1)
+                .filter(|_| !quote_aware_parsing())
+        };
         for input in [
             format!("{complete}{incomplete}"),
             format!("{complete} The literal \"<tool_call>\" stays visible. {incomplete}"),
@@ -15773,7 +15866,7 @@ pub(crate) mod tests {
                 .to_string(),
         ] {
             let expected_start = if input.starts_with(complete) {
-                input.rfind(incomplete).unwrap()
+                quoted_marker_start(&input).unwrap_or_else(|| input.rfind(incomplete).unwrap())
             } else {
                 0
             };
@@ -15802,7 +15895,10 @@ pub(crate) mod tests {
             r#"The literal "<tool_call>" stays visible."#.to_string(),
             format!("{complete} The literal \"<tool_call>\" stays visible."),
         ] {
-            assert_eq!(glm_unfinished_call(&input).unwrap(), None);
+            assert_eq!(
+                glm_unfinished_call(&input).unwrap(),
+                quoted_marker_start(&input)
+            );
         }
     }
 }
