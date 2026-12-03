@@ -1684,7 +1684,6 @@ def _resolve_mpc_config(
         )
     config.setdefault("cold_start_s", engine_delay)
     if topology == "disagg":
-        # The prefill pool's GPU cost and KV-transfer parameters.
         config.setdefault("prefill_gpus_per_worker", ttft_engine.num_gpus)
         if ttft_engine.runtime.kv_transfer_bandwidth_gbps is not None:
             config.setdefault(
