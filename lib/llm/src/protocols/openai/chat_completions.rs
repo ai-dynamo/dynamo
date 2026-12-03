@@ -494,6 +494,54 @@ pub(crate) fn scrub_synthetic_chunk_metadata(
     Some(())
 }
 
+/// Split a chunk with several choices into consecutive single-choice chunks for SSE.
+///
+/// Token-parsed projection keeps each parser event (reasoning, content, tool call) in its
+/// own choice so channel order survives, which can repeat a choice index within one chunk.
+/// OpenAI SDK clients expect at most one entry per index, so emit one chunk per choice in
+/// order, as SGLang's native server does. Per-chunk metadata is emitted once: the first part
+/// keeps metrics and annotations; the last keeps usage and nvext beside the finish reason.
+pub(crate) fn split_stream_choices(
+    mut response: Annotated<NvCreateChatCompletionStreamResponse>,
+) -> Vec<Annotated<NvCreateChatCompletionStreamResponse>> {
+    let splittable = response.error.is_none()
+        && response.event.is_none()
+        && response
+            .data
+            .as_ref()
+            .is_some_and(|data| data.inner.choices.len() > 1);
+    if !splittable {
+        return vec![response];
+    }
+    let data = response.data.as_mut().expect("checked above");
+    let choices = std::mem::take(&mut data.inner.choices);
+    let usage = data.inner.usage.take();
+    let nvext = data.nvext.take();
+    let mut tail = response.clone();
+    scrub_synthetic_chunk_metadata(&mut tail);
+
+    let mut parts: Vec<_> = choices
+        .into_iter()
+        .enumerate()
+        .map(|(position, choice)| {
+            let mut part = if position == 0 {
+                response.clone()
+            } else {
+                tail.clone()
+            };
+            part.data.as_mut().expect("data is kept").inner.choices = vec![choice];
+            part
+        })
+        .collect();
+    let last = parts
+        .last_mut()
+        .and_then(|part| part.data.as_mut())
+        .expect("at least two parts");
+    last.inner.usage = usage;
+    last.nvext = nvext;
+    parts
+}
+
 /// Synthetic terminal choices must not repeat accounting from the template's usage chunk.
 #[cfg(test)]
 pub(super) fn stream_choice_chunk_from_template(
