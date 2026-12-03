@@ -42,7 +42,9 @@ except ImportError:
     ImageLoader = None
 
 # Real VP9 clip. The probe names vp9, so this is a video, not a 415.
-_VALID_CLIP = Path(__file__).resolve().parents[4] / "lib/llm/tests/data/media/2p_10.mp4"
+_VALID_CLIP = (
+    Path(__file__).resolve().parents[4] / "lib/frontend/llm/tests/data/media/2p_10.mp4"
+)
 
 MSG_CONTAINS_ERROR = "This message contains an 400error."
 MSG_CONTAINS_STATUS_ERROR = "This message contains a 415 status error."
