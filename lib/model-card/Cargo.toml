@@ -31,7 +31,6 @@ dynamo-slot-tracker = { workspace = true }
 
 # published
 dynamo-parsers = { workspace = true }
-dynamo-parsers-v2 = { workspace = true }
 dynamo-renderer = { workspace = true }
 dynamo-tokenizers = { workspace = true }
 

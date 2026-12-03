@@ -3440,7 +3440,6 @@ dependencies = [
  "dynamo-lora",
  "dynamo-model-card-types",
  "dynamo-parsers",
- "dynamo-parsers-v2",
  "dynamo-renderer",
  "dynamo-router-protocol",
  "dynamo-runtime",
