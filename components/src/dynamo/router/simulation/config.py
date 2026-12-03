@@ -54,6 +54,10 @@ LoadModelTypeDomain: TypeAlias = Annotated[
     Annotated[LoadModelType, SCALAR] | Annotated[Choices[LoadModelType], CHOICES],
     CHOICE_FORM,
 ]
+PolicyConfigDomain: TypeAlias = Annotated[
+    Annotated[str, SCALAR] | Annotated[Choices[str | None], CHOICES],
+    CHOICE_FORM,
+]
 # Public numeric knob -> AISimulate default domain, in plan dimension order.
 ROUTER_KNOB_DEFAULTS: dict[str, tuple[float, ...]] = {
     "overlap_score_credit": OVERLAP_SCORE_CREDIT_DEFAULTS,
@@ -224,6 +228,12 @@ class RouterRecommendationConfig(BaseModel):
     overlap_score_credit: RouterKnobDomain | None = None
     prefill_load_scale: RouterKnobDomain | None = None
     temperature: RouterKnobDomain | None = None
+    # --no-router-kv-events: the router indexes its own routing decisions instead.
+    use_kv_events: StrictBool | None = None
+    conversation_affinity: ConversationAffinityConfig | None = None
+    # Router policy YAML, the file the live router takes as ``--router-policy-config``.
+    # A worker-selection policy it selects replaces the default cost function.
+    policy_config: PolicyConfigDomain | None = None
 
     @field_validator("ais_perf_model", mode="before")
     @classmethod
@@ -234,12 +244,13 @@ class RouterRecommendationConfig(BaseModel):
         "overlap_score_credit",
         "prefill_load_scale",
         "temperature",
+        "use_kv_events",
         mode="before",
     )
     @classmethod
     def _reject_explicit_null(cls, value: Any) -> Any:
         if value is None:
-            raise ValueError("Router numeric knobs do not accept null")
+            raise ValueError("Router knobs do not accept null")
         return value
 
     @model_validator(mode="before")
@@ -268,9 +279,12 @@ class RouterRecommendationConfig(BaseModel):
         )
         if policies == {"round_robin"}:
             conflicts = {
+                "conversation_affinity",
                 "overlap_score_credit",
+                "policy_config",
                 "prefill_load_scale",
                 "temperature",
+                "use_kv_events",
             }.intersection(self.model_fields_set)
             load_types = (
                 set(self.prefill_load_model.type.choices)
@@ -330,6 +344,17 @@ _ROUTER_LIVE_NAME_HINTS = {
 }
 
 
+# Startup-only recommendation fields that a live PATCH /router_policy cannot alter.
+_ROUTER_STARTUP_ONLY_IN_RETUNE: dict[str, str] = {
+    "ais_perf_model": "a running router keeps the perf model it started with",
+    "policy_config": "a running router keeps the policy config it started with",
+    "use_kv_events": "a running router keeps the KV-event mode it started with",
+    "conversation_affinity": (
+        "a running router keeps the conversation affinity it started with"
+    ),
+}
+
+
 class RouterRetuneConfig(RouterRecommendationConfig):
     """``retune.router``: the recommendation schema plus retune extension knobs.
 
@@ -362,11 +387,9 @@ class RouterRetuneConfig(RouterRecommendationConfig):
         for name, reason in ROUTER_NOT_RETUNABLE.items():
             if name in value:
                 raise ValueError(f"retune.router.{name} is not retunable: {reason}")
-        if "ais_perf_model" in value:
-            raise ValueError(
-                "retune.router.ais_perf_model is not supported: a running router "
-                "keeps the perf model it started with"
-            )
+        for name, reason in _ROUTER_STARTUP_ONLY_IN_RETUNE.items():
+            if name in value:
+                raise ValueError(f"retune.router.{name} is not supported: {reason}")
         policy = value.get("policy", "kv_router")
         if policy != "kv_router" and policy != {"choices": ["kv_router"]}:
             raise ValueError(
