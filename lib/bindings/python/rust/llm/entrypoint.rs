@@ -910,7 +910,8 @@ fn direct_engine_specs(
 ) -> Result<Vec<DirectEngineSpec>, dynamo_runtime::error::DynamoError> {
     urls.iter()
         .map(|url| {
-            let endpoint = dynamo_sidecar_common::GrpcEndpoint::parse(url, "--engine-url")?;
+            let endpoint =
+                dynamo_backend_common::transport::GrpcEndpoint::parse(url, "--engine-url")?;
             Ok(DirectEngineSpec {
                 url: endpoint.as_str().to_string(),
             })
