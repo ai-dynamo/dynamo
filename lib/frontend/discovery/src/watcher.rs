@@ -1310,11 +1310,22 @@ impl ControllerHost for ModelWatcher {
         card.runtime_config.normalize_structural_tag_compatibility();
         self.apply_tokenizer_overrides(&mut card);
         validate_card_shape(&card)?;
+        let worker_decision = self.systemone_enabled
+            && card
+                .runtime_config
+                .runtime_data
+                .contains_key(dynamo_model_card::decision::DECISION_WORKER_V1);
+        anyhow::ensure!(
+            !worker_decision || card.decision_profile().is_some(),
+            "invalid or unsupported canonical decision worker capability"
+        );
         let router_mode =
             role_routing::serving_set_routing(card.router_config.as_ref(), &self.router_config)
                 .router_mode;
         anyhow::ensure!(
-            card.model_input != ModelInput::Text || !router_mode.is_kv_routing(),
+            card.model_input != ModelInput::Text
+                || !router_mode.is_kv_routing()
+                || (worker_decision && card.model_type.is_empty()),
             "model '{}': KV routing is incompatible with text-input workers (e.g. vLLM \
              --use-vllm-tokenizer) because it requires frontend tokenization; enable frontend \
              tokenization or explicitly configure a non-KV router mode",
@@ -2070,28 +2081,6 @@ mod tests {
                 "measured_cache_reads":false,"prompt_format_version":1
             }),
         );
-        let DiscoveryEvent::Added(discovery) = discovered_card(
-            &fixture.spec.representative.mcid.namespace,
-            fixture.watcher.drt.discovery().instance_id(),
-            &card,
-        ) else {
-            unreachable!()
-        };
-        let desired = fixture
-            .watcher
-            .normalize(discovery, &NamespaceFilter::Global)
-            .unwrap()
-            .unwrap();
-        fixture.spec = GroupSpec {
-            key: desired.group_key.clone(),
-            mdc_checksum: desired.mdc_checksum.clone(),
-            fingerprint: desired.mdc_checksum.clone(),
-            generation: 1,
-            video_contract: desired.video_contract.clone(),
-            excludes_images: desired.excludes_images,
-            encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
-            representative: desired,
-        };
         fixture.watcher.set_systemone_enabled(true);
         let model_name = fixture.spec.representative.card.name().to_string();
         let canonical_request = canonical_worker_request(&model_name, "unrendered");
@@ -2104,6 +2093,28 @@ mod tests {
             RouterMode::DeviceAwareWeighted,
         ] {
             fixture.watcher.router_config.router_mode = mode;
+            let DiscoveryEvent::Added(discovery) = discovered_card(
+                &fixture.spec.representative.mcid.namespace,
+                fixture.watcher.drt.discovery().instance_id(),
+                &card,
+            ) else {
+                unreachable!()
+            };
+            let desired = fixture
+                .watcher
+                .normalize(discovery, &NamespaceFilter::Global)
+                .unwrap()
+                .unwrap();
+            fixture.spec = GroupSpec {
+                key: desired.group_key.clone(),
+                mdc_checksum: desired.mdc_checksum.clone(),
+                fingerprint: desired.mdc_checksum.clone(),
+                generation: 1,
+                video_contract: desired.video_contract.clone(),
+                excludes_images: desired.excludes_images,
+                encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
+                representative: desired,
+            };
             let cancellation = fixture.runtime.child_token();
             let prepared = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -2964,7 +2975,7 @@ mod tests {
         manager: Arc<ModelManager>,
         router_config: RouterConfig,
     ) -> (TestDiscoverySender, tokio::task::JoinHandle<()>) {
-        let watcher = Arc::new(ModelWatcher::new(
+        watch_test_watcher(ModelWatcher::new(
             drt,
             manager,
             router_config,
@@ -2973,7 +2984,13 @@ mod tests {
             None,
             None,
             Arc::new(Metrics::new()),
-        ));
+        ))
+    }
+
+    fn watch_test_watcher(
+        watcher: ModelWatcher,
+    ) -> (TestDiscoverySender, tokio::task::JoinHandle<()>) {
+        let watcher = Arc::new(watcher);
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let stream = futures::stream::unfold(
             (event_rx, None::<tokio::sync::oneshot::Sender<()>>),
@@ -3010,6 +3027,112 @@ mod tests {
         })
         .await
         .expect("model did not reach the expected serving state")
+    }
+
+    #[tokio::test]
+    async fn invalid_canonical_cards_cannot_reserve_or_join_a_cohort() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let worker_id = drt.discovery().instance_id();
+        let manager = Arc::new(ModelManager::new());
+        let mut watcher = ModelWatcher::new(
+            drt.clone(),
+            manager.clone(),
+            RouterConfig {
+                router_mode: RouterMode::RoundRobin,
+                ..Default::default()
+            },
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new()),
+        );
+        let mut malformed = ModelDeploymentCard::with_name_only("decisions-disabled");
+        malformed.model_input = ModelInput::Text;
+        malformed.model_type = ModelType::Chat;
+        malformed.worker_type = Some(WorkerType::Aggregated);
+        malformed
+            .runtime_config
+            .runtime_data
+            .insert(DECISION_WORKER_V1.into(), serde_json::json!({}));
+        let DiscoveryEvent::Added(instance) =
+            discovered_card("decisions-disabled", worker_id, &malformed)
+        else {
+            unreachable!()
+        };
+        assert!(
+            watcher
+                .normalize(instance, &NamespaceFilter::Global)
+                .unwrap()
+                .is_some(),
+            "disabled decisions must not change ordinary discovery"
+        );
+        watcher.set_systemone_enabled(true);
+        let (events, task) = watch_test_watcher(watcher);
+
+        for conflict in [false, true] {
+            for invalid_first in [false, true] {
+                let mut valid = ModelDeploymentCard::with_name_only(&format!(
+                    "canonical-admission-{conflict}-{invalid_first}"
+                ));
+                let namespace = valid.name().to_string();
+                let endpoint = drt
+                    .namespace(&namespace)
+                    .unwrap()
+                    .component("workers")
+                    .unwrap()
+                    .endpoint("generate");
+                endpoint.register_endpoint_instance().await.unwrap();
+                valid.model_input = ModelInput::Text;
+                valid.model_type = ModelType::Chat;
+                valid.worker_type = Some(WorkerType::Aggregated);
+                valid.runtime_config.max_num_seqs = Some(16);
+                valid.runtime_config.runtime_data.insert(
+                    DECISION_WORKER_V1.into(),
+                    serde_json::json!({
+                        "max_questions":8,"max_candidates":64,"question_types":["Predicate"],
+                        "measured_cache_reads":false,"prompt_format_version":1
+                    }),
+                );
+                let mut invalid = valid.clone();
+                if conflict {
+                    invalid
+                        .runtime_config
+                        .runtime_data
+                        .insert("sglang_systemone_serial_v1".into(), true.into());
+                    assert_eq!(valid.mdcsum(), invalid.mdcsum());
+                } else {
+                    invalid
+                        .runtime_config
+                        .runtime_data
+                        .insert(DECISION_WORKER_V1.into(), serde_json::json!({}));
+                }
+                let invalid_event = || discovered_card(&namespace, worker_id + 1, &invalid);
+                if invalid_first {
+                    apply_discovery_event(&events, invalid_event()).await;
+                }
+                apply_discovery_event(&events, discovered_card(&namespace, worker_id, &valid))
+                    .await;
+                wait_for_model(&manager, valid.name(), Model::is_ready_to_serve).await;
+                if !invalid_first {
+                    apply_discovery_event(&events, invalid_event()).await;
+                }
+                let selection = manager
+                    .get_systemone_execution_selection(valid.name(), |_| true)
+                    .unwrap();
+                assert_eq!(
+                    selection.admitted_ids.unwrap().borrow().as_slice(),
+                    &[worker_id],
+                    "invalid card entered the admitted cohort"
+                );
+            }
+        }
+        drop(events);
+        task.await.unwrap();
+        runtime.shutdown();
     }
 
     #[tokio::test]
@@ -4006,6 +4129,56 @@ request_classifier:
                         assert_eq!(desired.card.model_input, model_input);
                     }
                 }
+            }
+        }
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn canonical_decision_text_kv_requires_enabled_decision_only_profile() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let mut watcher = ModelWatcher::new(
+            drt,
+            Arc::new(ModelManager::new()),
+            RouterConfig {
+                router_mode: RouterMode::KV,
+                ..Default::default()
+            },
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new()),
+        );
+        for enabled in [false, true] {
+            watcher.set_systemone_enabled(enabled);
+            for model_type in [ModelType::empty(), ModelType::Chat] {
+                let mut card = ModelDeploymentCard::with_name_only("canonical-text-kv");
+                card.model_input = ModelInput::Text;
+                card.model_type = model_type;
+                card.worker_type = Some(WorkerType::Aggregated);
+                card.runtime_config.runtime_data.insert(
+                    DECISION_WORKER_V1.into(),
+                    serde_json::json!({
+                        "max_questions":8,"max_candidates":64,"question_types":["Predicate"],
+                        "measured_cache_reads":false,"prompt_format_version":1
+                    }),
+                );
+                let DiscoveryEvent::Added(instance) =
+                    discovered_card("canonical-text-kv", 1, &card)
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    watcher
+                        .normalize(instance, &NamespaceFilter::Global)
+                        .is_ok(),
+                    enabled && model_type.is_empty(),
+                    "enabled={enabled}, surfaces={model_type}"
+                );
             }
         }
         runtime.shutdown();

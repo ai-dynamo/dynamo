@@ -994,7 +994,7 @@ async def register_vllm_model(
     if native_generate_supported:
         logging.info("Published vLLM engine-native generate capability")
     if worker_decision_capabilities is not None:
-        if worker_type != WorkerType.Aggregated or any(needs or ()):
+        if worker_type != WorkerType.Aggregated or needs:
             raise ValueError(
                 "canonical decisions require an aggregated worker without peers"
             )

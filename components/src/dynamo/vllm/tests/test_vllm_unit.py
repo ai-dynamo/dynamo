@@ -3080,8 +3080,9 @@ def decision_worker_capabilities() -> DecisionWorkerCapabilities:
 @pytest.mark.parametrize(
     "model_input", [dynamo_llm.ModelInput.Tokens, dynamo_llm.ModelInput.Text]
 )
+@pytest.mark.parametrize("needs", [None, []])
 async def test_canonical_capability_registration_is_independent_of_model_input(
-    model_registration, model_input, decision_worker_capabilities
+    model_registration, model_input, needs, decision_worker_capabilities
 ):
     registration = model_registration
     await registration.module.register_vllm_model(
@@ -3092,6 +3093,7 @@ async def test_canonical_capability_registration_is_independent_of_model_input(
         Mock(),
         registration.vllm_config,
         worker_type=dynamo_llm.WorkerType.Aggregated,
+        needs=needs,
         worker_decision_capabilities=decision_worker_capabilities,
     )
     args, kwargs = registration.registrations[0]
@@ -3107,6 +3109,7 @@ async def test_canonical_capability_registration_is_independent_of_model_input(
     "worker_type, needs",
     [
         (dynamo_llm.WorkerType.Decode, []),
+        (dynamo_llm.WorkerType.Aggregated, [[]]),
         (dynamo_llm.WorkerType.Aggregated, [[dynamo_llm.WorkerType.Encode]]),
     ],
 )
