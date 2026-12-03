@@ -1321,6 +1321,7 @@ class VllmProcessor:
         # rejects completion_token_ids with n > 1, so one list is enough.
         completion_ids: list[int] = []
         prompt_ids_sent = False
+        effective_prompt_ids = vllm_preproc.prompt_token_ids
 
         def attach_usage(output: dict[str, Any], *, finished: bool) -> None:
             """Attach backend usage or local terminal counts to a response chunk."""
@@ -1392,6 +1393,12 @@ class VllmProcessor:
                     break
 
                 prompt_logprobs.update(engine_response)
+                if include_prompt_ids:
+                    backend_prompt_ids = (engine_response.get("engine_data") or {}).get(
+                        "prompt_token_ids"
+                    )
+                    if backend_prompt_ids is not None:
+                        effective_prompt_ids = backend_prompt_ids
                 # Keep sparse metadata even when a choice is suppressed locally.
                 if backend_usage := engine_response.get("completion_usage"):
                     update_usage_metadata(usage_metadata, backend_usage)
@@ -1556,7 +1563,7 @@ class VllmProcessor:
                     # the prompt IDs go on the first one only.
                     if include_prompt_ids and chunk_finished and not prompt_ids_sent:
                         dynamo_out.setdefault("nvext", {})["prompt_token_ids"] = list(
-                            vllm_preproc.prompt_token_ids
+                            effective_prompt_ids
                         )
                         prompt_ids_sent = True
                     prompt_logprobs.attach(dynamo_out)

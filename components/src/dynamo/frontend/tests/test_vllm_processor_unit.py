@@ -2695,6 +2695,8 @@ class TestRoutedEnginePath:
         prefix_tokens = tokenizer.encode("hello ST", add_special_tokens=False)
         op_tokens = tokenizer.encode("OP", add_special_tokens=False)
         items = [{"token_ids": [token], "index": 0} for token in prefix_tokens]
+        worker_prompt_ids = [1, 99, 99, 2]
+        items[0]["engine_data"] = {"prompt_token_ids": worker_prompt_ids}
         # The stop completes mid-chunk; the surplus 42 and the late chunk are
         # generated after the stop and must not be reported.
         items.append({"token_ids": [*op_tokens, 42], "index": 0})
@@ -2736,7 +2738,7 @@ class TestRoutedEnginePath:
         assert completion_ids == prefix_tokens + op_tokens
         assert [frame["nvext"].get("prompt_token_ids") for frame in data] == [None] * (
             len(data) - 1
-        ) + [[1]]
+        ) + [worker_prompt_ids]
         assert [frame["nvext"].get("prompt_logprobs") for frame in data] == [None] * (
             len(data) - 1
         ) + [prompt_payload if late_prompt_logprobs else None]
@@ -2812,9 +2814,16 @@ class TestRoutedEnginePath:
 
     @pytest.mark.asyncio
     # Multimodal preprocessing can expand the helper's raw [1] prompt.
-    @pytest.mark.parametrize("processed_prompt_ids", [[1], [1, 99, 99, 2]])
+    @pytest.mark.parametrize(
+        ("processed_prompt_ids", "worker_prompt_ids"),
+        [([1], None), ([1, 99, 99, 2], None), ([1], [1, 99, 99, 2]), ([1], [])],
+    )
     async def test_prompt_token_ids_sent_once_with_parallel_choices(
-        self, tokenizer, real_vllm_processor_module, processed_prompt_ids
+        self,
+        tokenizer,
+        real_vllm_processor_module,
+        processed_prompt_ids,
+        worker_prompt_ids,
     ):
         """Send processed prompt IDs once without adding completion IDs."""
         first = tokenizer.encode("first answer", add_special_tokens=False)
@@ -2823,6 +2832,8 @@ class TestRoutedEnginePath:
             {"token_ids": first, "index": 0, "finish_reason": "length"},
             {"token_ids": second, "index": 1, "finish_reason": "length"},
         ]
+        if worker_prompt_ids is not None:
+            items[0]["engine_data"] = {"prompt_token_ids": worker_prompt_ids}
 
         data = await self._run_requested_token_id_stream(
             real_vllm_processor_module,
@@ -2849,7 +2860,9 @@ class TestRoutedEnginePath:
             frame for frame in data if "prompt_token_ids" in frame.get("nvext", {})
         ]
         assert len(prompt_frames) == 1
-        assert prompt_frames[0]["nvext"]["prompt_token_ids"] == processed_prompt_ids
+        assert prompt_frames[0]["nvext"]["prompt_token_ids"] == (
+            worker_prompt_ids if worker_prompt_ids is not None else processed_prompt_ids
+        )
         assert prompt_frames[0]["choices"][0]["finish_reason"] == "length"
         assert all(
             "completion_token_ids" not in frame.get("nvext", {}) for frame in data
