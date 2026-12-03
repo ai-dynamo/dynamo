@@ -10,9 +10,11 @@ from pathlib import Path
 
 import pytest
 import yaml
-from build_leaderboards import make_report
-from import_results import import_campaign
+from build_leaderboards import make_report, validate_static_latency
+from import_results import import_campaign, static_entry
 from test_evidence import completed_record, static_record
+
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 ROOT = Path(__file__).parent
 GYM = ROOT.parents[1]
@@ -21,6 +23,35 @@ SPEC = importlib.util.spec_from_file_location(
 )
 prepare = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(prepare)
+
+
+def static_report(case, job_id):
+    """The report of a synthetic completed Static replay of `case`."""
+    saved = static_record(case)["result"]
+    return {
+        "match": {"name": job_id},
+        "summary": {"status": "ok", "succeeded_runs": 1, "failed_runs": 0},
+        "provenance": {"packages": saved["runtime"]["packages"]},
+        "results": [
+            {
+                "status": "ok",
+                "autoscaler_type": "static",
+                "metrics": saved["metrics"],
+                "raw_metrics": saved["raw_metrics"],
+                "execution": {
+                    "wall_time_s": saved["execution"]["wall_time_s"],
+                    "peak_rss_mb": saved["execution"]["peak_rss_gib"] * 1024,
+                },
+                "evaluation": {
+                    "trace": {"sha256": case["trace_sha256"]},
+                    "sla": {
+                        "ttft_ms": case["ttft_ms"],
+                        "itl_ms": case["itl_ms"],
+                    },
+                },
+            }
+        ],
+    }
 
 
 @pytest.fixture
@@ -49,31 +80,7 @@ def completed_campaign(tmp_path):
             config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest(),
         )
         if job["planner"] == "static":
-            saved = static_record(case)["result"]
-            report = {
-                "match": {"name": job["id"]},
-                "summary": {"status": "ok", "succeeded_runs": 1, "failed_runs": 0},
-                "provenance": {"packages": saved["runtime"]["packages"]},
-                "results": [
-                    {
-                        "status": "ok",
-                        "autoscaler_type": "static",
-                        "metrics": saved["metrics"],
-                        "raw_metrics": saved["raw_metrics"],
-                        "execution": {
-                            "wall_time_s": saved["execution"]["wall_time_s"],
-                            "peak_rss_mb": saved["execution"]["peak_rss_gib"] * 1024,
-                        },
-                        "evaluation": {
-                            "trace": {"sha256": case["trace_sha256"]},
-                            "sla": {
-                                "ttft_ms": case["ttft_ms"],
-                                "itl_ms": case["itl_ms"],
-                            },
-                        },
-                    }
-                ],
-            }
+            report = static_report(case, job["id"])
         else:
             # Synthetic complete campaign: reuse this case's verified workload/score
             # fields, then set the controller metadata exercised by the importer.
@@ -99,6 +106,19 @@ def completed_campaign(tmp_path):
         path = campaign / "results" / job["case_id"] / job["planner"] / "results.json"
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(report))
+        # The receipt of an archived session carries its resident-GPU audit.
+        budget = config["backend"]["gpu_budget"]
+        (path.parent / "COMPLETE.json").write_text(
+            json.dumps(
+                {
+                    "budget_audit": {
+                        "gpu_budget": budget,
+                        "peak_allocated_gpus": budget,
+                        "telemetry_samples": 1,
+                    }
+                }
+            )
+        )
     (campaign / "plan.json").write_text(json.dumps({"policy": policy, "jobs": jobs}))
     (campaign / "status.json").write_text(
         json.dumps({"jobs": {j["id"]: "completed" for j in jobs}})
@@ -140,6 +160,49 @@ def test_full_campaign_round_trip_keeps_scores_and_requires_new_diagnoses(
     with pytest.raises(ValueError, match="Diagnos"):
         make_report(inputs)
     assert str(campaign) not in (inputs / "results.json").read_text()
+    records = json.loads((inputs / "results.json").read_text())["records"]
+    static = json.loads((inputs / "static-latency.json").read_text())["records"]
+    for record in records + static:
+        audit = record["budget_audit"]
+        assert 0 < audit["peak_allocated_gpus"] <= audit["gpu_budget"]
+
+
+@pytest.mark.parametrize(
+    "change,error",
+    [("missing", "No GPU budget audit"), ("resident", "GPU budget audit failed")],
+)
+def test_a_result_without_a_passing_resident_gpu_audit_is_not_imported(
+    completed_campaign, change, error
+):
+    campaign, inputs = completed_campaign
+    before = {p.name: p.read_bytes() for p in inputs.glob("*.json")}
+    path = campaign / "results/D-LC-S01/keda/COMPLETE.json"
+    if change == "missing":
+        path.unlink()
+    else:
+        receipt = json.loads(path.read_text())
+        receipt["budget_audit"]["peak_allocated_gpus"] += 1
+        path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match=error + ".*D-LC-S01-keda"):
+        import_campaign(campaign, inputs)
+    assert {p.name: p.read_bytes() for p in inputs.glob("*.json")} == before
+
+
+@pytest.mark.parametrize("package", ["aisim", "aisimulate"])
+def test_a_static_replay_names_its_simulator_under_either_package_name(package):
+    case = json.loads((ROOT / "inputs/catalog.json").read_text())["cases"][0]
+    report = static_report(case, case["case_id"] + "-static")
+    report["provenance"]["packages"] = {package: "0.15.0.dev202611230000000114"}
+    record = {
+        "report": report,
+        "source_path": "results/static/results.json",
+        "source_sha256": "synthetic-static",
+        "source_bytes": 1,
+        "configuration": {"path": "synthetic.yaml", "sha256": "synthetic"},
+    }
+    entry = static_entry(record, case, static_record(case)["config"])
+    row = validate_static_latency(entry, case)
+    assert row["provenance"]["aisimulate_version"] == "0.15.0.dev202611230000000114"
 
 
 def test_bad_executed_static_trace_leaves_all_published_inputs_unchanged(

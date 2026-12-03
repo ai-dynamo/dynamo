@@ -5,6 +5,8 @@ import copy
 import pytest
 from publish_latest import validate_static_export
 
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
 
 def fixture():
     value = {

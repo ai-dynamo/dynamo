@@ -5,19 +5,74 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
+import os
+import shutil
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
+import yaml
 from build_leaderboards import (
+    RED_POLICY,
+    has_trace_inputs,
+    is_red,
+    latency_ratios,
     make_report,
     make_trace_view,
     validate_record,
     write_report,
 )
-from extract_timelines import import_timelines
+from extract_engines import CONFIGS
+from extract_timelines import import_timelines, save
 from import_results import experiment_setup, portable, static_entry
 
 ROOT = Path(__file__).parent
+
+
+def lock_path(inputs):
+    """The lock file of an inputs directory.
+
+    It is in the system's temporary directory, so `inputs` holds nothing but
+    inputs, and every spelling of the directory's path names the same file.
+    """
+    name = hashlib.sha256(str(Path(inputs).resolve()).encode()).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"planner-gym-publish-{name}.lock"
+
+
+@contextmanager
+def exclusive(inputs):
+    """Let one publisher on this machine work on `inputs` at a time.
+
+    A second publisher waits here and then merges into what the first one wrote.
+    """
+    descriptor = os.open(lock_path(inputs), os.O_RDONLY | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def planner_settings(configs=CONFIGS):
+    """Dynamo-planner's `planner_config` of each case, as the comparison policy names it."""
+    policy = yaml.safe_load((configs / "comparison.yaml").read_text())
+    name = policy.get("dynamo_planner_config")
+    if name is None:
+        return {}
+    return json.loads((configs / name).read_text())["cases"]
+
+
+def unapplied_settings(record, settings):
+    """The per-case settings a Dynamo-planner run did not use: {key: (configured, recorded)}."""
+    ran = record["report"]["results"][0]["runtime"].get("planner_config", {})
+    return {
+        key: (value, ran.get(key))
+        for key, value in settings.items()
+        if ran.get(key) != value
+    }
 
 
 def validate_static_export(value, case, resources):
@@ -42,12 +97,45 @@ def validate_static_export(value, case, resources):
 
 
 def write(path, value):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
-    temporary.replace(path)
+    save(path, json.dumps(value, indent=2, allow_nan=False) + "\n")
 
 
-def refresh(inputs, exports, *, diagnostics=()):
+def refresh(inputs, exports, *, diagnostics=(), settings=None):
+    """Merge exported results into `inputs`; return the report of the new snapshot.
+
+    One publisher at a time merges into `inputs`, and a rejected export leaves
+    the previous snapshot as it was. `settings` is Dynamo-planner's
+    `planner_config` of each case and defaults to the one the comparison policy
+    names. A Dynamo-planner export that did not run with it is rejected: the
+    leaderboard ranks the per-case runs.
+    """
+    with exclusive(inputs):
+        return staged_merge(inputs, exports, diagnostics, settings)
+
+
+def staged_merge(inputs, exports, diagnostics=(), settings=None):
+    """Merge in a copy of `inputs` and replace the live files only when it builds.
+
+    Results, diagnoses and the trace view are validated in the copy. The caller
+    holds `exclusive(inputs)`.
+    """
+    if settings is None:
+        settings = planner_settings()
+    with tempfile.TemporaryDirectory(
+        prefix=".refresh-", dir=inputs.parent
+    ) as temporary:
+        stage = Path(temporary) / "inputs"
+        shutil.copytree(inputs, stage)
+        report = merge_exports(stage, exports, diagnostics, settings)
+        for path in sorted(p for p in stage.iterdir() if p.is_file()):
+            target = inputs / path.name
+            if not target.exists() or path.read_bytes() != target.read_bytes():
+                os.replace(path, target)
+    return report
+
+
+def merge_exports(inputs, exports, diagnostics, settings):
+    """Write the exports into `inputs`; build its report, diagnoses and trace view."""
     jobs = {j["id"]: j for j in json.loads((inputs / "plan.json").read_text())["jobs"]}
     cases = {
         c["case_id"]: c
@@ -102,6 +190,15 @@ def refresh(inputs, exports, *, diagnostics=()):
                 != "completed"
             ):
                 raise ValueError("Result validation failed: " + job_id)
+            if job["planner"] == "planner" and settings:
+                if job["case_id"] not in settings:
+                    raise ValueError("No per-case planner configuration: " + job_id)
+                unapplied = unapplied_settings(value, settings[job["case_id"]])
+                if unapplied:
+                    raise ValueError(
+                        f"{job_id} did not run with its per-case planner "
+                        f"configuration: {sorted(unapplied)}"
+                    )
             updates[job_id] = value
     setups = json.loads((inputs / "experiment-setup.json").read_text())["rows"]
     for key, record in updates.items():
@@ -137,7 +234,28 @@ def refresh(inputs, exports, *, diagnostics=()):
     write(inputs / "experiment-setup.json", {"rows": setups})
     report = make_report(inputs, include_diagnostics=False)
     refresh_diagnostics(inputs, report, diagnostics)
-    return make_report(inputs)
+    report = make_report(inputs)
+    current_trace_view(inputs, report)
+    return report
+
+
+def current_trace_view(inputs, report):
+    """The trace view of `report`, or None without the inputs of the Traces tab.
+
+    A replaced result no longer has a time series: its series is dropped first.
+    """
+    if not has_trace_inputs(inputs, report):
+        return None
+    if (inputs / "timelines.json").exists():
+        import_timelines(None, inputs)
+    return make_trace_view(inputs, report)
+
+
+def reported(name, ratio):
+    """A mean latency against its objective, or that the run did not report it."""
+    if ratio is None:
+        return f"{name} was not reported"
+    return f"{name} was {ratio:.2f}× its SLO"
 
 
 def counted(number, noun):
@@ -202,9 +320,7 @@ def refresh_diagnostics(inputs, report, directories=()):
                 if row["status"] != "completed":
                     continue
                 metrics = row["metrics"]
-                ttft = metrics["mean_ttft_ms"] / case["ttft_ms"]
-                itl = metrics["mean_itl_ms"] / case["itl_ms"]
-                if metrics["good_rate"] >= 0.2 and max(ttft, itl) < 5:
+                if not is_red(metrics, case):
                     continue
                 key = case["case_id"] + "-" + planner
                 if key in supplied:
@@ -243,6 +359,7 @@ def refresh_diagnostics(inputs, report, directories=()):
                         old_evidence[key],
                     )
                     continue
+                ratios = latency_ratios(metrics, case)
                 evidence[key] = {
                     "source_path": row["source_path"],
                     "source_sha256": row["source_sha256"],
@@ -257,16 +374,10 @@ def refresh_diagnostics(inputs, report, directories=()):
                     "trace_sha256": case["trace_sha256"],
                     "basis": "summary_inference",
                     "evidence_key": key,
-                    "summary": f"{metrics['good_rate']:.1%} of requests met both objectives. Mean TTFT was {ttft:.2f}× its SLO; mean ITL was {itl:.2f}× its SLO.",
+                    "summary": f"{metrics['good_rate']:.1%} of requests met both objectives. {reported('Mean TTFT', ratios['mean_ttft_ms'])}; {reported('mean ITL', ratios['mean_itl_ms'])}.",
                     "note": "These measured summaries identify the SLO violation. They do not establish a queueing or scaling root cause without timeline analysis.",
                 }
-    write(
-        inputs / "red-diagnoses.json",
-        {
-            "policy": {"mean_severe_ratio": 5, "good_rate_severe_below": 0.2},
-            "rows": diagnoses,
-        },
-    )
+    write(inputs / "red-diagnoses.json", {"policy": RED_POLICY, "rows": diagnoses})
     write(inputs / "diagnostic-evidence.json", {"runs": evidence})
 
 
@@ -275,12 +386,7 @@ def publish(report, output, inputs=None):
 
     Returns the trace view the pages were written with.
     """
-    trace_view = None
-    if inputs is not None and (inputs / "arrivals.json").exists():
-        if (inputs / "timelines.json").exists():
-            # A replaced result no longer has a time series.
-            import_timelines(None, inputs)
-        trace_view = make_trace_view(inputs, report)
+    trace_view = current_trace_view(inputs, report) if inputs is not None else None
     write_report(report, output, trace_view=trace_view)
     return trace_view
 
@@ -292,14 +398,12 @@ def main():
     parser.add_argument("--mirror", type=Path)
     parser.add_argument("--diagnostics", type=Path, nargs="*", default=[])
     args = parser.parse_args()
-    report = refresh(
-        args.inputs,
-        args.exports,
-        diagnostics=args.diagnostics,
-    )
-    publish(report, ROOT, args.inputs)
-    if args.mirror:
-        publish(report, args.mirror, args.inputs)
+    # The pages are written under the same lock, so they show what was merged.
+    with exclusive(args.inputs):
+        report = staged_merge(args.inputs, args.exports, args.diagnostics)
+        publish(report, ROOT, args.inputs)
+        if args.mirror:
+            publish(report, args.mirror, args.inputs)
     print(json.dumps(report["evidence_counts"]))
 
 

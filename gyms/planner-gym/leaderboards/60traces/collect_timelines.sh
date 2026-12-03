@@ -20,17 +20,25 @@ shift 2
 remote="${TIMELINE_REMOTE_DIR:-timeline-extract}"
 for value in "$python" "$remote" "$@"; do
     [[ "$value" =~ ^[a-zA-Z0-9_./~-]+$ ]] || { echo "Remote paths must contain no shell metacharacters: $value" >&2; exit 2; }
+    # The remote commands would read a leading hyphen as an option.
+    [[ "$value" != -* ]] || { echo "Remote paths must not start with a hyphen; write ./$value or an absolute path" >&2; exit 2; }
 done
 local_python="${TIMELINE_PYTHON:-python3}"
 ssh_options=(-o ConnectTimeout=20 -o ServerAliveInterval=30)
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+# The remote directory is shared by every collection of this account, so each
+# one reduces a manifest under a name of its own and removes it afterwards.
+manifest="timeline-manifest.$(basename "$work").json"
 
-"$local_python" "$here/extract_timelines.py" manifest --output "$work/timeline-manifest.json"
+"$local_python" "$here/extract_timelines.py" manifest --output "$work/$manifest"
 ssh "${ssh_options[@]}" "$host" "mkdir -p $remote"
-rsync -tz "$here/extract_timelines.py" "$work/timeline-manifest.json" "$host:$remote/"
+rsync -tz "$here/extract_timelines.py" "$work/$manifest" "$host:$remote/"
 # Reduced runs stay on the remote side, so repeating this skips them.
-ssh "${ssh_options[@]}" "$host" "cd $remote && $python extract_timelines.py reduce --manifest timeline-manifest.json --search $* --output timelines"
+status=0
+ssh "${ssh_options[@]}" "$host" "cd $remote && $python extract_timelines.py reduce --manifest $manifest --search $* --output timelines" || status=$?
+ssh "${ssh_options[@]}" "$host" "rm -f $remote/$manifest"
+[[ $status -eq 0 ]] || exit "$status"
 rsync -rtz "$host:$remote/timelines/" "$work/timelines/"
 "$local_python" "$here/extract_timelines.py" import "$work/timelines"
 "$local_python" "$here/build_leaderboards.py"

@@ -9,6 +9,8 @@ import yaml
 from build_leaderboards import load_static_latency
 from import_results import experiment_setup
 
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
 ROOT = Path(__file__).parent
 GYM = ROOT.parents[1]
 

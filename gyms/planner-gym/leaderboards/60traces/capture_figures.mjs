@@ -10,7 +10,8 @@
 //
 // Each figure is one region of one page. Numbered marks are drawn on the page before the capture;
 // the README explains every number. Run it again after publishing results, so the figures show
-// the saved numbers.
+// the saved numbers. The figures are written together, once every one of them is captured: a run
+// that stops leaves the saved figures as they were.
 import assert from 'node:assert/strict';
 import {mkdir, writeFile} from 'node:fs/promises';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -48,7 +49,8 @@ const figures=[
   {on:`#latency-agg td[data-case="${trace}"][data-planner="mpc"] .latency-health`,x:0,dx:-22},
   {on:`#latency-agg td[data-case="${trace}"][data-planner="mpc"] [data-metric="itl"] .latency-label`,x:1,dx:15},
   {on:`#latency-agg td[data-case="${trace}"][data-planner="keda"] .diagnose-button`,x:1,dx:16}]},
- {name:'diagnosis',page:'latency.html',prepare:`document.querySelector('[data-diagnose-case="${trace}"][data-diagnose-planner="keda"]').click()`,
+ {name:'diagnosis',page:'latency.html',
+  prepare:`(()=>{const control=document.querySelector('[data-diagnose-case="${trace}"][data-diagnose-planner="keda"]');if(!control)throw new Error('No diagnosis control for KEDA on ${trace}: the diagnosis figure needs a red result with a saved diagnosis');control.click();})()`,
   from:'#case-dialog',to:'#case-dialog',frame:'#case-dialog',marks:[]},
  {name:'datasets',page:'datasets.html',
   prepare:`(()=>{const box=document.getElementById('dataset-search');box.value='${search}';box.dispatchEvent(new Event('input',{bubbles:true}));})()`,
@@ -90,21 +92,34 @@ const place=({from,to,frame,marks})=>{
 
 const target=await (await fetch(endpoint+'/json/new?about:blank',{method:'PUT'})).json();
 const socket=new WebSocket(target.webSocketDebuggerUrl);
-await new Promise(resolve=>socket.addEventListener('open',resolve,{once:true}));
 let nextId=0;
 const pending=new Map(),exceptions=[];
+// A socket that fails or closes answers nothing more: every call still waiting fails with it.
+const lost=()=>{for(const {reject,timer} of pending.values()){clearTimeout(timer);reject(new Error('Chrome closed the DevTools connection'));}pending.clear();};
+socket.addEventListener('close',lost);socket.addEventListener('error',lost);
+await new Promise((resolve,reject)=>{
+ const timer=setTimeout(()=>reject(new Error('Chrome did not open the DevTools connection')),15000);
+ socket.addEventListener('open',()=>{clearTimeout(timer);resolve();},{once:true});
+ socket.addEventListener('error',()=>{clearTimeout(timer);reject(new Error('Chrome refused the DevTools connection'));},{once:true});
+});
 socket.addEventListener('message',event=>{
  const value=JSON.parse(event.data);
  if(value.method==='Runtime.exceptionThrown')exceptions.push(value.params.exceptionDetails);
  if(value.id&&pending.has(value.id)){
-  const {resolve,reject}=pending.get(value.id);pending.delete(value.id);
+  const {resolve,reject,timer}=pending.get(value.id);pending.delete(value.id);clearTimeout(timer);
   value.error?reject(new Error(JSON.stringify(value.error))):resolve(value.result);
  }
 });
-const call=(method,params={})=>new Promise((resolve,reject)=>{const id=++nextId;pending.set(id,{resolve,reject});socket.send(JSON.stringify({id,method,params}));});
+function call(method,params={}){
+ return new Promise((resolve,reject)=>{
+  if(socket.readyState!==WebSocket.OPEN){reject(new Error('Chrome closed the DevTools connection: '+method));return;}
+  const id=++nextId,timer=setTimeout(()=>{pending.delete(id);reject(new Error('CDP timeout: '+method));},30000);
+  pending.set(id,{resolve,reject,timer});socket.send(JSON.stringify({id,method,params}));
+ });
+}
 async function evaluate(expression){
  const value=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
- assert(!value.exceptionDetails,JSON.stringify(value.exceptionDetails));return value.result.value;
+ assert(!value.exceptionDetails,value.exceptionDetails?.exception?.description||JSON.stringify(value.exceptionDetails));return value.result.value;
 }
 const settle=()=>evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,150))))`);
 // The pages are as wide as the window, so this width sets the layout of every figure. Twice the pixels of the
@@ -113,7 +128,7 @@ const view=height=>call('Emulation.setDeviceMetricsOverride',{width:1280,height,
 await call('Runtime.enable');await call('Page.enable');
 // No scrollbar takes width from the page: every figure is laid out 1,280 px wide.
 await call('Emulation.setScrollbarsHidden',{hidden:true});
-await mkdir(out,{recursive:true});
+const shots=[];
 try{
  for(const figure of figures){
   await view(900);
@@ -132,8 +147,12 @@ try{
   const clip=await evaluate(`(${place})(${JSON.stringify(figure)})`);
   await settle();
   const shot=await call('Page.captureScreenshot',{format:'png',clip});
-  await writeFile(path.join(out,figure.name+'.png'),Buffer.from(shot.data,'base64'));
-  console.log(`${figure.name}.png ${Math.round(clip.width)} x ${Math.round(clip.height)}`);
+  shots.push({name:figure.name+'.png',data:Buffer.from(shot.data,'base64'),clip});
  }
  assert.equal(exceptions.length,0,JSON.stringify(exceptions));
+ await mkdir(out,{recursive:true});
+ for(const {name,data,clip} of shots){
+  await writeFile(path.join(out,name),data);
+  console.log(`${name} ${Math.round(clip.width)} x ${Math.round(clip.height)}`);
+ }
 }finally{await call('Page.close').catch(()=>{});socket.close();}

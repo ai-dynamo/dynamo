@@ -10,10 +10,64 @@ from pathlib import Path
 
 import yaml
 from compact_results import compact
+from extract_timelines import save
 
 GYM = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(GYM / "scripts"))
 from audit_gpu_usage import audit_budget  # noqa: E402
+
+
+def resident_audit(receipt, session, budget, job_id):
+    """The audit of the GPUs one completed run held, checked against `budget`.
+
+    A session that is still on disk is audited here; an archived one carries
+    the receipt of its audit.
+    """
+    if receipt is not None:
+        audit = receipt.get("budget_audit")
+    elif session is not None and session.is_dir():
+        audit = audit_budget(session, budget)
+    else:
+        raise ValueError(
+            "No GPU budget audit: neither a completion receipt nor the session of "
+            + job_id
+        )
+    if audit is None or not (
+        audit["gpu_budget"] == budget
+        and audit["peak_allocated_gpus"] <= budget
+        and audit["telemetry_samples"] > 0
+    ):
+        raise ValueError("GPU budget audit failed: " + job_id)
+    return audit
+
+
+def is_current(destination, path, config_path, receipt):
+    """Whether a saved export is of the run that is on disk now.
+
+    A rerun writes its result after the earlier export, with a configuration,
+    size or receipt of its own. Any such difference exports the run again.
+    """
+    if not destination.exists():
+        return False
+    if not path.exists():
+        # The run is no longer on disk; its export is what remains of it.
+        return True
+    try:
+        saved = json.loads(destination.read_text())
+    except ValueError:
+        return False
+    return (
+        isinstance(saved, dict)
+        and saved.get("configuration", {}).get("sha256")
+        == hashlib.sha256(config_path.read_bytes()).hexdigest()
+        and saved.get("source_bytes") == path.stat().st_size
+        and destination.stat().st_mtime_ns >= path.stat().st_mtime_ns
+        and (
+            receipt is None
+            or "results_sha256" not in receipt
+            or saved.get("source_sha256") == receipt["results_sha256"]
+        )
+    )
 
 
 def export(campaign, output, knowline=False):
@@ -48,30 +102,21 @@ def export(campaign, output, knowline=False):
             path = directory / "results.json"
             config_path = campaign / job["config"]
         destination = output / (job_id + ".json")
-        if destination.exists():
+        if is_current(destination, path, config_path, receipt):
             count += 1
             continue
         config_bytes = config_path.read_bytes()
+        config_sha256 = hashlib.sha256(config_bytes).hexdigest()
         config = yaml.safe_load(config_bytes)
         budget = config["backend"]["gpu_budget"]
         if not knowline:
-            if hashlib.sha256(config_bytes).hexdigest() != job["config_sha256"]:
+            if config_sha256 != job["config_sha256"]:
                 raise ValueError("Configuration changed: " + job_id)
             if budget != job["resources"]["gpu_budget"]:
                 raise ValueError("Configured GPU budget differs from plan: " + job_id)
-        # A session that is still on disk is audited here; an archived one
-        # carries the receipt of its audit.
-        if receipt is None:
-            receipt = {
-                "budget_audit": audit_budget(campaign / job["session"], budget),
-            }
-        audit = receipt["budget_audit"]
-        if not (
-            audit["gpu_budget"] == budget
-            and audit["peak_allocated_gpus"] <= budget
-            and audit["telemetry_samples"] > 0
-        ):
-            raise ValueError("GPU budget audit failed: " + job_id)
+        audit = resident_audit(
+            receipt, None if knowline else campaign / job["session"], budget, job_id
+        )
         report, fingerprint = compact(path)
         (row,) = report["results"]
         if row["status"] != "ok" or row["runtime"]["gpu_budget"] != budget:
@@ -83,6 +128,7 @@ def export(campaign, output, knowline=False):
             raise ValueError("Result has requests that did not complete: " + job_id)
         if (
             not knowline
+            and receipt is not None
             and "results_sha256" in receipt
             and fingerprint != receipt["results_sha256"]
         ):
@@ -103,7 +149,7 @@ def export(campaign, output, knowline=False):
             "report": report,
             "configuration": {
                 "path": f"configs/{job_id}.yaml",
-                "sha256": hashlib.sha256(config_bytes).hexdigest(),
+                "sha256": config_sha256,
             },
             "config": config,
             "budget_audit": audit,
@@ -117,9 +163,7 @@ def export(campaign, output, knowline=False):
                 },
                 decision_summary=receipt["decision_summary"],
             )
-        temporary = destination.with_suffix(".tmp")
-        temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
-        temporary.replace(destination)
+        save(destination, json.dumps(value, indent=2, allow_nan=False) + "\n")
         count += 1
     print(
         json.dumps({"exported": count, "total": len(jobs), "directory": str(output)}),

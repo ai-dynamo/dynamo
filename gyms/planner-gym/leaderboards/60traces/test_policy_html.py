@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
 
 def test_a_planner_without_a_color_of_its_own_is_still_drawn():
     node = shutil.which("node")

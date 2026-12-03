@@ -5,31 +5,55 @@
 import json
 from pathlib import Path
 
-import yaml
+import pytest
+from publish_latest import planner_settings, unapplied_settings
+
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 ROOT = Path(__file__).parent
-CONFIGS = ROOT.parents[1] / "configs/60traces"
+
+
+def unapplied(records, wanted):
+    """Per case, the settings a completed Dynamo-planner record did not run with.
+
+    Every case of `wanted` has exactly one Dynamo-planner record. A pending one
+    has no run to compare; the completed ones are compared all the same.
+    """
+    planner = [r for r in records if r["plan_job"]["planner"] == "planner"]
+    assert sorted(r["plan_job"]["case_id"] for r in planner) == sorted(wanted)
+    different = {
+        record["plan_job"]["case_id"]: unapplied_settings(
+            record, wanted[record["plan_job"]["case_id"]]
+        )
+        for record in planner
+        if record["saved_status"] == "completed"
+    }
+    return {case: keys for case, keys in different.items() if keys}
 
 
 def test_saved_dynamo_results_use_the_per_case_planner_config():
-    policy = yaml.safe_load((CONFIGS / "comparison.yaml").read_text())
-    wanted = json.loads((CONFIGS / policy["dynamo_planner_config"]).read_text())
+    wanted = planner_settings()
+    assert len(wanted) == 60
     records = json.loads((ROOT / "inputs/results.json").read_text())["records"]
-    ran = {
-        record["plan_job"]["case_id"]: record["report"]["results"][0]["runtime"][
-            "planner_config"
-        ]
-        for record in records
-        if record["plan_job"]["planner"] == "planner"
+    assert unapplied(records, wanted) == {}
+
+
+def test_a_pending_replacement_does_not_hide_a_completed_mismatch():
+    def record(case, **fields):
+        return {"plan_job": {"case_id": case, "planner": "planner"}, **fields}
+
+    def completed(case, planner_config):
+        report = {"results": [{"runtime": {"planner_config": planner_config}}]}
+        return record(case, saved_status="completed", report=report)
+
+    wanted = {"first": {"cooldown": 300}, "second": {"cooldown": 60}}
+    pending = record("first", saved_status="pending")
+    other = {"plan_job": {"case_id": "first", "planner": "keda"}}
+    assert (
+        unapplied([pending, completed("second", {"cooldown": 60}), other], wanted) == {}
+    )
+    assert unapplied([pending, completed("second", {"cooldown": 90})], wanted) == {
+        "second": {"cooldown": (60, 90)}
     }
-    assert sorted(ran) == sorted(wanted["cases"])
-    # (configured, recorded) of every key a saved run did not use as configured.
-    different = {
-        case: {
-            key: (value, ran[case].get(key))
-            for key, value in config.items()
-            if ran[case].get(key) != value
-        }
-        for case, config in wanted["cases"].items()
-    }
-    assert {case: keys for case, keys in different.items() if keys} == {}
+    with pytest.raises(AssertionError):
+        unapplied([pending], wanted)

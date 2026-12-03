@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import secrets
 import sys
 import tarfile
 import tempfile
@@ -77,11 +78,21 @@ def digest(path):
 
 
 def save(path, value):
+    """Replace `path` with the text `value`; a failed write leaves `path` as it was.
+
+    Every call writes a temporary file of its own beside `path`, so concurrent
+    writers of one path never share one. It is created like any other output
+    file, not through `tempfile`, whose files only their owner can read.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(value)
-    temporary.replace(path)
+    temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        with temporary.open("x") as stream:
+            stream.write(value)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 # --- arrivals -----------------------------------------------------------------

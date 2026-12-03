@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 from build_leaderboards import DATASET_PAGE, PAGES, PLANNER_NOTES, PLANNERS, TRACE_PAGE
 
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
 ROOT = Path(__file__).parent
 NOTE = PLANNER_NOTES["planner"]
 

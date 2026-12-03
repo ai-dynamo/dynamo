@@ -4305,7 +4305,7 @@
   "resource_policy": {
     "gpu_budget_extra_workers": 3
   },
-  "generated_at": "2026-12-03T04:47:23.341389+00:00",
+  "generated_at": "2026-12-03T17:54:54.037666+00:00",
   "counts": {
     "completed": 360
   },
@@ -60538,7 +60538,7 @@
   "methodology": [
     "Within each trace, higher goodput per average simulated GPU ranks first. The leaderboard averages these ranks; lower is better.",
     "Every shared case has equal weight. Exact ties receive average ranks and share win credit. Raw scores are available per case.",
-    "Only traces completed and validated for every compared controller enter a ranking. Failure and missing metrics stay null, never zero.",
+    "Only traces completed and validated for every compared controller enter a ranking. A failed or invalid result stops the report build; a metric that was not measured stays empty, never zero.",
     "Every case allows up to the original Static GPU allocation plus 3 \u00d7 the largest per-worker GPU cost. All planners start with that original fleet; Static holds it fixed. The per-case setup lists the exact worker bounds. Active, starting and draining workers share the GPU ceiling.",
     "The main comparison covers Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive on 60 traces. Pending results have no score and do not enter ranks.",
     "Dynamo-planner runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so its ranks are in-sample. The other planners run one configuration on all 60 traces.",
@@ -60548,7 +60548,7 @@
     "Every Static replay is checked against the trace fingerprint, full request count, SLOs, measurement window and fixed GPU allocation. The same saved result supplies all Static metrics.",
     "Autoscaling scores preserve the planned trace fingerprint, request count, arrival window, SLOs, worker limits and scorecard contract. Static holds the original 2- or 16-worker starting deployment fixed.",
     "These are saved CPU simulations, not physical GPU-serving measurements. GPU hours are simulated; execution wall time and RAM are diagnostics, not ranking inputs.",
-    "The saved results were run on AISimulate 0.13.0-dev.202610240000000082. The simulator release that Dynamo pins now scores the same replays differently, so a new replay does not repeat a saved score; docs/reproducibility.md has the details."
+    "The saved results were run on AISimulate 0.13.0.dev202610240000000082. The simulator release that Dynamo pins now scores the same replays differently, so a new replay does not repeat a saved score; docs/reproducibility.md has the details."
   ],
   "issues": [],
   "diagnostics": {

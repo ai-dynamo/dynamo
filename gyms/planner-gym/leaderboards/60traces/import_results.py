@@ -16,10 +16,12 @@ from autoscaling_arena.worker_limits import WorkerLimits
 from build_leaderboards import (
     KNOWLINE_MODEL,
     KNOWLINE_REVISION,
+    simulator_version,
     validate_record,
     validate_static_latency,
 )
 from compact_results import compact
+from export_completed import resident_audit
 
 ROOT = Path(__file__).parent
 
@@ -109,7 +111,7 @@ def static_entry(record, case, config):
         "runtime": {"packages": versions.get("packages", {})},
         "request_capture": {"records": raw["attempted_requests"]},
     }
-    if "aisimulate" not in result["runtime"]["packages"]:
+    if simulator_version(result["runtime"]["packages"]) is None:
         result["runtime"]["packages"]["aisimulate"] = versions["aisimulate_version"]
     replay = saved.get("runtime", {}).get("replay", {})
     if replay.get("telemetry_sha256"):
@@ -217,6 +219,8 @@ def import_campaign(campaign, inputs, knowline_campaign=None):
             state = json.loads((directory / "state.json").read_text())
             if state["state"] != "completed":
                 raise ValueError("Incomplete KnowLine case: " + job["case_id"])
+            # A completed KnowLine case carries the audit of its last attempt.
+            receipt, session = state, None
             attempt = Path(state["result"]).parent.name
             path = directory / attempt / "results.json"
             config_path = directory / attempt / "config.yaml"
@@ -231,9 +235,13 @@ def import_campaign(campaign, inputs, knowline_campaign=None):
             config_sha256 = hashlib.sha256(config_bytes).hexdigest()
             if config_sha256 != job["config_sha256"]:
                 raise ValueError("Configuration changed: " + job["id"])
-            path = (
-                campaign / "results" / job["case_id"] / job["planner"] / "results.json"
+            directory = campaign / "results" / job["case_id"] / job["planner"]
+            path = directory / "results.json"
+            receipt_path = directory / "COMPLETE.json"
+            receipt = (
+                json.loads(receipt_path.read_text()) if receipt_path.exists() else None
             )
+            session = campaign / job["session"] if "session" in job else None
         config = yaml.safe_load(config_bytes)
         report, fingerprint = compact(path)
         if (
@@ -256,6 +264,7 @@ def import_campaign(campaign, inputs, knowline_campaign=None):
                 f"match the campaign policy ({expected_budget}); got "
                 f"{config['backend']['gpu_budget']} and {executed_budget}"
             )
+        audit = resident_audit(receipt, session, expected_budget, job["id"])
         record = {
             "job_id": job["id"],
             "plan_job": {
@@ -276,6 +285,7 @@ def import_campaign(campaign, inputs, knowline_campaign=None):
                 "path": "configs/" + job["id"] + ".yaml",
                 "sha256": config_sha256,
             },
+            "budget_audit": audit,
         }
         if job["planner"] == "static":
             static.append(static_entry(record, case, config))

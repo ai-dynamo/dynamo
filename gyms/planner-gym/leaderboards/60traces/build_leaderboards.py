@@ -57,6 +57,17 @@ PAGES = [
 ]
 TRACE_PAGE = ("traces.html", "trace")
 DATASET_PAGE = ("datasets.html", "datasets")
+# A result is red when its good rate is below `good_rate_severe_below` or a
+# mean latency is at least `mean_severe_ratio` times its objective.
+RED_POLICY = {"mean_severe_ratio": 5, "good_rate_severe_below": 0.2}
+# The mean latency a result reports, and the objective of its case.
+MEAN_LATENCIES = {"mean_ttft_ms": "ttft_ms", "mean_itl_ms": "itl_ms"}
+# The simulator's distribution: `aisim` from 0.14.0 on, `aisimulate` before.
+SIMULATOR_PACKAGES = ("aisim", "aisimulate")
+# The simulator build of the results saved before this benchmark followed the
+# release that Dynamo pins. Later releases score the same replays differently
+# (docs/reproducibility.md).
+SUPERSEDED_SIMULATOR = "0.13.0.dev202610240000000082"
 
 
 def finite(value):
@@ -69,6 +80,75 @@ def finite(value):
 
 def close(a, b):
     return finite(a) and finite(b) and math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-6)
+
+
+def latency_ratios(metrics, case):
+    """Each reported mean latency over its objective; an unreported mean is None."""
+    return {
+        metric: metrics[metric] / case[objective]
+        if finite(metrics.get(metric))
+        else None
+        for metric, objective in MEAN_LATENCIES.items()
+    }
+
+
+def is_red(metrics, case):
+    """Whether a completed result is red under RED_POLICY.
+
+    A mean the run did not report gives no signal: it is not read as zero, and
+    the good rate and the other mean still decide.
+    """
+    return metrics["good_rate"] < RED_POLICY["good_rate_severe_below"] or any(
+        ratio is not None and ratio >= RED_POLICY["mean_severe_ratio"]
+        for ratio in latency_ratios(metrics, case).values()
+    )
+
+
+def simulator_version(packages):
+    """The simulator version among a run's recorded package versions, or None."""
+    for name in SIMULATOR_PACKAGES:
+        if packages.get(name):
+            return packages[name]
+    return None
+
+
+def simulator_note(rows):
+    """The methodology sentence on the simulator the completed results ran on."""
+    versions = Counter(
+        simulator_version(row["provenance"].get("packages", {}))
+        for row in rows
+        if row["status"] == "completed"
+    )
+    if not versions:
+        return "No result is completed, so no simulator version is recorded."
+    named = {
+        version: f"AISimulate {version}" if version else "an unrecorded simulator"
+        for version in versions
+    }
+    one = len(versions) == 1
+    if one:
+        (version,) = versions
+        note = f"The saved results were run on {named[version]}."
+    else:
+        runs = ", ".join(
+            f"{versions[version]} on {named[version]}"
+            for version in sorted(versions, key=str)
+        )
+        note = (
+            f"The saved results were run on more than one simulator version ({runs}); "
+            "results of different versions are not directly comparable."
+        )
+    if SUPERSEDED_SIMULATOR in versions:
+        replays = (
+            "the same replays" if one else f"the replays of {SUPERSEDED_SIMULATOR}"
+        )
+        score = "a saved score" if one else "a score saved on that version"
+        note += (
+            f" The simulator release that Dynamo pins now scores {replays} "
+            f"differently, so a new replay does not repeat {score}; "
+            "docs/reproducibility.md has the details."
+        )
+    return note
 
 
 def validate_record(record, case, expected_job):
@@ -95,8 +175,10 @@ def validate_record(record, case, expected_job):
         "trace_sha256": case["trace_sha256"],
     }
     if record.get("saved_status") == "pending":
-        if records:
-            raise ValueError("A pending result must not retain previous scores")
+        if records or record.get("source_sha256") is not None:
+            raise ValueError(
+                "A pending result must not retain previous scores or fingerprints"
+            )
         row.update(
             status="pending",
             configuration=record["configuration"],
@@ -253,6 +335,22 @@ def validate_record(record, case, expected_job):
         )
     if finite(metrics.get("good_rate")):
         require(metrics["good_rate"] <= 1, "SLO success fraction exceeds one")
+        require(
+            close(
+                metrics.get("goodput_rps"),
+                metrics["good_rate"]
+                * case["scaled_test_requests"]
+                / case["test_duration_s"],
+            ),
+            "Goodput disagrees with the SLO success fraction",
+        )
+    for field in MEAN_LATENCIES:
+        # A mean the run did not report stays unavailable.
+        if metrics.get(field) is not None:
+            require(
+                finite(metrics[field]) and metrics[field] >= 0,
+                "Invalid metric: " + field,
+            )
     require(
         finite(metrics.get("gpu_hours")) and metrics["gpu_hours"] > 0,
         "GPU-hour denominator must be positive",
@@ -460,7 +558,7 @@ def validate_static_latency(entry, case):
             **saved["runtime"],
             "completed_at": entry["receipt"]["completed_at"],
             "request_capture": saved["request_capture"],
-            "aisimulate_version": saved["runtime"]["packages"]["aisimulate"],
+            "aisimulate_version": simulator_version(saved["runtime"]["packages"]),
             "origin": "Static full-trace latency evaluation",
         },
         "error": None,
@@ -576,8 +674,7 @@ def load_diagnostics(inputs, report):
     evidence_path = inputs / "diagnostic-evidence.json"
     data, evidence_data = path.read_bytes(), evidence_path.read_bytes()
     diagnoses, evidence = json.loads(data), json.loads(evidence_data)["runs"]
-    policy = {"mean_severe_ratio": 5, "good_rate_severe_below": 0.2}
-    if diagnoses.get("policy") != policy:
+    if diagnoses.get("policy") != RED_POLICY:
         raise ValueError(
             "Diagnosis color policy does not match the current red thresholds"
         )
@@ -592,17 +689,7 @@ def load_diagnostics(inputs, report):
                     if planner == "static"
                     else None
                 ) or case["rows"][planner]
-                m = row["metrics"]
-                if row["status"] == "completed" and (
-                    m.get("good_rate", 1) < 0.2
-                    or any(
-                        m.get(metric, 0) / case[slo] >= 5
-                        for metric, slo in [
-                            ("mean_ttft_ms", "ttft_ms"),
-                            ("mean_itl_ms", "itl_ms"),
-                        ]
-                    )
-                ):
+                if row["status"] == "completed" and is_red(row["metrics"], case):
                     expected[case["case_id"] + "-" + planner] = (case, row)
     if set(diagnoses["rows"]) != set(expected) or set(evidence) != set(expected):
         raise ValueError("Diagnoses and evidence must cover every red result exactly")
@@ -848,6 +935,21 @@ def error_text(row):
 
 
 def make_report(inputs, *, include_diagnostics=True):
+    """Validate the files of `inputs` and return the report every page is built from.
+
+    Required: `catalog.json` (the 60 cases), `plan.json` (the 300 dynamic jobs
+    and the resource policy), `results.json` (one completed or pending record
+    per job) and `static-latency.json` (one Static replay per case). A failed,
+    incomplete or invalid result stops the build with a ValueError.
+
+    Optional, each validated against the selected results when present:
+    `red-diagnoses.json` with `diagnostic-evidence.json`, `experiment-setup.json`,
+    and `engines.json`, which is read only with the experiment setup.
+
+    `include_diagnostics=False` skips the diagnoses and their evidence. A caller
+    that is about to rewrite them for new results uses it, because diagnoses of
+    replaced results do not validate.
+    """
     catalog = json.loads((inputs / "catalog.json").read_text())
     cases = {c["case_id"]: c for c in catalog["cases"]}
     plan = json.loads((inputs / "plan.json").read_text())
@@ -860,6 +962,10 @@ def make_report(inputs, *, include_diagnostics=True):
     }
     if len(cases) != 60 or len(plan["jobs"]) != 300 or set(jobs) != expected:
         raise ValueError("Expected 60 traces and 300 dynamic runs")
+    for job in jobs.values():
+        # Results are ranked in the slot their job ID names.
+        if job["id"] != job["case_id"] + "-" + job["planner"]:
+            raise ValueError("Job ID does not name its case and planner: " + job["id"])
     baseline_configs = {
         r["result"]["case_id"]: r["config"]
         for r in json.loads((inputs / "static-latency.json").read_text())["records"]
@@ -993,7 +1099,7 @@ def make_report(inputs, *, include_diagnostics=True):
         "methodology": [
             "Within each trace, higher goodput per average simulated GPU ranks first. The leaderboard averages these ranks; lower is better.",
             "Every shared case has equal weight. Exact ties receive average ranks and share win credit. Raw scores are available per case.",
-            "Only traces completed and validated for every compared controller enter a ranking. Failure and missing metrics stay null, never zero.",
+            "Only traces completed and validated for every compared controller enter a ranking. A failed or invalid result stops the report build; a metric that was not measured stays empty, never zero.",
             f"Every case allows up to {resource_policy_description(plan['policy']['resources'])}. All planners start with that original fleet; Static holds it fixed. The per-case setup lists the exact worker bounds. Active, starting and draining workers share the GPU ceiling.",
             "The main comparison covers Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive on 60 traces. Pending results have no score and do not enter ranks.",
             "Dynamo-planner runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so its ranks are in-sample. The other planners run one configuration on all 60 traces.",
@@ -1003,7 +1109,7 @@ def make_report(inputs, *, include_diagnostics=True):
             "Every Static replay is checked against the trace fingerprint, full request count, SLOs, measurement window and fixed GPU allocation. The same saved result supplies all Static metrics.",
             "Autoscaling scores preserve the planned trace fingerprint, request count, arrival window, SLOs, worker limits and scorecard contract. Static holds the original 2- or 16-worker starting deployment fixed.",
             "These are saved CPU simulations, not physical GPU-serving measurements. GPU hours are simulated; execution wall time and RAM are diagnostics, not ranking inputs.",
-            "The saved results were run on AISimulate 0.13.0-dev.202610240000000082. The simulator release that Dynamo pins now scores the same replays differently, so a new replay does not repeat a saved score; docs/reproducibility.md has the details.",
+            simulator_note(main_rows),
         ],
         "issues": [r for r in main_rows if r["status"] != "completed"],
     }
@@ -1017,6 +1123,12 @@ def make_report(inputs, *, include_diagnostics=True):
         if engines:
             report["engines"] = engines
     return report
+
+
+def has_trace_inputs(inputs, report):
+    """Whether the Traces tab can be built: it needs the arrival series and the
+    experiment setup. Without them the other pages are complete."""
+    return (inputs / "arrivals.json").exists() and "experiment_setup" in report
 
 
 def make_trace_view(inputs, report):
@@ -1408,10 +1520,9 @@ def main():
     )
     args = parser.parse_args()
     report = make_report(args.inputs)
-    # Without the arrival series the other pages are complete.
     trace_view = (
         make_trace_view(args.inputs, report)
-        if (args.inputs / "arrivals.json").exists()
+        if has_trace_inputs(args.inputs, report)
         else None
     )
     if args.check:

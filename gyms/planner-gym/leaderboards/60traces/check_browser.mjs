@@ -1,6 +1,7 @@
 // Validate current offline pages, including pending replacements, through Chrome DevTools.
 import assert from 'node:assert/strict';
-import {writeFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {readFile, writeFile} from 'node:fs/promises';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import path from 'node:path';
 
@@ -8,9 +9,16 @@ const root=path.dirname(fileURLToPath(import.meta.url));
 const endpoint=process.env.CHROME_ENDPOINT || 'http://127.0.0.1:9247';
 const target=await (await fetch(endpoint+'/json/new?about:blank',{method:'PUT'})).json();
 const socket=new WebSocket(target.webSocketDebuggerUrl);
-await new Promise(resolve=>socket.addEventListener('open',resolve,{once:true}));
 let nextId=0;
 const pending=new Map(),exceptions=[],checks=[];
+// A socket that fails or closes answers nothing more: every call still waiting fails with it.
+const lost=()=>{for(const {reject,timer} of pending.values()){clearTimeout(timer);reject(new Error('Chrome closed the DevTools connection'));}pending.clear();};
+socket.addEventListener('close',lost);socket.addEventListener('error',lost);
+await new Promise((resolve,reject)=>{
+ const timer=setTimeout(()=>reject(new Error('Chrome did not open the DevTools connection')),15000);
+ socket.addEventListener('open',()=>{clearTimeout(timer);resolve();},{once:true});
+ socket.addEventListener('error',()=>{clearTimeout(timer);reject(new Error('Chrome refused the DevTools connection'));},{once:true});
+});
 socket.addEventListener('message',event=>{
  const value=JSON.parse(event.data);
  if(value.method==='Runtime.exceptionThrown')exceptions.push(value.params.exceptionDetails);
@@ -21,10 +29,12 @@ socket.addEventListener('message',event=>{
 });
 function call(method,params={}){
  return new Promise((resolve,reject)=>{
+  if(socket.readyState!==WebSocket.OPEN){reject(new Error('Chrome closed the DevTools connection: '+method));return;}
   const id=++nextId,timer=setTimeout(()=>{pending.delete(id);reject(new Error('CDP timeout: '+method));},15000);
   pending.set(id,{resolve,reject,timer});socket.send(JSON.stringify({id,method,params}));
  });
 }
+const sha256=async filename=>createHash('sha256').update(await readFile(path.join(root,filename))).digest('hex');
 async function evaluate(expression){
  const value=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
  assert(!value.exceptionDetails,JSON.stringify(value.exceptionDetails));return value.result.value;
@@ -100,7 +110,9 @@ async function pareto(key){
     marks:marks.every(m=>Math.abs(m.dataset.x-at[m.dataset.planner][0])<1e-9&&Math.abs(m.dataset.y-at[m.dataset.planner][1])<1e-9&&(single||Number(m.dataset.n)===values[m.dataset.planner].length)&&sits(m)&&num(m,'r')>=1.5*dotSize&&getComputedStyle(m).stroke!=='none'&&parseFloat(getComputedStyle(m).strokeWidth)>=1),
     // Every mark has a part that no later mark covers: of marks at one place the one on top is drawn smaller.
     seen:marks.every((m,i)=>Array.from({length:24},(_,k)=>k*Math.PI/12).some(a=>marks.slice(i+1).every(o=>Math.hypot(num(m,'cx')+(num(m,'r')-1.2)*Math.cos(a)-num(o,'cx'),num(m,'cy')+(num(m,'r')-1.2)*Math.sin(a)-num(o,'cy'))>=num(o,'r')+1))),
-    dots:dots.every(d=>{const v=values[d.dataset.planner].find(v=>v[2].case_id===d.dataset.paretoCase);return v&&Math.abs(d.dataset.x-v[0])<1e-9&&Math.abs(d.dataset.y-v[1])<1e-9&&sits(d);}),
+    // One dot for every shown planner on every trace: each dot is one of those pairs, no pair has two, and the
+    // number of dots is the number of pairs.
+    dots:new Set(dots.map(d=>d.dataset.planner+' '+d.dataset.paretoCase)).size===dots.length&&dots.every(d=>{const v=shown.includes(d.dataset.planner)&&values[d.dataset.planner].find(v=>v[2].case_id===d.dataset.paretoCase);return v&&Math.abs(d.dataset.x-v[0])<1e-9&&Math.abs(d.dataset.y-v[1])<1e-9&&sits(d);}),
     colors:new Set(report.core.map(color)).size===report.core.length&&[...dots,...marks].every(e=>e.getAttribute('fill')===color(e.dataset.planner))&&[...host.querySelectorAll('[data-pareto-planner]')].every(b=>b.querySelector('.pareto-key').style.getPropertyValue('--c')===color(b.dataset.paretoPlanner))&&table.every(r=>r.querySelector('.pareto-key').style.getPropertyValue('--c')===color(r.dataset.planner)),
     front:stepped&&svg.querySelectorAll('.pareto-ring').length===front.length&&[...svg.querySelectorAll('.pareto-ring')].every(ring=>front.some(p=>same(num(ring,'cx'),num(mark(p),'cx'))&&same(num(ring,'cy'),num(mark(p),'cy'))))&&table.every(r=>r.classList.contains('top')===front.includes(r.dataset.planner)),
     labels:labelled,
@@ -138,7 +150,8 @@ async function dotTip(){
 // A trace dot answers for the pointer at its own center, although the wider area of a neighbor reaches there too.
 // Every dot that no planner mark covers is tried with an event at its center, sent to the element that is hit
 // there; then the pointer itself is moved to the center of a dot where a neighbor that does not touch it is hit.
-async function dotAim(key){
+// The whole campaign has such a dot; a report with fewer results may not.
+async function dotAim(key,dots){
  const aimed=await evaluate(`(()=>{
   const plot=document.querySelector('[data-pareto="${key}"] .pareto-plot'),tip=plot.querySelector('.trace-tip'),dots=[...plot.querySelectorAll('.pareto-dot')];
   plot.scrollIntoView({block:'center'});
@@ -158,7 +171,8 @@ async function dotAim(key){
   }
   return {dots:dots.length,tried,taken,wrong,far,closed:tip.hidden&&!plot.querySelector('.on')};
  })()`);
- assert(aimed.dots===180&&aimed.tried>=120&&aimed.taken>=1&&!aimed.wrong.length&&aimed.closed,key+' dot under the pointer '+JSON.stringify(aimed));
+ assert(aimed.dots===dots&&aimed.tried>=dots*2/3&&(aimed.taken>=1||dots<whole.shared.all*whole.planners)&&!aimed.wrong.length&&aimed.closed,key+' dot under the pointer '+JSON.stringify(aimed));
+ if(!aimed.far)return;
  await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:aimed.far.x,y:aimed.far.y});
  assert.deepEqual(await evaluate(`(()=>{const d=document.querySelector('[data-pareto="${key}"] .pareto-dot.on'),tip=document.querySelector('[data-pareto="${key}"] .trace-tip');return d&&[d.dataset.planner,d.dataset.paretoCase,!tip.hidden&&tip.textContent.includes(d.dataset.paretoCase+' · ')];})()`),[aimed.far.planner,aimed.far.trace,true],key+' pointer on a dot');
  await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:0,y:0});
@@ -169,6 +183,20 @@ async function resize(width,height=900){
  await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<500});
  await frames();
 }
+// What the report holds for a topology, which the charts are counted against: its planners, how many of them
+// completed each trace with one of them above zero, the traces all of them completed, by regime, and the first of
+// these. A pending result takes its trace out of the shared ones. The whole campaign is six planners on 30 traces
+// a topology, 15 a regime.
+const whole={planners:6,shared:{all:30,HT:15,LC:15}},count=n=>n+(n===1?' trace':' traces');
+async function held(key){
+ const found=await evaluate(`(()=>{
+  const page=report.pages['${key}'],done=Object.fromEntries(page.cases.map(c=>{const p=report.core.filter(p=>c.rows[p].status==='completed');return [c.case_id,Math.max(...p.map(p=>c.rows[p].metrics.goodput_per_gpu))>0?p.length:0];}));
+  const shared=regime=>page.views[regime].core.shared_cases.filter(id=>done[id]);
+  return {planners:report.core.length,done,shared:{all:shared('all').length,HT:shared('HT').length,LC:shared('LC').length},probe:shared('all')[0],complete:report.counts.completed===report.expected};
+ })()`);
+ if(found.complete)assert.deepEqual([found.planners,found.shared,Object.values(found.done).every(n=>n===whole.planners)],[whole.planners,whole.shared,true],key+' whole campaign');
+ return {...found,dots:regime=>found.shared[regime]*found.planners};
+}
 // The tabs in the order of the navigation, which marks the one shown.
 const tabs={'index.html':'Overview','aggregated.html':'Aggregated','disaggregated.html':'Disaggregated','latency.html':'Latency & SLO','datasets.html':'Datasets','traces.html':'Traces'};
 await call('Runtime.enable');await call('Page.enable');
@@ -178,6 +206,7 @@ await call('Emulation.setScrollbarsHidden',{hidden:true});
 await call('Emulation.setFocusEmulationEnabled',{enabled:true});
 try{
  for(const filename of Object.keys(tabs)){
+  const digest=await sha256(filename);
   await navigate(filename);
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('.nav a:not([hidden])')].map(a=>[a.getAttribute('href'),a.textContent,a.getAttribute('aria-current')])`),Object.entries(tabs).map(([href,name])=>[href,name,href===filename?'page':null]),filename+' navigation');
   // A planner's note (what each Dynamo entry is; Dynamo-planner: a configuration selected per trace, in-sample) is shown
@@ -210,8 +239,9 @@ try{
    for(const width of [390,1024,1280,2560]){
     await resize(width);
     for(const key of ['agg','disagg']){
-     assert.equal((await pareto(key)).actual.dots,180,key+' chart on the Overview at '+width);
-     if(width===390||width===1280)await dotAim(key);
+     const dots=(await held(key)).dots('all');
+     assert.equal((await pareto(key)).actual.dots,dots,key+' chart on the Overview at '+width);
+     if(width===390||width===1280)await dotAim(key,dots);
     }
     await paretoLayout(false);
     assert.equal(await evaluate(`(()=>{const [a,b]=[...document.querySelectorAll('[data-pareto]')].map(e=>e.getBoundingClientRect());return a.top===b.top&&a.right<b.left;})()`),width>950,'Overview charts at '+width);
@@ -220,12 +250,12 @@ try{
    await call('Emulation.clearDeviceMetricsOverride');
   }
   if(['aggregated.html','disaggregated.html'].includes(filename)){
-   const key=filename==='aggregated.html'?'agg':'disagg';
+   const key=filename==='aggregated.html'?'agg':'disagg',has=await held(key),dots=has.dots('all');
    for(const regime of ['all','HT','LC']){
     await evaluate(`document.querySelector('[data-regime="${regime}"]').click()`);
     const data=await evaluate(`(()=>{const v=activePage.views[state.regime];return {actual:[...document.querySelectorAll('#core-ranking tbody tr')].map(r=>({planner:r.dataset.planner,rank:Number.isNaN(parseFloat(r.cells[0].textContent))?null:parseFloat(r.cells[0].textContent),mean:Number.isNaN(parseFloat(r.querySelector('.rank-value').textContent))?null:parseFloat(r.querySelector('.rank-value').textContent)})),expected:v.core.rows.map(r=>({planner:r.planner,rank:r.rank,mean:r.mean_rank==null?null:Number(r.mean_rank.toFixed(3))})),cases:document.querySelectorAll('#case-rows tr').length}})()`);
     assert.deepEqual(data.actual,data.expected);assert.equal(data.cases,regime==='all'?30:15);
-    assert.equal((await pareto(key)).actual.dots,regime==='all'?180:90);
+    assert.equal((await pareto(key)).actual.dots,has.dots(regime));
    }
    // The chart at every width: never wider than 1.6 times its height, its table beside it where there is room.
    await evaluate(`document.querySelector('[data-regime="all"]').click()`);
@@ -233,37 +263,39 @@ try{
     await resize(width);
     await pareto(key);await paretoLayout(width>=1280);
    }
-   // One trace: its six planners are the marks, each with a label that covers no mark and no other label, on a
-   // phone and on a laptop. A view that has the trace keeps it; one that does not shows all of its own.
+   // One trace: the planners that completed it are the marks, six in the whole campaign, each with a label that
+   // covers no mark and no other label, on a phone and on a laptop. A view that has the trace keeps it; one that
+   // does not shows all of its own.
    const pick=id=>evaluate(`(()=>{const s=document.getElementById('pareto-trace');s.value='${id}';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
    const ids=await evaluate(`activePage.cases.map(c=>c.case_id)`),report_core=await evaluate(`report.core`);
    for(const width of [390,1280]){
     await resize(width);
     for(const id of ids){
      await pick(id);
-     const one=await pareto(key);
-     assert.deepEqual([one.traces,one.actual.dots,one.actual.marks.length,one.actual.rows.length],[1,0,6,6],id+' at '+width);
+     const one=await pareto(key),done=has.done[id];
+     assert.deepEqual([one.traces,one.actual.dots,one.actual.marks.length,one.actual.rows.length],[done?1:0,0,done,done],id+' at '+width);
     }
    }
-   await pick(await evaluate(`activePage.cases.find(c=>c.regime==='HT').case_id`));
+   const first=await evaluate(`activePage.cases.find(c=>c.regime==='HT').case_id`);
+   await pick(first);
    assert.equal(await evaluate(`document.querySelectorAll('#pareto-trace option').length`),31);
    await evaluate(`document.querySelector('[data-regime="HT"]').click()`);
-   assert.deepEqual([(await pareto(key)).traces,await evaluate(`document.querySelectorAll('#pareto-trace option').length`)],[1,16]);
+   assert.deepEqual([(await pareto(key)).traces,await evaluate(`document.querySelectorAll('#pareto-trace option').length`)],[has.done[first]?1:0,16]);
    await evaluate(`document.querySelector('[data-regime="LC"]').click()`);
-   assert.deepEqual([(await pareto(key)).traces,await evaluate(`document.getElementById('pareto-trace').value`)],[15,'']);
+   assert.deepEqual([(await pareto(key)).traces,await evaluate(`document.getElementById('pareto-trace').value`)],[has.shared.LC,'']);
    await evaluate(`document.querySelector('[data-regime="all"]').click()`);
    // The legend takes a planner out of the chart, of the front and of the table, and puts it back; with none
    // left the chart says so. A mark tells its values on focus.
    const leader=(await pareto(key)).actual.front[0];
    await evaluate(`(()=>{const b=document.querySelector('[data-pareto-planner="${leader}"]');b.focus();b.click();})()`);
    const without=await pareto(key);
-   assert(without.actual.dots===150&&!without.actual.marks.includes(leader)&&await evaluate(`document.querySelectorAll('.pareto-plot [data-planner="${leader}"],.pareto-table [data-planner="${leader}"]').length===0&&document.activeElement.matches('[data-pareto-planner="${leader}"][aria-pressed="false"]')`),key+' legend');
+   assert(without.actual.dots===has.shared.all*(has.planners-1)&&!without.actual.marks.includes(leader)&&await evaluate(`document.querySelectorAll('.pareto-plot [data-planner="${leader}"],.pareto-table [data-planner="${leader}"]').length===0&&document.activeElement.matches('[data-pareto-planner="${leader}"][aria-pressed="false"]')`),key+' legend');
    await evaluate(`document.querySelectorAll('[data-pareto-planner][aria-pressed="true"]').forEach(b=>b.click())`);
-   assert.deepEqual([(await pareto(key)).actual.told,await evaluate(`document.querySelectorAll('.pareto-plot circle,.pareto-plot .pareto-label,.pareto-table tr').length`)],['30 traces · 0 of 6 planners',0],key+' empty legend');
+   assert.deepEqual([(await pareto(key)).actual.told,await evaluate(`document.querySelectorAll('.pareto-plot circle,.pareto-plot .pareto-label,.pareto-table tr').length`)],[count(has.shared.all)+' · 0 of '+has.planners+' planners',0],key+' empty legend');
    await evaluate(`document.querySelectorAll('[data-pareto-planner]').forEach(b=>b.click())`);
-   assert.equal((await pareto(key)).actual.dots,180);
-   assert.deepEqual(await evaluate(`(()=>{const m=document.querySelector('.pareto-mark[data-planner="${leader}"]'),tip=document.querySelector('.pareto-plot .trace-tip'),before=tip.hidden,share=v=>(+v).toFixed(1);m.focus();const shown=!tip.hidden&&tip.textContent.includes(report.planners['${leader}'])&&tip.textContent.includes('Mean over 30 traces')&&tip.textContent.includes('Goodput'+share(m.dataset.x)+'% of requests')&&tip.textContent.includes('Goodput per GPU'+share(m.dataset.y)+'% of best')&&tip.textContent.includes('On the Pareto front')&&m.getAttribute('aria-label').endsWith(report.planner_notes['${leader}']||'on the front');m.blur();return [before,shown,tip.hidden];})()`),[true,true,true],key+' tooltip');
-   await dotTip();await dotAim(key);
+   assert.equal((await pareto(key)).actual.dots,dots);
+   assert.deepEqual(await evaluate(`(()=>{const m=document.querySelector('.pareto-mark[data-planner="${leader}"]'),tip=document.querySelector('.pareto-plot .trace-tip'),before=tip.hidden,share=v=>(+v).toFixed(1);m.focus();const shown=!tip.hidden&&tip.textContent.includes(report.planners['${leader}'])&&tip.textContent.includes('Mean over ${count(has.shared.all)}')&&tip.textContent.includes('Goodput'+share(m.dataset.x)+'% of requests')&&tip.textContent.includes('Goodput per GPU'+share(m.dataset.y)+'% of best')&&tip.textContent.includes('On the Pareto front')&&m.getAttribute('aria-label').endsWith(report.planner_notes['${leader}']||'on the front');m.blur();return [before,shown,tip.hidden];})()`),[true,true,true],key+' tooltip');
+   await dotTip();await dotAim(key,dots);
    // A redraw keeps the keyboard on its mark. Only a new width redraws: a new height leaves the chart as it is.
    // A printed page gets the chart at the width of a page.
    assert.deepEqual(await evaluate(`(()=>{document.querySelector('.pareto-mark[data-planner="${leader}"]').focus();document.querySelector('.pareto-plot svg').dataset.kept='';return document.querySelector('.pareto-plot svg').viewBox.baseVal.width;})()`),await evaluate(`document.querySelector('.pareto-plot').clientWidth`));
@@ -279,33 +311,45 @@ try{
    await call('Emulation.clearDeviceMetricsOverride');
    await frames();
    // A trace that a planner did not complete is left out of every mean, as it is left out of the ranks, and said
-   // so; on its own it shows the planners that completed it and names the other.
-   await evaluate(`(()=>{const c=activePage.cases[0],views=Object.values(activePage.views);window.kept=views.map(v=>v.core.shared_cases);c.rows.mpc.status='failed';views.forEach(v=>{v.core.shared_cases=v.core.shared_cases.filter(id=>id!==c.case_id);});renderPareto('${key}');})()`);
+   // so; on its own it shows the planners that completed it and names the other. The trace tried is one that
+   // every planner completed.
+   const probe=`activePage.cases.find(c=>c.case_id==='${has.probe}')`,left=has.shared.all-1;
+   await evaluate(`(()=>{const c=${probe},views=Object.values(activePage.views);window.kept=views.map(v=>v.core.shared_cases);c.rows.mpc.status='failed';views.forEach(v=>{v.core.shared_cases=v.core.shared_cases.filter(id=>id!==c.case_id);});renderPareto('${key}');})()`);
    const partial=await pareto(key);
-   assert.deepEqual([partial.traces,partial.actual.dots,partial.actual.rows.map(r=>r[4]).join()],[29,174,'29,29,29,29,29,29'],key+' incomplete trace');
-   await pick(ids[0]);
+   assert.deepEqual([partial.traces,partial.actual.dots,partial.actual.rows.map(r=>r[4]).join()],[left,left*has.planners,Array(has.planners).fill(left).join()],key+' incomplete trace');
+   await pick(has.probe);
    const rest=await pareto(key);
-   assert(rest.traces===1&&rest.actual.marks.length===5&&!rest.actual.marks.includes('mpc')&&await evaluate(`document.querySelector('[data-pareto] .footnote').textContent.includes('No result on this trace: '+report.planners.mpc+'.')`),key+' incomplete trace alone');
-   await evaluate(`(()=>{activePage.cases[0].rows.mpc.status='completed';Object.values(activePage.views).forEach((v,i)=>{v.core.shared_cases=window.kept[i];});})()`);
+   assert(rest.traces===1&&rest.actual.marks.length===has.planners-1&&!rest.actual.marks.includes('mpc')&&await evaluate(`document.querySelector('[data-pareto] .footnote').textContent.includes('No result on this trace: '+report.planners.mpc+'.')`),key+' incomplete trace alone');
+   await evaluate(`(()=>{${probe}.rows.mpc.status='completed';Object.values(activePage.views).forEach((v,i)=>{v.core.shared_cases=window.kept[i];});})()`);
    await pick('');
-   assert.equal((await pareto(key)).actual.dots,180);
+   assert.equal((await pareto(key)).actual.dots,dots);
    // The front counts a tie: of two planners level on one axis, only the one ahead on the other axis is on it.
    // The saved results have no such pair, so one trace is given one, with the other planners hidden.
    const only=shown=>evaluate(`document.querySelectorAll('[data-pareto-planner]').forEach(b=>{if((b.getAttribute('aria-pressed')==='true')!==${JSON.stringify(shown)}.includes(b.dataset.paretoPlanner))b.click();})`);
    await only(['mpc','planner']);
    for(const behind of ['good_rate','goodput_per_gpu']){
-    await evaluate(`(()=>{const rows=activePage.cases[0].rows,best=Math.max(...report.core.map(p=>rows[p].metrics.goodput_per_gpu)),level={good_rate:.8,goodput_per_gpu:best};window.kept=['mpc','planner'].map(p=>({...rows[p].metrics}));Object.assign(rows.mpc.metrics,level);Object.assign(rows.planner.metrics,level,{${behind}:level.${behind}/2});})()`);
-    await pick(ids[0]);
+    await evaluate(`(()=>{const rows=${probe}.rows,best=Math.max(...report.core.map(p=>rows[p].metrics.goodput_per_gpu)),level={good_rate:.8,goodput_per_gpu:best};window.kept=['mpc','planner'].map(p=>({...rows[p].metrics}));Object.assign(rows.mpc.metrics,level);Object.assign(rows.planner.metrics,level,{${behind}:level.${behind}/2});})()`);
+    await pick(has.probe);
     const tied=await pareto(key);
     assert.deepEqual([tied.actual.marks,tied.actual.front,await evaluate(`[...document.querySelectorAll('.pareto-mark')].map(m=>[m.dataset.planner,Math.round(m.dataset.x),Math.round(m.dataset.y),'front' in m.dataset])`),await evaluate(`document.querySelectorAll('.pareto-ring').length`)],[['mpc','planner'],['mpc'],[['mpc',80,100,true],['planner',...(behind==='good_rate'?[40,100]:[80,50]),false]],1],key+' tie on one axis, behind in '+behind);
-    await evaluate(`['mpc','planner'].forEach((p,i)=>Object.assign(activePage.cases[0].rows[p].metrics,window.kept[i]))`);
+    await evaluate(`['mpc','planner'].forEach((p,i)=>Object.assign(${probe}.rows[p].metrics,window.kept[i]))`);
    }
    await only(report_core);
    await pick('');
-   assert.equal((await pareto(key)).actual.dots,180);
+   assert.equal((await pareto(key)).actual.dots,dots);
    await evaluate(`document.querySelector('[data-regime="all"]').click();showCase(activePage.cases[0].case_id)`);
    assert(await evaluate(`document.getElementById('case-dialog').open&&document.querySelectorAll('.detail-table tbody tr').length===6`));
    assert(await evaluate(`document.querySelector('#case-content a[href="traces.html#'+activePage.cases[0].case_id+'"]')!==null`));
+   // A trace's dialog says that a validated Static replay supplies the scores only when that replay is completed,
+   // and a run that measured no peak RAM shows none, here and in the list of pending runs.
+   assert.deepEqual(await evaluate(`(()=>{
+    const c=${probe},row=c.rows.static,issues=report.issues,read=()=>{showCase(c.case_id);const text=document.getElementById('case-content').textContent;document.getElementById('close-dialog').click();return [text.includes('validated replay'),/undefined|NaN/.test(text)];};
+    const completed=read();
+    c.rows.static={...row,status:'pending',metrics:{},execution:{},provenance:{}};report.issues=[c.rows.static];renderFailures();
+    const pending=read(),listed=document.getElementById('failures').textContent;
+    c.rows.static=row;report.issues=issues;renderFailures();
+    return [completed,pending,listed.includes('— peak RAM'),listed.includes('NaN')];
+   })()`),[[true,false],[false,false],true,false],key+' Static replay that is not completed');
    await evaluate(`document.getElementById('close-dialog').click();document.getElementById('attention').click()`);
    assert(await evaluate(`document.querySelectorAll('#case-rows [data-case]').length===activePage.cases.filter(isIncomplete).length`));
    await evaluate(`document.getElementById('attention').click();document.getElementById('search').value='no-such-case';document.getElementById('search').dispatchEvent(new Event('input'))`);
@@ -314,9 +358,17 @@ try{
   if(filename==='latency.html'){
    assert(await evaluate(`document.querySelectorAll('.latency-table').length===2`));
    assert(await evaluate(`latencySummaryCounts().total.count===360`));
-   await evaluate(`const b=document.querySelector('[data-diagnose-case]');if(b)b.click()`);
-   assert(await evaluate(`document.getElementById('case-dialog').open&&!!document.querySelector('.diagnosis-text').textContent`));
-   await evaluate(`document.getElementById('close-dialog').click()`);
+   // Every row of the summary accounts for all its results: one without metrics is counted as incomplete, in a
+   // column that is there only when there is such a result.
+   assert(await evaluate(`(()=>{const counts=latencySummaryCounts(),heads=[...document.querySelectorAll('#latency-summary thead th')].map(h=>h.textContent);return heads.includes('Incomplete')===counts.total.missing>0&&[...document.querySelectorAll('#latency-summary tbody tr')].every(r=>{const told=[...r.querySelectorAll('td')].map(d=>Number(d.textContent)),c=counts[r.dataset.summary];return told.join()===[c.yellow,c.red,c.clear,...(counts.total.missing?[c.missing]:[])].join()&&told.reduce((sum,n)=>sum+n,0)===c.count;});})()`),'latency summary');
+   assert.deepEqual(await evaluate(`(()=>{const row=report.pages.agg.cases[0].rows[report.core.find(p=>p!=='static')],metrics=row.metrics,box=document.createElement('div');row.metrics={};const missing=latencySummaryCounts().total.missing;box.innerHTML=latencySummary();row.metrics=metrics;return [missing>0,box.querySelector('thead th:last-child').textContent,Number(box.querySelector('[data-summary="total"] td:last-child').textContent)===missing];})()`),[true,'Incomplete',true],'latency summary with an incomplete result');
+   // A red result with a saved diagnosis opens it.
+   const diagnosed=await evaluate(`(()=>{const b=document.querySelector('[data-diagnose-case]');if(b)b.click();return !!b;})()`);
+   assert.equal(diagnosed,await evaluate(`Object.keys(report.diagnostics?.rows||{}).length>0`),'diagnosis controls');
+   if(diagnosed){
+    assert(await evaluate(`document.getElementById('case-dialog').open&&!!document.querySelector('.diagnosis-text').textContent`));
+    await evaluate(`document.getElementById('close-dialog').click()`);
+   }
   }
   if(filename==='datasets.html'){
    // Every trace of every dataset: its load is the saved arrival series, and its targets, engines and GPUs are
@@ -408,27 +460,40 @@ try{
    await call('Emulation.clearDeviceMetricsOverride');
   }
   if(filename==='traces.html'){
-   // Every trace: the table ranks the saved scores, and the arrival series is the whole trace.
+   // Every trace: the table ranks the saved scores, with the planners that have none below them, and the arrival
+   // series is the whole trace.
    assert(await evaluate(`document.querySelectorAll('#trace-select option').length===60&&allCases.length===60`));
    const mismatches=await evaluate(`allCases.filter(c=>{
     showTrace(c.case_id,true);
-    const rows=[...document.querySelectorAll('#trace-leaderboard tbody tr')],scores=rows.map(r=>c.rows[r.dataset.planner].metrics.goodput_per_gpu);
+    const all=[...document.querySelectorAll('#trace-leaderboard tbody tr')],rows=all.filter(r=>c.rows[r.dataset.planner].status==='completed'),scores=rows.map(r=>c.rows[r.dataset.planner].metrics.goodput_per_gpu);
     const ranks=rows.map(r=>Number(r.dataset.rank)),expected=scores.map(s=>scores.filter(o=>o>s).length+(scores.filter(o=>o===s).length+1)/2);
     const arrivals=traces.arrivals[c.case_id].counts.reduce((a,b)=>a+b,0);
     const drawn=traceState.panels.length>=3&&traceState.panels.every(p=>{const g=p.canvas.getContext('2d').getImageData(0,0,p.canvas.width,p.canvas.height).data;for(let i=3;i<g.length;i+=4)if(g[i])return true;return false;});
-    return !(rows.length===6&&scores.every((s,i)=>i===0||scores[i-1]>=s)&&ranks.every((r,i)=>r===expected[i])&&arrivals===c.requests&&location.hash==='#'+c.case_id&&drawn);
+    return !(all.length===6&&rows.every((r,i)=>r===all[i])&&all.slice(rows.length).every(r=>!('rank' in r.dataset)&&!!r.querySelector('.badge.fail'))&&scores.every((s,i)=>i===0||scores[i-1]>=s)&&ranks.every((r,i)=>r===expected[i])&&arrivals===c.requests&&location.hash==='#'+c.case_id&&drawn);
    }).map(c=>c.case_id)`);
    assert.deepEqual(mismatches,[]);
+   // A latency that a run does not report is shown as missing in the table, not as zero.
+   assert.deepEqual(await evaluate(`(()=>{
+    const c=allCases.find(c=>report.core.some(p=>c.rows[p].status==='completed'&&traces.details[c.case_id+'-'+p])),p=report.core.find(p=>c.rows[p].status==='completed'&&traces.details[c.case_id+'-'+p]);
+    const detail=traces.details[c.case_id+'-'+p],metrics=c.rows[p].metrics,saved=[detail.p95_e2e_latency_ms,metrics.mean_itl_ms];
+    detail.p95_e2e_latency_ms=metrics.mean_itl_ms=null;showTrace(c.case_id,true);
+    const cells=[...document.querySelector('#trace-leaderboard tbody tr[data-planner="'+p+'"]').cells].map(cell=>cell.textContent);
+    [detail.p95_e2e_latency_ms,metrics.mean_itl_ms]=saved;showTrace(c.case_id,true);
+    return [cells[10],cells[11]];
+   })()`),['—','—'],'unreported latency on the Traces tab');
    // A length is rounded to its smaller unit, not cut off.
    assert.deepEqual(await evaluate(`[7199.464,7191.734,86400,90061,3537,1022.025,59.6,45,0].map(traceLength)`),['2 h','2 h','1 d','1 d 1 h','58 min 57 s','17 min 2 s','1 min','45 s','0 s']);
-   // A planner's line is its own saved telemetry, or absent: nothing is drawn for a run without a series.
-   assert(await evaluate(`allCases.every(c=>report.core.every(p=>{const d=traceData(c).lines[p],t=traces.timelines[c.case_id+'-'+p];return t?d.measured&&d.series===t:p==='static'?d&&!d.measured&&Object.keys(d.series).sort().join()==='gpus,ready_decode,ready_prefill':d===undefined;}))`));
-   // Controls: hiding a planner, the value scales, the period shown by button and key, and following the address.
+   // A planner's line is its own saved telemetry, or absent: nothing is drawn for a run without a series, nor
+   // for a planner without a completed result.
+   assert(await evaluate(`allCases.every(c=>report.core.every(p=>{const d=traceData(c).lines[p],t=traces.timelines[c.case_id+'-'+p];return c.rows[p].status!=='completed'?d===undefined:t?d.measured&&d.series===t:p==='static'?d&&!d.measured&&Object.keys(d.series).sort().join()==='gpus,ready_decode,ready_prefill':d===undefined;}))`));
+   // Controls: hiding a planner, which keeps the keyboard on its checkbox through the redraw, the value scales,
+   // the period shown by button and key, and following the address.
    const controls=await evaluate(`(async()=>{
     showTrace('D-HT-L01',true);
     const before=traceState.panels.map(p=>p.key).join();
-    const toggle=document.querySelector('[data-trace-planner="static"]');toggle.click();
+    const toggle=document.querySelector('[data-trace-planner="static"]');toggle.focus();toggle.click();
     const hidden=traceState.hidden.has('static')&&traceState.panels.every(p=>p.lines.every(l=>l.planner!=='static'));
+    const focused=document.activeElement.matches('[data-trace-planner="static"]:not(:checked)');
     document.querySelector('[data-trace-planner="static"]').click();
     const restored=!traceState.hidden.has('static')&&traceState.panels.map(p=>p.key).join()===before;
     document.getElementById('trace-log').click();const log=traceState.log;document.getElementById('trace-log').click();
@@ -455,9 +520,9 @@ try{
     location.hash='#A-LC-S10';await new Promise(resolve=>setTimeout(resolve,50));
     const followed=traceState.caseId==='A-LC-S10'&&document.getElementById('trace-select').value==='A-LC-S10';
     document.getElementById('trace-next').click();
-    return {hidden,restored,log,zoomed,fit,nearer,farther,later,earliest,keyed,least,labelled,reset,followed,next:traceState.caseId!=='A-LC-S10'};
+    return {hidden,focused,restored,log,zoomed,fit,nearer,farther,later,earliest,keyed,least,labelled,reset,followed,next:traceState.caseId!=='A-LC-S10'};
    })()`);
-   assert.deepEqual(controls,{hidden:true,restored:true,log:true,zoomed:true,fit:true,nearer:true,farther:true,later:true,earliest:true,keyed:true,least:true,labelled:true,reset:true,followed:true,next:true});
+   assert.deepEqual(controls,{hidden:true,focused:true,restored:true,log:true,zoomed:true,fit:true,nearer:true,farther:true,later:true,earliest:true,keyed:true,least:true,labelled:true,reset:true,followed:true,next:true});
    // The pointer itself: the wheel zooms around it and moves sideways, a drag picks a period or moves along
    // the trace, the strip's window can be dragged, and a double-click returns to the whole trace.
    await call('Emulation.setDeviceMetricsOverride',{width:1280,height:900,deviceScaleFactor:1,mobile:false});
@@ -513,9 +578,12 @@ try{
   await resize(2560,1300);
   assert(await evaluate(`document.documentElement.scrollWidth<=2560&&app.getBoundingClientRect().width===2560&&[...document.querySelectorAll('canvas')].every(c=>c.width===c.clientWidth)&&${fitted}`),filename+' wide window');
   await call('Emulation.clearDeviceMetricsOverride');
-  checks.push({page:filename,status:'passed'});
+  checks.push({page:filename,status:'passed',sha256:digest});
  }
  assert.equal(exceptions.length,0,JSON.stringify(exceptions));
+ // The receipt names the bytes that passed: a page rebuilt while it was checked gets none, and a receipt whose
+ // digests differ from the pages beside it is of an earlier build.
+ for(const check of checks)assert.equal(await sha256(check.page),check.sha256,check.page+' changed during the check');
  const record={checked_at:new Date().toISOString(),checks,exceptions};
  await writeFile(path.join(root,'browser-validation.json'),JSON.stringify(record,null,2)+'\n');
  console.log(JSON.stringify(record));

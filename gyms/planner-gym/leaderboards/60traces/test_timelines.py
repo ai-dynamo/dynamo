@@ -4,7 +4,9 @@
 
 import hashlib
 import json
+import os
 import shutil
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from extract_timelines import (
     find_and_reduce,
     import_timelines,
     native_sample,
+    save,
     timeline_jobs,
     trace_arrivals,
     validate_timeline,
@@ -340,3 +343,96 @@ def test_traces_page_is_written_checked_and_linked_only_when_built(tmp_path, rep
     assert (tmp_path / "with/leaderboards.json").read_bytes() == (
         tmp_path / "without/leaderboards.json"
     ).read_bytes()
+
+
+def test_a_saved_file_has_a_temporary_file_of_its_own(tmp_path):
+    path = tmp_path / "timelines.json"
+    other = tmp_path / "timelines.json.tmp"
+    other.write_text("another writer's bytes")
+    save(path, "first")
+    save(path, "second")
+    assert path.read_text() == "second"
+    assert other.read_text() == "another writer's bytes"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name, other.name]
+
+
+STUB = """#!/bin/sh
+# Records one command of collect_timelines.sh instead of running it.
+printf '%s\\n' "$(basename "$0") $*" >> "$COLLECT_LOG"
+previous=
+for argument in "$@"; do
+    [ "$previous" = --output ] && : > "$argument"
+    previous=$argument
+done
+exit 0
+"""
+
+
+@pytest.fixture
+def collect(tmp_path):
+    """Run collect_timelines.sh with ssh, rsync and the interpreter replaced by recorders."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("ssh", "rsync", "python"):
+        (tools / name).write_text(STUB)
+        (tools / name).chmod(0o755)
+    log = tmp_path / "commands.log"
+
+    def run(*arguments, remote=None):
+        environment = {
+            **os.environ,
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+            "TIMELINE_PYTHON": str(tools / "python"),
+            "COLLECT_LOG": str(log),
+        }
+        if remote is not None:
+            environment["TIMELINE_REMOTE_DIR"] = remote
+        result = subprocess.run(
+            ["bash", str(ROOT / "collect_timelines.sh"), *arguments],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        commands = log.read_text().splitlines() if log.exists() else []
+        log.unlink(missing_ok=True)
+        return result, commands
+
+    return run
+
+
+@pytest.mark.timeout(120)
+def test_each_collection_reduces_the_manifest_it_uploaded(collect):
+    names = []
+    for _ in range(2):
+        result, commands = collect("user@host", "/opt/python", "/data/campaign")
+        assert result.returncode == 0, result.stderr
+        local, make_directory, upload, reduce, remove, download = commands[:6]
+        name = Path(local.split(" --output ")[1]).name
+        assert name.startswith("timeline-manifest.") and name.endswith(".json")
+        assert make_directory.endswith("user@host mkdir -p timeline-extract")
+        assert upload.endswith(f"/{name} user@host:timeline-extract/")
+        assert reduce.endswith(
+            "cd timeline-extract && /opt/python extract_timelines.py reduce "
+            f"--manifest {name} --search /data/campaign --output timelines"
+        )
+        assert remove.endswith(f"user@host rm -f timeline-extract/{name}")
+        assert download.startswith("rsync -rtz user@host:timeline-extract/timelines/ ")
+        names.append(name)
+    assert names[0] != names[1]
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    "arguments,remote",
+    [
+        (("user@host", "/opt/python", "-traces"), None),
+        (("user@host", "-python", "/data"), None),
+        (("user@host", "/opt/python", "/data"), "-extract"),
+    ],
+)
+def test_a_remote_path_that_reads_as_an_option_is_rejected(collect, arguments, remote):
+    result, commands = collect(*arguments, remote=remote)
+    assert result.returncode == 2
+    assert "must not start with a hyphen" in result.stderr
+    assert commands == []

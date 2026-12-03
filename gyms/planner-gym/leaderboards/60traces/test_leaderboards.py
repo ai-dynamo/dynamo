@@ -2,34 +2,41 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check ranking fairness, evidence validation and the frozen combined dataset."""
 
+import csv
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 
+import build_leaderboards
 import pytest
 from build_leaderboards import (
+    SUPERSEDED_SIMULATOR,
     check_report,
     descending_ranks,
     export,
+    is_red,
     load_diagnostics,
     load_static_latency,
     make_report,
     ranking,
     render,
+    simulator_note,
     validate_record,
     validate_static_latency,
     write_report,
 )
 from compact_results import compact
+from ijson import IncompleteJSONError
+from publish_latest import counted, refresh_diagnostics
 from test_evidence import completed_record, static_record
+
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 ROOT = Path(__file__).parent
 
 
-@pytest.mark.pre_merge
-@pytest.mark.unit
-@pytest.mark.gpu_0
 def test_report_check_reproduces_saved_bytes_and_rejects_modified_output(tmp_path):
     report = make_report(ROOT / "inputs")
     write_report(report, tmp_path)
@@ -120,6 +127,57 @@ def test_invalid_metrics_are_rejected(valid_inputs, field, value):
     assert validate_record(*valid_inputs)["status"] == "invalid"
 
 
+def test_goodput_must_agree_with_the_good_rate(valid_inputs):
+    record, case, _ = valid_inputs
+    metrics = record["report"]["results"][0]["metrics"]
+    metrics.update(
+        good_rate=0,
+        goodput_rps=1.0,
+        goodput_per_gpu=case["test_duration_s"] / 3600 / metrics["gpu_hours"],
+    )
+    row = validate_record(*valid_inputs)
+    assert row["validation_issues"] == [
+        "Goodput disagrees with the SLO success fraction"
+    ]
+    metrics.update(goodput_rps=0, goodput_per_gpu=0)
+    assert validate_record(*valid_inputs)["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    "field,value,status",
+    [
+        ("mean_itl_ms", None, "completed"),
+        ("mean_ttft_ms", None, "completed"),
+        ("mean_itl_ms", float("nan"), "invalid"),
+        ("mean_ttft_ms", -1, "invalid"),
+    ],
+)
+def test_a_mean_latency_is_measured_or_unreported(valid_inputs, field, value, status):
+    valid_inputs[0]["report"]["results"][0]["metrics"][field] = value
+    assert validate_record(*valid_inputs)["status"] == status
+
+
+def test_an_unreported_mean_is_no_red_signal_and_never_zero():
+    case = {"ttft_ms": 100, "itl_ms": 10}
+    fine = {"good_rate": 0.9, "mean_ttft_ms": 50, "mean_itl_ms": None}
+    assert not is_red(fine, case)
+    assert not is_red({"good_rate": 0.9}, case)
+    assert is_red({**fine, "mean_ttft_ms": 500}, case)
+    assert is_red({**fine, "good_rate": 0.19}, case)
+    assert is_red({"good_rate": 0.9, "mean_ttft_ms": None, "mean_itl_ms": 50}, case)
+
+
+def test_pending_result_cannot_retain_a_fingerprint(valid_inputs):
+    record, case, job = valid_inputs
+    record["saved_status"] = "pending"
+    del record["report"]
+    with pytest.raises(ValueError, match="must not retain previous"):
+        validate_record(record, case, job)
+    record["source_sha256"] = None
+    row = validate_record(record, case, job)
+    assert row["status"] == "pending" and row["metrics"] == {}
+
+
 @pytest.mark.parametrize(
     "change", ["trace", "slo", "requests", "window", "truncated", "topology", "workers"]
 )
@@ -184,8 +242,6 @@ def test_streaming_extraction_keeps_scoring_and_hashes_entire_file(tmp_path):
 
 
 def test_streaming_extraction_rejects_truncated_json(tmp_path):
-    from ijson import IncompleteJSONError
-
     path = tmp_path / "broken.json"
     path.write_text('{"results":[{"metrics":{"goodput_per_gpu":1}},')
     with pytest.raises(IncompleteJSONError):
@@ -247,8 +303,6 @@ def test_latest_evidence_covers_all_cases_without_scoring_pending_replacements(
 
 
 def test_no_generated_ranking_ever_receives_jev(monkeypatch):
-    import build_leaderboards
-
     calls = []
 
     def checked_ranking(rows, case_ids, planners):
@@ -263,8 +317,6 @@ def test_no_generated_ranking_ever_receives_jev(monkeypatch):
 
 
 def test_timeline_import_rejects_evidence_from_another_result(tmp_path):
-    from publish_latest import refresh_diagnostics
-
     for path in (ROOT / "inputs").glob("*.json"):
         (tmp_path / path.name).write_bytes(path.read_bytes())
     report = make_report(tmp_path)
@@ -280,8 +332,6 @@ def test_timeline_import_rejects_evidence_from_another_result(tmp_path):
 
 
 def test_diagnoses_use_the_singular_for_one():
-    from publish_latest import counted
-
     assert counted(1, "shared worker") == "1 shared worker"
     assert counted(1.3, "request") == "1 request"
     assert counted(0, "time") == "0 times"
@@ -306,6 +356,98 @@ def test_final_results_require_exactly_one_success_per_job(tmp_path, change):
     path.write_text(json.dumps(evidence))
     with pytest.raises(ValueError, match="exactly one final result"):
         make_report(tmp_path)
+
+
+@pytest.mark.parametrize("field", ["planner", "case_id"])
+def test_a_job_id_must_name_its_case_and_planner(tmp_path, field):
+    for path in (ROOT / "inputs").glob("*.json"):
+        (tmp_path / path.name).write_bytes(path.read_bytes())
+    path = tmp_path / "plan.json"
+    plan = json.loads(path.read_text())
+    job = next(j for j in plan["jobs"] if j["id"] == "A-HT-S01-keda")
+    job[field] = "mpc" if field == "planner" else "A-HT-S02"
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="does not name its case and planner"):
+        make_report(tmp_path)
+
+
+def run(planner, status="completed", **packages):
+    return {
+        "planner": planner,
+        "status": status,
+        "provenance": {"packages": packages} if packages else {},
+    }
+
+
+def test_the_simulator_sentence_follows_the_selected_results():
+    old, new = SUPERSEDED_SIMULATOR, "0.15.0.dev202611230000000114"
+    saved = make_report(ROOT / "inputs")["methodology"][-1]
+    assert saved == simulator_note([run("mpc", aisimulate=old)])
+    assert saved.startswith(f"The saved results were run on AISimulate {old}. ")
+    assert "does not repeat a saved score" in saved
+    replaced = simulator_note([run("mpc", aisim=new), run("keda", aisim=new)])
+    assert replaced == f"The saved results were run on AISimulate {new}."
+    mixed = simulator_note(
+        [run("mpc", aisim=new), run("keda", aisimulate=old), run("static", "pending")]
+    )
+    assert f"1 on AISimulate {old}, 1 on AISimulate {new}" in mixed
+    assert f"scores the replays of {old} differently" in mixed
+    assert "unrecorded" in simulator_note([run("mpc")])
+    assert "No result is completed" in simulator_note([run("mpc", "pending")])
+
+
+def test_the_base_pages_build_without_the_experiment_setup(tmp_path, monkeypatch):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    for path in (ROOT / "inputs").glob("*.json"):
+        if path.name not in {"experiment-setup.json", "engines.json"}:
+            (inputs / path.name).write_bytes(path.read_bytes())
+    assert (inputs / "arrivals.json").exists()
+    output = tmp_path / "pages"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["build_leaderboards.py", "--inputs", str(inputs), "--out", str(output)],
+    )
+    build_leaderboards.main()
+    assert (output / "index.html").exists()
+    assert not (output / "traces.html").exists()
+
+
+def test_a_completed_result_without_a_mean_itl_builds_and_is_diagnosed(tmp_path):
+    for path in (ROOT / "inputs").glob("*.json"):
+        (tmp_path / path.name).write_bytes(path.read_bytes())
+    path = tmp_path / "results.json"
+    evidence = json.loads(path.read_text())
+    cases = {
+        c["case_id"]: c
+        for c in json.loads((tmp_path / "catalog.json").read_text())["cases"]
+    }
+    diagnosed = json.loads((tmp_path / "red-diagnoses.json").read_text())["rows"]
+
+    def metrics(record):
+        return record["report"]["results"][0]["metrics"]
+
+    red = next(
+        r
+        for r in evidence["records"]
+        if r["job_id"] in diagnosed and metrics(r)["good_rate"] < 0.2
+    )
+    green = next(r for r in evidence["records"] if r["job_id"] not in diagnosed)
+    for record in (red, green):
+        metrics(record)["mean_itl_ms"] = None
+    # A new result: its earlier diagnosis no longer applies.
+    red["source_sha256"] = "0" * 64
+    path.write_text(json.dumps(evidence))
+    report = make_report(tmp_path, include_diagnostics=False)
+    refresh_diagnostics(tmp_path, report)
+    rows = make_report(tmp_path)["diagnostics"]["rows"]
+    assert green["job_id"] not in rows
+    case = cases[red["plan_job"]["case_id"]]
+    ratio = metrics(red)["mean_ttft_ms"] / case["ttft_ms"]
+    assert rows[red["job_id"]]["summary"].endswith(
+        f"Mean TTFT was {ratio:.2f}× its SLO; mean ITL was not reported."
+    )
 
 
 @pytest.fixture
@@ -406,8 +548,6 @@ def test_current_static_results_supply_every_tab(tmp_path):
             else:
                 assert current["metrics"] == {}
     export(report, tmp_path)
-    import csv
-
     with (tmp_path / "static-latency-runs.csv").open() as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows) == 60

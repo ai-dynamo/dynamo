@@ -154,7 +154,12 @@ names the planners it has no series for, and draws Static's fixed fleet as
 constants. A series is accepted only for the selected result: its source must
 be the result file with the selected SHA-256, or the telemetry file with the
 SHA-256 that result recorded, and its arrivals must add up to the trace's
-requests. Replacing a result drops its series.
+requests. `publish_latest.py` drops the series of a result it replaces.
+`build_leaderboards.py` does not: after a result is replaced in any other way,
+it stops with `Timeline of <job> rejected` until
+`python extract_timelines.py import <directory>` has run. That command merges
+the reduced runs of a directory, which may be empty, and removes every series
+whose result is no longer selected.
 
 The series are reduced where the raw results are; no simulation is started:
 
@@ -223,7 +228,8 @@ plus 3 × the largest per-worker GPU cost**. The starting fleet is unchanged.
 Default worker bounds reserve one worker per active pool and impose no additional count cap.
 The plan records baseline GPUs and maximum GPUs separately.
 Import rejects configured or executed budgets that differ from
-this campaign policy, and publication requires a resident-GPU audit.
+this campaign policy. Import and publication both require a resident-GPU audit
+of every result.
 Active, starting and draining workers all consume that budget. Retired results
 are removed; pending replacements do not enter scores or ranks.
 
@@ -234,7 +240,9 @@ receive average ranks and fractional win credit.
 
 Latency cells combine good rate, mean TTFT/SLO and mean ITL/SLO. Red means good
 rate below 20% or either latency ratio at least 5. Otherwise yellow means good
-rate at most 50% or either ratio above 1. Missing values never become zero.
+rate at most 50% or either ratio above 1. Missing values never become zero: a
+mean latency that a run did not report is no red signal, and the good rate and
+the other mean decide whether the result is red and needs a diagnosis.
 `experiment-setup.json` supplies verified worker and simulated GPU allocations.
 `engines.json` supplies the engine settings of the
 [Datasets tab](#datasets-tab).
@@ -257,7 +265,9 @@ are unnecessary for that operation.
 `export_completed.py <campaign-directory> <export-directory>` reduces successful
 CPU results; add `--knowline` for KnowLine campaigns. It audits the preserved CPU
 session telemetry or verifies an existing archive receipt. It requires a resident-GPU
-audit and preserves the full-trace metrics and hashes.
+audit and preserves the full-trace metrics and hashes. A saved export is kept
+only for the run that is on disk: a result that is newer than its export, or
+differs from it in size, configuration or receipt, is exported again.
 
 The saved results were published with `publish_latest.py`. Dynamo-planner's 60
 results are runs with a planner configuration per case
@@ -272,6 +282,13 @@ incrementally and rebuilds the pages. A case/controller key has only its current
 result. The publisher validates full request counts, trace hashes, SLOs, windows
 and budget evidence. It refreshes analysis against the selected result hashes;
 summary-only explanations are explicitly distinguished from timeline diagnoses.
+The merge is made in a copy of `inputs/`. The live files are replaced only when
+the report, the diagnoses and the trace view of that copy build, so a rejected
+export leaves the previous snapshot as it was. Publishers of one inputs
+directory on a machine take turns. A Dynamo-planner result is replaced only by
+a run with the planner configuration that `configs/60traces/comparison.yaml`
+names for its case; a run with other settings is a separate experiment and is
+rejected.
 To refresh queue and worker evidence on the machine holding the raw results, run
 `extract_diagnostics.py --manifest <selected-results.json> --results-root <campaign> --output <diagnostics>`
 (use `--knowline-campaign` for KnowLine). The manifest is a JSON file you write
@@ -287,10 +304,15 @@ It checks resident GPUs from native telemetry, including active, starting and
 draining worker IDs, and publication requires its audit receipt.
 
 Run `python -m pytest -q test_leaderboards.py` for evidence and ranking checks,
-and `python -m pytest -q test_engines.py` for the engine settings and the pages
-a build writes and removes.
+`python -m pytest -q test_engines.py` for the engine settings and the pages
+a build writes and removes, and `python -m pytest -q test_publish_latest.py`
+for publication.
 `CHROME_ENDPOINT=http://127.0.0.1:9222 node check_browser.mjs` checks the six
-tabs in Chrome and writes `browser-validation.json`. It covers:
+tabs in Chrome and writes `browser-validation.json`. The receipt records the
+SHA-256 of every page it checked. It is written only when all six pass and
+none changed during the run, so a receipt whose digests differ from the pages
+beside it belongs to an earlier build. A report with pending results is
+checked against the traces and planners it holds. The check covers:
 
 - every tab: the navigation, the planner notes, where the GPU allowance is
   stated, no sideways scroll at 360, 390 and 650 px, and content that fills a
