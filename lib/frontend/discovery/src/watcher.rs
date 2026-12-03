@@ -22,7 +22,7 @@ use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
-use dynamo_frontend_protocols::types::generic::actions::ActionFrame;
+use dynamo_frontend_protocols::types::generic::actions::{ActionFrame, ActionResponse};
 use dynamo_frontend_protocols::types::generic::realtime::{
     DynamoRealtimeClientEvent, RealtimeServerEvent,
 };
@@ -1115,7 +1115,7 @@ impl ModelWatcher {
             if card.model_type.supports_actions() {
                 // `Text` is overloaded for Actions too; frames pass through opaque.
                 let action_router =
-                    PushRouter::<ActionFrame, Annotated<ActionFrame>>::from_client_with_options(
+                    PushRouter::<ActionFrame, ActionResponse>::from_client_with_options(
                         client.clone(),
                         router_config.router_mode,
                         dynamo_router_host::plugins::push_router_options(),
@@ -1279,6 +1279,13 @@ impl ControllerHost for ModelWatcher {
         let router_mode =
             role_routing::serving_set_routing(card.router_config.as_ref(), &self.router_config)
                 .router_mode;
+        anyhow::ensure!(
+            !card.model_type.supports_actions()
+                || matches!(router_mode, RouterMode::RoundRobin | RouterMode::Random),
+            "model '{}': OpenPI action policies require round-robin or random routing; got {}",
+            card.name(),
+            router_mode.telemetry_label(),
+        );
         anyhow::ensure!(
             card.model_input != ModelInput::Text || !router_mode.is_kv_routing(),
             "model '{}': KV routing is incompatible with text-input workers (e.g. vLLM \
@@ -1582,6 +1589,12 @@ impl ControllerHost for ModelWatcher {
 
 fn validate_card_shape(card: &ModelDeploymentCard) -> anyhow::Result<()> {
     anyhow::ensure!(!card.name().is_empty(), "model name cannot be empty");
+    anyhow::ensure!(
+        !card.model_type.supports_actions() || card.model_input == ModelInput::Text,
+        "model '{}': OpenPI action policies require text input; got {}",
+        card.name(),
+        card.model_input.as_str(),
+    );
     let worker_type = effective_worker_type(card.worker_type, card.model_type);
     if worker_type == WorkerType::Prefill {
         anyhow::ensure!(
@@ -3427,6 +3440,86 @@ request_classifier:
                 "{router_mode:?}: transcription engine not registered"
             );
         }
+    }
+
+    #[test]
+    fn actions_require_text_input_even_when_combined_with_other_model_types() {
+        let mut card = ModelDeploymentCard::with_name_only("robot");
+        for (input, other_type) in [
+            (ModelInput::Tokens, ModelType::Chat),
+            (ModelInput::Tensor, ModelType::TensorBased),
+        ] {
+            card.model_input = input;
+            card.model_type = ModelType::Actions | other_type;
+            assert!(
+                validate_card_shape(&card)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("require text input")
+            );
+        }
+        card.model_input = ModelInput::Text;
+        card.model_type = ModelType::Actions;
+        validate_card_shape(&card).unwrap();
+    }
+
+    #[tokio::test]
+    async fn actions_require_round_robin_or_random_after_worker_override() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        for frontend_mode in [RouterMode::RoundRobin, RouterMode::LeastLoaded] {
+            let watcher = ModelWatcher::new(
+                drt.clone(),
+                Arc::new(ModelManager::new()),
+                RouterConfig {
+                    router_mode: frontend_mode,
+                    ..Default::default()
+                },
+                0,
+                None,
+                None,
+                None,
+                Arc::new(Metrics::new()),
+            );
+            for (worker_mode, supported) in [
+                (None, frontend_mode == RouterMode::RoundRobin),
+                (Some(RouterMode::RoundRobin), true),
+                (Some(RouterMode::Random), true),
+                (Some(RouterMode::Direct), false),
+                (Some(RouterMode::KV), false),
+                (Some(RouterMode::LeastLoaded), false),
+                (Some(RouterMode::DeviceAwareWeighted), false),
+                (Some(RouterMode::PowerOfTwoChoices), false),
+            ] {
+                let mut card = ModelDeploymentCard::with_name_only("robot");
+                card.model_type = ModelType::Actions;
+                card.model_input = ModelInput::Text;
+                card.router_config = worker_mode.map(|router_mode| RouterConfig {
+                    router_mode,
+                    ..Default::default()
+                });
+                let DiscoveryEvent::Added(instance) = discovered_card("policies", 1, &card) else {
+                    unreachable!();
+                };
+                let result = watcher.normalize(instance, &NamespaceFilter::Global);
+                if supported {
+                    assert!(result.unwrap().is_some());
+                } else {
+                    let message = result.unwrap_err().to_string();
+                    assert!(
+                        message.contains("require round-robin or random"),
+                        "{message}"
+                    );
+                    assert!(
+                        message.contains(worker_mode.unwrap_or(frontend_mode).telemetry_label()),
+                        "{message}"
+                    );
+                }
+            }
+        }
+        runtime.shutdown();
     }
 
     #[tokio::test]

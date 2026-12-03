@@ -10,30 +10,41 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
 use dynamo_backend_common::direct::{DirectEngineSpec, register_direct_records};
-use dynamo_frontend_protocols::types::ActionFrame;
+use dynamo_frontend_protocols::types::{ActionFrame, ActionResponse};
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_model_card::model_type::{ModelInput, ModelType};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::component::Instance;
 use dynamo_runtime::engine::{AsyncEngine, async_trait};
+use dynamo_runtime::error::{DynamoError, ErrorType};
 use dynamo_runtime::pipeline::{AddressedRequest, ManyIn, ManyOut, SingleIn, StreamingDispatch};
-use dynamo_runtime::protocols::annotated::Annotated;
 use url::Url;
 
 use engine::DirectOpenPiEngine;
 
+fn error(kind: ErrorType, message: impl Into<String>) -> DynamoError {
+    DynamoError::builder()
+        .error_type(kind)
+        .message(message)
+        .build()
+}
+
 struct ActionDispatch(HashMap<u64, DirectOpenPiEngine>);
 
-type Responses = ManyOut<Annotated<ActionFrame>>;
+type Responses = ManyOut<ActionResponse>;
 
 #[async_trait]
-impl StreamingDispatch<ActionFrame, Annotated<ActionFrame>> for ActionDispatch {
+impl StreamingDispatch<ActionFrame, ActionResponse> for ActionDispatch {
     async fn generate(
         &self,
         _: SingleIn<AddressedRequest<ActionFrame>>,
     ) -> anyhow::Result<Responses> {
-        anyhow::bail!("OpenPI requires a bidirectional action stream")
+        Err(error(
+            ErrorType::InvalidArgument,
+            "OpenPI requires a bidirectional action stream",
+        )
+        .into())
     }
 
     async fn generate_bidirectional(
@@ -44,7 +55,12 @@ impl StreamingDispatch<ActionFrame, Annotated<ActionFrame>> for ActionDispatch {
     ) -> anyhow::Result<Responses> {
         self.0
             .get(&instance.id())
-            .context("unknown OpenPI engine instance")?
+            .ok_or_else(|| {
+                error(
+                    ErrorType::WorkerUnavailable,
+                    "unknown OpenPI engine instance",
+                )
+            })?
             .generate(input)
             .await
     }
@@ -98,9 +114,7 @@ pub async fn serve_direct(
         )?;
         records.extend([endpoint, model]);
     }
-    drt.register_direct_dispatch::<ActionFrame, Annotated<ActionFrame>>(Arc::new(ActionDispatch(
-        engines,
-    )))?;
+    drt.register_direct_dispatch::<ActionFrame, ActionResponse>(Arc::new(ActionDispatch(engines)))?;
     register_direct_records(drt, records).await?;
     Ok(())
 }

@@ -1333,20 +1333,6 @@ impl ModelManager {
             .collect()
     }
 
-    /// Names of the models that serve robot action policies, sorted.
-    pub fn list_action_models(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_action_engine())
-            .map(|(name, _)| name.clone())
-            .collect();
-        names.sort();
-        names
-    }
-
     pub fn list_generate_models(&self) -> Vec<String> {
         self.catalog
             .load()
@@ -1552,16 +1538,23 @@ impl ModelManager {
             .get_transcriptions_engine()
     }
 
-    pub fn get_action_engine(
-        &self,
-        model: &str,
-    ) -> Result<ActionBidirectionalEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_action_engine()
+    /// Select a named action policy (including aliases), or the sole primary policy.
+    pub fn select_action_engine(&self, name: Option<&str>) -> Option<ActionBidirectionalEngine> {
+        let catalog = self.catalog.load();
+        let model = match name {
+            Some(name) => catalog.models.get(name)?,
+            None => {
+                let mut policies = catalog.models.iter().filter(|(name, model)| {
+                    !catalog.aliases.contains_key(*name) && model.has_action_engine()
+                });
+                let (_, only) = policies.next()?;
+                if policies.next().is_some() {
+                    return None;
+                }
+                only
+            }
+        };
+        model.get_action_engine()
     }
 
     pub fn get_realtime_engine(
@@ -2086,30 +2079,6 @@ impl ModelManager {
         Ok(())
     }
 
-    pub fn add_action_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: ActionBidirectionalEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_action_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_actions_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.action_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
     pub fn add_generate_model(
         &self,
         model: &str,
@@ -2239,13 +2208,6 @@ impl ModelManager {
 
     pub fn remove_realtime_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_realtime_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_action_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_actions_{}", model);
         self.remove_worker_set(model, &namespace)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
@@ -5273,6 +5235,56 @@ mod tests {
         ));
     }
 
+    fn commit_action_policy(manager: &ModelManager, name: &str, aliases: &[&str]) {
+        let mut card = ModelDeploymentCard::with_name_only(name);
+        card.model_type = ModelType::Actions;
+        card.model_input = dynamo_model_card::model_type::ModelInput::Text;
+        card.worker_type = Some(WorkerType::Aggregated);
+        card.aliases = aliases.iter().map(|name| name.to_string()).collect();
+        let mut workers =
+            WorkerSet::new("deployment".into(), card.mdcsum().to_string(), card.clone());
+        workers.action_engine = Some(Arc::new(UncalledEngine));
+        manager
+            .commit_discovery_group(name, name, workers, vec![(name.to_string(), card)], vec![])
+            .unwrap();
+    }
+
+    #[test]
+    fn action_policy_selection_counts_primary_models_and_accepts_explicit_aliases() {
+        let manager = ModelManager::new();
+        manager
+            .add_completions_model("text", "ck", Arc::new(UncalledEngine))
+            .unwrap();
+        assert!(manager.select_action_engine(None).is_none());
+        assert!(manager.select_action_engine(Some("text")).is_none());
+
+        commit_action_policy(&manager, "first", &["first-alias", "another-alias"]);
+        let first = manager.select_action_engine(Some("first")).unwrap();
+        for name in [None, Some("first-alias"), Some("another-alias")] {
+            assert!(Arc::ptr_eq(
+                &first,
+                &manager.select_action_engine(name).unwrap()
+            ));
+        }
+        assert!(manager.select_action_engine(Some("missing")).is_none());
+
+        commit_action_policy(&manager, "second", &[]);
+        let second = manager.select_action_engine(Some("second")).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(manager.select_action_engine(None).is_none());
+        assert!(Arc::ptr_eq(
+            &first,
+            &manager.select_action_engine(Some("first-alias")).unwrap()
+        ));
+
+        manager.remove_discovery_group("first").unwrap();
+        assert!(manager.select_action_engine(Some("first-alias")).is_none());
+        assert!(Arc::ptr_eq(
+            &second,
+            &manager.select_action_engine(None).unwrap()
+        ));
+    }
+
     /// Registers one model that occupies `model_type`. Returns false when this test has no
     /// way to occupy that unit, which is the signal the caller turns into a failure.
     fn register_model_occupying(manager: &ModelManager, model_type: ModelType) -> bool {
@@ -5300,7 +5312,8 @@ mod tests {
                 Arc::new(crate::engines::EchoBidirectionalEngine),
             )
         } else if model_type == ModelType::Actions {
-            manager.add_action_model(name, "ck", Arc::new(UncalledEngine))
+            commit_action_policy(manager, name, &[]);
+            return true;
         } else if model_type == ModelType::Classify {
             manager.add_classify_model(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Pooling {

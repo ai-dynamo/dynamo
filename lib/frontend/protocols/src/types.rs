@@ -202,6 +202,8 @@ pub mod generic {
     pub mod actions {
         use super::*;
         use bytes::Bytes;
+        use dynamo_runtime::error::{DynamoError, ErrorType};
+        use dynamo_runtime::protocols::maybe_error::MaybeError;
         use serde::{Deserialize, Serialize};
 
         /// What one [`ActionFrame`] carries.
@@ -213,8 +215,8 @@ pub mod generic {
             Binary,
             /// A text WebSocket message; `data` is its UTF-8 payload.
             Text,
-            /// The sender closed the connection. Sent by a worker to make the
-            /// frontend close the WebSocket; `code` and `reason` are optional.
+            /// Either peer closed the connection. The relay forwards the optional
+            /// close code and reason to the other peer.
             Close,
         }
 
@@ -252,6 +254,49 @@ pub mod generic {
             }
         }
 
+        /// Worker annotation whose ordinary WebSocket Close can also report a policy failure.
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct ActionResponse(pub Annotated<ActionFrame>);
+
+        impl ActionResponse {
+            pub fn from_data(frame: ActionFrame) -> Self {
+                Self(Annotated::from_data(frame))
+            }
+        }
+
+        impl MaybeError for ActionResponse {
+            fn from_err(error: impl std::error::Error + 'static) -> Self {
+                Self(Annotated::from_err(error))
+            }
+
+            fn err(&self) -> Option<DynamoError> {
+                if self.0.error.is_some() || self.0.is_error() {
+                    return self.0.error.clone().or_else(|| self.0.err());
+                }
+                let frame = self.0.data.as_ref()?;
+                if frame.kind != ActionFrameKind::Close {
+                    return None;
+                }
+                let kind = match frame.code? {
+                    1002 | 1003 | 1007 | 1008 => ErrorType::InvalidRequest,
+                    1009 => ErrorType::PayloadTooLarge,
+                    1010 | 1014 => ErrorType::BackendProtocol,
+                    1011 => ErrorType::Internal,
+                    1012 => ErrorType::WorkerUnavailable,
+                    1013 => ErrorType::WorkerOverloaded,
+                    // Normal and application-defined codes carry no portable error semantics.
+                    _ => return None,
+                };
+                Some(
+                    DynamoError::builder()
+                        .error_type(kind)
+                        .message("OpenPI policy closed the session")
+                        .build(),
+                )
+            }
+        }
+
         /// A [`BidirectionalStreamingEngine`] for robot action policies served
         /// over the OpenPI WebSocket protocol (`/v1/realtime/robot/openpi`).
         ///
@@ -260,7 +305,62 @@ pub mod generic {
         /// worker yields back to the socket. The worker owns the protocol
         /// (handshake, sessions, limits), so the frontend never decodes `data`.
         pub type ActionBidirectionalEngine =
-            BidirectionalStreamingEngine<ActionFrame, Annotated<ActionFrame>>;
+            BidirectionalStreamingEngine<ActionFrame, ActionResponse>;
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn legacy_close_reports_policy_error_without_changing_worker_bytes() {
+                for (code, expected) in [
+                    (1000, None),
+                    (1001, None),
+                    (1008, Some(ErrorType::InvalidRequest)),
+                    (1009, Some(ErrorType::PayloadTooLarge)),
+                    (1010, Some(ErrorType::BackendProtocol)),
+                    (1011, Some(ErrorType::Internal)),
+                    (1012, Some(ErrorType::WorkerUnavailable)),
+                    (1013, Some(ErrorType::WorkerOverloaded)),
+                    (4001, None),
+                ] {
+                    let worker = Annotated::from_data(ActionFrame {
+                        kind: ActionFrameKind::Close,
+                        data: Bytes::new(),
+                        code: Some(code),
+                        reason: Some("policy response".to_string()),
+                    });
+                    assert!(worker.err().is_none());
+                    let old_wire = rmp_serde::to_vec_named(&worker).unwrap();
+                    let response: ActionResponse = rmp_serde::from_slice(&old_wire).unwrap();
+                    assert_eq!(response.err().map(|error| error.error_type()), expected);
+                    let new_wire = rmp_serde::to_vec_named(&response).unwrap();
+                    assert_eq!(new_wire, old_wire);
+                    let old_reader: Annotated<ActionFrame> =
+                        rmp_serde::from_slice(&new_wire).unwrap();
+                    assert_eq!(old_reader.data, worker.data);
+                }
+            }
+
+            #[test]
+            fn action_response_keeps_typed_errors_and_treats_binary_payloads_as_opaque() {
+                let mut frame = ActionFrame::binary(Bytes::from_static(&[0xc1, 0xff]));
+                frame.code = Some(1011);
+                assert!(ActionResponse::from_data(frame.clone()).err().is_none());
+
+                frame.kind = ActionFrameKind::Close;
+                let original = DynamoError::builder()
+                    .error_type(ErrorType::Disconnected)
+                    .message("transport")
+                    .build();
+                let mut annotated = Annotated::from_err(original);
+                annotated.data = Some(frame);
+                assert_eq!(
+                    ActionResponse(annotated).err().unwrap().error_type(),
+                    ErrorType::Disconnected
+                );
+            }
+        }
     }
 
     pub mod realtime {
@@ -283,5 +383,7 @@ pub mod generic {
     }
 }
 
-pub use generic::actions::{ActionBidirectionalEngine, ActionFrame, ActionFrameKind};
+pub use generic::actions::{
+    ActionBidirectionalEngine, ActionFrame, ActionFrameKind, ActionResponse,
+};
 pub use generic::realtime::RealtimeBidirectionalEngine;

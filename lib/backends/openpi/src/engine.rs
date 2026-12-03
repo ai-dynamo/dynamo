@@ -8,20 +8,100 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use async_stream::stream;
-use dynamo_frontend_protocols::types::{ActionFrame, ActionFrameKind};
+use dynamo_frontend_protocols::types::{ActionFrame, ActionFrameKind, ActionResponse};
 use dynamo_runtime::engine::{
     AsyncEngine, AsyncEngineContextProvider, ResponseStream, async_trait,
 };
+use dynamo_runtime::error::{DynamoError, ErrorType};
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
-use dynamo_runtime::protocols::annotated::Annotated;
-use futures::{SinkExt, StreamExt};
+use dynamo_runtime::protocols::maybe_error::MaybeError;
+use futures::{Sink, SinkExt, Stream, StreamExt};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_rustls::rustls;
-use tokio_tungstenite::{Connector, connect_async_tls_with_config, tungstenite::Message};
+use tokio_tungstenite::{
+    Connector, connect_async_tls_with_config,
+    tungstenite::{Error as WebSocketError, Message, protocol::CloseFrame},
+};
+use tracing::Instrument;
 use url::Url;
 
+use super::error;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn cancelled() -> DynamoError {
+    error(ErrorType::Cancelled, "OpenPI client disconnected")
+}
+
+fn policy_close(close: Option<CloseFrame>) -> ActionResponse {
+    let (code, reason) = close
+        .map(|close| (u16::from(close.code), close.reason.to_string()))
+        .unzip();
+    ActionResponse::from_data(ActionFrame {
+        kind: ActionFrameKind::Close,
+        data: Default::default(),
+        code,
+        reason,
+    })
+}
+
+/// Drive client writes independently, including while the frontend is blocked sending a reply.
+async fn write_requests(
+    mut requests: impl Stream<Item = ActionFrame> + Unpin,
+    mut sink: impl Sink<Message, Error = WebSocketError> + Unpin,
+    context: dynamo_runtime::engine::Context,
+    wait_for_close: oneshot::Receiver<()>,
+) -> Result<(), DynamoError> {
+    let forward = async {
+        while let Some(frame) = requests.next().await {
+            let message = match frame.kind {
+                ActionFrameKind::Binary => Message::Binary(frame.data),
+                ActionFrameKind::Text => Message::Text(frame.data.try_into().map_err(|_| {
+                    error(
+                        ErrorType::InvalidRequest,
+                        "invalid UTF-8 in OpenPI client text",
+                    )
+                })?),
+                ActionFrameKind::Close => {
+                    // Mark the initiator before sending: the peer may echo this immediately.
+                    context.mark_client_disconnected();
+                    return Ok(frame.code.map(|code| CloseFrame {
+                        code: code.into(),
+                        reason: frame.reason.unwrap_or_default().into(),
+                    }));
+                }
+            };
+            timeout(SOCKET_WRITE_TIMEOUT, sink.send(message))
+                .await
+                .map_err(|_| error(ErrorType::ResponseTimeout, "OpenPI engine write timed out"))?
+                .map_err(|cause| {
+                    error(
+                        ErrorType::Disconnected,
+                        format!("OpenPI engine write failed: {cause}"),
+                    )
+                })?;
+        }
+        Ok::<_, DynamoError>(None)
+    };
+    let close = tokio::select! {
+        biased;
+        peer = wait_for_close => {
+            if peer.is_ok() {
+                // Tungstenite queued the echo when the reader received the close.
+                let _ = timeout(CLOSE_DRAIN_TIMEOUT, sink.flush()).await;
+                return Ok(());
+            }
+            None // The consumer dropped the response stream.
+        }
+        _ = context.stopped() => None,
+        close = forward => close?,
+    };
+    let _ = timeout(CLOSE_DRAIN_TIMEOUT, sink.send(Message::Close(close))).await;
+    Ok::<_, DynamoError>(())
+}
 
 pub(crate) struct DirectOpenPiEngine {
     url: Url,
@@ -54,86 +134,137 @@ impl DirectOpenPiEngine {
 }
 
 #[async_trait]
-impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<Annotated<ActionFrame>>, anyhow::Error>
+impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, anyhow::Error>
     for DirectOpenPiEngine
 {
     async fn generate(
         &self,
         input: ManyIn<ActionFrame>,
-    ) -> anyhow::Result<ManyOut<Annotated<ActionFrame>>> {
+    ) -> anyhow::Result<ManyOut<ActionResponse>> {
         let (requests, context) = input.into_parts();
-        let mut requests = requests.take().context("missing OpenPI request stream")?;
-        let (socket, _) = timeout(
-            Duration::from_secs(5),
-            connect_async_tls_with_config(
-                self.url.as_str(),
-                None,
-                true,
-                Some(self.connector.clone()),
-            ),
-        )
-        .await
-        .context("OpenPI engine handshake timed out")??;
-        let (mut sink, mut source) = socket.split();
+        let requests = requests.take().context("missing OpenPI request stream")?;
         let context = context.context();
-        let writer_context = context.clone();
+        let connect = connect_async_tls_with_config(
+            self.url.as_str(),
+            None,
+            true,
+            Some(self.connector.clone()),
+        );
+        let (socket, _) = tokio::select! {
+            biased;
+            _ = context.stopped() => return Err(cancelled().into()),
+            result = timeout(HANDSHAKE_TIMEOUT, connect) => result
+                .map_err(|_| error(ErrorType::ConnectionTimeout, "OpenPI engine handshake timed out"))?
+                .map_err(|cause| error(ErrorType::CannotConnect, format!("OpenPI engine handshake failed: {cause}")))?,
+        };
+        let (sink, mut source) = socket.split();
+        let (peer_closed, wait_for_close) = oneshot::channel();
 
         // A backpressured write must not block server-first metadata or a peer close.
-        let mut writer = tokio::spawn(async move {
-            let forward = async {
-                while let Some(frame) = requests.next().await {
-                    let message = match frame.kind {
-                        ActionFrameKind::Binary => Message::Binary(frame.data),
-                        ActionFrameKind::Text => Message::Text(frame.data.try_into()?),
-                        ActionFrameKind::Close => break,
-                    };
-                    timeout(SOCKET_WRITE_TIMEOUT, sink.send(message)).await??;
-                }
-                anyhow::Ok(())
-            };
-            let result = tokio::select! {
-                biased;
-                _ = writer_context.stopped() => Ok(()),
-                result = forward => result,
-            };
-            let _ = timeout(CLOSE_DRAIN_TIMEOUT, sink.close()).await;
-            result
-        });
+        let mut writer = tokio::spawn(
+            write_requests(requests, sink, context.clone(), wait_for_close).in_current_span(),
+        );
 
+        let reader_context = context.clone();
         let output = stream! {
-            loop {
+            let client_closed = || reader_context.is_client_disconnected() || reader_context.is_stopped();
+            let failure = loop {
                 let message = tokio::select! {
-                    result = &mut writer => {
-                        if let Err(error) = result.map_err(anyhow::Error::from).and_then(|r| r) {
-                            tracing::debug!(%error, "OpenPI engine WebSocket write failed");
-                            yield Annotated::from_error("OpenPI engine write failed");
-                        }
-                        break;
-                    }
+                    result = &mut writer => break match result {
+                        Ok(Ok(())) => cancelled(),
+                        Ok(Err(error)) => error,
+                        Err(_) => error(ErrorType::Internal, "OpenPI engine writer task failed"),
+                    },
                     message = source.next() => message,
                 };
                 let frame = match message {
                     Some(Ok(Message::Binary(data))) => ActionFrame::binary(data),
                     Some(Ok(Message::Text(text))) => ActionFrame::text(text),
                     Some(Ok(Message::Close(close))) => {
-                        let (code, reason) = close.map(|c| (c.code.into(), c.reason.to_string())).unzip();
-                        yield Annotated::from_data(ActionFrame {
-                            kind: ActionFrameKind::Close, data: Default::default(), code, reason,
-                        });
-                        break;
+                        let _ = peer_closed.send(());
+                        if client_closed() { break cancelled(); }
+                        yield policy_close(close);
+                        return;
                     }
                     // Tungstenite handles ping/pong on this hop.
                     Some(Ok(_)) => continue,
-                    Some(Err(error)) => {
-                        tracing::debug!(%error, "OpenPI engine WebSocket read failed");
-                        yield Annotated::from_error("OpenPI engine connection lost");
-                        break;
-                    }
-                    None => break,
+                    Some(Err(cause)) => break error(ErrorType::Disconnected, format!("OpenPI engine read failed: {cause}")),
+                    None => break error(ErrorType::Disconnected, "OpenPI engine ended without a close frame"),
                 };
-                yield Annotated::from_data(frame);
-            }
+                yield ActionResponse::from_data(frame);
+            };
+            yield ActionResponse::from_err(if client_closed() { cancelled() } else { failure });
         };
         Ok(ResponseStream::new(Box::pin(output), context))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn client_close_forwards_its_code_and_reason_and_marks_cancellation() {
+        let input = futures::stream::iter([ActionFrame {
+            kind: ActionFrameKind::Close,
+            data: Default::default(),
+            code: Some(4001),
+            reason: Some("client finished".into()),
+        }]);
+        let context = dynamo_runtime::pipeline::Context::new(()).context();
+        let (_peer, wait_for_close) = oneshot::channel();
+        let (sink, mut messages) = futures::channel::mpsc::unbounded();
+        let sink = sink.sink_map_err(|_| WebSocketError::ConnectionClosed);
+        write_requests(input, sink, context.clone(), wait_for_close)
+            .await
+            .unwrap();
+        assert!(context.is_client_disconnected());
+        assert!(!context.is_stopped());
+        let Some(Message::Close(Some(close))) = messages.next().await else {
+            panic!("expected a close frame")
+        };
+        assert_eq!(u16::from(close.code), 4001);
+        assert_eq!(close.reason.as_str(), "client finished");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_reader_stops_a_writer_with_an_idle_client() {
+        let context = dynamo_runtime::pipeline::Context::new(()).context();
+        let (peer, wait_for_close) = oneshot::channel();
+        let (sink, mut messages) = futures::channel::mpsc::unbounded();
+        let sink = sink.sink_map_err(|_| WebSocketError::ConnectionClosed);
+        drop(peer);
+        write_requests(futures::stream::pending(), sink, context, wait_for_close)
+            .await
+            .unwrap();
+        assert_eq!(messages.next().await, Some(Message::Close(None)));
+        assert_eq!(messages.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_broken_engine_write_reports_a_transport_fault() {
+        let input = futures::stream::iter([ActionFrame::binary(vec![42])]);
+        let context = dynamo_runtime::pipeline::Context::new(()).context();
+        let (_peer, wait_for_close) = oneshot::channel();
+        let sink =
+            futures::sink::unfold((), |(), _| async { Err(WebSocketError::ConnectionClosed) });
+        let failure = write_requests(input, Box::pin(sink), context, wait_for_close)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error_type(), ErrorType::Disconnected);
+    }
+
+    #[test]
+    fn policy_close_preserves_the_wire_code_reason_and_empty_status() {
+        let response = policy_close(Some(CloseFrame {
+            code: 4001.into(),
+            reason: "policy reason".into(),
+        }));
+        let frame = response.0.data.unwrap();
+        assert_eq!(frame.code, Some(4001));
+        assert_eq!(frame.reason.as_deref(), Some("policy reason"));
+        let empty = policy_close(None).0.data.unwrap();
+        assert_eq!(empty.code, None);
+        assert_eq!(empty.reason, None);
     }
 }

@@ -906,6 +906,8 @@ OpenPI uses WebSockets and routes each client session to one policy replica.
 </ParamField>
 
 <ParamField path="--engine-url" type="string" default="[]">
+  Both backends require `--direct`.
+
   For SGLang, supply the gRPC endpoint, as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
   option to list several engines. List one URL per SGLang node: each of a data-parallel node's
   gRPC listeners reports the whole node, so listing two of them serves the node twice. Each engine reports its own role (aggregated, prefill, or decode), model, and
@@ -913,9 +915,10 @@ OpenPI uses WebSockets and routes each client session to one policy replica.
 
   For OpenPI, supply a full `ws://` or `wss://` URL including the policy path.
   All listed OpenPI URLs serve replicas of the same `--model-name`.
-  Clients connect to `/v1/realtime/robot/openpi`. Use round-robin (default) or random routing.
-  OpenPI dials the selected replica on client connection. An offline URL stays in the configured pool.
-  Requires `--direct`.
+  Clients connect to `/v1/realtime/robot/openpi?model=<name>`. They can omit `model` when the frontend serves a single policy.
+  Set `--router-mode` to `round-robin` (the default) or `random`. Other modes fail at startup in direct OpenPI mode.
+  Dynamo connects to one replica per session. If the connection fails, the client receives WebSocket close code 1011.
+  By default, Dynamo temporarily skips that replica for new sessions. Periodic reconciliation makes it eligible again.
 
   Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
   command line replaces them.

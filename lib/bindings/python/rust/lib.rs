@@ -876,6 +876,13 @@ fn register_model<'p>(
         }
     }
 
+    let is_actions = model_type.inner.supports_actions();
+    if is_actions && !matches!(model_input, ModelInput::Text) {
+        return Err(PyValueError::new_err(
+            "register_model: ModelType.Actions requires ModelInput.Text for WebSocket frames",
+        ));
+    }
+
     let model_input = match model_input {
         ModelInput::Text => dynamo_model_card::model_type::ModelInput::Text,
         ModelInput::Tokens => dynamo_model_card::model_type::ModelInput::Tokens,
@@ -887,7 +894,6 @@ fn register_model<'p>(
     let is_audios = model_type.inner.supports_audios();
     let is_videos = model_type.inner.supports_videos();
     let is_realtime = model_type.inner.supports_realtime();
-    let is_actions = model_type.inner.supports_actions();
 
     let model_type_obj = model_type.inner;
     let tensor_model_config = parse_tensor_model_config(tensor_model_config)?;
@@ -1033,15 +1039,13 @@ fn register_model<'p>(
             card.worker_type = worker_type_value;
             card.needs = needs_value.clone();
             card.user_data = user_data_json;
-            // The audio handler resolves aliases to the primary model name.
-            // Preserve the existing alias behavior for other minimal-card types.
-            if is_audios {
+            if is_audios || is_actions {
                 card.set_aliases(model_aliases);
             } else if !model_aliases.is_empty() {
                 tracing::warn!(
                     model_name = %model_name,
                     "Ignoring served-model-name aliases: not supported for \
-                     non-audio minimal model cards"
+                     this minimal model card"
                 );
             }
 

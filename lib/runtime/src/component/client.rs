@@ -1540,7 +1540,7 @@ mod tests {
         let endpoint = component.endpoint("test_endpoint".to_string());
 
         // Use a short reconcile interval for faster tests
-        let client = Client::with_reconcile_interval(endpoint, TEST_RECONCILE_INTERVAL)
+        let client = Client::with_reconcile_interval(endpoint.clone(), TEST_RECONCILE_INTERVAL)
             .await
             .unwrap();
 
@@ -1567,6 +1567,27 @@ mod tests {
             client.instance_ids_avail().is_empty(),
             "After reconciliation, instance_avail should match instance_source"
         );
+
+        // An inhibited replica still present in discovery becomes selectable on the next
+        // tick without a fresh registration or a membership update.
+        let worker_id = drt.connection_id();
+        let mut available = client.instance_avail_watcher();
+        endpoint.register_endpoint_instance().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            available
+                .wait_for(|ids| ids.contains(&worker_id))
+                .await
+                .unwrap();
+            client.report_instance_down(worker_id);
+            assert!(!client.instance_ids_free().contains(&worker_id));
+            available
+                .wait_for(|ids| ids.contains(&worker_id))
+                .await
+                .unwrap();
+            assert!(client.instance_ids_free().contains(&worker_id));
+        })
+        .await
+        .expect("a still-discovered worker should return to routing");
 
         rt.shutdown();
     }

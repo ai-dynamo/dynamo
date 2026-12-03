@@ -21,10 +21,10 @@ pub(super) const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) type Writer = SplitSink<WebSocket, Message>;
 pub(super) type Reader = SplitStream<WebSocket>;
 
+/// A session returns its final Close frame, or `None` if the connection is already closing.
 pub(super) fn upgrade(
     upgrade: WebSocketUpgrade,
     state: Arc<State>,
-    normal_reason: &'static str,
     session: impl for<'a> FnOnce(
         &'a mut Writer,
         &'a mut Reader,
@@ -48,15 +48,17 @@ pub(super) fn upgrade(
             _ = cancel.cancelled() => None,
             close = session(&mut writer, &mut reader, &state) => close,
         };
-        let message = if cancel.is_cancelled() {
-            close_message(close_code::RESTART, "service restarting")
-        } else {
-            close.unwrap_or_else(|| close_message(close_code::NORMAL, normal_reason))
-        };
         tokio::select! {
             biased;
             _ = async {
-                let _ = writer.send(message).await;
+                let close = if cancel.is_cancelled() {
+                    Some(close_message(close_code::RESTART, "service restarting"))
+                } else {
+                    close
+                };
+                if let Some(close) = close {
+                    let _ = writer.send(close).await;
+                }
                 // Flush the automatic reply even when the peer already sent Close.
                 let _ = writer.close().await;
             } => {},

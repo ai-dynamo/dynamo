@@ -93,12 +93,12 @@ async fn realtime_ws_handler(
     State(state): State<Arc<service_v2::State>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    websocket::upgrade(
-        upgrade,
-        state,
-        "stream complete",
-        |writer, reader, state| Box::pin(handle_socket(writer, reader, state)),
-    )
+    websocket::upgrade(upgrade, state, |writer, reader, state| {
+        Box::pin(async move {
+            let close = handle_socket(writer, reader, state).await;
+            Some(close.unwrap_or_else(|| close_message(close_code::NORMAL, "stream complete")))
+        })
+    })
 }
 
 async fn handle_socket(
