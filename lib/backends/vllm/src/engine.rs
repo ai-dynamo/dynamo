@@ -859,6 +859,11 @@ impl LLMEngine for VllmEngine {
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;
         }
+        if proto_request.media_io_kwargs.is_some() && !self.model.supports_media_io_kwargs() {
+            return Err(client::invalid_argument(
+                "media_io_kwargs requires vLLM 0.34.1rc0 or later with vllm-proto 0.7.0 or later; upgrade the vLLM gRPC server",
+            ));
+        }
         proto_request.model.clone_from(&self.model.served_name);
         if self.model.is_base_model_name(&proto_request.lora_name) {
             // Routers may address the base model by name through the adapter field.
@@ -1091,6 +1096,7 @@ impl LLMEngine for VllmEngine {
                 let level = sleep_level(body)?;
                 let mode = pause_mode(body, "sleep")?;
                 grpc.sleep(crate::proto::SleepRequest {
+                    reset_connector: None,
                     level,
                     mode: mode as i32,
                 })

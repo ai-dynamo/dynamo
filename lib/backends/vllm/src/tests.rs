@@ -1618,8 +1618,10 @@ async fn encoder_cache_handoff_is_opaque_for_e_pd_and_e_p_d() {
 
 #[tokio::test]
 async fn video_encoder_cache_handoff_for_e_pd_and_e_p_d() {
-    assert_encoder_cache_handoff(epd_video_request()).await;
-    assert_encoder_cache_handoff(epd_image_video_request()).await;
+    for mut request in [epd_video_request(), epd_image_video_request()] {
+        request.media_io_kwargs = Some(json!({"video":{"fps":2,"num_frames":256}}));
+        assert_encoder_cache_handoff(request).await;
+    }
 }
 
 async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
@@ -1674,6 +1676,13 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
         let requests = server.service.requests.lock().await;
         let encode_wire = requests.last().expect("encode request");
         assert_eq!(wire_media(encode_wire), expected_media);
+        assert_eq!(
+            encode_wire
+                .media_io_kwargs
+                .clone()
+                .map(|value| struct_to_json_v14(value, "vLLM", "media_io_kwargs").unwrap()),
+            source_request.media_io_kwargs
+        );
         assert!(
             encode_wire
                 .kv
@@ -1713,6 +1722,14 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
             .cloned()
             .expect("downstream request");
         assert_eq!(wire_media(&downstream_wire), expected_media, "{topology}");
+        assert_eq!(
+            downstream_wire
+                .media_io_kwargs
+                .clone()
+                .map(|value| struct_to_json_v14(value, "vLLM", "media_io_kwargs").unwrap()),
+            source_request.media_io_kwargs,
+            "{topology}"
+        );
         let forwarded_ec = struct_to_json_v14(
             downstream_wire
                 .kv
@@ -2880,4 +2897,82 @@ async fn unsupported_features_fail_before_rpc_submission() {
         assert!(result.is_err());
     }
     assert!(server.service.requests.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn media_io_kwargs_require_a_server_that_reads_the_field() {
+    let options = json!({"video":{"fps":2,"num_frames":256}});
+    for (proto_version, engine_version, supported) in [
+        ("0.7.0", "0.34.0", false),
+        ("0.7.0", "0.34.1rc0", true),
+        ("0.6.0", "0.34.1", false),
+    ] {
+        let mut server = server_info();
+        server.proto_version = proto_version.into();
+        server.engine_version = engine_version.into();
+        let (fake, engine) = started_engine(multimodal_model_info(), server).await;
+        let mut input = epd_video_request();
+        input.media_io_kwargs = Some(options.clone());
+        let result = collect_result(&engine, input).await;
+        if supported {
+            result.expect("supported settings");
+            let sent = fake.service.requests.lock().await;
+            assert_eq!(
+                struct_to_json_v14(
+                    sent[0].media_io_kwargs.clone().unwrap(),
+                    "vLLM",
+                    "media_io_kwargs"
+                )
+                .unwrap(),
+                options
+            );
+        } else {
+            let error = result
+                .expect_err("old server must not ignore media options")
+                .to_string();
+            assert!(
+                error.contains("media_io_kwargs requires vLLM 0.34.1rc0"),
+                "{error}"
+            );
+            assert!(fake.service.requests.lock().await.is_empty());
+        }
+        let mut empty = epd_video_request();
+        empty.media_io_kwargs = Some(json!({}));
+        let mut image = epd_image_request();
+        image.media_io_kwargs = Some(options.clone());
+        for input in [empty, image] {
+            collect_result(&engine, input)
+                .await
+                .expect("irrelevant media options remain compatible with older servers");
+            assert!(
+                fake.service
+                    .requests
+                    .lock()
+                    .await
+                    .last()
+                    .unwrap()
+                    .media_io_kwargs
+                    .is_none()
+            );
+        }
+        let mut text = request();
+        text.media_io_kwargs = Some(options.clone());
+        collect_result(&engine, text)
+            .await
+            .expect("text turns ignore global media settings");
+        assert!(
+            fake.service
+                .requests
+                .lock()
+                .await
+                .last()
+                .unwrap()
+                .media_io_kwargs
+                .is_none()
+        );
+        collect_result(&engine, request())
+            .await
+            .expect("requests without options remain compatible");
+        engine.cleanup().await.expect("cleanup");
+    }
 }

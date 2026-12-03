@@ -46,7 +46,7 @@ pub(crate) fn multimodal_model_info() -> pb::ModelInfo {
 
 pub(crate) fn server_info() -> pb::ServerInfo {
     pb::ServerInfo {
-        engine_version: "test-vllm".to_string(),
+        engine_version: "0.34.1rc0".to_string(),
         api_version: "vllm".to_string(),
         instance_id: "test-instance".to_string(),
         parallelism: Some(pb::ParallelismInfo {
@@ -106,6 +106,7 @@ pub(crate) fn sequence_response(
                 }])
                 .unwrap_or_default(),
             finish_info: terminal.then_some(pb::FinishInfo {
+                weight_versions: Default::default(),
                 num_output_tokens: 1,
                 finish_reason: pb::finish_info::FinishReason::Stop as i32,
                 stop_reason: Some(pb::finish_info::StopReason::StopTokenId(2)),
@@ -157,6 +158,7 @@ pub(crate) fn encode_response(
             ranks: Vec::new(),
             candidate_tokens: Vec::new(),
             finish_info: Some(pb::FinishInfo {
+                weight_versions: Default::default(),
                 num_output_tokens: 0,
                 finish_reason: pb::finish_info::FinishReason::Stop as i32,
                 stop_reason: None,

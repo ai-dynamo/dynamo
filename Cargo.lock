@@ -4376,7 +4376,8 @@ dependencies = [
  "tonic 0.14.6",
  "tonic-health 0.14.6",
  "tracing",
- "vllm-proto",
+ "vllm-proto 0.6.0",
+ "vllm-proto 0.7.0",
  "xxhash-rust",
 ]
 
@@ -11726,6 +11727,19 @@ name = "vllm-proto"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "556c39cab83e7b52b85503df323ea8bcc8a65a217be9bd4219d8d831ae20d31b"
+dependencies = [
+ "prost 0.14.3",
+ "prost-types 0.14.3",
+ "protox",
+ "tonic 0.14.6",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "vllm-proto"
+version = "0.7.0"
+source = "git+https://github.com/vllm-project/vllm?rev=24e6c762001615ae2f48512cdaf56869c166aab7#24e6c762001615ae2f48512cdaf56869c166aab7"
 dependencies = [
  "prost 0.14.3",
  "prost-types 0.14.3",

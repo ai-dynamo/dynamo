@@ -9,7 +9,7 @@ use dynamo_backend_common::{
 use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TokenBudget, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
 };
-use pep440_rs::Version;
+use pep440_rs::{Prerelease, PrereleaseKind, Version};
 
 use crate::client;
 use crate::proto as pb;
@@ -119,6 +119,11 @@ impl DiscoveredModel {
                 self.server.proto_version, observed.server.proto_version
             )));
         }
+        if self.supports_media_io_kwargs() != observed.supports_media_io_kwargs() {
+            return Err(client::protocol_error(
+                "vLLM media_io_kwargs support changed between bootstrap and startup",
+            ));
+        }
         Ok(())
     }
 
@@ -134,6 +139,22 @@ impl DiscoveredModel {
     /// Whether vLLM confirms it reads the vllm-proto 0.5 generation controls.
     pub(crate) fn reports_proto_0_6(&self) -> bool {
         parse_proto_version(&self.server.proto_version).is_some_and(|version| version >= PROTO_0_6)
+    }
+
+    pub(crate) fn supports_media_io_kwargs(&self) -> bool {
+        // vLLM 0.34.0 reports proto 0.7.0 without GenerateRequest field 19.
+        parse_proto_version(&self.server.proto_version).is_some_and(|version| version >= (0, 7, 0))
+            && self
+                .server
+                .engine_version
+                .parse::<Version>()
+                .is_ok_and(|version| {
+                    version
+                        >= Version::new([0, 34, 1]).with_pre(Some(Prerelease {
+                            kind: PrereleaseKind::Rc,
+                            number: 0,
+                        }))
+                })
     }
 
     /// Whether vLLM reports version 0.33 or later, including its pre-releases and
@@ -475,7 +496,7 @@ mod tests {
     #[test]
     fn startup_compatibility_tracks_proto_0_6_support() {
         let bootstrap = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
-        for (version, compatible) in [("0.6.1", true), ("", false)] {
+        for (version, compatible) in [("0.7.1", true), ("0.6.1", false), ("", false)] {
             let mut server = server_info();
             server.proto_version = version.to_string();
             let observed = DiscoveredModel::from_proto(model_info(), server).unwrap();
@@ -484,6 +505,30 @@ mod tests {
                 compatible,
                 "{version}"
             );
+        }
+    }
+
+    #[test]
+    fn startup_compatibility_tracks_media_options_beyond_the_proto_version() {
+        let bootstrap = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
+        for (version, compatible) in [
+            ("0.34.0", false),
+            ("0.34.1.dev0", false),
+            ("0.34.1rc0", true),
+            ("0.34.1rc0+cu130", true),
+            ("0.34.1", true),
+            ("0.35.0.dev0", true),
+            ("unknown", false),
+        ] {
+            let mut server = server_info();
+            server.engine_version = version.into();
+            let observed = DiscoveredModel::from_proto(model_info(), server).unwrap();
+            for result in [
+                bootstrap.ensure_startup_compatible(&observed),
+                observed.ensure_startup_compatible(&bootstrap),
+            ] {
+                assert_eq!(result.is_ok(), compatible, "{version}: {result:?}");
+            }
         }
     }
 
