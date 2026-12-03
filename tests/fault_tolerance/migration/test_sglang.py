@@ -924,8 +924,9 @@ def test_request_migration_sglang_exact_continuation(
                     "--enable-deterministic-inference",
                     "--disable-radix-cache",
                 ],
-                # Keep CUDA graphs on (the serving default): without them, the
-                # greedy case also passed without deterministic inference.
+                # Keep CUDA graphs on (the serving default). With the radix cache on and
+                # CUDA graphs off, the greedy case also passed without deterministic
+                # inference.
                 cuda_graph=True,
             )
             for worker_id in ("worker1", "worker2")

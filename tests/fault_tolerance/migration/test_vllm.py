@@ -666,8 +666,8 @@ def test_request_migration_vllm_exact_continuation(
                 frontend.frontend_port,
                 max_model_len=EXACT_MAX_MODEL_LEN,
                 batch_invariant=True,
-                # Keep CUDA graphs on (the serving default): with --enforce-eager
-                # this test also passed without VLLM_BATCH_INVARIANT=1.
+                # Keep CUDA graphs on (the serving default). With prefix caching on and
+                # --enforce-eager, this test also passed without VLLM_BATCH_INVARIANT=1.
                 enforce_eager=False,
                 # The replacement worker served the uninterrupted run; with its
                 # prefix cache on, it would reuse that run's KV instead of
