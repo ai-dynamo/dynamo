@@ -252,10 +252,10 @@ pub enum RuntimeLoraError {
 
 impl RuntimeLoraConfig {
     pub fn from_env() -> Result<Self, RuntimeLoraError> {
-        use dynamo_runtime::config::environment_names::llm;
+        use dynamo_env_names::llm;
 
-        let enabled = dynamo_runtime::config::env_is_truthy(llm::DYN_LORA_RUNTIME_LOAD_ENABLED);
-        let lora_enabled = dynamo_runtime::config::env_is_truthy(llm::DYN_LORA_ENABLED);
+        let enabled = dynamo_truthy::env_is_truthy(llm::DYN_LORA_RUNTIME_LOAD_ENABLED);
+        let lora_enabled = dynamo_truthy::env_is_truthy(llm::DYN_LORA_ENABLED);
         Self::from_flags(enabled, lora_enabled)
     }
 

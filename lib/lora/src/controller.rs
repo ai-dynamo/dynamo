@@ -19,7 +19,6 @@ use crate::routing::table::{LoraReplicaConfig, LoraRoutingTable};
 use crate::routing::{AllocationAlgorithmType, LoraAllocator, create_lora_allocator};
 use crate::state_tracker::{LoraObservedSnapshot, LoraStateTracker};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
-use dynamo_runtime::protocols::EndpointId;
 
 #[derive(Debug, Clone)]
 struct HysteresisState {
@@ -146,7 +145,7 @@ impl LoraController {
 
     /// Start an endpoint controller with isolated, unregistered metrics.
     pub fn start_for_endpoint(
-        endpoint_id: EndpointId,
+        endpoint_id: impl std::fmt::Display,
         config: LoraAllocationConfig,
         routing_table: LoraRoutingTable,
         state_tracker: LoraStateTracker,
@@ -154,7 +153,7 @@ impl LoraController {
         cancel_token: tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
         Self::start_inner(
-            Some(endpoint_id),
+            Some(endpoint_id.to_string()),
             config,
             routing_table,
             state_tracker,
@@ -166,7 +165,7 @@ impl LoraController {
 
     /// Start an endpoint controller with registry-owned metrics.
     pub fn start_for_endpoint_with_metrics(
-        endpoint_id: EndpointId,
+        endpoint_id: impl std::fmt::Display,
         config: LoraAllocationConfig,
         routing_table: LoraRoutingTable,
         state_tracker: LoraStateTracker,
@@ -175,7 +174,7 @@ impl LoraController {
         metrics: ControllerMetrics,
     ) -> tokio::task::JoinHandle<()> {
         Self::start_inner(
-            Some(endpoint_id),
+            Some(endpoint_id.to_string()),
             config,
             routing_table,
             state_tracker,
@@ -186,7 +185,7 @@ impl LoraController {
     }
 
     fn start_inner(
-        endpoint_id: Option<EndpointId>,
+        endpoint_id: Option<String>,
         config: LoraAllocationConfig,
         routing_table: LoraRoutingTable,
         state_tracker: LoraStateTracker,
@@ -219,7 +218,7 @@ impl LoraController {
             controller.metrics = metrics;
         }
         if let Some(endpoint_id) = &endpoint_id {
-            controller.metrics_endpoint = endpoint_id.to_string();
+            controller.metrics_endpoint = endpoint_id.clone();
         }
 
         tokio::spawn(async move {
@@ -227,7 +226,7 @@ impl LoraController {
             let _release_guard = release_guard;
             let mut interval = tokio::time::interval(timestep);
             tracing::info!(
-                endpoint = endpoint_id.as_ref().map(ToString::to_string),
+                endpoint = endpoint_id.as_deref(),
                 timestep_secs = controller.config.timestep_secs,
                 algorithm = controller.allocator.name(),
                 "LoRA allocation controller started"
@@ -237,7 +236,7 @@ impl LoraController {
                 tokio::select! {
                     _ = cancel_token.cancelled() => {
                         tracing::debug!(
-                            endpoint = endpoint_id.as_ref().map(ToString::to_string),
+                            endpoint = endpoint_id.as_deref(),
                             "LoRA allocation controller shutting down"
                         );
                         // `_release_guard` Drop clears CONTROLLER_RUNNING as this task unwinds.
