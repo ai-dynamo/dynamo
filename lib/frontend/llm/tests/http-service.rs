@@ -1696,7 +1696,6 @@ async fn test_concurrent_requests_with_shared_client_request_id() {
         .port(port)
         .enable_chat_endpoints(true)
         .enable_responses_endpoints(true)
-        .enable_anthropic_endpoints(true)
         .build()
         .unwrap();
     let state = service.state_clone();
@@ -2389,7 +2388,6 @@ async fn start_anthropic_first_event_service(
     let service = HttpService::builder()
         .port(port)
         .enable_chat_endpoints(true)
-        .enable_anthropic_endpoints(true)
         .streaming_backend_error_check(BackendErrorCheck::UntilFirstEvent)
         .build()
         .unwrap();
@@ -4325,7 +4323,6 @@ async fn check_reject_media_openai(status: StatusCode) {
 async fn check_reject_media_anthropic(status: StatusCode) {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
-        .enable_anthropic_endpoints(true)
         .media_rejection(
             dynamo_model_card::frontend_config::MediaRejectionConfig::new(true, status.as_u16())
                 .unwrap(),
@@ -4560,7 +4557,6 @@ impl ImageOmissionService {
             .host("127.0.0.1")
             .enable_chat_endpoints(true)
             .enable_responses_endpoints(true)
-            .enable_anthropic_endpoints(true)
             .enable_nvext(nvext_enabled)
             .build()
             .unwrap();

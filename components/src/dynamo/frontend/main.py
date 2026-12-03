@@ -496,7 +496,6 @@ async def async_main():
         "router_config": router_config,
         "migration_limit": config.migration_limit,
         "metrics_prefix": metrics_prefix,
-        "enable_anthropic_api": config.enable_anthropic_api,
         "enable_systemone_api": config.enable_systemone_api,
         "strip_anthropic_preamble": config.strip_anthropic_preamble,
         "reject_media": config.reject_media,
@@ -548,6 +547,10 @@ async def async_main():
 
     if config.router_prefill_load_model == "ais":
         kwargs["ais_perf_config"] = AisPerfConfig(**config.ais_perf_kwargs())
+
+    if config.direct:
+        kwargs["direct_backend"] = config.direct_backend
+        kwargs["engine_urls"] = config.engine_urls
 
     e = EntrypointArgs(EngineType.Dynamic, **kwargs)
     engine = await make_engine(runtime, e)

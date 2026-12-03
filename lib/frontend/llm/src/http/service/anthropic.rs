@@ -1201,6 +1201,9 @@ async fn list_models(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
 ) -> Result<Response, super::openai::ErrorResponse> {
+    if !headers.contains_key("anthropic-version") {
+        return super::openai::list_models_openai(State(state)).await;
+    }
     super::openai::check_ready(&state)?;
 
     let created = SystemTime::now()
@@ -1214,64 +1217,37 @@ async fn list_models(
     let card_map = build_model_context_map(&state);
     let (cw_override, mot_override) = model_env_overrides();
 
-    if headers.contains_key("anthropic-version") {
-        let created_at = chrono::DateTime::from_timestamp(created as i64, 0)
-            .unwrap_or_default()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        let data: Vec<serde_json::Value> = models
-            .iter()
-            .map(|name| {
-                let mut obj = serde_json::json!({
-                    "id": name,
-                    "display_name": name,
-                    "type": "model",
-                    "created_at": created_at,
-                });
-                if let Some(cw) = resolve_context_window(&state, name, &card_map, cw_override) {
-                    obj["max_input_tokens"] = serde_json::json!(cw);
-                }
-                if let Some(mot) = mot_override {
-                    obj["max_tokens"] = serde_json::json!(mot);
-                }
-                obj
-            })
-            .collect();
-        let first_id = data
-            .first()
-            .and_then(|d| d["id"].as_str().map(String::from));
-        let last_id = data.last().and_then(|d| d["id"].as_str().map(String::from));
-        return Ok(Json(serde_json::json!({
-            "data": data,
-            "has_more": false,
-            "first_id": first_id,
-            "last_id": last_id,
-        }))
-        .into_response());
-    }
-
-    // OpenAI format fallback
+    let created_at = chrono::DateTime::from_timestamp(created as i64, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let data: Vec<serde_json::Value> = models
         .iter()
         .map(|name| {
             let mut obj = serde_json::json!({
                 "id": name,
-                "object": "model",
-                "created": created,
-                "owned_by": "nvidia",
+                "display_name": name,
+                "type": "model",
+                "created_at": created_at,
             });
             if let Some(cw) = resolve_context_window(&state, name, &card_map, cw_override) {
-                obj["context_window"] = serde_json::json!(cw);
+                obj["max_input_tokens"] = serde_json::json!(cw);
             }
             if let Some(mot) = mot_override {
-                obj["max_output_tokens"] = serde_json::json!(mot);
+                obj["max_tokens"] = serde_json::json!(mot);
             }
             obj
         })
         .collect();
+    let first_id = data
+        .first()
+        .and_then(|d| d["id"].as_str().map(String::from));
+    let last_id = data.last().and_then(|d| d["id"].as_str().map(String::from));
     Ok(Json(serde_json::json!({
-        "object": "list",
         "data": data,
+        "has_more": false,
+        "first_id": first_id,
+        "last_id": last_id,
     }))
     .into_response())
 }
@@ -1286,6 +1262,9 @@ async fn get_model(
     headers: HeaderMap,
     axum::extract::Path(model_id): axum::extract::Path<String>,
 ) -> Result<Response, super::openai::ErrorResponse> {
+    if !headers.contains_key("anthropic-version") {
+        return super::openai::get_model_openai(State(state), axum::extract::Path(model_id)).await;
+    }
     // Strip leading slash from wildcard capture (axum `/{*key}` includes it).
     let model_id = model_id.strip_prefix('/').unwrap_or(&model_id);
 
@@ -1315,39 +1294,23 @@ async fn get_model(
     let (cw_override, mot_override) = model_env_overrides();
     let context_window = resolve_context_window(&state, model_id, &card_map, cw_override);
 
-    if headers.contains_key("anthropic-version") {
-        let created_at = chrono::DateTime::from_timestamp(created as i64, 0)
-            .unwrap_or_default()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        let mut obj = serde_json::json!({
-            "id": model_id,
-            "display_name": model_id,
-            "type": "model",
-            "created_at": created_at,
-        });
-        if let Some(cw) = context_window {
-            obj["max_input_tokens"] = serde_json::json!(cw);
-        }
-        if let Some(mot) = mot_override {
-            obj["max_tokens"] = serde_json::json!(mot);
-        }
-        Ok(Json(obj).into_response())
-    } else {
-        let mut obj = serde_json::json!({
-            "id": model_id,
-            "object": "model",
-            "created": created,
-            "owned_by": "nvidia",
-        });
-        if let Some(cw) = context_window {
-            obj["context_window"] = serde_json::json!(cw);
-        }
-        if let Some(mot) = mot_override {
-            obj["max_output_tokens"] = serde_json::json!(mot);
-        }
-        Ok(Json(obj).into_response())
+    let created_at = chrono::DateTime::from_timestamp(created as i64, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let mut obj = serde_json::json!({
+        "id": model_id,
+        "display_name": model_id,
+        "type": "model",
+        "created_at": created_at,
+    });
+    if let Some(cw) = context_window {
+        obj["max_input_tokens"] = serde_json::json!(cw);
     }
+    if let Some(mot) = mot_override {
+        obj["max_tokens"] = serde_json::json!(mot);
+    }
+    Ok(Json(obj).into_response())
 }
 
 // ---------------------------------------------------------------------------

@@ -21,7 +21,6 @@ use dynamo_frontend_protocols::worker::llm_backend::{
     BackendOutput, LLMEngineOutput, PreprocessedRequest,
 };
 use dynamo_kv_router::config::min_initial_workers_from_env;
-use dynamo_lora::policy::validate_router_mode_for_lora;
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
@@ -112,6 +111,34 @@ async fn wait_for_min_initial_workers(
                     client.endpoint.id()
                 )
             })?;
+    }
+}
+
+/// Reject a router mode that LoRA-aware routing does not support.
+fn validate_router_mode_for_lora(
+    router_mode: RouterMode,
+    lora_enabled: bool,
+    session_affinity_enabled: bool,
+) -> anyhow::Result<()> {
+    if !lora_enabled {
+        return Ok(());
+    }
+    if session_affinity_enabled
+        && matches!(router_mode, RouterMode::Random | RouterMode::RoundRobin)
+    {
+        anyhow::bail!(
+            "session affinity is unsupported with DYN_LORA_ENABLED and {router_mode:?} routing"
+        );
+    }
+    match router_mode {
+        RouterMode::KV | RouterMode::Random | RouterMode::RoundRobin => Ok(()),
+        RouterMode::Direct
+        | RouterMode::PowerOfTwoChoices
+        | RouterMode::LeastLoaded
+        | RouterMode::DeviceAwareWeighted => anyhow::bail!(
+            "LoRA serving (DYN_LORA_ENABLED) is not supported with router mode {router_mode:?}; \
+             use KV, Random, or RoundRobin for LoRA-aware routing, or disable LoRA serving."
+        ),
     }
 }
 
