@@ -5263,7 +5263,7 @@ mod tests {
         for unit in ModelType::all().units() {
             // Units that serve no HTTP endpoint carry no such obligation: ModelType::Prefill
             // is a cross-version marker, and ModelType::TensorBased has no endpoint mapping.
-            if unit.as_endpoint_types_with_anthropic(true).is_empty() {
+            if unit.as_endpoint_types().is_empty() {
                 continue;
             }
 

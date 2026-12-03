@@ -1448,7 +1448,17 @@ async fn completions(
     validate_completion_stream_options(&request)?;
 
     let max_logprobs = request_max_logprobs(&state, &request.inner.model, request.inner.logprobs);
-    validate_completion_fields_generic(&request, max_logprobs)?;
+    validate_completion_fields_generic(&request, max_logprobs).inspect_err(|response| {
+        let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+        let metric_model = state.manager().metric_model_for(&canonical);
+        let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+            metric_model,
+            Endpoint::Completions,
+            request.inner.stream.unwrap_or(false),
+            request.id(),
+        );
+        inflight_guard.mark_error(extract_error_type_from_response(response));
+    })?;
 
     // Detect batch prompts
     let batch_size = get_prompt_batch_size(&request.inner.prompt);
@@ -5795,7 +5805,7 @@ pub(crate) fn check_model_serving_ready(
 ///    },
 ///    ]
 /// }
-async fn list_models_openai(
+pub(super) async fn list_models_openai(
     State(state): State<Arc<service_v2::State>>,
 ) -> Result<Response, ErrorResponse> {
     check_ready(&state)?;
@@ -6072,7 +6082,7 @@ pub fn list_models_router(
 ///
 /// Per the OpenAI API spec: `GET /v1/models/{model}` returns a model object.
 /// Uses wildcard path to support model IDs with slashes (e.g. `Qwen/Qwen3.5-35B-A3B-FP8`).
-async fn get_model_openai(
+pub(super) async fn get_model_openai(
     State(state): State<Arc<service_v2::State>>,
     axum::extract::Path(model_id): axum::extract::Path<String>,
 ) -> Result<Response, ErrorResponse> {
