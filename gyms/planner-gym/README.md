@@ -320,6 +320,13 @@ configuration on all 60 traces. The
 lists every configuration, how it was selected, and Dynamo-planner's ranks with
 one configuration per topology and with no knob set.
 
+**To do: optimize every planner per trace.** Only Dynamo-planner runs a
+configuration optimized for each trace so far; the 60 configurations are in
+[dynamo-planner-config.json](configs/60traces/dynamo-planner-config.json).
+Dynamo-MPC, Dynamo-Agent, KEDA and Reactive need the same per-trace
+optimization before the comparison is like for like. Static keeps the original
+fleet and has nothing to tune.
+
 #### Aggregated serving, 30 traces
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
@@ -422,12 +429,14 @@ Then update the sentences of this page that state results:
 | Rebuild saved HTML and analysis | 1 CPU, 1 GiB RAM | 0 |
 | Full CPU replay campaign | Example policy: 8 CPU cores, 512 GiB RAM; up to 8 runs on distinct single-core slots, reserving 64 GiB | 0 |
 | One KnowLine decision server | Budget 16 CPU cores; replay RAM remains subject to each trace's reservation | 2 × 80 GiB GPUs for bf16 weights |
-| Parallel GPU campaign | Per node: 64 CPU cores, about 2 TiB RAM; 4 replay/server lanes with 384 GiB replay RSS guards | 8 × 80 GiB GPUs per node |
+| Parallel GPU campaign | Reference node: 64 CPU cores, about 2 TiB RAM; 4 replay/server lanes with 384 GiB replay RSS guards | 8 × 80 GiB GPUs per node: 2 per lane |
 
 CPU and memory settings are configurable. The planner checks reservations and
 available capacity before starting work; large jobs run alone when required.
 These are execution profiles, not measured minimum requirements. The GPU
 campaign defaults to two node queues with four concurrent traces per node.
+`run_campaign.py knowline` takes another node count and node shape
+([options](docs/comparison-60.md#knowline-on-a-gpu-cluster)).
 The longest cases start on separate nodes; smaller cases fill each free lane,
 reusing its loaded model.
 Serving GPUs shown in the result tables are simulated allocations. Only the
@@ -456,8 +465,8 @@ python scripts/run_campaign.py cpu --workspace runs/benchmark
 ```
 
 The CPU command prepares and executes all 300 CPU jobs on up to eight cores.
-The same entry point starts all 60 KnowLine cases on two GPU nodes after model
-setup, as described in [docs/comparison-60.md](docs/comparison-60.md). It checks
+The same entry point starts all 60 KnowLine cases on GPU nodes, two by default,
+after model setup, as described in [docs/comparison-60.md](docs/comparison-60.md). It checks
 that the replay runtime is installed before any replay starts. Server replacement,
 memory isolation and allocation continuation are part of the maintained
 scheduler. Completed cases are preserved; no separate recovery script is needed.
@@ -490,8 +499,11 @@ replay is required.
 ### Validate
 
 ```bash
-python -m pytest -q tests leaderboards/60traces
+python -m pytest -q
 ```
+
+This runs the Gym's tests and those of the report builder in
+`leaderboards/60traces`.
 
 Browser checks use `leaderboards/60traces/check_browser.mjs` with a local
 Chrome DevTools endpoint supplied through `CHROME_ENDPOINT`.
@@ -627,11 +639,14 @@ python -m pytest -q
 ```
 
 The standalone CI job runs on Python 3.11 and 3.12 and exercises config
-validation, trace processing, scoring, report rendering, and mocked backend
-contracts. It does not build Dynamo or run the native adapter tests in
-`test_adapter_lifecycle.py`, `test_adapter_observations.py`, `test_jev.py`,
-`test_mpc.py`, `test_knowline_efficiency.py`, or `test_outcome_feedback.py`;
-these modules are skipped when Dynamo imports are unavailable. After the
+validation, trace processing, scoring, report rendering, mocked backend
+contracts, and the Autoscaling Gym's report builder. It does not build Dynamo
+or run the native adapter tests in `test_adapter_lifecycle.py`,
+`test_adapter_observations.py`, `test_budgeted_replay.py`, `test_jev.py`,
+`test_knowline_efficiency.py`, `test_limited_engine.py`, `test_mpc.py`,
+`test_outcome_feedback.py` and `test_planner_config_keys.py`; these modules,
+and a few tests of `test_match_backend_wiring.py` and `test_mpc_wiring.py`, are
+skipped when Dynamo imports are unavailable. After the
 [full setup](#start-here), run the same test command to include them, then run
 the quickstart to verify actual native replay.
 

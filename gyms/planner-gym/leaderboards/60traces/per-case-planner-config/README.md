@@ -3,22 +3,21 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Per-case planner configuration for Dynamo
+# Per-case planner configuration for Dynamo-planner
 
 > [!NOTE]
-> This record keeps the planner names of the day it was generated. On the
-> leaderboard, `Dynamo` is now **Dynamo-planner**, `cloudAI-MPC` is
-> **Dynamo-MPC** and `Cognitive Agent` is **Dynamo-Agent**. The results are the
-> same. The planner port and the simulator that the record describes are those
-> of commit `451acbce6d`; this tree runs Dynamo's own Planner and pinned
-> simulator instead ([what the saved results were run
+> The planner port and the simulator that this record describes are those of
+> commit `451acbce6d`; this tree runs Dynamo's own Planner and pinned simulator
+> instead ([what the saved results were run
 > on](../../../docs/reproducibility.md#what-the-saved-results-were-run-on)).
+> The planners carry their leaderboard names. The runs and the two CSVs of
+> commit `92d38b4ada` label them `Dynamo`, `cloudAI-MPC` and `Cognitive Agent`.
 
 For each of the 60 leaderboard cases, this directory records the
 `planner_config` overrides of the pick of the case: the best, by goodput per
 GPU, of the 5 to 15 shortlisted configurations that were run again on that case.
 It also records how that run ranks against the saved results of the other five
-planners. The Dynamo row of the [leaderboard](../README.md) is these picks, run
+planners. The Dynamo-planner row of the [leaderboard](../README.md) is these picks, run
 again with this branch's planner code from
 [dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json)
 ([how](../../../docs/reproducibility.md#dynamo-planners-row)). In 60 of the 60 cases
@@ -27,15 +26,15 @@ those of the runs that selected the picks.
 
 | File | Contents |
 | --- | --- |
-| [per-case-planner-config.json](per-case-planner-config.json) | Provenance, the summary below, and one record per case: the exact overrides, the run's metrics and ranks, the untuned run and the Dynamo row the leaderboard had before. The fields are listed under [JSON fields](#json-fields) |
+| [per-case-planner-config.json](per-case-planner-config.json) | Provenance, the summary below, and one record per case: the exact overrides, the run's metrics and ranks, the untuned run and the Dynamo-planner row the leaderboard had before. The fields are listed under [JSON fields](#json-fields) |
 
 Both files are written by one export script from the run results and from the
-leaderboard's two run CSVs as they were at commit `92d38b4ada`, before Dynamo's
-row was replaced
+leaderboard's two run CSVs as they were at commit `92d38b4ada`, before
+Dynamo-planner's row was replaced
 (`git show 92d38b4ada:gyms/planner-gym/leaderboards/60traces/aggregated-runs.csv`,
 and the same for `disaggregated-runs.csv`). The rows of the other five planners
 are the same in today's [aggregated-runs.csv](../aggregated-runs.csv) and
-[disaggregated-runs.csv](../disaggregated-runs.csv), under their new names. The script and the run
+[disaggregated-runs.csv](../disaggregated-runs.csv). The script and the run
 results are not part of this branch. Generated on 2026-12-02 (UTC).
 
 ## Summary
@@ -43,14 +42,14 @@ results are not part of this branch. Generated on 2026-12-02 (UTC).
 Ranks follow [the ranking rules](../../../README.md#the-ranking-rules): within a
 case the six planners are ranked by goodput per GPU, exact ties share the
 average rank, and the mean is taken over the 30 cases of a topology. Each row
-below takes Dynamo's seat in turn; the other five planners keep their saved
+below takes Dynamo-planner's seat in turn; the other five planners keep their saved
 results. "Cases at rank 1" counts untied first places. Every row except the
 first is from seed-0 runs; the row the leaderboard had before was made without
 the fixed hash key.
 
 ### Aggregated serving, 30 cases
 
-| Dynamo planner | Mean rank ↓ | HT | LC | Cases at rank 1 | Mean good rate |
+| Dynamo-planner | Mean rank ↓ | HT | LC | Cases at rank 1 | Mean good rate |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | On the leaderboard before | 3.700 | 3.867 | 3.533 | 5 | 81.23% |
 | Untuned, code of these runs | 3.800 | 4.067 | 3.533 | 5 | 77.45% |
@@ -59,14 +58,14 @@ the fixed hash key.
 
 ### Disaggregated serving, 30 cases
 
-| Dynamo planner | Mean rank ↓ | HT | LC | Cases at rank 1 | Mean good rate |
+| Dynamo-planner | Mean rank ↓ | HT | LC | Cases at rank 1 | Mean good rate |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | On the leaderboard before | 3.017 | 3.167 | 2.867 | 5 | 62.33% |
 | Untuned, code of these runs | 2.700 | 2.533 | 2.867 | 8 | 66.28% |
 | Best single configuration | 2.100 | 2.467 | 1.733 | 11 | 72.53% |
 | Per-case configuration | 1.367 | 1.600 | 1.133 | 19 | 77.86% |
 
-- **On the leaderboard before** is the Dynamo row of the two CSVs at commit
+- **On the leaderboard before** is the Dynamo-planner row of the two CSVs at commit
   `92d38b4ada`: one untuned configuration.
 - **Untuned, code of these runs** sets no knob, on the planner code described
   below.
@@ -98,7 +97,7 @@ state before it.
   perf-model answers, the overlay and the pull request's tree made the same
   decisions; with each tree's own AISimulate build they were not compared. This
   branch now holds a port: the planner logic of pull request commit `f8f0caa331`
-  on the planner of commit `92d38b4ada`. The leaderboard's Dynamo row was run on
+  on the planner of commit `92d38b4ada`. The leaderboard's Dynamo-planner row was run on
   this branch's planner code, with the fixed hash key and seed 0.
 - **What was changed.** Only `backend.planner_config` of a case configuration.
   The GPU ceiling, the starting fleet, the worker bounds, the objectives and
@@ -107,7 +106,7 @@ state before it.
   untuned one included, build the planner's perf model for 8 ranks
   (`ais_perf_model` with `attention_dp: 8` for each role). LC engines have one
   rank and use the gym's default perf model.
-- **Seeds.** Dynamo's replays differ from run to run; the
+- **Seeds.** Dynamo-planner's replays differ from run to run; the
   [reproducibility](../../../docs/reproducibility.md) page reports the size and
   the cause: the iteration order of a Rust standard hash map in which the perf
   model keeps its regression samples; the map's random key differs from process
@@ -158,65 +157,65 @@ JSON holds the exact overrides.
 
 | Case | Rank | × best rival | Best rival | Scale events | Tied configs | Configuration |
 | --- | ---: | ---: | --- | ---: | ---: | --- |
-| A-HT-L01 | 1 | 1.326 | Cognitive Agent | 5,930 | 0 | `sens=50 hold=1` |
+| A-HT-L01 | 1 | 1.326 | Dynamo-Agent | 5,930 | 0 | `sens=50 hold=1` |
 | A-HT-L02 | 3 | 0.816 | Reactive | 51 | 3 | `itl=expected sens=40` |
 | A-HT-L03 | 1 | 1.017 | Static | 5 | 2 | `sens=50 hold=1` |
 | A-HT-L04 | 1 | 1.015 | Static | 3 | 0 | `sens=100 cooldown=300` |
-| A-HT-L05 | 1 | 1.027 | Cognitive Agent | 126 | 0 | `itl=expected sens=80 cooldown=600` |
-| A-HT-S01 | 2 | 0.921 | cloudAI-MPC | 2,073 | 0 | `defaults` |
-| A-HT-S02 | 1 | 1.028 | Cognitive Agent | 19 | 1 | `itl=expected sens=40 cooldown=120` |
-| A-HT-S03 | 2 | 0.968 | Cognitive Agent | 1 | 7 | `itl=expected sens=40 cooldown=120` |
-| A-HT-S04 | 2 | 0.959 | cloudAI-MPC | 1,433 | 0 | `itl=expected sens=80 hold=1` |
-| A-HT-S05 | 1 | 1.076 | Cognitive Agent | 1 | 3 | `itl=expected sens=40 cooldown=120` |
+| A-HT-L05 | 1 | 1.027 | Dynamo-Agent | 126 | 0 | `itl=expected sens=80 cooldown=600` |
+| A-HT-S01 | 2 | 0.921 | Dynamo-MPC | 2,073 | 0 | `defaults` |
+| A-HT-S02 | 1 | 1.028 | Dynamo-Agent | 19 | 1 | `itl=expected sens=40 cooldown=120` |
+| A-HT-S03 | 2 | 0.968 | Dynamo-Agent | 1 | 7 | `itl=expected sens=40 cooldown=120` |
+| A-HT-S04 | 2 | 0.959 | Dynamo-MPC | 1,433 | 0 | `itl=expected sens=80 hold=1` |
+| A-HT-S05 | 1 | 1.076 | Dynamo-Agent | 1 | 3 | `itl=expected sens=40 cooldown=120` |
 | A-HT-S06 | 1.5 | 1.000 | Static | 0 | 3 | `itl=expected sens=20 cooldown=120` |
 | A-HT-S07 | 1.5 | 1.000 | Static | 1 | 2 | `thr=only pred=constant int=60 util=2 eligible` |
-| A-HT-S08 | 3 | 0.971 | cloudAI-MPC, Static | 8 | 0 | `itl=expected sens=80 hold=1` |
+| A-HT-S08 | 3 | 0.971 | Dynamo-MPC, Static | 8 | 0 | `itl=expected sens=80 hold=1` |
 | A-HT-S09 | 1.5 | 1.000 | Static | 0 | 3 | `thr=only pred=constant int=60 util=0.7 eligible` |
 | A-HT-S10 | 3 | 0.982 | Reactive | 1 | 1 | `thr=only pred=constant int=60 util=1.3` |
-| A-LC-L01 | 1 | 1.015 | cloudAI-MPC | 6,316 | 2 | `sens=50 hold=1` |
-| A-LC-L02 | 3 | 0.976 | cloudAI-MPC | 474 | 0 | `itl=expected sens=80 hold=0.5 spacing=1 ratio=0.7` |
-| A-LC-L03 | 1 | 1.083 | cloudAI-MPC | 48 | 0 | `sens=100 cooldown=120` |
+| A-LC-L01 | 1 | 1.015 | Dynamo-MPC | 6,316 | 2 | `sens=50 hold=1` |
+| A-LC-L02 | 3 | 0.976 | Dynamo-MPC | 474 | 0 | `itl=expected sens=80 hold=0.5 spacing=1 ratio=0.7` |
+| A-LC-L03 | 1 | 1.083 | Dynamo-MPC | 48 | 0 | `sens=100 cooldown=120` |
 | A-LC-L04 | 1 | 1.001 | Static | 2 | 0 | `itl=expected sens=100 cooldown=600` |
 | A-LC-L05 | 1 | 1.011 | Static | 133 | 0 | `itl=expected sens=100 cooldown=600` |
-| A-LC-S01 | 1 | 1.064 | cloudAI-MPC | 1,026 | 0 | `itl=expected sens=80 hold=1` |
-| A-LC-S02 | 1 | 1.002 | cloudAI-MPC | 111 | 0 | `itl=expected sens=80 hold=4` |
-| A-LC-S03 | 1 | 1.004 | cloudAI-MPC | 72 | 0 | `itl=expected sens=80 hold=2` |
-| A-LC-S04 | 2 | 0.967 | Cognitive Agent | 11,413 | 0 | `sens=80 hold=1` |
-| A-LC-S05 | 1 | 1.022 | cloudAI-MPC | 9 | 0 | `itl=expected sens=80 hold=1` |
-| A-LC-S06 | 1 | 1.099 | cloudAI-MPC | 4 | 0 | `itl=expected sens=80 hold=1` |
+| A-LC-S01 | 1 | 1.064 | Dynamo-MPC | 1,026 | 0 | `itl=expected sens=80 hold=1` |
+| A-LC-S02 | 1 | 1.002 | Dynamo-MPC | 111 | 0 | `itl=expected sens=80 hold=4` |
+| A-LC-S03 | 1 | 1.004 | Dynamo-MPC | 72 | 0 | `itl=expected sens=80 hold=2` |
+| A-LC-S04 | 2 | 0.967 | Dynamo-Agent | 11,413 | 0 | `sens=80 hold=1` |
+| A-LC-S05 | 1 | 1.022 | Dynamo-MPC | 9 | 0 | `itl=expected sens=80 hold=1` |
+| A-LC-S06 | 1 | 1.099 | Dynamo-MPC | 4 | 0 | `itl=expected sens=80 hold=1` |
 | A-LC-S07 | 1 | 1.143 | Static | 15 | 1 | `itl=expected sens=80` |
 | A-LC-S08 | 1.5 | 1.000 | Static | 0 | 2 | `thr=only pred=arima int=60 util=0.7` |
 | A-LC-S09 | 1.5 | 1.000 | Static | 0 | 2 | `thr=only pred=constant int=60 util=0.7 eligible` |
 | A-LC-S10 | 1 | 1.091 | Static | 5 | 0 | `thr=only pred=arima int=10 util=2` |
-| D-HT-L01 | 2 | 0.985 | cloudAI-MPC | 2,793 | 0 | `thr=only pred=constant int=15 util=0.5 eligible` |
-| D-HT-L02 | 2 | 0.993 | cloudAI-MPC | 1,941 | 0 | `thr=only pred=constant int=15 util=0.85 eligible` |
+| D-HT-L01 | 2 | 0.985 | Dynamo-MPC | 2,793 | 0 | `thr=only pred=constant int=15 util=0.5 eligible` |
+| D-HT-L02 | 2 | 0.993 | Dynamo-MPC | 1,941 | 0 | `thr=only pred=constant int=15 util=0.85 eligible` |
 | D-HT-L03 | 1 | 1.117 | Static | 37 | 0 | `sens=50 hold=0.5 spacing=1 ratio=0.7` |
 | D-HT-L04 | 1 | 1.064 | KEDA | 13 | 0 | `sens=100` |
-| D-HT-L05 | 2 | 0.972 | cloudAI-MPC | 163 | 0 | `sens=100 hold=2` |
-| D-HT-S01 | 2 | 0.999 | cloudAI-MPC | 602 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1 eligible` |
-| D-HT-S02 | 2 | 0.984 | cloudAI-MPC | 338 | 0 | `thr=only pred=kalman int=15 util=0.8 eligible` |
+| D-HT-L05 | 2 | 0.972 | Dynamo-MPC | 163 | 0 | `sens=100 hold=2` |
+| D-HT-S01 | 2 | 0.999 | Dynamo-MPC | 602 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1 eligible` |
+| D-HT-S02 | 2 | 0.984 | Dynamo-MPC | 338 | 0 | `thr=only pred=kalman int=15 util=0.8 eligible` |
 | D-HT-S03 | 1 | 1.012 | Reactive | 376 | 0 | `thr=only pred=constant int=15 util=1.15 eligible` |
-| D-HT-S04 | 1 | 1.004 | cloudAI-MPC | 2,003 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1 eligible` |
-| D-HT-S05 | 2 | 0.987 | cloudAI-MPC | 42 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1.2 eligible` |
+| D-HT-S04 | 1 | 1.004 | Dynamo-MPC | 2,003 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1 eligible` |
+| D-HT-S05 | 2 | 0.987 | Dynamo-MPC | 42 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1.2 eligible` |
 | D-HT-S06 | 2 | 0.985 | Static | 280 | 1 | `sens=100 hold=0.5` |
 | D-HT-S07 | 1 | 1.072 | Reactive | 8 | 1 | `sens=100 hold=0.5 spacing=1 ratio=0.7` |
 | D-HT-S08 | 2 | 0.968 | Static | 222 | 0 | `sens=100 hold=0.5` |
 | D-HT-S09 | 1 | 1.014 | Static | 194 | 0 | `sens=100` |
 | D-HT-S10 | 2 | 0.888 | Static | 2,950 | 0 | `sens=100` |
-| D-LC-L01 | 1 | 1.155 | cloudAI-MPC | 3,507 | 0 | `thr=only pred=constant int=15 util=0.6 eligible` † |
-| D-LC-L02 | 2 | 0.998 | cloudAI-MPC | 4,012 | 0 | `thr=only pred=constant int=15 util=0.75 eligible` † |
-| D-LC-L03 | 1 | 1.104 | cloudAI-MPC | 112 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1.5 eligible` † |
+| D-LC-L01 | 1 | 1.155 | Dynamo-MPC | 3,507 | 0 | `thr=only pred=constant int=15 util=0.6 eligible` † |
+| D-LC-L02 | 2 | 0.998 | Dynamo-MPC | 4,012 | 0 | `thr=only pred=constant int=15 util=0.75 eligible` † |
+| D-LC-L03 | 1 | 1.104 | Dynamo-MPC | 112 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=floor pred=constant int=15 util=1.5 eligible` † |
 | D-LC-L04 | 1 | 1.064 | Static | 13 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=feedforward pred=kalman int=15 util=0.7 eligible` † |
-| D-LC-L05 | 1 | 1.004 | cloudAI-MPC | 409 | 0 | `sens=100 hold=2` |
-| D-LC-S01 | 1 | 1.112 | cloudAI-MPC | 560 | 2 | `sens=80` |
-| D-LC-S02 | 1 | 1.0001 | cloudAI-MPC | 52 | 0 | `thr=only pred=constant int=60 util=0.65 eligible` † |
-| D-LC-S03 | 1 | 1.010 | cloudAI-MPC | 4,434 | 2 | `sens=100 hold=0.5 spacing=1 ratio=0.7` |
-| D-LC-S04 | 2 | 0.975 | Cognitive Agent | 2,394 | 0 | `sens=100 hold=2` |
-| D-LC-S05 | 1 | 1.045 | Cognitive Agent | 220 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=feedforward pred=kalman int=15 util=0.7 eligible` † |
+| D-LC-L05 | 1 | 1.004 | Dynamo-MPC | 409 | 0 | `sens=100 hold=2` |
+| D-LC-S01 | 1 | 1.112 | Dynamo-MPC | 560 | 2 | `sens=80` |
+| D-LC-S02 | 1 | 1.0001 | Dynamo-MPC | 52 | 0 | `thr=only pred=constant int=60 util=0.65 eligible` † |
+| D-LC-S03 | 1 | 1.010 | Dynamo-MPC | 4,434 | 2 | `sens=100 hold=0.5 spacing=1 ratio=0.7` |
+| D-LC-S04 | 2 | 0.975 | Dynamo-Agent | 2,394 | 0 | `sens=100 hold=2` |
+| D-LC-S05 | 1 | 1.045 | Dynamo-Agent | 220 | 0 | `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=feedforward pred=kalman int=15 util=0.7 eligible` † |
 | D-LC-S06 | 1 | 1.028 | KEDA, Reactive, Static | 138 | 0 | `sens=100 thr=feedforward pred=constant int=15 util=0.7 eligible` † |
 | D-LC-S07 | 1 | 1.210 | KEDA, Reactive, Static | 18 | 1 | `sens=100 hold=1` |
 | D-LC-S08 | 1 | 1.012 | Reactive | 174 | 2 | `sens=100` |
-| D-LC-S09 | 1 | 1.007 | cloudAI-MPC, Static | 72 | 2 | `sens=100` |
+| D-LC-S09 | 1 | 1.007 | Dynamo-MPC, Static | 72 | 2 | `sens=100` |
 | D-LC-S10 | 1 | 1.0004 | Static | 6 | 0 | `thr=only pred=constant int=60 util=2 eligible` † |
 
 † The run's `planner_config` also holds `throughput_rank_aware_capacity: true`,
@@ -268,13 +267,13 @@ configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
 | `run_label` | Name of the run in the experiment. It cannot be resolved from this branch. |
 | `planner_code` | State of the overlay the seed-0 run was made on: `final`, `previous` (the one before) or `earlier` (the one before that); see Code state. |
 | `goodput_per_gpu`, `good_rate`, `gpu_hours`, `scale_events` | Metrics of the seed-0 run. |
-| `rank`, `ratio_to_best_rival` | Rank of that run in Dynamo's seat, and its goodput per GPU divided by the best of the five other planners. |
+| `rank`, `ratio_to_best_rival` | Rank of that run in Dynamo-planner's seat, and its goodput per GPU divided by the best of the five other planners. |
 | `best_rivals`, `best_rival_goodput_per_gpu` | Every other planner with the best goodput per GPU on the case, and that value. |
 | `rank_seed1`, `goodput_per_gpu_seed1`, `planner_code_seed1` | The same configuration run with seed 1; `null` while that run does not exist. |
 | `configurations_compared` | Number of configurations of the case's shortlist with a finished seed-0 run. |
 | `same_score_configurations` | The other configurations of the shortlist with exactly the pick's goodput per GPU: run label, short form, scale events. |
-| `untuned` | The run with no override on the planner code of these runs: goodput per GPU, good rate, rank in Dynamo's seat. |
-| `leaderboard_dynamo` | The Dynamo row the leaderboard had for the case before (one untuned configuration), same three values. |
+| `untuned` | The run with no override on the planner code of these runs: goodput per GPU, good rate, rank in Dynamo-planner's seat. |
+| `leaderboard_dynamo` | The Dynamo-planner row the leaderboard had for the case before (one untuned configuration), same three values. |
 
 ## Limits
 
@@ -294,7 +293,7 @@ configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
   | Untuned | 2.417 | 2.625 |
 
   These ranks are among five planners and do not compare with the tables above:
-  the other four were run on the hold-out cases, and the Cognitive Agent has no
+  the other four were run on the hold-out cases, and the Dynamo-Agent has no
   hold-out runs. The suite was not new: it had been scored three times before,
   on earlier versions of this logic; the per-case configurations were not tuned
   on it. The check predates the final code. It transferred the picks of that
@@ -346,10 +345,10 @@ configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
   define.
   [dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json)
   holds the picks without the removed key (†); `scripts/prepare_comparison.py`
-  merges a case's mapping into its Dynamo job, and
+  merges a case's mapping into its Dynamo-planner job, and
   [reproducibility](../../../docs/reproducibility.md#dynamo-planners-row) has the
   commands. The numbers repeat only with the hash key fixed (seed 0); without
-  the fixed key Dynamo's results vary from run to run. The port sits on the
+  the fixed key Dynamo-planner's results vary from run to run. The port sits on the
   planner of commit `92d38b4ada`, which is the planner of Dynamo main at
   `45e30e07a4` (2026-10-27); main's planner has changed since, so the port does
   not decide as main does in every case (example: main's GPU-ceiling clamp no
@@ -360,7 +359,7 @@ configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
   comparison made; the planner source is the same at the commit of the runs and
   at that commit. On the 30 LC cases the two rows have the same goodput per GPU
   on 16 cases and differ by at most 0.90% (D-LC-L01) on the others, within the
-  run-to-run differences that the reproducibility page reports for Dynamo. On
+  run-to-run differences that the reproducibility page reports for Dynamo-planner. On
   the 30 HT cases the untuned run builds the perf model for 8 ranks and
   registers the engine's KV capacity per rank, as the pull request does, while
   that row used the gym's default model: goodput per GPU differs by between

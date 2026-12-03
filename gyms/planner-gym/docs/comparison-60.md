@@ -97,6 +97,10 @@ The saved Dynamo-planner results were made with this file
 ([Dynamo-planner's row](reproducibility.md#dynamo-planners-row)). Remove the key
 to run Dynamo-planner with the gym's defaults in every case.
 
+To do: only Dynamo-planner has a per-case file. The other planners run one
+configuration on all 60 cases and need the same per-trace optimization
+([Current standings](../README.md#current-standings)).
+
 ## KnowLine on a GPU cluster
 
 The model is `PelaAI/KnowLine-31B-Gen1` at revision
@@ -121,28 +125,46 @@ python scripts/run_campaign.py knowline --workspace runs/benchmark \
 ```
 
 This prepares all 60 cases, divides them into two queues with four model/replay
-lanes per node, and submits the two-node array. The two largest traces go to
-separate nodes. A submission receipt prevents duplicate submission. Each node
+lanes per node, and submits one array task per queue. The two largest traces go
+to separate nodes. A submission receipt prevents duplicate submission. Each node
 checks inside its allocation that the replay runtime is installed, before any
 replay.
 
-Each node needs 64 CPU cores, approximately 2 TiB RAM and eight 80 GiB GPUs.
-This schedules at most two nodes (16 GPUs), with up to eight concurrent traces.
+By default each node needs 64 CPU cores, approximately 2 TiB RAM and eight
+80 GiB GPUs, the nodes the saved results ran on. This schedules at most two
+nodes (16 GPUs), with up to eight concurrent traces.
 Each node owns a queue of cases. The longest cases are assigned first to
 separate nodes, then remaining work is balanced between them. Free lanes claim
 the next case from their node's queue while reusing the loaded model server.
 Specify the account and partition using your cluster's `sbatch` options.
 `PLANNER_TRACE_DIR` can override the expanded input directory.
 
-Each node queue has one owner and four disjoint CPU/GPU lanes. Four-hour
+Four options of `run_campaign.py knowline` describe other nodes. The first call
+writes them into the campaign's plan, and later calls must agree with it.
+
+| Option | Default | Meaning |
+| --- | ---: | --- |
+| `--nodes` | 2 | Nodes that run at once, one queue of cases each |
+| `--lanes-per-node` | 4 | Model/replay lanes of a node. A lane serves the model on two GPUs, so a node needs twice as many GPUs, and at least two CPU cores per lane |
+| `--node-cpus` | 64 | CPU cores requested per node (`sbatch --cpus-per-task`) |
+| `--node-memory-gib` | 1900 | RAM requested per node (`sbatch --mem`) |
+
+The replay memory guards follow the node. A replay may use up to 384 GiB, and a
+memory-heavy case that runs alone up to 1400 GiB. A node that cannot hold these
+gets lower guards: an eighth of its RAM, at most 200 GiB, stays free for the
+host, the lanes share the rest equally, and a case that runs alone may use all
+of it. A case that exceeds its guard while it runs alone fails explicitly.
+Only the default node shape has been run.
+
+Each node queue has one owner and disjoint CPU/GPU lanes. Four-hour
 allocations reserve a 3h40m work window. A dependent successor continues
 unfinished cases, up to 16 allocations per shard, and is cancelled when the
 shard finishes. Saved decisions retain their original inference latency.
 Continuation replays from the trace start and rejects any changed observation,
 answer or action; replayed decisions do not count as new inference. Two
 allocations without progress mark a case as needing a longer allocation.
-Memory-limited cases continue alone with a 1400 GiB guard. Other failures stay
-explicit.
+Memory-limited cases continue alone with the guard of a single case (1400 GiB
+on the default nodes). Other failures stay explicit.
 
 ```bash
 python scripts/run_campaign.py status --workspace runs/benchmark

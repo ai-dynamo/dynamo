@@ -11,7 +11,7 @@
         "aggregated-runs.csv": "ad64e6c62aa5ec14e259be3718b5908c3f916b671945dcc61f4b6112ad805721",
         "disaggregated-runs.csv": "f89153a2f4997c98b73a86aec49993b2d7415517be5fad6d9164f91991371d3b"
       },
-      "note": "The five other planners' results and the Dynamo row the leaderboard had before (leaderboard_dynamo) are read from these two files as they are in this commit.",
+      "note": "The five other planners' results and the Dynamo-planner row the leaderboard had before (leaderboard_dynamo) are read from these two files as they are in this commit.",
       "now": {
         "dynamo_rows_replaced": 60,
         "same_goodput_per_gpu_as_recorded": 60,
@@ -31,7 +31,7 @@
         "merged_on": "2026-12-01",
         "merge_commit": "a720f81a0c5a6c984bd8058bfd9fe45ae744e86e"
       },
-      "applied_as": "source overlay on the base planner for the runs recorded here; the leaderboard branch holds a port of the planner logic of pull request commit f8f0caa33182732bb9453f1b6ec225cadb47bb45 on the planner of its commit 92d38b4adab248a8eb19a2c8bb4b5331d2b00fb3; its Dynamo row was run on that planner code with hash key seed 0",
+      "applied_as": "source overlay on the base planner for the runs recorded here; the leaderboard branch holds a port of the planner logic of pull request commit f8f0caa33182732bb9453f1b6ec225cadb47bb45 on the planner of its commit 92d38b4adab248a8eb19a2c8bb4b5331d2b00fb3; its Dynamo-planner row was run on that planner code with hash key seed 0",
       "per_case_field": "planner_code is the state of the overlay a pick's seed-0 run was made on: 'final', 'previous' (the state before the final one; HT picks) or 'earlier' (the state before that; LC picks). The seed-0 runs of 'previous' and 'earlier' picks were not repeated on the final state",
       "states_compared": {
         "last_two_states": {
@@ -56,7 +56,7 @@
         "note": "numbers of the experiment's notes, not recomputed by the export"
       }
     },
-    "ranking_rule": "Within a case the six planners are ranked by goodput_per_gpu, higher is better, exact ties share the average rank. A run listed here takes Dynamo's seat; the other five planners keep their saved leaderboard results. Mean rank is the mean over the 30 cases of a topology.",
+    "ranking_rule": "Within a case the six planners are ranked by goodput_per_gpu, higher is better, exact ties share the average rank. A run listed here takes Dynamo-planner's seat; the other five planners keep their saved leaderboard results. Mean rank is the mean over the 30 cases of a topology.",
     "seeds": {
       "selection": 0,
       "check": 1,
@@ -392,7 +392,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.325809,
       "best_rivals": [
-        "Cognitive Agent"
+        "Dynamo-Agent"
       ],
       "best_rival_goodput_per_gpu": 0.06279941278329902,
       "rank_seed1": 1.0,
@@ -612,7 +612,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.026786,
       "best_rivals": [
-        "Cognitive Agent"
+        "Dynamo-Agent"
       ],
       "best_rival_goodput_per_gpu": 0.035408538332141436,
       "rank_seed1": 1.0,
@@ -658,7 +658,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.921172,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.09750883342379978,
       "rank_seed1": 2.0,
@@ -707,7 +707,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.028181,
       "best_rivals": [
-        "Cognitive Agent"
+        "Dynamo-Agent"
       ],
       "best_rival_goodput_per_gpu": 0.1817270543833303,
       "rank_seed1": 1.0,
@@ -762,7 +762,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.968005,
       "best_rivals": [
-        "Cognitive Agent"
+        "Dynamo-Agent"
       ],
       "best_rival_goodput_per_gpu": 0.27358248391021683,
       "rank_seed1": 2.0,
@@ -847,7 +847,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.959331,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 1.0091583394739807,
       "rank_seed1": 2.0,
@@ -896,7 +896,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.075778,
       "best_rivals": [
-        "Cognitive Agent"
+        "Dynamo-Agent"
       ],
       "best_rival_goodput_per_gpu": 0.19761131506480842,
       "rank_seed1": 1.0,
@@ -1090,7 +1090,7 @@
       "rank": 3.0,
       "ratio_to_best_rival": 0.970998,
       "best_rivals": [
-        "cloudAI-MPC",
+        "Dynamo-MPC",
         "Static"
       ],
       "best_rival_goodput_per_gpu": 0.10034990114501022,
@@ -1255,7 +1255,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.015451,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.06143005267934621,
       "rank_seed1": 1.0,
@@ -1306,7 +1306,7 @@
       "rank": 3.0,
       "ratio_to_best_rival": 0.975868,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.33745951197753427,
       "rank_seed1": 3.0,
@@ -1343,7 +1343,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.082561,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.011682187625364113,
       "rank_seed1": 1.0,
@@ -1457,7 +1457,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.063944,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.05827407601611535,
       "rank_seed1": 1.0,
@@ -1495,7 +1495,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.002265,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.23063060554925488,
       "rank_seed1": 1.0,
@@ -1533,7 +1533,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.003517,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.23295264078669348,
       "rank_seed1": 1.0,
@@ -1570,7 +1570,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.967329,
       "best_rivals": [
-        "Cognitive Agent"
+        "Dynamo-Agent"
       ],
       "best_rival_goodput_per_gpu": 0.15646749592562118,
       "rank_seed1": 2.0,
@@ -1608,7 +1608,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.021889,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.10357201143102748,
       "rank_seed1": 1.0,
@@ -1646,7 +1646,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.099385,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.05278501461763915,
       "rank_seed1": 1.0,
@@ -1895,7 +1895,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.984609,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.7362292151155019,
       "rank_seed1": 2.0,
@@ -1955,7 +1955,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.993185,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 2.2003396391471637,
       "rank_seed1": 2.0,
@@ -2121,7 +2121,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.971692,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.2000893558413894,
       "rank_seed1": 2.0,
@@ -2184,7 +2184,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.99876,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.5793101017424315,
       "rank_seed1": 2.0,
@@ -2244,7 +2244,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.983848,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.7376410959810831,
       "rank_seed1": 2.0,
@@ -2367,7 +2367,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.003708,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 1.9757071073485206,
       "rank_seed1": 1.0,
@@ -2430,7 +2430,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.986657,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 1.300260240915311,
       "rank_seed1": 2.0,
@@ -2762,7 +2762,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.154801,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.09607409926731948,
       "rank_seed1": 1.0,
@@ -2807,7 +2807,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.997748,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.8799366731236019,
       "rank_seed1": 2.0,
@@ -2855,7 +2855,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.104232,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.010714038796034522,
       "rank_seed1": 1.0,
@@ -2941,7 +2941,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.004008,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.10811036046814879,
       "rank_seed1": 1.0,
@@ -2977,7 +2977,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.112109,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.05000053391285692,
       "rank_seed1": 1.0,
@@ -3033,7 +3033,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.000076,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.244198029786903,
       "rank_seed1": 1.0,
@@ -3072,7 +3072,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.01017,
       "best_rivals": [
-        "cloudAI-MPC"
+        "Dynamo-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.37847468460065026,
       "rank_seed1": 1.0,
@@ -3120,7 +3120,7 @@
       "rank": 2.0,
       "ratio_to_best_rival": 0.974858,
       "best_rivals": [
-        "Cognitive Agent"
+        "Dynamo-Agent"
       ],
       "best_rival_goodput_per_gpu": 0.12570139467696526,
       "rank_seed1": 2.0,
@@ -3169,7 +3169,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.044889,
       "best_rivals": [
-        "Cognitive Agent"
+        "Dynamo-Agent"
       ],
       "best_rival_goodput_per_gpu": 0.08898675082088779,
       "rank_seed1": 1.0,
@@ -3345,7 +3345,7 @@
       "rank": 1.0,
       "ratio_to_best_rival": 1.00703,
       "best_rivals": [
-        "cloudAI-MPC",
+        "Dynamo-MPC",
         "Static"
       ],
       "best_rival_goodput_per_gpu": 0.04851099288785021,

@@ -221,8 +221,8 @@ their expected hashes, sizes and request counts; preparation verifies these
 before use. The source-version fields in these frozen recipes describe input
 construction, not the runtime for this campaign. Raw inputs stay outside Git.
 
-Follow [campaign execution](comparison-60.md) for CPU replay and the two-node
-GPU campaign. Both use `scripts/run_campaign.py`; server replacement, memory
+Follow [campaign execution](comparison-60.md) for CPU replay and the GPU
+campaign, which ran on two nodes. Both use `scripts/run_campaign.py`; server replacement, memory
 isolation and continuation are integrated into its scheduler. Completed cases
 are preserved. KnowLine uses `PelaAI/KnowLine-31B-Gen1` revision
 `8f052a8130e599b53e5324c34f0f5ff90696e1c6` and the documented serving stack.
