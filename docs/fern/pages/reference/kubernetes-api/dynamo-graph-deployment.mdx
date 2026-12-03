@@ -143,6 +143,36 @@ A shared LPX draft has a legacy minimum of `1` but no independent scaling group.
 
 Both fields retain their native hub/spoke conversion mapping. Converting between `v1alpha1` and `v1beta1` preserves the chosen form and does not migrate a deployment or select a strategy.
 
+## Change the backend framework
+
+**Experimental.** Available since v1.8.0.
+
+`spec.backendFramework` is immutable by default. Setting a field that was omitted, or removing it, also counts as a change. To change it on an existing DGD, set the opt-in annotation and change the field:
+
+```yaml
+metadata:
+  annotations:
+    nvidia.com/enable-backend-framework-change: "true"
+spec:
+  backendFramework: sglang
+```
+
+Changing `spec.backendFramework` can trigger a worker rollout. When the change selects a different backend framework for the workers, they roll out as a new worker generation, like any other worker change. Setting the field to the backend framework the worker launcher already selects does not roll the workers. On Grove, the configured update strategy applies; under `OnDelete`, Pods keep the old backend framework until you delete them.
+
+When the workers start through a Dynamo launcher (`python -m dynamo.<backend>`), change the launcher command in the same update. Admission rejects a `spec.backendFramework` that disagrees with the detected launcher.
+
+Admission rejects the change, even with the annotation, when the old or the new DGD has one of the following:
+
+- A Planner component. Changing the backend framework under a running Planner is not supported.
+- A multinode component. The backend framework selects the Pod startup order and the launch method.
+- A worker with `experimental.checkpoint` enabled. Snapshots are specific to a backend framework.
+- A worker with `experimental.failover` or `experimental.gpuMemoryService`. Several of these modes support only vLLM.
+- A worker hash that the operator has not migrated yet: the DGD has the annotation `nvidia.com/current-worker-hash` without `nvidia.com/current-worker-hash-v2`. Only a DGD last reconciled by an operator older than 1.2.0 is in this state. Retry after the operator reconciles the DGD.
+
+For these graphs, create a second DGD with the new backend framework and move traffic to it.
+
+The annotation and these checks apply only to a change of `spec.backendFramework`. A DGD that omits the field resolves the backend framework from the worker launcher, and a launcher change on such a DGD is not checked.
+
 ## Spec reference
 
 <ParamField path="components" type="[]DynamoComponentDeploymentSharedSpec">
@@ -162,7 +192,7 @@ Both fields retain their native hub/spoke conversion mapping. Converting between
 </ParamField>
 
 <ParamField path="backendFramework" type="string">
-  GPU backend framework for worker components. When omitted, the operator infers the framework from the Dynamo launcher (`python -m dynamo.<backend>`) in each worker engine's `containers[name=main]`. When set, it must match the detected launcher. A graph has one backend framework. Admission resolves it the same way rendering does and rejects the request when the field disagrees with a detected launcher, when the Pod templates of one component detect different frameworks, or when the field is omitted and either one command contains more than one launcher or worker components detect different frameworks. The operator does not infer a backend from a native engine command such as `vllm-rs`, a shell wrapper, or an image entrypoint, because the resolved backend is part of the worker-generation hash; native sidecar components set this field explicitly, as the examples do, to receive backend and compilation-cache defaults. See [Dynamo Sidecar Mode](dynamo-component-deployment.mdx#dynamo-sidecar-mode). Runtime sidecar launch wrappers do not affect inference. LPX components omit this field. Backend-specific defaults apply to `main`.
+  GPU backend framework for worker components. When omitted, the operator infers the framework from the Dynamo launcher (`python -m dynamo.<backend>`) in each worker engine's `containers[name=main]`. When set, it must match the detected launcher. A graph has one backend framework. Admission resolves it the same way rendering does and rejects the request when the field disagrees with a detected launcher, when the Pod templates of one component detect different frameworks, or when the field is omitted and either one command contains more than one launcher or worker components detect different frameworks. The field is immutable unless the DGD opts in; see [Change the backend framework](#change-the-backend-framework). The operator does not infer a backend from a native engine command such as `vllm-rs`, a shell wrapper, or an image entrypoint, because the resolved backend is part of the worker-generation hash; native sidecar components set this field explicitly, as the examples do, to receive backend and compilation-cache defaults. See [Dynamo Sidecar Mode](dynamo-component-deployment.mdx#dynamo-sidecar-mode). Runtime sidecar launch wrappers do not affect inference. LPX components omit this field. Backend-specific defaults apply to `main`.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>sglang</Badge> <Badge intent="note" minimal>vllm</Badge> <Badge intent="note" minimal>trtllm</Badge></span>
 </ParamField>

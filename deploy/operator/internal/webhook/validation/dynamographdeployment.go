@@ -870,6 +870,8 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentUpdate(
 		&newDGD.Spec,
 		&oldDGD.Spec,
 		field.NewPath("spec"),
+		strings.ToLower(newDGD.Annotations[consts.KubeAnnotationEnableBackendFrameworkChange]) == consts.KubeLabelValueTrue,
+		oldDGD.Annotations[consts.AnnotationCurrentWorkerHash] != "" && oldDGD.Annotations[consts.AnnotationCurrentWorkerHashV2] == "",
 	)...)
 	if oldDGD.Status.RollingUpdate != nil {
 		phase := oldDGD.Status.RollingUpdate.Phase
@@ -943,10 +945,14 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 }
 
 // validateDynamoGraphDeploymentSpecUpdate validates a spec update. newSpec, oldSpec, and fldPath must not be nil.
+// backendFrameworkChangeEnabled reports whether the graph opted in to changing spec.backendFramework.
+// workerHashMigrationPending reports whether the stored graph carries only the v1 worker hash.
 func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdate(
 	newSpec *nvidiacomv1beta1.DynamoGraphDeploymentSpec,
 	oldSpec *nvidiacomv1beta1.DynamoGraphDeploymentSpec,
 	fldPath *field.Path,
+	backendFrameworkChangeEnabled bool,
+	workerHashMigrationPending bool,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 
@@ -1019,13 +1025,34 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 		)...)
 	}
 
+	// A backend framework change is opt-in and stays rejected while a component depends on the framework.
 	if newSpec.BackendFramework != oldSpec.BackendFramework {
-		v.warn("Changing spec.backendFramework may cause unexpected behavior")
-		allErrs = append(allErrs, field.Invalid(
-			fldPath.Child("backendFramework"),
-			newSpec.BackendFramework,
-			"is immutable and cannot be changed after creation",
-		))
+		backendFrameworkPath := fldPath.Child("backendFramework")
+		if !backendFrameworkChangeEnabled {
+			v.warn("Changing spec.backendFramework may cause unexpected behavior")
+			allErrs = append(allErrs, field.Invalid(
+				backendFrameworkPath,
+				newSpec.BackendFramework,
+				"is immutable and cannot be changed after creation",
+			))
+		} else {
+			// Migration records the submitted spec as the running generation, so a change before it reuses the old worker DCD.
+			if workerHashMigrationPending {
+				allErrs = append(allErrs, field.Forbidden(
+					backendFrameworkPath,
+					fmt.Sprintf("cannot be changed until the operator sets annotation %s; retry after its next reconcile", consts.AnnotationCurrentWorkerHashV2),
+				))
+			}
+			for i := range newSpec.Components {
+				newComponent := &newSpec.Components[i]
+				for _, blocker := range backendFrameworkChangeBlockers(newComponent, oldComponents[newComponent.ComponentName]) {
+					allErrs = append(allErrs, field.Forbidden(
+						backendFrameworkPath,
+						fmt.Sprintf("cannot be changed while component %q %s before or after the update", newComponent.ComponentName, blocker),
+					))
+				}
+			}
+		}
 	}
 
 	topologyPath := fldPath.Child("topologyConstraint")

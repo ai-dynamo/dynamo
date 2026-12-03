@@ -4397,6 +4397,248 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWebhookErrs: []string{"spec.backendFramework: Invalid value: \"sglang\": is immutable and cannot be changed after creation"},
 			wantWarnings:    []string{"Changing spec.backendFramework may cause unexpected behavior"},
 		},
+		// Opt-in backend framework change. The annotation lifts the immutability
+		// rule; the change stays rejected while a component depends on the framework.
+		{
+			name: "opted-in backend framework change is admitted",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
+		{
+			name: "backend framework change is admitted when the same update turns the opt-in on",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "false"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
+		{
+			name: "opted-in change that sets an omitted backend framework is admitted",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = ""
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
+		{
+			name: "backend framework change with the opt-in set to false is rejected",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "false"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "false"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+			wantWebhookErrs: []string{"spec.backendFramework: Invalid value: \"sglang\": is immutable and cannot be changed after creation"},
+			wantWarnings:    []string{"Changing spec.backendFramework may cause unexpected behavior"},
+		},
+		{
+			name: "opted-in backend framework change that keeps the old worker launcher is rejected",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "sglang": component "worker": backend framework mismatch: detected "vllm" from command but explicitly configured as "sglang"`},
+		},
+		{
+			name: "opted-in backend framework change is rejected for a graph with a planner",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				addBetaPlanner(dgd, "registry.example/planner:1.6.0", "")
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				addBetaPlanner(dgd, "registry.example/planner:1.6.0", "")
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Forbidden: cannot be changed while component "planner" is a planner before or after the update`},
+		},
+		{
+			name: "opted-in backend framework change is rejected for a multinode worker",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				betaWorkerComponent(dgd).Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Forbidden: cannot be changed while component "worker" is multinode before or after the update`},
+		},
+		{
+			name: "opted-in backend framework change is rejected for a worker with checkpointing and failover",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationDynamoKubeDiscoveryMode:      "container",
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+				}
+				enableBetaSnapshotFailover(betaWorkerComponent(dgd), "vllm")
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationDynamoKubeDiscoveryMode:      "container",
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+				}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				enableBetaSnapshotFailover(betaWorkerComponent(dgd), sglangBackendFramework)
+			}),
+			wantWebhookErrs: []string{
+				`spec.backendFramework: Forbidden: cannot be changed while component "worker" has experimental.checkpoint enabled before or after the update`,
+				`spec.backendFramework: Forbidden: cannot be changed while component "worker" sets experimental.failover or experimental.gpuMemoryService before or after the update`,
+			},
+		},
+		{
+			name: "opted-in backend framework change stays rejected when the same update disables checkpointing",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				betaWorkerComponent(dgd).Experimental = &nvidiacomv1beta1.ExperimentalSpec{
+					Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true},
+				}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Forbidden: cannot be changed while component "worker" has experimental.checkpoint enabled before or after the update`},
+		},
+		{
+			name: "v1alpha1 opted-in backend framework change is admitted",
+			oldDeployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+			}),
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
+		{
+			name: "opted-in backend framework change that also changes the worker launcher is admitted",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+		},
+		{
+			name: "opt-in annotation value is case-insensitive",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "True"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "True"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
+		{
+			name: "backend framework change is rejected when the same update removes the opt-in",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					"example.com/owner": "test",
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+				}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{"example.com/owner": "test"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+			wantWebhookErrs: []string{"spec.backendFramework: Invalid value: \"sglang\": is immutable and cannot be changed after creation"},
+			wantWarnings:    []string{"Changing spec.backendFramework may cause unexpected behavior"},
+		},
+		{
+			name: "worker launcher change on a graph that omits the backend framework needs no opt-in",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+		},
+		{
+			name: "opted-in backend framework change is rejected for a worker with the GPU memory service",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				enableBetaIntraPodGMS(betaWorkerComponent(dgd))
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				enableBetaIntraPodGMS(betaWorkerComponent(dgd))
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Forbidden: cannot be changed while component "worker" sets experimental.failover or experimental.gpuMemoryService before or after the update`},
+		},
+		{
+			name: "opted-in backend framework change is rejected when the same update enables checkpointing",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableBackendFrameworkChange: "true"}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).Experimental = &nvidiacomv1beta1.ExperimentalSpec{
+					Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{Enabled: true},
+				}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Forbidden: cannot be changed while component "worker" has experimental.checkpoint enabled before or after the update`},
+		},
+		{
+			name:               "opted-in backend framework change is rejected before worker-hash migration",
+			seedWithoutWebhook: true,
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+					consts.AnnotationCurrentWorkerHash:                "abc12345",
+				}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+					consts.AnnotationCurrentWorkerHash:                "abc12345",
+				}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+			wantWebhookErrs: []string{"spec.backendFramework: Forbidden: cannot be changed until the operator sets annotation nvidia.com/current-worker-hash-v2; retry after its next reconcile"},
+		},
+		{
+			name:               "opted-in backend framework change is admitted after worker-hash migration",
+			seedWithoutWebhook: true,
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+					consts.AnnotationCurrentWorkerHash:                "abc12345",
+					consts.AnnotationCurrentWorkerHashV2:              "b59470dd",
+				}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationEnableBackendFrameworkChange: "true",
+					consts.AnnotationCurrentWorkerHash:                "abc12345",
+					consts.AnnotationCurrentWorkerHashV2:              "b59470dd",
+				}
+				dgd.Spec.BackendFramework = sglangBackendFramework
+			}),
+		},
 		// Terminating updates. A finalizer can hold a DGD terminating for an
 		// arbitrary period, so durable controller-owned metadata still has to be
 		// protected during that window while anything cleanup needs stays allowed.

@@ -426,6 +426,22 @@ container-specific overrides. Remove root `spec.env` and verify the resulting wo
 downgrading. Also remove dependencies on the new ordering contract: 1.7 sorts and de-duplicates
 environment lists. Do not edit graph-generated child DCDs; configure their parent DGD instead.
 
+#### New behavior
+
+##### Opt-in backend framework change
+
+**Change:** A DGD can change `spec.backendFramework` after creation when it carries the annotation
+`nvidia.com/enable-backend-framework-change: "true"`. A change that selects a different backend
+framework rolls the workers out as a new worker generation. This is experimental.
+
+**Affected:** DGDs that set the annotation. Without it, `spec.backendFramework` stays immutable.
+Admission rejects the change for a DGD with a Planner component, a multinode component, a worker
+with `experimental.checkpoint` enabled, or a worker with `experimental.failover` or
+`experimental.gpuMemoryService`.
+
+**Action:** None. To change the backend framework of a DGD, set the annotation and change
+`spec.backendFramework` together with the worker launcher command.
+
 ### v1.7.0
 
 #### Deployment Tool Compatibility
