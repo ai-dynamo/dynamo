@@ -401,7 +401,8 @@ def reject_control_tokens_gained_by_engine(engine_client: Any) -> None:
         return
     process_inputs_async = getattr(input_processor, "process_inputs_async", None)
     if (
-        process_inputs_async is None
+        input_processor is None
+        or process_inputs_async is None
         or getattr(tokenizer, "added_tokens_decoder", None) is None
     ):
         logger.warning(
