@@ -1382,7 +1382,9 @@ class VllmProcessor:
         # rejects completion_token_ids with n > 1, so one list is enough.
         completion_ids: list[int] = []
         prompt_ids_sent = False
-        effective_prompt_ids = vllm_preproc.prompt_token_ids
+        effective_prompt_ids = (
+            vllm_preproc.prompt_token_ids if include_prompt_ids else None
+        )
 
         def attach_usage(output: dict[str, Any], *, finished: bool) -> None:
             """Attach backend usage or local terminal counts to a response chunk."""
