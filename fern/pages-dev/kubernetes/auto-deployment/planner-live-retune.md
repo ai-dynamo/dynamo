@@ -604,5 +604,5 @@ The Planner exports these on `metric_reporting_prometheus_port`:
 | Several frontends without router replica sync | AISimulate simulates one router |
 | EPP or Gateway API Inference Extension frontends, `frontendSidecar`, TLS frontends | No `/router_policy` there, different addressing, or certificates |
 | Run Job resources, deadline and tolerations | Fixed by the DGDR Run Job |
-| Time-based segment rotation and a segment count limit | The frontend trace writer rotates by size only |
+| A segment count limit | The frontend does not prune request trace segments |
 | A separate or authenticated admin listener | Not available in the frontend yet |
