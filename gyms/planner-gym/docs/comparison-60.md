@@ -21,8 +21,11 @@ policy to adjust concurrency and per-run cores.
 
 Memory reservations use the saved reference peak: at least 8 GiB, otherwise
 `ceil(2 * peak_RSS_GiB + 2)`. Jobs reserving 256 GiB or more run alone. These
-estimates are checked against available RAM; the process-tree RSS guard fails
-a job that exceeds its budget. A larger host does not change trace contents.
+estimates are checked against available RAM, less what the running replays
+have reserved and do not occupy yet; the process-tree RSS guard fails a job
+that exceeds its budget. The launcher also keeps to the CPU and memory limits
+of its own cgroup and of the cgroups above it. A larger host does not change
+trace contents.
 
 ```bash
 python scripts/run_campaign.py cpu --workspace runs/benchmark
@@ -48,10 +51,14 @@ yourself when you run a case's config with `run_match_config.py`.
 The policy key `dynamo_planner_config` names a JSON file with Dynamo-planner's
 `planner_config` for each case:
 [dynamo-planner-config.json](../configs/60traces/dynamo-planner-config.json).
-The name is a path relative to the policy file. It cannot be absolute and
-cannot contain `..`. `run_campaign.py` copies the file into the workspace as
+The name is a path relative to the policy file. It cannot be absolute, cannot
+contain `..`, and a symbolic link in it cannot lead outside the policy's
+directory. `run_campaign.py` copies the file into the workspace as
 `dynamo-planner-config.json`, next to its copy of the policy. The workspace
 copy is rewritten on each call until the plan exists; edit the original.
+
+The excerpt below shows two of the 60 entries. Preparation rejects a file
+that leaves a case of the catalog out, so edit the entries of the linked file.
 
 ```json
 {
@@ -117,6 +124,12 @@ runs/benchmark/knowline/serve-env/bin/python scripts/download_knowline.py \
   runs/benchmark/knowline/models/KnowLine-31B-Gen1-8f052a8
 ```
 
+The download writes `model-manifest.json` with the checksums of the server's
+Python files and of `temperatures.json`. A lane starts the server only from a
+snapshot that still matches them. A snapshot whose manifest does not list
+`temperatures.json` was downloaded by an earlier version of the script; run
+the download again to record it.
+
 Use the same entry point on the GPU cluster:
 
 ```bash
@@ -126,9 +139,11 @@ python scripts/run_campaign.py knowline --workspace runs/benchmark \
 
 This prepares all 60 cases, divides them into two queues with four model/replay
 lanes per node, and submits one array task per queue. The two largest traces go
-to separate nodes. A submission receipt prevents duplicate submission. Each node
-checks inside its allocation that the replay runtime is installed, before any
-replay.
+to separate nodes. A submission receipt prevents duplicate submission. The
+array's name is saved before the array is submitted, so a call that stopped
+before it saved the receipt finds the array with `squeue` instead of submitting
+a second one. Each node checks inside its allocation that the replay runtime is
+installed, before any replay.
 
 By default each node needs 64 CPU cores, approximately 2 TiB RAM and eight
 80 GiB GPUs, the nodes the saved results ran on. This schedules at most two
@@ -138,6 +153,17 @@ separate nodes, then remaining work is balanced between them. Free lanes claim
 the next case from their node's queue while reusing the loaded model server.
 Specify the account and partition using your cluster's `sbatch` options.
 `PLANNER_TRACE_DIR` can override the expanded input directory.
+
+Where the cluster's Slurm defines the resource type `gpu` (`GresTypes` of
+`scontrol show config`), both the array and its successors also request the
+node's GPUs with `sbatch --gres=gpu:<2 x lanes>`, so an exclusive node with
+fewer GPUs is not chosen. `KNOWLINE_GPU_RESOURCE` names another resource, such
+as `gpu:h100`, and an empty value requests none. A cluster that defines no
+such type gets no request, as in the saved campaign. Each lane takes its two
+GPUs from the devices Slurm lists in the allocation's `CUDA_VISIBLE_DEVICES`,
+and counts from device 0 when Slurm lists none. The batch file sets
+`--no-requeue`: a lost allocation is continued by its successor, not restarted
+under the same job ID.
 
 Four options of `run_campaign.py knowline` describe other nodes. The first call
 writes them into the campaign's plan, and later calls must agree with it.

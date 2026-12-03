@@ -543,6 +543,48 @@ def test_recovery_still_requires_the_recorded_api_calls(tmp_path):
         )
 
 
+def test_recovery_counts_a_failed_call_that_it_does_not_replay(tmp_path):
+    original = tmp_path / "original"
+    original.mkdir()
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 2:
+            return httpx.Response(500)
+        return httpx.Response(200, json=response_for(requests[-1]))
+
+    first = make_engine(original, handler, failure_mode="hold")
+
+    async def initial():
+        try:
+            for at in (15, 30):
+                await first.tick(first.initial_tick(at), snapshot(at))
+        finally:
+            await first.shutdown()
+
+    asyncio.run(initial())
+    source = original / "decisions.jsonl"
+    rows = [json.loads(line) for line in source.read_text().splitlines()]
+    assert [(row["status"], row["api_calls_used"]) for row in rows] == [
+        ("ok", 1),
+        ("error", 2),
+    ]
+    log = dict(
+        replay_decisions=str(source),
+        replay_decisions_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+    )
+    with pytest.raises(ValueError, match="recorded API calls"):
+        JevAutoscaler(prior_calls=1, **log)
+    recovery = tmp_path / "recovery"
+    recovery.mkdir()
+    resumed = make_engine(recovery, handler, prior_calls=2, **log)
+    try:
+        assert len(resumed._replay) == 1
+    finally:
+        asyncio.run(resumed.shutdown())
+
+
 def test_forced_fleet_proceeds_after_the_call_budget_is_spent(tmp_path):
     engine = _fixed_fleet_engine(tmp_path, max_calls=1, prior_calls=1)
     result = _tick_once(engine)
@@ -567,10 +609,14 @@ def test_non_finite_token_usage_is_a_recorded_failure(tmp_path):
     assert "usage" not in row
 
 
+@pytest.mark.timeout(30)
 def test_cancelled_inference_is_not_a_replayable_decision(tmp_path):
+    calling = asyncio.Event()
+
     async def handler(request):
-        await asyncio.sleep(30)
-        raise AssertionError("cancellation should stop the call")
+        calling.set()
+        # Only the cancellation ends this call.
+        await asyncio.Future()
 
     engine = make_engine(tmp_path, handler, timeout_s=20)
 
@@ -579,7 +625,7 @@ def test_cancelled_inference_is_not_a_replayable_decision(tmp_path):
             task = asyncio.ensure_future(
                 engine.tick(engine.initial_tick(15), snapshot())
             )
-            await asyncio.sleep(0.05)
+            await calling.wait()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -596,17 +642,18 @@ def test_cancelled_inference_is_not_a_replayable_decision(tmp_path):
 
     recovery = tmp_path / "recovery"
     recovery.mkdir()
-    resumed = make_engine(
-        recovery,
-        handler,
-        prior_calls=1,
+    log = dict(
         replay_decisions=str(source),
         replay_decisions_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
     )
+    resumed = make_engine(recovery, handler, prior_calls=1, **log)
     try:
         assert not resumed._replay  # the interrupted attempt is not reused
     finally:
         asyncio.run(resumed.shutdown())
+    # The interrupted call is spent although no decision of it is replayed.
+    with pytest.raises(ValueError, match="recorded API calls"):
+        JevAutoscaler(prior_calls=0, max_calls=1, **log)
 
 
 def test_rounded_probabilities_must_admit_a_distribution_summing_to_one():

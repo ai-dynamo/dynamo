@@ -12,6 +12,8 @@ from autoscaling_arena.resource_policy import (
 )
 from autoscaling_arena.worker_limits import WorkerLimits
 
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -118,6 +120,48 @@ def test_headroom_uses_actual_worker_gpu_cost_including_attention_dp():
     assert result["headroom_gpus"] == 48
     assert result["gpu_budget"] == 68
     assert "3 × the largest per-worker GPU cost" in resource_policy_description(result)
+
+
+def test_null_attention_dp_counts_as_one_rank_like_an_absent_key():
+    raw = yaml.safe_load((ROOT / "configs/60traces/D-LC-S01.yaml").read_text())
+    policy = {"resources": {"gpu_budget_extra_workers": 3}}
+    for engine in raw["backend"]["engines"].values():
+        engine.pop("attention_dp_size", None)
+    absent = case_resources(raw, policy)
+    for engine in raw["backend"]["engines"].values():
+        engine["attention_dp_size"] = None
+    assert case_resources(raw, policy) == absent
+    assert absent["gpus_per_worker"] == {"prefill": 4, "decode": 8}
+
+
+@pytest.mark.parametrize(
+    ("min_total", "maximum"),
+    [(5, {"prefill": 5, "decode": 1}), (2, {"prefill": 5, "decode": 2})],
+    ids=["no_fleet_with_two_decoders", "a_fleet_with_two_decoders"],
+)
+def test_pool_maximum_is_reached_by_a_feasible_fleet(min_total, maximum):
+    base = {
+        "backend": {
+            "topology": "disagg",
+            "engines": {"prefill": {"tp_size": 1}, "decode": {"tp_size": 4}},
+            "autoscalers": [{"config": {"num_prefill": 5, "num_decode": 1}}],
+        }
+    }
+    policy = {
+        "resources": {"gpu_budget_multiplier": 1},
+        "worker_limits": {"min_total": min_total, "max_total": 6},
+    }
+    result = case_resources(base, policy)
+    assert result["gpu_budget"] == 9
+    # Two decoders leave one GPU, so one prefill worker: three workers in all.
+    assert result["max_workers"] == maximum
+    fleets = WorkerLimits(min_total, 6).targets(
+        topology="disagg", gpu_budget=9, prefill_gpus=1, decode_gpus=4
+    )
+    assert maximum == {
+        "prefill": max(p for p, _ in fleets),
+        "decode": max(d for _, d in fleets),
+    }
 
 
 @pytest.mark.parametrize(

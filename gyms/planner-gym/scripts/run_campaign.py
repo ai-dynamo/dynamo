@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 import yaml
@@ -118,6 +119,19 @@ def knowline_modules(workspace):
     return knowline_campaign, run_knowline
 
 
+def queued_array(name):
+    """ID of the job array that Slurm lists under ``name``, or None.
+
+    The listing includes the jobs that ended within the scheduler's retention
+    time.
+    """
+    listed = subprocess.check_output(
+        ["squeue", "--noheader", "--states=all", "--name=" + name, "--format=%F"],
+        text=True,
+    ).split()
+    return listed[0] if listed else None
+
+
 def submit_knowline(workspace, policy_path, account, partition, **shape):
     """Prepare the GPU campaign once, then submit one array task per node queue.
 
@@ -162,21 +176,54 @@ def submit_knowline(workspace, policy_path, account, partition, **shape):
         print(receipt.read_text())
         print(json.dumps(parallel.aggregate_status()["counts"]))
         return
-    job = subprocess.check_output(
-        [
-            "sbatch",
-            "--parsable",
-            f"--array=0-{queues - 1}%{queues}",
-            *parallel.node_options(plan["node"]),
-            *(["--account=" + account] if account else []),
-            *(["--partition=" + partition] if partition else []),
-            str(parallel.BATCH),
-        ],
-        cwd=GYM,
-        text=True,
-    ).strip()
+    # The array's name is saved before the array is submitted. A call that
+    # stopped before it saved the receipt leaves the name, and the next call
+    # looks the array up instead of submitting a second one.
+    named = core.ROOT / "submission-name.json"
+    job = None
+    if named.exists():
+        name = json.loads(named.read_text())["job_name"]
+        job = queued_array(name)
+        if job is None and any((core.ROOT / "allocations").glob("*")):
+            raise RuntimeError(
+                f"The array {name} ran without a saved receipt and Slurm no longer "
+                "lists it. Check `run_campaign.py status`, then remove "
+                f"{named} to submit the campaign again."
+            )
+    else:
+        name = f"planner-knowline-{uuid.uuid4().hex[:8]}"
+        core.save(named, {"job_name": name, "created_at": core.now()})
+    if job is None:
+        job = subprocess.check_output(
+            [
+                "sbatch",
+                "--parsable",
+                "--job-name=" + name,
+                f"--array=0-{queues - 1}%{queues}",
+                *parallel.node_options(plan["node"]),
+                *(["--account=" + account] if account else []),
+                *(["--partition=" + partition] if partition else []),
+                str(parallel.BATCH),
+            ],
+            cwd=GYM,
+            text=True,
+        ).strip()
     core.save(receipt, {"job_id": job, "submitted_at": core.now(), "nodes": queues})
+    named.unlink()
     print(receipt.read_text())
+
+
+def published_sources(inputs):
+    """SHA-256 of the result file behind every published result, by job ID."""
+    dynamic = json.loads((inputs / "results.json").read_text())["records"]
+    static = json.loads((inputs / "static-latency.json").read_text())["records"]
+    return {
+        **{record["job_id"]: record["source_sha256"] for record in dynamic},
+        **{
+            record["result"]["case_id"] + "-static": record["source_sha256"]
+            for record in static
+        },
+    }
 
 
 def publish_results(collection, output):
@@ -190,13 +237,21 @@ def publish_results(collection, output):
         c["case_id"]
         for c in json.loads((code / "inputs/catalog.json").read_text())["cases"]
     }
+    exported = {}
     for kind, planners in (("cpu", CPU_PLANNERS), ("knowline", ("knowline31b",))):
         expected = {f"{case}-{planner}" for case in cases for planner in planners}
-        actual = {p.stem for p in (collection / kind).glob("*.json")}
-        if actual != expected:
+        files = {p.stem: p for p in (collection / kind).glob("*.json")}
+        if set(files) != expected:
             raise ValueError(
-                f"Expected all completed {kind} exports; missing: {sorted(expected - actual)}"
+                f"Expected all completed {kind} exports; missing: {sorted(expected - set(files))}"
             )
+        for job_id, path in files.items():
+            value = json.loads(path.read_text())
+            # The merge passes over a file that names no job, which would keep
+            # the saved result of the job the file is named after.
+            if value.get("job_id") != job_id:
+                raise ValueError(f"{path} does not hold the export of {job_id}")
+            exported[job_id] = value.get("source_sha256")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
         prefix=".publication-", dir=output.parent
@@ -208,6 +263,12 @@ def publish_results(collection, output):
         )
         if report["counts"] != {"completed": 360}:
             raise ValueError("Publication requires all 360 validated results")
+        published = published_sources(stage / "inputs")
+        kept = sorted(job for job in exported if published[job] != exported[job])
+        if kept:
+            raise ValueError(
+                f"Publication kept an earlier result in place of the export of: {kept}"
+            )
         # With the inputs, the Traces and Datasets pages are written too, and the
         # time series of a replaced result is dropped.
         trace_view = publish(report, stage, stage / "inputs")

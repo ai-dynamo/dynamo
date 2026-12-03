@@ -8,8 +8,9 @@ if [[ $# -lt 1 || $# -gt 3 ]]; then
 fi
 model_dir="$(cd "$1" && pwd -P)"
 serve_python="${2:-python3}"
-port="${3:-18080}"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
+port="${3:-${DYN_HTTP_PORT:-18080}}"
+# An empty CUDA_VISIBLE_DEVICES is the caller's choice to hide every GPU.
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
 exec "$serve_python" "$model_dir/knowline_server.py" \
   --model "$model_dir" --backend hf --temperature 1 --workers 1 \
   --host 127.0.0.1 --port "$port" --temperatures "$model_dir/temperatures.json" \

@@ -42,11 +42,12 @@ def case_resources(base: dict, policy: dict) -> dict:
     disagg = backend["topology"] == "disagg"
     pools = ("prefill", "decode") if disagg else ("aggregate",)
     fixed = backend["autoscalers"][0]["config"]
-    costs = {
-        pool: backend["engines"][pool]["tp_size"]
-        * backend["engines"][pool].get("attention_dp_size", 1)
-        for pool in pools
-    }
+    costs = {}
+    for pool in pools:
+        engine = backend["engines"][pool]
+        # A Match Config reads an absent or null attention_dp_size as 1.
+        attention_dp = engine.get("attention_dp_size")
+        costs[pool] = engine["tp_size"] * (1 if attention_dp is None else attention_dp)
     initial = {
         pool: fixed["num_decode" if pool == "aggregate" else "num_" + pool]
         for pool in pools
@@ -65,13 +66,13 @@ def case_resources(base: dict, policy: dict) -> dict:
         budget = value * baseline
         policy_evidence = {"schema_version": 1, key: value}
     minimum = {pool: 1 for pool in pools}
-    maximum = {
+    affordable = {
         pool: (budget - sum(costs[other] for other in pools if other != pool))
         // costs[pool]
         for pool in pools
     }
     # Derive count bounds from the shared GPU ceiling unless explicitly configured.
-    total = max(maximum.values()) + (1 if disagg else 0)
+    total = max(affordable.values()) + (1 if disagg else 0)
     limits = (
         WorkerLimits(**policy["worker_limits"])
         if "worker_limits" in policy
@@ -79,8 +80,6 @@ def case_resources(base: dict, policy: dict) -> dict:
     )
     if not disagg:
         minimum["aggregate"] = limits.min_total
-    for pool in pools:
-        maximum[pool] = min(maximum[pool], limits.max_total - (len(pools) - 1))
     targets = limits.targets(
         topology=backend["topology"],
         gpu_budget=budget,
@@ -92,6 +91,9 @@ def case_resources(base: dict, policy: dict) -> dict:
         raise ValueError(
             "Static allocation is outside the comparison resource envelope"
         )
+    # A pool's maximum is its largest size in a fleet that meets every limit.
+    sizes = dict(zip(("prefill", "decode" if disagg else "aggregate"), zip(*targets)))
+    maximum = {pool: max(sizes[pool]) for pool in pools}
     # A singleton is a valid resource-constrained case. Never increase its GPU
     # ceiling merely to manufacture scaling choices.
     return {

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check dispatch without a runtime, submitting jobs or running replay."""
 
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -10,12 +11,20 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
+from script_imports import SCRIPTS, import_script
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import run_campaign as campaign
+campaign = import_script("run_campaign")
+parallel = import_script("run_knowline")
+prepare = import_script("prepare_comparison")
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 POLICY = "configs/60traces/comparison.yaml"
+
+
+@pytest.fixture(autouse=True)
+def scripts_on_the_import_path(monkeypatch):
+    """`run_campaign.py` imports its sibling scripts when a command needs them."""
+    monkeypatch.syspath_prepend(str(SCRIPTS))
 
 
 @pytest.fixture
@@ -74,8 +83,6 @@ def test_gpu_submission_takes_the_node_shape(entrypoint, monkeypatch):
 @pytest.fixture
 def gpu_campaign(monkeypatch, tmp_path):
     """A prepared model and core plan, with `sbatch` replaced by a recorder."""
-    import run_knowline as parallel
-
     core = parallel.core
     monkeypatch.setattr(core, "BASE", tmp_path)
     monkeypatch.setattr(core, "ROOT", tmp_path / "campaign")
@@ -104,6 +111,7 @@ def gpu_campaign(monkeypatch, tmp_path):
         {"cases": cases, "launcher_sha256": core.digest(core.__file__)},
     )
     monkeypatch.setattr(campaign, "knowline_modules", lambda path: (core, parallel))
+    monkeypatch.setattr(parallel, "gpu_resource", lambda: "gpu")
     submitted = []
 
     def sbatch(command, **kwargs):
@@ -122,18 +130,20 @@ def test_gpu_submission_requests_the_node_shape_of_its_plan(gpu_campaign):
     )
     (command,) = submitted
     assert command[:2] == ["sbatch", "--parsable"]
+    assert command[2].startswith("--job-name=planner-knowline-")
+    plan = json.loads(parallel.PLAN.read_text())
+    assert plan["node"]["gpus"] == 4 and plan["lanes_per_node"] == 2
     # One array task per node queue, all at once, on nodes of the planned shape.
-    assert command[2:] == [
+    assert command[3:] == [
         "--array=0-2%3",
-        "--cpus-per-task=64",
-        "--mem=512G",
+        *parallel.node_options(plan["node"]),
         "--account=team",
         str(parallel.BATCH),
     ]
-    plan = json.loads(parallel.PLAN.read_text())
-    assert plan["node"]["gpus"] == 4 and plan["lanes_per_node"] == 2
+    assert {"--cpus-per-task=64", "--mem=512G"} <= set(command)
     receipt = json.loads((workspace / "campaign/submission.json").read_text())
     assert receipt["nodes"] == 3
+    assert not (workspace / "campaign/submission-name.json").exists()
     # The receipt prevents a second submission; the plan keeps its node shape.
     campaign.submit_knowline(workspace, policy, "team", None)
     assert len(submitted) == 1
@@ -147,14 +157,88 @@ def test_gpu_submission_defaults_to_the_reference_nodes(gpu_campaign):
     workspace, submitted, parallel = gpu_campaign
     campaign.submit_knowline(workspace, campaign.GYM / POLICY, None, "gpu")
     (command,) = submitted
-    assert command[2:] == [
+    assert json.loads(parallel.PLAN.read_text())["node"] == parallel.node_shape(4)
+    assert command[3:] == [
         "--array=0-1%2",
-        "--cpus-per-task=64",
-        "--mem=1900G",
+        *parallel.node_options(parallel.node_shape(4)),
         "--partition=gpu",
         str(parallel.BATCH),
     ]
-    assert json.loads(parallel.PLAN.read_text())["node"] == parallel.node_shape(4)
+    assert {"--cpus-per-task=64", "--mem=1900G"} <= set(command)
+
+
+def slurm(monkeypatch, listed, accept=True):
+    """Replace `sbatch` and `squeue`; return the commands that reach each.
+
+    ``listed`` is what `squeue` prints. Without ``accept`` the launcher stops
+    as `sbatch` returns, before it can save its receipt.
+    """
+    calls = {"sbatch": [], "squeue": []}
+
+    def check_output(command, **kwargs):
+        calls[command[0]].append(command)
+        if command[0] == "squeue":
+            return listed
+        if not accept:
+            raise KeyboardInterrupt
+        return "4243\n"
+
+    monkeypatch.setattr(campaign.subprocess, "check_output", check_output)
+    return calls
+
+
+def test_gpu_submission_finds_an_array_whose_receipt_was_not_saved(
+    gpu_campaign, monkeypatch
+):
+    workspace, _, _ = gpu_campaign
+    policy = campaign.GYM / POLICY
+    receipt = workspace / "campaign/submission.json"
+    stopped = slurm(monkeypatch, "", accept=False)
+    with pytest.raises(KeyboardInterrupt):
+        campaign.submit_knowline(workspace, policy, "team", None)
+    (command,) = stopped["sbatch"]
+    name = command[2].removeprefix("--job-name=")
+    assert not receipt.exists()
+    # Slurm lists the array's two tasks under the name that was saved first.
+    resumed = slurm(monkeypatch, "4242\n4242\n")
+    campaign.submit_knowline(workspace, policy, "team", None)
+    assert resumed["sbatch"] == []
+    assert resumed["squeue"] == [
+        ["squeue", "--noheader", "--states=all", f"--name={name}", "--format=%F"]
+    ]
+    assert json.loads(receipt.read_text())["job_id"] == "4242"
+    assert not (workspace / "campaign/submission-name.json").exists()
+    campaign.submit_knowline(workspace, policy, "team", None)
+    assert resumed == {"sbatch": [], "squeue": [resumed["squeue"][0]]}
+
+
+def test_gpu_submission_repeats_one_that_never_reached_slurm(gpu_campaign, monkeypatch):
+    workspace, _, _ = gpu_campaign
+    policy = campaign.GYM / POLICY
+    stopped = slurm(monkeypatch, "", accept=False)
+    with pytest.raises(KeyboardInterrupt):
+        campaign.submit_knowline(workspace, policy, "team", None)
+    resumed = slurm(monkeypatch, "")
+    campaign.submit_knowline(workspace, policy, "team", None)
+    # The array keeps its name, so a later look-up still finds it.
+    assert [c[2] for c in resumed["sbatch"]] == [stopped["sbatch"][0][2]]
+    receipt = json.loads((workspace / "campaign/submission.json").read_text())
+    assert receipt["job_id"] == "4243"
+
+
+def test_gpu_submission_stops_when_an_unlisted_array_has_run(gpu_campaign, monkeypatch):
+    workspace, _, _ = gpu_campaign
+    policy = campaign.GYM / POLICY
+    slurm(monkeypatch, "", accept=False)
+    with pytest.raises(KeyboardInterrupt):
+        campaign.submit_knowline(workspace, policy, "team", None)
+    # A worker of that array started, and the array has left Slurm's listing.
+    (workspace / "campaign/allocations/4242").mkdir(parents=True)
+    resumed = slurm(monkeypatch, "")
+    with pytest.raises(RuntimeError, match="ran without a saved receipt"):
+        campaign.submit_knowline(workspace, policy, "team", None)
+    assert resumed["sbatch"] == []
+    assert not (workspace / "campaign/submission.json").exists()
 
 
 def test_compute_worker_checks_runtime_before_replay(entrypoint, monkeypatch):
@@ -195,6 +279,52 @@ def test_publish_needs_the_collected_exports(entrypoint, monkeypatch):
     publish.assert_called_once()
 
 
+@pytest.fixture
+def collected_exports(tmp_path, monkeypatch):
+    """One export file for each of the 360 jobs, holding its job and a new source."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    cases = json.loads(
+        (campaign.GYM / "leaderboards/60traces/inputs/catalog.json").read_text()
+    )["cases"]
+    collection = tmp_path / "exports"
+    for kind, planners in (
+        ("cpu", campaign.CPU_PLANNERS),
+        ("knowline", ["knowline31b"]),
+    ):
+        (collection / kind).mkdir(parents=True)
+        for case in cases:
+            for planner in planners:
+                job_id = f"{case['case_id']}-{planner}"
+                (collection / kind / f"{job_id}.json").write_text(
+                    json.dumps({"job_id": job_id, "source_sha256": "new-" + job_id})
+                )
+    return collection
+
+
+def test_publish_rejects_an_export_that_does_not_hold_its_job(
+    collected_exports, tmp_path
+):
+    (collected_exports / "cpu/A-HT-S01-keda.json").write_text("{}")
+    with pytest.raises(ValueError, match="does not hold the export of A-HT-S01-keda"):
+        campaign.publish_results(collected_exports, tmp_path / "published")
+    assert not (tmp_path / "published").exists()
+
+
+def test_publish_requires_every_saved_result_to_be_replaced(
+    collected_exports, tmp_path, monkeypatch
+):
+    monkeypatch.syspath_prepend(str(campaign.GYM / "leaderboards/60traces"))
+    publisher = importlib.import_module("publish_latest")
+    # A merge that reports a complete campaign and leaves the saved results.
+    monkeypatch.setattr(
+        publisher, "refresh", lambda inputs, exports: {"counts": {"completed": 360}}
+    )
+    with pytest.raises(ValueError, match="kept an earlier result") as error:
+        campaign.publish_results(collected_exports, tmp_path / "published")
+    assert "A-HT-S01-keda" in str(error.value) and "A-HT-S01-static" in str(error.value)
+    assert not (tmp_path / "published").exists()
+
+
 def test_status_does_not_check_the_runtime(entrypoint):
     invoke, runtime, _ = entrypoint
     invoke("status")
@@ -219,8 +349,6 @@ def fake_prepare(monkeypatch):
 
 
 def test_cpu_policy_copy_resolves_the_per_case_file(monkeypatch, tmp_path):
-    import prepare_comparison as prepare
-
     source = campaign.GYM / "configs/60traces/comparison.yaml"
     prepared = fake_prepare(monkeypatch)
     campaign.run_cpu(tmp_path, source)

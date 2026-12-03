@@ -70,7 +70,8 @@ def load_references(path: Path = REFERENCE) -> list[dict]:
 def planner_config_path(policy: dict, policy_dir: Path) -> Path | None:
     """Path of the per-case file that the policy names, or None.
 
-    The name is relative to the policy's directory and stays inside it.
+    The name is relative to the policy's directory and stays inside it, also
+    after symbolic links are followed.
     """
     name = policy.get("dynamo_planner_config")
     if name is None:
@@ -82,6 +83,10 @@ def planner_config_path(policy: dict, policy_dir: Path) -> Path | None:
             f"without '..': {name!r}"
         )
     path = policy_dir / relative
+    if not path.resolve().is_relative_to(policy_dir.resolve()):
+        raise ValueError(
+            f"dynamo_planner_config: {path} resolves outside the policy's directory"
+        )
     if not path.is_file():
         raise ValueError(f"dynamo_planner_config: not a file: {path}")
     return path
@@ -450,7 +455,10 @@ def main() -> None:
             "Current validated Static replays supply scores and execution RAM estimates.",
         ],
     }
-    (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+    # plan.json marks a prepared campaign, so it appears only when complete.
+    temporary = output / "plan.json.tmp"
+    temporary.write_text(json.dumps(plan, indent=2) + "\n")
+    temporary.replace(output / "plan.json")
     print(
         f"Prepared {len(jobs)} runs in {len(batches)} batches; {len(blocked)} blocked by host resources."
     )

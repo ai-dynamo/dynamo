@@ -1,20 +1,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import json
 import queue
-import sys
 import threading
 import time
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from script_imports import import_script
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import run_knowline as parallel
-from run_knowline import assign_shards, node_options, node_shape
+parallel = import_script("run_knowline")
+assign_shards = parallel.assign_shards
+node_options = parallel.node_options
+detect_gpu_resource = parallel.gpu_resource
+node_shape = parallel.node_shape
+
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
+
+@pytest.fixture(autouse=True)
+def cluster_with_a_gpu_resource(monkeypatch):
+    """The cluster of these tests schedules its GPUs as the resource `gpu`."""
+    monkeypatch.setattr(parallel, "gpu_resource", lambda: "gpu")
 
 
 class ParallelPlanTests(unittest.TestCase):
@@ -99,7 +109,11 @@ def test_reference_node_keeps_the_guards_of_the_saved_results():
         "run_memory_gib": 384,
         "isolated_run_memory_gib": 1400,
     }
-    assert node_options(node_shape(4)) == ["--cpus-per-task=64", "--mem=1900G"]
+    assert node_options(node_shape(4)) == [
+        "--cpus-per-task=64",
+        "--mem=1900G",
+        "--gres=gpu:8",
+    ]
 
 
 def test_smaller_node_lowers_the_guards_to_what_it_holds():
@@ -110,9 +124,49 @@ def test_smaller_node_lowers_the_guards_to_what_it_holds():
     assert node["run_memory_gib"] == 224
     assert node["isolated_run_memory_gib"] == 448
     assert 2 * node["run_memory_gib"] + node["memory_headroom_gib"] <= 512
-    assert node_options(node) == ["--cpus-per-task=32", "--mem=512G"]
+    assert node_options(node) == ["--cpus-per-task=32", "--mem=512G", "--gres=gpu:4"]
     # A larger node does not raise the guards above the reference ones.
     assert node_shape(2, cpu_cores=128, memory_gib=4000)["run_memory_gib"] == 384
+
+
+def test_gpu_request_names_the_resource_of_the_cluster(monkeypatch):
+    monkeypatch.setattr(parallel, "gpu_resource", lambda: "gpu:h100")
+    assert node_options(node_shape(4))[-1] == "--gres=gpu:h100:8"
+    # A cluster whose exclusive nodes expose their GPUs without a resource.
+    monkeypatch.setattr(parallel, "gpu_resource", lambda: "")
+    assert node_options(node_shape(4)) == ["--cpus-per-task=64", "--mem=1900G"]
+
+
+@pytest.mark.parametrize(
+    "settings, resource",
+    [
+        ("AuthType = auth/munge\nGresTypes               = gpu\n", "gpu"),
+        ("GresTypes               = mps,gpu\n", "gpu"),
+        ("GresTypes               = (null)\n", ""),
+        ("AuthType = auth/munge\n", ""),
+    ],
+)
+def test_gpu_resource_is_read_from_the_clusters_slurm(monkeypatch, settings, resource):
+    monkeypatch.delenv("KNOWLINE_GPU_RESOURCE", raising=False)
+    monkeypatch.setattr(
+        parallel.subprocess, "check_output", lambda command, **options: settings
+    )
+    assert detect_gpu_resource() == resource
+    # The variable overrides what the cluster reports, also with no resource.
+    monkeypatch.setenv("KNOWLINE_GPU_RESOURCE", "gpu:h100")
+    assert detect_gpu_resource() == "gpu:h100"
+    monkeypatch.setenv("KNOWLINE_GPU_RESOURCE", "")
+    assert detect_gpu_resource() == ""
+
+
+def test_no_gpu_resource_is_requested_where_slurm_cannot_be_asked(monkeypatch):
+    monkeypatch.delenv("KNOWLINE_GPU_RESOURCE", raising=False)
+
+    def missing(command, **options):
+        raise FileNotFoundError(command[0])
+
+    monkeypatch.setattr(parallel.subprocess, "check_output", missing)
+    assert detect_gpu_resource() == ""
 
 
 @pytest.mark.parametrize(
@@ -188,6 +242,7 @@ def lane_fixture(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.timeout(60)
 def test_two_lanes_drain_queue_once_reuse_servers_and_skip_completed(
     lane_fixture, monkeypatch
 ):
@@ -389,6 +444,48 @@ def test_lane_passes_its_memory_guard_and_waits_for_its_headroom(
     assert fixture.states["case-0"]["state"] == "pending"
 
 
+def test_replay_needs_the_headroom_that_is_left_once_the_model_is_loaded(
+    lane_fixture, monkeypatch
+):
+    fixture = lane_fixture
+    replays = []
+    monkeypatch.setattr(
+        parallel.core, "run_case", lambda job, *args: replays.append(job)
+    )
+    # 65 GiB are free until the model server takes two of them.
+    monkeypatch.setattr(
+        parallel.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(available=(63 if fixture.servers else 65) * 1024**3),
+    )
+    with pytest.raises(RuntimeError, match="memory headroom"):
+        parallel.run_lane(
+            0, fixture.jobs, [0], fixture.root, time.monotonic() + 600, False, 224, 64
+        )
+    assert not replays
+    assert fixture.states["case-0"]["state"] == "pending"
+    assert len(fixture.server_history) == 1
+    assert all(server.stopped for _, _, server in fixture.server_history)
+
+
+def test_unexpected_error_ends_the_lane_without_failing_its_case(
+    lane_fixture, monkeypatch
+):
+    fixture = lane_fixture
+
+    def run(job, *args):
+        raise AttributeError("test programming error")
+
+    monkeypatch.setattr(parallel.core, "run_case", run)
+    with pytest.raises(AttributeError, match="programming error"):
+        parallel.run_lane(
+            0, fixture.jobs, [0], fixture.root, time.monotonic() + 600, False
+        )
+    assert fixture.states["case-0"]["state"] == "pending"
+    assert fixture.jobs.qsize() == 9
+    assert all(server.stopped for _, _, server in fixture.server_history)
+
+
 def test_deadline_preserves_unstarted_queue(lane_fixture):
     fixture = lane_fixture
     assert (
@@ -436,6 +533,204 @@ def test_missing_input_waits_for_continuation_without_blocking_other_cases(
     assert all(
         fixture.states[f"case-{i}"]["state"] == "completed" for i in range(1, 10)
     )
+
+
+def test_rejected_audit_fails_its_case_without_stopping_recovery(tmp_path, monkeypatch):
+    core = parallel.core
+    monkeypatch.setattr(core, "ROOT", tmp_path)
+    monkeypatch.setattr(core, "harvest", lambda directory, state: [])
+    monkeypatch.setattr(parallel, "summarize_decisions", lambda path: {"errors": 0})
+    cases = ("over-budget", "within-budget")
+    for case in cases:
+        attempt = tmp_path / "cases" / case / "attempt-001"
+        attempt.mkdir(parents=True)
+        result = {
+            "status": "ok",
+            "autoscaler": "KnowLine-31B",
+            "runtime": {"gpu_budget": 8},
+        }
+        (attempt / "results.json").write_text(
+            json.dumps({"summary": {"status": "ok"}, "results": [result]})
+        )
+        core.save(
+            tmp_path / "cases" / case / "state.json",
+            {"state": "running", "attempts": [{"directory": str(attempt)}]},
+        )
+
+    def audit(session, budget):
+        if "over-budget" in str(session):
+            raise ValueError("GPU budget exceeded at 5000 ms: 12 > 8")
+        return {"peak_allocated_gpus": 8, "gpu_budget": budget, "telemetry_samples": 3}
+
+    monkeypatch.setattr(parallel, "audit_budget", audit)
+    for case in cases:
+        parallel.recover_case(case)
+    rejected = core.read_state("over-budget")
+    assert rejected["state"] == "failed" and "budget_audit" not in rejected
+    assert "12 > 8" in rejected["last_error"]["message"]
+    assert not core.is_server_failure(rejected)
+    assert core.read_state("within-budget")["state"] == "completed"
+    # The rejection is saved: a later allocation has nothing left to recover.
+    monkeypatch.setattr(parallel, "audit_budget", None)
+    parallel.recover_case("over-budget")
+    assert core.read_state("over-budget")["state"] == "failed"
+
+
+@pytest.fixture
+def round_cases(tmp_path, monkeypatch):
+    """Three regular cases and two that must run alone, none with a staged trace."""
+    core = parallel.core
+    monkeypatch.setattr(core, "TRACE_DIR", tmp_path)
+    states = {f"regular-{i}": "pending" for i in range(3)}
+    states.update({f"alone-{i}": "pending_isolated" for i in range(2)})
+    monkeypatch.setattr(core, "read_state", lambda case: {"state": states[case]})
+    jobs = [{"case_id": case, "bytes": 1} for case in states]
+
+    def stage(*cases):
+        for case in cases:
+            (tmp_path / f"{case}.jsonl").write_bytes(b"x")
+
+    def select(lanes, cases=None):
+        active = [job for job in jobs if cases is None or job["case_id"] in cases]
+        chosen, isolated = parallel.select_round(active, lanes)
+        return tuple(job["case_id"] for job in chosen), isolated
+
+    return SimpleNamespace(stage=stage, select=select)
+
+
+REGULAR = ("regular-0", "regular-1", "regular-2")
+
+
+@pytest.mark.parametrize("lanes", [1, 4])
+def test_staged_regular_cases_run_before_any_case_runs_alone(round_cases, lanes):
+    round_cases.stage("regular-1", "alone-0")
+    assert round_cases.select(lanes) == (REGULAR, lanes == 1)
+
+
+@pytest.mark.parametrize("lanes", [1, 4])
+def test_missing_inputs_do_not_block_a_staged_case_that_runs_alone(round_cases, lanes):
+    round_cases.stage("alone-1")
+    # The lane records the missing regular inputs, then runs the staged case.
+    assert round_cases.select(lanes) == ((*REGULAR, "alone-1"), True)
+
+
+def test_missing_inputs_everywhere_keep_the_regular_queue(round_cases):
+    assert round_cases.select(4) == (REGULAR, False)
+
+
+def test_one_case_runs_alone_per_allocation_and_a_staged_one_first(round_cases):
+    alone = {"alone-0", "alone-1"}
+    assert round_cases.select(4, alone) == (("alone-0",), True)
+    round_cases.stage("alone-1")
+    assert round_cases.select(4, alone) == (("alone-1",), True)
+    round_cases.stage("alone-0")
+    assert round_cases.select(4, alone) == (("alone-0",), True)
+
+
+@pytest.fixture
+def shard(tmp_path, monkeypatch):
+    """One two-lane shard inside a Slurm allocation, with lanes and Slurm replaced."""
+    core = parallel.core
+    monkeypatch.setattr(core, "ROOT", tmp_path / "campaign")
+    monkeypatch.setattr(core, "TRACE_DIR", tmp_path / "traces")
+    core.TRACE_DIR.mkdir()
+    cases = [{"case_id": f"case-{i}", "bytes": 1} for i in range(3)]
+    for job in cases:
+        (core.TRACE_DIR / f"{job['case_id']}.jsonl").write_bytes(b"x")
+    core.save(core.ROOT / "plan.json", {"cases": cases})
+    plan = {
+        "shards": [{"shard": 0, "case_ids": [job["case_id"] for job in cases]}],
+        "max_rounds_per_shard": 16,
+        "lanes_per_node": 2,
+        "node": node_shape(2, cpu_cores=8, memory_gib=64),
+        "round_work_budget_s": 13200,
+    }
+    monkeypatch.setattr(parallel, "check_plan", lambda: plan)
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    monkeypatch.delenv("SLURM_JOB_ACCOUNT", raising=False)
+    monkeypatch.delenv("SLURM_JOB_PARTITION", raising=False)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(
+        parallel.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=64 * 1024**3, available=64 * 1024**3),
+    )
+    monkeypatch.setattr(
+        parallel.os, "sched_getaffinity", lambda pid: set(range(8)), raising=False
+    )
+    submitted = []
+
+    def output(command, **options):
+        if command[0] == "nvidia-smi":
+            return "".join(f"{i}, gpu, 81559 MiB, 570\n" for i in range(4))
+        submitted.append(command)
+        return "4243\n"
+
+    monkeypatch.setattr(parallel.subprocess, "check_output", output)
+    cancelled = []
+    monkeypatch.setattr(
+        parallel.subprocess, "run", lambda command, **options: cancelled.append(command)
+    )
+    fixture = SimpleNamespace(
+        root=core.ROOT, plan=plan, submitted=submitted, cancelled=cancelled, lanes=[]
+    )
+
+    def lane(number, jobs, cpus, allocation, deadline, isolated, *guards):
+        fixture.lanes.append(number)
+        return fixture.lane(number)
+
+    fixture.lane = lambda number: []
+    monkeypatch.setattr(parallel, "run_lane", lane)
+    return fixture
+
+
+def test_successor_requests_the_node_shape_of_the_plan(shard):
+    parallel.run(0, 1)
+    (command,) = shard.submitted
+    assert command == [
+        "sbatch",
+        "--parsable",
+        "--cpus-per-task=8",
+        "--mem=64G",
+        "--gres=gpu:4",
+        "--dependency=afterany:4242",
+        str(parallel.BATCH),
+        "0",
+        "2",
+    ]
+    assert sorted(shard.lanes) == [0, 1]
+    # The cases are unfinished, so the successor stays queued.
+    assert not shard.cancelled
+    receipt = shard.root / "allocations/4242/successor.json"
+    assert json.loads(receipt.read_text())["job_id"] == "4243"
+
+
+def test_allocation_with_too_few_gpus_stops_before_it_queues_a_successor(
+    shard, monkeypatch
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+    with pytest.raises(RuntimeError, match="Expected 4 allocated GPUs"):
+        parallel.run(0, 1)
+    assert not shard.submitted and not shard.lanes
+
+
+def test_lane_failure_reaches_the_allocation_after_the_summary_is_saved(shard):
+    failure = AttributeError("test programming error")
+
+    def lane(number):
+        if number == 0:
+            raise failure
+        return []
+
+    shard.lane = lane
+    with pytest.raises(ExceptionGroup) as raised:
+        parallel.run(0, 1)
+    assert raised.value.exceptions == (failure,)
+    assert sorted(shard.lanes) == [0, 1]
+    finished = json.loads((shard.root / "allocations/4242/finished.json").read_text())
+    assert finished["errors"] == [
+        {"type": "AttributeError", "message": "test programming error"}
+    ]
 
 
 if __name__ == "__main__":

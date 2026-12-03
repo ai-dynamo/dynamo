@@ -24,42 +24,78 @@ import psutil
 
 ROOT = Path(__file__).resolve().parents[1]
 CGROUP = Path("/sys/fs/cgroup")
+CGROUP_MEMBERSHIP = Path("/proc/self/cgroup")
 # The cases pin vLLM 0.24.0. The simulator release that Dynamo pins still ships
 # that version's performance data, but answers for it only on request.
 REPLAY_ENVIRONMENT = {"AIC_ALLOW_UNLISTED_VERSIONS": "1"}
 
 
-def memory_capacity(cgroup: Path = CGROUP) -> tuple[float, float]:
-    """Return total/available GiB, respecting a Linux container's memory ceiling."""
+def launcher_cgroups(
+    mount: Path = CGROUP, membership: Path = CGROUP_MEMBERSHIP
+) -> list[Path]:
+    """The launcher's cgroup v2 directory and its ancestors up to the mount.
+
+    A limit on any of them binds the launcher. The mount alone is returned
+    when the membership names no directory below it: in a container with its
+    own cgroup namespace the mount is the container's cgroup.
+    """
+    try:
+        lines = membership.read_text().splitlines()
+    except OSError:
+        return [mount]
+    relative = next(
+        (line[3:].strip("/") for line in lines if line.startswith("0::")), ""
+    )
+    path = mount / relative
+    if ".." in Path(relative).parts or not path.is_dir():
+        return [mount]
+    chain = [path]
+    while path != mount:
+        path = path.parent
+        chain.append(path)
+    return chain
+
+
+def memory_capacity(cgroups: list[Path] | None = None) -> tuple[float, float]:
+    """Return total/available GiB, respecting the memory ceilings of ``cgroups``.
+
+    By default these are the launcher's cgroup and its ancestors.
+    """
     memory = psutil.virtual_memory()
     total, available = memory.total, memory.available
-    limit_path = cgroup / "memory.max"
-    if limit_path.exists():
+    for cgroup in launcher_cgroups() if cgroups is None else cgroups:
+        limit_path = cgroup / "memory.max"
+        if not limit_path.exists():
+            continue
         value = limit_path.read_text().strip()
-        if value != "max":
-            limit = int(value)
-            current = int((cgroup / "memory.current").read_text())
-            stats = dict(
-                line.split()
-                for line in (cgroup / "memory.stat").read_text().splitlines()
-            )
-            reclaimable = int(stats.get("inactive_file", 0))
-            total = min(total, limit)
-            available = min(available, max(0, limit - current + reclaimable))
+        if value == "max":
+            continue
+        limit = int(value)
+        current = int((cgroup / "memory.current").read_text())
+        stats = dict(
+            line.split() for line in (cgroup / "memory.stat").read_text().splitlines()
+        )
+        reclaimable = int(stats.get("inactive_file", 0))
+        total = min(total, limit)
+        available = min(available, max(0, limit - current + reclaimable))
     return total / 1024**3, available / 1024**3
 
 
-def cpu_capacity(cpus: list[int], cgroup: Path = CGROUP) -> int:
-    """Respect CPU quota as well as affinity/topology (Docker reports VM topology)."""
-    quota_path = cgroup / "cpu.max"
-    if not quota_path.exists():
-        return len(cpus)
-    quota, period = quota_path.read_text().split()
-    return (
-        len(cpus)
-        if quota == "max"
-        else min(len(cpus), math.floor(int(quota) / int(period)))
-    )
+def cpu_capacity(cpus: list[int], cgroups: list[Path] | None = None) -> int:
+    """Respect CPU quota as well as affinity/topology (Docker reports VM topology).
+
+    The quotas are those of ``cgroups``: by default the launcher's cgroup and
+    its ancestors.
+    """
+    capacity = len(cpus)
+    for cgroup in launcher_cgroups() if cgroups is None else cgroups:
+        quota_path = cgroup / "cpu.max"
+        if not quota_path.exists():
+            continue
+        quota, period = quota_path.read_text().split()
+        if quota != "max":
+            capacity = min(capacity, math.floor(int(quota) / int(period)))
+    return capacity
 
 
 def physical_cpu_ids() -> list[int]:
@@ -140,10 +176,41 @@ def validate_plan(plan: dict, directory: Path) -> None:
             raise ValueError(f"{job['id']}: config changed; regenerate the plan")
 
 
+def replay_memory_gib(process: subprocess.Popen) -> float:
+    """Resident memory of a replay: its match runner and all its descendants."""
+    try:
+        runner = psutil.Process(process.pid)
+        members = [runner, *runner.children(recursive=True)]
+    except psutil.NoSuchProcess:
+        return 0.0
+    total = 0
+    for member in members:
+        try:
+            total += member.memory_info().rss
+        except psutil.NoSuchProcess:
+            continue
+    return total / 1024**3
+
+
+def unclaimed_memory_gib(active: list[tuple[dict, subprocess.Popen]]) -> float:
+    """Memory that running replays have reserved and do not occupy yet.
+
+    A replay grows towards its reservation after it starts, so that part of
+    the host's available memory is already spoken for.
+    """
+    return sum(
+        max(0.0, job["memory_gib"] - replay_memory_gib(process))
+        for job, process in active
+    )
+
+
 def choose_rolling_job(
     pending: list[dict], active: list[dict], policy: dict, available_gib: float
 ) -> dict | None:
-    """Prefer small, different cases while enforcing all concurrent resource limits."""
+    """Prefer small, different cases while enforcing all concurrent resource limits.
+
+    ``available_gib`` is the host memory that no active replay will still take.
+    """
     active_cases = {job["case_id"] for job in active}
     candidates = sorted(
         pending,
@@ -195,10 +262,33 @@ def reset_unfinished(job: dict, directory: Path) -> None:
     print(f"Returned unfinished {job['id']} to the queue", flush=True)
 
 
-def mark_interrupted(status: dict, job_ids, save_status) -> None:
-    """Record the replays that a stopping launcher leaves unfinished."""
-    for job_id in job_ids:
-        if status["jobs"][job_id] == "running":
+def record_exits(status: dict, running: dict, save_status) -> None:
+    """Save the outcome of each replay that has exited and drop it from ``running``.
+
+    ``running`` maps job IDs to their processes.
+    """
+    exited = False
+    for job_id, process in list(running.items()):
+        code = process.poll()
+        if code is None:
+            continue
+        status["jobs"][job_id] = "completed" if code == 0 else "failed"
+        del running[job_id]
+        exited = True
+    if exited:
+        save_status()
+
+
+def mark_interrupted(status: dict, running: dict, save_status) -> None:
+    """Record the replays that a stopping launcher leaves unfinished.
+
+    ``running`` maps job IDs to their processes. A replay that has exited by
+    itself keeps its outcome; a job whose launch did not complete is recorded
+    as unfinished too.
+    """
+    record_exits(status, running, save_status)
+    for job_id, state in status["jobs"].items():
+        if state == "running":
             status["jobs"][job_id] = "interrupted"
     save_status()
 
@@ -241,12 +331,15 @@ def execute_rolling(
                     if code != 0 and not keep_going:
                         halt = True
                 if not halt:
-                    while pending:
+                    while pending and len(active) < policy["max_parallel_runs"]:
                         job = choose_rolling_job(
                             pending,
                             [item[0] for item in active.values()],
                             policy,
-                            memory_capacity()[1],
+                            memory_capacity()[1]
+                            - unclaimed_memory_gib(
+                                [item[:2] for item in active.values()]
+                            ),
                         )
                         if job is None:
                             break
@@ -255,6 +348,10 @@ def execute_rolling(
                             : job["cores"]
                         ]
                         resources = cleanup.enter_context(ExitStack())
+                        # Saved before the log exists, so that the next resume
+                        # returns a launch that stops part-way to the queue.
+                        status["jobs"][job["id"]] = "running"
+                        save_status()
                         log = resources.enter_context(
                             (directory / "logs" / f"{job['id']}.log").open("x")
                         )
@@ -281,8 +378,6 @@ def execute_rolling(
                         resources.callback(stop_process, process)
                         active[job["id"]] = (job, process, allocated, resources)
                         pending = [item for item in pending if item["id"] != job["id"]]
-                        status["jobs"][job["id"]] = "running"
-                        save_status()
                         print(
                             f"Started {job['id']} on CPUs {allocated}; "
                             f"{len(active)}/{policy['max_parallel_runs']} active",
@@ -299,7 +394,11 @@ def execute_rolling(
                     time.sleep(0.25)
         except BaseException:
             # The stack stops the replays; the next launch returns them to the queue.
-            mark_interrupted(status, list(active), save_status)
+            mark_interrupted(
+                status,
+                {job_id: item[1] for job_id, item in active.items()},
+                save_status,
+            )
             raise
     return int("failed" in status["jobs"].values())
 
@@ -403,52 +502,48 @@ def execute(
             flush=True,
         )
         with ExitStack() as stack:
-            processes = []
+            running = {}
             offset = 0
-            for job in batch:
-                allocated = cpus[offset : offset + job["cores"]]
-                offset += job["cores"]
-                command = [
-                    taskset,
-                    "--cpu-list",
-                    ",".join(map(str, allocated)),
-                    sys.executable,
-                    str(ROOT / "scripts/run_match_config.py"),
-                    str(directory / job["config"]),
-                    "--session-dir",
-                    str(directory / job["session"]),
-                    "--expect-trace-sha256",
-                    job["trace_sha256"],
-                ]
-                log = stack.enter_context((logs / f"{job['id']}.log").open("x"))
-                process = subprocess.Popen(
-                    command,
-                    cwd=ROOT,
-                    env=environment,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-                stack.callback(stop_process, process)
-                processes.append(process)
-                status["jobs"][job["id"]] = "running"
-                save_status()
             try:
-                while any(p.poll() is None for p in processes):
-                    time.sleep(0.25)
+                for job in batch:
+                    allocated = cpus[offset : offset + job["cores"]]
+                    offset += job["cores"]
+                    command = [
+                        taskset,
+                        "--cpu-list",
+                        ",".join(map(str, allocated)),
+                        sys.executable,
+                        str(ROOT / "scripts/run_match_config.py"),
+                        str(directory / job["config"]),
+                        "--session-dir",
+                        str(directory / job["session"]),
+                        "--expect-trace-sha256",
+                        job["trace_sha256"],
+                    ]
+                    # Saved before the log exists, so that the next resume
+                    # returns a launch that stops part-way to the queue.
+                    status["jobs"][job["id"]] = "running"
+                    save_status()
+                    log = stack.enter_context((logs / f"{job['id']}.log").open("x"))
+                    process = subprocess.Popen(
+                        command,
+                        cwd=ROOT,
+                        env=environment,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    stack.callback(stop_process, process)
+                    running[job["id"]] = process
+                # The next batch starts when every replay of this one has exited.
+                while running:
+                    record_exits(status, running, save_status)
+                    if running:
+                        time.sleep(0.25)
             except BaseException:
-                mark_interrupted(status, [job["id"] for job in batch], save_status)
+                mark_interrupted(status, running, save_status)
                 raise
-            failures = [
-                job["id"]
-                for job, process in zip(batch, processes)
-                if process.returncode != 0
-            ]
-            for job, process in zip(batch, processes):
-                status["jobs"][job["id"]] = (
-                    "completed" if process.returncode == 0 else "failed"
-                )
-            save_status()
+        failures = [job["id"] for job in batch if status["jobs"][job["id"]] == "failed"]
         if failures:
             print(
                 "Failed: "

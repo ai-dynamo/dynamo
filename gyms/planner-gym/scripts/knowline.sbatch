@@ -3,8 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 #SBATCH --job-name=planner-knowline
 #SBATCH --exclusive
+# A lost allocation is continued by its dependent successor, which starts when
+# this job ends in any state. Slurm must not restart the job under the same ID.
+#SBATCH --no-requeue
 # Memory and cores of the reference node. run_campaign.py passes --mem and
-# --cpus-per-task for the node shape of its plan, which override these.
+# --cpus-per-task for the node shape of its plan, which override these, and
+# --gres for the node's GPUs where the cluster schedules GPUs as a resource.
 #SBATCH --mem=1900G
 #SBATCH --nodes=1
 #SBATCH --ntasks=1

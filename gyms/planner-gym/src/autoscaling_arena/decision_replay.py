@@ -28,6 +28,28 @@ def valid_prefix(path, *, model):
     return rows
 
 
+def complete_rows(path):
+    """Every fully written row of a decision log, failed attempts included."""
+    if not path.exists():
+        return []
+    with path.open() as stream:
+        return [json.loads(line) for line in stream if line.endswith("\n")]
+
+
+def recorded_calls(rows):
+    """API attempts that the rows of a decision log have spent, replayable or not.
+
+    Every row carries the cumulative count after its tick, so a failed or
+    interrupted call is charged, and a tick whose only feasible fleet is
+    forced by its bounds spends none. A row without the count is charged as
+    one attempt for each row up to it.
+    """
+    return max(
+        (row.get("api_calls_used", index) for index, row in enumerate(rows, 1)),
+        default=0,
+    )
+
+
 def merge_prefix(previous, observed):
     for old, new in zip(previous, observed):
         if any(

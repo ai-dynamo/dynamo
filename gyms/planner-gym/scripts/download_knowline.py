@@ -34,12 +34,17 @@ def main():
             "LICENSE*",
         ],
     )
+    # The server's code and the temperatures it is started with decide its
+    # answers; knowline_campaign.py refuses a snapshot that differs from these.
+    serving_inputs = [
+        *args.directory.glob("*.py"),
+        args.directory / "temperatures.json",
+    ]
     record = {
         "model": MODEL,
         "revision": REVISION,
         "serving_source_sha256": {
-            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in args.directory.glob("*.py")
+            p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in serving_inputs
         },
     }
     (args.directory / "model-manifest.json").write_text(

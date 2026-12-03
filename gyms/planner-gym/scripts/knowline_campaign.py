@@ -18,7 +18,11 @@ from pathlib import Path
 
 import yaml
 from audit_gpu_usage import audit_budget
-from autoscaling_arena.decision_replay import merge_prefix
+from autoscaling_arena.decision_replay import (
+    complete_rows,
+    merge_prefix,
+    recorded_calls,
+)
 from autoscaling_arena.decision_replay import valid_prefix as validated_decision_prefix
 from autoscaling_arena.jev_report import summarize_decisions
 from autoscaling_arena.match_config import load_match_config
@@ -42,6 +46,9 @@ GPUS_PER_LANE = 2
 RUN_MEMORY_GIB = 384
 ISOLATED_RUN_MEMORY_GIB = 1400
 TERMINAL = {"completed", "failed", "needs_longer_allocation"}
+# Files of the model snapshot that decide what the server answers. The model
+# manifest must list both, so a change after the download stops the server.
+SERVING_INPUTS = ("knowline_server.py", "temperatures.json")
 
 
 def now():
@@ -77,6 +84,8 @@ def valid_prefix(path):
 def harvest(directory, state):
     cache = directory / "saved-decisions.jsonl"
     rows = valid_prefix(cache)
+    # A failed or interrupted call is spent although no attempt replays it.
+    calls = state.get("api_calls_used", 0)
     for attempt in state["attempts"]:
         logs = list(
             Path(attempt["directory"]).glob("session/runs/*/jev-decisions.jsonl")
@@ -85,6 +94,7 @@ def harvest(directory, state):
             raise ValueError("Expected one run per attempt")
         if logs:
             rows = merge_prefix(rows, valid_prefix(logs[0]))
+            calls = max(calls, recorded_calls(complete_rows(logs[0])))
     temporary = cache.with_suffix(".tmp")
     with temporary.open("w") as stream:
         for row in rows:
@@ -93,6 +103,7 @@ def harvest(directory, state):
         os.fsync(stream.fileno())
     temporary.replace(cache)
     state["saved_decisions"] = len(rows)
+    state["api_calls_used"] = max(calls, recorded_calls(rows))
     return rows
 
 
@@ -145,9 +156,9 @@ def prepare(case_ids=None, *, policy=None):
             provider="self_hosted",
             model=MODEL,
             base_url="http://127.0.0.1:18080",
-            timeout_s=180,
             failure_mode="raise",
         )
+        adapter["config"].setdefault("timeout_s", 180)
         trace = config["evaluations"]["traces"][0]
         trace_path = str(TRACE_DIR / f"{name}.jsonl")
         if trace["format"] == "dynamo":
@@ -263,26 +274,68 @@ def is_server_failure(state):
     )
 
 
+def allocated_gpus():
+    """GPUs that Slurm gave this allocation, or None when it names none.
+
+    Slurm lists the devices of a job in ``CUDA_VISIBLE_DEVICES``, as indices
+    or UUIDs that need not start at zero. ``NoDevFiles``, which some Slurm
+    versions write for a job without a GPU request, names none.
+    """
+    devices = [
+        name.strip()
+        for name in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+        if name.strip()
+    ]
+    if not devices or devices == ["NoDevFiles"]:
+        return None
+    return [int(name) if name.isdigit() else name for name in devices]
+
+
 def lane_gpus(lane):
-    """GPU indices of a lane: consecutive groups, lane 0 first."""
-    return list(range(lane * GPUS_PER_LANE, (lane + 1) * GPUS_PER_LANE))
+    """GPUs of a lane: consecutive groups of the allocation's devices, lane 0 first.
+
+    An allocation that names no device, such as a whole node without a GPU
+    request, is counted from index zero.
+    """
+    first = lane * GPUS_PER_LANE
+    allocated = allocated_gpus()
+    if allocated is None:
+        return list(range(first, first + GPUS_PER_LANE))
+    devices = allocated[first : first + GPUS_PER_LANE]
+    if len(devices) < GPUS_PER_LANE:
+        raise RuntimeError(
+            f"Lane {lane} needs {GPUS_PER_LANE} GPUs; "
+            f"the allocation lists {len(allocated)}"
+        )
+    return devices
 
 
-def start_server(lane, cpus, allocation):
-    model = BASE / "models/KnowLine-31B-Gen1-8f052a8"
+def verify_serving_inputs(model):
+    """Reject a model snapshot that differs from its download manifest."""
     provenance = json.loads((model / "model-manifest.json").read_text())
     if not (provenance["model"] == MODEL and provenance["revision"] == REVISION):
         raise ValueError(
             f"{model}: not the pinned model {MODEL} at revision {REVISION}"
         )
-    for name, expected in provenance["serving_source_sha256"].items():
+    recorded = provenance["serving_source_sha256"]
+    missing = [name for name in SERVING_INPUTS if name not in recorded]
+    if missing:
+        raise ValueError(
+            f"{model}: the model manifest does not cover {', '.join(missing)}; "
+            "run scripts/download_knowline.py again"
+        )
+    for name, expected in recorded.items():
         if not digest(model / name) == expected:
             raise ValueError(
                 f"{model / name}: serving source differs from the model manifest"
             )
+
+
+def start_server(lane, cpus, allocation):
+    model = BASE / "models/KnowLine-31B-Gen1-8f052a8"
+    verify_serving_inputs(model)
     port = 18080 + lane
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(map(str, lane_gpus(lane)))}
-    log = (allocation / f"server-{lane}.log").open("x")
     command = [
         "taskset",
         "-c",
@@ -308,8 +361,10 @@ def start_server(lane, cpus, allocation):
         "--box-coords",
         "yxyx",
     ]
-    process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
-    log.close()
+    with (allocation / f"server-{lane}.log").open("x") as log:
+        process = subprocess.Popen(
+            command, env=env, stdout=log, stderr=subprocess.STDOUT
+        )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         until = time.monotonic() + 1200
@@ -361,17 +416,25 @@ def run_case(job, lane, cpus, port, deadline, isolated, memory_gib=None):
     remaining = int(deadline - time.monotonic()) - 90
     if remaining < 120:
         return
-    attempt_dir = directory / f"attempt-{len(state['attempts']) + 1:03d}"
+    # A worker that stopped before it recorded its attempt leaves a directory
+    # behind; no attempt reuses it.
+    number = len(state["attempts"]) + 1
+    while (directory / f"attempt-{number:03d}").exists():
+        number += 1
+    attempt_dir = directory / f"attempt-{number:03d}"
     attempt_dir.mkdir()
     config = yaml.safe_load(Path(job["config"]).read_text())
     config["execution"].update(timeout_s=remaining, max_memory_mb=memory_gib * 1024)
     adapter = config["backend"]["autoscalers"][0]["config"]
     adapter["base_url"] = f"http://127.0.0.1:{port}"
+    # Earlier attempts' model calls stay spent, whether or not a decision of
+    # theirs is replayed; a forced decision spent none.
+    if rows or state["api_calls_used"]:
+        adapter["prior_calls"] = state["api_calls_used"]
     if rows:
         saved = attempt_dir / "prior-decisions.jsonl"
         saved.write_bytes((directory / "saved-decisions.jsonl").read_bytes())
         adapter.update(
-            prior_calls=max(len(rows), max(row["api_calls_used"] for row in rows)),
             replay_decisions=str(saved),
             replay_decisions_sha256=digest(saved),
         )

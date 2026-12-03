@@ -29,6 +29,14 @@ RUN_SPEC = importlib.util.spec_from_file_location(
 run = importlib.util.module_from_spec(RUN_SPEC)
 RUN_SPEC.loader.exec_module(run)
 
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
+
+@pytest.fixture(autouse=True)
+def stand_in_replays_hold_no_memory(monkeypatch):
+    """The replays of these tests are stand-ins without a process to measure."""
+    monkeypatch.setattr(run, "replay_memory_gib", lambda process: 0.0)
+
 
 @pytest.fixture
 def campaign():
@@ -294,13 +302,63 @@ def test_container_limits_override_vm_resources(tmp_path, monkeypatch):
     (tmp_path / "memory.current").write_text(str(6 * 1024**3))
     (tmp_path / "memory.stat").write_text(f"inactive_file {2 * 1024**3}\n")
     (tmp_path / "cpu.max").write_text("600000 100000")
-    assert run.memory_capacity(tmp_path) == (28, 24)
-    assert run.cpu_capacity(list(range(18)), tmp_path) == 6
-    assert run.cpu_capacity([0, 1], tmp_path) == 2
+    assert run.memory_capacity([tmp_path]) == (28, 24)
+    assert run.cpu_capacity(list(range(18)), [tmp_path]) == 6
+    assert run.cpu_capacity([0, 1], [tmp_path]) == 2
     (tmp_path / "memory.max").write_text("max")
     (tmp_path / "cpu.max").write_text("max 100000")
-    assert run.memory_capacity(tmp_path) == (32, 30)
-    assert run.cpu_capacity(list(range(18)), tmp_path) == 18
+    assert run.memory_capacity([tmp_path]) == (32, 30)
+    assert run.cpu_capacity(list(range(18)), [tmp_path]) == 18
+
+
+def test_limits_of_the_launchers_cgroup_and_its_ancestors_apply(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        run.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=256 * 1024**3, available=240 * 1024**3),
+    )
+    # The mount is the root of the hierarchy, which has no limit files.
+    mount = tmp_path / "cgroup"
+    job, step = mount / "job", mount / "job/step"
+    step.mkdir(parents=True)
+    membership = tmp_path / "membership"
+    membership.write_text("0::/job/step\n")
+    (job / "memory.max").write_text(str(32 * 1024**3))
+    (job / "memory.current").write_text(str(8 * 1024**3))
+    (job / "memory.stat").write_text(f"inactive_file {1024**3}\n")
+    (job / "cpu.max").write_text("400000 100000")
+    (step / "memory.max").write_text("max")
+    (step / "cpu.max").write_text("max 100000")
+    chain = run.launcher_cgroups(mount, membership)
+    assert chain == [step, job, mount]
+    assert run.memory_capacity(chain) == (32, 25)
+    assert run.cpu_capacity(list(range(32)), chain) == 4
+    # Without arguments the capacities are those of the launcher's own cgroups.
+    monkeypatch.setattr(run, "launcher_cgroups", lambda: chain)
+    assert run.memory_capacity() == (32, 25)
+    assert run.cpu_capacity(list(range(32))) == 4
+    # The tightest limit of the chain applies.
+    (step / "memory.max").write_text(str(16 * 1024**3))
+    (step / "memory.current").write_text(str(2 * 1024**3))
+    (step / "memory.stat").write_text("inactive_file 0\n")
+    (step / "cpu.max").write_text("200000 100000")
+    assert run.memory_capacity() == (16, 14)
+    assert run.cpu_capacity(list(range(32))) == 2
+
+
+@pytest.mark.parametrize(
+    "membership",
+    ["0::/\n", "7:memory:/job\n", "0::/../job\n", "0::/missing\n", None],
+    ids=["own_namespace", "cgroup_v1", "outside_the_mount", "not_mounted", "no_file"],
+)
+def test_the_cgroup_mount_stands_for_a_membership_outside_it(tmp_path, membership):
+    mount = tmp_path / "cgroup"
+    (mount / "job").mkdir(parents=True)
+    (tmp_path / "job").mkdir()
+    path = tmp_path / "membership"
+    if membership is not None:
+        path.write_text(membership)
+    assert run.launcher_cgroups(mount, path) == [mount]
 
 
 @pytest.mark.parametrize("rolling", [False, True])
@@ -476,6 +534,93 @@ def test_a_stopped_launcher_stops_its_replays_and_records_them(
     assert all(item is process for item in stopped)
 
 
+@pytest.mark.parametrize("rolling", [False, True])
+def test_a_launch_that_fails_part_way_is_returned_to_the_queue(
+    campaign, tmp_path, monkeypatch, rolling
+):
+    plan, selected = _resumable_plan(
+        campaign, tmp_path, monkeypatch, ["pending", "pending"]
+    )
+    (tmp_path / "status.json").unlink()
+    first = selected[0]
+    log = tmp_path / "logs" / f"{first['id']}.log"
+
+    def refuse(command, **kwargs):
+        assert log.exists()
+        raise OSError("cannot start a process")
+
+    monkeypatch.setattr(run.subprocess, "Popen", refuse)
+    with pytest.raises(OSError, match="cannot start a process"):
+        run.execute(plan, tmp_path, rolling=rolling)
+    after = json.loads((tmp_path / "status.json").read_text())["jobs"]
+    assert after == {first["id"]: "interrupted", selected[1]["id"]: "pending"}
+    # The log that the failed launch left does not block the next one.
+    monkeypatch.setattr(run.psutil, "process_iter", lambda attrs: [])
+    commands = []
+
+    def launch(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=0, poll=lambda: 0)
+
+    monkeypatch.setattr(run.subprocess, "Popen", launch)
+    assert run.execute(plan, tmp_path, resume_pending=True, rolling=rolling) == 0
+    after = json.loads((tmp_path / "status.json").read_text())["jobs"]
+    assert set(after.values()) == {"completed"} and len(commands) == 2
+
+
+def _stop_while_one_replay_runs(campaign, tmp_path, monkeypatch, rolling, exits):
+    """Two replays of one batch: the first has exited, then the launcher stops.
+
+    ``exits`` are the answers of the second replay to each look at it.
+    """
+    plan, selected = _resumable_plan(
+        campaign, tmp_path, monkeypatch, ["pending", "pending"]
+    )
+    (tmp_path / "status.json").unlink()
+    plan["batches"] = [[job["id"] for job in selected]]
+    monkeypatch.setattr(run, "stop_process", lambda process: None)
+    answers = iter(exits)
+    processes = iter(
+        [
+            SimpleNamespace(returncode=0, poll=lambda: 0),
+            SimpleNamespace(returncode=None, poll=lambda: next(answers)),
+        ]
+    )
+    monkeypatch.setattr(
+        run.subprocess, "Popen", lambda command, **kwargs: next(processes)
+    )
+
+    def stop(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run.time, "sleep", stop)
+    with pytest.raises(KeyboardInterrupt):
+        run.execute(plan, tmp_path, rolling=rolling)
+    after = json.loads((tmp_path / "status.json").read_text())["jobs"]
+    return [after[job["id"]] for job in selected]
+
+
+@pytest.mark.parametrize("rolling", [False, True])
+def test_a_stopped_launcher_keeps_the_outcome_of_a_replay_that_exited(
+    campaign, tmp_path, monkeypatch, rolling
+):
+    # A batch looks at its replays before it waits; a rolling launcher only
+    # when it stops, here.
+    exits = [None] if rolling else [None, None]
+    assert _stop_while_one_replay_runs(
+        campaign, tmp_path, monkeypatch, rolling, exits
+    ) == ["completed", "interrupted"]
+
+
+def test_a_stopped_launcher_looks_once_more_for_replays_that_exited(
+    campaign, tmp_path, monkeypatch
+):
+    # The second replay exits between the last look at it and the stop.
+    assert _stop_while_one_replay_runs(
+        campaign, tmp_path, monkeypatch, False, [None, 1]
+    ) == ["completed", "failed"]
+
+
 def test_a_plan_that_was_launched_needs_the_resume_flag(
     campaign, tmp_path, monkeypatch
 ):
@@ -598,6 +743,80 @@ def test_rolling_refills_a_finished_slot_before_other_jobs_finish(
     }
 
 
+@pytest.mark.timeout(10)
+def test_rolling_admission_counts_memory_that_active_replays_will_still_take(
+    campaign, tmp_path, monkeypatch
+):
+    jobs, policy = campaign
+    policy = {
+        **policy,
+        "parallel": {
+            **policy["parallel"],
+            "physical_cores": 4,
+            "reserve_cores": 0,
+            "memory_gib": 100,
+            "reserve_memory_gib": 10,
+            "max_parallel_runs": 2,
+        },
+    }
+    selected = [
+        dict(
+            jobs[0],
+            id=name,
+            case_id=name,
+            memory_gib=20,
+            cores=2,
+            exclusive=False,
+            config=f"{name}.yaml",
+            session=f"sessions/{name}",
+        )
+        for name in ("a", "b")
+    ]
+    plan = {
+        "jobs": selected,
+        "policy": policy,
+        "batches": [[job["id"]] for job in selected],
+        "blocked_jobs": [],
+    }
+    monkeypatch.setattr(run.sys, "platform", "linux")
+    monkeypatch.setattr(run, "physical_cpu_ids", lambda: list(range(4)))
+    monkeypatch.setattr(run, "cpu_capacity", lambda cpus: len(cpus))
+    monkeypatch.setattr(run.shutil, "which", lambda name: "/usr/bin/taskset")
+    # Other processes hold 51 GiB of the host's 100 GiB.
+    resident = {}
+    monkeypatch.setattr(
+        run, "memory_capacity", lambda: (100, 49 - sum(resident.values()))
+    )
+    monkeypatch.setattr(run, "replay_memory_gib", lambda process: resident[process.id])
+    clock = [0]
+    launches = []
+
+    def advance(_):
+        clock[0] += 1
+
+    def launch(command, **kwargs):
+        name = Path(command[5]).stem
+        launches.append((name, clock[0]))
+        # A replay starts empty and grows to its reservation.
+        resident[name] = 0
+        finish = clock[0] + 2
+
+        def poll():
+            if clock[0] < finish:
+                resident[name] = 20
+                return None
+            resident.pop(name, None)
+            return 0
+
+        return SimpleNamespace(id=name, returncode=0, poll=poll)
+
+    monkeypatch.setattr(run.time, "sleep", advance)
+    monkeypatch.setattr(run.subprocess, "Popen", launch)
+    assert run.execute(plan, tmp_path, rolling=True) == 0
+    # Both reservations with the reserve need 50 GiB: b waits for a to finish.
+    assert launches == [("a", 0), ("b", 2)]
+
+
 def test_native_smoke_prepares_every_cpu_planner_on_every_layout(tmp_path, monkeypatch):
     """The host-side smoke check must follow the current comparison policy."""
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
@@ -611,14 +830,11 @@ def test_native_smoke_prepares_every_cpu_planner_on_every_layout(tmp_path, monke
     )
     assert smoke.main() == 0  # prepares and validates the configs; runs nothing
     names = sorted(p.stem for p in (tmp_path / "smoke").glob("smoke-*.yaml"))
-    assert len(names) == 20
-    assert {name.rsplit("-", 1)[1] for name in names} == {
-        "mpc",
-        "planner",
-        "keda",
-        "reactive",
-        "static",
-    }
+    assert names == sorted(
+        f"smoke-{layout}-{planner}"
+        for layout in ("A-HT", "A-LC", "D-HT", "D-LC")
+        for planner in ("mpc", "planner", "keda", "reactive", "static")
+    )
 
 
 TINY_CASES = ("A-HT-S01", "A-LC-S05", "D-HT-S05", "D-LC-L01")
@@ -724,6 +940,27 @@ def test_policy_without_a_per_case_file_prepares_the_same_plan_as_before(
             "    live_dashboard_port: 0\n"
         ) in text
         assert planner_config == {"min_endpoint": minimum, **RUNNER_KEYS}
+
+
+def test_an_interrupted_plan_write_leaves_no_plan(tmp_path, monkeypatch):
+    write_text = Path.write_text
+
+    def interrupted(self, text, *args, **kwargs):
+        if self.name.startswith("plan.json"):
+            write_text(self, text[: len(text) // 2])
+            raise OSError("no space left on device")
+        return write_text(self, text, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", interrupted)
+    with pytest.raises(OSError, match="no space left"):
+        prepare_tiny_campaign(tmp_path, monkeypatch, "stopped")
+    # Without plan.json the campaign is not prepared, and it prepares again.
+    assert not (tmp_path / "stopped/plan.json").exists()
+    monkeypatch.setattr(Path, "write_text", write_text)
+    prepare.main()
+    plan = json.loads((tmp_path / "stopped/plan.json").read_text())
+    assert len(plan["jobs"]) == 24
+    assert not (tmp_path / "stopped/plan.json.tmp").exists()
 
 
 def test_per_case_file_changes_only_the_dynamo_jobs(tmp_path, monkeypatch):
@@ -969,6 +1206,26 @@ def test_per_case_file_must_be_a_regular_file(tmp_path, kind):
         prepare.load_planner_configs(
             {"dynamo_planner_config": "by-case.json"}, tmp_path
         )
+
+
+def test_per_case_file_behind_a_link_stays_inside_the_policy_directory(tmp_path):
+    text = '{"schema_version": 1, "cases": {}}'
+    (tmp_path / "by-case.json").write_text(text)
+    directory = tmp_path / "policy"
+    (directory / "cases").mkdir(parents=True)
+    (directory / "cases/by-case.json").write_text(text)
+    (directory / "inside.json").symlink_to("cases/by-case.json")
+    (directory / "outside.json").symlink_to("../by-case.json")
+    (directory / "parent").symlink_to("..", target_is_directory=True)
+    assert (
+        prepare.load_planner_configs(
+            {"dynamo_planner_config": "inside.json"}, directory
+        )
+        == {}
+    )
+    for name in ("outside.json", "parent/by-case.json"):
+        with pytest.raises(ValueError, match="resolves outside the policy's directory"):
+            prepare.load_planner_configs({"dynamo_planner_config": name}, directory)
 
 
 def test_committed_per_case_file_covers_exactly_the_catalog(campaign, tmp_path):

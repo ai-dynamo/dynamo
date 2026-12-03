@@ -67,9 +67,39 @@ def node_shape(lanes, cpu_cores=NODE_CPU_CORES, memory_gib=NODE_MEMORY_GIB):
     }
 
 
+def gpu_resource():
+    """Generic resource this cluster schedules GPUs under, or "" for none.
+
+    ``KNOWLINE_GPU_RESOURCE`` names it, for example ``gpu`` or ``gpu:h100``,
+    and an empty value requests none. Unset, it is ``gpu`` where the cluster's
+    Slurm defines that resource type. A cluster that defines none exposes the
+    GPUs of an exclusive node without a request.
+    """
+    configured = os.environ.get("KNOWLINE_GPU_RESOURCE")
+    if configured is not None:
+        return configured
+    try:
+        settings = subprocess.check_output(["scontrol", "show", "config"], text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+    for line in settings.splitlines():
+        name, _, value = line.partition("=")
+        if name.strip() == "GresTypes":
+            return "gpu" if "gpu" in value.strip().split(",") else ""
+    return ""
+
+
 def node_options(node):
-    """The `sbatch` options that request this node shape."""
-    return [f"--cpus-per-task={node['cpu_cores']}", f"--mem={node['memory_gib']}G"]
+    """The `sbatch` options that request this node shape.
+
+    Where the cluster schedules GPUs as a resource, the request names the
+    node's GPUs, so an exclusive node with fewer of them is not chosen.
+    """
+    options = [f"--cpus-per-task={node['cpu_cores']}", f"--mem={node['memory_gib']}G"]
+    resource = gpu_resource()
+    if resource:
+        options.append(f"--gres={resource}:{node['gpus']}")
+    return options
 
 
 def assign_shards(cases, lanes_per_node=4, nodes=2):
@@ -198,15 +228,31 @@ def recover_case(case):
         and (results[0].get("autoscaler") == "KnowLine-31B")
     )
     if ok:
-        state["budget_audit"] = audit_budget(
-            Path(attempt["directory"]) / "session", results[0]["runtime"]["gpu_budget"]
-        )
-        state.update(
-            state="completed",
-            result=str(result_path),
-            completed_at=core.now(),
-            decision_summary=summarize_decisions(directory / "saved-decisions.jsonl"),
-        )
+        try:
+            state["budget_audit"] = audit_budget(
+                Path(attempt["directory"]) / "session",
+                results[0]["runtime"]["gpu_budget"],
+            )
+        except (ValueError, KeyError) as exc:
+            # A result whose telemetry fails the audit is a failed case, not a
+            # reason to stop the other cases of the shard.
+            state.update(
+                state="failed",
+                last_error={
+                    "case_id": case,
+                    "type": type(exc).__name__,
+                    "message": f"GPU budget audit rejected the result: {exc}",
+                },
+            )
+        else:
+            state.update(
+                state="completed",
+                result=str(result_path),
+                completed_at=core.now(),
+                decision_summary=summarize_decisions(
+                    directory / "saved-decisions.jsonl"
+                ),
+            )
     else:
         attempt.update(interrupted=True, recovered_at=core.now())
         state.update(state="pending_continuation", saved_decisions=len(rows))
@@ -253,6 +299,32 @@ def aggregate_status():
         return result
 
 
+def input_ready(job):
+    """Whether the expanded trace of a case is staged at its planned size."""
+    trace = core.TRACE_DIR / f"{job['case_id']}.jsonl"
+    return trace.is_file() and trace.stat().st_size == job["bytes"]
+
+
+def select_round(active, lanes):
+    """The cases one allocation queues, and whether one lane gets the whole node.
+
+    Regular cases share the lanes. A case that exceeded its memory guard runs
+    alone, one per allocation, once no regular case can run: either none is
+    left or none has its trace staged. Cases without their trace stay queued,
+    so a lane records the missing input and moves on.
+    """
+    regular = [
+        job
+        for job in active
+        if core.read_state(job["case_id"])["state"] != "pending_isolated"
+    ]
+    alone = [job for job in active if job not in regular]
+    staged = [job for job in alone if input_ready(job)]
+    if regular and (not staged or any(input_ready(job) for job in regular)):
+        return regular, lanes == 1
+    return regular + (staged or alone)[:1], True
+
+
 def run_lane(
     lane,
     jobs,
@@ -271,6 +343,13 @@ def run_lane(
     process = None
     generation = 0
     errors = []
+
+    def require_headroom():
+        # A lane/server startup failure leaves unstarted cases pending for the
+        # next allocation instead of labelling them failed runs.
+        if psutil.virtual_memory().available < headroom_gib * 1024**3:
+            raise RuntimeError("Insufficient host memory headroom before replay")
+
     try:
         while deadline - time.monotonic() > 240:
             try:
@@ -284,21 +363,15 @@ def run_lane(
                 state = core.read_state(case)
                 if state["state"] in core.TERMINAL:
                     continue
-                trace = core.TRACE_DIR / f"{case}.jsonl"
-                if not trace.is_file() or trace.stat().st_size != job["bytes"]:
+                if not input_ready(job):
                     state.update(state="waiting_for_data", updated_at=core.now())
                     core.save(directory / "state.json", state)
                     continue
-                # A lane/server startup failure leaves unstarted cases pending
-                # for the next allocation instead of labelling them failed runs.
-                if psutil.virtual_memory().available < headroom_gib * 1024**3:
-                    raise RuntimeError(
-                        "Insufficient host memory headroom before replay"
-                    )
                 while deadline - time.monotonic() > 240:
                     if process is not None and process.poll() is not None:
                         process = None
                     if process is None:
+                        require_headroom()
                         logs = allocation
                         if generation:
                             logs = (
@@ -310,11 +383,15 @@ def run_lane(
                             logs.mkdir(parents=True)
                         generation += 1
                         process, port = core.start_server(lane, cpus, logs)
+                    # The model server took its share of host memory by now.
+                    require_headroom()
                     try:
                         core.run_case(
                             job, lane, cpus, port, deadline, isolated, memory_gib
                         )
-                    except Exception as exc:
+                    except (ValueError, OSError) as exc:
+                        # A rejected input or result fails this case only. Any
+                        # other error ends the lane with its traceback.
                         state = core.read_state(case)
                         core.harvest(directory, state)
                         error = {
@@ -413,6 +490,12 @@ def run(shard, round_number):
                 f"Expected {node['gpus']} visible GPUs: "
                 f"{core.GPUS_PER_LANE} for each of the {lanes} lanes"
             )
+        allocated = core.allocated_gpus()
+        if allocated is not None and len(allocated) < node["gpus"]:
+            raise RuntimeError(
+                f"Expected {node['gpus']} allocated GPUs; "
+                f"CUDA_VISIBLE_DEVICES lists {len(allocated)}"
+            )
         (allocation / "gpus.csv").write_text(gpu_inventory)
         core.save(
             allocation / "started.json",
@@ -459,19 +542,14 @@ def run(shard, round_number):
                 f"{lanes} lanes need {2 * lanes} allocated CPU cores, not {len(cpus)}"
             )
         deadline = started + plan["round_work_budget_s"]
-        regular = [
-            job
-            for job in active
-            if core.read_state(job["case_id"])["state"] != "pending_isolated"
-        ]
-        isolated = lanes == 1 or not regular
-        chosen = regular if regular else active[:1]
+        chosen, isolated = select_round(active, lanes)
         active_lanes = 1 if isolated else min(lanes, len(chosen))
         width = len(cpus) // active_lanes
         pending = queue.Queue()
         for job in chosen:
             pending.put(job)
         errors = []
+        failures = []
         with ThreadPoolExecutor(max_workers=active_lanes) as pool:
             futures = [
                 pool.submit(
@@ -490,9 +568,10 @@ def run(shard, round_number):
             for future in futures:
                 try:
                     errors.extend(future.result())
-                except (
-                    Exception
-                ) as exc:  # noqa: BLE001 - fail the allocation after all lanes finish.
+                except Exception as exc:  # noqa: BLE001 - raised again below.
+                    # The other lanes finish and the shard saves its summary
+                    # before the allocation fails with this lane's traceback.
+                    failures.append(exc)
                     errors.append({"type": type(exc).__name__, "message": str(exc)})
                     print(errors[-1], flush=True)
         status = shard_status(
@@ -514,6 +593,8 @@ def run(shard, round_number):
                 {"at": core.now(), "counts": status["counts"]},
             )
         print(json.dumps(status), flush=True)
+        if failures:
+            raise ExceptionGroup("Lanes of the shard stopped on an error", failures)
         if errors:
             raise RuntimeError("Shard encountered errors; inspect its case states")
 

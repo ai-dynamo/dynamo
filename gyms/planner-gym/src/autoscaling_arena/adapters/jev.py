@@ -30,6 +30,7 @@ from autoscaling_arena.adapters.aggregation import (
 )
 from autoscaling_arena.adapters.knowline_policy import KnowLinePolicy
 from autoscaling_arena.decision_endpoint import decision_base_url, decision_http_client
+from autoscaling_arena.decision_replay import recorded_calls
 from autoscaling_arena.policy_contracts import (
     FEEDBACK_TELEMETRY_INTERVAL_S,
     POLICY_CONTRACTS,
@@ -155,24 +156,18 @@ class JevAutoscaler(_NoopRegressionBootstrap):
             content = Path(replay_decisions).read_bytes()
             if hashlib.sha256(content).hexdigest() != replay_decisions_sha256:
                 raise ValueError("Jev replay decision log checksum mismatch")
-            for line in content.splitlines():
-                row = json.loads(line)
+            rows = [json.loads(line) for line in content.splitlines()]
+            for row in rows:
                 if row["status"] != "ok":
                     break
                 self._replay.append(row)
             # Budget accounting counts API attempts, not rows: a tick whose
-            # only feasible fleet is forced by its bounds spends no call. A
-            # row without the cumulative count is charged as one attempt.
-            recorded_calls = max(
-                (
-                    row.get("api_calls_used", index)
-                    for index, row in enumerate(self._replay, 1)
-                ),
-                default=0,
-            )
-            if type(recorded_calls) is not int or recorded_calls < 0:
+            # only feasible fleet is forced by its bounds spends no call, and
+            # a failed or interrupted call is spent although it is not replayed.
+            recorded = recorded_calls(rows)
+            if type(recorded) is not int or recorded < 0:
                 raise ValueError("Jev replay decision log has an invalid call count")
-            if recorded_calls > prior_calls:
+            if recorded > prior_calls:
                 raise ValueError("prior_calls must include the recorded API calls")
         elif replay_decisions_sha256 is not None:
             raise ValueError("replay_decisions_sha256 requires replay_decisions")
