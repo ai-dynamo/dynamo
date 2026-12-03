@@ -155,7 +155,8 @@ rolled by this change.
 
 **Change:** LPX reconciliation reads `deployment.v1.capnp.bin` with explicit `lpuUnits`.
 The operator no longer reads `manifest.v2.capnp.bin` or legacy placement fields,
-and it no longer generates placement ConfigMaps under `/configs`.
+and it no longer generates placement ConfigMaps under `/configs`. Only a hybrid LPX build has a
+conductor role: an LPU-only build serves from a `runtime` init container in its agent template.
 
 **Affected:** Every existing LPX deployment must be deployed again. Bundles that have no
 `deployment.v1.capnp.bin` or no `lpuUnits`, including bundles that have only
@@ -178,12 +179,33 @@ and it no longer generates placement ConfigMaps under `/configs`.
    ```
 
 4. Update each DGD manifest: set the new `buildId`, use runtime images that read placement from
-   `lpuUnits`, and remove each `/configs` mount and its volume.
+   `lpuUnits`, and remove each `/configs` mount and its volume. For an LPU-only build, also
+   move serving from the conductor to the agent:
+   - For an LPU-only component that serves its own endpoint, remove its conductor role and add
+     the `runtime` init container to its agent template.
+   - When two LPU-only components share one speculative engine, remove the target's conductor
+     role and add `runtime` only to the target's agent template, with
+     `--model-path $(LPX_TARGET_MODEL_PATH)/tokenizer`. Leave the draft's agent template without
+     `runtime`: a draft that has the sidecar becomes a second, independent engine.
+   - Add `--node-rank $(GROVE_PCLQ_POD_INDEX)` to the arguments of the `runtime` init container:
+     each Agent Pod of a serving component runs the sidecar, and without a rank every sidecar
+     serves as rank 0.
+   - When `--model-path` points into the compiled model directory, mount the `model-storage`
+     volume of `main` read-only in `runtime`, at the same `mountPath` and `subPath`, in addition
+     to the volume that the two containers share to reach the engine.
+   - When the agent template sets `hostNetwork: true`, declare a `readinessProbe` on `runtime`
+     itself: an HTTP GET on the sidecar's system health path (`/health` by default), on the fixed
+     port in `DYN_SYSTEM_PORT`. The operator injects no probe into a host-network Pod, so without
+     this probe the Pod is ready before the sidecar serves.
 5. Apply the DGD manifests.
 
 A bundle that has no `lpuUnits` fails reconciliation with a message that contains
 `config.lpuUnits is empty; recompile the model with LPU units`. The operator creates no
 workload for that bundle.
+
+A manifest that keeps a conductor role on an LPU-only build, alone or in a speculative pair, passes
+admission and fails reconciliation with a message that contains
+`conductor requires a hybrid build`.
 
 > [!WARNING]
 > Remove `/configs` mounts and their volumes before you create the workloads again. The operator
@@ -253,6 +275,54 @@ when that value is empty. v1beta1 Requests that set `spec.image` keep that image
 ### v1.8.0
 
 #### Operator behavior breaking changes
+
+##### Live Retune uses explicit component wiring
+
+**Change:** Live Retune consumes a versioned semantic launch contract instead of recognizing manually
+authored trace environment variables, PVC mounts, router arguments, and admin-port declarations. The
+deployment setting belongs to a `planner` component, not the DGD root or `experimental`:
+
+```yaml
+spec:
+  components:
+    - name: optimizer
+      type: planner
+      retune:
+        enabled: true
+        traceStorage:
+          claimName: request-traces
+        router: # Optional startup values, not Planner search domains.
+          overlapScoreCredit: 1.0
+          prefillLoadScale: 1.0
+          temperature: 0.0
+```
+
+**Required action for Live Retune users:** First finish router rollback and Retune cleanup with
+the old Planner, including removal of its Retune Leases. Old deployed state does not record its
+historical frontend binding; the new Planner retains that state rather than guessing from the
+current target. After upgrading the operator, enable the setting before starting the new Planner
+and reference an existing writable ReadWriteMany trace PVC in the DGD namespace.
+The graph must contain exactly one component of type `frontend` and exactly one Planner component
+while Retune is enabled. The operator mounts the claim at `/trace` in both components, owns the trace bindings and
+frontend admin listener, sets existing frontend router environment variables, and supplies the
+semantic contract to the Planner. Status publishes only the acknowledged target `configHash`;
+role-PodSpec status is not needed. The frontend uses its existing configuration API. Other router
+settings must remain at ordinary SDK defaults; contradictory command-line or policy-file overrides
+are not validated by this wiring. Existing explicit Planner trace-storage settings must agree
+with the launch binding. Restrict access to frontend admin
+port `8002`; the current listener is unauthenticated and no NetworkPolicy is created automatically.
+
+Retune state now checkpoints the previous wiring and router process identities in Lease format v2.
+The new Planner reads v1 state, but older Planners cannot read v2 state. Before downgrading,
+use the new Planner to finish rollback and cleanup, then remove its Retune Leases.
+
+**Existing deployments:** An absent or disabled component setting leaves workload templates
+unchanged. Ordinary replica autoscaling needs no Retune setting. A new Planner image cannot activate
+Live Retune from a manual trace recipe alone. Enabling, disabling, or changing the setting updates
+the affected frontend and Planner templates and follows their normal rollout behavior. The operator
+does not change search domains, scaling flags, or optimization strategy in the Planner configuration.
+Replica-only scaling leaves the semantic binding unchanged. A configuration change fences old
+Planner processes from launching new windows; cleanup retains the prior binding and process IDs.
 
 ##### Environment variable order in newly created DGDs
 
