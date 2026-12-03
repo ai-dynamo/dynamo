@@ -1244,9 +1244,7 @@ impl OfflineReplayRouter {
             self.pending
                 .enqueue_with_due_at(
                     metadata,
-                    self.workers_with_configs
-                        .len()
-                        .saturating_mul(self.dp_size as usize),
+                    self.workers_with_configs.len(),
                     priority_jump,
                     strict_priority,
                     lane,
