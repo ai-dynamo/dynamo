@@ -78,7 +78,7 @@ dynamo-model-card = { path = "../../model-card" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
 dynamo-mocker-engine = { path = "../../mocker/engine" }
-dynamo-parsers = { version = "=11.0.15" }
+dynamo-parsers = { version = "=11.0.16" }
 dynamo-backend-common = { path = "../../backend-common" }
 dynamo-fpm = { path = "../../fpm" }
 dynamo-kv-state-agent = { path = "../../kv-state-agent" }
