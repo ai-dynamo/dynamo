@@ -50,7 +50,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-dynamo-global-view-broadcaster = { workspace = true }
+dynamo-global-view-broadcaster = { path = "../view-broadcaster" }
 dynamo-discovery = { workspace = true }
 # The forwarding test serves a local frontend.
 dynamo-llm = { workspace = true }

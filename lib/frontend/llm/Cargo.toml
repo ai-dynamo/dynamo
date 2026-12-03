@@ -168,7 +168,7 @@ insta = { version = "1.41", features = [
 proptest = "1.5"
 
 mockito = "1.7.0"
-dynamo-bench = { workspace = true, default-features = false, features = [
+dynamo-bench = { path = "../../bench", default-features = false, features = [
   "kv-router-stress-support",
 ] }
 # kv_router_bench replays the mocker's load sequences.
