@@ -8,8 +8,7 @@ metadata:
   name: aic-profiler-dgd
 spec:
   components:
-    - minAvailable: 1
-      name: Frontend
+    - name: Frontend
       podTemplate:
         spec:
           containers:
@@ -23,8 +22,7 @@ spec:
       replicas: 1
       runtimeVersionOverride: 1.4.0
       type: frontend
-    - minAvailable: 1
-      name: decode
+    - name: decode
       podTemplate:
         spec:
           containers:
@@ -54,8 +52,7 @@ spec:
       replicas: 1
       runtimeVersionOverride: 1.4.0
       type: decode
-    - minAvailable: 1
-      name: prefill
+    - name: prefill
       podTemplate:
         spec:
           containers:
@@ -100,7 +97,7 @@ spec:
     cliques:
       - annotations:
           nvidia.com/dynamo-discovery-backend: kubernetes
-          nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+          nvidia.com/dynamo-operator-origin-version: $var:operator-version
         labels:
           nvidia.com/dynamo-component: Frontend
           nvidia.com/dynamo-component-type: frontend
@@ -189,7 +186,7 @@ spec:
           roleName: frontend
       - annotations:
           nvidia.com/dynamo-discovery-backend: kubernetes
-          nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+          nvidia.com/dynamo-operator-origin-version: $var:operator-version
         labels:
           nvidia.com/dynamo-component: decode
           nvidia.com/dynamo-component-type: decode
@@ -316,7 +313,7 @@ spec:
           roleName: decode
       - annotations:
           nvidia.com/dynamo-discovery-backend: kubernetes
-          nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+          nvidia.com/dynamo-operator-origin-version: $var:operator-version
         labels:
           nvidia.com/dynamo-component: prefill
           nvidia.com/dynamo-component-type: prefill

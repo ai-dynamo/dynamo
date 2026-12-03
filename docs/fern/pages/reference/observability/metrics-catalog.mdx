@@ -124,7 +124,7 @@ These histograms carry a `model` label.
 | `dynamo_frontend_images_per_request` | histogram | — | `image_url` content parts per request. Text-only requests record 0. | |
 | `dynamo_frontend_videos_per_request` | histogram | — | `video_url` content parts per request. | |
 | `dynamo_frontend_audio_per_request` | histogram | — | `audio_url` content parts per request. | |
-| `dynamo_frontend_image_tokens_per_request` | histogram | — | Image placeholder tokens per request that contains images. Recorded only when every image resolves and no processor override is set. | |
+| `dynamo_frontend_image_tokens_per_request` | histogram | — | Image placeholder tokens per request that contains images. Recorded only when the model family has a Rust image token counter (see the [support matrix](../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md#support-matrix)), every image resolves, and no processor override is set. | |
 
 ### Migration
 
@@ -644,8 +644,8 @@ Exposed by `python -m dynamo.planner` at `/metrics` on its own port, set by `met
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
-| `dynamo_planner_load_scaling_decision` | gauge | `dynamo_planner_load_scaling_decision` | Reason for the latest load-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. | |
-| `dynamo_planner_throughput_scaling_decision` | gauge | `dynamo_planner_throughput_scaling_decision` | Reason for the latest throughput-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. | |
+| `dynamo_planner_load_scaling_decision` | gauge | `dynamo_planner_load_scaling_decision` | Reason for the latest load-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. See [Planner load decision reasons](metric-labels.mdx#planner-load-decision-reasons). | |
+| `dynamo_planner_throughput_scaling_decision` | gauge | `dynamo_planner_throughput_scaling_decision` | Reason for the latest throughput-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. See [Planner throughput decision reasons](metric-labels.mdx#planner-throughput-decision-reasons). | |
 | `dynamo_planner_signal_unavailable` | gauge | `component`, `signal` | 1 if a required planner input was unavailable at its latest observation. | Experimental |
 | `dynamo_planner_degraded_signals_total` | counter | `component`, `signal` | Times a required input was unavailable for 3 observations in a row. | Experimental |
 | `dynamo_planner_power_budget_total_watts` | gauge | — | Configured total GPU power budget, in watts. Set only with power awareness enabled; 0 otherwise. | |

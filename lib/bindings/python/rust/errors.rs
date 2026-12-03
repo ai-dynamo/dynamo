@@ -11,9 +11,7 @@
 //! corresponding entry to the macro invocation below to keep Python exceptions
 //! in sync.
 
-use dynamo_llm::preprocessor::media::{
-    IMAGE_FETCH_FORBIDDEN_MESSAGE, IMAGE_FETCH_NOT_FOUND_MESSAGE,
-};
+use dynamo_preprocessor::media::{IMAGE_FETCH_FORBIDDEN_MESSAGE, IMAGE_FETCH_NOT_FOUND_MESSAGE};
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, RetryHint};
 use dynamo_runtime::protocols::annotated::Annotated;
 use pyo3::prelude::*;
@@ -110,6 +108,16 @@ pub fn routed_error_to_pyerr(err: anyhow::Error) -> PyErr {
         return routed_engine_error(error, err.to_string());
     }
     crate::to_pyerr(err)
+}
+
+/// Raise a request the frontend rejected itself as a [`RoutedEngineError`], so the details
+/// in its `DynamoError` (a context-length limit and counts) reach the client. An
+/// `InvalidArgument` keeps only a message.
+pub fn rejected_request_to_pyerr(err: anyhow::Error) -> PyErr {
+    match find_dynamo_error(err.as_ref()) {
+        Some(error) => routed_engine_error(error, err.to_string()),
+        None => crate::to_pyerr(err),
+    }
 }
 
 fn is_worker_draining(error: &(dyn std::error::Error + 'static)) -> bool {

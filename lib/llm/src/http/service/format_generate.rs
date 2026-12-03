@@ -33,14 +33,14 @@ use super::openai::{
     preprocessed_context_from_headers,
 };
 use super::{RouteDoc, service_v2};
-use crate::generate_format::{
+use dynamo_frontend_protocols::Annotated;
+use dynamo_frontend_protocols::request_state::migration::RequestContinuation;
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
+use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+use dynamo_generate_format::{
     Bound, ClientError, ClientRequest, ErrorPhase, GenerateExchange, Opened, SharedFormat, Worker,
 };
-use crate::migration::RequestContinuation;
-use crate::protocols::Annotated;
-use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
-use crate::protocols::common::timing::RequestTracker;
-use crate::protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_http_server::request::get_body_limit;
 use dynamo_metrics::request::{
@@ -54,9 +54,19 @@ pub(super) const DEFAULT_PATH: &str = "/generate";
 /// the exchange needs a lock. The lock is never contended: `RetryManager`
 /// runs inside the same `stream.next()` that `feed` follows, and nothing holds
 /// it across an `.await`.
-type SharedExchange = Arc<Mutex<Box<dyn GenerateExchange>>>;
+type SharedExchange = Arc<ExchangeCell>;
 
-impl RequestContinuation for Mutex<Box<dyn GenerateExchange>> {
+/// The lock around one request's exchange. A local type, so this crate can implement
+/// `RequestContinuation` for it wherever that trait is defined.
+struct ExchangeCell(Mutex<Box<dyn GenerateExchange>>);
+
+impl ExchangeCell {
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Box<dyn GenerateExchange>> {
+        self.0.lock()
+    }
+}
+
+impl RequestContinuation for ExchangeCell {
     fn next_attempt(
         &self,
         delivered_tokens: usize,
@@ -72,7 +82,7 @@ struct GenerateRoute {
 }
 
 fn canonical_generate_models(
-    manager: &crate::discovery::ModelManager,
+    manager: &dynamo_discovery::ModelManager,
     models: Vec<String>,
 ) -> Vec<String> {
     models
@@ -122,7 +132,7 @@ fn stream_error(
     format: &SharedFormat,
     error: &(dyn std::error::Error + 'static),
 ) -> (ErrorType, String) {
-    let crate::generate_format::WorkerError {
+    let dynamo_generate_format::WorkerError {
         kind: error_type,
         status,
         message,
@@ -306,7 +316,7 @@ async fn handler(
         .as_ref()
         .ok()
         .map(|model| state.manager().metric_model_for(model))
-        .unwrap_or(crate::discovery::UNKNOWN_METRIC_MODEL);
+        .unwrap_or(dynamo_discovery::UNKNOWN_METRIC_MODEL);
     let tracker = Arc::new(RequestTracker::new());
     tracker.record_isl(input_tokens, None);
     let dispatch_span = tracing::info_span!(
@@ -366,7 +376,7 @@ async fn handler(
         Ok(selection) => selection,
         Err(error) => {
             let status = match error {
-                crate::discovery::ModelManagerError::ModelUnavailable(_) => {
+                dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                     StatusCode::SERVICE_UNAVAILABLE
                 }
                 _ => StatusCode::NOT_FOUND,
@@ -391,7 +401,7 @@ async fn handler(
     };
     request.tracker = Some(tracker.clone());
     let migration = exchange.migration();
-    let exchange: SharedExchange = Arc::new(Mutex::new(exchange));
+    let exchange: SharedExchange = Arc::new(ExchangeCell(Mutex::new(exchange)));
     match migration {
         Ok(()) => request.continuation = Some(exchange.clone() as _),
         Err(reason) => {
@@ -505,7 +515,7 @@ struct Dispatch {
 impl Dispatch {
     async fn run(
         self,
-        engine: crate::types::openai::generate::GenerateStreamingEngine,
+        engine: dynamo_frontend_protocols::types::openai::generate::GenerateStreamingEngine,
         context: Context<PreprocessedRequest>,
     ) -> Response {
         let Self {
@@ -535,7 +545,7 @@ impl Dispatch {
         let stream = match generate_result {
             Ok(stream) => stream,
             Err(error) => {
-                let crate::generate_format::WorkerError {
+                let dynamo_generate_format::WorkerError {
                     kind: mut error_type,
                     status,
                     message,
@@ -583,7 +593,7 @@ impl Dispatch {
                     Json(response).into_response()
                 }
                 Some(Err(error)) => {
-                    let crate::generate_format::WorkerError {
+                    let dynamo_generate_format::WorkerError {
                         kind: error_type,
                         status,
                         message,
