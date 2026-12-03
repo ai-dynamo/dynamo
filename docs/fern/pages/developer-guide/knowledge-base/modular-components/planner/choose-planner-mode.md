@@ -95,7 +95,7 @@ Set `global_planner_namespace` when `environment` is `global-planner`. See the [
 | `sla` target | TTFT and ITL values, Prometheus, and a supported performance-model path | Native AIConfigurator estimates or bootstrap profiling data reduce warmup time; live FPM can warm the regression fallback. |
 | `global-planner` environment | Dynamo Kubernetes Platform, GlobalPlanner, pool-local routers, and Prometheus scraping router metrics | Profile each intended pool before composing a multi-pool deployment. |
 
-The KV router is not required for load-based scaling. The Planner receives engine load through FPM regardless of the routing strategy. For backend-specific FPM requirements, see [load-based scaling requirements](planner-guide.md#load-based-scaling). For profiler bootstrap options, see the [Profiler Guide](../profiler/profiler-guide.md).
+The KV router is not required for load-based scaling. The Planner receives engine load through FPM regardless of the routing strategy. For backend-specific FPM requirements, see [load-based scaling requirements](planner-operations.md#load-based-scaling). For profiler bootstrap options, see the [Profiler Guide](../profiler/profiler-guide.md).
 
 ## Validate Before Applying Changes
 

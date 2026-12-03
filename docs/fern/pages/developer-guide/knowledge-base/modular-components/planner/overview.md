@@ -12,9 +12,14 @@ resizing the deployment for every traffic change.
 
 ## Quick Start
 
-Follow [Get Started with Planner](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
-for a one-model Kubernetes deployment with built-in autoscaling, a GPU budget,
-and verification commands.
+Choose the guide that matches your task. The Kubernetes Guide owns deployment
+commands and manifests.
+
+| Your task | Start here |
+|---|---|
+| Deploy one model on Kubernetes with built-in autoscaling | [Get Started with Planner](../../../../kubernetes/auto-deployment/planner-get-started.mdx) |
+| Adjust a Kubernetes deployment for latency targets or scaling behavior | [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx) |
+| Integrate with a custom deployment system | [Virtual Connector examples](planner-examples.md#virtual-connector) |
 
 ## What Planner changes
 
@@ -73,11 +78,11 @@ composition and its limitations.
 Load-based autoscaling needs ForwardPassMetrics (FPM), the per-iteration load
 records emitted by supported inference workers. It does not require KV-aware
 routing. Backend-specific emission and capacity-metadata requirements are in
-[Load-based scaling requirements](planner-guide.md#load-based-scaling).
+[Load-based scaling requirements](planner-operations.md#load-based-scaling).
 
 Scale-down can interrupt in-flight requests. Replica floors limit how far the
 fleet shrinks, but do not provide request draining. Review
-[scale-down limitations](planner-guide.md#general) before enabling autoscaling
+[scale-down limitations](planner-operations.md#general) before enabling autoscaling
 on traffic that must not be interrupted.
 
 ## Monitoring
@@ -88,13 +93,13 @@ useful for inspecting a policy before allowing it to change replicas.
 
 ### Prometheus Metrics
 
-See [Planner monitoring](planner-guide.md#prometheus-metrics) for observed traffic,
+See [Planner monitoring](planner-operations.md#prometheus-metrics) for observed traffic,
 replica recommendations, and engine-load metrics. Model-estimated latency and
 observed request latency are different signals; evaluate both.
 
 ### HTML diagnostics reports
 
-The [diagnostics reports](planner-guide.md#html-diagnostics-reports) show traffic,
+The [diagnostics reports](planner-operations.md#html-diagnostics-reports) show traffic,
 replicas, recommendations, and decision reasons over time.
 
 ## Next Steps
@@ -105,5 +110,6 @@ replicas, recommendations, and decision reasons over time.
 | Choose settings after trying the default | [Choose a Planner Mode](choose-planner-mode.md) |
 | Check a policy against recorded traffic | [Simulate Planner Decisions](aisimulate-planner-replay.mdx) |
 | Look up fields and defaults | [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) |
-| Inspect metrics and integration details | [Planner Guide](planner-guide.md) |
+| Investigate replica decisions, metrics, or missing inputs | [Planner Operations](planner-operations.md) |
+| Configure performance models or periodic retune | [Configuration and Tuning](planner-guide.md) |
 | Extend policy or actuation | [Planner Design](planner-design.md) |

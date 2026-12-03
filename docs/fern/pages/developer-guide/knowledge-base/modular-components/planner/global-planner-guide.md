@@ -289,7 +289,7 @@ The planner inside each pool must be configured for `global-planner` mode so it 
 
 `global_planner_namespace` must point to the control stack's **Dynamo namespace**. In the reference manifests, that is the namespace string passed to the control `Frontend` and `GlobalRouter`.
 
-`throughput_metrics_source: "router"` is required for pool-local Planner in GlobalPlanner deployments. The pool Planner should forecast demand from its own `LocalRouter` `dynamo_component_router_*` Prometheus metrics, not from the shared public `Frontend`. See the [Planner metrics](planner-guide.md#prometheus-metrics) for the exact frontend and router metric sources.
+`throughput_metrics_source: "router"` is required for pool-local Planner in GlobalPlanner deployments. The pool Planner should forecast demand from its own `LocalRouter` `dynamo_component_router_*` Prometheus metrics, not from the shared public `Frontend`. See the [Planner metrics](planner-operations.md#prometheus-metrics) for the exact frontend and router metric sources.
 
 Use:
 
@@ -438,7 +438,7 @@ This keeps profiling and pool selection simple while still giving you one public
 ## See Also
 
 - [Planner README](overview.md) — Planner overview and quick start
-- [Planner Guide](planner-guide.md) — Planner configuration reference
+- [Configuration and Tuning](planner-guide.md) — Scaling settings, performance models, and retune
 - [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) — DGDR examples for generating per-pool configs
 - [Profiler Guide](../profiler/profiler-guide.md) — Pre-deployment profiling workflow
 - [Global Planner README](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/global_planner/README.md) — Centralized scale execution

@@ -108,7 +108,7 @@ Planner needs worker load records, called ForwardPassMetrics (FPM), to make
 queue-based decisions. Repeated `no_fpm_data` or `missing_engine_metadata`
 decisions mean the inputs are unavailable; a running pod alone does not prove
 that scaling is working. See
-[backend requirements](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#load-based-scaling).
+[backend requirements](../../developer-guide/knowledge-base/modular-components/planner/planner-operations.md#load-based-scaling).
 
 </Step>
 <Step title="Send load to the model" id="send-load-to-the-model">
@@ -164,7 +164,7 @@ decision with valid inputs is different from missing metrics. Pending pods mean
 the deployment has not yet supplied the requested capacity.
 
 For longer tests, use the
-[Planner diagnostics reports](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#html-diagnostics-reports)
+[Planner diagnostics reports](../../developer-guide/knowledge-base/modular-components/planner/planner-operations.md#html-diagnostics-reports)
 to inspect recommendations and decisions alongside actual replicas. Check AIPerf
 request failures and observed latency as well as capacity changes.
 

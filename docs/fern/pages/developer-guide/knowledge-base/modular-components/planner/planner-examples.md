@@ -8,7 +8,7 @@ subtitle: Examples for custom load predictors and the VirtualConnector for non-K
 Planner-specific examples for advanced configuration and non-Kubernetes
 integrations. For DGDR manifests, see
 [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx). For the full configuration
-reference, see the [Planner Guide](planner-guide.md).
+reference, see the [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx).
 
 ## Direct Deployments Without Profiling ConfigMaps
 
@@ -178,6 +178,6 @@ for a complete example.
 
 ## Related Documentation
 
-- [Planner Guide](planner-guide.md) -- Planner configuration reference
+- [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) -- Fields, defaults, and validation
 - [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) -- DGDR YAML examples
 - [Profiler Guide](../profiler/profiler-guide.md) -- Profiling workflow

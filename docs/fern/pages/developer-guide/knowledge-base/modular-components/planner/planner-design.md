@@ -460,7 +460,7 @@ In aggregated mode (`mode: agg`), engines handle both prefill and decode via chu
 > [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md).
 
 Retune periodically replays the last window of recorded traffic against a grid of router and
-Planner parameters and applies the best point. The [Planner Guide](planner-guide.md#periodic-retune-experimental)
+Planner parameters and applies the best point. The [Configuration and Tuning](planner-guide.md#periodic-retune-experimental)
 covers the concept, the
 [`retune` reference](../../../../reference/components/planner-configuration.mdx#retune-experimental)
 the fields, [Simulate Retune](aisimulate-planner-replay.mdx#simulate-retune-experimental) how to

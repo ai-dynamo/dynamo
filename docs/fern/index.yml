@@ -554,21 +554,52 @@ navigation:
               - section: Planner
                 collapsed: true
                 contents:
-                  - page: Overview
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/overview.md
-                  - page: Choose a Planner Mode
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/choose-planner-mode.md
-                  - page: Planner Guide
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/planner-guide.md
-                  - page: Global Planner Guide
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/global-planner-guide.md
-                  - page: Planner Examples
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/planner-examples.md
-                  - page: Simulate Planner Decisions (AISimulate)
-                    slug: aisimulate-planner-replay
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx
-                  - page: Planner Design
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md
+                  - section: Get Started
+                    skip-slug: true
+                    collapsed: open-by-default
+                    contents:
+                      - page: Overview
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/overview.md
+                      - link: Get Started on Kubernetes
+                        href: /dynamo/dev/kubernetes/auto-deployment/get-started-with-planner
+                  - section: Understand Planner
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Choose a Planner Mode
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/choose-planner-mode.md
+                      - page: Global Planner Guide
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/global-planner-guide.md
+                  - section: Configure and Operate
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Configuration and Tuning
+                        slug: planner-guide
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-guide.md
+                      - page: Planner Operations
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-operations.md
+                      - link: Tune on Kubernetes
+                        href: /dynamo/dev/kubernetes/auto-deployment/dynamo-planner
+                      - link: Live Retune (Experimental)
+                        href: /dynamo/dev/kubernetes/auto-deployment/planner-live-retune
+                  - section: Evaluate Planner
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Simulate Planner Decisions (AISimulate)
+                        slug: aisimulate-planner-replay
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx
+                      - link: Compare Policies with Planner Gym
+                        href: /dynamo/dev/knowledge-base/modular-components/planner/planner-examples#compare-autoscaling-policies-with-planner-gym
+                  - section: Develop Planner
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Planner Examples
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-examples.md
+                      - page: Planner Design
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md
               - section: Profiler
                 collapsed: true
                 contents:
