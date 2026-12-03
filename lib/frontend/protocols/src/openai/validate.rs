@@ -23,7 +23,7 @@ pub use dynamo_protocols::validation::vllm::{
     validate_completion_logprobs as validate_logprobs, validate_min_p, validate_top_p,
 };
 
-use dynamo_frontend_env::environment_names::{
+use dynamo_env_names::llm::{
     DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
 };
 use dynamo_truthy::env_is_truthy;

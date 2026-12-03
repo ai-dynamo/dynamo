@@ -1,26 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Environment settings that the Dynamo frontend's protocol crates read.
+//! Parser selection that the Dynamo frontend's protocol crates read.
 //!
-//! They live below `dynamo-runtime`, so `dynamo-frontend-protocols` reads them without
+//! It lives below `dynamo-runtime`, so `dynamo-frontend-protocols` reads it without
 //! linking the runtime. The runtime re-exports [`ParserVersion`] and
-//! [`selected_parser_version`] from its `config` module, and its registry,
-//! `config::environment_names`, lists and documents each name defined here.
+//! [`selected_parser_version`] from its `config` module. The variable names are in
+//! `dynamo-env-names`.
 
 use anyhow::Result;
 use std::sync::OnceLock;
-
-/// Names of the variables. The `dynamo-runtime` registry documents each one.
-pub mod environment_names {
-    pub const DYN_PARSER_VERSION: &str = "DYN_PARSER_VERSION";
-    pub const DYN_ENABLE_EXPERIMENTAL_PARSERS_V2: &str = "DYN_ENABLE_EXPERIMENTAL_PARSERS_V2";
-    pub const DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS: &str =
-        "DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS";
-    pub const DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: &str =
-        "DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION";
-    pub const DYN_TOKEN_IDS_AS_BYTES: &str = "DYN_TOKEN_IDS_AS_BYTES";
-}
 
 /// Parser generation shared by startup validation and frontend routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +23,7 @@ impl TryFrom<Option<&str>> for ParserVersion {
     type Error = anyhow::Error;
 
     fn try_from(value: Option<&str>) -> Result<Self> {
-        use environment_names::DYN_PARSER_VERSION;
+        use dynamo_env_names::llm::DYN_PARSER_VERSION;
         match value {
             Some("1") => Ok(Self::V1),
             Some("2") => Ok(Self::V2),
@@ -48,7 +37,7 @@ impl TryFrom<Option<&str>> for ParserVersion {
 
 /// Read parser startup configuration once so request routing cannot diverge from it.
 pub fn selected_parser_version() -> Result<ParserVersion> {
-    use environment_names::{DYN_ENABLE_EXPERIMENTAL_PARSERS_V2, DYN_PARSER_VERSION};
+    use dynamo_env_names::llm::{DYN_ENABLE_EXPERIMENTAL_PARSERS_V2, DYN_PARSER_VERSION};
     static VERSION: OnceLock<Result<ParserVersion, String>> = OnceLock::new();
     VERSION
         .get_or_init(|| {
@@ -137,7 +126,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .contains(environment_names::DYN_PARSER_VERSION)
+                    .contains(dynamo_env_names::llm::DYN_PARSER_VERSION)
             );
         }
     }

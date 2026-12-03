@@ -9,7 +9,6 @@ use figment::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::sync::OnceLock;
 use validator::Validate;
 
 #[doc(hidden)]

@@ -4,7 +4,7 @@
 //! Parser-generation validation and legacy guided-JSON conversion.
 //! Compatible families use `unified_parser` for streaming and batch.
 
-use dynamo_frontend_env::environment_names as env_llm;
+use dynamo_env_names::llm as env_llm;
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
