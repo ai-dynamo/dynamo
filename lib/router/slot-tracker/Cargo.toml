@@ -23,10 +23,10 @@ anyhow = { workspace = true }
 crossbeam-utils = "0.8"
 dashmap = { workspace = true }
 dynamo-tokens = { workspace = true }
-fastrand = "2"
+fastrand = { workspace = true }
 indexmap = { workspace = true }
 parking_lot = { workspace = true }
-rustc-hash = "2.1.1"
+rustc-hash = { workspace = true }
 seqlock = { workspace = true }
 serde = { workspace = true }
 slotmap = "1"

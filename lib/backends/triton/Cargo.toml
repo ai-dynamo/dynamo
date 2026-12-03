@@ -21,7 +21,7 @@ dynamo-sidecar-common = { workspace = true }
 
 async-stream = { workspace = true }
 async-trait = { workspace = true }
-base64 = "0.22"
+base64 = { workspace = true }
 futures = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { version = "0.16", features = ["serde"] }

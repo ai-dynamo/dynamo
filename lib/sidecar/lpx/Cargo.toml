@@ -31,7 +31,7 @@ dynamo-sidecar-common = { workspace = true }
 
 anyhow = { workspace = true }
 axum = { workspace = true }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { workspace = true, features = ["derive", "env"] }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

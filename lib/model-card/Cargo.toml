@@ -69,8 +69,8 @@ libc = { workspace = true }
 sysinfo = { workspace = true }
 
 [dev-dependencies]
-mockito = "1.7.0"
-serial_test = "3"
-temp-env = { version = "0.3.6", features = ["async_closure"] }
+mockito = { workspace = true }
+serial_test = { workspace = true }
+temp-env = { workspace = true, features = ["async_closure"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

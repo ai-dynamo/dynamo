@@ -28,7 +28,7 @@ dynamo-sglang = { workspace = true }
 dynamo-sidecar-common = { workspace = true }
 
 anyhow = { workspace = true }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { workspace = true, features = ["derive", "env"] }
 
 [dev-dependencies]
 dynamo-backend-common = { workspace = true }

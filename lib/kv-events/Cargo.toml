@@ -17,7 +17,7 @@ readme = "README.md"
 dynamo-kv-hashing = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 rmp-serde = { workspace = true }
-rustc-hash = "2.1.1"
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }

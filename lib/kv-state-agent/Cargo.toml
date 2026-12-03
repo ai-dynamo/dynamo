@@ -21,7 +21,7 @@ dynamo-runtime = { workspace = true }
 dynamo-state-sync = { workspace = true }
 
 anyhow = { workspace = true }
-arc-swap = "1.9.1"
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 futures = { workspace = true }

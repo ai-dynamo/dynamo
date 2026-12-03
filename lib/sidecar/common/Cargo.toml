@@ -22,7 +22,7 @@ dynamo-runtime = { workspace = true }
 
 anyhow = { workspace = true }
 
-clap = { version = "4", features = ["derive", "env"] }
+clap = { workspace = true, features = ["derive", "env"] }
 futures = { workspace = true }
 # Not `workspace = true`: the workspace pin is exact, and lib/bindings/python
 # (its own workspace, which depends on this crate) locks a newer 0.1.x.
@@ -44,7 +44,7 @@ tikv-jemallocator = { version = "0.6", default-features = false, optional = true
 
 [dev-dependencies]
 async-trait = { workspace = true }
-temp-env = { version = "0.3.6", features = ["async_closure"] }
+temp-env = { workspace = true, features = ["async_closure"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }
