@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_kv_router::protocols::{ActiveSequenceEvent, ActiveSequenceEventData, WorkerWithDpRank};
 use dynamo_lora::LoadEstimator;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_slot_tracker::host::{ActiveSequenceEvent, ActiveSequenceEventData};
 use std::{sync::Arc, time::Duration};
 
 fn lora_event(
@@ -15,6 +16,7 @@ fn lora_event(
         worker: WorkerWithDpRank::new(1, 0),
         data,
         router_id: 7,
+        origin: Default::default(),
         lora_name: lora_name.map(str::to_string),
     }
 }
@@ -67,7 +69,7 @@ async fn excluded_sequence_events_do_not_allocate_or_publish_adapter_metrics() {
     let metrics = dynamo_lora::metrics::ControllerMetrics::default();
     let cancel = tokio_util::sync::CancellationToken::new();
     let controller = LoraController::start_for_endpoint_with_metrics(
-        dynamo_runtime::protocols::EndpointId::from("test.accounting.generate"),
+        dynamo_router_protocol::endpoint::EndpointId::from("test.accounting.generate"),
         LoraAllocationConfig::default(),
         routes.clone(),
         tracker,
