@@ -8,9 +8,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::transport::connect_pool_with;
-use crate::{GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig};
-use dynamo_backend_common::{BackendError, ErrorType};
+use crate::transport::pool::connect_pool_with;
+use crate::transport::{GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig};
+use crate::{BackendError, ErrorType};
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -236,4 +236,37 @@ async fn a_unix_socket_endpoint_waits_for_its_socket_then_serves_rpcs() {
     .await
     .expect("the channel reconnects to the restarted engine");
     server.stop().await;
+}
+
+#[test]
+fn a_zero_duration_is_rejected() {
+    GrpcTransportConfig::default().validate().unwrap();
+    let zero = Duration::ZERO;
+    let defaults = GrpcTransportConfig::default();
+    for (field, config) in [
+        (
+            "retry_interval",
+            GrpcTransportConfig {
+                retry_interval: zero,
+                ..defaults
+            },
+        ),
+        (
+            "connect_attempt_timeout",
+            GrpcTransportConfig {
+                connect_attempt_timeout: zero,
+                ..defaults
+            },
+        ),
+        (
+            "startup_deadline",
+            GrpcTransportConfig {
+                startup_deadline: zero,
+                ..defaults
+            },
+        ),
+    ] {
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains(field), "{field}: {error}");
+    }
 }

@@ -409,6 +409,8 @@ sidecar:
   - 'lib/sidecar/**'
   # The engine crates the sidecars host.
   - 'lib/backends/**'
+  # The worker host and engine connection every sidecar runs on.
+  - 'lib/backend-common/**'
   - '.github/workflows/shared-build-sidecar.yml'
   - 'tests/serve/test_sidecar.py'
   - 'tests/router/common.py'

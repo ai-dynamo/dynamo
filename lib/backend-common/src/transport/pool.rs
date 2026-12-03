@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use dynamo_backend_common::DynamoError;
+use crate::DynamoError;
 use futures::future::{BoxFuture, try_join_all};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioIo;
@@ -17,9 +17,8 @@ use tonic::codegen::Service;
 use tonic::codegen::http::Uri;
 use tonic::transport::{Channel, Endpoint};
 
-use dynamo_backend_common::error::{cannot_connect, invalid_argument};
-
-use crate::{GrpcEndpoint, GrpcTransportConfig};
+use crate::error::{cannot_connect, invalid_argument};
+use crate::transport::{GrpcEndpoint, GrpcTransportConfig};
 
 pub const DEFAULT_MAX_GRPC_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
@@ -372,7 +371,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpSocket};
 
     use super::{GrpcChannelPool, reject_self_connect};
-    use crate::{GrpcEndpoint, GrpcTransportConfig};
+    use crate::transport::{GrpcEndpoint, GrpcTransportConfig};
 
     #[tokio::test]
     async fn self_connect_is_rejected_without_leaving_time_wait() {

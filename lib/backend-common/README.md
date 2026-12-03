@@ -406,9 +406,11 @@ lib/backend-common/
         kv_publisher/    # KvEventPublisher, WorkerMetricsPublisher, ZMQ listener
                          #   and recovery (see its AGENTS.md); the KV state agent
                          #   is lib/kv-state-agent
-        args.rs          # CommonArgs — shared CLI flags every engine flattens
+        structural_tag.rs # StructuralTagFlag + resolve_structural_tag
         disagg.rs        # DisaggregationMode enum + clap value-parser
         error.rs         # Re-exports DynamoError / ErrorType / BackendError
+        transport.rs     # Engine connection: endpoints, gRPC channel pool,
+                         #   gRPC status mapping, Struct <-> JSON
         validate.rs      # Debug-build stream validator (compiled out in release)
         testing.rs       # Conformance kit (`testing` feature)
     examples/

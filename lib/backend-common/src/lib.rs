@@ -33,10 +33,12 @@ mod publisher;
 mod rl;
 pub mod run;
 pub mod snapshot_publisher;
+pub mod structural_tag;
 pub mod telemetry;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod topology;
+pub mod transport;
 #[cfg(debug_assertions)]
 mod validate;
 pub mod worker;
@@ -46,7 +48,6 @@ pub mod worker;
 #[allow(dead_code)]
 #[path = "../../runtime/src/test_utils.rs"]
 mod test_utils;
-
 pub use args::CommonArgs;
 pub use disagg::DisaggregationMode;
 pub use dynamo_model_card::model_type::ModelInput;

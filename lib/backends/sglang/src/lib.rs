@@ -36,7 +36,7 @@ pub mod proto;
 mod protocol;
 
 /// The transport types of [`SglangEngineOptions`].
-pub use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
+pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 pub use engine::{
     BootstrapHostFallback, DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEngine, SglangEngineOptions,
 };
