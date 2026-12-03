@@ -437,8 +437,12 @@ at the first Device checkpoint with 2^18 slots (4 MiB). When more than an
 eighth of its slots hold two or more checkpoints, it is rebuilt at twice the
 live Device checkpoints: at least double, at most 2^26 slots (1 GiB). The
 rebuild walks every record on a thread named `kv-ckpt-filter`. Lookups keep
-reading the old table meanwhile; a worker's checkpoint events wait for the
-swap, and a cache owner's do not.
+reading the old table meanwhile. A worker's checkpoint events keep updating
+it and log the hashes they change; the rebuild reads those records again
+before it swaps the tables. Such an event waits for the rebuild while it
+starts the log, while it settles the last entries of the log and swaps, and
+while it reads the directory shard the event writes. A cache owner's event
+waits only for that shard read.
 
 **Evaluators.** A lookup first walks the attention tree as for a dense worker,
 then cuts each hybrid worker's match at its deepest checkpoint on the matched
