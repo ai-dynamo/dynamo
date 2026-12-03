@@ -462,6 +462,7 @@ jobs:
       # Every run builds target/ from scratch, so incremental caches are never
       # reused. They only take runner disk, which this job has run out of.
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       with:
@@ -487,8 +488,7 @@ jobs:
       run: cargo doc --no-deps && cargo test --locked --doc
     - name: Run Unit Tests
       working-directory: ${{ matrix.dir }}
-      # NOTE: --all-targets doesn't run doc tests
-      run: cargo test --locked --all-targets
+      run: cargo test --locked --lib --bins --tests --examples
     - name: Generate frontend OpenAPI specification
       if: matrix.dir == '.'
       # The preceding integration-test build also builds the normal binary.
@@ -498,7 +498,7 @@ jobs:
         target/debug/generate-frontend-openapi
         git rev-parse HEAD > docs/frontends/source-revision.txt
         cp Cargo.lock docs/frontends/Cargo.lock
-        echo 'cargo test --locked --all-targets && target/debug/generate-frontend-openapi' > docs/frontends/generation-command.txt
+        echo 'cargo test --locked --lib --bins --tests --examples && target/debug/generate-frontend-openapi' > docs/frontends/generation-command.txt
         (cd docs/frontends && sha256sum openapi.json Cargo.lock > checksums.sha256)
     - name: Retain generated frontend OpenAPI specification
       if: matrix.dir == '.'
@@ -525,6 +525,8 @@ jobs:
       group: Fastchecker
     permissions:
       contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       with:
@@ -592,6 +594,8 @@ jobs:
       matrix: { dir: ['.', 'lib/bindings/python', 'lib/runtime/examples'] }
     permissions:
       contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       with:
