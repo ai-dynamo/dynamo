@@ -88,6 +88,22 @@ impl RoutingHost {
         .into_result()
     }
 
+    /// Validate the worker that a KV request names. Discovery must list it, and local fault
+    /// detection must not have inhibited it. The inhibition ends, so that request fails as one
+    /// the caller can retry. Selection alone would report no endpoint for the worker, or an
+    /// adapter conflict with the workers in service.
+    fn validate_named_kv_worker(
+        &self,
+        request: &PreprocessedRequest,
+        phase: RequestPhase,
+    ) -> Result<(), Error> {
+        self.validate_explicit_worker(request, phase)?;
+        if let Ok(Some(named)) = explicit_target(request, phase) {
+            self.inner.ensure_dispatchable(named.worker_id)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn select_with_affinity(
         &self,
         request: &SingleIn<PreprocessedRequest>,
@@ -95,7 +111,7 @@ impl RoutingHost {
         is_query_only: bool,
         budget: &CleanupBudget,
     ) -> Result<(WorkerSelection, Option<Hold>), Error> {
-        self.validate_explicit_worker(request.content(), phase)?;
+        self.validate_named_kv_worker(request.content(), phase)?;
         let select = || {
             self.select_with_session_affinity(request, phase, is_query_only, budget, |target| {
                 self.select_request(request, phase, is_query_only, target, budget)
@@ -213,7 +229,7 @@ impl RoutingHost {
         if self.kv_router_if_enabled().is_none() {
             return Err(anyhow::anyhow!("KV route previews require KV routing"));
         }
-        self.validate_explicit_worker(request.content(), phase)?;
+        self.validate_named_kv_worker(request.content(), phase)?;
 
         let phase_label = phase.to_string();
         let route_guard = StageGuard::new(STAGE_ROUTE, &phase_label);
@@ -260,7 +276,7 @@ impl RoutingHost {
             return Err(anyhow::anyhow!("KV route plans require KV routing"));
         }
         if planned_worker.is_none() {
-            self.validate_explicit_worker(request.content(), phase)?;
+            self.validate_named_kv_worker(request.content(), phase)?;
         }
 
         let phase_label = phase.to_string();

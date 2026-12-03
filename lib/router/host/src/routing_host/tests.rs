@@ -3241,6 +3241,109 @@ async fn kv_reaches_an_unready_worker_only_through_a_caller_pin() {
     runtime.shutdown();
 }
 
+/// A KV request that names a worker which discovery lists and local fault detection has
+/// inhibited fails as one the caller can retry. Selection alone reports no endpoint for that
+/// worker, or an adapter conflict when a runtime LoRA request has another worker in service.
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_request_naming_an_inhibited_worker_is_refused_as_unreachable() {
+    const NAMED: u64 = 7;
+    const OTHER: u64 = 8;
+
+    let workers = HashMap::from([
+        (NAMED, ModelRuntimeConfig::default()),
+        (OTHER, ModelRuntimeConfig::default()),
+    ]);
+    let (router, runtime) =
+        router_with_worker_configs(Some(Duration::from_secs(10)), workers).await;
+    router
+        .inner
+        .client
+        .override_discovered_instances_with_unready(vec![NAMED, OTHER], vec![]);
+    let budget = CleanupBudget::default();
+    let named = || {
+        let mut request = request();
+        request.routing_mut().backend_instance_id = Some(NAMED);
+        Context::new(request)
+    };
+    let unreachable = |error: Error, case: &str| {
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::CannotConnect], &[]),
+            "{case}: {error:#}"
+        );
+    };
+    let (selection, _) = router
+        .select_with_affinity(&named(), RequestPhase::Aggregated, true, &budget)
+        .await
+        .unwrap();
+    assert_eq!(selection.worker.worker_id, NAMED);
+
+    router.inner.client.report_instance_down(NAMED);
+    assert!(router.inner.client.is_instance_discovered(NAMED));
+    for is_query_only in [true, false] {
+        match router
+            .select_with_affinity(&named(), RequestPhase::Aggregated, is_query_only, &budget)
+            .await
+        {
+            Ok(_) => panic!("query={is_query_only}: an inhibited worker was selected"),
+            Err(error) => unreachable(error, "select"),
+        }
+    }
+    match router
+        .preview_kv_route(&named(), RequestPhase::Aggregated)
+        .await
+    {
+        Ok(_) => panic!("an inhibited worker was previewed"),
+        Err(error) => unreachable(error, "preview"),
+    }
+    // A request that names no worker goes to the worker in service.
+    let (selection, _) = router
+        .select_with_affinity(
+            &Context::new(request()),
+            RequestPhase::Aggregated,
+            true,
+            &budget,
+        )
+        .await
+        .unwrap();
+    assert_eq!(selection.worker.worker_id, OTHER);
+    drop(router);
+    runtime.shutdown();
+
+    // The same request with a runtime LoRA adapter, and another worker that serves it.
+    let RuntimeLoraRouter {
+        router,
+        gate,
+        input,
+        runtime,
+        ..
+    } = runtime_lora_router("inhibited-runtime-lora-pin", false).await;
+    gate.resume();
+    router
+        .inner
+        .client
+        .override_discovered_instances_with_unready(vec![101, 202], vec![]);
+    let preview = || {
+        let mut input = input.clone();
+        input.routing_mut().backend_instance_id = Some(101);
+        let router = router.clone();
+        async move {
+            router
+                .preview_kv_route(&Context::new(input), RequestPhase::Aggregated)
+                .await
+                .map(|preview| preview.signals.worker.worker_id)
+        }
+    };
+    assert_eq!(preview().await.unwrap(), 101);
+    router.inner.client.report_instance_down(101);
+    match preview().await {
+        Ok(worker) => panic!("runtime LoRA: inhibited worker 101 was bypassed for {worker}"),
+        Err(error) => unreachable(error, "runtime LoRA"),
+    }
+    drop(router);
+    runtime.shutdown();
+}
+
 /// A route preview pins its worker for the booking that follows. That pin is the router's
 /// own choice, so a worker unready after the preview takes the booking only when the caller
 /// named it.
