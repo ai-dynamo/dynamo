@@ -20,6 +20,10 @@ requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.
 `endpoint_types` parses `images`/`videos`/`audios` (→ `ModelType`) for
 the raw path alongside the LLM `chat`/`completions`/`embedding`/etc.
 
+## Worker-Side Services
+
+Besides the engine contract and `Worker`, this crate owns `admission_gate`, `first_token`, and `kv_publisher` (including `worker_query_endpoint`). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`; cross-process wire formats, subjects, and metrics follow the [N-2 rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility).
+
 ## Engine Lifecycle
 
 ```text
@@ -276,7 +280,7 @@ can't introspect leave the default `Ok(None)` (wait the budget);
 aggregated/decode engines are never polled (drain is prefill-only).
 
 `PrefillResult` and `BootstrapInfo` are re-exported from
-`dynamo-backend-common` so engines don't need a separate `dynamo-llm`
+`dynamo-backend-common` so engines don't need a separate `dynamo-frontend-protocols`
 dep just to read these fields off `PreprocessedRequest`.
 
 ## Adding a New Engine

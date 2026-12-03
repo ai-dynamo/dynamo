@@ -19,7 +19,7 @@ SPDX-License-Identifier: Apache-2.0
 | `examples/`, `recipes/` | Runnable examples and deployment recipes |
 | `benchmarks/`, `tests/` | Benchmark harnesses and the top-level pytest suite |
 | `.ai/` | Topic guidelines for agents (pytest, Python, CI, launch scripts, AISimulate, and metrics, logs, and traces); read the matching one before writing that kind of code |
-| `.agents/skills/` | Agent skills (see [Skills](#skills)) |
+| `skills/` | Agent skills (see [Skills](#skills)) |
 | `agents/`, `agent-docs/` | Role contracts, guides, and rules for the recipe optimization loop |
 
 ## Ecosystem
@@ -36,8 +36,9 @@ Dynamo serves [vLLM](https://github.com/vllm-project/vllm),
 
 ## Skills
 
-Skills live canonically in `.agents/skills/`; `skills/` and `.claude/skills/` are symlinks
-to it — edit only the canonical copy.
+Skills live canonically in `skills/`; `.agents/skills/` and `.claude/skills/` are symlinks
+to it — edit only the canonical copy. Discovery through them needs a checkout with
+`core.symlinks=true`.
 
 **Build, debug, and measure:**
 
@@ -160,8 +161,8 @@ Times on a 24-core workstation (October 2026, rustc 1.96.1), for relative cost:
 | a sidecar | `cargo build` with the sidecar `-p` set below | 10–15 s |
 | `dynamo-llm` | `cargo check -p dynamo-llm` | 17 s |
 | `dynamo-llm` | `cargo test -p dynamo-llm --test http-service`, build and run | 39 s |
-| `dynamo-llm` | `cargo test -p dynamo-llm --lib`: build, then run 3,731 tests | 70 s + 22 s |
-| `dynamo-llm` | `cargo test -p dynamo-llm`: build all 44 test targets, before running any | 97 s |
+| `dynamo-llm` | `cargo test -p dynamo-llm --lib`: build, then run the unit tests | 70 s + 22 s |
+| `dynamo-llm` | `cargo test -p dynamo-llm`: build every test target, before running any | 97 s |
 | `dynamo-llm` | `maturin develop --uv` in `lib/bindings/python` | 94 s |
 | nothing, in a new worktree | first `dynamo-llm` test build / sidecar set / bindings | 4 / 5.5 / 5.6 min |
 
@@ -182,7 +183,7 @@ cargo clippy --locked --no-deps -p dynamo-kv-router --all-targets -- -D warnings
 ```
 
 - **Name the test target** (`--lib` or `--test <name>`). Plain `cargo test -p dynamo-llm`
-  builds all 44 test binaries.
+  builds every test binary.
 - **Don't set `RUSTFLAGS`.** It replaces the flags in [`.cargo/config.toml`](.cargo/config.toml)
   and rebuilds every dependency, and unsetting it rebuilds them again.
 - **Build the sidecars with one `-p` set:**
