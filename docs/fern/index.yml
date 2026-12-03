@@ -574,7 +574,7 @@ navigation:
                     skip-slug: true
                     collapsed: true
                     contents:
-                      - page: Configuration and Tuning
+                      - page: Configure Planner
                         slug: planner-guide
                         path: pages/developer-guide/knowledge-base/modular-components/planner/planner-guide.md
                       - page: Planner Operations

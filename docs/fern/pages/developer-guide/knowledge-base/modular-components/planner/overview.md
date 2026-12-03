@@ -87,29 +87,25 @@ on traffic that must not be interrupted.
 
 ## Monitoring
 
+<a id="prometheus-metrics"></a>
+<a id="html-diagnostics-reports"></a>
+
 Compare recommended replica counts with actual ready capacity, request latency,
-and errors. Advisory mode reports recommendations without applying them; it is
-useful for inspecting a policy before allowing it to change replicas.
-
-### Prometheus Metrics
-
-See [Planner monitoring](planner-operations.md#prometheus-metrics) for observed traffic,
-replica recommendations, and engine-load metrics. Model-estimated latency and
-observed request latency are different signals; evaluate both.
-
-### HTML diagnostics reports
-
-The [diagnostics reports](planner-operations.md#html-diagnostics-reports) show traffic,
-replicas, recommendations, and decision reasons over time.
+and errors. Model-estimated latency and observed request latency are different
+signals; evaluate both. Advisory mode reports recommendations without applying
+them, so you can inspect a policy before it changes replicas.
+[Planner Operations](planner-operations.md) covers the metrics, the Grafana
+dashboard, and diagnostics reports that show traffic, replicas,
+recommendations, and decision reasons over time.
 
 ## Next Steps
 
 | Task | Guide |
 |---|---|
-| Explore configuration and integration examples | [Planner Examples](planner-examples.md) |
 | Choose settings after trying the default | [Choose a Planner Mode](choose-planner-mode.md) |
-| Check a policy against recorded traffic | [Simulate Planner Decisions](aisimulate-planner-replay.mdx) |
-| Look up fields and defaults | [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) |
+| Find a setting, or configure the performance model or periodic retune | [Configure Planner](planner-guide.md) |
 | Investigate replica decisions, metrics, or missing inputs | [Planner Operations](planner-operations.md) |
-| Configure performance models or periodic retune | [Configuration and Tuning](planner-guide.md) |
+| Check a policy against recorded traffic | [Simulate Planner Decisions](aisimulate-planner-replay.mdx) |
+| Explore configuration and integration examples | [Planner Examples](planner-examples.md) |
 | Extend policy or actuation | [Planner Design](planner-design.md) |
+| Look up fields and defaults | [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) |

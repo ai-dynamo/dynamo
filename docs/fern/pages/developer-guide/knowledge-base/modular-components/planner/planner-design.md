@@ -49,7 +49,11 @@ used by external gRPC plugins.
 
 For compatibility with existing configs and DGDR-generated planner payloads,
 `load_adjustment_interval_seconds` and `throughput_adjustment_interval_seconds`
-still define the builtin plugin fire intervals. The base
+still define the builtin plugin fire intervals: `load_adjustment_interval_seconds`
+schedules `builtin_load_propose`, and `throughput_adjustment_interval_seconds`
+schedules `builtin_load_predict` and `builtin_throughput_propose`. The throughput
+proposer needs the same tick's prediction, so it fires only when the predict
+plugin fires. The base
 `scheduling.scale_interval_seconds` defaults to the greatest common divisor of
 those enabled intervals, so existing load and throughput fire times are preserved.
 
@@ -460,7 +464,7 @@ In aggregated mode (`mode: agg`), engines handle both prefill and decode via chu
 > [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md).
 
 Retune periodically replays the last window of recorded traffic against a grid of router and
-Planner parameters and applies the best point. The [Configuration and Tuning](planner-guide.md#periodic-retune-experimental)
+Planner parameters and applies the best point. The [Configure Planner guide](planner-guide.md#periodic-retune-experimental)
 covers the concept, the
 [`retune` reference](../../../../reference/components/planner-configuration.mdx#retune-experimental)
 the fields, [Simulate Retune](aisimulate-planner-replay.mdx#simulate-retune-experimental) how to
