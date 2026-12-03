@@ -2175,7 +2175,8 @@ def test_model_with_only_unready_workers_serves_only_named_requests(
                 return await chat_status(named) == 200
 
             await poll_until(
-                "a request that names an unready worker to be served", named_request_served
+                "a request that names an unready worker to be served",
+                named_request_served,
             )
             served_while_unready = read_count(first_count)
             assert served_while_unready >= 1
