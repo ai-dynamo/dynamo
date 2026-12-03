@@ -74,10 +74,12 @@ struct MessageParts {
     logprobs: Option<ChatChoiceLogprobs>,
     reasoning_tokens: Option<u32>,
     completion_token_ids: Option<Vec<TokenIdType>>,
+    cancelled: bool,
 }
 
 impl ParsedOutput {
     fn split(self) -> (BackendOutput, MessageParts) {
+        let cancelled = matches!(self.finish_reason, Some(FinishReason::Cancelled));
         let output = BackendOutput {
             token_ids: self.token_ids,
             tokens: Vec::new(),
@@ -101,6 +103,7 @@ impl ParsedOutput {
             logprobs: self.logprobs,
             reasoning_tokens: self.reasoning_tokens,
             completion_token_ids: self.completion_token_ids,
+            cancelled,
         };
         (output, parts)
     }
@@ -132,8 +135,10 @@ impl MessageWriter {
                 }
             }
             choice.logprobs = parts.logprobs;
-            // A choice that called tools and then stopped ended because of the calls.
-            if choice.finish_reason == Some(ChoiceFinishReason::Stop)
+            // A choice that called tools and then stopped ended because of the calls. A
+            // cancelled choice did not, though it is reported as stopped.
+            if !parts.cancelled
+                && choice.finish_reason == Some(ChoiceFinishReason::Stop)
                 && self.tool_call_choices.contains(&choice.index)
             {
                 choice.finish_reason = Some(ChoiceFinishReason::ToolCalls);
@@ -399,6 +404,30 @@ mod tests {
         assert_eq!(usage["prompt_tokens"], 3);
         assert_eq!(usage["completion_tokens"], 4);
         assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 2);
+    }
+
+    /// A choice cancelled after a partial tool call reports `stop`, not `tool_calls`.
+    #[tokio::test]
+    async fn cancelled_choice_does_not_report_tool_calls() {
+        let chunks = respond(
+            serde_json::json!({"stream": true}),
+            vec![
+                step(serde_json::json!({
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": "{\"q\""},
+                    }]},
+                    "token_ids": [13],
+                })),
+                step(serde_json::json!({"token_ids": [14], "finish_reason": "cancelled"})),
+            ],
+        )
+        .await;
+
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], "stop");
     }
 
     /// Tokens the processor's parser holds back (a partial tool call) still report continuous
