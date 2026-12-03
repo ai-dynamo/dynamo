@@ -162,6 +162,7 @@ pub(crate) struct FpmHealthSnapshot {
 fn record_fpm(
     workers: &DashMap<String, WorkerFpm>,
     (worker_id, rank): (String, i64),
+    iteration_id: Option<u64>,
     payload: Vec<u8>,
     received_at: Instant,
 ) {
@@ -175,9 +176,9 @@ fn record_fpm(
         _ => {}
     }
     let frame = TrackedFpm {
-        iteration_id: extract_fpm_iteration_id(&payload),
         payload,
         received_at,
+        iteration_id,
     };
     match worker.ranks.get_mut(&rank) {
         Some(held) => held.push(frame),
@@ -285,25 +286,16 @@ fn fresh_fpm_snapshot(
     health
 }
 
-/// The iteration that a snapshot shows for the DP ranks of one worker whose
-/// latest frames report different iterations: the newest one that every rank
-/// still holds. `None` stands for the latest frame of each rank, which applies
-/// when the ranks agree, when a latest frame has no id (a heartbeat, or a
-/// publisher that does not number its iterations), and when no iteration is
-/// held by every rank.
+/// The iteration that a snapshot shows for the DP ranks of one worker: the
+/// newest one that every rank still holds. `None` stands for the latest frame
+/// of each rank, which applies when a latest frame has no id (a heartbeat, or
+/// a publisher that does not number its iterations), since that rank holds no
+/// history, and when no iteration is held by every rank.
 fn common_iteration(
     ranks: &[(i64, &RankFpm)],
     is_fresh: impl Fn(&TrackedFpm) -> bool,
 ) -> Option<u64> {
-    let ((_, first), rest) = ranks.split_first()?;
-    let latest = first.latest.iteration_id?;
-    let mut agree = true;
-    for (_, rank) in rest {
-        agree &= rank.latest.iteration_id? == latest;
-    }
-    if agree {
-        return None;
-    }
+    let ((_, first), _) = ranks.split_first()?;
     first
         .frames()
         .filter_map(|frame| frame.iteration_id)
@@ -491,15 +483,19 @@ impl FpmDirectPublisher {
 // Helpers: partial msgpack decode
 // ---------------------------------------------------------------------------
 
-/// Extract `(worker_id, dp_rank)` from a msgspec-encoded `ForwardPassMetrics`.
+/// Extract `(worker_id, dp_rank)` and the `iteration_id` from a
+/// msgspec-encoded `ForwardPassMetrics`.
 ///
 /// msgspec.Struct (without `array_like=True`) encodes as a msgpack **map**:
 ///   `{"version": 1, "worker_id": "...", "dp_rank": 0, ...}`
 ///
-/// We iterate through the map entries, read "worker_id" and "dp_rank",
-/// and skip all other values.  Breaks early once both keys are found.
-fn extract_fpm_key(data: &[u8]) -> Option<(String, i64)> {
-    use rmp::decode::{read_int, read_map_len, read_str_len};
+/// We iterate through the map entries, read these three keys, and skip all
+/// other values. An entry that cannot be read ends the scan: the result is
+/// `None` unless "worker_id" and "dp_rank" came before it. The iteration id
+/// is `None` for a frame without the key, with nil, or with a value that is
+/// not a `u64`.
+fn extract_fpm_key(data: &[u8]) -> Option<((String, i64), Option<u64>)> {
+    use rmp::decode::{read_int, read_map_len};
 
     let mut cursor = std::io::Cursor::new(data);
 
@@ -507,64 +503,57 @@ fn extract_fpm_key(data: &[u8]) -> Option<(String, i64)> {
 
     let mut worker_id: Option<String> = None;
     let mut dp_rank: Option<i64> = None;
+    let mut iteration_id: Option<u64> = None;
 
     for _ in 0..map_len {
         // Read key (always a string in msgspec map encoding)
-        let key_len = read_str_len(&mut cursor).ok()? as usize;
-        let pos = cursor.position() as usize;
-        if pos + key_len > data.len() {
-            return None;
-        }
-        let key = std::str::from_utf8(&data[pos..pos + key_len]).ok()?;
-        cursor.set_position((pos + key_len) as u64);
+        let Some(key) = read_msgpack_str(&mut cursor) else {
+            break;
+        };
 
         match key {
             "worker_id" => {
-                let str_len = read_str_len(&mut cursor).ok()? as usize;
-                let pos = cursor.position() as usize;
-                if pos + str_len > data.len() {
-                    return None;
-                }
-                worker_id = Some(
-                    std::str::from_utf8(&data[pos..pos + str_len])
-                        .ok()?
-                        .to_owned(),
-                );
-                cursor.set_position((pos + str_len) as u64);
+                let Some(value) = read_msgpack_str(&mut cursor) else {
+                    break;
+                };
+                worker_id = Some(value.to_owned());
             }
             "dp_rank" => {
-                dp_rank = Some(read_int(&mut cursor).ok()?);
+                let Ok(value) = read_int(&mut cursor) else {
+                    break;
+                };
+                dp_rank = Some(value);
+            }
+            "iteration_id" => {
+                let value_at = cursor.position();
+                iteration_id = read_int(&mut cursor).ok();
+                if iteration_id.is_none() {
+                    cursor.set_position(value_at);
+                    if skip_msgpack_value(&mut cursor, MSGPACK_SKIP_DEPTH).is_none() {
+                        break;
+                    }
+                }
             }
             _ => {
-                skip_msgpack_value(&mut cursor, MSGPACK_SKIP_DEPTH)?;
+                if skip_msgpack_value(&mut cursor, MSGPACK_SKIP_DEPTH).is_none() {
+                    break;
+                }
             }
         }
-
-        if worker_id.is_some() && dp_rank.is_some() {
-            break;
-        }
     }
 
-    Some((worker_id?, dp_rank?))
+    Some(((worker_id?, dp_rank?), iteration_id))
 }
 
-/// The `iteration_id` of a msgspec-encoded `ForwardPassMetrics`. `None` for a
-/// frame without the key, with nil, or one that cannot be read.
-fn extract_fpm_iteration_id(data: &[u8]) -> Option<u64> {
-    use rmp::decode::{read_int, read_map_len, read_str_len};
-
-    let mut cursor = std::io::Cursor::new(data);
-    for _ in 0..read_map_len(&mut cursor).ok()? {
-        let key_len = read_str_len(&mut cursor).ok()? as usize;
-        let pos = cursor.position() as usize;
-        let key = data.get(pos..pos.checked_add(key_len)?)?;
-        cursor.set_position((pos + key_len) as u64);
-        if key == b"iteration_id" {
-            return read_int(&mut cursor).ok();
-        }
-        skip_msgpack_value(&mut cursor, MSGPACK_SKIP_DEPTH)?;
-    }
-    None
+/// Read a msgpack string and advance the cursor past it.
+fn read_msgpack_str<'a>(cursor: &mut std::io::Cursor<&'a [u8]>) -> Option<&'a str> {
+    let len = rmp::decode::read_str_len(cursor).ok()? as usize;
+    let data: &'a [u8] = cursor.get_ref();
+    let start = cursor.position() as usize;
+    let end = start.checked_add(len)?;
+    let bytes = data.get(start..end)?;
+    cursor.set_position(end as u64);
+    std::str::from_utf8(bytes).ok()
 }
 
 /// How deep `skip_msgpack_value` follows nested arrays and maps. A
@@ -1052,10 +1041,11 @@ impl FpmEventSubscriber {
                             match event {
                                 Some(Ok(envelope)) => {
                                     let payload = envelope.payload.to_vec();
-                                    if let Some(key) = extract_fpm_key(&payload) {
+                                    if let Some((key, iteration_id)) = extract_fpm_key(&payload) {
                                         record_fpm(
                                             &workers,
                                             key,
+                                            iteration_id,
                                             payload,
                                             Instant::now(),
                                         );
@@ -1193,6 +1183,8 @@ impl FpmEventSubscriber {
     }
 
     /// Latest samples for active workers, without age filtering (legacy API).
+    /// The DP ranks of a worker are not aligned to one iteration here;
+    /// `get_recent_stats_with_health` returns that view.
     fn get_recent_stats(&self) -> PyResult<FpmSnapshot> {
         if !self.tracking_started.load(Ordering::SeqCst) {
             return Err(PyRuntimeError::new_err(
@@ -1279,7 +1271,7 @@ mod tests {
         let captured = max_age.clone();
         let workers = DashMap::new();
         let now = Instant::now();
-        record_fpm(&workers, ("worker".to_string(), 0), vec![1], now);
+        record_fpm(&workers, ("worker".to_string(), 0), None, vec![1], now);
         let later = now + Duration::from_secs(5);
         prune_inactive_workers(&workers, later, captured.get());
         assert!(workers.contains_key("worker"));
@@ -1331,16 +1323,22 @@ mod tests {
         let workers = DashMap::new();
         let now = Instant::now();
         workers.insert("worker".to_string(), active_worker(0..2, now));
-        record_fpm(&workers, ("worker".to_string(), 0), vec![1], now);
+        record_fpm(&workers, ("worker".to_string(), 0), None, vec![1], now);
         workers.get_mut("worker").unwrap().remove(now);
         let registered_at = now + Duration::from_secs(1);
         workers.get_mut("worker").unwrap().activate(registered_at);
         // A write captured before registration cannot repopulate the new epoch.
-        record_fpm(&workers, ("worker".to_string(), 1), vec![2], now);
+        record_fpm(&workers, ("worker".to_string(), 1), None, vec![2], now);
         let health = fresh_fpm_snapshot(&workers, registered_at, Duration::from_secs(2));
         assert!(health.snapshot.is_empty());
         assert_eq!(health.missing_rank_count, 2);
-        record_fpm(&workers, ("worker".to_string(), 0), vec![3], registered_at);
+        record_fpm(
+            &workers,
+            ("worker".to_string(), 0),
+            None,
+            vec![3],
+            registered_at,
+        );
         workers
             .get_mut("worker")
             .unwrap()
@@ -1356,14 +1354,14 @@ mod tests {
         let workers = DashMap::new();
         let now = Instant::now();
         workers.insert("worker".to_string(), active_worker(0..1, now));
-        record_fpm(&workers, ("worker".to_string(), 0), vec![0], now);
+        record_fpm(&workers, ("worker".to_string(), 0), None, vec![0], now);
         let later = now + Duration::from_secs(2);
         let health = fresh_fpm_snapshot(&workers, later, Duration::from_secs(1));
         assert!(health.snapshot.is_empty());
         assert_eq!(health.stale_rank_count, 1);
         assert_eq!(health.missing_rank_count, 1);
         assert_eq!(workers.get("worker").unwrap().ranks.len(), 1);
-        record_fpm(&workers, ("worker".to_string(), 0), vec![0], later);
+        record_fpm(&workers, ("worker".to_string(), 0), None, vec![0], later);
         let health = fresh_fpm_snapshot(&workers, later, Duration::from_secs(1));
         assert_eq!(health.snapshot.len(), 1);
         assert_eq!(health.stale_rank_count, 0);
@@ -1376,14 +1374,14 @@ mod tests {
         let now = Instant::now();
         workers.insert("worker".to_string(), active_worker(4..6, now));
         workers.insert("silent".to_string(), active_worker(0..1, now));
-        record_fpm(&workers, ("worker".to_string(), 4), vec![1], now);
-        record_fpm(&workers, ("orphan".to_string(), 0), vec![2], now);
+        record_fpm(&workers, ("worker".to_string(), 4), None, vec![1], now);
+        record_fpm(&workers, ("orphan".to_string(), 0), None, vec![2], now);
         let health = fresh_fpm_snapshot(&workers, now, Duration::from_secs(1));
         assert_eq!(health.snapshot.len(), 1);
         assert_eq!(health.missing_rank_count, 2);
         assert_eq!(health.unjoined_worker_ids, ["orphan"]);
         for (worker, rank) in [("worker", 5), ("silent", 0)] {
-            record_fpm(&workers, (worker.to_string(), rank), vec![3], now);
+            record_fpm(&workers, (worker.to_string(), rank), None, vec![3], now);
         }
         assert_eq!(
             fresh_fpm_snapshot(&workers, now, Duration::from_secs(1)).missing_rank_count,
@@ -1391,10 +1389,15 @@ mod tests {
         );
     }
 
-    /// A frame as far as the tracker reads it: `{"iteration_id": <id or nil>}`.
-    fn frame(iteration_id: Option<u64>) -> Vec<u8> {
+    /// A frame as far as the tracker reads it:
+    /// `{"worker_id": "worker", "dp_rank": <rank>, "iteration_id": <id or nil>}`.
+    fn frame(rank: i64, iteration_id: Option<u64>) -> Vec<u8> {
         let mut payload = Vec::new();
-        rmp::encode::write_map_len(&mut payload, 1).unwrap();
+        rmp::encode::write_map_len(&mut payload, 3).unwrap();
+        rmp::encode::write_str(&mut payload, "worker_id").unwrap();
+        rmp::encode::write_str(&mut payload, "worker").unwrap();
+        rmp::encode::write_str(&mut payload, "dp_rank").unwrap();
+        rmp::encode::write_sint(&mut payload, rank).unwrap();
         rmp::encode::write_str(&mut payload, "iteration_id").unwrap();
         match iteration_id {
             Some(id) => drop(rmp::encode::write_uint(&mut payload, id).unwrap()),
@@ -1417,17 +1420,15 @@ mod tests {
             for &(seconds, iteration_id) in reports {
                 let received_at = start + Duration::from_secs(seconds);
                 read_at = read_at.max(received_at);
-                record_fpm(
-                    &workers,
-                    ("worker".to_string(), rank),
-                    frame(iteration_id),
-                    received_at,
-                );
+                let payload = frame(rank, iteration_id);
+                let (key, iteration_id) = extract_fpm_key(&payload).unwrap();
+                record_fpm(&workers, key, iteration_id, payload, received_at);
             }
         }
         let health = fresh_fpm_snapshot(&workers, read_at, Duration::from_secs(10));
         std::array::from_fn(|rank| {
-            extract_fpm_iteration_id(&health.snapshot[&("worker".to_string(), rank as i64)])
+            let payload = &health.snapshot[&("worker".to_string(), rank as i64)];
+            extract_fpm_key(payload).unwrap().1
         })
     }
 
@@ -1502,14 +1503,22 @@ mod tests {
             [Some(6); 3]
         );
         // A counter that started again: rank 0's new iteration 3 is not paired
-        // with the iteration 3 that rank 1 reported before. A snapshot visits
-        // the ranks in an order that differs between trackers and must not
-        // matter, hence the repeats.
-        let ids = |ids: &[u64]| ids.iter().map(|&id| (0, Some(id))).collect::<Vec<_>>();
-        let rank0 = ids(&[3, 4, 5, 0, 1, 2, 3]);
-        let rank1 = ids(&[3, 4, 5, 0, 1, 2]);
-        for _ in 0..32 {
-            assert_eq!(snapshot_iterations([&rank0, &rank1]), [Some(2); 2]);
+        // with the iteration 3 that rank 1 reported before, whichever rank the
+        // search starts from.
+        let held = |ids: &[u64]| {
+            let mut frames = ids.iter().map(|&id| TrackedFpm {
+                payload: Vec::new(),
+                received_at: Instant::now(),
+                iteration_id: Some(id),
+            });
+            let mut rank = RankFpm::new(frames.next().unwrap());
+            frames.for_each(|frame| rank.push(frame));
+            rank
+        };
+        let rank0 = held(&[3, 4, 5, 0, 1, 2, 3]);
+        let rank1 = held(&[3, 4, 5, 0, 1, 2]);
+        for ranks in [[(0, &rank0), (1, &rank1)], [(1, &rank1), (0, &rank0)]] {
+            assert_eq!(common_iteration(&ranks, |_| true), Some(2));
         }
     }
 
@@ -1528,8 +1537,61 @@ mod tests {
         rmp::encode::write_str(&mut payload, "iteration_id").unwrap();
         rmp::encode::write_uint(&mut payload, 5).unwrap();
 
-        assert_eq!(extract_fpm_key(&payload), Some(("w".to_string(), 0)));
-        assert_eq!(extract_fpm_iteration_id(&payload), None);
+        assert_eq!(
+            extract_fpm_key(&payload),
+            Some((("w".to_string(), 0), None))
+        );
+    }
+
+    #[test]
+    fn key_scan_reads_the_iteration_id_in_any_position() {
+        let entry = |key: &str, value: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = Vec::new();
+            rmp::encode::write_str(&mut bytes, key).unwrap();
+            value(&mut bytes);
+            bytes
+        };
+        let worker = entry("worker_id", &|b| {
+            rmp::encode::write_str(b, "worker").unwrap();
+        });
+        let rank = entry("dp_rank", &|b| {
+            rmp::encode::write_uint(b, 3).unwrap();
+        });
+        let id = entry("iteration_id", &|b| {
+            rmp::encode::write_uint(b, 9).unwrap();
+        });
+        let nil = entry("iteration_id", &|b| {
+            rmp::encode::write_nil(b).unwrap();
+        });
+        let text = entry("iteration_id", &|b| {
+            rmp::encode::write_str(b, "9").unwrap();
+        });
+        let frame = |entries: &[&Vec<u8>]| {
+            let mut payload = Vec::new();
+            rmp::encode::write_map_len(&mut payload, entries.len() as u32).unwrap();
+            for entry in entries {
+                payload.extend_from_slice(entry);
+            }
+            payload
+        };
+        let key = ("worker".to_string(), 3);
+        for (entries, iteration_id) in [
+            (vec![&worker, &rank, &id], Some(9)),
+            (vec![&id, &worker, &rank], Some(9)),
+            (vec![&worker, &rank], None),
+            // A value that is not a `u64` is stepped over.
+            (vec![&nil, &worker, &rank], None),
+            (vec![&worker, &text, &rank], None),
+        ] {
+            assert_eq!(
+                extract_fpm_key(&frame(&entries)),
+                Some((key.clone(), iteration_id))
+            );
+        }
+        // An entry that cannot be read ends the scan.
+        let cut = frame(&[&worker, &rank, &id]);
+        assert_eq!(extract_fpm_key(&cut[..cut.len() - 1]), Some((key, None)));
+        assert_eq!(extract_fpm_key(&cut[..worker.len() + 2]), None);
     }
 
     #[test]
@@ -1539,7 +1601,7 @@ mod tests {
         let mut removed = WorkerFpm::default();
         removed.remove(now + Duration::from_millis(500));
         workers.insert("removed".to_string(), removed);
-        record_fpm(&workers, ("removed".to_string(), 0), vec![0], now);
+        record_fpm(&workers, ("removed".to_string(), 0), None, vec![0], now);
         assert_eq!(
             workers.get("removed").unwrap().lifecycle,
             FpmWorkerLifecycle::Removed {
@@ -1549,10 +1611,11 @@ mod tests {
         record_fpm(
             &workers,
             ("removed".to_string(), 0),
+            None,
             vec![1],
             now + Duration::from_millis(750),
         );
-        record_fpm(&workers, ("orphan".to_string(), 0), vec![2], now);
+        record_fpm(&workers, ("orphan".to_string(), 0), None, vec![2], now);
         assert!(workers.get("removed").unwrap().ranks.is_empty());
         prune_inactive_workers(
             &workers,
@@ -1602,7 +1665,7 @@ mod tests {
         let now = Instant::now();
         workers.insert("42".to_string(), active_worker(4..6, now));
         for rank in [4, 5] {
-            record_fpm(&workers, ("42".to_string(), rank), vec![1], now);
+            record_fpm(&workers, ("42".to_string(), rank), None, vec![1], now);
         }
         insert_worker_model_card(
             &workers,

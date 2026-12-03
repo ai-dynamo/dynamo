@@ -1655,6 +1655,11 @@ class FpmEventSubscriber:
         """
         Return the latest FPM bytes for every tracked (worker_id, dp_rank).
 
+        This is each rank's latest sample as it arrived: samples are not
+        filtered by age, and the DP ranks of a worker are not aligned to one
+        iteration, so two ranks can show different ``iteration_id`` values.
+        ``get_recent_stats_with_health()`` returns the aligned view.
+
         Cleanup of removed engines is handled by the MDC discovery watch
         task spawned by ``start_tracking()``.
 
