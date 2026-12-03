@@ -118,6 +118,15 @@ impl TritonClient {
         }
     }
 
+    /// Client over one gRPC transport, for tests against a fake Triton.
+    #[cfg(test)]
+    pub(crate) fn from_grpc(client: GrpcClient) -> Self {
+        Self {
+            transports: vec![Transport::Grpc(client)].into(),
+            next: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
     pub(crate) fn protocols(&self) -> Vec<&'static str> {
         self.transports
             .iter()

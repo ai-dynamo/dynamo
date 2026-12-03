@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::{
-    discovery::{ModelManager, ModelUpdate, ModelWatcher},
-    engines::StreamingEngineAdapter,
-    entrypoint::{ChatEngineFactoryCallback, EngineConfig, input::common},
+    entrypoint::{EngineConfig, input::common},
     http::service::{
         FrontendRouteExtension,
         service_v2::{self, HttpService},
     },
-    kv_router::plugins::RouterPluginBuilder,
-    namespace::NamespaceFilter,
+};
+use dynamo_discovery::{
+    ChatEngineFactoryCallback, ModelManager, ModelUpdate, ModelWatcher,
+    engines::StreamingEngineAdapter,
 };
 use dynamo_frontend_protocols::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
@@ -24,8 +24,10 @@ use dynamo_model_card::{
     endpoint_type::EndpointType, local_model::runtime_config::TokenizerBackend,
     model_type::ModelType, router_config::RouterConfig,
 };
+use dynamo_router_host::plugins::RouterPluginBuilder;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::metrics::MetricsHierarchy;
+use dynamo_runtime::namespace::NamespaceFilter;
 
 /// Dynamo's complete discovery-backed HTTP frontend.
 ///
@@ -105,10 +107,10 @@ impl HttpFrontend {
         let plugins = RouterPluginBuilder::new(self.plugins);
         let router_config = engine_config.local_model().router_config();
         plugins.validate_config(&router_config.kv_router_config)?;
-        crate::kv_router::check_hint_policies_route_on_kv_path(
+        dynamo_router_host::check_hint_policies_route_on_kv_path(
             router_config.router_mode,
             &router_config.kv_router_config,
-            &crate::kv_router::EVERY_ROLE,
+            &dynamo_router_host::EVERY_ROLE,
         )?;
 
         // Callers that reach the frontend without going through `run_input`
@@ -118,7 +120,7 @@ impl HttpFrontend {
         // is taken before initialization because `spawn_workers` reads the
         // registration count to decide whether the process-wide sinks follow
         // this runtime's token.
-        let active_input = crate::request_trace::ActiveInput::register();
+        let active_input = dynamo_telemetry::request_trace::ActiveInput::register();
 
         super::initialize_input(&distributed_runtime, &engine_config).await;
 
@@ -366,7 +368,7 @@ async fn run_watcher(
     // Start the LoRA allocation controller when LoRA serving is enabled. The
     // controller itself is additionally gated on the allocation config
     // (DYN_LORA_ALLOCATION_ENABLED) inside `start_lora_controller`.
-    if crate::lora::lora_serving_enabled() {
+    if dynamo_lora::lora_serving_enabled() {
         let cancel_token = runtime.primary_token();
         let _controller_handle = model_manager.start_lora_controller(cancel_token);
     }
@@ -481,7 +483,7 @@ fn update_model_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engines::make_echo_engine;
+    use dynamo_discovery::engines::make_echo_engine;
     use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
     use dynamo_kv_router::config::KvRouterConfig;
     use dynamo_model_card::model_card::{LoraInfo, ModelDeploymentCard};

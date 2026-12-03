@@ -84,7 +84,7 @@ The implementation includes comprehensive tests:
 
 Run tests with:
 ```bash
-cargo test -p dynamo-llm jail --lib
+cargo test -p dynamo-preprocessor jail --lib
 ```
 
 ## Benefits

@@ -361,15 +361,12 @@ fn kv_transfer(c: &mut Criterion) {
                     })
                     .collect();
                 sources.sort_unstable();
-                request.kv_transfer_candidates =
-                    Some(dynamo_kv_indexer::KvTransferCandidates {
-                        block_hashes: (0..128)
-                            .map(dynamo_kv_router::plugins::experimental::hints::ExternalSequenceBlockHash)
-                            .collect(),
-                        owner_prefix_blocks: sources,
-                        source_intervals: Vec::new(),
-                        routing_snapshot: None,
-                    });
+                request.kv_transfer_candidates = Some(dynamo_kv_indexer::KvTransferCandidates {
+                    block_hashes: (0..128u64).map(Into::into).collect(),
+                    owner_prefix_blocks: sources,
+                    source_intervals: Vec::new(),
+                    routing_snapshot: None,
+                });
             }
             let policy = default_policy(
                 SelectionConfig::from(&KvRouterConfig {

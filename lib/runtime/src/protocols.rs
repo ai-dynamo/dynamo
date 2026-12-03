@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 pub mod annotated;
-pub mod maybe_error;
+pub use dynamo_error::maybe_error;
 
 pub type LeaseId = i64;
 

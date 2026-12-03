@@ -8,8 +8,8 @@ use tempfile::{TempDir, tempdir};
 
 pub fn model_dir(with_hf_config: bool, version: &str, efforts: &[&str]) -> TempDir {
     let dir = tempdir().unwrap();
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sample-models/mock-mistral-tekken");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../llm/tests/data/sample-models/mock-mistral-tekken");
     std::fs::copy(source.join("params.json"), dir.path().join("params.json")).unwrap();
     let mut tekken: serde_json::Value =
         serde_json::from_slice(&std::fs::read(source.join("tekken.json")).unwrap()).unwrap();

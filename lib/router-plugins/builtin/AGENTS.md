@@ -7,7 +7,7 @@
 
 ## Rules
 
-- **Adding a shipped policy, classifier, or hint policy.** Give it a module with a `register` function and call that from `register` in `src/lib.rs`. The type name `default` is reserved (`ReservedDefault`), and a name that is already registered fails (`Duplicate`). Add a row to `README.md` and to `docs/fern/pages/developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md`.
+- **Adding a shipped policy or classifier.** Give it a module with a `register` function and call that from `register` in `src/lib.rs`. The type name `default` is reserved (`ReservedDefault`), and a name that is already registered fails (`Duplicate`). Add a row to `README.md` and to `docs/fern/pages/developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md`.
 - **Importing a router type.** Import it from `dynamo_kv_router::plugins::worker_selection` in a policy or `dynamo_kv_router::plugins::request_classifier` in a classifier, or by name from `dynamo_kv_router::plugins::experimental` for an experimental API; code outside tests and benches names no other Dynamo path, so it does not import `dynamo_kv_router::plugins::testing`. The other router crates appear only under `[dev-dependencies]`, for tests and benches.
 - **Adding parameters.** Deserialize them into a struct with `#[serde(deny_unknown_fields)]`, so a mistyped key fails at startup (`rejects_an_unknown_parameter_key`). A routing mode takes none (`routing_modes_reject_parameters`).
 - **Crediting shared-cache blocks in a scorer.** Credit only what the engine will load: `SharedCacheHits::loadable_beyond`, not every hit (#18176).

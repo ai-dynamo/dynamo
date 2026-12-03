@@ -26,9 +26,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 
+use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
-use dynamo_llm::admission_gate::WorkerAdmissionGate;
 use dynamo_llm::entrypoint::EngineConfig;
 use dynamo_llm::entrypoint::input::endpoint;
 use dynamo_model_card::local_model::LocalModelBuilder;
@@ -266,7 +266,7 @@ async fn a_full_rank_refuses_for_itself_and_the_same_router_reaches_its_sibling_
     let router = Router::from_client_with_options(
         client.clone(),
         RouterMode::RoundRobin,
-        dynamo_llm::kv_router::plugins::push_router_options(),
+        dynamo_router_host::plugins::push_router_options(),
     )
     .await
     .unwrap();

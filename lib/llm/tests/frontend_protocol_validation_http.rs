@@ -6,10 +6,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dynamo_discovery::UNKNOWN_METRIC_MODEL;
 use dynamo_frontend_protocols::{
     Annotated, openai::chat_completions::NvCreateChatCompletionStreamResponse,
 };
-use dynamo_llm::discovery::UNKNOWN_METRIC_MODEL;
 use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status};
 use dynamo_model_card::{
     local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY, model_card::ModelDeploymentCard,

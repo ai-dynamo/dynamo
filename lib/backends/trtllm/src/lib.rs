@@ -21,6 +21,7 @@ mod convert;
 /// not carry separate copies of the same keys.
 #[doc(hidden)]
 pub mod disagg;
+mod encoder_handoff;
 mod engine;
 mod headless;
 mod model;

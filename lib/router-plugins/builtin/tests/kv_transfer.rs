@@ -5,11 +5,8 @@
 //! commits the selected worker to that copy. The default policy credits no copy.
 
 mod support;
-use dynamo_kv_indexer::KvTransferCandidates;
+use dynamo_kv_indexer::{KvTransferCandidateSource, KvTransferCandidates};
 use dynamo_kv_router::config::KvRouterConfig;
-use dynamo_kv_router::plugins::experimental::hints::{
-    ExternalSequenceBlockHash, KvTransferCandidateSource,
-};
 use dynamo_kv_router::plugins::worker_selection::*;
 use dynamo_router_policies::{default_policy, default_policy_with_rng, kvcr_policy};
 use dynamo_scheduler::host::WorkerSelector;
@@ -109,9 +106,7 @@ fn request(workers: &[(u64, usize, usize, usize)]) -> SchedulingRequest {
         );
     }
     request.kv_transfer_candidates = Some(KvTransferCandidates {
-        block_hashes: (0..PROMPT_BLOCKS as u64)
-            .map(ExternalSequenceBlockHash)
-            .collect(),
+        block_hashes: (0..PROMPT_BLOCKS as u64).map(Into::into).collect(),
         owner_prefix_blocks: workers
             .iter()
             .filter(|(_, prefix_blocks, ..)| *prefix_blocks > 0)
