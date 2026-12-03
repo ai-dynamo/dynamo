@@ -164,9 +164,12 @@ pub fn chat_selection(
     let model = catalog
         .get_model(name)
         .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_string()))?;
-    if let Some(capability) = capability
-        && !model.has_chat_engine_for_capability(capability)
-    {
+    let matches_request = |set: &WorkerSet| {
+        is_base_surface(set)
+            && has_chat_surface(set)
+            && capability.is_none_or(|key| set.supports_runtime_capability(key))
+    };
+    if capability.is_some() && !model.worker_sets().iter().any(|set| matches_request(set)) {
         return if model.has_chat_engine() {
             Ok(None)
         } else {
@@ -176,9 +179,7 @@ pub fn chat_selection(
     model
         .select_worker_set_with_projection(
             |worker_set| {
-                if !has_chat_surface(worker_set)
-                    || capability.is_some_and(|key| !worker_set.supports_runtime_capability(key))
-                {
+                if !matches_request(worker_set) {
                     return None;
                 }
                 worker_set.chat_engine.clone()
@@ -415,6 +416,24 @@ mod tests {
         assert_eq!(
             infer_base_model(&original, has_chat_surface),
             Ok("base".into())
+        );
+    }
+
+    #[test]
+    fn runtime_chat_capability_precheck_excludes_python_chat_sets() {
+        let manager = ModelManager::new();
+        let rust = live_set("rust", false);
+        let mut python = live_set("python", true);
+        python.workers.chat_engine_parses_output = true;
+        manager.add_worker_set("base", "rust", rust.workers);
+        manager.add_worker_set("base", "python", python.workers);
+        let catalog = manager.catalog_snapshot();
+
+        assert!(chat_selection(&catalog, "base", None).unwrap().is_some());
+        assert!(
+            chat_selection(&catalog, "base", Some(JSON_MULTIMODAL_CAPABILITY))
+                .unwrap()
+                .is_none()
         );
     }
 

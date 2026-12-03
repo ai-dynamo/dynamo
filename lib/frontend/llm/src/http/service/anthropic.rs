@@ -1744,24 +1744,36 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(failure_metrics)]
     async fn anthropic_backend_error_rewrap_distinguishes_rate_limit_and_overload() {
-        for (class, status, error_type) in [
+        let cancelled = StatusCode::from_u16(499).unwrap();
+        for (class, status, error_type, metric) in [
             (
-                ErrorClass::RateLimited,
+                Some(ErrorClass::RateLimited),
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
+                ErrorType::Overload,
             ),
             (
-                ErrorClass::CapacityExhausted,
+                Some(ErrorClass::CapacityExhausted),
                 dynamo_error::http::overload_status_code(),
                 "overloaded_error",
+                ErrorType::Overload,
             ),
+            (
+                Some(ErrorClass::Cancelled),
+                cancelled,
+                "api_error",
+                ErrorType::Cancelled,
+            ),
+            (None, cancelled, "api_error", ErrorType::Cancelled),
         ] {
             let event = Annotated::<NvCreateChatCompletionStreamResponse> {
                 data: None,
                 id: None,
                 event: Some("error".into()),
-                comment: None,
-                error: Some(DynamoError::builder().class(class).build()),
+                comment: class
+                    .is_none()
+                    .then(|| vec![r#"{"code":499,"message":"private worker detail"}"#.into()]),
+                error: class.map(|class| DynamoError::builder().class(class).build()),
             };
             let response = super::super::openai::check_for_backend_error(
                 futures::stream::iter([event]),
@@ -1773,7 +1785,7 @@ mod tests {
 
             assert_eq!(
                 super::super::openai::extract_error_type_from_response(&response),
-                ErrorType::Overload
+                metric
             );
             let response = anthropic_backend_error_response(response);
             assert_eq!(response.status(), status);
@@ -1782,6 +1794,28 @@ mod tests {
                 .unwrap();
             let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
             assert_eq!(body.error.error_type, error_type);
+        }
+    }
+
+    #[test]
+    fn anthropic_backend_error_types_survive_overload_status_collisions() {
+        for status in ["429", "499"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "http::service::anthropic::tests::anthropic_backend_error_rewrap_distinguishes_rate_limit_and_overload",
+                ])
+                .env("DYN_HTTP_OVERLOAD_STATUS_CODE", status)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "overload status {status}:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 

@@ -235,6 +235,31 @@ impl SanitizedError {
     }
 }
 
+/// Classify the HTTP status carried by a worker's legacy exception envelope.
+pub fn error_class_for_http_status(code: u16) -> crate::ErrorClass {
+    use crate::ErrorClass;
+    match code {
+        400 => ErrorClass::InvalidRequest,
+        401 => ErrorClass::Unauthenticated,
+        403 => ErrorClass::PermissionDenied,
+        404 => ErrorClass::NotFound,
+        408 | 504 => ErrorClass::DeadlineExceeded,
+        409 => ErrorClass::Conflict,
+        413 | 431 => ErrorClass::PayloadTooLarge,
+        415 => ErrorClass::UnsupportedMedia,
+        429 => ErrorClass::RateLimited,
+        499 => ErrorClass::Cancelled,
+        501 => ErrorClass::NotImplemented,
+        502 => ErrorClass::BackendProtocol,
+        503 => ErrorClass::Unavailable,
+        529 => ErrorClass::CapacityExhausted,
+        402 | 405..=407 | 410..=412 | 414 | 416..=428 | 430 | 432..=498 => {
+            ErrorClass::InvalidRequest
+        }
+        _ => ErrorClass::Internal,
+    }
+}
+
 /// Whether a worker-asserted 5xx keeps its own status on the wire.
 ///
 /// Only 503, 504, and the configured overload code (`DYN_HTTP_OVERLOAD_STATUS_CODE`,

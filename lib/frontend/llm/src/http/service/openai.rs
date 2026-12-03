@@ -150,8 +150,8 @@ static LEGACY_REASONING_REPLAY: LazyLock<bool> =
 
 use dynamo_error::http::{
     BackendStatusAction, ClientErrorAction, ContextLengthDetails, HttpError, Protocol,
-    SanitizedError, find_canonical_error_in_chain, http_action_for_error, overload_status_code,
-    public_message_for,
+    SanitizedError, error_class_for_http_status, find_canonical_error_in_chain,
+    http_action_for_error, overload_status_code, public_message_for,
 };
 
 pub(super) fn rl_router(
@@ -257,6 +257,7 @@ fn terminal_outcome_for_error_type(error_type: ErrorType) -> TerminalOutcome {
 }
 
 const OVERLOADED_ERROR_TYPE: &str = "Overloaded";
+const CLIENT_CLOSED_REQUEST_TYPE: &str = "Client Closed Request";
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
 pub(crate) struct ErrorMessage {
@@ -304,7 +305,7 @@ fn map_error_code_to_error_type(code: StatusCode) -> String {
         Some(reason) => reason.to_string(),
         // 499 is not IANA-registered (nginx convention for client-closed-request),
         // so canonical_reason() returns None. Use the de facto standard name.
-        None if code.as_u16() == 499 => "Client Closed Request".to_string(),
+        None if code.as_u16() == 499 => CLIENT_CLOSED_REQUEST_TYPE.to_string(),
         None => "UnknownError".to_string(),
     }
 }
@@ -731,7 +732,7 @@ impl ErrorMessage {
     /// is gone. See [`until_client_disconnects`].
     pub fn client_disconnected() -> ErrorResponse {
         let code = StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST);
-        let reason = map_error_code_to_error_type(code);
+        let reason = CLIENT_CLOSED_REQUEST_TYPE.to_string();
         (
             code,
             Json(ErrorMessage {
@@ -848,6 +849,10 @@ impl ErrorMessage {
         // `unavailable_error_type`/`internal_error_type`), so the variant, not
         // just the status, decides error_type/metric_error_type here.
         let (error_type, metric_error_type) = match err {
+            SanitizedError::Cancelled => (
+                CLIENT_CLOSED_REQUEST_TYPE.to_string(),
+                Some(ErrorType::Cancelled),
+            ),
             SanitizedError::Unavailable => (unavailable_error_type(), Some(ErrorType::Unavailable)),
             SanitizedError::Internal => (internal_error_type(), Some(ErrorType::Internal)),
             _ => (map_error_code_to_error_type(status), None),
@@ -1109,15 +1114,7 @@ impl ErrorMessage {
             );
         };
         record_local_failure(class);
-        let action = if class.normalized() != ErrorClass::CapacityExhausted
-            && status.is_client_error()
-            && status.as_u16() != 499
-        {
-            BackendStatusAction::ForwardClientError
-        } else {
-            BackendStatusAction::triage(status)
-        };
-        match action {
+        match backend_status_action(status, class) {
             BackendStatusAction::Sanitize(variant) => {
                 ErrorMessage::sanitized_with_details_recording(variant, err.message, false)
             }
@@ -1160,7 +1157,20 @@ impl ErrorMessage {
     }
 }
 
+fn backend_status_action(status: StatusCode, class: ErrorClass) -> BackendStatusAction {
+    if status.is_client_error() && class.normalized() != ErrorClass::CapacityExhausted {
+        if status.as_u16() == 499 {
+            return BackendStatusAction::Sanitize(SanitizedError::Cancelled);
+        }
+        return BackendStatusAction::ForwardClientError;
+    }
+    BackendStatusAction::triage(status)
+}
+
 fn backend_http_error_class(status: StatusCode, message: Option<&str>) -> ErrorClass {
+    if status.as_u16() == 499 {
+        return ErrorClass::Cancelled;
+    }
     if status == overload_status_code()
         && !message.is_some_and(|message| {
             dynamo_lora::runtime::public_error_code(status.as_u16(), message).is_some()
@@ -1170,7 +1180,6 @@ fn backend_http_error_class(status: StatusCode, message: Option<&str>) -> ErrorC
     }
 
     match status {
-        status if status.as_u16() == 499 => ErrorClass::Cancelled,
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorClass::InvalidRequest,
         StatusCode::UNAUTHORIZED => ErrorClass::Unauthenticated,
         StatusCode::FORBIDDEN => ErrorClass::PermissionDenied,
@@ -1418,13 +1427,7 @@ fn runtime_lora_error_response(error: RuntimeLoraError) -> ErrorResponse {
                 message: "runtime_lora_base_model_required".to_string(),
             },
         ),
-        RuntimeLoraError::BaseModelNotFound => ErrorMessage::from_http_error(
-            ErrorClass::NotFound,
-            HttpError {
-                code: 404,
-                message: "model_not_found".to_string(),
-            },
-        ),
+        RuntimeLoraError::BaseModelNotFound => ErrorMessage::model_not_found(),
         RuntimeLoraError::BaseModelUnsupported(_) => ErrorMessage::from_http_error(
             ErrorClass::InvalidRequest,
             HttpError {
@@ -3438,6 +3441,7 @@ pub(super) fn set_stream_semantic_error<T>(
 pub(super) struct BackendErrorInfo {
     message: String,
     status: StatusCode,
+    has_explicit_status: bool,
     semantic: Option<dynamo_runtime::error::DynamoError>,
     /// Classification already established from the error chain, when the
     /// status alone is not enough to recover it. `None` means "derive it from
@@ -3454,6 +3458,7 @@ impl BackendErrorInfo {
         Self {
             message,
             status,
+            has_explicit_status: false,
             semantic: None,
             sanitized: None,
             metric_error_type: None,
@@ -3552,25 +3557,26 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
         if let Ok(error_payload) = serde_json::from_str::<ErrorPayload>(status_message) {
             // Preserve explicit HTTP-like statuses (for example 415); Python
             // 4xx exceptions share the Backend(InvalidArgument) category.
+            let explicit_status = error_payload
+                .code
+                .and_then(|code| StatusCode::from_u16(code).ok());
             let code = if overloaded {
                 overload_status_code()
+            } else if let Some(status) = explicit_status {
+                status
+            } else if error_payload.code.is_none() && invalid_argument.is_some() {
+                StatusCode::BAD_REQUEST
             } else {
-                match error_payload.code {
-                    Some(code) => {
-                        StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-                    }
-                    None if invalid_argument.is_some() => StatusCode::BAD_REQUEST,
-                    None => StatusCode::INTERNAL_SERVER_ERROR,
-                }
+                StatusCode::INTERNAL_SERVER_ERROR
             };
             let message = error_payload
                 .message
                 .unwrap_or_else(|| status_message.to_string());
-            // Semantic identity is authoritative even when its canonical HTTP
-            // status differs from the legacy envelope or overload setting.
             return Some(BackendErrorInfo {
                 message,
                 status: code,
+                has_explicit_status: explicit_status
+                    .is_some_and(|status| status.is_client_error() || status.is_server_error()),
                 semantic: semantic.cloned(),
                 sanitized: overloaded.then_some(SanitizedError::Overloaded),
                 metric_error_type,
@@ -3592,6 +3598,7 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
             return Some(BackendErrorInfo {
                 message: error_str,
                 status: overload_status_code(),
+                has_explicit_status: false,
                 semantic: semantic.cloned(),
                 sanitized: Some(SanitizedError::Overloaded),
                 metric_error_type,
@@ -3841,6 +3848,7 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
     let BackendErrorInfo {
         message,
         status,
+        has_explicit_status,
         semantic,
         sanitized,
         metric_error_type,
@@ -3863,21 +3871,21 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
 
     if let Some(error) = &semantic {
         let is_classified = is_classified_error(error);
-        // Keep an explicit legacy client status and its canonical message.
+        // A worker class derived from the envelope doesn't supersede its HTTP
+        // status. Keep independent classifications and explicit public details.
         let class = error.class().normalized();
-        let legacy_client_status = status.is_client_error()
-            && status.as_u16() != 499
+        let legacy_status = has_explicit_status
             && class != ErrorClass::CapacityExhausted
-            && (class == ErrorClass::InvalidRequest
-                || class == backend_http_error_class(status, Some(&message)))
+            // A typed 5xx must not be mistaken for a configurable overload.
+            && (!status.is_server_error() || status != overload_status_code())
             && error.public_message().is_none()
             && error.public_details().is_none()
-            // Typed validation without a legacy HTTP envelope also defaults to 400.
-            && (status != StatusCode::BAD_REQUEST
-                || serde_json::from_str::<ErrorPayload>(error.message())
-                    .is_ok_and(|payload| payload.code == Some(400)));
+            && (class == error_class_for_http_status(status.as_u16())
+                // Older workers use one invalid-argument class for many 4xx errors.
+                || (status.is_client_error() && status.as_u16() != 499
+                    && class == ErrorClass::InvalidRequest));
         if is_classified
-            && !legacy_client_status
+            && !legacy_status
             && let Some(response) =
                 ErrorMessage::from_semantic_error_with_recording(error, record_failure)
         {
@@ -3904,16 +3912,8 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
         render_record_failure = false;
     }
     let fallback_class = backend_http_error_class(status, Some(&message));
-    let action = if status.is_client_error()
-        && status.as_u16() != 499
-        && semantic.as_ref().map_or(fallback_class, DynamoError::class)
-            != ErrorClass::CapacityExhausted
-    {
-        BackendStatusAction::ForwardClientError
-    } else {
-        BackendStatusAction::triage(status)
-    };
-    let mut response = match action {
+    let class = semantic.as_ref().map_or(fallback_class, DynamoError::class);
+    let mut response = match backend_status_action(status, class) {
         BackendStatusAction::Sanitize(variant) => {
             ErrorMessage::sanitized_with_details_recording(variant, message, render_record_failure)
         }
@@ -3932,16 +3932,11 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
                 status,
                 Json(ErrorMessage {
                     message,
-                    error_type: semantic.as_ref().map_or_else(
-                        || semantic_error_type(fallback_class, status),
-                        |error| semantic_error_type(error.class(), status),
-                    ),
+                    error_type: semantic_error_type(class, status),
                     code: status.as_u16(),
                     details: None,
                     context_length: None,
-                    metric_error_type: Some(metric_error_type_for_class(
-                        semantic.as_ref().map_or(fallback_class, DynamoError::class),
-                    )),
+                    metric_error_type: Some(metric_error_type_for_class(class)),
                 }),
             )
         }
@@ -8695,6 +8690,7 @@ mod tests {
             BackendErrorInfo {
                 message: "unsupported image format".to_string(),
                 status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                has_explicit_status: true,
                 semantic: Some(dynamo_runtime::error::DynamoError::from(
                     &backend_payload as &(dyn std::error::Error + 'static),
                 )),
@@ -8715,6 +8711,7 @@ mod tests {
             BackendErrorInfo {
                 message: "backend unavailable".to_string(),
                 status: StatusCode::SERVICE_UNAVAILABLE,
+                has_explicit_status: true,
                 semantic: Some(
                     dynamo_runtime::error::DynamoError::builder()
                         .class(dynamo_runtime::error::ErrorClass::Internal)
@@ -9097,6 +9094,7 @@ mod tests {
             BackendErrorInfo {
                 message: "Worker local total request limit reached (32/32)".to_string(),
                 status: StatusCode::TOO_MANY_REQUESTS,
+                has_explicit_status: false,
                 semantic: None,
                 sanitized: Some(SanitizedError::Overloaded),
                 metric_error_type: Some(ErrorType::Overload),
@@ -9120,6 +9118,7 @@ mod tests {
             BackendErrorInfo {
                 message: "backend stopped".to_string(),
                 status: StatusCode::INTERNAL_SERVER_ERROR,
+                has_explicit_status: false,
                 semantic: Some(cancelled),
                 sanitized: None,
                 metric_error_type: None,
@@ -9142,6 +9141,7 @@ mod tests {
             BackendErrorInfo {
                 message: "backend stopped".to_string(),
                 status: StatusCode::INTERNAL_SERVER_ERROR,
+                has_explicit_status: false,
                 semantic: Some(cancelled),
                 sanitized: None,
                 metric_error_type: None,
@@ -9205,6 +9205,51 @@ mod tests {
                     "{path} {code}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn private_worker_envelopes_preserve_legacy_status_policy() {
+        for (code, class, expected_status, expected_message) in [
+            (408, ErrorClass::DeadlineExceeded, 408, "Request Timeout"),
+            (
+                431,
+                ErrorClass::PayloadTooLarge,
+                431,
+                "Request Header Fields Too Large",
+            ),
+            (
+                501,
+                ErrorClass::NotImplemented,
+                500,
+                "Internal server error",
+            ),
+            (
+                502,
+                ErrorClass::BackendProtocol,
+                500,
+                "Internal server error",
+            ),
+        ] {
+            let event = Annotated::<serde_json::Value> {
+                data: None,
+                id: None,
+                event: Some("error".into()),
+                comment: None,
+                error: Some(
+                    DynamoError::builder()
+                        .class(class)
+                        .diagnostic(
+                            serde_json::json!({"code": code, "message": "private worker detail"})
+                                .to_string(),
+                        )
+                        .build(),
+                ),
+            };
+            let response =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            assert_eq!(response.0.as_u16(), expected_status, "worker status {code}");
+            assert_eq!(response.1.message, expected_message, "worker status {code}");
         }
     }
 
@@ -12675,8 +12720,12 @@ mod tests {
         assert!(!format!("{error:?}").contains("opaque-secret-reference"));
         let response = runtime_lora_error_response(error);
         assert_eq!(response.0, StatusCode::NOT_FOUND);
-        assert_eq!(response.1.0.message, "model_not_found");
-        assert!(!response.1.0.message.contains("opaque-secret-reference"));
+        let body = serde_json::to_value(response.1.0).unwrap();
+        assert_eq!(
+            body,
+            serde_json::to_value(ErrorMessage::model_not_found().1.0).unwrap()
+        );
+        assert!(!body.to_string().contains("opaque-secret-reference"));
     }
 
     #[test]
