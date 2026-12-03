@@ -157,7 +157,7 @@ Canonical AIS configuration for default KV routing
 Optional Prometheus metrics prefix override
 </ParamField>
 <ParamField path="enable_anthropic_api" type="Optional[bool]">
-Optional Anthropic Messages API override
+Deprecated; accepted but ignored
 </ParamField>
 <ParamField path="enable_systemone_api" type="Optional[bool]">
 Optional System One typed-decisions API override
@@ -2649,7 +2649,7 @@ A policy-class queue cap rejected the request.
 from dynamo.llm import RouterQueueLimitExceeded
 ```
 
-[`lib/bindings/python/src/dynamo/_core.pyi#L3315`](https://github.com/ai-dynamo/dynamo/blob/main/lib/bindings/python/src/dynamo/_core.pyi#L3315)
+[`lib/bindings/python/src/dynamo/_core.pyi#L3316`](https://github.com/ai-dynamo/dynamo/blob/main/lib/bindings/python/src/dynamo/_core.pyi#L3316)
 </Accordion>
 
 <Accordion id="api-dynamo-core-routingconstraints" title="RoutingConstraints (class)">
@@ -3063,7 +3063,7 @@ The worker temporarily cannot admit another request.
 from dynamo.llm import WorkerOverloaded
 ```
 
-[`lib/bindings/python/src/dynamo/_core.pyi#L3363`](https://github.com/ai-dynamo/dynamo/blob/main/lib/bindings/python/src/dynamo/_core.pyi#L3363)
+[`lib/bindings/python/src/dynamo/_core.pyi#L3364`](https://github.com/ai-dynamo/dynamo/blob/main/lib/bindings/python/src/dynamo/_core.pyi#L3364)
 </Accordion>
 
 <Accordion id="api-dynamo-core-workersequenceeventpublisher" title="WorkerSequenceEventPublisher (class)">
