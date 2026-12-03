@@ -89,8 +89,9 @@ records emitted by supported inference workers. It does not require KV-aware
 routing. Backend-specific emission and capacity-metadata requirements are in
 [Load-based scaling requirements](planner-operations.md#load-based-scaling).
 
-Scale-down can interrupt in-flight requests. Replica floors limit how far the
-fleet shrinks, but do not provide request draining. Review
+Scale-down can interrupt in-flight requests that do not finish within the
+removed worker's shutdown grace period. Replica floors limit how far the fleet
+shrinks. Review
 [scale-down limitations](planner-operations.md#general) before enabling autoscaling
 on traffic that must not be interrupted.
 

@@ -141,4 +141,4 @@ Set replica floors and `max_gpu_budget` before disabling advisory mode. See [Tun
 
 **Legend:** ✅ Supported; — Not applicable.
 
-Router mode does not constrain either scaling method. When runtime metrics are available, both scaling methods account for KV cache reuse through KV hit rate and speculative decoding through accepted tokens per forward pass. The Planner uses these signals for capacity estimates; it does not enable the engine features.
+Router mode does not constrain either scaling method. With `optimization_target: sla`, when runtime metrics are available, model-based scaling accounts for KV cache reuse through KV hit rate and speculative decoding through accepted tokens per forward pass. The Planner uses these signals for capacity estimates; it does not enable the engine features. The default `optimization_target: throughput` makes a different load decision: prefill compares queued prompt tokens with the context length, and decode compares scheduled plus queued KV tokens with KV capacity. Hit rate and accepted tokens do not change those decisions.

@@ -25,8 +25,8 @@ to choose a traffic predictor or provide runtime latency targets.
 
 <Warning>
 Use a development deployment for this first run. Scale-down can interrupt
-in-flight requests. A replica floor keeps capacity available but does not drain
-requests from a worker being removed.
+in-flight requests that do not finish within the removed worker's shutdown grace
+period. A replica floor controls how many workers remain.
 </Warning>
 
 <Steps toc={true}>
@@ -82,11 +82,14 @@ the request:
 ```bash
 export NAMESPACE=dynamo-system
 kubectl apply -n "$NAMESPACE" -f planner-demo.yaml
-kubectl get dgdr planner-demo -n "$NAMESPACE" -w
+kubectl get dynamographdeploymentrequests.v1beta1.nvidia.com planner-demo -n "$NAMESPACE" -w
 ```
 
-Wait for the phase to become `Deployed`, then stop the watch with Ctrl+C. If it
-becomes `Failed`, inspect `kubectl describe dgdr planner-demo -n "$NAMESPACE"`.
+The commands name the v1beta1 API version, matching the manifest. Without it,
+kubectl reads the request through a newer version that reports status in a
+different shape. Wait for the phase to become `Deployed`, then stop the watch
+with Ctrl+C. If it becomes `Failed`, inspect
+`kubectl describe dynamographdeploymentrequests.v1beta1.nvidia.com planner-demo -n "$NAMESPACE"`.
 For profiling and image problems, see
 [DGDR troubleshooting](auto-deploy-with-dgdr.md#troubleshoot).
 
@@ -96,8 +99,8 @@ For profiling and image problems, see
 Read the generated DynamoGraphDeployment (DGD) name and list its pods:
 
 ```bash
-export DGD_NAME=$(kubectl get dgdr planner-demo -n "$NAMESPACE" \
-  -o jsonpath='{.status.dgdName}')
+export DGD_NAME=$(kubectl get dynamographdeploymentrequests.v1beta1.nvidia.com planner-demo \
+  -n "$NAMESPACE" -o jsonpath='{.status.dgdName}')
 kubectl get pods -n "$NAMESPACE" \
   -l "nvidia.com/dynamo-graph-deployment-name=$DGD_NAME"
 kubectl logs -n "$NAMESPACE" \
@@ -147,8 +150,8 @@ replicas while the load test runs and after it ends:
 
 ```bash
 export NAMESPACE=dynamo-system
-export DGD_NAME=$(kubectl get dgdr planner-demo -n "$NAMESPACE" \
-  -o jsonpath='{.status.dgdName}')
+export DGD_NAME=$(kubectl get dynamographdeploymentrequests.v1beta1.nvidia.com planner-demo \
+  -n "$NAMESPACE" -o jsonpath='{.status.dgdName}')
 kubectl get dgd "$DGD_NAME" -n "$NAMESPACE" -o yaml -w
 ```
 
