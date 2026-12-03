@@ -1021,6 +1021,7 @@ export interface ModelEaBuild {
 
 const MODEL_COVERAGE: Coverage = { images: true, wheels: false, helm: false, crates: false };
 
+// The shared early access reference links to current dev recipes across versions.
 export const MODEL_EA_BUILDS: ModelEaBuild[] = [
   {
     model: "Kimi-K3",
@@ -1029,7 +1030,7 @@ export const MODEL_EA_BUILDS: ModelEaBuild[] = [
     runtimes: ["sglang-runtime"],
     shipped: "Dec 2, 2026",
     gaPath: "dev-only",
-    gaLabel: "Experimental pre-release",
+    gaLabel: "Dev-only",
     statusLine: "Published multi-arch SGLang image (amd64 + arm64). The Kimi-K3 SGLang recipes on GB300 pin this image. GB200 stays on 1.5.0-kimi-k3-dev.1. No GitHub release is published yet.",
     recipeLabel: "Kimi-K3 recipe",
     recipeHref: "/dynamo/dev/recipes/kimi-k3",
