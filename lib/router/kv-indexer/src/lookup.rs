@@ -819,6 +819,7 @@ mod tests {
                 lower_tier,
                 ..
             } => {
+                lower_tier.checkpoint_lanes().flush().await.unwrap();
                 let _ = primary.flush().await;
                 for indexer in lower_tier.all() {
                     let _ = indexer.dump_events().await.unwrap();
@@ -829,6 +830,7 @@ mod tests {
                 lower_tier,
                 ..
             } => {
+                lower_tier.checkpoint_lanes().flush().await.unwrap();
                 primary.flush().await;
                 for indexer in lower_tier.all() {
                     let _ = indexer.dump_events().await.unwrap();
@@ -1681,11 +1683,13 @@ mod tests {
         let (indexer, side) = predicting_indexer(Duration::from_secs(60));
         let hybrid = WorkerWithDpRank::new(10, 0);
         let dense = WorkerWithDpRank::new(20, 0);
-        // An off-prefix checkpoint makes the worker a known hybrid worker.
+        // An off-prefix checkpoint makes the worker a known hybrid worker,
+        // once its lane has applied it: a prediction is taken only then.
         indexer
             .try_apply_event(checkpoint(hybrid, StorageTier::Device, 0xdead_beef))
             .await
             .unwrap();
+        flush_indexer(&indexer).await;
         let routed = blocks(&[11, 12, 13]);
         for worker in [hybrid, dense] {
             indexer
@@ -1775,6 +1779,7 @@ mod tests {
             .try_apply_event(checkpoint(hybrid, StorageTier::Device, 0xdead_beef))
             .await
             .unwrap();
+        flush_indexer(&indexer).await;
         let before = Instant::now();
         indexer
             .record_hashed_routing_decision(

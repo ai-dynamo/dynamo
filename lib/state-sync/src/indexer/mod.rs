@@ -377,6 +377,10 @@ mod tests {
             let hybrid = WorkerWithDpRank::new(10, 0);
             let dense = WorkerWithDpRank::new(20, 0);
             indexer.declare_recurrent_layout(hybrid);
+            // The declaration is queued on the worker's checkpoint lane, and
+            // a prediction is taken only for a declared worker. A dump waits
+            // for the lanes.
+            indexer.dump_events().await.unwrap();
 
             let routed: Vec<_> = [11, 12, 13].into_iter().map(LocalBlockHash).collect();
             for worker in [hybrid, dense] {

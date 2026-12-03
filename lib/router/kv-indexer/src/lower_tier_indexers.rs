@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
+use crate::checkpoint_lanes::CheckpointLanes;
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
 use crate::prelude::{
     LocalBlockHash, ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, StorageTier,
@@ -40,8 +41,9 @@ pub struct LowerTierIndexers {
     block_size: u32,
     routing_snapshot: Arc<ArcSwap<ResidencyRoutingSnapshot>>,
     indexers: Arc<RwLock<HashMap<StorageTier, Arc<ThreadPoolIndexer<LowerTierIndexer>>>>>,
-    /// Recurrent checkpoint presence by owner and storage tier.
-    group_residency: Arc<KvCacheGroupResidency>,
+    /// Recurrent checkpoint presence by owner and storage tier, with the
+    /// lanes that apply its changes.
+    checkpoint_lanes: Arc<CheckpointLanes>,
 }
 
 impl std::fmt::Debug for LowerTierIndexers {
@@ -51,8 +53,14 @@ impl std::fmt::Debug for LowerTierIndexers {
 }
 
 impl LowerTierIndexers {
+    /// The checkpoint table, for lookups. An event, a clear or a removal
+    /// changes it through the checkpoint lanes, not through this handle.
     pub fn group_residency(&self) -> &KvCacheGroupResidency {
-        &self.group_residency
+        self.checkpoint_lanes.table()
+    }
+
+    pub(crate) fn checkpoint_lanes(&self) -> &CheckpointLanes {
+        &self.checkpoint_lanes
     }
 
     /// Metrics-less constructor for call sites without a `KvIndexerMetrics` handle.
@@ -80,7 +88,10 @@ impl LowerTierIndexers {
             metrics,
             routing_snapshot: Arc::new(ArcSwap::from_pointee(ResidencyRoutingSnapshot::default())),
             indexers: Arc::new(RwLock::new(HashMap::new())),
-            group_residency: Arc::new(KvCacheGroupResidency::new()),
+            checkpoint_lanes: Arc::new(CheckpointLanes::new(
+                Arc::new(KvCacheGroupResidency::new()),
+                num_threads,
+            )),
         }
     }
 

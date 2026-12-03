@@ -1613,6 +1613,8 @@ mod tests {
                 .try_apply_event(checkpoint(hashes[1], StorageTier::HostPinned))
                 .await
                 .unwrap();
+            // The dump waits for the checkpoint lanes.
+            indexer.dump_events().await.unwrap();
             assert!(
                 indexer
                     .find_primary_match_details(locals.clone())
@@ -1631,6 +1633,7 @@ mod tests {
                 .try_apply_event(checkpoint(hashes[5], StorageTier::Device))
                 .await
                 .unwrap();
+            indexer.dump_events().await.unwrap();
             for (limit, expected) in [(None, 6), (Some(5), 2), (Some(0), 0)] {
                 let result = indexer
                     .find_primary_match_details_with_limit(locals.clone(), limit)
