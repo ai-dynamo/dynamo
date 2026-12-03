@@ -129,6 +129,16 @@ def _resolve_cache_prefix(
     prefix = str(extra_config.get("cache_prefix", "") or "")
     if prefix != "auto":
         return prefix
+    # vLLM's "auto" hashes the cache config, which includes the KV cache layout the
+    # engine core resolves after this process built its copy.
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if getattr(cache_config, "kv_cache_layout", None) is None:
+        logger.warning(
+            "Omitting vllm_mooncake_store metadata: cache_prefix='auto' depends on "
+            "the KV cache layout vLLM resolves in the engine core; set an explicit "
+            "cache_prefix for shared-cache routing"
+        )
+        return None
     try:
         target_config = _build_child_vllm_config(
             vllm_config, sub_config, kv_role, extra_config

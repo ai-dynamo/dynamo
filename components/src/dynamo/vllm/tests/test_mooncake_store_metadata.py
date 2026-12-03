@@ -38,6 +38,7 @@ def _vllm_config(
     num_kv_heads=8,
     use_eagle=False,
     num_hash_lookahead_tokens=0,
+    kv_cache_layout=None,
 ):
     return SimpleNamespace(
         kv_transfer_config=kv_transfer_config,
@@ -54,6 +55,7 @@ def _vllm_config(
         cache_config=SimpleNamespace(
             block_size=block_size,
             prefix_caching_hash_algo=hash_algo,
+            kv_cache_layout=kv_cache_layout,
         ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size,
@@ -275,7 +277,7 @@ def test_auto_cache_prefix_resolves_direct_and_nested_connector(
     else:
         kv_cfg = _mooncake(cache_prefix="auto")
 
-    vllm_cfg = _vllm_config(kv_cfg)
+    vllm_cfg = _vllm_config(kv_cfg, kv_cache_layout="HND")
     data = get_mooncake_store_runtime_data(vllm_cfg, 1)
     assert data is not None
     assert data["cache_prefix"] == "auto-deadbeef"
@@ -291,7 +293,16 @@ def test_auto_cache_prefix_resolution_failure_omits_metadata(monkeypatch):
 
     _install_fake_store_worker(monkeypatch, _resolve_cache_prefix=fail_resolve)
     kv_cfg = _mooncake(cache_prefix="auto")
+    vllm_cfg = _vllm_config(kv_cfg, kv_cache_layout="HND")
+    assert get_mooncake_store_runtime_data(vllm_cfg, 1) is None
+
+
+def test_auto_cache_prefix_needs_the_engine_resolved_kv_cache_layout(monkeypatch):
+    resolve = Mock(return_value="auto-deadbeef")
+    _install_fake_store_worker(monkeypatch, _resolve_cache_prefix=resolve)
+    kv_cfg = _mooncake(cache_prefix="auto")
     assert get_mooncake_store_runtime_data(_vllm_config(kv_cfg), 1) is None
+    resolve.assert_not_called()
 
 
 @pytest.mark.parametrize(
