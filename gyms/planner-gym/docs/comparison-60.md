@@ -158,8 +158,12 @@ Where the cluster's Slurm defines the resource type `gpu` (`GresTypes` of
 `scontrol show config`), both the array and its successors also request the
 node's GPUs with `sbatch --gres=gpu:<2 x lanes>`, so an exclusive node with
 fewer GPUs is not chosen. `KNOWLINE_GPU_RESOURCE` names another resource, such
-as `gpu:h100`, and an empty value requests none. A cluster that defines no
-such type gets no request, as in the saved campaign. Each lane takes its two
+as `gpu:h100`, and an empty value requests none. The first call reads this
+once and writes it into the campaign's plan. A cluster that defines no
+such type gets no request, as in the saved campaign; its partition then has
+to hold only nodes with the planned GPUs, because a node with fewer stops its
+queue when the worker counts them. If `scontrol show config` cannot be read,
+the call stops before it submits and asks for the variable. Each lane takes its two
 GPUs from the devices Slurm lists in the allocation's `CUDA_VISIBLE_DEVICES`,
 and counts from device 0 when Slurm lists none. The batch file sets
 `--no-requeue`: a lost allocation is continued by its successor, not restarted

@@ -32,6 +32,13 @@ BATCH = Path(
 )
 
 
+GPU_RESOURCE_UNKNOWN = (
+    "`scontrol show config` did not report the cluster's resource types "
+    "(GresTypes). Set KNOWLINE_GPU_RESOURCE to the resource the cluster "
+    "schedules GPUs under, such as gpu, or to an empty value to request none."
+)
+
+
 def node_shape(lanes, cpu_cores=NODE_CPU_CORES, memory_gib=NODE_MEMORY_GIB):
     """What a node of the campaign provides and the memory guards that follow.
 
@@ -73,30 +80,32 @@ def gpu_resource():
     ``KNOWLINE_GPU_RESOURCE`` names it, for example ``gpu`` or ``gpu:h100``,
     and an empty value requests none. Unset, it is ``gpu`` where the cluster's
     Slurm defines that resource type. A cluster that defines none exposes the
-    GPUs of an exclusive node without a request.
+    GPUs of an exclusive node without a request, and its partition has to
+    hold the nodes of the plan. A cluster whose resource types cannot be read
+    is not guessed at: the variable has to say.
     """
     configured = os.environ.get("KNOWLINE_GPU_RESOURCE")
     if configured is not None:
         return configured
     try:
         settings = subprocess.check_output(["scontrol", "show", "config"], text=True)
-    except (OSError, subprocess.CalledProcessError):
-        return ""
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(GPU_RESOURCE_UNKNOWN) from exc
     for line in settings.splitlines():
         name, _, value = line.partition("=")
         if name.strip() == "GresTypes":
             return "gpu" if "gpu" in value.strip().split(",") else ""
-    return ""
+    raise RuntimeError(GPU_RESOURCE_UNKNOWN)
 
 
-def node_options(node):
+def node_options(node, resource):
     """The `sbatch` options that request this node shape.
 
-    Where the cluster schedules GPUs as a resource, the request names the
-    node's GPUs, so an exclusive node with fewer of them is not chosen.
+    ``resource`` is the plan's ``gpu_resource``. Where the cluster schedules
+    GPUs as a resource, the request names the node's GPUs, so an exclusive
+    node with fewer of them is not chosen.
     """
     options = [f"--cpus-per-task={node['cpu_cores']}", f"--mem={node['memory_gib']}G"]
-    resource = gpu_resource()
     if resource:
         options.append(f"--gres={resource}:{node['gpus']}")
     return options
@@ -169,6 +178,9 @@ def prepare(
         "maximum_concurrent_nodes": len(shards),
         "lanes_per_node": lanes_per_node,
         "node": node,
+        # Read once, where the campaign is prepared: the array and every
+        # successor request the same nodes.
+        "gpu_resource": gpu_resource(),
         "original_plan_sha256": core.digest(original_path),
         "core_sha256": core.digest(core.__file__),
         "wrapper_sha256": core.digest(__file__),
@@ -522,7 +534,7 @@ def run(shard, round_number):
                         if os.environ.get("SLURM_JOB_PARTITION")
                         else []
                     ),
-                    *node_options(node),
+                    *node_options(node, plan["gpu_resource"]),
                     f"--dependency=afterany:{os.environ['SLURM_JOB_ID']}",
                     str(BATCH),
                     str(shard),

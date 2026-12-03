@@ -136,11 +136,13 @@ def test_gpu_submission_requests_the_node_shape_of_its_plan(gpu_campaign):
     # One array task per node queue, all at once, on nodes of the planned shape.
     assert command[3:] == [
         "--array=0-2%3",
-        *parallel.node_options(plan["node"]),
+        *parallel.node_options(plan["node"], "gpu"),
         "--account=team",
         str(parallel.BATCH),
     ]
-    assert {"--cpus-per-task=64", "--mem=512G"} <= set(command)
+    assert {"--cpus-per-task=64", "--mem=512G", "--gres=gpu:4"} <= set(command)
+    # The plan keeps the resource, so every successor requests the same nodes.
+    assert plan["gpu_resource"] == "gpu"
     receipt = json.loads((workspace / "campaign/submission.json").read_text())
     assert receipt["nodes"] == 3
     assert not (workspace / "campaign/submission-name.json").exists()
@@ -153,6 +155,25 @@ def test_gpu_submission_requests_the_node_shape_of_its_plan(gpu_campaign):
         )
 
 
+def test_gpu_submission_stops_before_sbatch_when_the_gpu_resource_is_unknown(
+    gpu_campaign, monkeypatch
+):
+    workspace, submitted, parallel = gpu_campaign
+
+    def unknown():
+        raise RuntimeError(parallel.GPU_RESOURCE_UNKNOWN)
+
+    monkeypatch.setattr(parallel, "gpu_resource", unknown)
+    with pytest.raises(RuntimeError, match="Set KNOWLINE_GPU_RESOURCE"):
+        campaign.submit_knowline(workspace, campaign.GYM / POLICY, None, None)
+    assert not submitted and not parallel.PLAN.exists()
+    # Naming the resource, here none, lets the same call prepare and submit.
+    monkeypatch.setattr(parallel, "gpu_resource", lambda: "")
+    campaign.submit_knowline(workspace, campaign.GYM / POLICY, None, None)
+    (command,) = submitted
+    assert not any(option.startswith("--gres") for option in command)
+
+
 def test_gpu_submission_defaults_to_the_reference_nodes(gpu_campaign):
     workspace, submitted, parallel = gpu_campaign
     campaign.submit_knowline(workspace, campaign.GYM / POLICY, None, "gpu")
@@ -160,7 +181,7 @@ def test_gpu_submission_defaults_to_the_reference_nodes(gpu_campaign):
     assert json.loads(parallel.PLAN.read_text())["node"] == parallel.node_shape(4)
     assert command[3:] == [
         "--array=0-1%2",
-        *parallel.node_options(parallel.node_shape(4)),
+        *parallel.node_options(parallel.node_shape(4), "gpu"),
         "--partition=gpu",
         str(parallel.BATCH),
     ]

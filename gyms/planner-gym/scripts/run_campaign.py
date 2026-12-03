@@ -200,7 +200,7 @@ def submit_knowline(workspace, policy_path, account, partition, **shape):
                 "--parsable",
                 "--job-name=" + name,
                 f"--array=0-{queues - 1}%{queues}",
-                *parallel.node_options(plan["node"]),
+                *parallel.node_options(plan["node"], plan["gpu_resource"]),
                 *(["--account=" + account] if account else []),
                 *(["--partition=" + partition] if partition else []),
                 str(parallel.BATCH),

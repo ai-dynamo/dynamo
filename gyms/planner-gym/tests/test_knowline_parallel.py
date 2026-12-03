@@ -109,7 +109,7 @@ def test_reference_node_keeps_the_guards_of_the_saved_results():
         "run_memory_gib": 384,
         "isolated_run_memory_gib": 1400,
     }
-    assert node_options(node_shape(4)) == [
+    assert node_options(node_shape(4), "gpu") == [
         "--cpus-per-task=64",
         "--mem=1900G",
         "--gres=gpu:8",
@@ -124,17 +124,19 @@ def test_smaller_node_lowers_the_guards_to_what_it_holds():
     assert node["run_memory_gib"] == 224
     assert node["isolated_run_memory_gib"] == 448
     assert 2 * node["run_memory_gib"] + node["memory_headroom_gib"] <= 512
-    assert node_options(node) == ["--cpus-per-task=32", "--mem=512G", "--gres=gpu:4"]
+    assert node_options(node, "gpu") == [
+        "--cpus-per-task=32",
+        "--mem=512G",
+        "--gres=gpu:4",
+    ]
     # A larger node does not raise the guards above the reference ones.
     assert node_shape(2, cpu_cores=128, memory_gib=4000)["run_memory_gib"] == 384
 
 
-def test_gpu_request_names_the_resource_of_the_cluster(monkeypatch):
-    monkeypatch.setattr(parallel, "gpu_resource", lambda: "gpu:h100")
-    assert node_options(node_shape(4))[-1] == "--gres=gpu:h100:8"
+def test_gpu_request_names_the_resource_of_the_cluster():
+    assert node_options(node_shape(4), "gpu:h100")[-1] == "--gres=gpu:h100:8"
     # A cluster whose exclusive nodes expose their GPUs without a resource.
-    monkeypatch.setattr(parallel, "gpu_resource", lambda: "")
-    assert node_options(node_shape(4)) == ["--cpus-per-task=64", "--mem=1900G"]
+    assert node_options(node_shape(4), "") == ["--cpus-per-task=64", "--mem=1900G"]
 
 
 @pytest.mark.parametrize(
@@ -143,7 +145,6 @@ def test_gpu_request_names_the_resource_of_the_cluster(monkeypatch):
         ("AuthType = auth/munge\nGresTypes               = gpu\n", "gpu"),
         ("GresTypes               = mps,gpu\n", "gpu"),
         ("GresTypes               = (null)\n", ""),
-        ("AuthType = auth/munge\n", ""),
     ],
 )
 def test_gpu_resource_is_read_from_the_clusters_slurm(monkeypatch, settings, resource):
@@ -159,13 +160,26 @@ def test_gpu_resource_is_read_from_the_clusters_slurm(monkeypatch, settings, res
     assert detect_gpu_resource() == ""
 
 
-def test_no_gpu_resource_is_requested_where_slurm_cannot_be_asked(monkeypatch):
+def _no_scontrol(command, **options):
+    raise FileNotFoundError(command[0])
+
+
+def _scontrol_fails(command, **options):
+    raise parallel.subprocess.CalledProcessError(1, command)
+
+
+@pytest.mark.parametrize(
+    "scontrol",
+    [_no_scontrol, _scontrol_fails, lambda command, **options: "AuthType = munge\n"],
+    ids=["missing", "failing", "without resource types"],
+)
+def test_an_unreadable_cluster_needs_the_gpu_resource_named(monkeypatch, scontrol):
     monkeypatch.delenv("KNOWLINE_GPU_RESOURCE", raising=False)
-
-    def missing(command, **options):
-        raise FileNotFoundError(command[0])
-
-    monkeypatch.setattr(parallel.subprocess, "check_output", missing)
+    monkeypatch.setattr(parallel.subprocess, "check_output", scontrol)
+    # No request would let Slurm choose a node with too few GPUs unnoticed.
+    with pytest.raises(RuntimeError, match="Set KNOWLINE_GPU_RESOURCE"):
+        detect_gpu_resource()
+    monkeypatch.setenv("KNOWLINE_GPU_RESOURCE", "")
     assert detect_gpu_resource() == ""
 
 
@@ -643,6 +657,7 @@ def shard(tmp_path, monkeypatch):
         "max_rounds_per_shard": 16,
         "lanes_per_node": 2,
         "node": node_shape(2, cpu_cores=8, memory_gib=64),
+        "gpu_resource": "gpu",
         "round_work_budget_s": 13200,
     }
     monkeypatch.setattr(parallel, "check_plan", lambda: plan)
