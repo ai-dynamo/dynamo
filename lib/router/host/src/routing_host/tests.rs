@@ -3406,7 +3406,7 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             Some(filter),
         ),

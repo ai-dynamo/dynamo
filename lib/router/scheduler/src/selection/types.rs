@@ -559,6 +559,34 @@ macro_rules! inline_prompt_wire {
     };
 }
 
+/// A boolean or null, nothing else. A typed `bool` field would let pythonize coerce any
+/// truthy object, so `"idempotent_stores": "false"` would read as true.
+fn strict_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    struct StrictBool;
+
+    impl Visitor<'_> for StrictBool {
+        type Value = Option<bool>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a boolean or null")
+        }
+
+        fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(StrictBool)
+}
+
 /// A boolean, a non-negative integer, or null; nothing else. A typed integer field
 /// would let pythonize coerce truthy objects, so `"is_eagle": "false"` would
 /// enable lookahead hashing. `true` is one lookahead token (the Eagle window) and

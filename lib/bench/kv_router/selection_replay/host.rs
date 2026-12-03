@@ -220,7 +220,7 @@ impl BenchHost {
             .ensure_partition(
                 RoutingPartitionId::new(DEFAULT_MODEL_NAME, DEFAULT_ROUTING_GROUP),
                 params.block_size,
-                false,
+                0,
             )
             .context("create selection partition")?;
         CatalogReconciler::new(Arc::clone(service.core()))

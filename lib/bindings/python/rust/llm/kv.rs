@@ -1275,6 +1275,7 @@ fn resolve_lookahead_tokens(is_eagle: Option<bool>, lookahead_tokens: Option<u32
 }
 
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 #[pyo3(name = "compute_block_hash_for_seq", signature = (tokens, kv_block_size, block_mm_infos=None, lora_name=None, is_eagle=None, cache_namespace=None, lookahead_tokens=None))]
 pub fn compute_block_hash_for_seq_py(
     _py: Python,
@@ -2231,7 +2232,14 @@ async fn create_kv_router_from_endpoint(
         .map(|cfg| cfg.use_remote_indexer || cfg.serve_indexer)
         .unwrap_or(false);
     let needs_policy_role = plugins.has_custom_worker_selection();
-    let (model_name, policy_model_name, lookahead_tokens, worker_role, policy_worker_role, load_source) = {
+    let (
+        model_name,
+        policy_model_name,
+        lookahead_tokens,
+        worker_role,
+        policy_worker_role,
+        load_source,
+    ) = {
         let maybe_card = if needs_model_name || needs_policy_role {
             let wait_secs: u64 = std::env::var("DYN_ROUTER_MODEL_CARD_WAIT_SECS")
                 .ok()

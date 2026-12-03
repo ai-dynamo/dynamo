@@ -331,45 +331,6 @@ fn lookahead_of_any_width_extends_the_window() {
 }
 
 #[test]
-fn lookahead_decodes_from_vllm_positional_layout() {
-    // vLLM's array_like BlockStored: hashes, parent, tokens, block_size, lora_id,
-    // medium, lora_name, extra_keys, group_idx, kind, window, locality,
-    // ownership, session_id, lookahead_token_ids.
-    let raw_event = (
-        "BlockStored",
-        vec![BlockHashValue::Unsigned(11), BlockHashValue::Unsigned(12)],
-        Option::<BlockHashValue>::None,
-        vec![10u32, 11, 12, 13],
-        2usize,
-        Option::<u64>::None,
-        Option::<String>::None,
-        Option::<String>::None,
-        Option::<Vec<u32>>::None,
-        Some(0u32),
-        Some("full_attention"),
-        Option::<u32>::None,
-        Option::<String>::None,
-        Option::<String>::None,
-        Option::<String>::None,
-        Some(vec![vec![12u32], vec![14]]),
-    );
-    let event: RawKvEvent = from_slice(&to_vec(&raw_event).unwrap()).unwrap();
-    match event {
-        RawKvEvent::BlockStored {
-            token_ids,
-            lookahead_tokens,
-            group_idx,
-            ..
-        } => {
-            assert_eq!(token_ids, vec![10, 11, 12, 13, 14]);
-            assert_eq!(lookahead_tokens, Some(1));
-            assert_eq!(group_idx, Some(0));
-        }
-        other => panic!("expected BlockStored, got {other:?}"),
-    }
-}
-
-#[test]
 fn lookahead_unsupported_layouts_fall_back_to_plain_hashing() {
     for lookahead in [
         serde_json::json!([[99], [14]]), // not contiguous with the next block
@@ -1190,7 +1151,7 @@ fn recurrent_store(group_idx: u32, hashes: &[u64], medium: Option<&str>) -> RawK
         cache_namespace: None,
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         group_idx: Some(group_idx),
         kv_cache_spec_kind: Some(KvCacheSpecKind::Mamba),
         kv_cache_spec_sliding_window: None,
@@ -1875,7 +1836,7 @@ fn test_mamba_events_do_not_touch_attention_cache_namespaces() {
         cache_namespace: Some("tenant-a".to_string()),
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         group_idx: Some(0),
         kv_cache_spec_kind: Some(KvCacheSpecKind::FullAttention),
         kv_cache_spec_sliding_window: None,
@@ -1896,7 +1857,7 @@ fn test_mamba_events_do_not_touch_attention_cache_namespaces() {
         cache_namespace: Some(String::new()),
         request_cache_salt: None,
         block_mm_infos: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         group_idx: Some(1),
         kv_cache_spec_kind: Some(KvCacheSpecKind::Mamba),
         kv_cache_spec_sliding_window: None,

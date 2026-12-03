@@ -1488,9 +1488,9 @@ async fn eligibility_refresh_preserves_adapter_hash_isolation_and_reservation_re
         core.upsert_worker(worker(1)).await.unwrap();
         core.upsert_worker(worker(2)).await.unwrap();
         let mut prompt = prompt();
-        let base_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
+        let base_hashes = prompt.view().block_hashes_for_indexer(4, 0).unwrap();
         prompt.lora_name = Some("dynamo-lora-legacy-alias".into());
-        let expected_hashes = prompt.view().block_hashes_for_indexer(4, false).unwrap();
+        let expected_hashes = prompt.view().block_hashes_for_indexer(4, 0).unwrap();
         assert_ne!(expected_hashes, base_hashes);
         let mut operation = lease_operation(prompt.view(), "accounting", true);
         operation.return_routing_hashes = true;
@@ -1977,7 +1977,7 @@ async fn uncached_selection_stays_uncached_after_queue_refresh_deadline() {
         8
     );
     let input = prompt();
-    let block_hashes = input.view().block_hashes_for_indexer(4, false).unwrap();
+    let block_hashes = input.view().block_hashes_for_indexer(4, 0).unwrap();
     let entry = core.entry(&default_key()).unwrap();
     assert!(entry.indexer.supports_overlap_refresh());
     tokio::time::timeout(Duration::from_secs(2), async {
