@@ -793,6 +793,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "dynamo-env-names"
+version = "1.8.0"
+
+[[package]]
 name = "dynamo-error"
 version = "1.8.0"
 dependencies = [
@@ -814,6 +818,7 @@ name = "dynamo-metrics"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "dynamo-env-names",
  "dynamo-error",
  "once_cell",
  "parking_lot",
@@ -822,6 +827,15 @@ dependencies = [
  "regex",
  "serde",
  "tracing",
+]
+
+[[package]]
+name = "dynamo-router-protocol"
+version = "1.8.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -844,9 +858,11 @@ dependencies = [
  "dashmap",
  "derive-getters",
  "derive_builder",
+ "dynamo-env-names",
  "dynamo-error",
  "dynamo-frontend-env",
  "dynamo-metrics",
+ "dynamo-router-protocol",
  "dynamo-truthy",
  "educe",
  "either",

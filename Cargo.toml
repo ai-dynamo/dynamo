@@ -18,6 +18,7 @@ members = [
     "lib/tokens",
     "lib/truthy",
     "lib/frontend-env",
+    "lib/env-names",
     "lib/error",
     "lib/metrics",
     "lib/data-gen",
@@ -76,7 +77,6 @@ members = [
     "lib/sidecar/trtllm",
     "lib/sidecar/lpx",
     "lib/mocker/servers/trtllm",
-    "lib/bindings/c",
     "lib/bindings/python/codegen",
     "deploy/inference-gateway/ext-proc",
     "deploy/inference-gateway/sidecar",
@@ -116,6 +116,7 @@ dynamo-renderer = { version = "=10.7.1" }
 dynamo-tokens = { path = "lib/tokens", version = "1.8.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.8.0" }
 dynamo-frontend-env = { path = "lib/frontend-env", version = "1.8.0" }
+dynamo-env-names = { path = "lib/env-names", version = "1.8.0" }
 dynamo-error = { path = "lib/error", version = "1.8.0" }
 dynamo-frontend-protocols = { path = "lib/frontend/protocols", version = "1.8.0" }
 dynamo-model-card = { path = "lib/model-card", version = "1.8.0" }
@@ -274,6 +275,7 @@ tonic = { version = "0.13.1" }
 tonic-health = { version = "0.13.1" }
 tonic-build = { version = "0.13.1" }
 # vllm-proto and sglang-api-types expose 0.14 types; other generated bindings still use 0.13.
+prost-v14 = { package = "prost", version = "0.14.3" }
 prost-types-v14 = { package = "prost-types", version = "0.14.3" }
 tonic-v14 = { package = "tonic", version = "0.14.6" }
 tonic-health-v14 = { package = "tonic-health", version = "0.14.6" }

@@ -35,9 +35,11 @@ nvtx = ["dep:nvtx-sys"]
 [dependencies]
 velo = { workspace = true }
 # repo
+dynamo-env-names = { workspace = true }
 dynamo-error = { workspace = true }
 dynamo-frontend-env = { workspace = true }
 dynamo-metrics = { workspace = true }
+dynamo-router-protocol = { workspace = true }
 dynamo-truthy = { workspace = true }
 
 # Use workspace dependencies where available

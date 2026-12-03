@@ -14,7 +14,8 @@ use validator::Validate;
 
 #[doc(hidden)]
 pub mod env_config;
-pub mod environment_names;
+/// The environment variable name registry, which lives in `dynamo-env-names`.
+pub use dynamo_env_names as environment_names;
 
 /// Parser selection lives in `dynamo-frontend-env`, so the frontend's protocol crates
 /// read it without linking the runtime.
@@ -552,6 +553,16 @@ pub fn http_graceful_shutdown_timeout() -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `dynamo-error` reads this variable but depends on neither this crate nor the
+    /// registry, so it carries its own copy of the name.
+    #[test]
+    fn overload_status_variable_matches_dynamo_error() {
+        assert_eq!(
+            environment_names::llm::DYN_HTTP_OVERLOAD_STATUS_CODE,
+            dynamo_error::DYN_HTTP_OVERLOAD_STATUS_CODE
+        );
+    }
 
     #[test]
     fn test_runtime_config_builder_overrides_related_fields() -> Result<()> {

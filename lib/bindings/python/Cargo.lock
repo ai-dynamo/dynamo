@@ -2173,6 +2173,8 @@ dependencies = [
  "opentelemetry",
  "parking_lot",
  "prometheus",
+ "prost 0.13.5",
+ "prost 0.14.4",
  "prost-types 0.13.5",
  "prost-types 0.14.4",
  "rmp-serde",
@@ -2246,6 +2248,10 @@ dependencies = [
  "tracing",
  "uuid",
 ]
+
+[[package]]
+name = "dynamo-env-names"
+version = "1.8.0"
 
 [[package]]
 name = "dynamo-error"
@@ -2339,7 +2345,6 @@ dependencies = [
  "dynamo-error",
  "dynamo-frontend-protocols",
  "dynamo-metrics",
- "dynamo-runtime",
  "mime",
  "serde",
  "serde_json",
@@ -2623,10 +2628,12 @@ dependencies = [
  "aws-types",
  "blake3",
  "dashmap",
+ "dynamo-env-names",
+ "dynamo-error",
  "dynamo-router-protocol",
- "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-slot-tracker",
+ "dynamo-truthy",
  "dynamo-worker-selection",
  "futures",
  "hf-hub",
@@ -2664,6 +2671,7 @@ name = "dynamo-metrics"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "dynamo-env-names",
  "dynamo-error",
  "once_cell",
  "parking_lot",
@@ -2998,6 +3006,7 @@ dependencies = [
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-scheduler",
+ "dynamo-sglang",
  "dynamo-sglang-sidecar",
  "dynamo-sidecar-common",
  "dynamo-state-sync",
@@ -3153,9 +3162,11 @@ dependencies = [
  "dashmap",
  "derive-getters",
  "derive_builder",
+ "dynamo-env-names",
  "dynamo-error",
  "dynamo-frontend-env",
  "dynamo-metrics",
+ "dynamo-router-protocol",
  "dynamo-truthy",
  "educe",
  "either",
