@@ -191,11 +191,11 @@ impl Continuation {
         // budget that overruns it, but clamps a preferred one. A retry states
         // the budget, and after a lost terminal its input is the prompt plus
         // the whole budget, so that sum must leave a token free.
-        let limit = info.get("combined_token_limit").and_then(Value::as_u64);
-        if explicit.is_none() && limit.is_none() {
-            return Err("the worker does not report its context window".into());
-        }
-        if limit.is_some_and(|limit| input_tokens as u64 + u64::from(max_new_tokens) >= limit) {
+        let limit = info
+            .get("combined_token_limit")
+            .and_then(Value::as_u64)
+            .ok_or("the worker does not report its context window")?;
+        if input_tokens as u64 + u64::from(max_new_tokens) >= limit {
             return Err("max_new_tokens leaves no room in the context window".into());
         }
         let min_new_tokens = match effective.sampling_field("min_new_tokens") {
@@ -333,7 +333,7 @@ mod tests {
         let stated = |max: u64| json!({"sampling_params": {"max_new_tokens": max}});
         assert!(continuation(stated(55), preferred(4)).is_ok());
         assert!(continuation(stated(56), preferred(4)).is_err());
-        assert!(continuation(stated(56), unknown(preferred(4))).is_ok());
+        assert!(continuation(stated(4), unknown(preferred(4))).is_err());
     }
 
     #[test]
