@@ -314,7 +314,6 @@ class Reducer:
         self.kinds = Counter()
         zeros = lambda: [0.0] * self.count  # noqa: E731
         self.total = {k: zeros() for k in ("arrivals", "completed", "hit", "tokens")}
-        # Weighted sums and their weights, per averaged series.
         self.sums = {k: zeros() for k in SERIES[2:] if k != "cache_reuse"}
         self.weights = {k: zeros() for k in self.sums}
         self.seen = [False] * self.count

@@ -238,8 +238,8 @@ _KEDA_DEFAULTS = {
     "scale_up_stabilization_s": 0.0,
     "scale_down_stabilization_s": 300.0,
 }
-# MPC defaults: explicit controller tuning. ``gpus_per_worker``
-# is resolved from the backend engines when omitted, so it has no literal default.
+# ``gpus_per_worker`` is resolved from the backend engines when omitted, so it
+# has no literal default here.
 _MPC_DEFAULTS = {
     "forward_model": "ais",
     "poll_interval_s": 5.0,

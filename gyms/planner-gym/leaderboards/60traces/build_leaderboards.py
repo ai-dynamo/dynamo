@@ -60,7 +60,6 @@ DATASET_PAGE = ("datasets.html", "datasets")
 # A result is red when its good rate is below `good_rate_severe_below` or a
 # mean latency is at least `mean_severe_ratio` times its objective.
 RED_POLICY = {"mean_severe_ratio": 5, "good_rate_severe_below": 0.2}
-# The mean latency a result reports, and the objective of its case.
 MEAN_LATENCIES = {"mean_ttft_ms": "ttft_ms", "mean_itl_ms": "itl_ms"}
 # The simulator's distribution: `aisim` from 0.14.0 on, `aisimulate` before.
 SIMULATOR_PACKAGES = ("aisim", "aisimulate")

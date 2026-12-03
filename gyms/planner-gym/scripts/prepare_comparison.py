@@ -324,7 +324,8 @@ def make_config(
     backend["autoscalers"] = [
         {"name": NAMES[identity], "type": planner, "start": start, "config": parameters}
     ]
-    # Full traces: stream request results and keep no per-tick planner charts.
+    # A full trace is too long to hold its request records in memory or to
+    # chart every planner tick.
     backend["replay"].update(request_capture="jsonl", planner_details=False)
     backend.setdefault("planner_config", {}).update(RUNNER_PLANNER_CONFIG)
     if planner == "static":

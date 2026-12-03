@@ -71,7 +71,6 @@ def case_resources(base: dict, policy: dict) -> dict:
         // costs[pool]
         for pool in pools
     }
-    # Derive count bounds from the shared GPU ceiling unless explicitly configured.
     total = max(affordable.values()) + (1 if disagg else 0)
     limits = (
         WorkerLimits(**policy["worker_limits"])

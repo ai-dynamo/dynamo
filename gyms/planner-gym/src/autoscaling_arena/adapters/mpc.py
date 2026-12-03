@@ -499,7 +499,6 @@ class _PoolBook:
         pending = self.pending
         if pending > starting:
             surplus = pending - starting
-            # Retire expired orders first (they became ready) ...
             for order in self.orders:
                 if surplus <= 0:
                     break
@@ -507,7 +506,6 @@ class _PoolBook:
                     take = min(order[1], surplus)
                     order[1] -= take
                     surplus -= take
-            # ... then the newest ones (cancelled).
             for order in reversed(self.orders):
                 if surplus <= 0:
                     break
@@ -655,7 +653,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
 
         self._current_replicas: int = self._min_replicas
 
-        # Scale-down rule: utilisation bound of the reduced fleet.
         self._downsize_utilisation = 0.75
 
         # Dinkelbach weight = trailing goodput per GPU-second.
@@ -665,14 +662,12 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._good_ema: float | None = None
         self._gpu_ema: float | None = None
 
-        # Shape estimates for the plant model (60 s EWMAs).
         self._isl_now: float = 512.0
         self._isl_ema: float | None = None
         self._osl_ema: float = 128.0
         self._osl_seen = False
         self._kv_hit_ema: float = 0.0
-        # Saturation bookkeeping for the online bias: previous tick's queue,
-        # in-flight count and ready workers.
+        # The online bias compares each tick with the one before it.
         self._prev_inflight: float | None = None
         self._prev_queue: int = 0
         self._prev_ready: int = 0
@@ -1344,7 +1339,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         def gpu_cost(n_p: int, n_d: int) -> int:
             return n_p * self._prefill_gpus + n_d * self._gpus_per_worker
 
-        # Scale-down eligibility per pool.
         for book, other_n, is_p in (
             (self._book_p, exp_d, True),
             (self._book_d, exp_p, False),
