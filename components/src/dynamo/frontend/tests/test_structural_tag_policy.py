@@ -111,7 +111,7 @@ _REGEX_CONSTRUCT_CASES = [
     for case in json.loads(
         (
             Path(__file__).resolve().parents[5]
-            / "lib/llm/tests/data/structural_tag/unsupported_regex_constructs.json"
+            / "lib/frontend/llm/tests/data/structural_tag/unsupported_regex_constructs.json"
         ).read_text(encoding="utf-8")
     )["cases"]
 ]
