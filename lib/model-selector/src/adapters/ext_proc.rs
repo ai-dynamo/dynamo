@@ -259,16 +259,34 @@ fn extract_model_from_body_mutation(mutation: &BodyMutation) -> Option<String> {
     }
 }
 
+const MAX_IMMEDIATE_ERROR_BYTES: usize = 1024;
+
+fn truncate_diagnostic(raw: &[u8]) -> String {
+    let truncated = raw.len() > MAX_IMMEDIATE_ERROR_BYTES;
+    let slice = &raw[..raw.len().min(MAX_IMMEDIATE_ERROR_BYTES)];
+    let sanitized: String = String::from_utf8_lossy(slice)
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if truncated {
+        format!("{sanitized}... (truncated)")
+    } else {
+        sanitized
+    }
+}
+
 fn immediate_response_error(immediate: &ImmediateResponse) -> ModelSelectionError {
     let status = immediate
         .status
         .as_ref()
         .map_or(500, |status| status.code as u16);
-    let body = String::from_utf8_lossy(&immediate.body);
-    let message = if !body.trim().is_empty() {
-        body.trim().to_owned()
-    } else if !immediate.details.trim().is_empty() {
-        immediate.details.clone()
+    let body = truncate_diagnostic(&immediate.body);
+    let details = truncate_diagnostic(immediate.details.as_bytes());
+    let message = if !body.is_empty() {
+        body
+    } else if !details.is_empty() {
+        details
     } else {
         format!("ext_proc returned immediate HTTP {status}")
     };

@@ -185,6 +185,33 @@ fn is_credential_header(name: &str) -> bool {
     )
 }
 
+const MAX_ERROR_BODY_BYTES: usize = 1024;
+
+async fn read_bounded_error_body(mut response: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let sanitized: String = text
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if truncated {
+        format!("{sanitized}... (truncated)")
+    } else {
+        sanitized
+    }
+}
+
 fn validate_http_url(url: &Url, field: &str, require_https: bool) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(format!(
@@ -268,14 +295,14 @@ impl ModelSelector for HttpModelSelector {
             .map_err(|error| ModelSelectionError::Unavailable(error.to_string()))?;
         let status = response.status();
         if status.is_client_error() {
-            let message = response.text().await.unwrap_or_default();
+            let message = read_bounded_error_body(response).await;
             return Err(ModelSelectionError::Rejected {
                 status: status.as_u16(),
                 message,
             });
         }
         if !status.is_success() {
-            let message = response.text().await.unwrap_or_default();
+            let message = read_bounded_error_body(response).await;
             return Err(ModelSelectionError::Unavailable(format!(
                 "HTTP {}: {}",
                 status.as_u16(),
@@ -532,6 +559,54 @@ mod tests {
             ))
             .await;
         assert!(started.elapsed() < Duration::from_secs(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn truncates_large_external_error_bodies() {
+        let huge = "x".repeat(16 * 1024);
+        let app = Router::new().route(
+            "/v1/select",
+            post(move || {
+                let body = huge.clone();
+                async move { (StatusCode::INTERNAL_SERVER_ERROR, body) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let selector = HttpModelSelector::with_client(
+            HttpSelectorConfig {
+                url: format!("http://{addr}/v1/select").parse().unwrap(),
+                outcome_url: None,
+                virtual_models: vec!["auto".to_owned()],
+                handle_all: false,
+                include_body: false,
+                include_catalog: false,
+                forward_headers: vec![],
+                static_headers: BTreeMap::new(),
+                allow_insecure_http_credentials: false,
+                outcome_timeout_ms: 5_000,
+            },
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        )
+        .unwrap();
+
+        let headers = HeaderMap::new();
+        let req = ModelSelectionRequest::new("auto", "/v1/chat/completions", &headers);
+        let catalog = StaticCatalogView::new(["m1"]);
+        let err = selector.select(&req, &catalog).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("truncated"),
+            "expected truncation marker: {msg}"
+        );
+        assert!(
+            msg.len() < MAX_ERROR_BODY_BYTES + 128,
+            "error too large: {}",
+            msg.len()
+        );
         server.abort();
     }
 }
