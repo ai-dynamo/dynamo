@@ -4706,6 +4706,42 @@ class TestControlMarkerStrip:
         )
         assert self._content(post, text) == expected
 
+    @pytest.mark.parametrize(
+        "tool_choice, expected",
+        [
+            ("auto", '{"note":"<|im_end|>"}'),
+            ("required", '{"note":""}'),
+            (
+                {"type": "function", "function": {"name": "get_weather"}},
+                '{"note":""}',
+            ),
+        ],
+        ids=["auto", "required", "named"],
+    )
+    def test_forced_tool_choice_with_retained_response_format_still_strips(
+        self, tokenizer, tool_choice, expected
+    ):
+        # Some tool parsers leave response_format set even for forced choices.
+        request, _, _, _, _ = _prepare_request(
+            {
+                **TOOL_REQUEST,
+                "tool_choice": tool_choice,
+                "response_format": {"type": "json_object"},
+            },
+            tokenizer=tokenizer,
+            tool_parser_class=None,
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=_PassthroughStreamingToolParser(tokenizer, tools=request.tools),
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+        )
+        assert self._content(post, '{"note":"<|im_end|>"}<|im_end|>') == expected
+
 
 class TestToolCallGuidedDecoding:
     def _request(self, tokenizer, **overrides):

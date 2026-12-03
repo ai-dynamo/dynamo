@@ -1460,6 +1460,7 @@ class StreamingPostProcessor:
             if self._marker_strip_re is not None
             and response_format is not None
             and response_format.type != "text"
+            and not _is_forced_tool_choice(request_for_sampling.tool_choice)
             and (self.reasoning_parser is None or self.reasoning_is_done)
             and not uses_dynamo_json_tool_call_fallback
             else None
