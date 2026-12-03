@@ -4304,6 +4304,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "dynamo-backend-common",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",

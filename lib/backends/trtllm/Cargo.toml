@@ -32,6 +32,7 @@ dynamo-model-card = { workspace = true }
 dynamo-runtime = { workspace = true }
 
 anyhow = { workspace = true }
+base64 = "0.22"
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
