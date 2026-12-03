@@ -6,6 +6,8 @@ import base64
 import binascii
 import functools
 import importlib
+import inspect
+import json
 import logging
 import math
 import os
@@ -40,7 +42,7 @@ from vllm.config import ModelConfig
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.lora.request import LoRARequest
-from vllm.outputs import RequestOutput
+from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.embed_utils import safe_load_prompt_embeds
 from vllm.sampling_params import (
     RequestOutputKind,
@@ -192,6 +194,31 @@ _DISTRIBUTED_WEIGHT_UPDATE_RESERVED_KEYS: Final = frozenset(
 )
 # An object sentinel cannot collide with a caller-supplied version.
 _WEIGHT_VERSION_UNDECLARED: Final = object()
+
+
+def supports_weight_version_spans(engine_client: Any) -> bool:
+    return hasattr(CompletionOutput, "weight_versions") and inspect.iscoroutinefunction(
+        getattr(engine_client, "update_weight_version", None)
+    )
+
+
+def _serialize_weight_version_spans(
+    output: CompletionOutput, token_count: int
+) -> list[dict[str, str | int]]:
+    spans = output.weight_versions
+    if spans is None:
+        raise RuntimeError("vLLM returned a terminal output without weight versions")
+    end = 0
+    for span in spans:
+        if span.start != end or span.end <= span.start:
+            raise RuntimeError("vLLM returned noncontiguous weight-version spans")
+        end = span.end
+    if end != token_count:
+        raise RuntimeError("vLLM weight-version spans do not cover the output tokens")
+    return [
+        {"version": span.version, "start": span.start, "end": span.end}
+        for span in spans
+    ]
 
 
 def _modelexpress_startup_weight_version(config: Config) -> Any:
@@ -727,11 +754,12 @@ def build_sampling_params(
         )
         sampling_params.routed_experts_prompt_start = 0
 
+    # Only the engine can finalize accurate spans when a stop string matches.
+    return_weight_versions = request.get("return_weight_versions") is True
     # Apply stop_conditions
     for key, value in request.get("stop_conditions", {}).items():
         if value is not None and hasattr(sampling_params, key):
-            # Do not add stop key to sampling params - dynamo handles stop conditions directly
-            if key == "stop":
+            if key == "stop" and not return_weight_versions:
                 continue
             setattr(sampling_params, key, value)
         if (
@@ -775,11 +803,6 @@ def build_sampling_params(
             True if explicit_cache_setting is None else explicit_cache_setting
         )
 
-    # skip_special_tokens is intentionally NOT forwarded to vLLM here: this path
-    # forces detokenize=False (below), so vLLM never detokenizes and ignores it.
-    # Dynamo detokenizes in the Rust backend, which reads skip_special_tokens
-    # directly from the request output_options (lib/preprocessor/src/backend.rs).
-
     # Legacy completions use SamplingParams defaults; chat and Responses use
     # the remaining context when the model has no generation limit.
     provided_max_tokens = request.get("stop_conditions", {}).get("max_tokens", None)
@@ -811,7 +834,15 @@ def build_sampling_params(
     # Dynamo's internal token path consumes disjoint token deltas. This mirrors
     # the SGLang integration and lets vLLM's stream_interval gate reduce backend
     # bridge pressure before chunks cross into Dynamo.
-    sampling_params.detokenize = False
+    sampling_params.detokenize = return_weight_versions and bool(sampling_params.stop)
+    if sampling_params.detokenize:
+        if output_options.get("no_stop_trim"):
+            raise InvalidArgument(
+                "vLLM does not support no_stop_trim with weight versions and stop strings"
+            )
+        skip_special_tokens = output_options.get("skip_special_tokens")
+        if skip_special_tokens is not None:
+            sampling_params.skip_special_tokens = skip_special_tokens
     sampling_params.output_kind = _DELTA_REQUEST_OUTPUT_KIND
 
     # setattr skips __post_init__ (temperature clamp, _verify_args, greedy reset),
@@ -1091,6 +1122,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     """
 
     _benchmark_results: Optional[dict] = None
+    _weight_attribution_ready = True
+    _weight_attribution_epoch = 0
     _scale_ep_in_progress: bool = False
     # get_ep_capacity single-flight state; see the comment at its call site.
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
@@ -1940,6 +1973,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         # mutating weights (dynamo-ops).
         async with self._pause_lock:
             try:
+                if not self._weight_attribution_ready:
+                    self._weight_attribution_epoch += 1
                 await self.engine_client.resume_generation()
                 self._paused = False
                 logger.info("[RL] Engine resumed")
@@ -2011,6 +2046,17 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             "version_declared": is_declared,
         }
 
+    async def _publish_weight_version(self, version: Any) -> None:
+        if supports_weight_version_spans(self.engine_client):
+            label = version if isinstance(version, str) else json.dumps(version)
+            await self.engine_client.update_weight_version(label)
+        self._weight_version = version
+        self._weight_attribution_ready = True
+
+    async def initialize_weight_version(self) -> None:
+        if self._weight_version is not _WEIGHT_VERSION_UNDECLARED:
+            await self._publish_weight_version(self._weight_version)
+
     async def set_weight_version(self, body: dict) -> dict:
         """Validate and declare a weight version for subsequent requests."""
         if body is None:
@@ -2023,7 +2069,14 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         if "weight_version" not in body:
             return {"status": "error", "message": "Missing 'weight_version' in body"}
         version = body["weight_version"]
-        self._weight_version = version
+        async with self._pause_lock:
+            try:
+                await self._publish_weight_version(version)
+            except EngineDeadError as e:
+                self._shutdown_on_engine_dead(e)
+            except Exception as e:
+                logger.error("[RL] Failed to declare weight version: %s", e)
+                return {"status": "error", "message": str(e)}
         logger.info("[RL] Weight version declared")
         return {"status": "ok", "version": version}
 
@@ -2059,13 +2112,14 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 else {"weight_path": path}
             )
             try:
+                self._weight_attribution_ready = False
                 await self.engine_client.collective_rpc(rpc, kwargs=kwargs)
                 # Weights changed: any prefix/KV cache computed under the old
                 # weights is now stale and must not be reused. Invalidate it
                 # while still holding _pause_lock (generation is paused).
                 await self.engine_client.reset_prefix_cache()
                 if "weight_version" in body:
-                    self._weight_version = version
+                    await self._publish_weight_version(version)
                 logger.info(
                     f"[RL] Weights loaded from {path} (version={version}, rpc={rpc})"
                 )
@@ -2127,13 +2181,17 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 if k not in _DISTRIBUTED_WEIGHT_UPDATE_RESERVED_KEYS
             }
             try:
+                self._weight_attribution_ready = False
+                if not self._paused:
+                    # A concurrent reload has no scheduler-exact label boundary.
+                    self._weight_attribution_epoch += 1
                 await self.engine_client.collective_rpc(rpc, kwargs=rpc_kwargs)
                 if reset_prefix_cache:
                     # Weights changed: stale prefix/KV cache must be invalidated
                     # before resume so it is not reused under the new weights.
                     await self.engine_client.reset_prefix_cache()
                 if "weight_version" in body:
-                    self._weight_version = version
+                    await self._publish_weight_version(version)
                 logger.info(
                     f"[RL] Weights received via distributed "
                     f"(version={version}, rpc={rpc})"
@@ -3334,7 +3392,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         kv_hints=None,
         artifact_session=None,
         emit_routed_experts=True,
+        return_weight_versions=False,
     ):
+        if return_weight_versions and not self._weight_attribution_ready:
+            raise InvalidArgument("vLLM worker has no committed weight-version label")
+        attribution_epoch = self._weight_attribution_epoch
         try:
             # Log LoRA usage for this generation (debug level to avoid log spam)
             self._log_with_lora_context(
@@ -3430,6 +3492,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         "index": output_idx,
                         "token_ids": token_ids,
                     }
+                    if return_weight_versions and sampling_params.detokenize:
+                        out["text"] = output.text
                     # Capture the raw routed_experts cheaply here; serialize it
                     # only once on the final chunk (base64-encoding a tensor on
                     # every streamed chunk would be wasted work, since only the
@@ -3480,6 +3544,14 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
 
                     if finish_reason:
                         out["finish_reason"] = normalized_finish_reason
+                        if return_weight_versions:
+                            if attribution_epoch != self._weight_attribution_epoch:
+                                raise RuntimeError(
+                                    "vLLM weights changed without a known token boundary"
+                                )
+                            out["weight_versions"] = _serialize_weight_version_spans(
+                                output, total_output_tokens_by_index[output_idx]
+                            )
                         if engine_prompt_token_ids is not None:
                             out["engine_data"] = {
                                 "prompt_token_ids": list(engine_prompt_token_ids)
@@ -3565,7 +3637,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                             ),
                             finish_reason=finish_reason,
                         )
-                    if stop_reason:
+                    if stop_reason is not None:
                         out["stop_reason"] = stop_reason
                     yield out
 
@@ -3614,6 +3686,20 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
     async def generate(self, request, context):
         normalize_request_token_ids(request)
+        if request.get("return_weight_versions") is True:
+            if (
+                self.use_vllm_tokenizer
+                or self.config.disaggregation_mode != DisaggregationMode.AGGREGATED
+                or not supports_weight_version_spans(self.engine_client)
+            ):
+                raise InvalidArgument(
+                    "return_weight_versions requires an aggregated vLLM token worker "
+                    "with weight-version support"
+                )
+            if not self._weight_attribution_ready:
+                raise InvalidArgument(
+                    "vLLM worker has no committed weight-version label"
+                )
         settings = _backend_metadata_upload_settings(request)
         if settings is not None and "kind" in settings and self.use_vllm_tokenizer:
             raise InvalidArgument("artifact capture requires token-in/token-out mode")
@@ -3949,6 +4035,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         model_name = request.get("model")
         lora_request = self._resolve_lora_request(model_name)
         if lora_request:
+            if request.get("return_weight_versions") is True:
+                raise InvalidArgument(
+                    "return_weight_versions does not support LoRA adapters"
+                )
             logger.info(
                 f"Decode request {request_id} will use LoRA adapter: {model_name} (ID: {lora_request.lora_int_id})"
             )
@@ -4119,6 +4209,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         want_engine_data=want_engine_data or return_token_ids,
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
+                        return_weight_versions=request.get("return_weight_versions")
+                        is True,
                         emit_routed_experts=(
                             artifact_session is None
                             or want_engine_data
