@@ -3818,6 +3818,7 @@ dependencies = [
  "dynamo-env-names",
  "dynamo-error",
  "dynamo-metrics",
+ "dynamo-router-protocol",
  "dynamo-truthy",
  "educe",
  "either",
