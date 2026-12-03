@@ -250,8 +250,6 @@ async fn chat_custom_unsupported_grammar_and_wrong_choice_do_not_reach_engine() 
     .await;
 }
 
-/// The deprecated `functions` and `function_call` fields are client errors (400),
-/// not a server fault (501).
 #[tokio::test]
 #[serial]
 async fn chat_deprecated_function_fields_are_client_errors() {

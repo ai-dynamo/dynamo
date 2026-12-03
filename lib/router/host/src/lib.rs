@@ -546,8 +546,14 @@ fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyho
         dynamo_scheduler::host::KvSchedulerError::DeadlineExceeded => {
             (ErrorType::DeadlineExceeded, false)
         }
-        dynamo_scheduler::host::KvSchedulerError::AllEligibleWorkersFiltered
-        | dynamo_scheduler::host::KvSchedulerError::NoEndpoints => (ErrorType::Unavailable, false),
+        dynamo_scheduler::host::KvSchedulerError::AllEligibleWorkersFiltered => {
+            (ErrorType::Unavailable, false)
+        }
+        dynamo_scheduler::host::KvSchedulerError::NoEndpoints => {
+            // The frontend logs Unavailable errors only at debug level.
+            tracing::warn!("KV router cannot route request: {error}");
+            (ErrorType::Unavailable, false)
+        }
         dynamo_scheduler::host::KvSchedulerError::UnknownPolicyClass(_) => {
             (ErrorType::InvalidArgument, false)
         }
