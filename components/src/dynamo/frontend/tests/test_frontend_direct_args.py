@@ -65,3 +65,11 @@ def test_direct_mode_is_http_only(mode: str) -> None:
 def test_engine_urls_require_direct_mode() -> None:
     with pytest.raises(ValueError, match="--engine-url requires --direct"):
         parse_frontend_config(["--engine-url", "http://a:30001"])
+
+
+@pytest.mark.parametrize("flag", ["--serve-indexer", "--use-remote-indexer"])
+def test_direct_mode_has_no_shared_indexer(flag: str) -> None:
+    with pytest.raises(ValueError, match=f"--direct cannot be combined with {flag}"):
+        parse_frontend_config(
+            ["--direct", "--engine-url", "http://a:30001", "--router-mode", "kv", flag]
+        )

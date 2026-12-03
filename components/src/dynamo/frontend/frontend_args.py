@@ -350,6 +350,13 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                     "--direct is only supported by the HTTP frontend, "
                     f"so it cannot be combined with {mode_flag}"
                 )
+            if self.serve_indexer or self.use_remote_indexer:
+                indexer_flag = (
+                    "--serve-indexer" if self.serve_indexer else "--use-remote-indexer"
+                )
+                # Direct mode's discovery is process-local: no other router can
+                # find a served index, and this one cannot find a remote one.
+                raise ValueError(f"--direct cannot be combined with {indexer_flag}")
             # Direct engines are registered in the frontend's own discovery.
             self.discovery_backend = "mem"
         elif self.engine_urls:
