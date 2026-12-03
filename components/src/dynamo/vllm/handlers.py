@@ -4188,6 +4188,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
         priority = -int(routing.get("priority", 0))
         openai_request_id = request.get("id") or request.get("request_id", request_id)
+        model_name = request.get("model") or self._served_model_name
         previous_text_per_choice: dict[int, str] = {}
         first_token_output_seen = False
 
@@ -4214,7 +4215,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             "id": openai_request_id,
                             "created": int(time.time()),
                             "object": "chat.completion.chunk",
-                            "model": "unknown",
+                            "model": model_name,
                             "choices": [
                                 {
                                     "index": 0,
@@ -4251,7 +4252,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             "id": openai_request_id,
                             "created": int(time.time()),
                             "object": "chat.completion.chunk",
-                            "model": "unknown",
+                            "model": model_name,
                             "choices": [choice_data],
                         }
 
