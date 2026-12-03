@@ -793,7 +793,7 @@ impl PyEngineCore {
         // this span and routes engine telemetry calls to it via
         // `current_span` / `start_span` — wrong span = wrong attributes
         // silently. See the `auto_span_records_*` tests in
-        // `lib/backend-common/src/adapter.rs` for the assertions that depend
+        // `lib/backends/common/src/adapter.rs` for the assertions that depend
         // on this invariant.
         debug_assert_eq!(
             tracing::Span::current().metadata().map(|m| m.name()),
