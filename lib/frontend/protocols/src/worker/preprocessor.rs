@@ -126,8 +126,47 @@ pub struct BootstrapInfo {
 
     /// Stable mocker lifecycle identity. Role, backend, and wire version are
     /// validated by the bootstrap registration and framing protocol.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_handoff_id"
+    )]
     pub handoff_id: Option<Uuid>,
+}
+
+fn deserialize_handoff_id<'de, D>(deserializer: D) -> Result<Option<Uuid>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if !deserializer.is_human_readable() {
+        return Option::<Uuid>::deserialize(deserializer);
+    }
+
+    // A MessagePack UUID reaches a standalone router as Python bytes, even though
+    // pythonize reports a human-readable deserializer. Dispatch on the value's type.
+    struct HandoffIdVisitor;
+
+    impl serde::de::Visitor<'_> for HandoffIdVisitor {
+        type Value = Option<Uuid>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a UUID string, 16 UUID bytes, or null")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Uuid::parse_str(value).map(Some).map_err(E::custom)
+        }
+
+        fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+            Uuid::from_slice(value).map(Some).map_err(E::custom)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(HandoffIdVisitor)
 }
 
 /// Directional pointer to a predecessor worker's `engine.generate` span.
@@ -1244,6 +1283,47 @@ mod tests {
         let explicit = serde_json::to_value(&request).unwrap();
         assert_eq!(explicit["encoding_format"], "float");
         assert_eq!(explicit["truncate_prompt_tokens"], -1);
+    }
+
+    #[test]
+    fn bootstrap_handoff_id_is_compatible_with_legacy_readers_and_writers() {
+        // Worker wire type before the Python bytes representation was accepted.
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct LegacyBootstrapInfo {
+            bootstrap_host: String,
+            bootstrap_port: u16,
+            bootstrap_room: u64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            handoff_id: Option<Uuid>,
+        }
+
+        for handoff_id in [Some(Uuid::from_u128(42)), None] {
+            let legacy = LegacyBootstrapInfo {
+                bootstrap_host: "localhost".into(),
+                bootstrap_port: 8998,
+                bootstrap_room: 7,
+                handoff_id,
+            };
+
+            let json = serde_json::to_value(&legacy).unwrap();
+            let current: BootstrapInfo = serde_json::from_value(json).unwrap();
+            assert_eq!(current.handoff_id, handoff_id);
+            let json = serde_json::to_value(&current).unwrap();
+            assert_eq!(json.get("handoff_id").is_some(), handoff_id.is_some());
+            assert_eq!(
+                serde_json::from_value::<LegacyBootstrapInfo>(json).unwrap(),
+                legacy
+            );
+
+            let packed = rmp_serde::to_vec_named(&legacy).unwrap();
+            let current: BootstrapInfo = rmp_serde::from_slice(&packed).unwrap();
+            assert_eq!(current.handoff_id, handoff_id);
+            let packed = rmp_serde::to_vec_named(&current).unwrap();
+            assert_eq!(
+                rmp_serde::from_slice::<LegacyBootstrapInfo>(&packed).unwrap(),
+                legacy
+            );
+        }
     }
 
     #[test]
