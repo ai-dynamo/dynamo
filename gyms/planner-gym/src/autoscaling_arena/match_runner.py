@@ -1655,7 +1655,9 @@ def _build_sim_factory(
                     **caps_kwargs,
                 )
             else:
-                capacity_model = mpc_module.RooflineCapacityModel(**caps_kwargs)
+                capacity_model = mpc_module.RooflineCapacityModel(
+                    **caps_kwargs, **capacity_spec
+                )
             return mpc_module.MPCAutoscaler(
                 capacity_model=capacity_model,
                 mode=topology,

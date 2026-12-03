@@ -162,7 +162,11 @@ def test_mpc_roofline_in_agg_topology_resolves_without_engine_spec(
             """,
         )
     )
-    assert mpc.config["forward_model"] == {"type": "roofline"}
+    assert mpc.config["forward_model"] == {
+        "type": "roofline",
+        "prefill_parallelism": 1,
+        "decode_parallelism": 1,
+    }
     assert "prefill_gpus_per_worker" not in mpc.config
 
 
@@ -532,6 +536,39 @@ def test_build_sim_factory_mpc_roofline_needs_no_engine_spec(
     assert len(created["roofline"]) == 1 and not created["ais"]
     assert instance.kwargs["capacity_model"] is created["roofline"][0]
     assert instance.kwargs["mode"] == "agg"
+
+
+def test_roofline_models_every_attention_dp_rank_of_the_engines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config = yaml.safe_load(MPC_EXAMPLE.read_text())
+    backend = config["backend"]
+    backend["planner_config"] = str(PLANNER_CONFIG)
+    # Four ranks of one GPU each; the expert layout has to span all four.
+    backend["engines"]["common"].update(attention_dp_size=4, moe_ep_size=4)
+    entry = next(a for a in backend["autoscalers"] if a["type"] == "mpc")
+    entry["config"]["forward_model"] = "roofline"
+    path = tmp_path / "match.yaml"
+    path.write_text(yaml.safe_dump(config))
+
+    mpc = next(a for a in _sim_autoscalers(path) if a.type == "mpc")
+    assert mpc.config["forward_model"] == {
+        "type": "roofline",
+        "prefill_parallelism": 4,
+        "decode_parallelism": 4,
+    }
+    created = _install_fake_mpc_module(monkeypatch)
+    capabilities = SimpleNamespace(
+        decode=SimpleNamespace(max_kv_tokens=4096, max_num_seqs=64)
+    )
+    match_runner._build_sim_factory(mpc, topology="agg")(None, capabilities)
+    # The limits describe one rank; the model multiplies by the rank count.
+    assert created["roofline"][0].kwargs == {
+        "max_kv_tokens": 4096,
+        "max_num_seqs": 64,
+        "prefill_parallelism": 4,
+        "decode_parallelism": 4,
+    }
 
 
 def test_mpc_reads_the_canonical_nextn_and_an_explicit_cold_start(tmp_path: Path):

@@ -92,7 +92,6 @@ class BudgetedReplayPlannerAdapter(ReplayPlannerAdapter):
                     <= headroom
                     and (allowed is None or (p, d) in allowed)
                 )
-                # Holding the current fleet is the answer when nothing else fits.
                 p, d = min(
                     candidates,
                     key=lambda pair: (

@@ -1723,7 +1723,12 @@ def _resolve_mpc_config(
             ),
         }
     else:
-        config["forward_model"] = {"type": kind}
+        # The roofline has no engine identity to read the rank counts from.
+        config["forward_model"] = {
+            "type": kind,
+            "prefill_parallelism": ttft_engine.attention_dp_size or 1,
+            "decode_parallelism": cost_engine.attention_dp_size or 1,
+        }
 
 
 def _validate_adapter_values(

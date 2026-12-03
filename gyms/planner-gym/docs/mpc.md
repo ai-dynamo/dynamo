@@ -123,7 +123,7 @@ plan/SLO bounds.
 
 | Setting | Purpose |
 |---|---|
-| `forward_model` | `ais` predicts with AISimulate for the configured engines' model, system, backend and parallelism; `roofline` is an analytical approximation |
+| `forward_model` | `ais` predicts with AISimulate for the configured engines' model, system, backend and parallelism; `roofline` is an analytical approximation that takes only the engines' attention-DP rank counts |
 | `slo_ttft_ms`, `slo_itl_ms` | Controller latency targets; they must equal every SLO profile in the Match Config |
 | `poll_interval_s`, `horizon` | Decision cadence (a multiple of the 5-second telemetry interval) and planning horizon beyond cold start |
 | `min_replicas`, `max_replicas` | Candidate bounds; applied to each pool in disaggregated mode |
