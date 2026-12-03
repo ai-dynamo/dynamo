@@ -44,7 +44,6 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 xxhash-rust = { workspace = true }
 
-prost-types-v14 = { workspace = true }
 tonic-v14 = { workspace = true }
 tonic-health-v14 = { workspace = true }
 vllm-proto = { workspace = true }
@@ -52,5 +51,6 @@ vllm-proto = { workspace = true }
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-router-protocol = { workspace = true }
+prost-types-v14 = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
