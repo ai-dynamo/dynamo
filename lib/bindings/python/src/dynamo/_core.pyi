@@ -3208,7 +3208,7 @@ class EntrypointArgs:
             chat_engine_factory: Optional Python chat completions engine factory callback
             ais_perf_config: Canonical AIS configuration for default KV routing
             metrics_prefix: Optional Prometheus metrics prefix override
-            enable_anthropic_api: Optional Anthropic Messages API override
+            enable_anthropic_api: Deprecated; accepted but ignored
             enable_systemone_api: Optional System One typed-decisions API override
             strip_anthropic_preamble: Optional Anthropic preamble stripping override
             enable_streaming_tool_dispatch: Optional streaming tool dispatch override

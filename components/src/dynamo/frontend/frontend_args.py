@@ -247,7 +247,6 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     event_plane: Optional[str] = None
     chat_processor: str
     chat_processor_config: Optional[Dict[str, Any]] = None
-    enable_anthropic_api: bool
     enable_systemone_api: bool
     strip_anthropic_preamble: bool
     reject_media: bool
@@ -890,16 +889,12 @@ class FrontendArgGroup(ArgGroup):
             choices=["nats", "zmq"],
             env=self.env,
         )
-        add_negatable_bool_argument(
-            g,
-            flag_name="--enable-anthropic-api",
-            env_var="DYN_ENABLE_ANTHROPIC_API",
-            default=False,
-            help=(
-                "[EXPERIMENTAL] Enable Anthropic Messages API endpoint (/v1/messages). "
-                "This feature is experimental and may change."
-            ),
-            env=self.env,
+        # Deprecated no-op for launch commands written before Messages was enabled by default.
+        g.add_argument(
+            "--enable-anthropic-api",
+            action=argparse.BooleanOptionalAction,
+            default=argparse.SUPPRESS,
+            help=argparse.SUPPRESS,
         )
         add_negatable_bool_argument(
             g,

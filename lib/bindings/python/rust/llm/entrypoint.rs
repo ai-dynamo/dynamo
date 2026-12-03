@@ -671,8 +671,9 @@ impl EntrypointArgs {
         }
         runtime_config.validate_config()?;
 
+        // Deprecated no-op retained for callers of EntrypointArgs.
+        let _ = enable_anthropic_api;
         let mut frontend_api_config = FrontendApiConfig::from_optional_flags(
-            enable_anthropic_api,
             enable_systemone_api,
             strip_anthropic_preamble,
             enable_streaming_tool_dispatch,

@@ -5787,7 +5787,7 @@ pub(crate) fn check_model_serving_ready(
 ///    },
 ///    ]
 /// }
-async fn list_models_openai(
+pub(super) async fn list_models_openai(
     State(state): State<Arc<service_v2::State>>,
 ) -> Result<Response, ErrorResponse> {
     check_ready(&state)?;
@@ -6064,7 +6064,7 @@ pub fn list_models_router(
 ///
 /// Per the OpenAI API spec: `GET /v1/models/{model}` returns a model object.
 /// Uses wildcard path to support model IDs with slashes (e.g. `Qwen/Qwen3.5-35B-A3B-FP8`).
-async fn get_model_openai(
+pub(super) async fn get_model_openai(
     State(state): State<Arc<service_v2::State>>,
     axum::extract::Path(model_id): axum::extract::Path<String>,
 ) -> Result<Response, ErrorResponse> {
