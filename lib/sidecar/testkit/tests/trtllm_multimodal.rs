@@ -154,7 +154,7 @@ async fn formatter_regrouped_tool_media_reaches_openengine_in_rendered_order() {
     use dynamo_preprocessor::OpenAIPreprocessor;
 
     let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        .join("../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
     let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("config.json");
