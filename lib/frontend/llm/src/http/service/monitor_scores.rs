@@ -181,7 +181,7 @@ mod tests {
                 .output_options(Default::default())
                 .build()
                 .unwrap();
-            pools.admit(model, &mut req);
+            pools.admit(model, &mut req, Some("session"));
             req.scorer_assignment.unwrap().owner
         };
         let a = assigned_owner("model-a");
