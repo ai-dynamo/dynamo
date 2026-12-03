@@ -2513,14 +2513,20 @@ mod tests {
         config
     }
 
-    /// One reconciler pass with nothing declared before it.
-    fn reconcile_recurrent_layouts(
+    /// One reconciler pass with nothing declared before it, and applied: a
+    /// declaration is queued on the worker's checkpoint lane, and a dump
+    /// waits for the lanes.
+    async fn reconcile_recurrent_layouts(
         indexer: &Indexer,
         workers: &HashMap<WorkerId, ModelRuntimeConfig>,
     ) {
         for worker in undeclared_recurrent_ranks(workers, &mut HashMap::new()) {
             indexer.declare_recurrent_layout(worker);
         }
+        indexer
+            .dump_events()
+            .await
+            .expect("the dump waits for the checkpoint lanes");
     }
 
     /// A pass declares what earlier passes did not, and a worker that left
@@ -2570,7 +2576,7 @@ mod tests {
             (7, vllm_hybrid_worker(2)),
             (8, ModelRuntimeConfig::default()),
         ]);
-        reconcile_recurrent_layouts(&indexer, &workers);
+        reconcile_recurrent_layouts(&indexer, &workers).await;
         for rank in 0..2 {
             assert!(is_hybrid(&indexer, WorkerWithDpRank::new(7, rank)));
         }
@@ -2606,7 +2612,7 @@ mod tests {
         }
         assert!(!is_hybrid(&router.indexer, worker));
         // The declaration would have applied to this index.
-        reconcile_recurrent_layouts(&router.indexer, &workers);
+        reconcile_recurrent_layouts(&router.indexer, &workers).await;
         assert!(is_hybrid(&router.indexer, worker));
         router.cancellation_token.cancel();
     }

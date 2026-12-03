@@ -57,6 +57,7 @@ mod api;
 mod approximate_lru;
 mod backend;
 mod branch_sharded;
+mod checkpoint_lanes;
 mod compressed_radix;
 mod concurrent_radix_tree_compressed;
 mod config;

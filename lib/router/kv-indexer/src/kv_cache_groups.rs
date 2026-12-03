@@ -301,6 +301,27 @@ impl CheckpointReadView {
     }
 }
 
+/// The owners whose checkpoints a clear invalidates: at most one worker rank
+/// and one cache owner.
+pub(crate) fn cleared_owners(event: &RouterEvent) -> [Option<ResidencyOwner>; 2] {
+    let Ok(Some(scope)) = event.reset_scope() else {
+        return [None, None];
+    };
+    let worker = matches!(
+        scope,
+        ResetScope::All | ResetScope::Domain(ResidencyDomain::Worker)
+    )
+    .then(|| ResidencyOwner::worker(WorkerWithDpRank::new(event.worker_id, event.event.dp_rank)));
+    let cache_owner = matches!(
+        scope,
+        ResetScope::All | ResetScope::Domain(ResidencyDomain::CacheOwner)
+    )
+    .then_some(event.state_source)
+    .flatten()
+    .map(ResidencyOwner::cache_owner);
+    [worker, cache_owner]
+}
+
 #[derive(Debug, Default)]
 pub struct KvCacheGroupResidency {
     registry: Arc<OwnerRegistry>,
@@ -485,36 +506,21 @@ impl KvCacheGroupResidency {
     }
 
     pub fn clear_event(&self, event: &RouterEvent) {
-        let Ok(Some(scope)) = event.reset_scope() else {
-            return;
-        };
-        // The clear names at most one worker rank and one cache owner.
-        let worker = matches!(
-            scope,
-            ResetScope::All | ResetScope::Domain(ResidencyDomain::Worker)
-        )
-        .then(|| {
-            ResidencyOwner::worker(WorkerWithDpRank::new(event.worker_id, event.event.dp_rank))
-        });
-        let cache_owner = matches!(
-            scope,
-            ResetScope::All | ResetScope::Domain(ResidencyDomain::CacheOwner)
-        )
-        .then_some(event.state_source)
-        .flatten()
-        .map(ResidencyOwner::cache_owner);
-        for owner in [worker, cache_owner].into_iter().flatten() {
-            if let Some(state) = self.owner(owner) {
-                // A cache clear preserves the declared layout; it only invalidates checkpoints.
-                self.clear_owner(owner, &mut state.write());
-            }
+        for owner in cleared_owners(event).into_iter().flatten() {
+            self.clear_checkpoints(owner);
+        }
+    }
+
+    /// Forget an owner's checkpoints. The owner stays hybrid: a cache clear
+    /// preserves the declared layout; it only invalidates checkpoints.
+    pub(crate) fn clear_checkpoints(&self, owner: ResidencyOwner) {
+        if let Some(state) = self.owner(owner) {
+            self.clear_owner(owner, &mut state.write());
         }
     }
 
     pub fn clear_worker(&self, worker: WorkerWithDpRank) {
-        if let Some(state) = self.owner(ResidencyOwner::worker(worker)) {
-            self.clear_owner(ResidencyOwner::worker(worker), &mut state.write());
-        }
+        self.clear_checkpoints(ResidencyOwner::worker(worker));
     }
 
     pub fn remove_worker_rank(&self, worker: WorkerWithDpRank) {
