@@ -4,7 +4,7 @@
 
 ## Rules
 
-- The `forward-pass-metrics` topic, msgpack frame format, and heartbeat cadence are cross-process contracts under the [N-2 worker/frontend compatibility rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility).
+- The `forward-pass-metrics` topic, msgpack frame format, and heartbeat cadence are cross-process contracts under the [N-2 worker/frontend compatibility rules](../frontend/llm/AGENTS.md#n-2-worker--frontend-compatibility).
 
 ## Test
 
