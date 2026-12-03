@@ -52,6 +52,9 @@ pub(super) async fn execute(
     }
     let mut result = None;
     loop {
+        if parent.is_killed() {
+            return Err(DispatchError::cancelled());
+        }
         let frame = run_until_killed(parent.as_ref(), stream.next())
             .await
             .ok_or_else(DispatchError::cancelled)?;
@@ -127,7 +130,10 @@ mod tests {
         pipeline::{Error, ResponseStream, SingleIn},
     };
     use serde_json::json;
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
     use tower::ServiceExt;
 
     #[derive(Clone, Copy)]
@@ -143,12 +149,14 @@ mod tests {
         ZeroOutput,
         Refusal,
         Cancel,
+        CancelOnMetadata,
     }
 
     struct CanonicalWorker {
         reply: Reply,
         parent: Option<Arc<dyn AsyncEngineContext>>,
         stream_context: Mutex<Option<Arc<dyn AsyncEngineContext>>>,
+        stream_polls: Arc<AtomicUsize>,
     }
 
     impl CanonicalWorker {
@@ -157,6 +165,7 @@ mod tests {
                 reply,
                 parent,
                 stream_context: Mutex::new(None),
+                stream_polls: Arc::new(AtomicUsize::new(0)),
             })
         }
     }
@@ -177,6 +186,22 @@ mod tests {
             if let Some(parent) = &self.parent {
                 let child = Context::new(()).context();
                 *self.stream_context.lock().unwrap() = Some(child.clone());
+                if matches!(self.reply, Reply::CancelOnMetadata) {
+                    let parent = parent.clone();
+                    let polls = self.stream_polls.clone();
+                    return Ok(ResponseStream::new(
+                        Box::pin(futures::stream::poll_fn(move |_| {
+                            let frame = if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                parent.kill();
+                                Annotated::from_annotation("heartbeat", &true).unwrap()
+                            } else {
+                                Annotated::from_error("collection continued after cancellation")
+                            };
+                            std::task::Poll::Ready(Some(frame))
+                        })),
+                        child,
+                    ));
+                }
                 parent.kill();
                 return Ok(ResponseStream::new(
                     Box::pin(futures::stream::pending()),
@@ -734,6 +759,49 @@ mod tests {
             };
             assert_eq!(result.err().unwrap().status, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_ready_metadata_collection_and_releases_admission() {
+        let parent = Context::new(()).context();
+        let engine = CanonicalWorker::new(Reply::CancelOnMetadata, Some(parent.clone()));
+        let service = service_v2::HttpService::builder().build().unwrap();
+        let state = service.state_clone();
+        let _members = register(&state, engine.clone());
+        let selection = state
+            .manager()
+            .get_systemone_execution_selection("public-model", |_| true)
+            .unwrap();
+        let admission = state.systemone_admission();
+        let available = admission.available_permits();
+        let permit = admission.clone().try_acquire_owned().unwrap();
+        let request = Arc::new(canonical_request());
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::super::dispatch(
+                selection,
+                PreparedDecision::WorkerCanonicalV1(prepare(request.clone(), 100)),
+                "cancel-ready-metadata".into(),
+                parent,
+                permit,
+                state.metrics_clone(),
+                request,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 499);
+        assert_eq!(engine.stream_polls.load(Ordering::SeqCst), 1);
+        assert_eq!(admission.available_permits(), available);
+        assert!(
+            engine
+                .stream_context
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_killed()
+        );
     }
 
     #[tokio::test]
