@@ -4,6 +4,7 @@
 //! Parser-generation validation and legacy guided-JSON conversion.
 //! Compatible families use `unified_parser` for streaming and batch.
 
+use dynamo_env_names::llm as env_llm;
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -17,7 +18,6 @@ use dynamo_protocols::types::{
     ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk, FinishReason,
     FunctionCallStream, FunctionType,
 };
-use dynamo_runtime::config::environment_names::llm as env_llm;
 #[cfg(test)]
 use futures::{Stream, StreamExt};
 use uuid::Uuid;
@@ -58,10 +58,10 @@ fn v2_family(parser: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) use dynamo_runtime::config::ParserVersion;
+pub(crate) use dynamo_frontend_env::ParserVersion;
 
 pub fn selected_version() -> anyhow::Result<ParserVersion> {
-    dynamo_runtime::config::selected_parser_version()
+    dynamo_frontend_env::selected_parser_version()
 }
 
 #[cfg(test)]
