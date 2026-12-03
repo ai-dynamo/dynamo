@@ -186,7 +186,7 @@ the library was used.
 
 ## Rebuild and verify the current results
 
-From `gyms/planner-gym`, with Python 3.11 or 3.12:
+From `gyms/planner-gym`, with Python 3.12:
 
 ```bash
 python leaderboards/60traces/build_leaderboards.py --check
@@ -198,6 +198,10 @@ byte to the saved files. It uses the saved generation timestamp for this
 comparison. It needs no installed replay package, raw traces, GPU, model or
 remote connection, and changes no saved files. Omit `--check` to regenerate
 them with a new generation timestamp.
+
+Python 3.11 can regenerate the report, but not reproduce it byte for byte: the
+last digits of some means and GPU-hour totals differ from those of Python
+3.12, so `--check` reports that the saved files differ.
 
 The versioned `leaderboards/60traces/inputs/` holds scores, trace fingerprints,
 request counts, configurations, engine settings, resident-GPU audit evidence

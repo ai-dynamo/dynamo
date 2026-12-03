@@ -69,16 +69,27 @@ async function pareto(key){
   const steps=[...front].sort((p,q)=>at[p][0]-at[q][0]||at[q][1]-at[p][1]).map(mark);
   const stepped=line.length===(steps.length?2*steps.length+1:0)&&steps.every((m,i)=>same(line[1+2*i][0],num(m,'cx'))&&same(line[1+2*i][1],num(m,'cy'))&&same(line[2+2*i][0],num(m,'cx'))&&(steps[i+1]?same(line[2+2*i][1],num(steps[i+1],'cy')):Math.abs(line[2+2*i][1]-y0)<1))&&(!steps.length||Math.abs(line[0][0]-x0)<1&&same(line[0][1],num(steps[0],'cy')));
   // Every label names its planner beside a square of the planner's color, on the plot, clear of every mark and of
-  // the other labels; one that does not touch its mark is tied to it by a line.
+  // the other labels, within 100 px of its mark. One that does not touch its mark, or that is nearer to another
+  // mark, is tied to its own by a line, and no line passes through another label.
   const boxes=labels.map(l=>{const t=l.getBBox(),k=l.previousElementSibling.getBBox();return {x0:k.x,x1:t.x+t.width,y0:Math.min(t.y,k.y),y1:Math.max(t.y+t.height,k.y+k.height)};});
   const over=(a,b)=>Math.min(a.x1,b.x1)-Math.max(a.x0,b.x0)>1.5&&Math.min(a.y1,b.y1)-Math.max(a.y0,b.y0)>1.5;
   const disc=m=>({x0:num(m,'cx')-num(m,'r'),x1:num(m,'cx')+num(m,'r'),y0:num(m,'cy')-num(m,'r'),y1:num(m,'cy')+num(m,'r')});
+  const reach=(m,b)=>Math.hypot(Math.max(b.x0-num(m,'cx'),0,num(m,'cx')-b.x1),Math.max(b.y0-num(m,'cy'),0,num(m,'cy')-b.y1));
+  const through=(l,b)=>{
+   let from=0,to=1;
+   for(const [step,room] of [[num(l,'x1')-num(l,'x2'),num(l,'x1')-b.x0],[num(l,'x2')-num(l,'x1'),b.x1-num(l,'x1')],[num(l,'y1')-num(l,'y2'),num(l,'y1')-b.y0],[num(l,'y2')-num(l,'y1'),b.y1-num(l,'y1')]]){
+    if(step<0)from=Math.max(from,room/step);else if(step>0)to=Math.min(to,room/step);else if(room<0)return false;
+   }
+   return from<to;
+  };
+  // A mark is the size of a planner's dot, or larger; one drawn inside another is still well larger than a trace dot.
+  const size=frame.width<480?6:7,dotSize=dots.length?num(dots[0],'r'):size/2.4;
   const labelled=labels.length===marks.length&&labels.every((l,i)=>{
    const p=l.dataset.planner,m=mark(p),b=boxes[i],key=l.previousElementSibling,tie=svg.querySelector('line.leader[data-planner="'+p+'"]');
-   const away=Math.hypot(Math.max(b.x0-num(m,'cx'),0,num(m,'cx')-b.x1),Math.max(b.y0-num(m,'cy'),0,num(m,'cy')-b.y1));
+   const away=reach(m,b);
    return l.textContent===name(p)&&!!l.querySelector('.note-mark')===!!report.planner_notes[p]&&key.matches('rect.pareto-swatch')&&key.getAttribute('fill')===color(p)
     &&b.x0>=0&&b.x1<=frame.width&&b.y0>=0&&b.y1<=frame.height&&!marks.some(o=>over(b,disc(o)))&&!boxes.some((o,j)=>j>i&&over(b,o))
-    &&(away<=16||tie&&same(num(tie,'x1'),num(m,'cx'))&&same(num(tie,'y1'),num(m,'cy'))&&num(tie,'x2')>=b.x0-3&&num(tie,'x2')<=b.x1+3&&num(tie,'y2')>=b.y0-3&&num(tie,'y2')<=b.y1+3);
+    &&away<=100&&(tie||!marks.some(o=>reach(o,b)<away-1.5))&&(away<=Math.max(size,num(m,'r'))+9||tie&&same(num(tie,'x1'),num(m,'cx'))&&same(num(tie,'y1'),num(m,'cy'))&&num(tie,'x2')>=b.x0-3&&num(tie,'x2')<=b.x1+3&&num(tie,'y2')>=b.y0-3&&num(tie,'y2')<=b.y1+3);
   });
   const share=v=>v.toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1})+'%',digits=v=>v===0?'0':v.toLocaleString('en-US',{maximumSignificantDigits:4}),count=n=>n+(n===1?' trace':' traces');
   const rows=shown.map(p=>{const m=values[p][0][2].rows[p].metrics;return [p,name(p),share(at[p][0])+(single?digits(m.goodput_rps)+' req/s':''),share(at[p][1])+(single?digits(m.goodput_per_gpu)+' req/s per GPU':''),...(single?[]:[String(values[p].length)]),front.includes(p)?'Yes':'No'];});
@@ -86,11 +97,14 @@ async function pareto(key){
   return {expected:{dots:single?0:shown.reduce((sum,p)=>sum+values[p].length,0),marks:[...shown].sort(),front:[...front].sort(),rows,told:count(traces)+' · '+shown.length+' of '+report.core.length+' planners'},
    actual:{dots:dots.length,marks:marks.map(m=>m.dataset.planner).sort(),front:marks.filter(m=>'front' in m.dataset).map(m=>m.dataset.planner).sort(),rows:table.map(r=>[r.dataset.planner,...[...r.cells].map(c=>c.textContent)]),told:host.querySelector('[data-pareto-count]').textContent},
    drawn:{
-    marks:marks.every(m=>Math.abs(m.dataset.x-at[m.dataset.planner][0])<1e-9&&Math.abs(m.dataset.y-at[m.dataset.planner][1])<1e-9&&(single||Number(m.dataset.n)===values[m.dataset.planner].length)&&sits(m)&&num(m,'r')>=1.5),
+    marks:marks.every(m=>Math.abs(m.dataset.x-at[m.dataset.planner][0])<1e-9&&Math.abs(m.dataset.y-at[m.dataset.planner][1])<1e-9&&(single||Number(m.dataset.n)===values[m.dataset.planner].length)&&sits(m)&&num(m,'r')>=1.5*dotSize&&getComputedStyle(m).stroke!=='none'&&parseFloat(getComputedStyle(m).strokeWidth)>=1),
+    // Every mark has a part that no later mark covers: of marks at one place the one on top is drawn smaller.
+    seen:marks.every((m,i)=>Array.from({length:24},(_,k)=>k*Math.PI/12).some(a=>marks.slice(i+1).every(o=>Math.hypot(num(m,'cx')+(num(m,'r')-1.2)*Math.cos(a)-num(o,'cx'),num(m,'cy')+(num(m,'r')-1.2)*Math.sin(a)-num(o,'cy'))>=num(o,'r')+1))),
     dots:dots.every(d=>{const v=values[d.dataset.planner].find(v=>v[2].case_id===d.dataset.paretoCase);return v&&Math.abs(d.dataset.x-v[0])<1e-9&&Math.abs(d.dataset.y-v[1])<1e-9&&sits(d);}),
     colors:new Set(report.core.map(color)).size===report.core.length&&[...dots,...marks].every(e=>e.getAttribute('fill')===color(e.dataset.planner))&&[...host.querySelectorAll('[data-pareto-planner]')].every(b=>b.querySelector('.pareto-key').style.getPropertyValue('--c')===color(b.dataset.paretoPlanner))&&table.every(r=>r.querySelector('.pareto-key').style.getPropertyValue('--c')===color(r.dataset.planner)),
     front:stepped&&svg.querySelectorAll('.pareto-ring').length===front.length&&[...svg.querySelectorAll('.pareto-ring')].every(ring=>front.some(p=>same(num(ring,'cx'),num(mark(p),'cx'))&&same(num(ring,'cy'),num(mark(p),'cy'))))&&table.every(r=>r.classList.contains('top')===front.includes(r.dataset.planner)),
     labels:labelled,
+    leaders:[...svg.querySelectorAll('line.leader')].every(l=>labels.every((o,j)=>o.dataset.planner===l.dataset.planner||!through(l,boxes[j]))),
     axes:[...host.querySelectorAll('.pareto-axis')].map(e=>e.textContent).join('|')==='↑ Goodput per GPU, % of the best planner on the trace|Goodput, % of the trace’s requests served within SLO →',
     foot:(!traces?foot.startsWith('No planner has goodput per GPU above zero'):!shown.length?foot.startsWith('No planner is selected.'):foot.includes('Pareto front')&&foot.includes(single?'Each dot is one planner on '+picked:'mean over the '+count(traces)+' shown'))&&foot.includes('Left out: '+count(left)+' that not every planner completed.')===left>0,
     shape:frame.width===svg.parentNode.clientWidth&&frame.width<=1200&&frame.height>=300&&frame.width/frame.height<=1.61},
@@ -111,7 +125,8 @@ async function dotTip(){
  const told=await evaluate(`(()=>{
   const dot=document.querySelector('.pareto-dot'),p=dot.dataset.planner,c=allCases.find(c=>c.case_id===dot.dataset.paretoCase),m=c.rows[p].metrics,tip=dot.closest('.pareto-plot').querySelector('.trace-tip');
   const best=Math.max(...report.core.map(p=>c.rows[p].metrics.goodput_per_gpu)),share=v=>v.toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1}),digits=v=>v===0?'0':v.toLocaleString('en-US',{maximumSignificantDigits:4});
-  dot.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+  const box=dot.getBoundingClientRect();
+  dot.dispatchEvent(new PointerEvent('pointerover',{bubbles:true,clientX:box.left+box.width/2,clientY:box.top+box.height/2}));
   const actual=[...tip.children].slice(0,5).map(e=>e.textContent),shown=!tip.hidden;
   dot.dispatchEvent(new PointerEvent('pointerout',{bubbles:true}));
   dot.dispatchEvent(new MouseEvent('click',{bubbles:true}));
@@ -119,6 +134,35 @@ async function dotTip(){
  })()`);
  assert.deepEqual(told.actual,told.expected);
  assert(told.shown&&told.closed&&!told.dialog,'trace dot '+JSON.stringify(told));
+}
+// A trace dot answers for the pointer at its own center, although the wider area of a neighbor reaches there too.
+// Every dot that no planner mark covers is tried with an event at its center, sent to the element that is hit
+// there; then the pointer itself is moved to the center of a dot where a neighbor that does not touch it is hit.
+async function dotAim(key){
+ const aimed=await evaluate(`(()=>{
+  const plot=document.querySelector('[data-pareto="${key}"] .pareto-plot'),tip=plot.querySelector('.trace-tip'),dots=[...plot.querySelectorAll('.pareto-dot')];
+  plot.scrollIntoView({block:'center'});
+  const at=d=>{const b=d.getBoundingClientRect();return [b.left+b.width/2,b.top+b.height/2];},gap=(a,b)=>Math.hypot(at(a)[0]-at(b)[0],at(a)[1]-at(b)[1]);
+  const wrong=[];
+  let tried=0,taken=0,far=null;
+  for(const d of dots){
+   const [x,y]=at(d),hit=document.elementFromPoint(x,y);
+   if(!hit||!hit.matches('.pareto-dot'))continue;
+   tried++;
+   hit.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,clientX:x,clientY:y}));
+   const told=plot.querySelector('.pareto-dot.on');
+   // The dot told is the one at the pointer, or one drawn at the same place, and the tooltip is its own.
+   if(!told||gap(told,d)>.05||tip.hidden||!tip.textContent.startsWith(report.planners[told.dataset.planner])||!tip.textContent.includes(told.dataset.paretoCase+' · '))wrong.push(d.dataset.planner+' '+d.dataset.paretoCase);
+   if(hit!==d&&gap(hit,d)>d.getBoundingClientRect().width){taken++;far=far||{x,y,planner:d.dataset.planner,trace:d.dataset.paretoCase};}
+   hit.dispatchEvent(new PointerEvent('pointerout',{bubbles:true}));
+  }
+  return {dots:dots.length,tried,taken,wrong,far,closed:tip.hidden&&!plot.querySelector('.on')};
+ })()`);
+ assert(aimed.dots===180&&aimed.tried>=120&&aimed.taken>=1&&!aimed.wrong.length&&aimed.closed,key+' dot under the pointer '+JSON.stringify(aimed));
+ await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:aimed.far.x,y:aimed.far.y});
+ assert.deepEqual(await evaluate(`(()=>{const d=document.querySelector('[data-pareto="${key}"] .pareto-dot.on'),tip=document.querySelector('[data-pareto="${key}"] .trace-tip');return d&&[d.dataset.planner,d.dataset.paretoCase,!tip.hidden&&tip.textContent.includes(d.dataset.paretoCase+' · ')];})()`),[aimed.far.planner,aimed.far.trace,true],key+' pointer on a dot');
+ await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:0,y:0});
+ assert(await evaluate(`!document.querySelector('.pareto-dot.on')&&[...document.querySelectorAll('.pareto-plot .trace-tip')].every(t=>t.hidden)`),key+' pointer off the dot');
 }
 const frames=()=>evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);
 async function resize(width,height=900){
@@ -128,6 +172,8 @@ async function resize(width,height=900){
 // The tabs in the order of the navigation, which marks the one shown.
 const tabs={'index.html':'Overview','aggregated.html':'Aggregated','disaggregated.html':'Disaggregated','latency.html':'Latency & SLO','datasets.html':'Datasets','traces.html':'Traces'};
 await call('Runtime.enable');await call('Page.enable');
+// No scrollbar takes width from the page: the content is as wide as the window in every Chrome.
+await call('Emulation.setScrollbarsHidden',{hidden:true});
 // Focus events reach the page although its window is not the one in front.
 await call('Emulation.setFocusEmulationEnabled',{enabled:true});
 try{
@@ -159,7 +205,10 @@ try{
    // Both charts side by side from a laptop window up, each with its table below it, at every width.
    for(const width of [390,1024,1280,2560]){
     await resize(width);
-    for(const key of ['agg','disagg'])assert.equal((await pareto(key)).actual.dots,180,key+' chart on the Overview at '+width);
+    for(const key of ['agg','disagg']){
+     assert.equal((await pareto(key)).actual.dots,180,key+' chart on the Overview at '+width);
+     if(width===390||width===1280)await dotAim(key);
+    }
     await paretoLayout(false);
     assert.equal(await evaluate(`(()=>{const [a,b]=[...document.querySelectorAll('[data-pareto]')].map(e=>e.getBoundingClientRect());return a.top===b.top&&a.right<b.left;})()`),width>950,'Overview charts at '+width);
    }
@@ -183,7 +232,7 @@ try{
    // One trace: its six planners are the marks, each with a label that covers no mark and no other label, on a
    // phone and on a laptop. A view that has the trace keeps it; one that does not shows all of its own.
    const pick=id=>evaluate(`(()=>{const s=document.getElementById('pareto-trace');s.value='${id}';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
-   const ids=await evaluate(`activePage.cases.map(c=>c.case_id)`);
+   const ids=await evaluate(`activePage.cases.map(c=>c.case_id)`),report_core=await evaluate(`report.core`);
    for(const width of [390,1280]){
     await resize(width);
     for(const id of ids){
@@ -210,7 +259,7 @@ try{
    await evaluate(`document.querySelectorAll('[data-pareto-planner]').forEach(b=>b.click())`);
    assert.equal((await pareto(key)).actual.dots,180);
    assert.deepEqual(await evaluate(`(()=>{const m=document.querySelector('.pareto-mark[data-planner="${leader}"]'),tip=document.querySelector('.pareto-plot .trace-tip'),before=tip.hidden,share=v=>(+v).toFixed(1);m.focus();const shown=!tip.hidden&&tip.textContent.includes(report.planners['${leader}'])&&tip.textContent.includes('Mean over 30 traces')&&tip.textContent.includes('Goodput'+share(m.dataset.x)+'% of requests')&&tip.textContent.includes('Goodput per GPU'+share(m.dataset.y)+'% of best')&&tip.textContent.includes('On the Pareto front')&&m.getAttribute('aria-label').endsWith(report.planner_notes['${leader}']||'on the front');m.blur();return [before,shown,tip.hidden];})()`),[true,true,true],key+' tooltip');
-   await dotTip();
+   await dotTip();await dotAim(key);
    // A redraw keeps the keyboard on its mark. Only a new width redraws: a new height leaves the chart as it is.
    // A printed page gets the chart at the width of a page.
    assert.deepEqual(await evaluate(`(()=>{document.querySelector('.pareto-mark[data-planner="${leader}"]').focus();document.querySelector('.pareto-plot svg').dataset.kept='';return document.querySelector('.pareto-plot svg').viewBox.baseVal.width;})()`),await evaluate(`document.querySelector('.pareto-plot').clientWidth`));
@@ -236,6 +285,20 @@ try{
    await evaluate(`(()=>{activePage.cases[0].rows.mpc.status='completed';Object.values(activePage.views).forEach((v,i)=>{v.core.shared_cases=window.kept[i];});})()`);
    await pick('');
    assert.equal((await pareto(key)).actual.dots,180);
+   // The front counts a tie: of two planners level on one axis, only the one ahead on the other axis is on it.
+   // The saved results have no such pair, so one trace is given one, with the other planners hidden.
+   const only=shown=>evaluate(`document.querySelectorAll('[data-pareto-planner]').forEach(b=>{if((b.getAttribute('aria-pressed')==='true')!==${JSON.stringify(shown)}.includes(b.dataset.paretoPlanner))b.click();})`);
+   await only(['mpc','planner']);
+   for(const behind of ['good_rate','goodput_per_gpu']){
+    await evaluate(`(()=>{const rows=activePage.cases[0].rows,best=Math.max(...report.core.map(p=>rows[p].metrics.goodput_per_gpu)),level={good_rate:.8,goodput_per_gpu:best};window.kept=['mpc','planner'].map(p=>({...rows[p].metrics}));Object.assign(rows.mpc.metrics,level);Object.assign(rows.planner.metrics,level,{${behind}:level.${behind}/2});})()`);
+    await pick(ids[0]);
+    const tied=await pareto(key);
+    assert.deepEqual([tied.actual.marks,tied.actual.front,await evaluate(`[...document.querySelectorAll('.pareto-mark')].map(m=>[m.dataset.planner,Math.round(m.dataset.x),Math.round(m.dataset.y),'front' in m.dataset])`),await evaluate(`document.querySelectorAll('.pareto-ring').length`)],[['mpc','planner'],['mpc'],[['mpc',80,100,true],['planner',...(behind==='good_rate'?[40,100]:[80,50]),false]],1],key+' tie on one axis, behind in '+behind);
+    await evaluate(`['mpc','planner'].forEach((p,i)=>Object.assign(activePage.cases[0].rows[p].metrics,window.kept[i]))`);
+   }
+   await only(report_core);
+   await pick('');
+   assert.equal((await pareto(key)).actual.dots,180);
    await evaluate(`document.querySelector('[data-regime="all"]').click();showCase(activePage.cases[0].case_id)`);
    assert(await evaluate(`document.getElementById('case-dialog').open&&document.querySelectorAll('.detail-table tbody tr').length===6`));
    assert(await evaluate(`document.querySelector('#case-content a[href="traces.html#'+activePage.cases[0].case_id+'"]')!==null`));
@@ -259,7 +322,6 @@ try{
    assert.deepEqual(await evaluate(`[new Set(allCases.map(c=>c.dataset)).size,allCases.length,Object.keys(arrivals).length,Object.keys(report.engines.rows).length,document.querySelectorAll('[data-trace] .load-line').length]`),[11,60,60,60,60]);
    const cards=await evaluate(`(()=>{
     const count=v=>v.toLocaleString('en-US'),digits=v=>v.toLocaleString('en-US',{maximumSignificantDigits:4}),rate=v=>digits(v)+' req/s';
-    const fixed=(v,d)=>v.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}),level=v=>v>=1e6?fixed(v/1e6,2)+'M':v>=1e4?fixed(v/1e3,1)+'k':fixed(v,v>=100?0:v>=10?1:2);
     // A length in two units at most, rounded to the smaller one; the moment an axis label such as "6 h" names.
     const units=[['d',86400],['h',3600],['min',60],['s',1]];
     const length=s=>{const fine=units[Math.min(3,units.findIndex(u=>s>=u[1])+1)][1];let left=Math.round(s/fine)*fine;return units.map(([unit,size])=>{const n=Math.floor(left/size);left-=n*size;return n?n+' '+unit:'';}).filter(Boolean).join(' ');};
@@ -277,12 +339,13 @@ try{
      const card=document.querySelector('[data-trace="'+c.case_id+'"]'),s=report.experiment_setup.rows[c.case_id],e=report.engines.rows[c.case_id],saved=arrivals[c.case_id],width=saved.bucket_s;
      const texts=name=>[...card.querySelectorAll(name)].map(x=>x.textContent).join('|'),near=(a,b)=>Math.abs(a-b)<.051,close=(a,b)=>Math.abs(a-b)<1e-3,place=(x,side)=>parseFloat(x.style[side]);
      // The load: every bucket at its middle and its rate, in a chart as high as the highest bucket. The peak is
-     // the highest full bucket: the dot, the labelled levels and the stated rate are its own.
+     // the highest full bucket: the dot, the labelled levels and the stated rate are its own, and the peak is
+     // written on the axis as it is in the stated rate.
      const spans=saved.counts.map((v,i)=>Math.min(width,c.duration_s-i*width)),rates=saved.counts.map((v,i)=>v/spans[i]),top=Math.max(...rates),peak=Math.max(...rates.filter((v,i)=>spans[i]===width)),at=rates.indexOf(peak),Y=v=>100-v/top*100;
      const drawn=card.querySelector('.load-line').getAttribute('d').slice(1).split('L').map(p=>p.split(' ').map(Number)),lines=[...card.querySelectorAll('.load-plot svg line')],flat=lines.filter(l=>l.getAttribute('x1')==='0'),ticks=[...card.querySelectorAll('.load-x span')],levels=[...card.querySelectorAll('.load-y')],dot=card.querySelector('.load-peak');
      const load=saved.counts.reduce((a,b)=>a+b,0)===c.requests&&drawn.length===rates.length&&drawn.every(([x,y],i)=>near(x,(i*width+spans[i]/2)/c.duration_s*1000)&&near(y,Y(rates[i])))
       &&close(place(dot,'left'),(at+.5)*width/c.duration_s*100)&&close(place(dot,'top'),Y(peak))
-      &&levels.map(l=>l.textContent).join('|')===[level(peak),level(peak/2),'0'].join('|')&&flat.length===3&&[peak,peak/2,0].every((v,i)=>close(place(levels[i],'top'),Y(v))&&near(Number(flat[i].getAttribute('y1')),Y(v)))
+      &&levels.map(l=>l.textContent).join('|')===[digits(peak),digits(peak/2),'0'].join('|')&&flat.length===3&&[peak,peak/2,0].every((v,i)=>close(place(levels[i],'top'),Y(v))&&near(Number(flat[i].getAttribute('y1')),Y(v)))
       &&ticks.length>=2&&moment(ticks[0].textContent)===0&&lines.length===3+ticks.length&&ticks.every((t,i)=>close(place(t,'left'),moment(t.textContent)/c.duration_s*100)&&near(Number(lines[3+i].getAttribute('x1')),place(t,'left')*10))
       &&texts('[data-load]>div')===['Requests'+count(c.requests),'Length'+length(c.duration_s),'Mean rate'+rate(c.requests/c.duration_s),'Peak rate · highest full '+count(width)+' s bucket'+rate(peak)].join('|');
      const sla=texts('[data-sla]')==='TTFT ≤ '+count(c.ttft_ms)+' ms · Request-mean ITL ≤ '+count(c.itl_ms)+' ms';
@@ -303,6 +366,7 @@ try{
    // and a length that rounds up to its larger unit.
    const text=name=>evaluate(`[...document.querySelectorAll('${name}')].map(e=>e.textContent)`);
    assert.deepEqual(await text('[data-trace="D-HT-L04"] [data-load]>div'),['Requests45,191','Length17 min 2 s','Mean rate44.22 req/s','Peak rate · highest full 5 s bucket57.6 req/s']);
+   assert.deepEqual(await evaluate(`['A-HT-S01','D-HT-S03','D-LC-L05'].map(id=>[...document.querySelectorAll('[data-trace="'+id+'"] .load-y')].map(e=>e.textContent).concat(document.querySelector('[data-trace="'+id+'"] [data-load]>div:last-child').lastChild.textContent))`),[['11.94','5.97','0','11.94 req/s'],['62.37','31.18','0','62.37 req/s'],['15.99','7.997','0','15.99 req/s']]);
    assert.deepEqual(await text('[data-trace="D-LC-L05"] [data-pool],[data-trace="D-LC-L05"] [data-gpus]>div'),['Prefill: GPUs per worker 4 · TP 4 · Attention DP 1 · MoE TP / EP 4 / 1','Decode: GPUs per worker 8 · TP 8 · Attention DP 1 · MoE TP / EP 8 / 1','Static: 12 prefill workers × 4 GPUs + 4 decode workers × 8 GPUs = 80 GPUs','Ceiling: 104 GPUs = 80 + 3 × 8 · Minimum: 12 GPUs','Prefill: 1–24 workers (4–96 GPUs) · Decode: 1–12 workers (8–96 GPUs)']);
    assert.deepEqual(await text('[data-trace="A-HT-S01"] [data-pool]'),['Shared pool: GPUs per worker 8 · TP 1 · Attention DP 8 · MoE TP / EP 1 / 8']);
    assert.deepEqual(await evaluate(`allCases.filter(c=>c.duration_s>7190&&c.duration_s<7200).map(c=>document.querySelector('[data-trace="'+c.case_id+'"] [data-load]>div:nth-child(2)').textContent).filter((t,i,all)=>all.indexOf(t)===i)`),['Length2 h']);
@@ -330,10 +394,11 @@ try{
    for(let i=0;i<100&&!await evaluate(`location.pathname.endsWith('/datasets.html')&&document.readyState==='complete'&&typeof report!=='undefined'&&!!document.getElementById('dataset-count')`).catch(()=>false);i++)await new Promise(resolve=>setTimeout(resolve,50));
    assert.deepEqual([await evaluate(`[document.getElementById('dataset-search').value,document.querySelector('button[data-regime][aria-pressed="true"]').dataset.regime,document.querySelector('button[data-topology][aria-pressed="true"]').dataset.topology]`),await visible()],[['Mooncake','LC','all'],kept],'Datasets filters after Back');
    assert.deepEqual(await filtered('all','all'),[11,60]);
-   // The traces of a dataset stand side by side where the window has room, and every chart fills its card.
-   for(const [width,least,most] of [[360,1,1],[390,1,1],[650,1,1],[1280,2,3],[2560,3,8]]){
+   // The traces of a dataset stand side by side where the window has room, and every chart fills its card. A
+   // setting and a latency target stay on one line, number and unit together.
+   for(const [width,least,most,chart] of [[320,1,1,180],[360,1,1,220],[390,1,1,220],[650,1,1,220],[1280,2,3,220],[2560,3,8,220]]){
     await resize(width);
-    const layout=await evaluate(`(()=>{const cards=[...document.querySelector('[data-dataset]').querySelectorAll('[data-trace]')].map(c=>c.getBoundingClientRect());return {page:document.documentElement.scrollWidth,whole:[...document.querySelectorAll('[data-fact]:not([data-fact="args"])')].every(fact=>new Set([...fact.getClientRects()].map(line=>line.top)).size===1),row:cards.filter(b=>b.top===cards[0].top).length,inside:cards.every(b=>b.left>=0&&b.right<=${width}),charts:[...document.querySelectorAll('.load-plot')].every(p=>{const b=p.getBoundingClientRect(),g=p.querySelector('svg').getBoundingClientRect();return b.width>=220&&Math.abs(g.width-b.width)<1&&Math.round(g.height)===112&&[...p.parentNode.querySelectorAll('.load-y,.load-x span,.load-peak')].every(t=>{const r=t.getBoundingClientRect(),card=p.closest('[data-trace]').getBoundingClientRect();return r.left>=card.left&&r.right<=card.right;});})};})()`);
+    const layout=await evaluate(`(()=>{const cards=[...document.querySelector('[data-dataset]').querySelectorAll('[data-trace]')].map(c=>c.getBoundingClientRect());return {page:document.documentElement.scrollWidth,whole:[...document.querySelectorAll('[data-fact]:not([data-fact="args"]),[data-sla] strong')].every(fact=>new Set([...fact.getClientRects()].map(line=>line.top)).size===1),row:cards.filter(b=>b.top===cards[0].top).length,inside:cards.every(b=>b.left>=0&&b.right<=${width}),charts:[...document.querySelectorAll('.load-plot')].every(p=>{const b=p.getBoundingClientRect(),g=p.querySelector('svg').getBoundingClientRect();return b.width>=${chart}&&Math.abs(g.width-b.width)<1&&Math.round(g.height)===112&&[...p.parentNode.querySelectorAll('.load-y,.load-x span,.load-peak')].every(t=>{const r=t.getBoundingClientRect(),card=p.closest('[data-trace]').getBoundingClientRect();return r.left>=card.left&&r.right<=card.right;});})};})()`);
     assert(layout.page<=width&&layout.whole&&layout.row>=least&&layout.row<=most&&layout.inside&&layout.charts,`Datasets layout at ${width} px: ${JSON.stringify(layout)}`);
    }
    await call('Emulation.clearDeviceMetricsOverride');

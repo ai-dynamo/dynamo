@@ -143,7 +143,9 @@ topology over all 30 traces, without the trace selector.
 4. **Horizontal axis.** Goodput as the share of the trace's requests that were
    served within both objectives, which is the good rate.
 5. **Planner mean.** A small dot is one planner on one trace. A large, named
-   dot is a planner's mean over the traces shown. Up and right is better.
+   dot is a planner's mean over the traces shown. Up and right is better. Of two
+   means closer than a dot, the one on top is drawn smaller, as the Cognitive
+   Agent's is on cloudAI-MPC's here.
 6. **Pareto front.** The line runs through the ringed means: no other planner
    shown is at least as good on both axes and better on one. A mean below and
    to the left of the line is matched or beaten on both axes by one on it.
@@ -257,12 +259,14 @@ GPUs and is second. KEDA and Reactive stay at 8 GPUs and are red.
 6. **Hover** for every planner's value in that time bucket.
 
 The charts share one time axis: arriving requests, requests in queue, TTFT, ITL,
-KV cache utilization, prefix cache reuse, ready workers (prefill and decode
-separately on disaggregated serving) and provisioned GPUs. Each point is a mean
-over a time bucket, and a trace has at most 600 points: 5 seconds to 20 minutes
-each, by trace length. The six hours shown explain the table above: Dynamo holds
-3 workers, the Cognitive Agent moves between about 2 and 4, and KEDA and
-Reactive stay at 1 while their ITL runs far above the 50 ms objective.
+KV cache utilization, ready workers (prefill and decode separately on
+disaggregated serving) and provisioned GPUs. A chart of prefix cache reuse
+appears only for a run that recorded it; no run of the current results did.
+Each point is a mean over a time bucket, and a trace has at most 600 points:
+5 seconds to 20 minutes each, by trace length. The six hours shown explain the
+table above: Dynamo holds 3 workers, the Cognitive Agent moves between about 2
+and 4, and KEDA and Reactive stay at 1 while their ITL runs far above the 50 ms
+objective.
 
 ## Current standings
 
@@ -311,7 +315,7 @@ The same data without a browser:
 | [leaderboard-summary.csv](leaderboards/60traces/leaderboard-summary.csv) | Rankings per topology, for all traces and for HT and LC separately |
 | [aggregated-runs.csv](leaderboards/60traces/aggregated-runs.csv), [disaggregated-runs.csv](leaderboards/60traces/disaggregated-runs.csv) | Every run of a topology |
 | [static-latency-runs.csv](leaderboards/60traces/static-latency-runs.csv) | Static's latency measurements |
-| [leaderboards.json](leaderboards/60traces/leaderboards.json) | The scoring evidence behind every table |
+| [leaderboards.json](leaderboards/60traces/leaderboards.json) | The scoring evidence behind every table, and the engine settings of the Datasets tab under `engines` |
 | [validation.json](leaderboards/60traces/validation.json) | The validation record of the saved results |
 
 ## Open the leaderboard
@@ -326,7 +330,7 @@ six pages are in one folder.
 
 ## Rebuild and verify the leaderboard
 
-Python 3.11 or 3.12 is sufficient; replay and GPU inference are unnecessary.
+Python 3.11 or 3.12 rebuilds the pages; replay and GPU inference are unnecessary.
 The versioned `leaderboards/60traces/inputs/` contains the complete current
 scores, GPU audits, configurations, engine settings, reduced diagnostic
 evidence and time series.
@@ -335,11 +339,16 @@ evidence and time series.
 python leaderboards/60traces/build_leaderboards.py
 ```
 
-To verify the saved HTML, CSV and JSON byte for byte without modifying them:
+To verify the saved HTML, CSV and JSON byte for byte without modifying them,
+with Python 3.12:
 
 ```bash
 python leaderboards/60traces/build_leaderboards.py --check
 ```
+
+Python 3.11 rebuilds the same report with differences in the last digits of
+some means and GPU-hour totals, so its `--check` reports that the saved files
+differ.
 
 See [reproducibility](docs/reproducibility.md) for the input and runtime pins,
 and for how closely a replay reproduces the saved results.
@@ -353,6 +362,24 @@ After publishing new results, refresh the tables under
 ```bash
 CHROME_ENDPOINT=http://127.0.0.1:9222 node leaderboards/60traces/capture_figures.mjs
 ```
+
+Start Chrome for it with the flags given in the last section of the
+[report details](leaderboards/60traces/README.md#inputs-and-validation):
+software GL, and no `--disable-gpu`.
+
+Then update the sentences of this page that state results:
+
+- under [Aggregated and Disaggregated](#aggregated-and-disaggregated), item 5
+  of the first figure (Static's place and GPU hours);
+- the last paragraph of
+  [Goodput per GPU against goodput](#goodput-per-gpu-against-goodput): the
+  planners on each front and their percentages, and in item 5 the two means
+  drawn one on top of the other;
+- under [Latency & SLO](#latency--slo), item 3 of the figure (the `1.45×`
+  example);
+- under [Traces](#traces), the paragraph after the first figure (the good
+  rates, GPUs and places on `A-HT-S03`) and the last sentence of the section
+  (the workers each planner holds in the six hours shown).
 
 ## Resources
 

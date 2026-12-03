@@ -19,10 +19,11 @@ Run `python build_leaderboards.py` to regenerate the six standalone pages:
 `datasets.html` and `traces.html`. They work offline. Every page is as wide as
 its window.
 
-`datasets.html` is written when `inputs/engines.json` is present. Without it
-the other pages are complete and none links a Datasets tab. A build removes
-from its output the pages it does not write: `datasets.html` without that
-input, and the files of earlier report versions (`slo-rankings.html`,
+`datasets.html` is written when `inputs/engines.json` and the arrival series
+of the Traces tab are present. Without them the other pages are complete and
+none links a Datasets tab. A build removes from its output the pages it does
+not write: `datasets.html` without those
+inputs, and the files of earlier report versions (`slo-rankings.html`,
 `knowline-vs-jev.html`, `knowline-vs-jev.csv`). `--check` fails while one of
 them is there.
 
@@ -43,7 +44,9 @@ nothing else.
 - **Large dots:** each planner's mean of both values over the traces shown.
   Only the traces that every planner completed are shown, as in the ranks. A
   trace on which no planner has a goodput per GPU above zero is left out, and
-  the panel says how many traces it left out.
+  the panel says how many traces it left out. Of two large dots closer than a
+  dot, the one on top is drawn smaller, still well larger than a small dot,
+  and the one below is enlarged where needed so that it shows around it.
 - **One trace:** the large dots are the planners that completed it, with no
   means and no small dots. A regime view that has the picked trace keeps it;
   one that does not shows all of its own traces.
@@ -57,7 +60,10 @@ A table gives the large dots in numbers and marks those on the front; for one
 trace it adds goodput in req/s and goodput per GPU. On a topology tab it is
 beside the chart from a window about 1,160 px wide; in a narrower window and on
 the Overview it is below the chart. Pointing at a dot, or moving the keyboard
-focus to a large one, shows its values; a click on a dot does nothing. The
+focus to a large one, shows its values; a click on a dot opens nothing. Where
+small dots are close, the one whose center is nearest to the pointer answers.
+Each large dot has a label beside it; a label more than 6 px from its dot, or
+nearer to another large dot, is tied to its own by a line. The
 chart is drawn at the width of its place on the page and again when that width
 changes; a printed page gets it 660 px wide.
 
@@ -73,8 +79,8 @@ tab draws: requests per second in each time bucket. The mean rate is all
 requests over the length of the trace. The peak rate is the highest full
 bucket. The last bucket of a trace can be shorter than the others; it is drawn
 and not counted, which matters for the four Mooncake Synthetic traces
-(`*-L04`), whose last bucket is their highest. A length is given in two units at most and
-rounded to the smaller one, so the three Qwen-Bailian datasets, a few seconds
+(`*-L04`), whose last bucket is their highest. A length is given in two units
+at most and rounded to the smaller one, so the three Qwen-Bailian datasets, a few seconds
 short of two hours, show 2 h.
 
 The guide at the top explains the trace IDs and the load chart and states the
@@ -112,7 +118,8 @@ covers the 60 traces exactly, and for every trace:
   the saved Static replay of `static-latency.json` ran with.
 
 `validation.json` records the number of traces bound this way and the
-fingerprint of the file. Only `datasets.html` embeds the engine settings.
+fingerprint of the file. Of the pages, only `datasets.html` embeds the engine
+settings; `leaderboards.json` carries them under `engines`.
 
 ## Traces tab
 
@@ -142,7 +149,9 @@ python extract_timelines.py arrivals --traces ../../data/60traces/reproduction/g
 
 `inputs/timelines.json` holds, per run, the bucketed queue length, TTFT, ITL,
 KV cache utilization, prefix cache reuse, ready workers and provisioned GPUs
-from the telemetry that run saved. A run without an entry has no curve: the page
+from the telemetry that run saved. Prefix cache reuse is empty in every run
+of the current results, so the page draws no chart of it. A run without an
+entry has no curve: the page
 names the planners it has no series for, and draws Static's fixed fleet as
 constants. A series is accepted only for the selected result: its source must
 be the result file with the selected SHA-256, or the telemetry file with the
@@ -288,14 +297,23 @@ tabs in Chrome and writes `browser-validation.json`. It covers:
   again from the saved metrics and measures what is drawn against them: for
   each regime view, for each of the 30 traces of a topology at 390 and
   1,280 px, with planners hidden, and at 390, 1,024, 1,280 and 2,560 px, where
-  it also checks whether the table is beside or below the chart;
-- Latency & SLO: the latency colors and the diagnosis dialogs;
+  it also checks whether the table is beside or below the chart. In each of
+  these states every large dot has a white outline, a part that no other
+  covers and at least 1.5 times the radius of a small dot; no label lies on a
+  large dot or on another label or more than 100 px from its own dot; and no line from a
+  label passes through another label. It also checks that the small dot
+  nearest to the pointer answers, and that a planner level with another on
+  one axis and behind it on the other is off the front;
+- Latency & SLO: that both matrices are there with 360 cells in all, and
+  that a Diagnose button opens its dialog;
 - Datasets: every trace card against the report (load, targets, engines and
-  GPUs), the filters, and their return from the Traces tab;
+  GPUs), the filters, their return from the Traces tab, and that a setting or
+  a latency target stays on one line from 320 px up;
 - Traces: the per-trace tables and charts with their zoom and move controls
   (wheel, drag, touch, keys and buttons).
 
-A run takes about 13 seconds.
+A run takes about 15 seconds. Both scripts hide the scrollbars through
+DevTools, so the content is as wide as the window in any Chrome.
 
 `CHROME_ENDPOINT=http://127.0.0.1:9222 node capture_figures.mjs` captures the
 figures of the Planner Gym README from the saved pages, into

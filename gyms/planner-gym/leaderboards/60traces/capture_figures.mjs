@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Capture the figures of the Planner Gym README from the saved pages, through Chrome DevTools.
 //
+//   google-chrome --headless=new --remote-debugging-port=9222 --use-angle=swiftshader --enable-unsafe-swiftshader &
 //   CHROME_ENDPOINT=http://127.0.0.1:9222 node capture_figures.mjs
+//
+// Start Chrome with software GL as above and without --disable-gpu: otherwise the backdrop of the
+// dialog in diagnosis.png is not blurred, and the script does not notice.
 //
 // Each figure is one region of one page. Numbered marks are drawn on the page before the capture;
 // the README explains every number. Run it again after publishing results, so the figures show
@@ -107,6 +111,8 @@ const settle=()=>evaluate(`new Promise(resolve=>requestAnimationFrame(()=>reques
 // layout, so text stays sharp at the width of a README.
 const view=height=>call('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:2,mobile:false});
 await call('Runtime.enable');await call('Page.enable');
+// No scrollbar takes width from the page: every figure is laid out 1,280 px wide.
+await call('Emulation.setScrollbarsHidden',{hidden:true});
 await mkdir(out,{recursive:true});
 try{
  for(const figure of figures){
