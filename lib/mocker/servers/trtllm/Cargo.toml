@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 dynamo-mocker = { workspace = true }
-dynamo-trtllm = { workspace = true }
+dynamo-openengine = { workspace = true }
 
 anyhow = { workspace = true }
 async-stream = { workspace = true }
@@ -36,4 +36,5 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
+dynamo-trtllm = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }

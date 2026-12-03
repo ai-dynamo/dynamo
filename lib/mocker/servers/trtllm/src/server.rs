@@ -12,7 +12,7 @@ use dashmap::DashMap;
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig, WorkerType};
 use dynamo_mocker::live::{LiveEngine, LiveEngineConfig, LiveRequest, RequestOutputBuffering};
 use dynamo_mocker::scheduler::MockerMetrics;
-use dynamo_trtllm::proto as pb;
+use dynamo_openengine as pb;
 use futures::Stream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status};

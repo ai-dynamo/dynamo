@@ -2787,6 +2787,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-openengine"
+version = "1.8.0"
+dependencies = [
+ "prost 0.13.5",
+ "prost-types 0.13.5",
+ "tonic 0.13.1",
+ "tonic-build 0.13.1",
+]
+
+[[package]]
 name = "dynamo-parsers"
 version = "11.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3484,12 +3494,12 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-model-card",
+ "dynamo-openengine",
  "dynamo-runtime",
  "dynamo-sidecar-common",
  "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
- "prost 0.13.5",
  "prost-types 0.13.5",
  "serde",
  "serde_json",
@@ -3497,7 +3507,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tonic 0.13.1",
- "tonic-build 0.13.1",
  "tonic-health 0.13.1",
  "tracing",
 ]

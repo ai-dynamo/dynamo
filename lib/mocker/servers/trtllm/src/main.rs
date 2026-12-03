@@ -8,8 +8,8 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use dynamo_mocker::common::protocols::EngineType;
 use dynamo_mocker::common::protocols::MockerConfig;
-use dynamo_trtllm::proto::control_server::ControlServer;
-use dynamo_trtllm::proto::inference_server::InferenceServer;
+use dynamo_openengine::control_server::ControlServer;
+use dynamo_openengine::inference_server::InferenceServer;
 use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
 use serde_json::{Map, Value};
 

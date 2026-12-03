@@ -3259,9 +3259,10 @@ dependencies = [
  "async-stream",
  "async-trait",
  "dynamo-backend-common",
+ "dynamo-openengine",
+ "dynamo-preprocessor",
  "dynamo-runtime",
  "dynamo-sidecar-common",
- "dynamo-trtllm",
  "futures",
  "prost-types 0.13.5",
  "serde_json",
@@ -3480,6 +3481,16 @@ dependencies = [
  "serde_json",
  "turbojpeg",
  "xxhash-rust",
+]
+
+[[package]]
+name = "dynamo-openengine"
+version = "1.8.0"
+dependencies = [
+ "prost 0.13.5",
+ "prost-types 0.13.5",
+ "tonic 0.13.1",
+ "tonic-build 0.13.1",
 ]
 
 [[package]]
@@ -4309,6 +4320,7 @@ dependencies = [
  "dynamo-kv-events",
  "dynamo-kv-hashing",
  "dynamo-model-card",
+ "dynamo-openengine",
  "dynamo-preprocessor",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -4316,7 +4328,6 @@ dependencies = [
  "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
- "prost 0.13.5",
  "prost-types 0.13.5",
  "serde",
  "serde_json",
@@ -4325,7 +4336,6 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic 0.13.1",
- "tonic-build 0.13.1",
  "tonic-health 0.13.1",
  "tracing",
 ]
@@ -4340,6 +4350,7 @@ dependencies = [
  "dashmap",
  "dynamo-backend-common",
  "dynamo-mocker",
+ "dynamo-openengine",
  "dynamo-trtllm",
  "futures",
  "prost-types 0.13.5",

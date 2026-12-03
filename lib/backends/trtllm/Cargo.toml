@@ -12,11 +12,10 @@ repository.workspace = true
 description = "Dynamo's TensorRT-LLM integration: the engine for TensorRT-LLM's OpenEngine gRPC server."
 
 [package.metadata.cargo-machete]
-# prost, prost-types: referenced by protobuf code generated into OUT_DIR.
 # dynamo-preprocessor: optional and unnamed in source; only the `mm-routing`
 # feature below pulls it in, so the shared sidecar build keeps exact multimodal
 # KV routing in its SBOM.
-ignored = ["prost", "prost-types", "dynamo-preprocessor"]
+ignored = ["dynamo-preprocessor"]
 
 [features]
 mm-routing = ["dep:dynamo-preprocessor", "dynamo-preprocessor/mm-routing"]
@@ -29,6 +28,7 @@ dynamo-preprocessor = { workspace = true, optional = true }
 dynamo-state-sync = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-model-card = { workspace = true }
+dynamo-openengine = { workspace = true }
 dynamo-runtime = { workspace = true }
 
 anyhow = { workspace = true }
@@ -43,13 +43,9 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
-prost = { workspace = true }
 prost-types = { workspace = true }
 tonic = { workspace = true }
 tonic-health = { workspace = true }
-
-[build-dependencies]
-tonic-build = { workspace = true }
 
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }

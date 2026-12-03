@@ -25,7 +25,7 @@ For SGLang, vLLM, TensorRT-LLM, LPX and Triton, the code that translates is the 
 Each engine crate uses the same folders: `src/` for code, `deploy/` for
 Kubernetes manifests, and `launch/` for launch scripts. Do not add new folders.
 Vendored protobuf files go in the backend crate's `proto/` folder, as in
-`lib/backends/trtllm/proto/`.
+`lib/backends/openengine/proto/`.
 
 ## Writing sidecar code
 

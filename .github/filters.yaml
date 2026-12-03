@@ -228,6 +228,7 @@ core:
   # links into the Python wheel through `dynamo-trtllm-sidecar`; like
   # `lib/sidecar/trtllm/**`, it is left to the `rust` checks.
   - '!lib/backends/lpx/**'
+  - '!lib/backends/openengine/**'
   - '!lib/backends/trtllm/**'
   - '!lib/backends/triton/**'
   - '!components/src/dynamo/artifacts/vllm/**'
@@ -506,6 +507,7 @@ frontend:
   # image or its E2E test pipeline.
   - '!lib/sidecar/**'
   - '!lib/backends/lpx/**'
+  - '!lib/backends/openengine/**'
   - '!lib/backends/trtllm/**'
   - '!lib/backends/triton/**'
   - '!components/src/dynamo/artifacts/vllm/**'

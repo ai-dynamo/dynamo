@@ -16,9 +16,9 @@
 
 # `--grpc-protocol openengine` needs the OpenEngine bindings, which resolve only
 # from a custom index. Both packages are pinned to BSR module commit
-# 768a93c7b44e, the same revision the vendored protos in `proto/` were generated
-# from (see `proto/README.md`), so the engine and the sidecar speak the same
-# contract revision.
+# 768a93c7b44e, the same revision the vendored protos in
+# `lib/backends/openengine/proto/` were generated from (see its `README.md`), so
+# the engine and the sidecar speak the same contract revision.
 #
 # The protobuf package is pinned by *gencode* version as well: buf publishes one
 # build per protoc release, and a gencode newer than the runtime in the
