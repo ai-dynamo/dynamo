@@ -145,11 +145,24 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return ctrl.Result{}, nil
 	}
 
-	// DGD identity is checked before any workload write. Only the Cyborg fabric-pod
-	// placement precedes the DGD checks, because it needs no DGD.
-	dgd, dgdErr := getDynamoGraphDeployment(ctx, r.Client, deployment)
-	if client.IgnoreNotFound(dgdErr) != nil {
-		return ctrl.Result{}, dgdErr
+	// DGD identity and input revision are checked before any workload writes.
+	// A cache miss or delayed handoff is not cleanup authority; owner GC handles deletion.
+	dgd, err := getDynamoGraphDeployment(ctx, r.Client, deployment)
+	if client.IgnoreNotFound(err) != nil {
+		return ctrl.Result{}, err
+	}
+	if err != nil || !dgd.DeletionTimestamp.IsZero() || !dgd.HasLPXComponent() {
+		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the matching DynamoGraphDeployment")
+		return ctrl.Result{}, nil
+	}
+
+	restartToken := dynamo.LPXRestartToken(dgd, deployment.Annotations[dynamo.LPXRestartAnnotation])
+	if revision, err := dynamo.LPXInputRevision(dgd, restartToken); err != nil {
+		return ctrl.Result{}, fmt.Errorf("compute DynamoGraphDeployment input revision: %w", err)
+	} else if deployment.Spec.InputRevision != revision {
+		log.FromContext(ctx).V(4).Info("LPXDynamoGraphDeployment is outdated", "expectedRevision", revision, "inputRevision", deployment.Spec.InputRevision)
+		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the matching DynamoGraphDeployment")
+		return ctrl.Result{}, nil
 	}
 
 	// Resolve the owned Grove hierarchy from one cache observation. A PCS that does
@@ -194,24 +207,9 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	}
 
 	// A replacement Cyborg Pod of a serving replica must not wait behind its placement
-	// gate for the DGD handoff or a download. A placement error must not stop the
-	// PodCliqueSet write that corrects it.
+	// gate for a download. A placement error must not stop the PodCliqueSet write that
+	// corrects it.
 	stepErr = r.reconcileCyborgPlacement(ctx, pcs, pcsgs, pclqs, requests)
-
-	// A cache miss or delayed handoff is not cleanup authority; owner GC handles deletion.
-	if dgdErr != nil || !dgd.DeletionTimestamp.IsZero() || !dgd.HasLPXComponent() {
-		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the matching DynamoGraphDeployment")
-		return ctrl.Result{}, nil
-	}
-
-	restartToken := dynamo.LPXRestartToken(dgd, deployment.Annotations[dynamo.LPXRestartAnnotation])
-	if revision, err := dynamo.LPXInputRevision(dgd, restartToken); err != nil {
-		return ctrl.Result{}, fmt.Errorf("compute DynamoGraphDeployment input revision: %w", err)
-	} else if deployment.Spec.InputRevision != revision {
-		log.FromContext(ctx).V(4).Info("LPXDynamoGraphDeployment is outdated", "expectedRevision", revision, "inputRevision", deployment.Spec.InputRevision)
-		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the matching DynamoGraphDeployment")
-		return ctrl.Result{}, nil
-	}
 
 	// Cleanup follows DGD handoff and owned Grove observations, but precedes downloads
 	// and desired workload resolution. Before PCS synchronization, Grove may recreate

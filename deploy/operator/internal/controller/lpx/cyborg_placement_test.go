@@ -15,7 +15,6 @@ import (
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
-	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
@@ -199,23 +198,6 @@ func TestLPXCyborgPlacementDoesNotWaitForDesiredState(t *testing.T) {
 
 	t.Log("The placement does not wait: it is known from observed objects")
 	pods := listTestCyborgPods(t, ctx, r.Client, clique)
-	require.Equal(t, []string{"a"}, testCyborgFabricPods(pods))
-	require.Empty(t, pods[0].Spec.SchedulingGates)
-
-	t.Log("The DGD changes, and its controller does not deliver the new input revision to the LPX deployment")
-	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
-	dgd.Spec.Env = append(dgd.Spec.Env, corev1.EnvVar{Name: "CHANGED", Value: "after-the-handoff"})
-	require.NoError(t, r.Update(ctx, dgd))
-
-	t.Log("Grove replaces the Cyborg Pod again, and the pin does not wait for the handoff")
-	require.NoError(t, r.Delete(ctx, pods[0]))
-	createLPXTestObjects(t, ctx, r.Client, newTestReleasedCyborgPod(clique, 0))
-	_, err = r.Reconcile(ctx, key)
-	require.NoError(t, err)
-	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
-	ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
-	require.Contains(t, ready.Message, "Waiting for the matching DynamoGraphDeployment")
-	pods = listTestCyborgPods(t, ctx, r.Client, clique)
 	require.Equal(t, []string{"a"}, testCyborgFabricPods(pods))
 	require.Empty(t, pods[0].Spec.SchedulingGates)
 

@@ -45,10 +45,7 @@ SPDX-License-Identifier: Apache-2.0
 - Admission prevents removing LPX components or changing them to non-LPX.
   Deleting the DGD removes its LPXGD through owner garbage collection.
   A missing/deleting DGD or incomplete input handoff stops publication; it does
-  not authorize cleanup. A DGD UID mismatch is an error. The Cyborg fabric-pod
-  placement is the exception to a missing DGD or handoff: it reads only observed
-  objects, so it continues to pin Pods, delete surplus Pods and set the capacity
-  of its PodCliques.
+  not authorize cleanup. A DGD UID mismatch is an error.
 - Disabled integration leaves existing workloads intact and also stops the
   Cyborg fabric-pod placement: no pass removes a placement gate.
 - Index LPRs by controlling PCS UID, validating the owner's API version and kind
@@ -197,8 +194,9 @@ SPDX-License-Identifier: Apache-2.0
 
 - Derive the placement only from observed objects: the PodClique with the
   placement label, its template count in the observed PodCliqueSet, the
-  observed LPRs and the Node labels. Do not read the DGD, and do not wait for a
-  handoff, a download or a new revision. The Pods of an observed PodClique have
+  observed LPRs and the Node labels. Do not read the DGD. Run after the DGD
+  identity and input-handoff checks, and do not wait for a download or the
+  desired workload. The Pods of an observed PodClique have
   the placement gate of its template, and only the placement removes it.
 - Set the placement label and the placement gate only on a Cyborg template
   whose Pods this controller pins. A gated Pod that no pass pins never runs.

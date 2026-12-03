@@ -87,7 +87,7 @@ func cyborgPlacementApplies(component *v1beta1.DynamoComponentDeploymentSharedSp
 //
 // Every input is an observation. The Pods of an observed PodClique have the
 // placement gate of its template and only this function removes it, so it must
-// not wait for the DGD or for a new revision. pcs is nil before the PodCliqueSet
+// not wait for a download or for the desired workload. pcs is nil before the PodCliqueSet
 // exists; otherwise pcsgs holds every configured group. One PodClique that fails
 // does not stop the others.
 func (r *graphReconciler) reconcileCyborgPlacement(
