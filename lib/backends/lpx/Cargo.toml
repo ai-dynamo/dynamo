@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-lpx"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Dynamo's LPX integration: the engine for the LPX engines' OpenEngine gRPC servers."
+
+[features]
+# Off by default; the LPX sidecar turns it on so its SBOM lists the
+# multimodal crates the shared sidecar image build links into it.
+mm-routing = ["dynamo-trtllm/mm-routing"]
+
+[dependencies]
+dynamo-backend-common = { workspace = true }
+# `logging::get_distributed_tracing_context` for W3C trace metadata and the
+# metrics label names.
+dynamo-runtime = { workspace = true }
+# Generated `openengine.v1` types; see `src/lib.rs`. The Mocker server
+# (`lib/mocker/servers/trtllm`) reuses them the same way.
+dynamo-trtllm = { workspace = true }
+
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tonic = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+dynamo-backend-common = { workspace = true, features = ["testing"] }
+prost-types = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tracing-subscriber = { workspace = true }

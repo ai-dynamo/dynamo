@@ -14,7 +14,7 @@
 # limitations under the License.
 
 default_install_hook_types: [pre-commit, commit-msg]
-exclude: ^(src/grpc_generated|components/src/dynamo/common/protocols/(audio|image|video)_protocol\.py$|.*\.patch$|.*/connect/.*\.py|components/src/dynamo/planner/plugins/proto/v1/plugin_pb2(_grpc)?\.pyi?$|lib/sidecar/trtllm/proto/openengine/v1/.*\.proto$)
+exclude: ^(src/grpc_generated|components/src/dynamo/common/protocols/(audio|image|video)_protocol\.py$|.*\.patch$|.*/connect/.*\.py|components/src/dynamo/planner/plugins/proto/v1/plugin_pb2(_grpc)?\.pyi?$|lib/backends/trtllm/proto/openengine/v1/.*\.proto$)
 repos:
 - repo: https://github.com/timothycrosley/isort
   rev: 5.12.0
@@ -61,7 +61,7 @@ repos:
   - id: requirements-txt-fixer
   - id: trailing-whitespace
     # spdx_licenses/ holds verbatim upstream license texts — never reformat them.
-    exclude: (lib/llm/tests/data/deepseek-v3.2/.*\.txt$|^container/compliance/spdx_licenses/.*)
+    exclude: (lib/frontend/llm/tests/data/deepseek-v3.2/.*\.txt$|^container/compliance/spdx_licenses/.*)
 
 # Fast linting
 - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -209,6 +209,7 @@ repos:
       additional_dependencies:
         - pytest
         - pytest-asyncio
+        - werkzeug>=2.0.0
         - tomli
         - pydantic
         - redis>=6.2.0,<9.0.0
@@ -217,10 +218,10 @@ repos:
         - prometheus_client>=0.23.1
         - openai
     - id: validate-skills
-      name: Validate .agents/skills SKILL.md frontmatter and AGENTS.md index
+      name: Validate skills/ SKILL.md frontmatter and AGENTS.md index
       entry: python3 scripts/validate_skills.py
       language: python
-      files: ^(\.agents/skills/|AGENTS\.md$)
+      files: ^(skills/|AGENTS\.md$)
       pass_filenames: false
       additional_dependencies:
         - pyyaml
@@ -293,7 +294,7 @@ repos:
       # The generated models are excluded at the top of this file, so a hand
       # edit of one alone does not trigger this hook. CI runs every hook on
       # every file, which regenerates the models and fails on the diff.
-      files: ^(lib/frontend-protocols/src/openai/media_schemas/.*\.json|scripts/generate_media_protocols\.py)$
+      files: ^(lib/frontend/protocols/src/openai/media_schemas/.*\.json|scripts/generate_media_protocols\.py)$
       pass_filenames: false
       additional_dependencies:
         - datamodel-code-generator==0.83.0

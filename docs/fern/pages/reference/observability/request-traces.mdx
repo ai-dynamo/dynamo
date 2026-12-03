@@ -79,7 +79,7 @@ export DYN_REQUEST_TRACE_S3_PREFIX=frontend-a/prod
 ```
 
 <Note>
-The `s3` sink is compiled in only when `dynamo-llm` is built with the `request-trace-s3` cargo
+The `s3` sink is compiled in only when `dynamo-telemetry` is built with the `request-trace-s3` cargo
 feature. Shipped Dynamo Python wheels enable it; local source builds pass
 `--features request-trace-s3` to `maturin develop`.
 </Note>
