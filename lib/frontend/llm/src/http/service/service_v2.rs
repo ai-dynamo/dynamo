@@ -1751,7 +1751,6 @@ impl HttpServiceConfigBuilder {
         }
 
         if enable_anthropic_endpoints {
-            tracing::warn!("Anthropic Messages API (/v1/messages) is experimental.");
             let (anthropic_docs, anthropic_route) = super::anthropic::anthropic_messages_router(
                 state.clone(),
                 request_template.clone(),

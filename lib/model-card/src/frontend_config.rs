@@ -9,7 +9,7 @@
 //! read the legacy environment variables only for direct Rust/non-Python callers.
 
 use dynamo_runtime::config::{
-    env_is_truthy,
+    env_is_falsey, env_is_truthy,
     environment_names::llm::{self as env_llm, metrics as env_metrics},
     is_truthy,
 };
@@ -51,8 +51,8 @@ impl Default for MetricsConfig {
 
 /// Anthropic API surface controls.
 ///
-/// Contains whether the experimental Anthropic Messages API routes are exposed
-/// and whether Anthropic billing preambles are stripped from requests. The HTTP
+/// Contains whether the Anthropic Messages API routes are exposed (on by
+/// default) and whether Anthropic billing preambles are stripped from requests. The HTTP
 /// service uses these values to choose Anthropic vs OpenAI model routes, enable
 /// `/v1/messages`, and drive Anthropic request handling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +89,7 @@ impl AnthropicApiConfig {
 impl Default for AnthropicApiConfig {
     fn default() -> Self {
         Self {
-            enabled: env_is_truthy(env_llm::DYN_ENABLE_ANTHROPIC_API),
+            enabled: !env_is_falsey(env_llm::DYN_ENABLE_ANTHROPIC_API),
             strip_preamble: std::env::var(env_llm::DYN_STRIP_ANTHROPIC_PREAMBLE)
                 .map(|value| is_truthy(&value))
                 .unwrap_or(true),
@@ -468,6 +468,16 @@ mod tests {
                 assert_eq!(config.reasoning_field(), ReasoningField::Reasoning);
             },
         );
+    }
+
+    #[test]
+    fn anthropic_api_defaults_to_enabled_and_env_can_disable_it() {
+        temp_env::with_var(env_llm::DYN_ENABLE_ANTHROPIC_API, None::<&str>, || {
+            assert!(AnthropicApiConfig::default().enabled());
+        });
+        temp_env::with_var(env_llm::DYN_ENABLE_ANTHROPIC_API, Some("0"), || {
+            assert!(!AnthropicApiConfig::default().enabled());
+        });
     }
 
     #[test]

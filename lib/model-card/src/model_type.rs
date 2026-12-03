@@ -212,7 +212,7 @@ impl ModelType {
     /// Returns all endpoint types supported by this model type.
     /// This properly handles combinations like Chat | Completions.
     pub fn as_endpoint_types(&self) -> Vec<crate::endpoint_type::EndpointType> {
-        self.as_endpoint_types_with_anthropic(dynamo_runtime::config::env_is_truthy(
+        self.as_endpoint_types_with_anthropic(!dynamo_runtime::config::env_is_falsey(
             dynamo_runtime::config::environment_names::llm::DYN_ENABLE_ANTHROPIC_API,
         ))
     }

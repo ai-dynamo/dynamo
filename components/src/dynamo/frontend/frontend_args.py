@@ -894,10 +894,10 @@ class FrontendArgGroup(ArgGroup):
             g,
             flag_name="--enable-anthropic-api",
             env_var="DYN_ENABLE_ANTHROPIC_API",
-            default=False,
+            default=True,
             help=(
-                "[EXPERIMENTAL] Enable Anthropic Messages API endpoint (/v1/messages). "
-                "This feature is experimental and may change."
+                "Enable the Anthropic Messages API endpoint (/v1/messages). "
+                "Use --no-enable-anthropic-api to disable it."
             ),
             env=self.env,
         )

@@ -372,7 +372,8 @@ pub mod llm {
     /// Intended for trusted internal networks with private-CA or self-signed S3 endpoints.
     pub const DYN_LORA_S3_TLS_INSECURE: &str = "DYN_LORA_S3_TLS_INSECURE";
 
-    /// Enable the experimental Anthropic Messages API endpoint (/v1/messages)
+    /// Enable the Anthropic Messages API endpoint (/v1/messages). On by default; set to a
+    /// falsey value (`0`, `false`, `off`, `no`) to disable it.
     pub const DYN_ENABLE_ANTHROPIC_API: &str = "DYN_ENABLE_ANTHROPIC_API";
 
     /// Enable the experimental System One typed-decisions endpoint (/v1/systemone)
