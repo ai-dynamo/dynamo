@@ -48,6 +48,28 @@ fn scorer_id(addr: SocketAddr) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// Rendezvous hashing keeps a session on the same scorer across frontends and pool reordering.
+fn select_owner<'a>(
+    owners: &'a [String],
+    model: &str,
+    salt: Option<&str>,
+    session: Option<&str>,
+) -> &'a String {
+    let selected = if let Some(session) = session {
+        let mut key = Blake2s::<U16>::new();
+        for field in [model, salt.unwrap_or_default(), session] {
+            key.update((field.len() as u64).to_be_bytes());
+            key.update(field.as_bytes());
+        }
+        owners
+            .iter()
+            .max_by_key(|owner| key.clone().chain_update(owner.as_bytes()).finalize())
+    } else {
+        owners.choose(&mut rand::rng())
+    };
+    selected.expect("validated nonempty pool")
+}
+
 impl Pools {
     pub fn origins(&self) -> &HashMap<String, Url> {
         &self.origins
@@ -94,14 +116,11 @@ impl Pools {
         Ok(Self { by_model, origins })
     }
 
-    pub fn admit(&self, model: &str, request: &mut PreprocessedRequest) {
+    pub fn admit(&self, model: &str, request: &mut PreprocessedRequest, session: Option<&str>) {
         if let Some(owners) = self.by_model.get(model) {
-            // Choose at admission, before the retry manager clones the request for either PD leg.
-            let owner = owners
-                .choose(&mut rand::rng())
-                .expect("validated nonempty pool");
             let routing = request.routing.get_or_insert_default();
             let cache_salt = routing.cache_namespace.take();
+            let owner = select_owner(owners, model, cache_salt.as_deref(), session);
             routing.cache_namespace = Some(format!(
                 "sglang-scorer-v1:{owner}:{}",
                 cache_salt.as_deref().unwrap_or_default()
@@ -158,6 +177,24 @@ mod tests {
     }
 
     #[test]
+    fn sessions_are_stable_across_frontends_and_pool_changes() {
+        let owners = ["a", "b", "c"].map(String::from);
+        let reordered = ["c", "a", "b"].map(String::from);
+        let mut selected = std::collections::HashSet::new();
+        for i in 0..128 {
+            let session = i.to_string();
+            let pick = |pool| select_owner(pool, "beam", Some("tenant"), Some(&session));
+            let owner = pick(&owners);
+            assert_eq!(owner, pick(&reordered));
+            if owner != "c" {
+                assert_eq!(owner, pick(&owners[..2]));
+            }
+            selected.insert(owner);
+        }
+        assert_eq!(selected.len(), owners.len());
+    }
+
+    #[test]
     fn admission_preserves_compute_targets_and_original_tenant_salt() {
         let config = json!({"tiny": [IPV4, IPV6]}).to_string();
         let pools = Pools::parse(Some(&config), None).unwrap();
@@ -176,13 +213,13 @@ mod tests {
                 }))
                 .build()
                 .unwrap();
-            pools.admit("legacy", &mut request);
+            pools.admit("legacy", &mut request, None);
             assert!(request.scorer_assignment.is_none());
             assert_eq!(
                 request.routing.as_ref().unwrap().cache_namespace.as_deref(),
                 salt
             );
-            pools.admit("tiny", &mut request);
+            pools.admit("tiny", &mut request, None);
             let pinned = request.scorer_assignment.as_ref().unwrap();
             assert!([A, B].contains(&pinned.owner.as_str()));
             assert_eq!(pinned.cache_salt.as_deref(), salt);

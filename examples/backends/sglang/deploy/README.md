@@ -68,7 +68,7 @@ python3 "$DEPLOY/render_scorer_pool.py" --model "$MODEL" "$DEPLOY/scorers.yaml" 
     --activation-monitor-sidecar-default-owner "$SGLANG_SCORER_DEFAULT_OWNER"
 ```
 
-Mark one entry `default: true` in a multi-scorer inventory. SGLang uses it for worker-local requests such as health checks. Dynamo assigns normal requests independently. Set `DYN_SGLANG_SCORER_POOLS` on every frontend and pass both worker flags to prefill and decode. The in-process Dynamo worker can select an owner without an HTTP credential.
+Mark one entry `default: true` in a multi-scorer inventory. SGLang uses it for worker-local requests such as health checks. Send a stable `X-Dynamo-Session-ID` on each turn for scorer affinity. Without it or an equivalent agent session header, Dynamo picks a random scorer per request. Set `DYN_SGLANG_SCORER_POOLS` on every frontend and pass both worker flags to prefill and decode. The in-process Dynamo worker can select an owner without an HTTP credential.
 
 To add a scorer, deploy its destination to every eligible worker before adding it to frontend pools. Keep the default stable during the rollout. To retire a scorer, route new generations to the reduced pool. During the drain, send score reads to frontends that still have the full pool. Keep the retiring scorer available until active requests finish and their retained scores expire. Then remove the destination from the workers.
 
