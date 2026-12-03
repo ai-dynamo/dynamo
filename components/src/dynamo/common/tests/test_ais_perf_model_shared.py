@@ -61,7 +61,7 @@ def _run_child(script: str, **env: str) -> str:
 
 def test_set_timing_model_none_text_and_mapping() -> None:
     config = _config(worker_type="decode", estimator_config={"correction": {}})
-    timing = {"type": "external", "provider": "ais", "config": copy.deepcopy(config)}
+    timing = {"type": "external", "provider": "aic", "config": copy.deepcopy(config)}
     written = {"engine": {"block_size": 32}, "num_workers": 2}
 
     from_none = ais_perf_model.set_timing_model(None, config, **NAMES)
@@ -157,7 +157,7 @@ def test_functions_without_a_value_work_when_aisimulate_is_missing() -> None:
         """
     )
 
-    timing = {"type": "external", "provider": "ais", "config": {}}
+    timing = {"type": "external", "provider": "aic", "config": {}}
     assert json.loads(output) == {
         # Importing the module does not ask for AISimulate.
         "tried_by_import": [],
