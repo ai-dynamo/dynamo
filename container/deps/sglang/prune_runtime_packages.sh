@@ -12,7 +12,7 @@ packages=(
     at-spi2-common autoconf automake autopoint autotools-dev bear bsdextrautils
     check cloc dbus-user-session dconf-gsettings-backend dconf-service debhelper
     debugedit dh-autoreconf dh-strip-nondeterminism dkms dwz fakeroot gdb
-    gdrdrv-dkms gettext gettext-base googletest groff-base gtk-update-icon-cache
+    gdrdrv-dkms gettext gettext-base git-lfs googletest groff-base gtk-update-icon-cache
     hicolor-icon-theme htop humanity-icon-theme intltool-debian kmod
     libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libavahi-client3
     libavahi-common-data libavahi-common3 libbabeltrace1 libc-ares-dev libcolord2

@@ -31,6 +31,9 @@ COPY --chmod=664 LICENSE /workspace/
 FROM ${RUNTIME_IMAGE}:${RUNTIME_IMAGE_TAG} AS pre_runtime
 
 {% set preserve_sglang_stack = device == "cuda" and context.sglang[device_key].get("preserve_runtime_stack", false) %}
+{% set enable_media_ffmpeg = context[framework].get(device_key, {}).get("enable_media_ffmpeg", context[framework].enable_media_ffmpeg) %}
+# Expose the existing build setting to image verification tests.
+ENV ENABLE_MEDIA_FFMPEG={{ enable_media_ffmpeg }}
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
@@ -260,6 +263,18 @@ RUN --mount=type=bind,from=ghcr.io/astral-sh/uv:{{ context.dynamo.uv_version }},
 # dependency solution. imageio-ffmpeg is installed from source (no bundled
 # binary) for the VP9 video-encode path; see requirements.sglang.txt.
 {% if device == "cuda" %}
+{% if enable_media_ffmpeg != "true" %}
+# Omit video-only packages for Ergo using the existing install layer.
+RUN --mount=type=bind,source=./container/deps/requirements.sglang.txt,target=/tmp/requirements.sglang.txt \
+    --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    export PIP_CACHE_DIR=/root/.cache/pip && \
+    [ "$CUDA_MAJOR" = "13" ] || { echo "ERROR: requirements.sglang.txt hardcodes the mooncake-transfer-engine-cuda13 distribution; got CUDA_MAJOR=$CUDA_MAJOR" >&2; exit 1; } && \
+    grep -v -e '^PyNvVideoCodec' -e '^imageio-ffmpeg' \
+        /tmp/requirements.sglang.txt > /tmp/requirements.sglang.text-only.txt && \
+    pip install --break-system-packages --force-reinstall --no-deps \
+        --requirement /tmp/requirements.sglang.text-only.txt && \
+    rm -f /tmp/requirements.sglang.text-only.txt
+{% else %}
 RUN --mount=type=bind,source=./container/deps/requirements.sglang.txt,target=/tmp/requirements.sglang.txt \
     --mount=type=bind,source=./container/compliance,target=/tmp/compliance/compliance \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
@@ -270,6 +285,7 @@ RUN --mount=type=bind,source=./container/deps/requirements.sglang.txt,target=/tm
     # Assert what the install left. The pin is repeated from the requirements file
     # on purpose; a test asserts the two agree.
     PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 2.2.4
+{% endif %}
 {% else %}
 # mooncake and PyNvVideoCodec are CUDA-only. The mooncake floor names the CUDA 13
 # distribution, and PyNvVideoCodec decodes on NVDEC through libnvcuvid, so both
@@ -334,7 +350,7 @@ RUN set -eux; \
         decord2 \
         opencv-python \
         opencv-python-headless \
-        torchcodec; \
+        torchcodec{% if enable_media_ffmpeg != "true" %} PyNvVideoCodec imageio-ffmpeg{% endif %}; \
     SITE_PACKAGES="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
     rm -rf \
         "${SITE_PACKAGES}"/av \
@@ -384,7 +400,7 @@ RUN rm -rf \
         /opt/nvidia/nsight-compute/*/host/target-linux-*/plugins/efa_metrics && \
     [ -z "$(find /usr/local /opt -xdev -type d -name efa_metrics 2>/dev/null)" ]
 
-{% if device in ("cuda", "xpu") %}
+{% if device in ("cuda", "xpu") and enable_media_ffmpeg == "true" %}
 # Copy the in-tree VP9 ffmpeg from wheel_builder: versioned shared libs
 # (libav*.so*, libsw*.so*) + libvpx + the in-tree CLI binary that imageio targets
 # via IMAGEIO_FFMPEG_EXE. On CUDA the upstream ffmpeg was purged above; the XPU
@@ -506,7 +522,8 @@ RUN set -eux; \
 # installation, preserving the native/JIT stack and checking APT's actual
 # architecture-specific dependency plan before it can remove anything.
 RUN --mount=type=bind,source=./container/deps/sglang/prune_runtime_packages.sh,target=/tmp/prune_runtime_packages.sh \
-    bash /tmp/prune_runtime_packages.sh
+    bash /tmp/prune_runtime_packages.sh{% if enable_media_ffmpeg != "true" %} && \
+    python3 -c 'import importlib.util; assert importlib.util.find_spec("PyNvVideoCodec") is None; assert importlib.util.find_spec("imageio_ffmpeg") is None'{% endif %}
 {% endif %}
 
 USER dynamo
@@ -534,7 +551,7 @@ CMD []
 #######################################
 
 FROM pre_runtime AS runtime
-{%- if device == "cuda" %}
+{%- if device == "cuda" and enable_media_ffmpeg == "true" %}
 # NVDEC (PyNvVideoCodec, added in requirements.sglang.txt) needs the driver
 # "video" capability at runtime so libnvcuvid is exposed; without it
 # PyNvVideoCodec cannot import. Ensure the K8s pod/runtimeClass does not drop it.

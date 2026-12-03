@@ -36,8 +36,10 @@ import ctypes
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -317,7 +319,16 @@ def test_vllm_image_ships_no_software_video_codecs() -> None:
 
 @pytest.mark.sglang
 def test_sglang_image_ships_no_software_video_codecs() -> None:
-    _check_image()
+    if os.environ.get("ENABLE_MEDIA_FFMPEG") == "false":
+        assert shutil.which("ffmpeg") is None
+        assert shutil.which("ffprobe") is None
+        assert importlib.util.find_spec("PyNvVideoCodec") is None
+        assert importlib.util.find_spec("imageio_ffmpeg") is None
+        assert not list(Path("/usr/local/lib").glob("libav*.so*"))
+        _assert_python_carriers_absent(ships_cv2=False)
+        _assert_bundled_libavcodecs_carry_no_software_codecs()
+    else:
+        _check_image()
 
 
 @pytest.mark.trtllm
