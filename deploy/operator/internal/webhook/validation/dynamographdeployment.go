@@ -359,9 +359,16 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 
 	allErrs := field.ErrorList{}
 
-	// LPX cardinality determines the root overrides and shared draft/target contract.
-	lpxComponentCount, independentEngineCount := 0, 0
+	// Count graph-scoped owners before validating each component's local fields.
+	lpxComponentCount, independentEngineCount, frontendCount, plannerCount := 0, 0, 0, 0
 	for i := range spec.Components {
+		component := &spec.Components[i]
+		if component.ComponentType == nvidiacomv1beta1.ComponentTypeFrontend {
+			frontendCount++
+		}
+		if component.ComponentType == nvidiacomv1beta1.ComponentTypePlanner {
+			plannerCount++
+		}
 		if spec.Components[i].IsLPX() {
 			lpxComponentCount++
 			if dynamolpx.ServesEndpoint(&spec.Components[i]) {
@@ -416,6 +423,17 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		component := &spec.Components[i]
 		componentPath := componentsPath.Index(i)
 
+		// Ordinary Planners also attempt cleanup against the graph's Retune Leases.
+		if component.Retune != nil && component.Retune.Enabled {
+			retunePath := componentPath.Child("retune")
+			if frontendCount != 1 {
+				allErrs = append(allErrs, field.Forbidden(retunePath, "enabled Retune requires exactly one frontend component selected by type"))
+			}
+			if plannerCount != 1 {
+				allErrs = append(allErrs, field.Forbidden(retunePath, "enabled Retune requires exactly one Planner component in the DGD"))
+			}
+		}
+
 		// Draft fanout expands models; the target owns the shared endpoint and availability.
 		if lpxComponentCount == 2 && independentEngineCount == 1 && component.IsLPX() {
 			replicas := k8sptr.Deref(component.Replicas, 1)
@@ -425,6 +443,9 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				}
 				if component.ModelRef != nil {
 					allErrs = append(allErrs, field.Forbidden(componentPath.Child("modelRef"), "the shared target owns the serving endpoint"))
+				}
+				if component.ProviderOverride != nil {
+					allErrs = append(allErrs, field.Forbidden(componentPath.Child("providerOverride"), "shared LPX draft has no independent Grove scaling group; configure providerOverride on the target component"))
 				}
 				if k8sptr.Deref(component.MinAvailable, 1) != 1 {
 					allErrs = append(allErrs, field.Forbidden(componentPath.Child("minAvailable"), "draft minAvailable must be omitted or 1; the shared target owns minimum availability"))
@@ -524,10 +545,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				allErrs = append(allErrs, field.Required(componentsPath.Index(index).Child("roles").Index(roleIndex).Child("podTemplate"), "LPX conductor requires an explicit podTemplate"))
 			}
 		}
-	}
-	if hasLPXComponent && independentEngineCount != lpxComponentCount && !(lpxComponentCount == 2 && independentEngineCount == 1) {
-		allErrs = append(allErrs, field.Forbidden(componentsPath, fmt.Sprintf(
-			"LPX components must each declare a conductor role or an agent %q sidecar, or form a shared draft and target pair", consts.RuntimeContainerName)))
 	}
 
 	// The source-alpha recursion owns its differently named root envs field.
