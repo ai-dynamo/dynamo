@@ -81,9 +81,13 @@ def test_frontend_media_config_applies_exif_orientation():
         ("opencv", {"video_backend": "custom"}, False),
     ],
 )
-def test_frontend_video_rotation_follows_worker_loader(monkeypatch, default, video, rotates):
+def test_frontend_video_rotation_follows_worker_loader(
+    monkeypatch, default, video, rotates
+):
     assert MediaDecoder().apply_video_rotation is False
     media_config = pytest.importorskip("dynamo.vllm.multimodal_utils.media_config")
     monkeypatch.setattr(media_config.vllm_envs, "VLLM_VIDEO_LOADER_BACKEND", default)
-    decoder, _ = media_config.create_frontend_media_config(True, media_io_kwargs={"video": video})
+    decoder, _ = media_config.create_frontend_media_config(
+        True, media_io_kwargs={"video": video}
+    )
     assert decoder.apply_video_rotation is rotates
