@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #}
 # === BEGIN templates/wheel_builder.Dockerfile ===
+{% set enable_media_ffmpeg = context[framework].get(device_key, {}).get("enable_media_ffmpeg", context[framework].enable_media_ffmpeg) %}
 ##################################
 ##### Wheel Build Image ##########
 ##################################
@@ -275,6 +276,7 @@ ENV SCCACHE_BUCKET=${USE_SCCACHE:+${SCCACHE_BUCKET}} \
 # Both are pure fd/stream I/O and carry no codec implementation.
 #
 # Do not delete the source tarball for legal reasons.
+{% if framework != "sglang" or enable_media_ffmpeg == "true" %}
 ARG FFMPEG_VERSION
 ARG LIBVPX_REF
 RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
@@ -398,6 +400,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     mkdir -p /usr/local/src/ffmpeg && \
     find /tmp/ffmpeg-${FFMPEG_VERSION} \( -name config.log -o -name config.status \) -delete && \
     mv /tmp/ffmpeg-${FFMPEG_VERSION}* /usr/local/src/ffmpeg/
+{% endif %}
 
 ##################################
 ##### runtime_wheel_builder ######
@@ -435,7 +438,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     cd /opt/dynamo && \
     uv build --wheel --out-dir /opt/dynamo/dist && \
     cd /opt/dynamo/lib/bindings/python && \
-    if [ "$ENABLE_MEDIA_FFMPEG" = "true" ]; then \
+    if [ "{% if framework == "sglang" %}{{ enable_media_ffmpeg }}{% else %}$ENABLE_MEDIA_FFMPEG{% endif %}" = "true" ]; then \
     # Skip maturin's built-in repair: it would graft the in-tree libav* into the
     # wheel, which the codec gate rejects. Repair with those sonames excluded so
     # they stay external and resolve to the image's /usr/local/lib copies. This

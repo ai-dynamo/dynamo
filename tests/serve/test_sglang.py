@@ -771,6 +771,10 @@ sglang_configs = {
         directory=sglang_dir,
         script_name="agg_multimodal_router.sh",
         marks=[
+            pytest.mark.skipif(
+                os.environ.get("ENABLE_MEDIA_FFMPEG") == "false",
+                reason="FFmpeg disabled in this image",
+            ),
             pytest.mark.multimodal,
             pytest.mark.gpu_1,
             pytest.mark.profiled_vram_gib(18.7),
@@ -1140,6 +1144,10 @@ sglang_configs = {
             "256",
         ],
         marks=[
+            pytest.mark.skipif(
+                os.environ.get("ENABLE_MEDIA_FFMPEG") == "false",
+                reason="FFmpeg disabled in this image",
+            ),
             pytest.mark.multimodal,
             pytest.mark.gpu_1,
             pytest.mark.profiled_vram_gib(17.6),

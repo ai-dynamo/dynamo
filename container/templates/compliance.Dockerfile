@@ -117,7 +117,8 @@ ARG TARGETARCH
 {#- The enterprise variant has both: the NIM venv layers over system Python,
     where Dynamo installs. #}
 RUN {% if framework == "sglang" and device != "xpu" %}PKG_ARG="--site-packages $(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"{% elif variant == "enterprise" %}PKG_ARG="--venv ${VIRTUAL_ENV} --site-packages $(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"{% else %}if [ -n "${VIRTUAL_ENV:-}" ]; then PKG_ARG="--venv ${VIRTUAL_ENV}"; else PKG_ARG="--site-packages $(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; fi{% endif %} && \
-    python3 -m compliance.generators \
+{% if framework == "sglang" and context[framework].get(device_key, {}).get("enable_media_ffmpeg", context[framework].enable_media_ffmpeg) != "true" %}    python3 -c 'from pathlib import Path; import yaml; p = Path("/opt/compliance/native_packages.yaml"); d = yaml.safe_load(p.read_text()); d["packages"] = [v for v in d["packages"] if v["name"] not in {"ffmpeg", "libvpx"}]; p.write_text(yaml.safe_dump(d))' && \
+{% endif %}    python3 -m compliance.generators \
     --ecosystem {{ compliance_ecosystems }} \
     ${PKG_ARG} \
 {% if target == "frontend" %}    --rust-sbom /tmp/sbom-rust-epp.cdx.json \

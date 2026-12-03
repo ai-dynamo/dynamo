@@ -18,6 +18,9 @@ import tempfile
 import numpy as np
 import pytest
 
+if os.environ.get("ENABLE_MEDIA_FFMPEG") == "false":
+    pytest.skip("FFmpeg disabled in this image", allow_module_level=True)
+
 try:
     from PIL import Image
 
