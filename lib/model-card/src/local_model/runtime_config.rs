@@ -34,6 +34,9 @@ pub const TOKEN_BUDGET_RUNTIME_KEY: &str = "token_budget";
 /// Whether Responses exposes raw reasoning without a request opt-in.
 pub const RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY: &str = "responses_emit_raw_reasoning";
 
+/// Complete input-modality list advertised by a worker; absence means unknown.
+pub const SUPPORTED_INPUT_MODALITIES: &str = "supported_input_modalities";
+
 /// Runtime-data key for the largest number of per-token log-probability
 /// alternatives the engine returns, as a non-negative integer (vLLM's
 /// `max_logprobs`). The frontend applies it to chat and responses
