@@ -1267,8 +1267,7 @@ async fn get_model(
 
     super::openai::check_ready(&state)?;
 
-    let models: HashSet<String> = state.manager().model_display_names();
-    if !models.contains(model_id) {
+    if state.manager().get_committed_model(model_id).is_none() {
         return Err(super::openai::ErrorMessage::model_not_found());
     }
 

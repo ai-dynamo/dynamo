@@ -1966,6 +1966,54 @@ async fn test_model_ready_endpoint_non_displayable_shadow() {
     task.await.unwrap().unwrap();
 }
 
+/// A registered model without a serving engine is retrievable-but-not-ready
+/// (503) on both the OpenAI and Anthropic-format retrieve paths, not 404.
+#[tokio::test]
+async fn test_model_retrieve_non_displayable_is_503_with_and_without_anthropic() {
+    use dynamo_discovery::WorkerSet;
+    use dynamo_router_protocol::worker_type::WorkerType;
+
+    for anthropic in [false, true] {
+        let (listener, port) = bind_random_port().await;
+        let service = HttpService::builder()
+            .port(port)
+            .enable_chat_endpoints(true)
+            .enable_anthropic_endpoints(anthropic)
+            .build()
+            .unwrap();
+        let manager = service.state_clone().manager_clone();
+
+        let token = CancellationToken::new();
+        let cancel_token = token.clone();
+        let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+        wait_for_service_ready(port).await;
+
+        let foo = ModelDeploymentCard::with_name_only("foo");
+        manager
+            .add_chat_completions_model("foo", foo.mdcsum(), Arc::new(CounterEngine {}))
+            .unwrap();
+        let mut card = ModelDeploymentCard::with_name_only("decode-only");
+        card.worker_type = Some(WorkerType::Decode);
+        card.needs = vec![vec![WorkerType::Prefill]];
+        let ws = WorkerSet::new("__nd".to_string(), card.mdcsum().to_string(), card);
+        manager.add_worker_set("decode-only", "__nd", ws);
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://localhost:{port}/v1/models/decode-only"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "anthropic={anthropic}"
+        );
+
+        cancel_token.cancel();
+        task.await.unwrap().unwrap();
+    }
+}
+
 /// With nvext disabled, cache salting reaches the engine while all other NvExt
 /// behavior stays disabled, including response `extra_fields`.
 #[tokio::test]
