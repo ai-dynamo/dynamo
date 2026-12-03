@@ -12,6 +12,11 @@ resizing the deployment for every traffic change.
 
 ## Quick Start
 
+<a id="prerequisites"></a>
+<a id="default-target-zero-config"></a>
+<a id="sla-based-scaling-advanced"></a>
+<a id="documentation"></a>
+
 Choose the guide that matches your task. The Kubernetes Guide owns deployment
 commands and manifests.
 
@@ -22,6 +27,8 @@ commands and manifests.
 | Integrate with a custom deployment system | [Virtual Connector examples](planner-examples.md#virtual-connector) |
 
 ## What Planner changes
+
+<a id="why-llm-inference-needs-a-different-autoscaler"></a>
 
 A request with a long prompt needs more prompt-processing work than a short
 request. Generating a long answer also occupies a worker longer. Request count
@@ -61,6 +68,13 @@ your workload before relying on a policy.
 
 ## Start with the capability you need
 
+<a id="feature-matrix"></a>
+<a id="optimization-targets-and-scaling-methods"></a>
+<a id="optimization-targets"></a>
+<a id="scaling-methods"></a>
+<a id="target-and-scaling-method-compatibility"></a>
+<a id="choose-an-optimization-target"></a>
+
 | Your goal | Planner capability | Where to start |
 |---|---|---|
 | Add and remove workers as demand changes | Built-in replica autoscaling for a configured worker topology | [Get started](../../../../kubernetes/auto-deployment/planner-get-started.mdx) |
@@ -74,6 +88,9 @@ searches every engine configuration. The global guide describes the supported
 composition and its limitations.
 
 ## Current Limitations
+
+<a id="load-based-scaling"></a>
+<a id="general"></a>
 
 Load-based autoscaling needs ForwardPassMetrics (FPM), the per-iteration load
 records emitted by supported inference workers. It does not require KV-aware
@@ -89,6 +106,12 @@ on traffic that must not be interrupted.
 
 <a id="prometheus-metrics"></a>
 <a id="html-diagnostics-reports"></a>
+<a id="grafana-dashboard"></a>
+<a id="advisory-mode"></a>
+<a id="diagnostics-metrics"></a>
+<a id="configuration-reference"></a>
+<a id="key-plannerconfig-fields"></a>
+<a id="environment-variables"></a>
 
 Compare recommended replica counts with actual ready capacity, request latency,
 and errors. Model-estimated latency and observed request latency are different
