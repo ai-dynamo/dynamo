@@ -63,9 +63,6 @@
 //! **Metric names**: Allow colons and `__` anywhere. **Label names**: No colons, no `__` prefix.
 //! Label names starting with `__` are reserved for Prometheus internal use.
 
-use once_cell::sync::Lazy;
-use regex::Regex;
-
 /// Metric name prefixes used across the metrics system.
 pub mod name_prefix {
     /// Prefix for component-scoped metrics, auto-labeled with namespace/endpoint.
@@ -898,15 +895,27 @@ pub mod lifecycle {
     pub const DRAIN_TIME_SECONDS: &str = "drain_time_seconds";
 }
 
-// Shared regex patterns for Prometheus sanitization
-static METRIC_INVALID_CHARS_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[^a-zA-Z0-9_:]").unwrap());
-static LABEL_INVALID_CHARS_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[^a-zA-Z0-9_]").unwrap());
-static INVALID_FIRST_CHAR_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[^a-zA-Z_]").unwrap());
+/// Replaces every character outside `[a-zA-Z0-9_]` (and `:` when `allow_colon`) with `_`,
+/// then prefixes `_` if the first character is not in `[a-zA-Z_]`.
+fn replace_invalid_chars(raw: &str, allow_colon: bool) -> String {
+    let mut sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || (allow_colon && c == ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if !sanitized.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        sanitized.insert(0, '_');
+    }
+    sanitized
+}
 
 /// Sanitizes a Prometheus metric name by converting invalid characters to underscores
-/// and ensuring the first character is valid. Uses regex for clear validation.
+/// and ensuring the first character is valid.
 /// Returns an error if the input cannot be sanitized into a valid name.
 ///
 /// **Rules**: Pattern `[a-zA-Z_:][a-zA-Z0-9_:]*`. Allows colons and `__` anywhere.
@@ -917,15 +926,8 @@ pub fn sanitize_prometheus_name(raw: &str) -> anyhow::Result<String> {
         ));
     }
 
-    // Replace all invalid characters with underscores
-    let mut sanitized = METRIC_INVALID_CHARS_PATTERN
-        .replace_all(raw, "_")
-        .to_string();
-
-    // Ensure first character is valid (letter, underscore, or colon)
-    if INVALID_FIRST_CHAR_PATTERN.is_match(&sanitized) {
-        sanitized = format!("_{}", sanitized);
-    }
+    // Replace invalid characters with underscores; a leading digit or colon gets a `_` prefix
+    let sanitized = replace_invalid_chars(raw, true);
 
     // Check if the result is all underscores (invalid input)
     if sanitized.chars().all(|c| c == '_') {
@@ -939,7 +941,7 @@ pub fn sanitize_prometheus_name(raw: &str) -> anyhow::Result<String> {
 }
 
 /// Sanitizes a Prometheus label name by converting invalid characters to underscores
-/// and ensuring the first character is valid. Uses regex for clear validation.
+/// and ensuring the first character is valid.
 /// Label names have stricter rules than metric names (no colons allowed).
 /// Returns an error if the input cannot be sanitized into a valid label name.
 ///
@@ -951,15 +953,9 @@ pub fn sanitize_prometheus_label(raw: &str) -> anyhow::Result<String> {
         ));
     }
 
-    // Replace all invalid characters with underscores (no colons allowed in labels)
-    let mut sanitized = LABEL_INVALID_CHARS_PATTERN
-        .replace_all(raw, "_")
-        .to_string();
-
-    // Ensure first character is valid (letter or underscore only)
-    if INVALID_FIRST_CHAR_PATTERN.is_match(&sanitized) {
-        sanitized = format!("_{}", sanitized);
-    }
+    // Replace invalid characters with underscores (no colons allowed in labels); a leading
+    // digit gets a `_` prefix
+    let mut sanitized = replace_invalid_chars(raw, false);
 
     // Prevent __ prefix (reserved for Prometheus internal use) but allow __ elsewhere
     if sanitized.starts_with("__") {
@@ -1122,6 +1118,8 @@ mod tests {
         assert_eq!(sanitize_prometheus_name("@test").unwrap(), "_test"); // @ becomes _, no double underscore
         assert_eq!(sanitize_prometheus_name("-test").unwrap(), "_test"); // - becomes _, no double underscore
         assert_eq!(sanitize_prometheus_name(".test").unwrap(), "_test"); // . becomes _, no double underscore
+        assert_eq!(sanitize_prometheus_name(":test").unwrap(), "_:test"); // leading colon is kept and prefixed
+        assert_eq!(sanitize_prometheus_name("t\u{e9}st").unwrap(), "t_st"); // one underscore per non-ASCII character
 
         // Test empty string returns error
         assert!(sanitize_prometheus_name("").is_err());

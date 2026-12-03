@@ -86,7 +86,6 @@ uuid = { workspace = true }
 xxhash-rust = { workspace = true }
 
 # backend
-galil-seiferas = { version = "0.1" }
 
 # preprocessor
 # "preserve_order" backs minijinja's object values with IndexMap instead of

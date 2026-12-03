@@ -1221,8 +1221,7 @@ impl Decoder {
 
             // Check hidden stop sequences first (excluded from output)
             for seq in &self.hidden_stop_sequences {
-                if let Some(offset) = galil_seiferas::gs_find(self.jail.as_bytes(), seq.as_bytes())
-                {
+                if let Some(offset) = self.jail.find(seq.as_str()) {
                     // return only new bytes after release_start .. offset (excluding stop sequence)
                     // example: seq = "ox", token = "boxes", return "b"
                     //
@@ -1241,8 +1240,7 @@ impl Decoder {
 
             // Check visible stop sequences (included in output)
             for seq in &self.visible_stop_sequences {
-                if let Some(offset) = galil_seiferas::gs_find(self.jail.as_bytes(), seq.as_bytes())
-                {
+                if let Some(offset) = self.jail.find(seq.as_str()) {
                     // For visible stop sequences, include the stop string in the output
                     // Return all text from release_start up to and including the stop sequence
                     let stop_end = offset + seq.len();
