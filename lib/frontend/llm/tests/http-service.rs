@@ -1966,12 +1966,11 @@ async fn test_model_ready_endpoint_non_displayable_shadow() {
     task.await.unwrap().unwrap();
 }
 
-/// A registered model without a serving engine is retrievable-but-not-ready
+/// A registered model hidden from /v1/models is retrievable-but-not-ready
 /// (503) on both the OpenAI and Anthropic-format retrieve paths, not 404.
 #[tokio::test]
 async fn test_model_retrieve_non_displayable_is_503_with_and_without_anthropic() {
     use dynamo_discovery::WorkerSet;
-    use dynamo_router_protocol::worker_type::WorkerType;
 
     for anthropic in [false, true] {
         let (listener, port) = bind_random_port().await;
@@ -1992,14 +1991,16 @@ async fn test_model_retrieve_non_displayable_is_503_with_and_without_anthropic()
         manager
             .add_chat_completions_model("foo", foo.mdcsum(), Arc::new(CounterEngine {}))
             .unwrap();
-        let mut card = ModelDeploymentCard::with_name_only("decode-only");
-        card.worker_type = Some(WorkerType::Decode);
-        card.needs = vec![vec![WorkerType::Prefill]];
-        let ws = WorkerSet::new("__nd".to_string(), card.mdcsum().to_string(), card);
-        manager.add_worker_set("decode-only", "__nd", ws);
+        // Registered but hidden from /v1/models: its only WorkerSet has no live workers.
+        let card = ModelDeploymentCard::with_name_only("hidden");
+        let mut ws = WorkerSet::new("__nd".to_string(), card.mdcsum().to_string(), card);
+        let (_workers_tx, workers_rx) = tokio::sync::watch::channel(Vec::<u64>::new());
+        ws.set_instance_watcher(workers_rx);
+        manager.add_worker_set("hidden", "__nd", ws);
+        assert!(!manager.model_display_names().contains("hidden"));
 
         let resp = reqwest::Client::new()
-            .get(format!("http://localhost:{port}/v1/models/decode-only"))
+            .get(format!("http://localhost:{port}/v1/models/hidden"))
             .send()
             .await
             .unwrap();
