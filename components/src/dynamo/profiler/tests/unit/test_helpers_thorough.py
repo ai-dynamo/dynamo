@@ -394,7 +394,5 @@ class TestLayoutLargerThanTheBudget:
         assert seen["workers"]["decode_workers"] == 1
 
     def test_load_match_reports_that_no_layout_fits(self):
-        with pytest.raises(
-            ValueError, match="No profiled layout fits the budget of 8 GPUs"
-        ):
+        with pytest.raises(ValueError, match="No profiled layout fits 8 GPUs"):
             self._pick(8)

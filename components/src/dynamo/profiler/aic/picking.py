@@ -688,7 +688,6 @@ def pick_optimization_type(
 
     df = pareto_df.copy()
 
-    # Compute cluster-level throughput metric
     if total_gpus > 0 and "num_total_gpus" in df.columns:
         df["tokens/s/gpu_cluster"] = (
             df["tokens/s/gpu"]

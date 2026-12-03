@@ -351,8 +351,8 @@ def _layouts_within_budget(disagg_df: pd.DataFrame, total_gpus: int) -> pd.DataF
     fits = disagg_df[disagg_df["num_total_gpus"] <= total_gpus]
     if fits.empty:
         raise ValueError(
-            f"No profiled layout fits the budget of {total_gpus} GPUs: one replica "
-            f"of the smallest needs {int(disagg_df['num_total_gpus'].min())}."
+            f"No profiled layout fits {total_gpus} GPUs; the smallest needs "
+            f"{int(disagg_df['num_total_gpus'].min())}."
         )
     return fits.reset_index(drop=True)
 

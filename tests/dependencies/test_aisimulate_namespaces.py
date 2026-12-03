@@ -229,6 +229,12 @@ def test_aisimulate_wheel_uses_canonical_import_namespaces() -> None:
     core_root = resources.files("aisim_core")
     assert core_root.joinpath("model_configs/Qwen--Qwen3-32B_config.json").is_file()
     assert core_root.joinpath("systems/h200_sxm.yaml").is_file()
+    # Three docs pages tell users that container/deps/requirements.aisimulate.txt
+    # provides the `aiconfigurator` command. Remove this check with those pages.
+    assert any(
+        entry.group == "console_scripts" and entry.name == "aiconfigurator"
+        for entry in release.entry_points
+    )
     # The operator's Run Job starts the simulator through this command name.
     assert any(
         entry.group == "console_scripts" and entry.name == "aisimulate"
