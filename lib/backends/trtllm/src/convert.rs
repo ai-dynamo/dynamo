@@ -23,6 +23,8 @@ use dynamo_backend_common::{
 
 use dynamo_kv_events::zmq_wire::IMAGE_ROUTING_UUID_PREFIX;
 
+use dynamo_backend_common::transport::PromptField;
+
 use crate::client::{self, ModelLimits};
 use crate::disagg;
 use crate::encoder_handoff;
@@ -1370,6 +1372,26 @@ pub(crate) fn build_encode_request(
         }),
         media,
     })
+}
+
+/// Where `GenerateRequest` keeps the prompt's token ids: the `token_ids` arm of `input`
+/// (field 4), then `TokenIds.ids` (field 1).
+pub(crate) struct TokenIdsPrompt;
+
+impl PromptField for TokenIdsPrompt {
+    type Request = pb::GenerateRequest;
+    type Id = u32;
+    const PATH: &'static [u32] = &[4, 1];
+
+    fn take_ids(request: &mut pb::GenerateRequest) -> Option<Vec<u32>> {
+        match request.input.take() {
+            Some(pb::generate_request::Input::TokenIds(token_ids)) => Some(token_ids.ids),
+            other => {
+                request.input = other;
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]

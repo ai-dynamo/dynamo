@@ -12,6 +12,7 @@
 //! no event transformation, no batching, no local indexer — just raw byte relay.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -86,6 +87,20 @@ fn parse_idle_heartbeat_interval(value: Result<String, std::env::VarError>) -> D
 
 fn idle_heartbeat_interval() -> Duration {
     parse_idle_heartbeat_interval(std::env::var(env_llm::DYN_FPM_HEARTBEAT_INTERVAL_MS))
+}
+
+/// After [`FpmDirectPublisher::disable_idle_heartbeat`], a rank counts as left
+/// out by the engine when a peer's newest frame is this much later than its own.
+const LEFT_OUT_AFTER: Duration = Duration::from_millis(500);
+
+/// Whether a rank that got no frame for a heartbeat interval was left out by
+/// an engine that reports its own idle state. Such an engine sends no frame
+/// for a rank without work while a peer has some: a peer then reported well
+/// after this rank, and not long ago. During a long pass, or when the engine
+/// stalls, no rank reports, and none counts as left out.
+fn left_out(own_frame: Duration, newest_frame: Duration, now: Duration) -> bool {
+    newest_frame.saturating_sub(own_frame) >= LEFT_OUT_AFTER
+        && now.saturating_sub(newest_frame) <= 2 * IDLE_HEARTBEAT_INTERVAL
 }
 
 fn report_fpm_trace_init(
@@ -371,6 +386,8 @@ struct ForwardPassMetricsSer<'a> {
     wall_time: f64,
     scheduled_requests: ScheduledRequestMetricsSer,
     queued_requests: QueuedRequestMetricsSer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iteration_id: Option<u64>,
 }
 
 fn serialize_fpm_into(
@@ -379,6 +396,7 @@ fn serialize_fpm_into(
     worker_id: &str,
     dp_rank: u32,
     counter_id: i64,
+    iteration_id: Option<u64>,
 ) -> Result<()> {
     buffer.clear();
     let metrics = ForwardPassMetricsSer {
@@ -404,6 +422,7 @@ fn serialize_fpm_into(
             sum_decode_kv_tokens: snapshot.sum_queued_decode_kv_tokens as i64,
             var_decode_kv_tokens: snapshot.var_queued_decode_kv_tokens,
         },
+        iteration_id,
     };
     metrics
         .serialize(&mut rmp_serde::Serializer::new(buffer).with_struct_map())
@@ -418,12 +437,17 @@ fn serialize_fpm(
     counter_id: i64,
 ) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
-    serialize_fpm_into(&mut buffer, snapshot, worker_id, dp_rank, counter_id)?;
+    serialize_fpm_into(&mut buffer, snapshot, worker_id, dp_rank, counter_id, None)?;
     Ok(buffer)
 }
 
+/// A snapshot and the id of the engine iteration it reports, if the engine
+/// numbers its iterations.
+type RankFrame = (ForwardPassSnapshot, Option<u64>);
+
 struct PendingFpm {
     snapshot: ForwardPassSnapshot,
+    iteration_id: Option<u64>,
     dp_rank: u32,
     counter_id: i64,
 }
@@ -431,13 +455,21 @@ struct PendingFpm {
 /// Live FPM sink that forwards snapshots to the `FpmDirectPublisher`'s
 /// internal serialization pipeline via an mpsc channel.
 struct LiveFpmSink {
-    tx: mpsc::UnboundedSender<ForwardPassSnapshot>,
+    tx: mpsc::UnboundedSender<RankFrame>,
 }
 
 impl FpmSink for LiveFpmSink {
     fn publish(&self, snapshot: ForwardPassSnapshot) -> Result<()> {
+        self.publish_with_iteration_id(snapshot, None)
+    }
+
+    fn publish_with_iteration_id(
+        &self,
+        snapshot: ForwardPassSnapshot,
+        iteration_id: Option<u64>,
+    ) -> Result<()> {
         self.tx
-            .send(snapshot)
+            .send((snapshot, iteration_id))
             .map_err(|_| anyhow::anyhow!("FPM publisher channel closed"))
     }
 }
@@ -449,6 +481,7 @@ impl FpmSink for LiveFpmSink {
 /// event plane from in-process mocker schedulers.
 pub struct FpmDirectPublisher {
     cancel: CancellationToken,
+    idle_heartbeat_enabled: Arc<AtomicBool>,
 }
 
 impl FpmDirectPublisher {
@@ -499,6 +532,7 @@ impl FpmDirectPublisher {
                                     &publisher_worker_id,
                                     pending.dp_rank,
                                     pending.counter_id,
+                                    pending.iteration_id,
                                 ) {
                                     Ok(()) => {
                                         tap_direct_fpm(&payload, trace.as_ref());
@@ -526,7 +560,9 @@ impl FpmDirectPublisher {
         //
         // Each task forwards active-pass snapshots and emits periodic idle
         // heartbeats (zeroed snapshot, wall_time=0.0) when the scheduler is
-        // idle, matching the Python `_FpmPublisherThread` contract.
+        // idle, matching the Python `_FpmPublisherThread` contract. After
+        // `disable_idle_heartbeat` only a rank that the engine leaves out gets
+        // them.
         // All ranks use the value captured when the publisher starts.
         let heartbeat_interval = idle_heartbeat_interval();
         if heartbeat_interval != IDLE_HEARTBEAT_INTERVAL {
@@ -536,6 +572,10 @@ impl FpmDirectPublisher {
                 "FPM idle heartbeat interval overridden"
             );
         }
+        let idle_heartbeat_enabled = Arc::new(AtomicBool::new(true));
+        let started = tokio::time::Instant::now();
+        // When the newest frame of any rank was forwarded, in ms since `started`.
+        let newest_frame_ms = Arc::new(AtomicU64::new(0));
         let mut fpm_publishers = Vec::with_capacity(dp_size as usize);
         for dp_rank in 0..dp_size {
             let (fpm_tx, mut fpm_rx) = mpsc::unbounded_channel();
@@ -544,42 +584,53 @@ impl FpmDirectPublisher {
 
             let pub_tx = pub_tx.clone();
             let cancel_ser = cancel.clone();
+            let idle_heartbeat_enabled = idle_heartbeat_enabled.clone();
+            let newest_frame_ms = newest_frame_ms.clone();
 
             rt.spawn(async move {
                 let mut counter: i64 = 0;
+                let mut own_frame = Duration::ZERO;
                 let heartbeat_sleep = tokio::time::sleep(heartbeat_interval);
                 tokio::pin!(heartbeat_sleep);
 
                 loop {
-                    let snapshot = tokio::select! {
+                    let (snapshot, iteration_id) = tokio::select! {
                         biased;
                         _ = cancel_ser.cancelled() => break,
                         result = fpm_rx.recv() => {
                             match result {
-                                Some(snapshot) => {
+                                Some(frame) => {
                                     // Active pass — reset the heartbeat timer.
                                     heartbeat_sleep
                                         .as_mut()
                                         .reset(tokio::time::Instant::now() + heartbeat_interval);
-                                    snapshot
+                                    own_frame = started.elapsed();
+                                    newest_frame_ms
+                                        .fetch_max(own_frame.as_millis() as u64, Ordering::Relaxed);
+                                    frame
                                 }
                                 None => break,
                             }
                         }
                         _ = &mut heartbeat_sleep => {
-                            // No snapshot for a full heartbeat interval — emit
-                            // zeroed idle heartbeat, then reset for the next
-                            // interval.
                             heartbeat_sleep
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + heartbeat_interval);
-                            ForwardPassSnapshot::default()
+                            let newest_frame =
+                                Duration::from_millis(newest_frame_ms.load(Ordering::Relaxed));
+                            if !idle_heartbeat_enabled.load(Ordering::Relaxed)
+                                && !left_out(own_frame, newest_frame, started.elapsed())
+                            {
+                                continue;
+                            }
+                            (ForwardPassSnapshot::default(), None)
                         }
                     };
 
                     counter += 1;
                     let _ = pub_tx.send(PendingFpm {
                         snapshot,
+                        iteration_id,
                         dp_rank,
                         counter_id: counter,
                     });
@@ -592,7 +643,22 @@ impl FpmDirectPublisher {
             "FPM direct publisher started"
         );
 
-        Ok((Self { cancel }, fpm_publishers))
+        Ok((
+            Self {
+                cancel,
+                idle_heartbeat_enabled,
+            },
+            fpm_publishers,
+        ))
+    }
+
+    /// Leave the idle heartbeats to an engine that reports its own idle state.
+    /// A rank keeps them while the engine sends frames for its peers and none
+    /// for it (see [`left_out`]).
+    pub fn disable_idle_heartbeat(&self) {
+        if self.idle_heartbeat_enabled.swap(false, Ordering::Relaxed) {
+            tracing::info!("FPM direct publisher: idle heartbeat disabled");
+        }
     }
 
     pub fn shutdown(&self) {
@@ -611,6 +677,19 @@ mod tests {
     use super::*;
     use serde::Deserialize;
     use std::collections::HashMap;
+
+    #[test]
+    fn left_out_needs_a_peer_that_reported_later_and_recently() {
+        let at = Duration::from_millis;
+        // A peer reported 600 ms after this rank, 400 ms ago.
+        assert!(left_out(at(1000), at(1600), at(2000)));
+        // The frames of one iteration reach the ranks within moments.
+        assert!(!left_out(at(1000), at(1001), at(2000)));
+        // The rank's own frame is the newest.
+        assert!(!left_out(at(1600), at(1600), at(2600)));
+        // The peer reported later, but the whole engine has been silent since.
+        assert!(!left_out(at(1000), at(1600), at(3601)));
+    }
 
     #[test]
     fn fpm_trace_initialization_errors_are_soft() {
@@ -747,6 +826,7 @@ mod tests {
             "worker-abc",
             0,
             1,
+            None,
         )
         .unwrap();
         serialize_fpm_into(
@@ -755,6 +835,7 @@ mod tests {
             "worker-abc",
             0,
             2,
+            None,
         )
         .unwrap();
 
@@ -767,6 +848,22 @@ mod tests {
         }
         let decoded: Counter = rmp_serde::from_slice(&buffer).unwrap();
         assert_eq!(decoded.counter_id, 2);
+    }
+
+    /// A frame without an iteration id is the frame this serializer wrote
+    /// before the field existed: the key is left out, not written as nil.
+    #[test]
+    fn iteration_id_is_written_only_when_set() {
+        let snapshot = ForwardPassSnapshot::default();
+        let mut buffer = Vec::new();
+
+        serialize_fpm_into(&mut buffer, &snapshot, "w", 0, 1, None).unwrap();
+        let frame: HashMap<String, serde_json::Value> = rmp_serde::from_slice(&buffer).unwrap();
+        assert!(!frame.contains_key("iteration_id"));
+
+        serialize_fpm_into(&mut buffer, &snapshot, "w", 0, 2, Some(7)).unwrap();
+        let frame: HashMap<String, serde_json::Value> = rmp_serde::from_slice(&buffer).unwrap();
+        assert_eq!(frame["iteration_id"], 7);
     }
 
     /// Verify that worker_id and dp_rank can be extracted from the serialized
