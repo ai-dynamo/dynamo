@@ -45,7 +45,7 @@ jobs:
             --remap '^https://github[.]com/ai-dynamo/dynamo/(blob|tree)/main/ file://${{ runner.temp }}/lychee-main-checkout/'
             --include '^file://${{ runner.temp }}/lychee-main-checkout/'
             --exclude-path ".*ATTRIBUTIONS.*"
-            --exclude-path "./lib/llm/tests/data/.*"
+            --exclude-path "./lib/frontend/llm/tests/data/.*"
             --exclude-path "./container/compliance/spdx_licenses/.*"
             --exclude-path "(^|/)lychee/"
             --accept "200..=299, 403, 429"

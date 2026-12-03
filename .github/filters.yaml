@@ -408,9 +408,8 @@ sidecar:
   # acceptable CI fan-out is agreed. Keep the remaining scope narrow for now.
   - 'lib/sidecar/**'
   # The engine crates the sidecars host.
+  # Includes lib/backends/common, the worker host and engine connection every sidecar runs on.
   - 'lib/backends/**'
-  # The worker host and engine connection every sidecar runs on.
-  - 'lib/backend-common/**'
   - '.github/workflows/shared-build-sidecar.yml'
   - 'tests/serve/test_sidecar.py'
   - 'tests/router/common.py'
@@ -522,7 +521,7 @@ rust:
   - '**/Cargo.lock'
   - 'deny.toml'
   # Compiled into the native OpenAPI serializer/deserializer tests.
-  - 'lib/llm/tests/fixtures/openapi/*.json'
+  - 'lib/frontend/llm/tests/fixtures/openapi/*.json'
   # Backend protobuf contracts are compiled by crate build scripts and need the
   # same workspace checks as the backends' Rust sources.
   - 'lib/backends/**/*.proto'
