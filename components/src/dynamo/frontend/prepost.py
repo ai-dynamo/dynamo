@@ -1452,11 +1452,8 @@ class StreamingPostProcessor:
             self._marker_strip_re = _compile_marker_strip_re(
                 tuple(m for m in self._control_markers if m not in owned)
             )
-        # A structured response's leading JSON document is data: a marker spelled
-        # inside one of its strings is literal text and must survive the strip.
-        # Same policy as the Rust unified parser's `owns_structured_json`: any
-        # `response_format` but `text`, answer state from the first token, and
-        # native tool mode.
+        # A marker inside a string of a structured response's leading JSON document
+        # is literal data; the gate mirrors the Rust parser's `owns_structured_json`.
         response_format = request_for_sampling.response_format
         self._structured_json: _StructuredJsonDocument | None = (
             _StructuredJsonDocument()
