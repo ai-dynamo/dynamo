@@ -152,13 +152,6 @@ impl NvExt {
         NvExtBuilder::default()
     }
 
-    pub fn requests_extra_field(&self, name: &str) -> bool {
-        self.extra_fields
-            .iter()
-            .flatten()
-            .any(|field| field == name)
-    }
-
     pub fn has_query_instance_id_annotation(&self) -> bool {
         self.annotations.as_ref().is_some_and(|annotations| {
             annotations
@@ -749,15 +742,15 @@ impl NvExtResponseFieldSelection {
             None
         };
 
-        let routed_experts = if self.routed_experts {
+        let selected_field = |requested: bool, name: &str| {
             input
                 .engine_data
                 .as_ref()
-                .and_then(|data| data.get("routed_experts"))
+                .filter(|_| requested)?
+                .get(name)
                 .cloned()
-        } else {
-            None
         };
+        let routed_experts = selected_field(self.routed_experts, "routed_experts");
 
         let timing = if finish_reason_present && self.timing {
             input.tracker.map(RequestTracker::get_timing_info)
@@ -765,25 +758,9 @@ impl NvExtResponseFieldSelection {
             None
         };
 
-        let metadata_upload = if self.metadata_upload.is_some() {
-            input
-                .engine_data
-                .as_ref()
-                .and_then(|data| data.get("metadata_upload"))
-                .cloned()
-        } else {
-            None
-        };
-
-        let monitor_scores_handle = if self.monitor_scores_handle {
-            input
-                .engine_data
-                .as_ref()
-                .and_then(|data| data.get("monitor_scores_handle"))
-                .cloned()
-        } else {
-            None
-        };
+        let metadata_upload = selected_field(self.metadata_upload.is_some(), "metadata_upload");
+        let monitor_scores_handle =
+            selected_field(self.monitor_scores_handle, "monitor_scores_handle");
 
         let engine_data = if self.engine_data {
             input.engine_data

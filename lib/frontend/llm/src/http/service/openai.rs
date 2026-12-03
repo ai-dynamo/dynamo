@@ -1766,10 +1766,8 @@ async fn completions_single(
     dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     // prepare to process any annotations
-    let require_handle = request
-        .nvext
-        .as_ref()
-        .is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle"));
+    let require_handle =
+        dynamo_frontend_protocols::monitor_scores::requested(request.nvext.as_ref());
     let annotations = request.annotations();
 
     // issue the generate call on the engine
@@ -4821,10 +4819,8 @@ async fn chat_completions(
     let mut response_collector = inflight_guard.response_collector();
     dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
-    let require_handle = request
-        .nvext
-        .as_ref()
-        .is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle"));
+    let require_handle =
+        dynamo_frontend_protocols::monitor_scores::requested(request.nvext.as_ref());
     let annotations = request.annotations();
 
     // issue the generate call on the engine

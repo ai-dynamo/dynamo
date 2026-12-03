@@ -1,11 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::nvext::NvExt;
 use crate::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::openai::completions::NvCreateCompletionResponse;
 use crate::types::Annotated;
 use dynamo_runtime::error::{DynamoError, ErrorType};
 use futures::{Stream, StreamExt};
+
+pub fn requested(nvext: Option<&NvExt>) -> bool {
+    nvext
+        .and_then(|ext| ext.extra_fields.as_ref())
+        .is_some_and(|fields| fields.iter().any(|f| f == "monitor_scores_handle"))
+}
 
 pub fn chat<S>(
     source: S,
@@ -49,12 +56,11 @@ fn require_handle<S, T>(
     source: S,
     required: bool,
     fields: fn(&T) -> (&Option<serde_json::Value>, bool),
-) -> impl futures::Stream<Item = crate::types::Annotated<T>> + Send
+) -> impl Stream<Item = Annotated<T>> + Send
 where
-    S: futures::Stream<Item = crate::types::Annotated<T>> + Send,
+    S: Stream<Item = Annotated<T>> + Send,
     T: Send,
 {
-    use crate::types::Annotated;
     if !required {
         return futures::future::Either::Left(source);
     }
@@ -91,7 +97,6 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn explicit_handle_allows_late_delivery_and_rejects_legacy_workers() {
-        use crate::types::Annotated;
         use serde_json::{Value, json};
         let source = |values: Vec<(Option<Value>, bool)>| {
             futures::stream::iter(values.into_iter().map(Annotated::from_data))

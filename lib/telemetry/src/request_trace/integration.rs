@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use dynamo_frontend_protocols::monitor_scores;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -221,10 +222,7 @@ pub fn wrap_chat_request_end_stream(
     };
 
     // The native preprocessor records finish metadata before the HTTP boundary.
-    let stream = dynamo_frontend_protocols::monitor_scores::chat(
-        stream,
-        nvext.is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle")),
-    );
+    let stream = monitor_scores::chat(stream, monitor_scores::requested(nvext));
     let stream = stream.map(move |response| {
         super::record_chat_finish_reason_metadata(&finish_reason_metadata, &response);
         response
@@ -242,10 +240,7 @@ pub fn wrap_completion_request_end_stream(
     };
 
     // The native preprocessor records finish metadata before the HTTP boundary.
-    let stream = dynamo_frontend_protocols::monitor_scores::text(
-        stream,
-        nvext.is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle")),
-    );
+    let stream = monitor_scores::text(stream, monitor_scores::requested(nvext));
     let stream = stream.map(move |response| {
         super::record_completion_finish_reason_metadata(&finish_reason_metadata, &response);
         response
