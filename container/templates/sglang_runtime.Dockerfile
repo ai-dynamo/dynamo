@@ -7,6 +7,27 @@
 ########## Runtime Image #########
 ##################################
 
+# Workspace files for CI, staged here so that pre_runtime copies them in one
+# layer instead of eleven.
+FROM scratch AS sglang_workspace
+COPY --chmod=775 tests /workspace/tests
+COPY --chmod=775 examples /workspace/examples
+COPY --chmod=775 deploy /workspace/deploy
+COPY --chmod=775 dev /workspace/dev
+COPY --chmod=775 components/src/dynamo/common /workspace/components/src/dynamo/common
+COPY --chmod=775 components/src/dynamo/frontend /workspace/components/src/dynamo/frontend
+COPY --chmod=775 components/src/dynamo/sglang /workspace/components/src/dynamo/sglang
+COPY --chmod=775 components/src/dynamo/mocker /workspace/components/src/dynamo/mocker
+COPY --chmod=775 recipes/ /workspace/recipes/
+# The vllm and trtllm images already copy lib/; sglang did not, so its tests had
+# no lib/llm/tests/data/media fixtures and any test needing a local media clip
+# could only skip. ~32 MB, negligible here and it keeps the three consistent.
+COPY lib /workspace/lib
+COPY --chmod=664 LICENSE /workspace/
+
+# Each RUN, COPY and WORKDIR in this stage adds a layer. Docker's classic image
+# store refuses an image with more than 125 layers, and the Ergo base alone has
+# 96 on arm64, so merge steps rather than add layers.
 FROM ${RUNTIME_IMAGE}:${RUNTIME_IMAGE_TAG} AS pre_runtime
 
 {% set preserve_sglang_stack = device == "cuda" and context.sglang[device_key].get("preserve_runtime_stack", false) %}
@@ -94,11 +115,10 @@ RUN userdel -r ubuntu > /dev/null 2>&1 || true \
     # No chmod needed: umask 002 handles new files, COPY --chmod handles copied content
     # Set umask globally for all subsequent RUN commands (must be done as root before USER dynamo)
     # NOTE: Setting ENV UMASK=002 does NOT work - umask is a shell builtin, not an environment variable
-    && mkdir -p /etc/profile.d && echo 'umask 002' > /etc/profile.d/00-umask.sh
-
-RUN SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')" && \
-    CUBINS_DIR="$SITE_PACKAGES/flashinfer_cubin/cubins" && \
-    if [ -d "$CUBINS_DIR" ]; then \
+    && mkdir -p /etc/profile.d && echo 'umask 002' > /etc/profile.d/00-umask.sh \
+    && SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')" \
+    && CUBINS_DIR="$SITE_PACKAGES/flashinfer_cubin/cubins" \
+    && if [ -d "$CUBINS_DIR" ]; then \
         find "$CUBINS_DIR" -type d -exec chmod g+rwx {} + ; \
     fi
 
@@ -159,21 +179,15 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     pip install --break-system-packages --no-deps \
         /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
         /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
-        /opt/dynamo/wheelhouse/aisim-*.whl
-
-# Install accelerate for diffusion/video worker pipelines (diffusers requires it
-# for enable_model_cpu_offload but the upstream SGLang runtime image omits it)
-RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
-    export PIP_CACHE_DIR=/root/.cache/pip && \
-    pip install --break-system-packages --no-deps "accelerate==1.13.0"
-
-# Install distro: openai>=1.x's _base_client imports it unconditionally, and
-# SGLang server_args eagerly imports sglang.srt.entrypoints.openai.protocol
-# which pulls in openai.types.responses → triggers openai pkg init → import distro.
-# The upstream lmsysorg/sglang runtime installs openai with --no-deps so distro is
-# missing; without this any dynamo.sglang worker fails to import at startup.
-RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
-    export PIP_CACHE_DIR=/root/.cache/pip && \
+        /opt/dynamo/wheelhouse/aisim-*.whl && \
+    # Install accelerate for diffusion/video worker pipelines (diffusers requires it
+    # for enable_model_cpu_offload but the upstream SGLang runtime image omits it)
+    pip install --break-system-packages --no-deps "accelerate==1.13.0" && \
+    # Install distro: openai>=1.x's _base_client imports it unconditionally, and
+    # SGLang server_args eagerly imports sglang.srt.entrypoints.openai.protocol
+    # which pulls in openai.types.responses → triggers openai pkg init → import distro.
+    # The upstream lmsysorg/sglang runtime installs openai with --no-deps so distro is
+    # missing; without this any dynamo.sglang worker fails to import at startup.
     pip install --break-system-packages --no-deps "distro==1.9.0"
 
 # Install gpu_memory_service wheel if enabled (all targets)
@@ -247,15 +261,14 @@ RUN --mount=type=bind,from=ghcr.io/astral-sh/uv:{{ context.dynamo.uv_version }},
 # binary) for the VP9 video-encode path; see requirements.sglang.txt.
 {% if device == "cuda" %}
 RUN --mount=type=bind,source=./container/deps/requirements.sglang.txt,target=/tmp/requirements.sglang.txt \
+    --mount=type=bind,source=./container/compliance,target=/tmp/compliance/compliance \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     export PIP_CACHE_DIR=/root/.cache/pip && \
     [ "$CUDA_MAJOR" = "13" ] || { echo "ERROR: requirements.sglang.txt hardcodes the mooncake-transfer-engine-cuda13 distribution; got CUDA_MAJOR=$CUDA_MAJOR" >&2; exit 1; } && \
     pip install --break-system-packages --force-reinstall --no-deps \
-        --requirement /tmp/requirements.sglang.txt
-
-# Assert what the install left. The pin is repeated from the requirements file
-# on purpose; a test asserts the two agree.
-RUN --mount=type=bind,source=./container/compliance,target=/tmp/compliance/compliance \
+        --requirement /tmp/requirements.sglang.txt && \
+    # Assert what the install left. The pin is repeated from the requirements file
+    # on purpose; a test asserts the two agree.
     PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 2.2.4
 {% else %}
 # mooncake and PyNvVideoCodec are CUDA-only. The mooncake floor names the CUDA 13
@@ -423,32 +436,18 @@ ENV LD_LIBRARY_PATH=/opt/dynamo/nixl-ucx-compat:/opt/dynamo/nixl${LD_LIBRARY_PAT
 {% endif %}
 
 # Copy tests, deploy and components for CI with correct ownership
-COPY --chmod=775 --chown=dynamo:0 tests /workspace/tests
-COPY --chmod=775 --chown=dynamo:0 examples /workspace/examples
-COPY --chmod=775 --chown=dynamo:0 deploy /workspace/deploy
-COPY --chmod=775 --chown=dynamo:0 dev /workspace/dev
-COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/common /workspace/components/src/dynamo/common
-COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/frontend /workspace/components/src/dynamo/frontend
-COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/sglang /workspace/components/src/dynamo/sglang
-COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/mocker /workspace/components/src/dynamo/mocker
-COPY --chmod=775 --chown=dynamo:0 recipes/ /workspace/recipes/
-# The vllm and trtllm images already copy lib/; sglang did not, so its tests had
-# no lib/llm/tests/data/media fixtures and any test needing a local media clip
-# could only skip. ~32 MB, negligible here and it keeps the three consistent.
-COPY --chown=dynamo:0 lib /workspace/lib
-COPY --chmod=664 --chown=dynamo:0 LICENSE /workspace/
+COPY --chown=dynamo:0 --from=sglang_workspace /workspace/ /workspace/
 
 # Enable forceful shutdown of inflight requests
 ENV SGLANG_FORCE_SHUTDOWN=1
 
-# Setup launch banner in common directory accessible to all users
-RUN --mount=type=bind,source=./container/launch_message/runtime.txt,target=/opt/dynamo/launch_message.txt \
-    sed '/^#\s/d' /opt/dynamo/launch_message.txt > /opt/dynamo/.launch_screen
-
 {# oneAPI and /opt/venv come through Docker ENV (SETVARS_COMPLETED=1), which every
    process inherits -- do not move this into a bashrc, which only interactive
    shells read. #}
-RUN chmod 755 /opt/dynamo/.launch_screen && \
+# Setup launch banner in common directory accessible to all users
+RUN --mount=type=bind,source=./container/launch_message/runtime.txt,target=/opt/dynamo/launch_message.txt \
+    sed '/^#\s/d' /opt/dynamo/launch_message.txt > /opt/dynamo/.launch_screen && \
+    chmod 755 /opt/dynamo/.launch_screen && \
     echo 'cat /opt/dynamo/.launch_screen' >> /etc/bash.bashrc && \
 {%- if device == "xpu" %}
     ln -sf /workspace /sgl-workspace/dynamo
