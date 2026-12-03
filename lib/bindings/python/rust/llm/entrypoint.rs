@@ -671,7 +671,7 @@ impl EntrypointArgs {
         }
         runtime_config.validate_config()?;
 
-        // Deprecated no-op retained for callers of EntrypointArgs.
+        // TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
         let _ = enable_anthropic_api;
         let mut frontend_api_config = FrontendApiConfig::from_optional_flags(
             enable_systemone_api,

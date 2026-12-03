@@ -889,7 +889,7 @@ class FrontendArgGroup(ArgGroup):
             choices=["nats", "zmq"],
             env=self.env,
         )
-        # Deprecated no-op for launch commands written before Messages was enabled by default.
+        # TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
         g.add_argument(
             "--enable-anthropic-api",
             action=argparse.BooleanOptionalAction,

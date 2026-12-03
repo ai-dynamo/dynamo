@@ -3164,6 +3164,7 @@ class EntrypointArgs:
         *,
         tls_client_ca_cert_path: Optional[str] = None,
         metrics_prefix: Optional[str] = None,
+        # TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
         enable_anthropic_api: Optional[bool] = None,
         enable_systemone_api: Optional[bool] = None,
         strip_anthropic_preamble: Optional[bool] = None,
