@@ -372,9 +372,6 @@ pub mod llm {
     /// Intended for trusted internal networks with private-CA or self-signed S3 endpoints.
     pub const DYN_LORA_S3_TLS_INSECURE: &str = "DYN_LORA_S3_TLS_INSECURE";
 
-    /// Enable the experimental Anthropic Messages API endpoint (/v1/messages)
-    pub const DYN_ENABLE_ANTHROPIC_API: &str = "DYN_ENABLE_ANTHROPIC_API";
-
     /// Enable the experimental System One typed-decisions endpoint (/v1/systemone)
     pub const DYN_ENABLE_SYSTEMONE_API: &str = "DYN_ENABLE_SYSTEMONE_API";
 
@@ -734,6 +731,11 @@ pub mod llm {
         /// Deprecated alias for `DYN_REQUEST_TRACE_FILE_ROLL_LINES`.
         pub const DYN_REQUEST_TRACE_JSONL_GZ_ROLL_LINES: &str =
             "DYN_REQUEST_TRACE_JSONL_GZ_ROLL_LINES";
+
+        /// Gzip file sink roll threshold in seconds since a segment's first
+        /// record. Unset or `0` disables age-based rolls.
+        pub const DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS: &str =
+            "DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS";
 
         /// Local ZMQ PULL endpoint Dynamo binds for harness tool events.
         pub const DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT: &str =
@@ -1205,7 +1207,6 @@ mod tests {
             llm::DYN_LORA_MAX_CACHE_BYTES,
             llm::DYN_LORA_PATH,
             llm::DYN_LORA_S3_TLS_INSECURE,
-            llm::DYN_ENABLE_ANTHROPIC_API,
             llm::DYN_SERVING_LOAD_PUBLISH,
             llm::DYN_ENABLE_SYSTEMONE_API,
             llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
@@ -1275,6 +1276,7 @@ mod tests {
             llm::request_trace::DYN_REQUEST_TRACE_JSONL_GZ_ROLL_BYTES,
             llm::request_trace::DYN_REQUEST_TRACE_FILE_ROLL_LINES,
             llm::request_trace::DYN_REQUEST_TRACE_JSONL_GZ_ROLL_LINES,
+            llm::request_trace::DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS,
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT,
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC,
             llm::request_trace::DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST,

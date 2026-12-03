@@ -26,6 +26,7 @@ from dynamo.common.configuration.groups.router_args import (
 )
 from dynamo.common.configuration.utils import (
     ArgEnv,
+    Deprecated,
     add_argument,
     add_negatable_bool_argument,
     env_or_default,
@@ -247,7 +248,6 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     event_plane: Optional[str] = None
     chat_processor: str
     chat_processor_config: Optional[Dict[str, Any]] = None
-    enable_anthropic_api: bool
     enable_systemone_api: bool
     strip_anthropic_preamble: bool
     reject_media: bool
@@ -890,14 +890,15 @@ class FrontendArgGroup(ArgGroup):
             choices=["nats", "zmq"],
             env=self.env,
         )
+        # TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
         add_negatable_bool_argument(
             g,
             flag_name="--enable-anthropic-api",
             env_var="DYN_ENABLE_ANTHROPIC_API",
-            default=False,
-            help=(
-                "[EXPERIMENTAL] Enable Anthropic Messages API endpoint (/v1/messages). "
-                "This feature is experimental and may change."
+            default=None,
+            help=argparse.SUPPRESS,
+            deprecated=Deprecated(
+                "nothing: /v1/messages is on by default", remove_in="v1.9"
             ),
             env=self.env,
         )
