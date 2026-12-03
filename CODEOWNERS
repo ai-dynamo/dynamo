@@ -68,6 +68,7 @@
 
 # === frontend  (@ai-dynamo/dynamo-frontend-codeowners) ===
 /lib/lora/                                                                                              @ai-dynamo/dynamo-frontend-codeowners
+/lib/kserve/                                                                                            @ai-dynamo/dynamo-frontend-codeowners
 /lib/http-server/                                                                                       @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/protocols/                                                                                @ai-dynamo/dynamo-frontend-codeowners
 /examples/chat_templates/                                                                               @ai-dynamo/dynamo-frontend-codeowners
@@ -524,7 +525,6 @@ requirements.txt                                                                
 /lib/router/host/src/migration.rs                                                                       @ai-dynamo/dynamo-runtime-codeowners
 /tests/fault_tolerance/migration/                                                                       @ai-dynamo/dynamo-fault-tolerance-codeowners
 /tests/gpu_memory_service/common/                                                                       @ai-dynamo/dynamo-gms-codeowners
-/lib/frontend/llm/src/grpc/protos/                                                                      @ai-dynamo/dynamo-frontend-codeowners
 /components/src/dynamo/common/http/                                                                     @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/discovery/src/lora.rs                                                                     @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/llm/src/entrypoint.rs                                                                     @ai-dynamo/dynamo-frontend-codeowners

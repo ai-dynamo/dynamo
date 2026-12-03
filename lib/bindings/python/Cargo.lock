@@ -2406,6 +2406,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-kserve"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "dynamo-frontend-protocols",
+ "dynamo-model-card",
+ "dynamo-protocols 10.0.2",
+ "half",
+ "prost 0.13.5",
+ "serde",
+ "tonic 0.13.1",
+ "tonic-build 0.13.1",
+ "validator",
+]
+
+[[package]]
 name = "dynamo-kv-events"
 version = "1.8.0"
 dependencies = [
@@ -2559,6 +2575,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-generate-format",
  "dynamo-http-server",
+ "dynamo-kserve",
  "dynamo-kv-router",
  "dynamo-lora",
  "dynamo-metrics",
@@ -2574,7 +2591,6 @@ dependencies = [
  "dynamo-telemetry",
  "dynamo-tokenizers",
  "futures",
- "half",
  "http-body-util",
  "image",
  "mime",
@@ -2592,7 +2608,6 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic 0.13.1",
- "tonic-build 0.13.1",
  "tower",
  "tower-http",
  "tracing",
@@ -2600,7 +2615,6 @@ dependencies = [
  "utoipa 5.5.0",
  "utoipa-swagger-ui",
  "uuid",
- "validator",
 ]
 
 [[package]]

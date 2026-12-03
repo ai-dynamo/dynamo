@@ -225,7 +225,7 @@ fn parse_labels(classes: &[String], class_count: usize) -> Vec<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use dynamo_llm::grpc::service::kserve::inference::DataType::{TypeFp32, TypeString};
+    use dynamo_kserve::inference::DataType::{TypeFp32, TypeString};
     use serde_json::json;
 
     use super::super::tests::{config, resolve, tensor};

@@ -25,6 +25,7 @@ members = [
     "lib/mocker",
     "lib/mocker/engine",
     "lib/router/kv-events",
+    "lib/kserve",
     "lib/router/admission",
     "lib/router/kv-hints",
     "lib/router/kv-indexer",
@@ -128,6 +129,7 @@ dynamo-pool-relay = { path = "lib/global/pool-relay", version = "1.8.0" }
 dynamo-metrics = { path = "lib/metrics", version = "1.8.0" }
 dynamo-data-gen = { path = "lib/data-gen", version = "1.8.0" }
 dynamo-admission = { path = "lib/router/admission", version = "1.8.0" }
+dynamo-kserve = { path = "lib/kserve", version = "1.8.0" }
 dynamo-kv-events = { path = "lib/router/kv-events", version = "1.8.0" }
 dynamo-kv-hashing = { path = "lib/router/kv-hashing", version = "1.8.0" }
 dynamo-kv-hints = { path = "lib/router/kv-hints", version = "1.8.0" }

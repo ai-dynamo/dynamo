@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-// `proto/model_config.proto` is a link to the copy in `lib/frontend/llm/src/grpc/protos`. `cargo package` stores the linked file, so the packaged crate builds outside this workspace.
+// `proto/model_config.proto` is a link to the copy in `lib/kserve/proto`. `cargo package` stores the linked file, so the packaged crate builds outside this workspace.
 const PROTO_DIR: &str = "proto";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

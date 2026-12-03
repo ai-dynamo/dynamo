@@ -11,8 +11,8 @@ use std::sync::LazyLock;
 
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::error::invalid_argument;
-use dynamo_llm::grpc::service::kserve::inference;
-use dynamo_llm::grpc::service::kserve::inference::infer_parameter::ParameterChoice;
+use dynamo_kserve::inference;
+use dynamo_kserve::inference::infer_parameter::ParameterChoice;
 use prost::Message;
 use prost_reflect::{DescriptorPool, DeserializeOptions, DynamicMessage};
 use serde::Deserialize;
@@ -362,8 +362,8 @@ fn json_to_raw(datatype: &str, data: &Value) -> Result<Vec<u8>, String> {
 mod tests {
     use std::collections::HashMap;
 
-    use dynamo_llm::grpc::service::kserve::inference;
-    use dynamo_llm::grpc::service::kserve::inference::infer_parameter::ParameterChoice;
+    use dynamo_kserve::inference;
+    use dynamo_kserve::inference::infer_parameter::ParameterChoice;
     use serde_json::{Value, json};
 
     use super::{decode_infer_response, encode_infer_request, model_config_from_json};

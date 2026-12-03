@@ -22,10 +22,8 @@ pub mod kserve_test {
     }
 
     // For using gRPC client for test
-    pub mod inference {
-        tonic::include_proto!("inference");
-    }
     use dynamo_frontend_protocols::tensor;
+    use dynamo_kserve::inference;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_model_card::model_type::{ModelInput, ModelType};
     use dynamo_model_card::tensor_model;

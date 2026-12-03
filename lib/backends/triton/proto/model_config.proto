@@ -1,1 +1,1 @@
-../../../frontend/llm/src/grpc/protos/model_config.proto
+../../../kserve/proto/model_config.proto

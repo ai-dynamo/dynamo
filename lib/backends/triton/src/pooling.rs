@@ -18,8 +18,8 @@ use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, ErrorType, GenerateContext, HEALTH_CHECK_KEY,
     RawEngine,
 };
-use dynamo_llm::grpc::service::kserve::inference;
-use dynamo_llm::grpc::service::kserve::inference::infer_parameter::ParameterChoice;
+use dynamo_kserve::inference;
+use dynamo_kserve::inference::infer_parameter::ParameterChoice;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
@@ -576,7 +576,7 @@ impl<T: TextTask> RawEngine for TextEngine<T> {
 #[cfg(test)]
 mod tests {
     use dynamo_backend_common::{BackendError, ErrorType, HEALTH_CHECK_KEY};
-    use dynamo_llm::grpc::service::kserve::inference;
+    use dynamo_kserve::inference;
 
     use super::{
         Classify, Embeddings, PromptInput, Rows, TextModel, bytes_tensor, parse_bytes_tensor,

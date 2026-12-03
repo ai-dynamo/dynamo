@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-kserve"
+description = "The KServe v2 gRPC inference protocol as generated Rust types, and its conversions to Dynamo's tensor messages"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[package.metadata.cargo-machete]
+# prost, serde: referenced by protobuf code generated into OUT_DIR.
+ignored = ["prost", "serde"]
+
+[features]
+# `convert`: the conversions between the KServe messages and Dynamo's tensor and completion
+# messages. It brings in dynamo-frontend-protocols and dynamo-model-card; without it the crate is
+# the protocol alone.
+convert = [
+    "dep:anyhow",
+    "dep:dynamo-frontend-protocols",
+    "dep:dynamo-model-card",
+    "dep:dynamo-protocols",
+    "dep:half",
+    "dep:validator",
+]
+
+[dependencies]
+prost = { workspace = true }
+serde = { workspace = true }
+tonic = { workspace = true }
+
+anyhow = { workspace = true, optional = true }
+dynamo-frontend-protocols = { workspace = true, optional = true }
+dynamo-model-card = { workspace = true, optional = true }
+dynamo-protocols = { workspace = true, optional = true }
+half = { version = "2", features = ["serde", "num-traits"], optional = true }
+validator = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[build-dependencies]
+tonic-build = { workspace = true }

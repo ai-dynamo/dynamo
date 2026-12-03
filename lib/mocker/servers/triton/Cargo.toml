@@ -13,7 +13,7 @@ description = "Minimal KServe v2 gRPC mocker used by the Dynamo Triton sidecar t
 readme = "README.md"
 
 [dependencies]
-dynamo-llm = { workspace = true }
+dynamo-kserve = { workspace = true }
 
 async-trait = { workspace = true }
 futures = { workspace = true }

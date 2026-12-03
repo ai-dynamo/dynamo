@@ -18,7 +18,7 @@ areas:
   - lib/frontend/llm/src/entrypoint/input/
   - lib/frontend/llm/src/grpc.rs
   - lib/frontend/llm/src/grpc/
-  - lib/frontend/llm/src/grpc/protos/
+  - lib/kserve/
   - lib/frontend/llm/src/grpc/service.rs
   - lib/frontend/llm/src/grpc/service/
   - lib/http-server/

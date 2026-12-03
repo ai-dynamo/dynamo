@@ -123,7 +123,7 @@ fn encode_base64(row: &[f32]) -> String {
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
-    use dynamo_llm::grpc::service::kserve::inference::DataType::{TypeFp32, TypeString};
+    use dynamo_kserve::inference::DataType::{TypeFp32, TypeString};
     use serde_json::json;
 
     use super::super::tests::{config, resolve, tensor};
