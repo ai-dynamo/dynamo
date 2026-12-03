@@ -18,7 +18,7 @@ use dynamo_backend_common::DynamoError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use dynamo_sidecar_common::{json_to_struct, struct_to_json};
+use dynamo_backend_common::transport::{json_to_struct, struct_to_json};
 
 use crate::client;
 use crate::proto as pb;

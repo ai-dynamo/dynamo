@@ -6,41 +6,13 @@ use std::{
     sync::Arc,
 };
 
-use dynamo_runtime::error::{DynamoError, ErrorType};
+use dynamo_error::{DynamoError, ErrorType};
 use dynamo_scheduler::host::{RoutingConstraints, WorkerConfigLike};
 
 use crate::{
     LoadEstimator, LoraFilter,
     runtime::{RuntimeLoraWorkerFacts, constrain_runtime_lora_workers},
 };
-use dynamo_runtime::pipeline::RouterMode;
-
-pub fn validate_router_mode_for_lora(
-    router_mode: RouterMode,
-    lora_enabled: bool,
-    session_affinity_enabled: bool,
-) -> anyhow::Result<()> {
-    if !lora_enabled {
-        return Ok(());
-    }
-    if session_affinity_enabled
-        && matches!(router_mode, RouterMode::Random | RouterMode::RoundRobin)
-    {
-        anyhow::bail!(
-            "session affinity is unsupported with DYN_LORA_ENABLED and {router_mode:?} routing"
-        );
-    }
-    match router_mode {
-        RouterMode::KV | RouterMode::Random | RouterMode::RoundRobin => Ok(()),
-        RouterMode::Direct
-        | RouterMode::PowerOfTwoChoices
-        | RouterMode::LeastLoaded
-        | RouterMode::DeviceAwareWeighted => anyhow::bail!(
-            "LoRA serving (DYN_LORA_ENABLED) is not supported with router mode {router_mode:?}; \
-             use KV, Random, or RoundRobin for LoRA-aware routing, or disable LoRA serving."
-        ),
-    }
-}
 
 #[derive(Clone, Copy)]
 pub struct RequestPolicy {

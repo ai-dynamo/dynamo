@@ -9,6 +9,7 @@ pub mod controller;
 mod downloader;
 pub mod filter;
 mod huggingface;
+mod id;
 pub mod load_estimator;
 pub mod metrics;
 pub mod policy;
@@ -23,6 +24,7 @@ pub use config::{LoraAllocationConfig, McfConfig};
 pub use controller::LoraController;
 pub use downloader::LoRADownloader;
 pub use filter::LoraFilter;
+pub use id::lora_name_to_id;
 pub use load_estimator::{LoadEstimator, LoadEstimatorConfig};
 pub use routing::{
     AllocationAlgorithmType, LoraAllocator, LoraReplicaConfig, LoraRoutingTable,
@@ -48,9 +50,7 @@ pub const LORA_REQUIRES_REGISTRATION: &str = "lora_requires_registration";
 /// both the KV and non-KV routing paths, so non-LoRA deployments keep the unmodified
 /// routing path with zero added overhead.
 pub fn lora_serving_enabled() -> bool {
-    dynamo_runtime::config::env_is_truthy(
-        dynamo_runtime::config::environment_names::llm::DYN_LORA_ENABLED,
-    )
+    dynamo_truthy::env_is_truthy(dynamo_env_names::llm::DYN_LORA_ENABLED)
 }
 
 #[cfg(test)]

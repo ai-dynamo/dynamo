@@ -9,7 +9,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use dynamo_backend_common::args::{StructuralTagFlag, resolve_structural_tag};
+use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, GenerateContext,
     KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, ModelInput,
@@ -18,7 +19,6 @@ use dynamo_backend_common::{
 use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
 use futures::stream::BoxStream;
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -474,7 +474,7 @@ impl LLMEngine for SglangEngine {
                 request.stop_conditions.min_tokens,
             );
         }
-        let mut grpc_client = listener.pool.stream_client();
+        let channel = listener.pool.stream_channel();
 
         let prompt_tokens = request.token_ids.len() as u32;
         let return_tokens_as_ids = request
@@ -507,7 +507,7 @@ impl LLMEngine for SglangEngine {
                 biased;
                 _ = &mut request_cancellation => None,
                 _ = &mut shutdown_cancellation => None,
-                response = grpc_client.generate(grpc_request) => Some(response),
+                response = client::generate(channel, grpc_request) => Some(response),
             };
             let Some(opened) = opened else {
                 yield Ok(LLMEngineOutput::cancelled().with_usage(usage(prompt_tokens, 0)));
@@ -922,10 +922,10 @@ mod tests {
 
     use std::num::NonZeroUsize;
 
-    use dynamo_backend_common::args::StructuralTagFlag;
+    use dynamo_backend_common::structural_tag::StructuralTagFlag;
+    use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
     use dynamo_backend_common::{BackendError, DynamoError, ErrorType, ModelInput, WorkerConfig};
     use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
-    use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
     use serde_json::json;
 
     use super::{

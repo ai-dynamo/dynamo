@@ -44,7 +44,7 @@ See the [feature support matrix](../../reference/general/compatibility.mdx#featu
         ManagerNode --> HF["hf://<br/>(custom)"]
     ```
 
-    - **Rust core** (`lib/llm/src/lora/`): Downloading, caching, and validation
+    - **Rust core** (`lib/lora/`): Downloading, caching, and validation
     - **Python manager** (`components/src/dynamo/common/lora/`): Custom source support
     - **Worker handlers** (`components/src/dynamo/vllm/handlers.py` and `components/src/dynamo/sglang/request_handlers/handler_base.py`): Backend load/unload and inference integration
   </Accordion>
@@ -405,6 +405,34 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
     List loaded adapters with `GET /v1/loras`. Unload with `DELETE /v1/loras/{lora_name}`.
   </Step>
 </Steps>
+
+## Replace a Loaded Adapter
+
+Loading a name that is already loaded keeps the current adapter. Set `DYN_LORA_HOTSWAP_ENABLED=true` on the worker to replace it with the new `source.uri` instead. A swap waits for the adapter's in-flight requests to finish, then resets the prefix cache.
+
+Give each adapter version its own `source.uri`. The worker downloads a remote source, such as `s3://` or `hf://`, once and caches it by URI, so loading the same URI again reuses the cached copy even if the files behind it changed.
+
+RL trainers that update the adapter every step under live traffic can add `"load_inplace": true` to the load request. This is supported on vLLM workers:
+
+```json
+{
+  "lora_name": "policy",
+  "source": {"uri": "s3://my-loras/policy/step-42"},
+  "load_inplace": true
+}
+```
+
+The weights are then replaced right away, under the same LoRA ID: in-flight requests continue on the new weights, and the prefix cache is kept. vLLM keys cached prefixes by adapter name and checkpoint path, so versions loaded from different URIs never share them. The KV router matches cached blocks by adapter name only. To keep it from routing a request toward blocks from an older version, send the version as `nvext.cache_salt` in each generation request:
+
+```json
+{
+  "model": "policy",
+  "messages": [{"role": "user", "content": "Hello"}],
+  "nvext": {"cache_salt": "step-42"}
+}
+```
+
+Requests already running keep the previous checkpoint path, and vLLM reloads the adapter from it if it evicts the adapter from its CPU LoRA cache. An in-place swap therefore requires every adapter on the worker to fit in that cache (`--max-cpu-loras`, which defaults to `--max-loras`). After the swap, loading a new adapter past that limit fails until the adapter has no requests in flight.
 
 ## KV Cache-Aware LoRA Routing
 

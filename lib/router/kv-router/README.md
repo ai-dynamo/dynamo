@@ -54,7 +54,7 @@ A statically linked worker-selection policy or request classifier depends on thi
 | Module | Holds | Compatibility |
 |---|---|---|
 | `plugins::{worker_selection, request_classifier}` | The plugin API, one module per kind of plugin; the root `plugins` module holds only what both share, including the worker rows both read | Can change in a minor release; each change is listed in that release's deprecation notes |
-| `plugins::experimental` | The dispatch gate, hint policies, resident block counts, decode progress; one submodule each, imported by name. An API's names move into a kind's module when it is ready | None: can change or be removed in any release |
+| `plugins::experimental` | The dispatch gate, resident block counts, decode progress; one submodule each, imported by name. An API's names move into a kind's module when it is ready | None: can change or be removed in any release |
 | `plugins::testing` | `SelectionCase`, which runs a policy over a described request and workers, `SelectionCase::classify`, `classify`, and `classify_request` for classifier tests, `SelectionCase::dispatch_head` for dispatch-gate tests, and `registered_policy` and `registered_classifier` for registration tests; import it only from tests and benches | Same as the plugin API, except `SelectionCase::dispatch_head`, which returns an experimental type and follows the dispatch gate |
 | `plugins::host` | What a routing host names to resolve and run plugins: `RouterPlugins`, `RouterPluginRegistryHostExt`, `check_role`, the policy-file entry types, the hosted picker | Not for plugin crates |
 
@@ -110,7 +110,7 @@ see the deprecations page. In-tree hosts import the owner's `host` module; plugi
 |---|---|
 | root re-exports of stage and kernel items (`WorkerSelectionPolicy`, `LocalScheduler`, `KvSchedulerError`, `SelectionConfig`, ...) | the owner's `host` module, `plugins::{worker_selection, request_classifier}`, or `config::` |
 | `protocols::*` | `dynamo_router_protocol`, `dynamo_kv_events` (`event`, `placement`, `residency`), `dynamo_kv_hashing::routing`, `dynamo_kv_hints`, `dynamo_scheduler` |
-| `protocols::ActiveLoad` | `dynamo_state_sync::load::ActiveLoad` (the message now lives in `lib/state-sync`, which depends on this crate) |
+| `protocols::ActiveLoad` | `dynamo_state_sync::load::ActiveLoad` (the message now lives in `lib/router/state-sync`, which depends on this crate) |
 | `identity::*` | `dynamo_router_protocol::identity` (indexer identity specs: `dynamo_kv_indexer`) |
 | `indexer::*`, `concurrent_radix_tree_compressed`, `nested_map`, `approx`, `radix_tree`, `session_prefix_index` | `dynamo_kv_indexer` (`host`, `cuckoo`, `api`) |
 | `sequences`, `multi_worker_sequence`, `sequence` | `dynamo_slot_tracker` (`host`) |
@@ -127,7 +127,7 @@ see the deprecations page. In-tree hosts import the owner's `host` module; plugi
 
 ## Working rules
 
-- Router configuration serialized inside a model deployment card is part of the N-2 worker/frontend wire contract described in `lib/llm/AGENTS.md`; keep compatibility handling narrow and give a deprecated wire field a versioned removal TODO.
+- Router configuration serialized inside a model deployment card is part of the N-2 worker/frontend wire contract described in `lib/frontend/llm/AGENTS.md`; keep compatibility handling narrow and give a deprecated wire field a versioned removal TODO.
 - `validator` and `rand` carry a disproportionate transitive footprint for the small amount of functionality this crate needs; prefer local validation and `fastrand`, and do not reintroduce them without a measured need. Keep `axum` and `reqwest` default features disabled and enable only the features this crate uses.
 - Use `FxHashMap` / `FxHashSet` for internal numeric keys and hot paths; use the standard hash collections for text keys or externally controlled values such as `request_id`.
 - Engine hash invariant: within one indexer/hash domain, engine-published local block hashes and external sequence hashes are deterministic and consistent across workers (a unique local block chain maps to one unique external sequence-hash chain, and vice versa). Treat a violation as a producer, configuration, or protocol error; do not revalidate it by scanning per-worker external-hash ownership on request lookup or scheduling hot paths.

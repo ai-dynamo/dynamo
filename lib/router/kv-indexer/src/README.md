@@ -110,7 +110,7 @@ RadixTree
 
 RadixBlock
 ├── state.edge: Vec<(LocalBlockHash, SeqHash)>
-├── state.edge_index: HashMap<SeqHash, Position>
+├── state.edge_index: EdgeIndex (u32 positions; edges of 16 blocks or fewer are scanned)
 ├── state.worker_cutoffs: HashMap<Worker, Position>
 ├── state.full_edge_workers: HashSet<Worker>
 ├── children: HashMap<LocalBlockHash, SharedRadixBlock>

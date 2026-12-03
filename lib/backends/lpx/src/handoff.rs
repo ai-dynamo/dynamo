@@ -14,8 +14,8 @@
 //! `KvSessionRef.attributes_struct`. It checks only the envelope: the engine
 //! validates the producer contract, as it does for its own request plane.
 
+use dynamo_backend_common::transport::json_to_struct;
 use dynamo_backend_common::{DynamoError, PrefillResult};
-use dynamo_sidecar_common::json_to_struct;
 use serde_json::{Map, Value};
 
 use crate::client::invalid_argument;

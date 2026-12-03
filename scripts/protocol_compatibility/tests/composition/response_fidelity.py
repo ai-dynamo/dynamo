@@ -3,9 +3,9 @@
 """Check composed success-response schemas against shared Rust serialization fixtures.
 
 Run with --spec pointing to a composed OpenAPI 3.2 export. Cases in
-lib/llm/tests/fixtures/openapi/responses.json cover unary bodies and stream payloads;
+lib/frontend/llm/tests/fixtures/openapi/responses.json cover unary bodies and stream payloads;
 the checks also remove required fields to catch overly permissive schemas.
-Run lib/llm/tests/protocols/openapi_response_schema.rs at the same revision to
+Run lib/frontend/llm/tests/protocols/openapi_response_schema.rs at the same revision to
 verify the fixtures still match serialization. This suite does not exercise a
 server, error responses, or stream ordering.
 """
@@ -75,7 +75,8 @@ def check(spec: dict) -> int:
 
     cases = json.loads(
         (
-            Path(__file__).parents[4] / "lib/llm/tests/fixtures/openapi/responses.json"
+            Path(__file__).parents[4]
+            / "lib/frontend/llm/tests/fixtures/openapi/responses.json"
         ).read_text()
     )["cases"]
     for case in cases:

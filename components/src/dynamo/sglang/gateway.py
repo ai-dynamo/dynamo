@@ -126,10 +126,17 @@ def validate_gateway_mode(server_args, dynamo_args, count: int) -> None:
             "lives in each gateway process"
         )
     if getattr(server_args, "enable_forward_pass_metrics", False):
+        port_hint = (
+            " DYN_FORWARDPASS_METRIC_PORT is set and enables these metrics automatically."
+            if os.environ.get("DYN_FORWARDPASS_METRIC_PORT")
+            else ""
+        )
         raise ValueError(
             "gateway mode is not supported with --enable-forward-pass-metrics: the "
             "schedulers stamp forward-pass metrics with the identity of the process "
-            "that created the engine, which serves no requests in gateway mode"
+            "that created the engine, which serves no requests in gateway mode."
+            f"{port_hint} To keep these metrics, use one gateway "
+            "(--gateway-workers 1 and --tokenizer-worker-num 1)."
         )
     if os.environ.get(SNAPSHOT_CONTROL_DIR_ENV):
         raise ValueError(

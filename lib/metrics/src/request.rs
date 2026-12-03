@@ -8,7 +8,7 @@ use crate::load::{
 use crate::prometheus_names::{
     clamp_u64_to_i64, frontend_service, name_prefix, sanitize_frontend_prometheus_prefix,
 };
-use dynamo_error::{DynamoError, ErrorType as DynamoErrorType};
+use dynamo_error::DynamoError;
 use prometheus::{
     GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts,
     core::{Collector, Desc},
@@ -56,77 +56,6 @@ fn record_failure_into(counter: &IntCounterVec, error: &DynamoError) {
 
 pub fn record_failure(error: &DynamoError) {
     record_failure_into(&DYNAM_FAILURES_TOTAL, error);
-}
-
-/// Check whether an error chain indicates the request was rejected.
-pub fn request_was_rejected(err: &(dyn std::error::Error + 'static)) -> bool {
-    // Both overload flavors are client-visible rejections (HTTP 529). They differ
-    // only in whether migration may retry elsewhere.
-    const REJECTION: &[DynamoErrorType] = &[
-        DynamoErrorType::ResourceExhausted,
-        DynamoErrorType::WorkerOverloaded,
-    ];
-    const NON_REJECTION: &[DynamoErrorType] = &[];
-    dynamo_error::match_error_chain(err, REJECTION, NON_REJECTION)
-}
-
-/// User-facing body for a request whose caller-supplied deadline elapsed
-/// before dispatch; shared by every HTTP surface so the wording stays uniform.
-pub const REQUEST_DEADLINE_EXCEEDED_MESSAGE: &str = "request deadline exceeded";
-
-/// Identify a deadline that expired while waiting in the router's queue.
-pub fn request_deadline_exceeded(err: &(dyn std::error::Error + 'static)) -> bool {
-    queue_deadline_error(err).is_some()
-}
-
-pub fn queue_deadline_error<'a>(
-    err: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a DynamoError> {
-    let mut current = Some(err);
-    while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<DynamoError>()
-            && error.reason().as_str() == "router.queue_deadline_exceeded"
-        {
-            return Some(error);
-        }
-        current = error.source();
-    }
-    None
-}
-
-/// Check whether an error chain indicates that no backend worker is available
-/// to this request. Both flavors are HTTP 503; they differ only in whether
-/// migration may retry elsewhere.
-pub fn request_was_unavailable(err: &(dyn std::error::Error + 'static)) -> bool {
-    const UNAVAILABLE: &[DynamoErrorType] = &[
-        DynamoErrorType::Unavailable,
-        DynamoErrorType::WorkerUnavailable,
-    ];
-    const AVAILABLE: &[DynamoErrorType] = &[];
-    dynamo_error::match_error_chain(err, UNAVAILABLE, AVAILABLE)
-}
-
-/// Check whether an error chain indicates the request was cancelled.
-pub fn request_was_cancelled(err: &(dyn std::error::Error + 'static)) -> bool {
-    const CANCELLATION: &[DynamoErrorType] = &[
-        DynamoErrorType::Cancelled,
-        DynamoErrorType::Backend(dynamo_error::BackendError::Cancelled),
-    ];
-    const NON_CANCELLATION: &[DynamoErrorType] = &[];
-    dynamo_error::match_error_chain(err, CANCELLATION, NON_CANCELLATION)
-}
-
-pub fn request_was_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
-    use dynamo_error::BackendError;
-
-    const TIMEOUT: &[DynamoErrorType] = &[
-        DynamoErrorType::ResponseTimeout,
-        DynamoErrorType::ConnectionTimeout,
-        DynamoErrorType::Backend(BackendError::ResponseTimeout),
-        DynamoErrorType::Backend(BackendError::ConnectionTimeout),
-    ];
-    const NON_TIMEOUT: &[DynamoErrorType] = &[];
-    dynamo_error::match_error_chain(err, TIMEOUT, NON_TIMEOUT)
 }
 
 pub use prometheus::Registry;

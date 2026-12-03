@@ -7,7 +7,7 @@
 //!
 //! The two traits [`SequencePublisher`] and [`SequenceSubscriber`] abstract the runtime-specific
 //! transport (e.g., NATS EventPublisher, Prometheus gauges) so that all business logic lives in
-//! this crate while the runtime glue stays in `lib/llm`.
+//! this crate while the runtime glue stays in `lib/frontend/llm`.
 
 use dynamo_tokens::SequenceHash;
 use parking_lot::Mutex;

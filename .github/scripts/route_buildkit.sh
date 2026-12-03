@@ -16,12 +16,12 @@
 #   - Group 1 (general):     dynamo runtime, planner, frontend,
 #                            operator, snapshot, power-agent  (cuda13.0 base)
 #   - Group 2 (trtllm):      TRT-LLM runtime / dev / efa      (cuda13.4 base)
-#                            Triton                           (cuda13.1 base)
+#                            Triton                           (cuda13.5 base)
 #
 # Groups follow the dynamo_base image tag, not the framework: that is where the
 # rendered Dockerfiles diverge, since manylinux_${ARCH}, wheel_builder_base and
 # runtime_wheel_builder are shared by every build kind. TRT-LLM and Triton use
-# one group. Triton is still on the cuda13.1 base (see the triton block in
+# one group, but their base tags differ (see the trtllm and triton blocks in
 # container/context.yaml). vLLM and SGLang share
 # one because their build filters differ, and a dedicated pool for either would
 # idle whenever only the other changed.

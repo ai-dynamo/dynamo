@@ -13,7 +13,8 @@ use dynamo_frontend_protocols::worker::{preprocessed_mm_identifier, preprocessed
 use serde::Deserialize;
 
 use crate::client;
-use dynamo_sidecar_common::{json_to_struct_v14, struct_to_json_v14};
+use dynamo_backend_common::transport::v14::PromptField;
+use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
 
 /// Payload names and peer, used only to name the source in codec errors.
 const PEER: &str = "vLLM";
@@ -27,7 +28,7 @@ const MM_HASHES_KEY: &str = "mm_hashes";
 const IMAGE_URL_KEY: &str = "image_url";
 const VIDEO_URL_KEY: &str = "video_url";
 const AUDIO_URL_KEY: &str = "audio_url";
-// Must match DYNAMO_CACHE_SALT_PREFIX in lib/kv-events/src/zmq_wire/extra_keys.rs.
+// Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
 const DYNAMO_CACHE_SALT_PREFIX: &str = "dynamo-cache-salt:";
 
 const MAX_PREPROCESSED_MM_BYTES: usize = 16 * 1024 * 1024;
@@ -1733,6 +1734,26 @@ fn normalize_logprob(logprob: f32) -> f64 {
         f64::from(logprob).max(VLLM_LOGPROB_FLOOR)
     } else {
         VLLM_LOGPROB_FLOOR
+    }
+}
+
+/// Where `GenerateRequest` keeps the prompt's token ids: the `token_ids` arm of `prompt`
+/// (field 4), then `TokenIds.ids` (field 1).
+pub(crate) struct TokenIdsPrompt;
+
+impl PromptField for TokenIdsPrompt {
+    type Request = pb::GenerateRequest;
+    type Id = u32;
+    const PATH: &'static [u32] = &[4, 1];
+
+    fn take_ids(request: &mut pb::GenerateRequest) -> Option<Vec<u32>> {
+        match request.prompt.take() {
+            Some(pb::generate_request::Prompt::TokenIds(token_ids)) => Some(token_ids.ids),
+            other => {
+                request.prompt = other;
+                None
+            }
+        }
     }
 }
 

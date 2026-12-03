@@ -13,7 +13,7 @@
 //!     parameters:
 //!       router_temperature: 0.5
 //!     hints:                                   # optional: the role's hints, in run order
-//!       - type: my_hint                        # any linked hint policy
+//!       - type: kv_fetch                       # a hint policy Dynamo ships
 //! ```
 //!
 //! A role whose entry lists no `hints` runs its default hints; `hints: []` runs none.

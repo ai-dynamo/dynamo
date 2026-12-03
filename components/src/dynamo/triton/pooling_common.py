@@ -36,7 +36,7 @@ TYPE_FP32: Final[int] = TritonModelConfigPb.DataType.TYPE_FP32
 # maps that to ``BackendError::InvalidArgument`` in ``engine.rs``, which the
 # frontend's classify and embeddings routes surface as HTTP 400. See
 # ``lib/bindings/python/rust/engine.rs::py_err_to_dynamo`` and
-# ``lib/llm/src/http/service/openai.rs::test_backend_invalid_argument_surfaces_as_400``.
+# ``lib/frontend/llm/src/http/service/openai.rs::test_backend_invalid_argument_surfaces_as_400``.
 
 
 def resolve_string_input_name(
@@ -192,7 +192,7 @@ def reject_unsupported_controls(
 def extract_text_input(input_field: Any, task_label: str) -> list[str]:
     """Convert the request's ``input`` field to a list of text prompts.
 
-    Both ``ClassificationInput`` (lib/frontend-protocols/src/openai/classify.rs)
+    Both ``ClassificationInput`` (lib/frontend/protocols/src/openai/classify.rs)
     and ``EmbeddingInput`` (dynamo_protocols::types) are untagged enums
     over single-str / list-of-str / single-token-list / list-of-token-lists.
     The handler accepts text variants only; token-ID variants need per-model

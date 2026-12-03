@@ -12,6 +12,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
+dynamo-env-names = { workspace = true }
 dynamo-error = { workspace = true }
 
 anyhow = { workspace = true }

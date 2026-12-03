@@ -24,7 +24,7 @@ use dynamo_frontend_protocols::openai::validate;
 use dynamo_frontend_protocols::openai::{convert_backend_top_logprobs, token_to_utf8_bytes};
 use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PromptLogprobs};
 use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
-use dynamo_llm::preprocessor::media::max_data_url_bytes;
+use dynamo_preprocessor::media::max_data_url_bytes;
 
 /// Token-in/token-out generation request.
 ///

@@ -237,12 +237,6 @@ def _bindings() -> tuple[RustBinding, ...]:
             "PyO3 code generation for the dynamo._core module.",
             "lib/bindings/python/codegen",
         ),
-        _binding(
-            "libdynamo_llm",
-            "C",
-            "C bindings for the Dynamo LLM library.",
-            "lib/bindings/c",
-        ),
     )
 
 

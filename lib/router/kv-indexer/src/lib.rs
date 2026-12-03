@@ -61,6 +61,7 @@ mod compressed_radix;
 mod concurrent_radix_tree_compressed;
 mod config;
 pub mod cuckoo;
+mod edge_index;
 pub mod host;
 mod identity;
 mod kv_hints;

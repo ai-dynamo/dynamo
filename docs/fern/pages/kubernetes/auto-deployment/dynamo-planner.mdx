@@ -5,42 +5,40 @@ title: Tune the Planner
 subtitle: Pick the right Planner optimization target and scaling knobs for your workload, and validate the choice before it scales GPUs.
 ---
 
-The [Auto Deploy with DGDR](auto-deploy-with-dgdr.md) guide shows how to turn the Planner on with a few lines under `features.planner`. This page picks up where that leaves off: which Planner knobs actually change behavior, and when to reach for each one.
+import { TableCodeStyles } from "@/components/TableCodeStyles";
 
-The Planner exposes a long list of fields. Most workloads only need a handful. This guide covers the ones that matter — the optimization target, the two SLA scaling modes, the guardrails that keep scaling safe, and the optional knobs to reach for when you see a specific symptom — and points to the [PlannerConfig reference](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#plannerconfig-reference) for the rest. Set every field under `spec.features.planner` in the DGDR; DGDR passes the object through to the Planner service.
+<TableCodeStyles />
 
-<Note>
-This is a how-to for tuning a Planner you have already enabled. For why LLM inference needs a purpose-built autoscaler and the prefill/decode scaling model, read the [Planner overview](../../developer-guide/knowledge-base/modular-components/planner/overview.md) first. For the exhaustive field table, see the [Planner Guide](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md).
-</Note>
+Use this guide after [Get Started with Planner](planner-get-started.mdx) when you
+have specific latency targets or need to change how aggressively the deployment
+scales. Keep the default policy until observed queues, latency, or GPU use give
+you a reason to change it.
 
-## Two levels of tuning
-
-Planner tuning happens at two levels, and it helps to keep them separate:
-
-1. **The optimization target** (`optimization_target`) picks the overall strategy — how the Planner decides it needs to scale at all. This is the first knob everyone touches.
-2. **The SLA scaling modes** (`enable_throughput_scaling`, `enable_load_scaling`) tune *how* the Planner scales, but only when the target is `sla`. They are ignored for every other target.
-
-<Warning>
-`optimization_target: throughput` and `enable_throughput_scaling` are **different knobs** despite the shared word. The first is a simple, zero-config target that scales on queue depth and KV-cache utilization. The second is a predictive scaling *mechanism* that only runs under `optimization_target: sla`. Setting `enable_throughput_scaling` while the target is `throughput` does nothing. Level 1 chooses the strategy; level 2 only applies once you have chosen `sla`.
-</Warning>
+For latency-sensitive workloads without numeric targets, `optimization_target: latency` scales up earlier. For explicit response-start and token-latency targets,
+follow the SLA workflow below. For custom thresholds and all supported choices,
+see [Choose a Planner Mode](../../developer-guide/knowledge-base/modular-components/planner/choose-planner-mode.md).
 
 <Steps toc={true}>
 <Step title="Choose an optimization target" id="choose-an-optimization-target">
-`optimization_target` is the knob to set first. It has four values, in rough order of how much setup they need:
+Use `optimization_target: sla` when you have a target for Time To First Token
+(TTFT), how long a response takes to start, and Inter-Token Latency (ITL), the time
+between generated tokens. Set both values in milliseconds under
+`spec.features.planner` in a new DynamoGraphDeploymentRequest (DGDR).
 
-| Target | How it scales | Needs SLA targets? | Needs profiling? |
-|---|---|:---:|:---:|
-| `throughput` (default) | Static thresholds on queue depth and KV-cache utilization | No | No |
-| `latency` | Same as `throughput`, but scales up earlier and tolerates less queuing | No | No |
-| `load` | User-defined prefill queue-token and decode KV-utilization thresholds | No | No |
-| `sla` | Planner engine queries backed directly by the AIC core wheel, targeting specific TTFT/ITL values | Yes | Recommended |
+Planner uses performance-model estimates to recommend capacity. A target is not
+a guarantee for every request or a particular latency percentile. Measure the
+observed request latency and the fraction of requests meeting your requirements
+when validating the configuration.
 
-**Reach for each when:**
+The default `throughput` target and the `latency` and `load` targets use engine
+load thresholds. They ignore `ttft_ms`, `itl_ms`, and the two scaling-method
+switches below. Select `sla` before setting those fields.
 
-- **`throughput`** — Start here. It works out of the box with no SLA targets and no profiling data, and it's the right default when you don't yet have latency requirements to hit.
-- **`latency`** — Switch when your workload is latency-sensitive and you'd rather over-provision than let requests queue. It uses the same thresholds as `throughput` with a more aggressive trigger.
-- **`load`** — Use when you want to drive scaling directly from thresholds you set — prefill queue tokens and decode KV-cache utilization — instead of the built-in ones. Good when you understand your engine's saturation points and want explicit control without committing to full SLA modeling.
-- **`sla`** — Use when you need to hold a specific TTFT and ITL. This is the only target that models engine performance to translate "keep P95 TTFT under 500 ms" into replica counts. It's the most powerful and the most involved — the rest of this page is mostly about tuning it.
+</Step>
+<Step title="Tune SLA mode: throughput vs. load scaling" id="tune-sla-mode-throughput-vs-load-scaling">
+Start with both predictive sizing and reactive load correction enabled. The
+predictive method provides baseline capacity; the reactive method responds to
+bursts above that baseline.
 
 ```yaml
 spec:
@@ -48,35 +46,6 @@ spec:
     planner:
       mode: disagg
       backend: vllm
-      optimization_target: latency   # throughput | latency | load | sla
-```
-
-<Note>
-For `throughput`, `latency`, and `load`, the Planner enables load-based scaling automatically and ignores `ttft_ms`/`itl_ms`. Those SLA targets and the two `enable_*_scaling` knobs below only take effect under `optimization_target: sla`.
-</Note>
-
-</Step>
-<Step title="Tune SLA mode: throughput vs. load scaling" id="tune-sla-mode-throughput-vs-load-scaling">
-Under `optimization_target: sla`, two scaling mechanisms decide when to change replica counts. You enable them independently, and **at least one must be on.**
-
-| | Throughput-based (`enable_throughput_scaling`) | Load-based (`enable_load_scaling`) |
-|---|---|---|
-| **Default** | `true` | `false` |
-| **How it decides** | Predicts traffic, computes the replica count needed to meet SLA | Reacts to live ForwardPassMetrics from running engines |
-| **Cadence** | Long — `throughput_adjustment_interval_seconds` (default `180`) | Short — `load_adjustment_interval_seconds` (default `5`) |
-| **Role** | Sets a stable capacity floor | Handles bursts above that floor |
-| **Best for** | Predictable traffic, steady-state planning | Bursty or hard-to-predict traffic |
-
-**Reach for each when:**
-
-- **Throughput-based scaling** gives you stable, prediction-driven capacity planning. Keep it on (the default) when traffic is reasonably predictable and you want the Planner to hold a sensible baseline rather than chase every spike.
-- **Load-based scaling** reacts fast — it reads per-iteration engine metrics and adjusts on a short interval, so it catches bursts that prediction misses. Turn it on when traffic is spiky.
-- **Both together** is the recommended production setup: throughput-based scaling sets the long-term floor, and load-based scaling adjusts above it in real time. When you enable both, keep `throughput_adjustment_interval_seconds` well above `load_adjustment_interval_seconds` so the two mechanisms don't fight.
-
-```yaml
-spec:
-  features:
-    planner:
       optimization_target: sla
       enable_throughput_scaling: true
       enable_load_scaling: true
@@ -84,6 +53,23 @@ spec:
       itl_ms: 50.0
       pre_deployment_sweeping_mode: rapid
 ```
+
+| Method | Input and role | Default cadence |
+|---|---|---|
+| Throughput-based (`enable_throughput_scaling`) | Forecast traffic and estimate capacity needed for the latency targets | 180 seconds |
+| Load-based (`enable_load_scaling`) | Read current engine load and correct short-term overload | 5 seconds |
+
+When both methods are enabled, the reactive interval must be shorter than the
+predictive interval. At least one method must be enabled. Under `sla`, predictive sizing is on and reactive
+correction is off by default; the example explicitly enables both.
+
+<Note>
+The `throughput` optimization target uses queue and KV-utilization thresholds.
+The similarly named `enable_throughput_scaling` switch enables predictive sizing
+only under `sla`. See the
+[target and method selection guide](../../developer-guide/knowledge-base/modular-components/planner/choose-planner-mode.md#choose-scaling-methods-for-an-sla)
+when changing either setting.
+</Note>
 
 ### Warm up the performance model
 
@@ -113,7 +99,7 @@ Whatever target you choose, a few knobs bound what the Planner is allowed to do.
 | `max_gpu_budget` | `8` | Ceiling on total GPUs the Planner may allocate. Your cost cap — scaling never exceeds it. |
 | `load_scaling_down_sensitivity` | `80` | How eagerly SLA-mode load-based scaling removes replicas (100 = aggressive). Lower it to scale down less often; 0 blocks model-based scale-down, but a fully idle pool still shrinks one replica at a time to its endpoint floor (minimum 1). Ignored unless `optimization_target` is `sla`. |
 
-The endpoint floors and `load_scaling_down_sensitivity` matter most because of how scale-down works: when the Planner removes a worker, it terminates it **without draining in-flight requests**, so requests mid-prefill on that worker fail. In disaggregated deployments this can also fail decode workers waiting on a KV-cache transfer from the terminated prefill worker. To reduce the blast radius, set each component floor above its steady-state requirement and, with `optimization_target: sla`, lower `load_scaling_down_sensitivity` so model-based scale-down fires less often. The floors are what keep capacity on an idle pool: when every worker is idle, the Planner removes replicas whatever the sensitivity. See [Current Limitations](../../developer-guide/knowledge-base/modular-components/planner/overview.md#current-limitations) for the full caveat. To delay or block scale-downs by symptom instead, see [When to tune the scaling knobs](#when-to-tune-the-scaling-knobs).
+The endpoint floors and `load_scaling_down_sensitivity` matter most because scale-down terminates a worker **without draining in-flight requests**. To reduce the blast radius, set each component floor above its steady-state requirement and, with `optimization_target: sla`, lower `load_scaling_down_sensitivity` so model-based scale-down fires less often. The floors are what keep capacity on an idle pool: when every worker is idle, the Planner removes replicas whatever the sensitivity. See [scale-down limitations](../../developer-guide/knowledge-base/modular-components/planner/planner-operations.md#general) for the full caveat. To delay or block scale-downs by symptom instead, see [When to tune the scaling knobs](#when-to-tune-the-scaling-knobs).
 
 </Step>
 <Step title="Validate before you scale for real" id="validate-before-you-scale-for-real">
@@ -130,12 +116,32 @@ spec:
       advisory: true
 ```
 
-Watch the recommended counts against your actual traffic — `dynamo_planner_predicted_num_prefill_replicas` and `dynamo_planner_predicted_num_decode_replicas`, or the Replica Counts plot in the [diagnostics reports](../../developer-guide/knowledge-base/modular-components/planner/overview.md#html-diagnostics-reports), which overlays recommendations on actual replicas. Use advisory mode when validating new SLA targets, evaluating a config change, or confirming how the Planner would react to production traffic. Once the recommendations look right, drop `advisory: true` and let it scale.
+Compare the recommended counts with actual replicas in the
+[diagnostics reports](../../developer-guide/knowledge-base/modular-components/planner/planner-operations.md#html-diagnostics-reports).
+The `dynamo_planner_predicted_num_prefill_replicas` and
+`dynamo_planner_predicted_num_decode_replicas` metrics also expose the
+recommendations. Check these over representative traffic before enabling
+actuation.
+
+Before creating the final deployment with `advisory: false`, set its replica
+floors and GPU budget, then validate scale-up and scale-down on a development
+workload.
+
+<Note>
+Choose advisory mode before submitting a DGDR. Its spec becomes immutable when
+profiling starts, and a DGD generated in advisory mode does not enable worker
+scaling adapters. To try applied scaling after evaluating an advisory deployment,
+create a separate non-advisory DGDR with a different name and an available GPU
+budget. Changing the completed DGDR's Planner fields does not reconfigure its
+running deployment.
+</Note>
 
 To replay a recorded trace through the same configuration offline, see [Simulate Planner Decisions with AISimulate](../../developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx). With `advisory: true` the replay also keeps the replicas fixed and only reports the recommendations; set `advisory: false` in the replay to simulate the scaling.
 
 </Step>
 </Steps>
+
+<a id="two-levels-of-tuning"></a>
 
 ## When to tune the scaling knobs
 
@@ -154,7 +160,7 @@ The Planner reads all eight fields at startup. The runtime configuration API rej
 
 To find a symptom, watch three sources:
 
-- **Decision reasons.** `dynamo_planner_load_scaling_decision` and `dynamo_planner_throughput_scaling_decision` are Enum gauges. The series with value `1` names the reason for the latest decision of each loop. A disaggregated deployment also has one reason per pool; the Load Scaling Decisions and Throughput Scaling Decisions plots of the [diagnostics reports](../../developer-guide/knowledge-base/modular-components/planner/overview.md#html-diagnostics-reports) show them.
+- **Decision reasons.** `dynamo_planner_load_scaling_decision` and `dynamo_planner_throughput_scaling_decision` are Enum gauges. The series with value `1` names the reason for the latest decision of each loop. A disaggregated deployment also has one reason per pool; the Load Scaling Decisions and Throughput Scaling Decisions plots of the [diagnostics reports](../../developer-guide/knowledge-base/modular-components/planner/planner-operations.md#html-diagnostics-reports) show them.
 - **Replica counts.** `dynamo_planner_num_prefill_replicas` and `dynamo_planner_num_decode_replicas`. Aggregated workers are counted as decode replicas.
 - **Latency against target.** `dynamo_planner_estimated_ttft_ms` and `dynamo_planner_estimated_itl_ms` (what load-based scaling decides on), `dynamo_planner_observed_ttft_ms` and `dynamo_planner_observed_itl_ms` (measured, refreshed on throughput ticks), and `dynamo_planner_sla_target_ttft_ms` and `dynamo_planner_sla_target_itl_ms`.
 
@@ -317,7 +323,7 @@ This page covers the knobs most workloads touch. For everything it skips:
 
 | Topic | Where |
 |---|---|
-| Full PlannerConfig field table (load predictors, plugin pipeline, diagnostics) | [Planner Guide](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#plannerconfig-reference) |
+| Every PlannerConfig field, default, and validation rule | [Planner Configuration reference](../../reference/components/planner-configuration.mdx) |
 | Load predictor tuning (ARIMA, Prophet, Kalman) | [Planner Examples](../../developer-guide/knowledge-base/modular-components/planner/planner-examples.md#custom-load-predictors) |
 | DGDR `features.planner` passthrough and field reference | [DGDR Reference — Planner](../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx#planner) |
 | Copy-ready DGDR manifests | [DGDR Templates](../../recipes/kubernetes-templates/dgdr.mdx) |

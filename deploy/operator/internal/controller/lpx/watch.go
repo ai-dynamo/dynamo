@@ -68,6 +68,8 @@ func (r *graphReconciler) setupWithManager(mgr ctrl.Manager) error {
 		Watches(&grovev1alpha1.PodClique{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(podCliquePredicate())).
 		Watches(&grovev1alpha1.PodCliqueScalingGroup{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(podCliqueScalingGroupPredicate())).
 		Watches(&lpxv1alpha1.LPUPipelineRequest{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment)).
+		// Fabric-pod placement pins each Cyborg Pod that Grove creates.
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(predicate.NewPredicateFuncs(hasCyborgPlacement))).
 		Complete(r)
 }
 
@@ -156,7 +158,7 @@ func isLPXPodClique(obj client.Object) bool {
 	clique := obj.(*grovev1alpha1.PodClique)
 	role := clique.Annotations[lpxv1alpha1.PodRoleAnnotation]
 	return clique.Annotations[lpx.WorkloadDigestAnnotation] != "" &&
-		(role == lpxv1alpha1.PodRoleAgent || role == lpxv1alpha1.PodRoleConductor || role == lpxv1alpha1.PodRoleCyborgWorker)
+		(role == lpxv1alpha1.PodRoleAgent || role == lpxv1alpha1.PodRoleCyborgWorker)
 }
 
 func isLPXPodCliqueScalingGroup(obj client.Object) bool {
@@ -206,4 +208,13 @@ func podCliqueScalingGroupPredicate() predicate.Funcs {
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
+}
+
+// hasCyborgPlacement selects the Cyborg PodCliques, and their Pods, that this
+// controller places by fabric pod. Grove copies the label and the annotations of
+// the PodClique template to the PodClique and to its Pods. A label that an
+// earlier operator version let a user set on a different role selects nothing.
+func hasCyborgPlacement(obj client.Object) bool {
+	return obj.GetLabels()[cyborgPlacementLabel] == cyborgPlacementPerFabricPod &&
+		obj.GetAnnotations()[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker
 }

@@ -3,7 +3,7 @@
 
 //! The vLLM handoff codec against the golden vectors the engine tests too.
 
-use dynamo_sidecar_common::struct_to_json;
+use dynamo_backend_common::transport::struct_to_json;
 use prost_types::value::Kind;
 
 use super::*;

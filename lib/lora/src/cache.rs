@@ -4,7 +4,7 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-use dynamo_runtime::config::environment_names::llm;
+use dynamo_env_names::llm;
 
 #[derive(Clone)]
 pub struct LoRACache {

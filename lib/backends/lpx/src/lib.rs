@@ -29,7 +29,7 @@ mod model;
 pub(crate) use dynamo_trtllm::proto as pb;
 
 /// The transport types of [`LpxEngineOptions`].
-pub use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
+pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 pub use engine::{LpxEngine, LpxEngineOptions};
 
 #[cfg(test)]

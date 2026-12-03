@@ -11,6 +11,8 @@ use dynamo_backend_common::{
 };
 use serde_json::{Map, Value};
 
+use dynamo_backend_common::transport::v14::PromptField;
+
 use crate::client;
 use crate::proto as pb;
 use crate::proto::finish_reason::Kind as FinishKind;
@@ -1032,6 +1034,28 @@ pub(crate) fn extract_logprobs(
         positions.push(mapped);
     }
     Ok((Some(log_probs), Some(positions)))
+}
+
+/// Where `GenerateRequest` keeps the prompt's token ids: `input_ids` (field 3), its
+/// single-request arm (field 1), then `TokenIds.ids` (field 1).
+pub(crate) struct TokenIdsPrompt;
+
+impl PromptField for TokenIdsPrompt {
+    type Request = pb::GenerateRequest;
+    type Id = i64;
+    const PATH: &'static [u32] = &[3, 1, 1];
+
+    fn take_ids(request: &mut pb::GenerateRequest) -> Option<Vec<i64>> {
+        match request.input_ids.take() {
+            Some(pb::TokenIdsOrList {
+                value: Some(pb::token_ids_or_list::Value::One(token_ids)),
+            }) => Some(token_ids.ids),
+            other => {
+                request.input_ids = other;
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]

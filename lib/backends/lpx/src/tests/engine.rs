@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dynamo_backend_common::FinishReason;
-use dynamo_sidecar_common::startup_deadline;
+use dynamo_backend_common::transport::startup_deadline;
 use tracing::Instrument;
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 

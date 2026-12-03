@@ -6,8 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use dynamo_backend_common::kv_publisher::{KvEventPublisher, KvEventSourceConfig};
 use dynamo_backend_common::{DynamoError, KvEventSource};
-use dynamo_llm::kv_router::publisher::{KvEventPublisher, KvEventSourceConfig};
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_runtime::config::HealthStatus;
 use dynamo_runtime::distributed::DistributedRuntime;
@@ -33,7 +33,14 @@ impl TrtllmFollower {
     /// Relay the node's local telemetry until `cancel`, or until the engine,
     /// its leader or a local publisher changes or stops.
     pub async fn relay(self, drt: DistributedRuntime, cancel: CancellationToken) -> Result<()> {
-        relay(drt, self.options, self.node, cancel).await
+        relay(
+            drt,
+            self.options,
+            self.node,
+            cancel,
+            RoutingSupervision::PRODUCTION,
+        )
+        .await
     }
 }
 
@@ -42,13 +49,14 @@ pub(crate) async fn relay(
     options: TrtllmEngineOptions,
     node: NodeMetadata,
     cancel: CancellationToken,
+    supervision: RoutingSupervision,
 ) -> Result<()> {
     ensure!(
-        !options.worker.route_to_encoder && !options.worker.enable_rl,
-        "Telemetry-only sidecars cannot register encoder or RL routes"
+        !options.worker.enable_rl,
+        "Telemetry-only sidecars cannot register RL routes"
     );
+    let is_encoder = options.worker.disaggregation_mode.is_encode();
     let transport = options.transport;
-    let supervision = RoutingSupervision::PRODUCTION;
     let initialization = async {
         let client = TrtllmClient::connect(&options.endpoint, transport).await?;
         let info = client
@@ -56,12 +64,24 @@ pub(crate) async fn relay(
             .await?
             .context("Follower metadata disappeared")?;
         ensure!(
+            (info.engine_role == pb::EngineRole::Encoder as i32) == is_encoder,
+            "sidecar role does not match native encoder role"
+        );
+        if is_encoder || options.worker.route_to_encoder {
+            ensure!(
+                info.schema_release == include_str!("../proto/SCHEMA_RELEASE").trim(),
+                "encoder routing requires the pinned OpenEngine schema release"
+            );
+        }
+        ensure!(
             NodeMetadata::from_info(Some(&info))?.as_ref() == Some(&node),
             "Engine incarnation changed during startup"
         );
-        let mut sources = client.kv_event_sources().await?;
-        node.select_local_sources(&mut sources)?;
-        sources.sort_by_key(|source| source.data_parallel_rank);
+        let mut sources = if is_encoder {
+            Vec::new()
+        } else {
+            client.kv_event_sources().await?
+        };
         let block_size = info
             .capacity
             .as_ref()
@@ -71,12 +91,17 @@ pub(crate) async fn relay(
             .parallelism
             .as_ref()
             .and_then(|p| p.data_parallel_size)
-            .unwrap_or(1);
-        validate_local_sources(&sources, dp_size)?;
-        ensure!(
-            sources.is_empty() || block_size > 0,
-            "Local publisher has no KV block size"
-        );
+            .unwrap_or(1)
+            .max(1);
+        if !is_encoder {
+            node.select_local_sources(&mut sources)?;
+            sources.sort_by_key(|source| source.data_parallel_rank);
+            validate_local_sources(&sources, dp_size)?;
+            ensure!(
+                sources.is_empty() || block_size > 0,
+                "Local publisher has no KV block size"
+            );
+        }
         let common = &options.worker;
         let component = common
             .disaggregation_mode
@@ -105,9 +130,10 @@ pub(crate) async fn relay(
             configs.changed().await.context("Leader discovery closed")?;
         }
     };
+    let monitored_sources = (!is_encoder).then_some(sources.as_slice());
     let leader = tokio::select! {
         result = tokio::time::timeout(transport.startup_deadline, wait) => result.context("Timed out waiting for engine leader")??,
-        result = monitor_engine(&client, &node, &sources, supervision) => { result?; unreachable!() },
+        result = monitor_engine(&client, &node, monitored_sources, supervision) => { result?; unreachable!() },
         _ = cancel.cancelled() => return Ok(()),
     };
     let (worker_id, leader_config) = leader;
@@ -181,7 +207,7 @@ pub(crate) async fn relay(
         _ = terminations.next(), if !terminations.is_empty() => {
             bail!("Local KV event publisher stopped; restarting the telemetry sidecar is required")
         }
-        result = monitor_engine(&client, &node, &sources, supervision) => result,
+        result = monitor_engine(&client, &node, monitored_sources, supervision) => result,
         result = monitor_leader(&mut configs, &node, worker_id, &leader_config) => result,
         _ = cancel.cancelled() => Ok(()),
     }
@@ -241,7 +267,7 @@ async fn monitor_leader(
 pub(crate) async fn monitor_engine(
     client: &TrtllmClient,
     node: &NodeMetadata,
-    sources: &[pb::KvEventSource],
+    sources: Option<&[pb::KvEventSource]>,
     supervision: RoutingSupervision,
 ) -> Result<()> {
     let recovery_limit = supervision.metadata_recovery_limit;
@@ -260,13 +286,15 @@ pub(crate) async fn monitor_engine(
                 NodeMetadata::from_info(Some(&info))?.as_ref() == Some(node),
                 "Local engine changed; restart engine and sidecars together"
             );
-            let mut current_sources = client.kv_event_sources().await?;
-            node.select_local_sources(&mut current_sources)?;
-            current_sources.sort_by_key(|source| source.data_parallel_rank);
-            ensure!(
-                current_sources == sources,
-                "Local event sources changed; restart engine and sidecars together"
-            );
+            if let Some(sources) = sources {
+                let mut current_sources = client.kv_event_sources().await?;
+                node.select_local_sources(&mut current_sources)?;
+                current_sources.sort_by_key(|source| source.data_parallel_rank);
+                ensure!(
+                    current_sources == sources,
+                    "Local event sources changed; restart engine and sidecars together"
+                );
+            }
             Ok::<_, anyhow::Error>(())
         };
         let attempt_deadline =

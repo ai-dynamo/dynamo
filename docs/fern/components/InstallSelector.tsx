@@ -18,6 +18,7 @@ import {
 import { LOCAL_SELECTOR_CSS } from "./local-selector-styles";
 
 type Hardware = "nvidia" | "intel";
+type InstallSelectorProps = { hardware?: "all" | "nvidia" };
 
 type Option<T extends string> = {
   id: T;
@@ -110,7 +111,32 @@ function SelectorRow<T extends string>({
   );
 }
 
-export function InstallSelector({ hardware = "all" }: { hardware?: "all" | "nvidia" }) {
+export function toMarkdown({ hardware = "all" }: InstallSelectorProps = {}): string {
+  const sections: string[] = [];
+  for (const target of HARDWARES) {
+    if (hardware !== "all" && target.id !== hardware) continue;
+
+    const channel = target.id === "intel" ? "source" : "stable";
+    const buildLabel = channel === "source" ? "Build from source" : "Stable release";
+    sections.push(`**${target.label} · ${buildLabel}**`);
+
+    for (const backend of BACKENDS) {
+      const entry = INSTALL_DATA[backend.id][channel][0];
+      for (const form of FORMS) {
+        const command = entry?.commands[form.id];
+        if (command) {
+          sections.push(
+            `**${backend.label} · ${form.label}**`,
+            ["```bash", command, "```"].join("\n"),
+          );
+        }
+      }
+    }
+  }
+  return sections.join("\n\n");
+}
+
+export function InstallSelector({ hardware = "all" }: InstallSelectorProps) {
   const [selectedHardware, setSelectedHardware] = useState<Hardware>("nvidia");
   const [backend, setBackend] = useState<InstallBackend>("sglang");
   const [channel, setChannel] = useState<InstallChannel>("stable");

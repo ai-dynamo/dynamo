@@ -21,6 +21,7 @@ mod convert;
 /// not carry separate copies of the same keys.
 #[doc(hidden)]
 pub mod disagg;
+mod encoder_handoff;
 mod engine;
 mod headless;
 mod model;
@@ -31,8 +32,12 @@ mod node;
 #[doc(hidden)]
 pub mod proto;
 
+/// The `Generate` call, exposed for the LPX engine, which sends the same
+/// `openengine.v1` request.
+#[doc(hidden)]
+pub use client::generate_stream;
 /// The transport types of [`TrtllmEngineOptions`].
-pub use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
+pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 pub use engine::{TrtllmEngine, TrtllmEngineOptions};
 pub use headless::TrtllmFollower;
 pub use node::TrtllmNode;

@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_types::service_config::ServiceConfigKey;
-use dynamo_runtime::config::environment_names::llm;
+use dynamo_env_names::llm;
 use futures::StreamExt;
 use hf_hub::Cache;
 use object_store::{
@@ -353,7 +353,7 @@ impl S3LoRASource {
         let Ok(value) = std::env::var(name) else {
             return Ok(None);
         };
-        dynamo_runtime::config::parse_bool(&value)
+        dynamo_truthy::parse_bool(&value)
             .map(Some)
             .with_context(|| format!("{name} must be a boolean value"))
     }

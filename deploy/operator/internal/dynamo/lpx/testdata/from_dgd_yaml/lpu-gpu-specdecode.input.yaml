@@ -16,21 +16,6 @@ spec:
     lpx:
       buildId: node-local-v2-connected
     roles:
-    - name: conductor
-      podTemplate:
-        spec:
-          volumes:
-          - name: model-storage
-            persistentVolumeClaim:
-              claimName: model-storage
-          containers:
-          - name: main
-            volumeMounts:
-            - name: model-storage
-              mountPath: /models
-            image: example.invalid/lpu-conductor:test
-            command: [/opt/dynamo-lpu]
-            args: [serve]
     - name: agent
       podTemplate:
         spec:
@@ -55,7 +40,6 @@ spec:
         - name: main
           image: example.invalid/vllm-target:test
           command: [python, -m, dynamo.vllm]
-          args: [--experimental-external-draft-endpoint, $(DYN_NAMESPACE)-$(DYN_NAMESPACE_WORKER_SUFFIX)/backend/generate]
           resources:
             limits:
               nvidia.com/gpu: '1'

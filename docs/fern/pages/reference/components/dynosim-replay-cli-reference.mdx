@@ -510,11 +510,8 @@ hardware offload recipe.
   [KV router](../../developer-guide/knowledge-base/modular-components/router/topology-aware-kv-transfer.md#kv-fetch-hints)
   chooses, so it pulls the prompt prefix it lacks from the named peer's host memory (see
   [KV Cache Runner (KVCR) peer fetch](https://github.com/ai-dynamo/aisimulate/blob/main/docs/replay/engine/kv-cache.md#kvcr-peer-fetch)).
-  As in production, the router sends that hint only when the role's hint policies include
-  `kv_fetch`. The default cost function with no `hints` sends none, and the workers then pull
-  nothing. To get hints, point
-  `router.policy_config` at a policy file that selects the `kvcr` worker-selection policy, which
-  runs `kv_fetch` by default:
+  To get hints, point
+  `router.policy_config` at a policy file that selects the `kvcr` worker-selection policy:
 
   ```yaml
   worker_selection:
@@ -524,30 +521,11 @@ hardware offload recipe.
         shared_cache_multiplier: 0.5
   ```
 
-  Set the role's `hints: []` to turn the default `kv_fetch` of `kvcr` off. To keep the default
-  cost function, list `kv_fetch` under `worker_selection.<role>.hints` in that file (see
-  [Hint Policies](../../developer-guide/knowledge-base/modular-components/router/hint-policies.md)):
-
-  ```yaml
-  worker_selection:
-    aggregated:
-      type: dynamo-default-cost-fn
-      hints:
-        - type: kv_fetch
-  ```
-
   Without a policy file, the environment variable `DYN_ROUTER_WORKER_SELECTION_POLICY=kvcr` selects
   `kvcr` for every role, as it does for the frontend.
-  Replay models the built-in `kv_fetch` policy only: it sends a hint for every copy source the
-  router selects, does not apply the `min_additional_blocks` parameter, and does not run a custom
-  hint policy. Decode workers of a disaggregated deployment get no hints, because replay feeds the
+  Decode workers of a disaggregated deployment get no hints, because replay feeds the
   router no KV events from the decode pool.
-  `round_robin` sends no hints. Replay checks the role as the production router does at startup
-  and fails with the same error: a role that lists `kv_fetch` needs an index that keeps the
-  request's block chain, which `router.use_kv_events: false` does not, and a `kvcr` selection needs
-  a hint policy that sends its copies. When the hint comes only from the default `kv_fetch` of
-  `kvcr` and the index cannot keep the chain, replay does not fail: it sends no hints and logs one
-  warning. Replay treats all workers as one transfer island.
+  `round_robin` sends no hints. Replay treats all workers as one transfer island.
 - With KVCR-owned memory (`engine.workers.<role>.kv_cache.kvcr.local_g2`), the router names a peer
   as a production router with a KV state agent does: each worker has one cache owner per rank, and
   a rank is named only for the prefix its KVCR-owned memory holds. A prefix that a peer holds only

@@ -317,7 +317,7 @@ def _grey16_trns_key_decoded() -> tuple[bytes, np.ndarray]:
         Image.fromarray(np.array([[100, 0]], np.uint16)), transparency=0
     )
     # It sends a 16-bit grey PNG with a tRNS key as grey plus alpha (see the
-    # lib/llm test test_sixteen_bit_grey_png_keeps_trns_key_as_alpha).
+    # lib/frontend/preprocessor test test_sixteen_bit_grey_png_keeps_trns_key_as_alpha).
     return content, np.array([[[100, 255], [0, 0]]], np.uint8)
 
 

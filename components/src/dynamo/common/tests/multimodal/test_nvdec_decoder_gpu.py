@@ -33,7 +33,13 @@ pytestmark = [
 
 
 _MEDIA_DIR = (
-    Path(__file__).resolve().parents[6] / "lib" / "llm" / "tests" / "data" / "media"
+    Path(__file__).resolve().parents[6]
+    / "lib"
+    / "frontend"
+    / "llm"
+    / "tests"
+    / "data"
+    / "media"
 )
 
 # Committed fixtures, re-encoded from the VP9 240p_10.mp4 clip.

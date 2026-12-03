@@ -89,6 +89,17 @@ import { BlogStyles } from "@/components/BlogStyles";
 <BlogStyles />
 ```
 
+### TableCodeStyles
+
+Once on each Planner page whose tables hold long identifiers, immediately
+after the imports. Stops field names in table cells from splitting mid-word.
+
+```mdx
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+```
+
 ### TerminalDemo
 
 Props are documented in the component's own header.
