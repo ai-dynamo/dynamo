@@ -305,7 +305,7 @@ areas:
   - dev/observability/
   - lib/telemetry/src/bus.rs
   - lib/telemetry/src/jsonl.rs
-  - lib/telemetry/src/jsonl_gz.rs
+  - lib/jsonl-gz/
   - lib/telemetry/src/lib.rs
   - lib/telemetry/src/stream.rs
   - lib/metrics/

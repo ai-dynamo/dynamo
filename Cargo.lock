@@ -2713,13 +2713,17 @@ dependencies = [
  "aisim-core",
  "anyhow",
  "bytes",
+ "dynamo-jsonl-gz",
  "dynamo-runtime",
- "dynamo-telemetry",
+ "flate2",
  "futures",
  "parking_lot",
  "rmp-serde",
  "serde",
  "serde_json",
+ "serial_test",
+ "temp-env",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2983,6 +2987,21 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower 0.5.3",
+ "tracing",
+]
+
+[[package]]
+name = "dynamo-jsonl-gz"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -4156,8 +4175,8 @@ dependencies = [
  "async-trait",
  "axum 0.8.4",
  "bytemuck",
- "bytes",
  "dynamo-frontend-protocols",
+ "dynamo-jsonl-gz",
  "dynamo-kv-hashing",
  "dynamo-model-card",
  "dynamo-protocols",

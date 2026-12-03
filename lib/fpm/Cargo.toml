@@ -13,8 +13,8 @@ repository.workspace = true
 
 [dependencies]
 # repo
+dynamo-jsonl-gz = { workspace = true }
 dynamo-runtime = { workspace = true }
-dynamo-telemetry = { workspace = true }
 
 # workspace
 aisim-core = { workspace = true }
@@ -24,9 +24,13 @@ futures = { workspace = true }
 parking_lot = { workspace = true }
 rmp-serde = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+flate2 = { version = "1" }
+serial_test = "3"
+temp-env = { version = "0.3.6", features = ["async_closure"] }
+tempfile = { workspace = true }

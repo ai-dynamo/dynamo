@@ -158,18 +158,18 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate (Rust):** A crate that imported `dynamo_llm::protocols::...` or `dynamo_llm::types::...` adds `dynamo-frontend-protocols` to its `Cargo.toml` and imports `dynamo_frontend_protocols::...` or `dynamo_frontend_protocols::types::...`. The `PreprocessedRequest`, `BackendOutput` and `PreprocessedEmbeddingRequest` that `dynamo_llm::preprocessor` re-exported are under `dynamo_frontend_protocols::worker`, for example `dynamo_frontend_protocols::worker::llm_backend::{PreprocessedRequest, BackendOutput}`. `dynamo-llm` does not re-export any of them.
 
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Telemetry and tracing modules moved into `dynamo-telemetry`; Rust imports and log targets follow.** Request tracing, forward-pass metrics tracing, stream recorders, response logprob analysis, and the shared JSONL and bus helpers moved out of the `dynamo-llm` crate into `dynamo-telemetry`, so their module-path log lines report a `dynamo_telemetry` target and Rust code imports them from the new crate.
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Telemetry and tracing modules moved into `dynamo-telemetry`; Rust imports and log targets follow.** Request tracing, stream recorders, response logprob analysis, and the shared JSONL and bus helpers moved out of the `dynamo-llm` crate into `dynamo-telemetry`, so their module-path log lines report a `dynamo_telemetry` target and Rust code imports them from the new crate. Two pieces went elsewhere: forward-pass metrics tracing is in `dynamo-fpm`, and the rotating gzip JSONL writer is in `dynamo-jsonl-gz`.
 
 | Log target before | Log target now |
 | :---- | :---- |
-| `dynamo_llm::telemetry::bus`, `dynamo_llm::telemetry::jsonl_gz` | `dynamo_telemetry::bus`, `dynamo_telemetry::jsonl_gz` |
+| `dynamo_llm::telemetry::bus`, `dynamo_llm::telemetry::jsonl_gz` | `dynamo_telemetry::bus`, `dynamo_jsonl_gz` |
 | `dynamo_llm::request_trace` and its submodules (`agent_context`, `config`, `integration`, `otel_sink`, `payload_stream`, `record`, `sink`, `tool_relay`), except events with an explicit `dynamo_llm::request_trace` or `dynamo.request_trace.otel.serde` target | `dynamo_telemetry::request_trace` and the same submodule |
-| `dynamo_llm::fpm_trace` and its submodules (`config`, `sink`) | `dynamo_telemetry::fpm_trace` and the same submodule |
+| `dynamo_llm::fpm_trace` and its submodules (`config`, `sink`) | `dynamo_fpm::trace` and the same submodule |
 | `dynamo_llm::recorder` | `dynamo_telemetry::recorder` |
 
-  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or to one of the modules in the table must also name `dynamo_telemetry` or the new target, for example `dynamo_telemetry=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or to one of the modules in the table must also name the new target, for example `dynamo_telemetry=<level>` or `dynamo_fpm::trace=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
 
-  > **Migrate (Rust):** A crate that imported `dynamo_llm::request_trace`, `dynamo_llm::fpm_trace`, `dynamo_llm::recorder`, `dynamo_llm::perf`, or `dynamo_llm::telemetry` adds `dynamo-telemetry` to its `Cargo.toml` and imports the same path under `dynamo_telemetry` (the old `telemetry` module is the crate root, for example `dynamo_telemetry::bus::TelemetryBus` and `dynamo_telemetry::request_trace::RequestTraceRecord`). `dynamo-llm` does not re-export them.
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::request_trace`, `dynamo_llm::recorder`, `dynamo_llm::perf`, or `dynamo_llm::telemetry` adds `dynamo-telemetry` to its `Cargo.toml` and imports the same path under `dynamo_telemetry` (the old `telemetry` module is the crate root, for example `dynamo_telemetry::bus::TelemetryBus` and `dynamo_telemetry::request_trace::RequestTraceRecord`). A crate that imported `dynamo_llm::fpm_trace` adds `dynamo-fpm` and imports `dynamo_fpm::trace`. `dynamo-llm` does not re-export them.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Preprocessor and detokenizer moved into `dynamo-preprocessor`; Rust imports and log targets follow.** The OpenAI preprocessor (`OpenAIPreprocessor`, prompt formatting, tool choice, structural tags, media decoding, multimodal routing, speculative prefill) and the detokenizer (`backend`) moved out of the `dynamo-llm` crate into `dynamo-preprocessor`, so their module-path log lines report a `dynamo_preprocessor` target and Rust code imports them from the new crate.
 

@@ -1,6 +1,6 @@
 # lib/telemetry
 
-`dynamo-telemetry` owns Dynamo's trace and metric record builders and sinks: request tracing (`request_trace`), forward-pass metrics tracing (`fpm_trace`), stream JSONL recording (`recorder`), and logprob analysis (`perf`). Span and logging setup stays in `dynamo-runtime`.
+`dynamo-telemetry` owns Dynamo's trace and metric record builders and sinks: request tracing (`request_trace`), stream JSONL recording (`recorder`), and logprob analysis (`perf`). Span and logging setup stays in `dynamo-runtime`; forward-pass metrics tracing is in `dynamo-fpm` (`trace`), and the rotating gzip JSONL writer is in `dynamo-jsonl-gz`, re-exported here as `jsonl_gz`.
 
 ## Rules
 
