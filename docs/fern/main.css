@@ -77,27 +77,6 @@ h4 {
 .dark .prose{
     color: var(--nv-light-grey-2) !important;
 }
-
-/* Compact the Planner overview without changing other guides. */
-main[data-fern-active-slugs~="dynamo/knowledge-base/modular-components/planner/overview"] .fern-prose {
-    line-height: 1.6;
-}
-
-main[data-fern-active-slugs~="dynamo/knowledge-base/modular-components/planner/overview"] .fern-prose :where(p, ul, ol) {
-    margin-top: 0.75rem;
-    margin-bottom: 0.75rem;
-}
-
-main[data-fern-active-slugs~="dynamo/knowledge-base/modular-components/planner/overview"] .fern-prose h2 {
-    margin-top: 2rem;
-    margin-bottom: 0.75rem;
-}
-
-main[data-fern-active-slugs~="dynamo/knowledge-base/modular-components/planner/overview"] .fern-prose h3 {
-    margin-top: 1.5rem;
-    margin-bottom: 0.5rem;
-}
-
 p {
     text-decoration-thickness: 3px;
 }
