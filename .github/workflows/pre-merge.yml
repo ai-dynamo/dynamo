@@ -441,6 +441,13 @@ jobs:
       with:
         component: global-discovery-mcs
         platform: linux/amd64
+    - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00  # v6.0.0
+      with:
+        go-version-file: deploy/global-discovery-mcs/go.mod
+        cache-dependency-path: deploy/global-discovery-mcs/go.sum
+    - name: Check the generated API code
+      working-directory: deploy/global-discovery-mcs
+      run: make proto-check
 
   rust-tests:
     needs: changed-files
