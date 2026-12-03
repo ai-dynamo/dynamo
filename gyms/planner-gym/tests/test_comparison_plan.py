@@ -844,8 +844,14 @@ TINY_TRACE = '{"timestamp":0,"input_length":16,"output_length":8,"hash_ids":[1]}
 RUNNER_KEYS = {"report_interval_hours": None, "live_dashboard_port": 0}
 
 
-def prepare_tiny_campaign(tmp_path, monkeypatch, name, planner_configs=None):
-    """Run the preparation entry point on four cases with one-request traces."""
+def prepare_tiny_campaign(
+    tmp_path, monkeypatch, name, planner_configs=None, autoscaler_configs=None
+):
+    """Run the preparation entry point on four cases with one-request traces.
+
+    ``autoscaler_configs`` maps ``keda_config`` or ``reactive_config`` to the
+    cases of the file ``<key>.json`` that the policy then names.
+    """
     source = tmp_path / "source"
     if not source.exists():
         source.mkdir()
@@ -873,6 +879,11 @@ def prepare_tiny_campaign(tmp_path, monkeypatch, name, planner_configs=None):
         policy["dynamo_planner_config"] = "by-case.json"
         (directory / "by-case.json").write_text(
             json.dumps({"schema_version": 1, "cases": planner_configs})
+        )
+    for key, cases in (autoscaler_configs or {}).items():
+        policy[key] = f"{key}.json"
+        (directory / f"{key}.json").write_text(
+            json.dumps({"schema_version": 1, "cases": cases})
         )
     (directory / "policy.yaml").write_text(yaml.safe_dump(policy))
     references = [
@@ -1280,3 +1291,156 @@ def test_committed_per_case_file_holds_settings_of_the_published_record():
     assert sorted(cases) == sorted(published)
     for case_id, planner_config in cases.items():
         assert planner_config.items() <= published[case_id].items(), case_id
+
+
+AUTOSCALER_BY_CASE = {
+    "keda_config": {
+        "A-HT-S01": {"queue_threshold": 2.5, "tolerance": 0.2},
+        "A-LC-S05": {},
+        "D-HT-S05": {"kv_threshold": 0.5, "scale_down_stabilization_s": 60},
+        "D-LC-L01": {},
+    },
+    "reactive_config": {
+        "A-HT-S01": {},
+        "A-LC-S05": {"agg_queue_up": 8, "agg_queue_down": 2, "step": 2},
+        "D-HT-S05": {},
+        "D-LC-L01": {"prefill_queue_up": 2, "decode_kv_up": 0.6, "poll_interval_s": 5},
+    },
+}
+
+
+def test_per_case_autoscaler_files_change_only_their_jobs(tmp_path, monkeypatch):
+    plain = prepare_tiny_campaign(tmp_path, monkeypatch, "plain")
+    before = {j["id"]: j for j in json.loads((plain / "plan.json").read_text())["jobs"]}
+    files = {
+        "empty": {key: dict.fromkeys(TINY_CASES, {}) for key in AUTOSCALER_BY_CASE},
+        "tuned": AUTOSCALER_BY_CASE,
+        # One key alone: the jobs of the other controller stay as they were.
+        **{key: {key: cases} for key, cases in AUTOSCALER_BY_CASE.items()},
+    }
+    for name, by_case in files.items():
+        output = prepare_tiny_campaign(
+            tmp_path, monkeypatch, name, autoscaler_configs=by_case
+        )
+        plan = json.loads((output / "plan.json").read_text())
+        assert sorted(j["id"] for j in plan["jobs"]) == sorted(before)
+        assert {j["planner"] for j in plan["jobs"] if "autoscaler_config" in j} == {
+            key.removesuffix("_config") for key in by_case
+        }
+        for job in plan["jobs"]:
+            data = (output / job["config"]).read_bytes()
+            old = (plain / job["config"]).read_bytes()
+            assert job["config_sha256"] == hashlib.sha256(data).hexdigest()
+            bounds = yaml.safe_load(old)["backend"]["autoscalers"][0]["config"]
+            config = yaml.safe_load(data)["backend"]["autoscalers"][0]["config"]
+            if f"{job['planner']}_config" not in by_case:
+                assert job == before[job["id"]] and data == old
+                continue
+            case = by_case[f"{job['planner']}_config"][job["case_id"]]
+            assert job.pop("autoscaler_config") == case
+            # Only the configuration hash of a job with settings changes.
+            assert (job == before[job["id"]]) == (not case)
+            job.pop("config_sha256")
+            assert job.items() <= before[job["id"]].items()
+            assert (data == old) == (not case)
+            assert bounds and set(bounds) <= prepare.RESOURCE_AUTOSCALER_KEYS
+            assert list(config.items()) == list({**bounds, **case}.items())
+
+
+A, D = "A-HT-S01", "D-LC-L01"
+RESERVED = r"_config\.json: \S+: keys set by the resource policy: "
+# Planner, case, the value of the case in the file, error. An error that
+# starts with "config" comes from the Match Config check of the job.
+BAD_AUTOSCALER_FILES = [
+    ("keda", D, None, r"keda_config\.json: no autoscaler_config for D-LC-L01"),
+    ("keda", "other", {}, r"keda_config\.json: case ids not in the catalog: .'other'"),
+    ("reactive", D, [1], r"reactive_config\.json: D-LC-L01: config must be a mapping"),
+    ("keda", A, {"min_decode": 2, "tolerance": 0.2}, RESERVED + r".'min_decode'.$"),
+    ("keda", D, {"max_prefill": 2}, RESERVED + r".'max_prefill'.$"),
+    ("reactive", A, {"max_decode": 9}, RESERVED + r".'max_decode'.$"),
+    ("reactive", D, {"min_prefill": 2}, RESERVED + r".'min_prefill'.$"),
+    ("keda", A, {"step": 2}, "config: unknown fields: .'step'."),
+    ("reactive", D, {"tolerance": 0.2}, "config: unknown fields: .'tolerance'."),
+    ("reactive", D, {"agg_queue_up": 8}, "config: fields are unused for disagg"),
+    ("reactive", A, {"prefill_queue_up": 8}, "config: fields are unused for agg"),
+    ("keda", A, {"kv_threshold": 0.5}, "config: fields are unused for agg"),
+    ("reactive", A, {"agg_queue_up": 8.0}, "config.agg_queue_up: expected an integer"),
+    ("reactive", D, {"step": 0}, "config.step: must be > 0"),
+    ("keda", D, {"kv_threshold": 1.5}, "config.kv_threshold: must be <= 1"),
+    ("reactive", A, {"agg_queue_down": 5}, "config: agg_queue_down must be <= agg_"),
+    ("reactive", D, {"decode_kv_up": 0.2}, "config: decode_kv_down must be <= decode_"),
+]
+
+
+@pytest.mark.parametrize(
+    ("planner", "case", "value", "message"),
+    BAD_AUTOSCALER_FILES,
+    ids=[
+        "case_missing",
+        "case_not_in_catalog",
+        "not_a_mapping",
+        "reserved_min_decode",
+        "reserved_max_prefill",
+        "reserved_max_decode",
+        "reserved_min_prefill",
+        "keda_unknown_key",
+        "reactive_unknown_key",
+        "agg_key_on_disagg",
+        "disagg_key_on_agg",
+        "keda_kv_on_agg",
+        "float_for_integer",
+        "step_zero",
+        "kv_threshold_above_one",
+        "agg_down_above_default_up",
+        "kv_up_below_default_down",
+    ],
+)
+def test_per_case_autoscaler_file_errors_stop_the_preparation(
+    tmp_path, monkeypatch, planner, case, value, message
+):
+    by_case = dict.fromkeys(TINY_CASES, {}) | {case: value}
+    if value is None:
+        del by_case[case]
+    error = ValueError
+    if message.startswith("config"):
+        error = MatchConfigError
+        message = (
+            rf"^{case}-{planner} \(autoscaler_config of {case} in "
+            rf"\S*{planner}_config\.json\): backend\.autoscalers\[0\]\.{message}"
+        )
+    files = {f"{planner}_config": by_case}
+    with pytest.raises(error, match=message) as caught:
+        prepare_tiny_campaign(tmp_path, monkeypatch, "bad", autoscaler_configs=files)
+    assert f"{planner}_config.json" in str(caught.value) and case in str(caught.value)
+    assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize("key", ["keda_config", "reactive_config"])
+def test_autoscaler_file_is_loaded_like_the_planner_file(campaign, tmp_path, key):
+    _, policy = campaign
+    catalog = json.loads((ROOT / "configs/60traces/catalog.json").read_text())
+    planner_configs = prepare.load_planner_configs(policy, ROOT / "configs/60traces")
+    for name, message in [
+        ("../by-case.json", f"{key} must be a file path relative to the policy"),
+        ("by-case.json", f"{key}: not a file: .*by-case.json"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            prepare.load_autoscaler_configs({key: name}, tmp_path)
+    (tmp_path / "by-case.json").write_text('{"schema_version": 2, "cases": {}}')
+    with pytest.raises(ValueError, match="by-case.json: schema_version must be 1"):
+        prepare.load_autoscaler_configs({key: "by-case.json"}, tmp_path)
+    (tmp_path / "policy").mkdir()
+    (tmp_path / "policy/link.json").symlink_to("../by-case.json")
+    message = f"{key}: .*link.json resolves outside the policy's directory"
+    with pytest.raises(ValueError, match=message):
+        prepare.load_autoscaler_configs({key: "link.json"}, tmp_path / "policy")
+    policy[key] = "by-case.json"
+    message = f"names {key}: pass the result of load_autoscaler_configs as"
+    for missing in (None, {}):
+        with pytest.raises(ValueError, match=message):
+            prepare.build_jobs(catalog, [], policy, planner_configs, missing)
+    # Only the two controllers can have settings here; "planner" would
+    # replace planner_configs.
+    for planner in ("planner", "mpc"):
+        with pytest.raises(ValueError, match=f"not keda or reactive: .'{planner}'"):
+            prepare.build_jobs(catalog, [], policy, planner_configs, {planner: {}})

@@ -21,6 +21,12 @@ import yaml
 GYM = Path(__file__).resolve().parents[1]
 CPU_PLANNERS = ("mpc", "planner", "keda", "reactive", "static")
 PLANNER_CONFIG_COPY = "dynamo-planner-config.json"
+# Policy keys that name a per-case file, and the name of its workspace copy.
+PER_CASE_COPIES = {
+    "dynamo_planner_config": PLANNER_CONFIG_COPY,
+    "keda_config": "keda-config.json",
+    "reactive_config": "reactive-config.json",
+}
 
 
 def invoke(script, *arguments):
@@ -58,21 +64,42 @@ def run_cpu(workspace, policy_path, host=()):
     directory = workspace / "cpu"
     plan = directory / "plan.json"
     if not plan.exists():
-        from prepare_comparison import load_planner_configs, planner_config_path
+        from prepare_comparison import (
+            load_autoscaler_configs,
+            load_planner_configs,
+            per_case_path,
+        )
 
         policy = yaml.safe_load(policy_path.read_text())
         policy["planners"] = list(CPU_PLANNERS)
         # Checked before anything is written to the workspace, so that an
         # error names the file the user wrote and not the workspace copy.
         load_planner_configs(policy, policy_path.parent)
-        source = planner_config_path(policy, policy_path.parent)
-        if source is not None:
-            # The policy copy names the per-case file relative to itself, so
+        load_autoscaler_configs(policy, policy_path.parent)
+        sources = {
+            key: per_case_path(policy, policy_path.parent, key)
+            for key in PER_CASE_COPIES
+        }
+        targets = {key: workspace / name for key, name in PER_CASE_COPIES.items()}
+        for key, source in sources.items():
+            for other, target in targets.items():
+                # A copy must not replace the file that another key names. A
+                # key that the policy does not set has no copy.
+                if source is None or other == key or sources[other] is None:
+                    continue
+                if source.resolve() == target.resolve():
+                    raise ValueError(
+                        f"{key}: {source} is where the copy of {other} goes; "
+                        "rename the file"
+                    )
+        for key, source in sources.items():
+            if source is None:
+                continue
+            # The policy copy names a per-case file relative to itself, so
             # the file is copied next to it, under one fixed name.
-            target = workspace / PLANNER_CONFIG_COPY
-            if not (target.exists() and source.samefile(target)):
-                shutil.copyfile(source, target)
-            policy["dynamo_planner_config"] = PLANNER_CONFIG_COPY
+            if not (targets[key].exists() and source.samefile(targets[key])):
+                shutil.copyfile(source, targets[key])
+            policy[key] = PER_CASE_COPIES[key]
         selected = workspace / "cpu-policy.yaml"
         selected.write_text(yaml.safe_dump(policy, sort_keys=False))
         invoke(

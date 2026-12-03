@@ -113,6 +113,29 @@ configuration on all 60 cases.
 To do: read Dynamo-MPC's file in preparation, and optimize Dynamo-Agent, KEDA
 and Reactive per trace ([Current standings](../README.md#current-standings)).
 
+### KEDA and Reactive settings for each case
+
+The optional policy keys `keda_config` and `reactive_config` each name a JSON
+file with the same format and the same path rules. A case's mapping holds
+settings of that adapter, for example `{"queue_threshold": 2.5}` for KEDA or
+`{"agg_queue_up": 8, "agg_queue_down": 2}` for Reactive. Preparation merges it
+into `backend.autoscalers[0].config` of the case's KEDA or Reactive job, after
+the pool bounds; `{}` keeps the adapter's defaults. The file names every case
+of the catalog. `min_decode`, `max_decode`, `min_prefill` and `max_prefill`
+are reserved: the resource policy sets them. The Match Config check rejects a
+key that the adapter does not have, a key that the case's topology does not
+use, and a value of the wrong type or outside its range; the error names the
+file and the case. Reactive's `*_down <= *_up` rule is checked on the case's
+settings together with the adapter defaults for the settings it leaves out, so
+set both thresholds of a pair.
+
+`run_campaign.py` copies the files into the workspace as `keda-config.json`
+and `reactive-config.json`; errors found after the copy (case ids, Match
+Config checks) name the workspace copy. A file that is already in the
+workspace under the copy name of another key that the policy sets is rejected:
+rename it. `comparison.yaml` sets neither key, so KEDA and Reactive run with
+the adapter defaults in every case.
+
 ## KnowLine on a GPU cluster
 
 The model is `PelaAI/KnowLine-31B-Gen1` at revision
