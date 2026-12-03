@@ -33,6 +33,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+dynamo-runtime = { workspace = true, features = ["testing"] }
 dynamo-slot-tracker = { workspace = true, features = ["testing"] }
 libc = { workspace = true }
 tmq = { workspace = true }
