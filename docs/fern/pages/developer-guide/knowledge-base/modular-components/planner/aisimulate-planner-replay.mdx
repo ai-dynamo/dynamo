@@ -925,6 +925,6 @@ Scenario 2 at about 4.5 GB with `max_parallel: 8`.
   also set how the startup router counts cached tokens, which a runtime update does not change.
   A router started with `shared_cache_multiplier` at 0 builds no KV fetch inputs, and a runtime
   update cannot add them. Retune rejects all three and each error says why.
-- **Retune replays send no KV fetch hints.** Retune requires the builtin default router policy,
-  which lists no `kv_fetch` hint policy. Neither a candidate replay nor the live router then sends
+- **Retune replays send no KV fetch hints.** Retune requires the builtin default router policy.
+  Neither a candidate replay nor the live router then sends
   `kv.fetch` hints, so workers that use KVCR pull nothing from peers.

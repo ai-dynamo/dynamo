@@ -93,7 +93,7 @@ pub async fn tensor_response_stream(
         .manager()
         .get_tensor_engine(model)
         .map_err(|e| match e {
-            crate::discovery::ModelManagerError::ModelUnavailable(_) => {
+            dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                 Status::unavailable("model temporarily unavailable")
             }
             _ => Status::not_found("model not found"),
@@ -119,12 +119,10 @@ pub async fn tensor_response_stream(
         // keeps the deadline outcome. RESOURCE_EXHAUSTED mirrors the HTTP
         // surfaces' 429: the deadline elapsed waiting for capacity, so it is
         // backpressure rather than a gateway timeout. No rejection accounting.
-        if dynamo_metrics::request::request_deadline_exceeded(e.as_ref()) {
-            return Status::resource_exhausted(
-                dynamo_metrics::request::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
-            );
+        if dynamo_error::request_deadline_exceeded(e.as_ref()) {
+            return Status::resource_exhausted(dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE);
         }
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Tensor);

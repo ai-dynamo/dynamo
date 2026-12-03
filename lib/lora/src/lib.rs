@@ -9,6 +9,7 @@ pub mod controller;
 mod downloader;
 pub mod filter;
 mod huggingface;
+mod id;
 pub mod load_estimator;
 pub mod metrics;
 pub mod policy;
@@ -23,6 +24,7 @@ pub use config::{LoraAllocationConfig, McfConfig};
 pub use controller::LoraController;
 pub use downloader::LoRADownloader;
 pub use filter::LoraFilter;
+pub use id::lora_name_to_id;
 pub use load_estimator::{LoadEstimator, LoadEstimatorConfig};
 pub use routing::{
     AllocationAlgorithmType, LoraAllocator, LoraReplicaConfig, LoraRoutingTable,
