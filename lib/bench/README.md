@@ -169,7 +169,7 @@ responses, to event-plane topics. A shadow deployment reads those topics to
 serve production traffic on separate workers, where a wrong or slow result
 costs users nothing. The tap is configured by the file that
 `DYN_SHADOW_TAP_CONFIG` names; see [`shadow/taps.yaml`](shadow/taps.yaml) for
-the format and the `dynamo-shadow` crate in `lib/shadow/` for the tap itself.
+the format and the `dynamo-shadow` crate in `lib/frontend/shadow/` for the tap itself.
 
 `shadow_consumer` stands in for a shadow deployment. It reads one topic and
 keeps running totals: records, prompt tokens, and for a `request_response` tap
