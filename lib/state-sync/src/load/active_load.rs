@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The active-load message workers publish on the event plane. Its publisher
-//! (`kv_router::publisher::worker_metrics`) and the Pool Relay (`pool_relay`) are in
-//! `dynamo-llm`; its other readers (`load::metrics_subscriber`, `load::worker_monitor`) are in
-//! this crate. No router crate names it.
+//! The active-load message workers publish on the event plane. Its publisher lives in
+//! `dynamo-backend-common` (`kv_publisher::worker_metrics`), and its readers live here
+//! (`load::metrics_subscriber`, `load::worker_monitor`) and in `dynamo-pool-relay`; no router
+//! crate names it.
 
 use dynamo_router_protocol::worker::{DpRank, WorkerId};
 use serde::{Deserialize, Serialize};
