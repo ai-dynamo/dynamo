@@ -92,6 +92,14 @@ h4 {
     line-height: 1.25em; /* 25px */
 }
 
+/* Keep identifiers in table cells whole. Fern's default lets inline code
+   break at any character, so auto table layout squeezes a field-name column
+   until names split mid-word. */
+.fern-table-root td code {
+    word-break: normal;
+    overflow-wrap: break-word;
+}
+
 /* Typography - Paragraphs */
 .prose{
     color: var(--nv-dark-grey-2) !important;
