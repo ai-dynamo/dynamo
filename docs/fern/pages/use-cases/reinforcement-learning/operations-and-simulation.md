@@ -36,7 +36,7 @@ Dynamo does not define typed RL rollout, trainer-step, or policy-version fields.
 
 ## Capture Request Traces
 
-Request-end traces cover only the OpenAI-compatible generation routes: `/v1/chat/completions`, `/v1/completions`, and `/v1/responses`. The native routes, SGLang `/generate` and `/inference/v1/generate`, emit no trace rows, so rollouts sent there produce an empty timeline. For those routes, use frontend metrics, the framework's per-request timing, and the `generate` request span, which carries `request_id`, `x_request_id`, `ttft_ms`, and worker IDs. See [Request Correlation](../../reference/observability/logging.mdx#request-correlation).
+Request-end traces cover only the OpenAI- and Anthropic-compatible generation routes: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`. The native routes, SGLang `/generate` and `/inference/v1/generate`, emit no trace rows, so rollouts sent there produce an empty timeline. For those routes, use frontend metrics, the framework's per-request timing, and the `generate` request span, which carries `request_id`, `x_request_id`, `ttft_ms`, and worker IDs. See [Request Correlation](../../reference/observability/logging.mdx#request-correlation).
 
 Enable compact request-end traces:
 

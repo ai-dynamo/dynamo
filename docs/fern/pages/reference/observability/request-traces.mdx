@@ -10,8 +10,9 @@ one or more sinks. For the capture and replay workflow, see
 [Observe a Local Deployment](../../cli/operations/observability.mdx#capture-and-replay-requests).
 
 <Note>
-`request_end` rows come from the OpenAI-compatible generation routes: `/v1/chat/completions`,
-`/v1/completions`, and `/v1/responses`. The native generation routes, SGLang `/generate` and
+`request_end` rows come from the OpenAI- and Anthropic-compatible generation routes:
+`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`. The native
+generation routes, SGLang `/generate` and
 `/inference/v1/generate`, emit no `request_end` or `request_payload` rows. Requests on those routes are
 visible through frontend metrics and the `generate` request span, which carries `request_id`,
 `x_request_id`, `ttft_ms`, and worker IDs. See [Request Correlation](logging.mdx#request-correlation).
