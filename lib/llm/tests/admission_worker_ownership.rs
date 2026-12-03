@@ -27,14 +27,14 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 
-use dynamo_llm::admission_gate::WorkerAdmissionGate;
+use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_llm::entrypoint::EngineConfig;
 use dynamo_llm::entrypoint::input::endpoint;
-use dynamo_llm::local_model::runtime_config::ModelRuntimeConfig;
-use dynamo_llm::local_model::{LocalModel, LocalModelBuilder};
-use dynamo_llm::model_card::{LoraInfo, ModelDeploymentCard};
-use dynamo_llm::protocols::common::llm_backend::LLMEngineOutput;
-use dynamo_llm::protocols::common::preprocessor::PreprocessedRequest;
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder};
+use dynamo_model_card::model_card::{LoraInfo, ModelDeploymentCard};
 use dynamo_runtime::{
     DistributedRuntime, Runtime,
     component::Component,
@@ -212,7 +212,7 @@ impl Worker {
         Router::from_client_with_options(
             client,
             RouterMode::RoundRobin,
-            dynamo_llm::kv_router::plugins::push_router_options(),
+            dynamo_router_host::plugins::push_router_options(),
         )
         .await
         .unwrap()

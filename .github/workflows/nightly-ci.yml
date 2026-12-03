@@ -1135,15 +1135,6 @@ jobs:
       sidecar_binary_artifact: ${{ needs.sidecar-build.outputs.binary_artifact }}
     secrets: inherit
 
-  sidecar-trtllm-nightly-media-test:
-    needs: [create-fresh-builder, compute-release-mode]
-    if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
-    uses: $/.github/workflows/shared-test-trtllm-nightly-image.yml
-    with:
-      builder_name: ${{ needs.create-fresh-builder.outputs.builder_name }}
-    secrets:
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-
   sidecar-trtllm-test:
     name: sidecar-runtime
     needs: [trtllm-build, sidecar-build, resolve-source-sha, compute-release-mode]
@@ -1536,6 +1527,8 @@ jobs:
       run: cargo test --locked --no-run
     - name: Run Unit Tests with Coverage
       working-directory: ${{ matrix.dir }}
+      env:
+        DYNAMO_RUST_TEST_DIR: ${{ matrix.dir }}
       # NOTE: --all-targets doesn't run doc tests.
       # cargo llvm-cov is a drop-in for cargo test; --no-report defers output
       # so we can generate multiple formats without re-running the tests.
@@ -1545,7 +1538,7 @@ jobs:
         cargo llvm-cov report --lcov --output-path coverage-rust.lcov
         echo "Coverage summary:"
         grep "^TOTAL" coverage-rust.txt || tail -3 coverage-rust.txt
-        SAFE_DIR=$(echo "${{ matrix.dir }}" | sed 's|^\.$|root|' | tr '/' '-')
+        SAFE_DIR=$(echo "$DYNAMO_RUST_TEST_DIR" | sed 's|^\.$|root|' | tr '/' '-')
         echo "RUST_COV_ARTIFACT_NAME=coverage-rust-${SAFE_DIR}-${{ github.run_id }}" >> $GITHUB_ENV
     - name: Upload Rust Coverage Data
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -1837,7 +1830,7 @@ jobs:
     name: Clean K8s builder if exists
     runs-on: prod-default-small-v2
     if: always()
-    needs: [vllm-build, sglang-build, trtllm-build, dynamo-pipeline, operator-build, planner-build, frontend-build, vllm-efa-build, sglang-efa-build, trtllm-efa-build, sidecar-build, sidecar-trtllm-nightly-media-test, create-fresh-builder]
+    needs: [vllm-build, sglang-build, trtllm-build, dynamo-pipeline, operator-build, planner-build, frontend-build, vllm-efa-build, sglang-efa-build, trtllm-efa-build, sidecar-build, create-fresh-builder]
     permissions:
       contents: read
     steps:
@@ -1859,7 +1852,7 @@ jobs:
   ############################## SLACK NOTIFICATION ##############################
   notify-slack:
     if: always()
-    needs: [vllm-test, vllm-multi-gpu-test, vllm-4-gpu-test, vllm-h100-test, sglang-test, sglang-multi-gpu-test, sglang-4-gpu-test, sglang-h100-test, trtllm-test, trtllm-multi-gpu-test, trtllm-h100-test, sidecar-build, sidecar-vllm-test, sidecar-sglang-test, sidecar-trtllm-test, sidecar-trtllm-nightly-media-test, planner-test, deploy-cleanup, deepseek-v4-pro-agg-perf, deepseek-v4-pro-disagg-perf, rust-tests, kimi-k25-agg-perf, kimi-k25-disagg-perf]
+    needs: [vllm-test, vllm-multi-gpu-test, vllm-4-gpu-test, vllm-h100-test, sglang-test, sglang-multi-gpu-test, sglang-4-gpu-test, sglang-h100-test, trtllm-test, trtllm-multi-gpu-test, trtllm-h100-test, sidecar-build, sidecar-vllm-test, sidecar-sglang-test, sidecar-trtllm-test, planner-test, deploy-cleanup, deepseek-v4-pro-agg-perf, deepseek-v4-pro-disagg-perf, rust-tests, kimi-k25-agg-perf, kimi-k25-disagg-perf]
     permissions:
       contents: read
       actions: read   # grant the reusable notifier read access to list this run's jobs

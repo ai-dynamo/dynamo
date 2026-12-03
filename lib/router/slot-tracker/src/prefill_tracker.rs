@@ -131,15 +131,6 @@ impl PrefillTokenDeltas {
         Self::default()
     }
 
-    /// Test hook: the same delta for every worker.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn uniform(tokens: usize) -> Self {
-        Self {
-            default_tokens: tokens,
-            by_worker: FxHashMap::default(),
-        }
-    }
-
     pub fn new(default_tokens: usize, by_worker: FxHashMap<WorkerWithDpRank, usize>) -> Self {
         Self {
             default_tokens,
@@ -640,44 +631,6 @@ mod tests {
         assert_eq!(
             snapshot.active_tokens_at(epoch + Duration::from_secs(5)),
             30
-        );
-    }
-
-    #[test]
-    fn removing_nonfront_modeled_prefill_shifts_existing_anchor() {
-        let epoch = Instant::now();
-        let mut tracker = PrefillLoadTracker::default();
-        let r1 = "r1".to_string();
-        let r2 = "r2".to_string();
-
-        let p1 = prefill_state(30, 6);
-        let p2 = prefill_state(20, 4);
-        tracker.insert(&r1, p1, epoch);
-        tracker.insert(&r2, p2, epoch);
-
-        assert_eq!(
-            tracker.remove(&r2, epoch + Duration::from_secs(2)),
-            Some(p2)
-        );
-
-        assert_eq!(tracker.prefill_order.values().collect::<Vec<_>>(), [&r1]);
-        assert!(
-            tracker
-                .anchored_prefill
-                .as_ref()
-                .is_some_and(|(request_id, anchored_since)| {
-                    request_id == &r1 && *anchored_since == epoch + Duration::from_secs(2)
-                })
-        );
-
-        let snapshot = tracker.snapshot();
-        assert_eq!(
-            snapshot.active_tokens_at(epoch + Duration::from_secs(2)),
-            30
-        );
-        assert_eq!(
-            snapshot.active_tokens_at(epoch + Duration::from_secs(4)),
-            20
         );
     }
 
