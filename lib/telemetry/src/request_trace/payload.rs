@@ -14,6 +14,15 @@ use dynamo_frontend_protocols::openai::chat_completions::{
 /// Context key for the allowlisted headers captured at the HTTP layer.
 pub const HTTP_HEADERS_CONTEXT_KEY: &str = "request_trace.http.request.headers";
 
+/// Context key for a payload captured before HTTP request transformations.
+pub const HANDLE_CONTEXT_KEY: &str = "request_trace.http.request.payload";
+
+/// True when request payload records are being captured.
+#[inline]
+pub fn capture_active() -> bool {
+    super::config::capture_enabled() && super::policy().emit_request_payload_records()
+}
+
 /// True when payload records are being captured and a header allowlist is set.
 #[inline]
 pub fn http_header_capture_active() -> bool {
@@ -205,13 +214,21 @@ mod tests {
 
     #[test]
     fn request_payload_omits_upload_capabilities_without_changing_request() {
-        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "model": "test", "messages": [{"role": "user", "content": "hello"}],
+        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test", "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}
+            ]}],
             "nvext": {"extra_fields": ["timing"], "metadata_upload": {"kind": "generation_artifact", "contents": [], "mode": "object_store", "destination": {"kind": "presigned_http_put", "url": "https://storage.example/object?sig=secret", "required_headers": {"x-token": "private-token"}, "expires_at": "2030-01-01T00:00:00Z", "max_bytes": 1024, "object_id": "object-1"}}}
         })).unwrap();
         let handle = create_handle_with_config(&request, "test-id", true, true, None).unwrap();
         assert!(request.nvext.as_ref().unwrap().metadata_upload.is_some());
+        request.inner.messages = serde_json::from_value(serde_json::json!([
+            {"role": "user", "content": "[image omitted]"}
+        ]))
+        .unwrap();
         let trace = serde_json::to_string(&handle.request).unwrap();
+        assert!(trace.contains("https://example.com/image.png"));
+        assert!(!trace.contains("[image omitted]"));
         assert!(!trace.contains("metadata_upload"));
         assert!(!trace.contains("secret"));
         assert!(!trace.contains("private-token"));

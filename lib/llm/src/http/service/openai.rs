@@ -4400,6 +4400,22 @@ async fn chat_completions(
     drop(nvtx_lookup);
     request.inner.model = model.clone();
     if engine_selection.omit_images {
+        let payload_http_headers = request
+            .get_optional::<std::collections::BTreeMap<String, String>>(
+                dynamo_telemetry::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
+            )
+            .ok()
+            .flatten();
+        if let Some(payload) = dynamo_telemetry::request_trace::payload::create_handle(
+            request.content(),
+            request.id(),
+            payload_http_headers,
+        ) {
+            request.insert_unique(
+                dynamo_telemetry::request_trace::payload::HANDLE_CONTEXT_KEY,
+                payload,
+            );
+        }
         let replaced_images = super::image_omission::omit_chat_images(&mut request.inner.messages);
         super::image_omission::log_image_omission(&model, replaced_images);
     }

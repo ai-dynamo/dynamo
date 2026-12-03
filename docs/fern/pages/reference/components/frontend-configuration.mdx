@@ -1221,10 +1221,11 @@ explicit status.
 </Warning>
 
 At debug log level, the frontend records the model name and number of replaced
-images. Image replacement doesn't emit a dedicated metric. Telemetry recorded
-after replacement sees the rewritten request: the `request_payload` trace row
-holds it instead of the client's request, and `dynamo_frontend_images_per_request`
-records 0 for it.
+images. Image replacement doesn't emit a dedicated metric.
+For chat completions, the `request_payload` trace row keeps the images from before
+replacement. Responses and Anthropic requests are converted to chat requests
+after replacement, so their trace rows hold the rewritten input.
+`dynamo_frontend_images_per_request` records 0 after images are replaced.
 
 Replacement applies to:
 
