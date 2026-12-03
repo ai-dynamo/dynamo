@@ -217,14 +217,9 @@ const DEVICE_FILTER_MAX_SLOTS: usize = 1 << 26;
 /// A table is crowded, and rebuilt larger, when more than one slot in this
 /// many holds the Device sets of two or more hashes: about 0.6 sets per slot.
 const DEVICE_FILTER_CROWDED_DIVISOR: usize = 8;
-/// A rebuild settles the changes that publishers logged in passes, without
-/// the filter gate, and takes the gate once a pass finds at most this many.
-/// If it then holds the gate and finds more than this many logged since, it
-/// gives the gate back and settles those without it too.
-const DEVICE_FILTER_SETTLED_CHANGES: usize = 256;
-/// The pass on which a rebuild keeps the gate whatever the log holds, so
-/// that it ends when changes arrive as fast as it settles them.
-const DEVICE_FILTER_SETTLE_PASSES: usize = 8;
+/// Shards of the set of hashes that a rebuild's new table counts: a power of
+/// two. The walk and a publisher lock one shard for one set operation.
+const DEVICE_FILTER_COUNTED_SHARDS: usize = 256;
 
 /// The tag of a slot that names no single hash: empty, or shared by the
 /// Device sets of several hashes. A query then reads the record.
@@ -382,50 +377,13 @@ impl DeviceFilter {
             && self.crowded.0.load(Ordering::Relaxed) > self.crowded_limit()
     }
 
-    /// Count the nonempty Device set of `hash` in a table that is still being
-    /// built. `bits` is a superset of the filter bits of its workers.
-    fn adopt(&mut self, hash: u64, bits: u64) {
-        let fingerprint = Self::fingerprint(hash);
-        let index = self.index(hash);
-        let slot = &mut self.slots[index];
-        let records = slot.records.get_mut();
-        *records = records.saturating_add(1);
-        *slot.workers.get_mut() |= bits;
-        *slot.tag.get_mut() = if *records == 1 {
-            fingerprint
-        } else {
-            DEVICE_FILTER_ANY
-        };
-        if *records == 2 {
-            *self.crowded.0.get_mut() += 1;
-        }
-    }
-
-    /// Add `bits` to the slot of `hash`, whose Device set a table that is
-    /// still being built already counts.
-    fn add_bits(&mut self, hash: u64, bits: u64) {
-        let index = self.index(hash);
-        *self.slots[index].workers.get_mut() |= bits;
-    }
-
-    /// Uncount the Device set of `hash`, which emptied, in a table that is
-    /// still being built: what [`DeviceFilterSlot::emptied`] does to a live
-    /// one.
-    fn release(&mut self, hash: u64) {
-        let index = self.index(hash);
-        let slot = &mut self.slots[index];
-        let records = slot.records.get_mut();
-        if *records == u16::MAX {
-            return;
-        }
-        *records = records.saturating_sub(1);
-        if *records == 0 {
-            *slot.workers.get_mut() = 0;
-            *slot.tag.get_mut() = DEVICE_FILTER_ANY;
-        }
-        if *records == 1 {
-            *self.crowded.0.get_mut() -= 1;
-        }
+    /// The nonempty Device sets the table counts, from one pass over its
+    /// slots. A slot whose counter is full adds only that much.
+    fn device_sets(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|slot| usize::from(*slot.records.lock()))
+            .sum()
     }
 
     /// A nonzero tag from product bits that the slot index does not use.
@@ -470,53 +428,138 @@ struct CheckpointDirectory {
 #[derive(Debug, Default)]
 #[repr(align(128))]
 struct FilterGate {
-    /// Publishers hold it for reading across their filter updates, so the
-    /// table is not swapped under one. A rebuild holds it for writing to
-    /// start its change log, and again to settle the last entries of that
-    /// log and swap the tables. Lookups never take it.
-    lock: RwLock<()>,
+    /// The rebuild whose walk is running, if any. Publishers hold the lock
+    /// for reading across their filter updates, so that no table is swapped
+    /// under one, and while a rebuild is set they update its table as well.
+    /// A rebuild holds the lock for writing twice, for a few instructions
+    /// each: to set itself here, and to swap the tables. Lookups never take
+    /// it.
+    rebuild: RwLock<Option<Arc<FilterRebuild>>>,
     /// A rebuild is requested or running.
     growing: AtomicBool,
-    /// A rebuild is copying the records, and publishers log their changes.
-    /// It is set only with `lock` held for writing, so a publisher that
-    /// holds the gate reads one value for its whole publish.
-    logging: AtomicBool,
-    /// While `logging`: the hashes whose Device set a publisher filled,
-    /// emptied, or added a worker to. A publisher appends its hashes once,
-    /// before it drops the gate.
-    changed: Mutex<Vec<u64>>,
-    /// Held by a rebuild from its start to its swap, so two never share the
-    /// change log.
-    rebuild: Mutex<()>,
+    /// Held by a rebuild from its start to its last swap, so two never run
+    /// at once.
+    turn: Mutex<()>,
 }
 
-/// A rebuild's change log, from the moment publishers start to append to it
-/// until it is dropped: after the swap, with the gate still held, or when
-/// the rebuild unwinds.
-struct ChangeLog<'a>(&'a FilterGate);
+/// A rebuild of the Device filter whose table is not the live one yet.
+///
+/// The walk counts each nonempty Device set in `next` as it reads the
+/// record. A publisher that changes a Device set meanwhile changes the live
+/// table and, when `next` counts the set or the change fills an empty one,
+/// `next` as well. A nonempty set that `next` does not count is one the walk
+/// has still to read, and it reads the record as the publisher left it. Both
+/// run under the record's shard guard, so `next` counts every set once.
+struct FilterRebuild {
+    /// The larger table. Lookups read it only after the swap.
+    next: Arc<DeviceFilter>,
+    /// The hashes whose Device set `next` counts, in shards that each cover
+    /// a run of its slots. About sixteen bytes a set, freed after the swap.
+    counted: Box<[CountedHashes]>,
+}
 
-impl<'a> ChangeLog<'a> {
-    /// Every publisher that takes the gate after this logs its changes.
-    fn start(gate: &'a FilterGate) -> Self {
-        let _held = gate.lock.write();
-        // Empty, unless a rebuild unwound while a publisher was appending.
-        gate.changed.lock().clear();
-        gate.logging.store(true, Ordering::Release);
+/// One shard of [`FilterRebuild::counted`], on its own cache line.
+#[repr(align(64))]
+struct CountedHashes(Mutex<FxHashSet<u64>>);
+
+impl std::fmt::Debug for FilterRebuild {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FilterRebuild")
+            .field("next", &self.next)
+            .finish()
+    }
+}
+
+impl FilterRebuild {
+    /// A table of `slots` for the `device_sets` that are live now.
+    fn new(slots: usize, device_sets: usize) -> Self {
+        // Room for an uneven split, so the walk seldom grows a shard.
+        let capacity = device_sets / DEVICE_FILTER_COUNTED_SHARDS * 5 / 4;
+        Self {
+            next: Arc::new(DeviceFilter::with_slots(slots)),
+            counted: (0..DEVICE_FILTER_COUNTED_SHARDS)
+                .map(|_| {
+                    let hashes = FxHashSet::with_capacity_and_hasher(capacity, FxBuildHasher);
+                    CountedHashes(Mutex::new(hashes))
+                })
+                .collect(),
+        }
+    }
+
+    fn counted(&self, hash: u64) -> &Mutex<FxHashSet<u64>> {
+        let shard = (self.next.index(hash) * DEVICE_FILTER_COUNTED_SHARDS)
+            >> self.next.slots.len().trailing_zeros();
+        &self.counted[shard].0
+    }
+
+    /// The walk read the nonempty Device set of `hash` and holds its shard
+    /// guard: count the set, unless the publisher that filled it already
+    /// did. `bits` is a superset of the filter bits of its workers.
+    fn count(&self, hash: u64, bits: u64) {
+        let uncounted = self.counted(hash).lock().insert(hash);
+        if uncounted {
+            self.next.joined(hash, bits, true);
+        }
+    }
+
+    /// A publisher added the worker with `bit` to the Device set of `hash`
+    /// and holds its shard guard; `first` when the set was empty before.
+    fn joined(&self, hash: u64, bit: u64, first: bool) {
+        let counted = self.counted(hash);
+        if first {
+            counted.lock().insert(hash);
+        } else if !counted.lock().contains(&hash) {
+            // The walk has not read this set. It finds the worker's bit in
+            // the live slot when it does.
+            return;
+        }
+        self.next.joined(hash, bit, first);
+    }
+
+    /// A publisher took the last worker from the Device set of `hash` and
+    /// holds its shard guard.
+    fn emptied(&self, hash: u64) {
+        let counted = self.counted(hash).lock().remove(&hash);
+        if counted {
+            self.next.emptied(hash);
+        }
+    }
+}
+
+/// A rebuild from the moment publishers start to update its table until the
+/// swap, or until the rebuild unwinds.
+struct PublishedRebuild<'a>(&'a FilterGate);
+
+impl<'a> PublishedRebuild<'a> {
+    /// Every publisher that takes the gate after this updates `rebuild` too.
+    fn publish(gate: &'a FilterGate, rebuild: Arc<FilterRebuild>) -> Self {
+        *gate.rebuild.write() = Some(rebuild);
         Self(gate)
     }
 
-    /// The hashes logged since the last call.
-    fn take(&self) -> Vec<u64> {
-        std::mem::take(&mut *self.0.changed.lock())
+    /// Make `next`, the rebuild's table, the live one. Returns how long the
+    /// gate was held.
+    fn swap(self, filter: &ArcSwap<DeviceFilter>, next: Arc<DeviceFilter>) -> Duration {
+        let mut published = self.0.rebuild.write();
+        let since = Instant::now();
+        filter.store(next);
+        // The rebuild thread holds its own reference, so this frees nothing
+        // under the gate.
+        *published = None;
+        let held = since.elapsed();
+        drop(published);
+        // The gate is clear: nothing is left for the drop below to do.
+        std::mem::forget(self);
+        held
     }
 }
 
-impl Drop for ChangeLog<'_> {
+impl Drop for PublishedRebuild<'_> {
+    /// The rebuild unwound before its swap: publishers stop updating its
+    /// table.
     fn drop(&mut self) {
-        self.0.logging.store(false, Ordering::Release);
-        // Free the buffer as well: the log is not used again until the next
-        // rebuild.
-        *self.0.changed.lock() = Vec::new();
+        *self.0.rebuild.write() = None;
     }
 }
 
@@ -665,13 +708,12 @@ impl CheckpointDirectory {
         let gate = owner
             .as_worker()
             .is_some()
-            .then(|| self.filter_gate.lock.read());
+            .then(|| self.filter_gate.rebuild.read());
         // The table cannot change while the gate is held: load it once.
         let mut table = None;
-        // Nor can a rebuild start or end its change log. While one copies
-        // the records, it is told every hash whose Device set changes here.
-        let logging = gate.is_some() && self.filter_gate.logging.load(Ordering::Acquire);
-        let mut changed = logging.then(Vec::new);
+        // Nor can a rebuild start its walk or swap its table in. While one
+        // walks the records, the changes made here go to its table as well.
+        let rebuild = gate.as_ref().and_then(|gate| (**gate).as_deref());
         let mut crowded = false;
         for (hash, mask) in updates {
             // Update and remove under one entry guard so concurrent writers
@@ -683,14 +725,8 @@ impl CheckpointDirectory {
                         let record = entry.get_mut();
                         let change = record.update_counted(owner, mask, &self.lower_tier_members);
                         let holders = record.device_workers.len();
-                        crowded |= self.track_filter(
-                            &mut table,
-                            &mut changed,
-                            hash,
-                            filter_bit,
-                            change,
-                            holders,
-                        );
+                        crowded |= self
+                            .track_filter(&mut table, rebuild, hash, filter_bit, change, holders);
                         (change, record.is_empty())
                     };
                     if empty {
@@ -702,14 +738,8 @@ impl CheckpointDirectory {
                     let mut record = CheckpointPresence::default();
                     let change = record.update_counted(owner, mask, &self.lower_tier_members);
                     let holders = record.device_workers.len();
-                    crowded |= self.track_filter(
-                        &mut table,
-                        &mut changed,
-                        hash,
-                        filter_bit,
-                        change,
-                        holders,
-                    );
+                    crowded |=
+                        self.track_filter(&mut table, rebuild, hash, filter_bit, change, holders);
                     if !record.is_empty() {
                         entry.insert(Box::new(record));
                     }
@@ -724,11 +754,6 @@ impl CheckpointDirectory {
             }
         }
         drop(table);
-        // Before the gate is dropped: the rebuild takes it to swap the
-        // tables, and must find every change made to the old one in the log.
-        if let Some(changed) = changed.filter(|changed| !changed.is_empty()) {
-            self.filter_gate.changed.lock().extend(changed);
-        }
         drop(gate);
         // Every join was pre-counted, so `may_join >= joined`.
         let surplus = may_join - joined + left;
@@ -740,43 +765,48 @@ impl CheckpointDirectory {
 
     /// Mirror one record's Device membership change into the filter. Runs
     /// under the record's shard guard and the filter gate, with `holders` the
-    /// set's new size and `table` the caller's load of the filter. While a
-    /// rebuild is logging, `changed` collects the hashes the caller appends
-    /// to its change log: a set that gained a worker, or lost its last one.
-    /// Returns whether the change crowded the table.
+    /// set's new size, `table` the caller's load of the filter, and `rebuild`
+    /// the rebuild whose walk is running. A set that gained a worker or lost
+    /// its last one changes the live table, and the rebuild's table if that
+    /// table counts the set. Returns whether the change crowded the live
+    /// table.
     fn track_filter(
         &self,
         table: &mut Option<Guard<Arc<DeviceFilter>>>,
-        changed: &mut Option<Vec<u64>>,
+        rebuild: Option<&FilterRebuild>,
         hash: u64,
         bit: u64,
         change: DeviceMembership,
         holders: usize,
     ) -> bool {
-        let mirrored = match change {
-            DeviceMembership::Joined => true,
-            DeviceMembership::Left => holders == 0,
-            DeviceMembership::Unchanged => false,
-        };
-        if mirrored && let Some(changed) = changed {
-            changed.push(hash);
-        }
         match change {
-            DeviceMembership::Joined => table
-                .get_or_insert_with(|| {
-                    self.filter
-                        .get_or_init(|| {
-                            ArcSwap::from_pointee(DeviceFilter::with_slots(DEVICE_FILTER_MIN_SLOTS))
-                        })
-                        .load()
-                })
-                .joined(hash, bit, holders == 1),
+            DeviceMembership::Joined => {
+                let first = holders == 1;
+                let crowded = table
+                    .get_or_insert_with(|| {
+                        self.filter
+                            .get_or_init(|| {
+                                ArcSwap::from_pointee(DeviceFilter::with_slots(
+                                    DEVICE_FILTER_MIN_SLOTS,
+                                ))
+                            })
+                            .load()
+                    })
+                    .joined(hash, bit, first);
+                if let Some(rebuild) = rebuild {
+                    rebuild.joined(hash, bit, first);
+                }
+                crowded
+            }
             DeviceMembership::Left if holders == 0 => {
                 if table.is_none() {
                     *table = self.filter.get().map(ArcSwap::load);
                 }
                 if let Some(table) = table {
                     table.emptied(hash);
+                }
+                if let Some(rebuild) = rebuild {
+                    rebuild.emptied(hash);
                 }
                 false
             }
@@ -806,149 +836,88 @@ impl CheckpointDirectory {
     /// walk either:
     ///
     /// 1. With the filter gate held for a few instructions, the rebuild
-    ///    starts its change log. From then on a publisher logs every hash
-    ///    whose Device set it fills, empties, or adds a worker to.
-    /// 2. Without the gate, the rebuild copies the records into the new
-    ///    table. It then reads the record of every logged hash again and
-    ///    corrects the new table, in passes, until a pass finds few changes.
-    /// 3. With the gate held, it settles what was logged since that pass and
-    ///    swaps the tables. If that is more than a few changes, as after a
-    ///    worker's clear, it gives the gate back first and returns to step 2.
+    ///    hands its new table to the publishers.
+    /// 2. Without the gate, it walks the records, one directory shard at a
+    ///    time, and counts every nonempty Device set in the new table. A
+    ///    publisher that changes a Device set meanwhile updates the old
+    ///    table and, once the new table counts the set, the new one too: see
+    ///    [`FilterRebuild`].
+    /// 3. With the gate held for a few instructions, it swaps the tables.
     ///
-    /// The eighth pass swaps whatever the log holds. A publisher appends to
-    /// the log before it drops the gate, so step 3 finds every change that
-    /// was made to the old table. Counts and tags
-    /// come from the records, so the new table clears a slot exactly as the
-    /// old one did. A new slot takes the worker bits of the old slot each of
-    /// its sets came from, which keeps them a superset without a second look
-    /// at the workers: a publisher sets a worker's bit in the old slot before
-    /// the join is visible, and that slot is not cleared while the set holds
-    /// the worker.
+    /// The walk and the publishers count a set in the new table under its
+    /// record's shard guard, so that table counts every set once and clears
+    /// a slot exactly as the old one did. A slot the walk fills takes the
+    /// worker bits of the old slot its set came from, which keeps them a
+    /// superset without a look at the workers: a publisher sets a worker's
+    /// bit in the old slot before the join is visible, and that slot is not
+    /// cleared while the set holds the worker.
     ///
-    /// The old table is freed here. A lookup that loaded it before the swap
+    /// Device sets that arrive during a walk can leave the new table crowded
+    /// when it is swapped in. The rebuild then runs again from that table.
+    /// Every run at least doubles the table, so this ends at the largest
+    /// size if not before.
+    ///
+    /// Each old table is freed here. A lookup that loaded it before the swap
     /// still holds it, so this thread waits for those lookups: the table can
     /// be hundreds of megabytes, and a request thread should not free it.
     fn grow_filter(&self) {
         self.grow_filter_with(|| {});
     }
 
-    /// [`Self::grow_filter`]. `paused` runs where the rebuild holds no gate
-    /// and is about to read its change log: after the copy of the records,
-    /// and each time it is about to take the gate. A test publishes there.
-    fn grow_filter_with(&self, paused: impl FnMut()) {
-        let retired = self
-            .filter
-            .get()
-            .and_then(|filter| self.rebuild_filter(filter, paused));
-        self.filter_gate.growing.store(false, Ordering::Release);
-        if let Some(retired) = retired {
-            // A lookup holds the table for one resolution. The bound only
-            // keeps this thread from waiting on a holder that never lets go.
-            let deadline = Instant::now() + RETIRED_FILTER_WAIT;
-            while Arc::strong_count(&retired) > 1 && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_micros(100));
-            }
+    /// [`Self::grow_filter`]. `paused` runs twice in each run of the
+    /// rebuild, where it holds no gate and no shard guard: before the walk
+    /// and after it. A test publishes there.
+    fn grow_filter_with(&self, mut paused: impl FnMut()) {
+        if let Some(filter) = self.filter.get() {
+            let _turn = self.filter_gate.turn.lock();
+            while self.rebuild_filter(filter, &mut paused) {}
         }
+        self.filter_gate.growing.store(false, Ordering::Release);
     }
 
-    /// The rebuild of [`Self::grow_filter`]. Returns the table it replaced,
-    /// or `None` when the table is not crowded.
-    fn rebuild_filter(
-        &self,
-        filter: &ArcSwap<DeviceFilter>,
-        mut paused: impl FnMut(),
-    ) -> Option<Arc<DeviceFilter>> {
-        let gate = &self.filter_gate;
-        let _rebuild = gate.rebuild.lock();
+    /// One run of [`Self::grow_filter`]. Returns whether it replaced the
+    /// table: not when the table is not crowded.
+    fn rebuild_filter(&self, filter: &ArcSwap<DeviceFilter>, paused: &mut impl FnMut()) -> bool {
         let current = filter.load_full();
         if !current.should_grow() {
-            return None;
+            return false;
         }
         let started = Instant::now();
-        let log = ChangeLog::start(gate);
-        // The walk holds one shard guard at a time, so a publisher waits for
-        // one shard's part of it at most.
-        let mut hashes: Vec<u64> = self
-            .entries
-            .iter()
-            .filter(|record| !record.device_workers.is_empty())
-            .map(|record| *record.key())
-            .collect();
-        let device_sets = hashes.len();
+        let device_sets = current.device_sets();
         let slots = (device_sets * 2)
             .next_power_of_two()
             .clamp(current.slots.len() * 2, DEVICE_FILTER_MAX_SLOTS);
-        let mut next = DeviceFilter::with_slots(slots);
-        for &hash in &hashes {
-            next.adopt(hash, current.slot(hash).workers.load(Ordering::Acquire));
-        }
-        hashes.sort_unstable();
+        // Allocated before the gate is taken.
+        let rebuild = Arc::new(FilterRebuild::new(slots, device_sets));
+        let published = PublishedRebuild::publish(&self.filter_gate, rebuild.clone());
         paused();
-        // For a logged hash: whether `next` counts its Device set now. The
-        // copy answers that only until a pass corrects the hash.
-        let mut corrected: FxHashMap<u64, bool> = FxHashMap::default();
-        let mut settle = |changed: Vec<u64>| {
-            for &hash in &changed {
-                let holds = self
-                    .entries
-                    .get(&hash)
-                    .is_some_and(|record| !record.device_workers.is_empty());
-                let counted = corrected
-                    .entry(hash)
-                    .or_insert_with(|| hashes.binary_search(&hash).is_ok());
-                // Loaded after the record was read, so every worker that
-                // read found has its bit here.
-                let bits = current.slot(hash).workers.load(Ordering::Acquire);
-                match (*counted, holds) {
-                    (false, true) => next.adopt(hash, bits),
-                    (true, true) => next.add_bits(hash, bits),
-                    (true, false) => next.release(hash),
-                    (false, false) => {}
-                }
-                *counted = holds;
+        // The walk holds one shard guard at a time, so a publisher waits for
+        // one shard's part of it at most.
+        for record in self.entries.iter() {
+            if !record.device_workers.is_empty() {
+                let hash = *record.key();
+                rebuild.count(hash, current.slot(hash).workers.load(Ordering::Acquire));
             }
-            changed.len()
-        };
-        let mut settled = 0;
-        let mut passes = 0;
-        let gate_held = loop {
-            passes += 1;
-            let last = passes == DEVICE_FILTER_SETTLE_PASSES;
-            let found = settle(log.take());
-            settled += found;
-            if found > DEVICE_FILTER_SETTLED_CHANGES && !last {
-                continue;
-            }
-            paused();
-            let held = gate.lock.write();
-            let since = Instant::now();
-            // What publishers logged since the pass. One that was in a large
-            // publish, a worker's clear for one, logged all of it while this
-            // thread waited for the gate.
-            let rest = log.take();
-            if rest.len() > DEVICE_FILTER_SETTLED_CHANGES && !last {
-                drop(held);
-                settled += settle(rest);
-                continue;
-            }
-            settled += settle(rest);
-            filter.store(Arc::new(next));
-            // Still under the gate: the next publisher writes the new table
-            // and logs nothing.
-            drop(log);
-            break since.elapsed();
-        };
+        }
+        paused();
+        let gate_held = published.swap(filter, rebuild.next.clone());
         tracing::info!(
             device_sets,
             from_slots = current.slots.len(),
             slots,
-            passes,
-            settled_changes = settled,
             gate_held_us = gate_held.as_micros() as u64,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "rebuilt the Device checkpoint filter"
         );
-        Some(current)
+        // The counted hashes, before the next run allocates its own.
+        drop(rebuild);
+        // A lookup holds the old table for one resolution. The bound only
+        // keeps this thread from waiting on a holder that never lets go.
+        let deadline = Instant::now() + RETIRED_FILTER_WAIT;
+        while Arc::strong_count(&current) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        true
     }
 
     /// Run `visit` on this hash's nonempty owner set of a lower `tier` under
@@ -2709,12 +2678,13 @@ mod tests {
         assert_eq!(count.load(Ordering::Relaxed), 0);
     }
 
-    /// A rebuild copies the records without the filter gate, so publishers
-    /// change them meanwhile. It reads every changed record again, in passes
-    /// without the gate and a last time with it, and the table it swaps in
+    /// A rebuild walks the records without the filter gate, so publishers
+    /// change them meanwhile. A change to a set the walk has not read is
+    /// left to the walk; one that fills a set, or changes a set the new
+    /// table counts, goes to that table too. The table that is swapped in
     /// answers exactly as the records do.
     #[test]
-    fn a_device_filter_rebuild_settles_the_changes_made_while_it_copied() {
+    fn a_device_filter_rebuild_keeps_the_changes_made_around_its_walk() {
         let directory = directory_with_filter(64);
         let count = AtomicUsize::new(0);
         let worker = |id: u64| WorkerWithDpRank::new(id, 0);
@@ -2726,6 +2696,11 @@ mod tests {
                 1 << id,
             );
         };
+        // The Device sets that the rebuild's table counts.
+        let counted = || {
+            let rebuild = directory.filter_gate.rebuild.read();
+            rebuild.as_ref().unwrap().next.device_sets()
+        };
         // Worker 0's 256 Device sets crowd the 64 slots.
         for hash in 0..256 {
             publish(0, hash, 1);
@@ -2736,110 +2711,93 @@ mod tests {
         directory.grow_filter_with(|| {
             // Nothing holds the gate where the rebuild pauses: a publisher
             // does not wait for the rebuild here.
-            assert!(directory.filter_gate.lock.try_write().is_some());
-            assert!(directory.filter_gate.logging.load(Ordering::Relaxed));
+            assert!(directory.filter_gate.rebuild.try_write().is_some());
             pauses += 1;
             match pauses {
-                // The records are copied. The first pass settles these.
+                // The walk has read nothing.
                 1 => {
-                    // A second worker joins a set that was copied.
+                    assert_eq!(counted(), 0);
+                    // A second worker joins a set: the walk finds its bit.
                     publish(1, 0, 1);
-                    // A copied set loses its last worker.
+                    // A set loses its last worker: the walk does not see it.
                     publish(0, 1, 0);
-                    // A copied set empties and is filled by another worker.
+                    // A set empties and another worker fills it: counted
+                    // here, and passed over by the walk.
                     publish(0, 2, 0);
                     publish(2, 2, 1);
-                    // A set that was not there to copy.
+                    // A worker joins that counted set.
+                    publish(4, 2, 1);
+                    // A new set.
                     publish(3, 1_000, 1);
                     // One that comes and goes.
                     publish(3, 1_001, 1);
                     publish(3, 1_001, 0);
-                    // More changes than a pass leaves for the gate: 300 new
-                    // sets, of which the first 100 empty again.
-                    for hash in 2_000..2_300 {
-                        publish(4, hash, 1);
-                    }
-                    for hash in 2_000..2_100 {
-                        publish(4, hash, 0);
-                    }
+                    assert_eq!(counted(), 2);
                 }
-                // A pass found nothing, and the rebuild is about to take the
-                // gate. It finds more than it settles with the gate held,
-                // gives the gate back, and settles these without it.
+                // The walk has read every record: hashes 0 and 3 to 255.
                 2 => {
-                    for hash in 3_000..3_300 {
-                        publish(5, hash, 1);
-                    }
+                    assert_eq!(counted(), 256);
+                    // A worker joins a set the walk counted.
+                    publish(5, 3, 1);
+                    // A set the walk counted loses its last worker.
+                    publish(0, 4, 0);
+                    // One empties and another worker fills it.
+                    publish(0, 5, 0);
+                    publish(6, 5, 1);
+                    // A new set, and one that comes and goes.
+                    publish(7, 2_000, 1);
+                    publish(7, 2_001, 1);
+                    publish(7, 2_001, 0);
+                    // The set a publisher counted before the walk empties.
+                    publish(2, 2, 0);
+                    publish(4, 2, 0);
+                    // The set that emptied before the walk fills again.
+                    publish(8, 1, 1);
+                    assert_eq!(counted(), 256);
                 }
-                // About to take the gate again. These are settled with the
-                // gate held, from what the earlier passes left.
-                3 => {
-                    // A set that an earlier pass counted empties.
-                    publish(5, 3_000, 0);
-                    // A set that an earlier pass uncounted fills again.
-                    publish(6, 1, 1);
-                    // A copied set that no pass has read empties.
-                    publish(0, 3, 0);
-                }
-                _ => unreachable!("the rebuild paused a fourth time"),
+                _ => unreachable!("the rebuild ran a second time"),
             }
         });
-        assert_eq!(pauses, 3);
-        assert!(!directory.filter_gate.logging.load(Ordering::Relaxed));
-        assert!(directory.filter_gate.changed.lock().is_empty());
-        // Twice the 256 sets that were copied.
+        assert_eq!(pauses, 2);
+        assert!(directory.filter_gate.rebuild.read().is_none());
+        // Twice the 256 sets that were live when the rebuild started.
         assert_eq!(filter_slots(&directory), 512);
 
-        // 255 of the copied sets (hash 3 emptied, and hash 1 filled again),
-        // hash 1_000, 200 sets of worker 4 and 299 of worker 5.
-        let live = 255 + 1 + 200 + 299;
+        // Hashes 0, 1, 3, 5, 6 to 255, 1_000 and 2_000.
+        let live = 4 + 250 + 2;
         assert_eq!(directory.entries.len(), live);
         let table = directory.filter.get().unwrap().load_full();
+        assert_eq!(table.device_sets(), live);
         let sets = |slot: &DeviceFilterSlot| usize::from(*slot.records.lock());
-        assert_eq!(table.slots.iter().map(sets).sum::<usize>(), live);
         let crowded = table.slots.iter().filter(|&slot| sets(slot) > 1).count();
         assert_eq!(table.crowded.0.load(Ordering::Relaxed), crowded);
         // A lookup finds every holder through that holder's own filter bit.
         assert_eq!(held_by(&directory, 0, 1), [worker(0), worker(1)]);
         assert_eq!(held_by(&directory, 0, 1 << 1), [worker(0), worker(1)]);
-        assert_eq!(held_by(&directory, 1, 1 << 6), [worker(6)]);
-        assert_eq!(held_by(&directory, 2, 1 << 2), [worker(2)]);
-        assert!(held_by(&directory, 3, 1).is_empty());
-        assert_eq!(held_by(&directory, 1_000, 1 << 3), [worker(3)]);
-        for hash in 4..256 {
+        assert_eq!(held_by(&directory, 1, 1 << 8), [worker(8)]);
+        assert!(held_by(&directory, 2, u64::MAX).is_empty());
+        assert_eq!(held_by(&directory, 3, 1 << 5), [worker(0), worker(5)]);
+        assert!(held_by(&directory, 4, u64::MAX).is_empty());
+        assert_eq!(held_by(&directory, 5, 1 << 6), [worker(6)]);
+        for hash in 6..256 {
             assert_eq!(held_by(&directory, hash, 1), [worker(0)], "hash {hash}");
         }
-        for hash in 2_100..2_300 {
-            assert_eq!(
-                held_by(&directory, hash, 1 << 4),
-                [worker(4)],
-                "hash {hash}"
-            );
-        }
-        for hash in 3_001..3_300 {
-            assert_eq!(
-                held_by(&directory, hash, 1 << 5),
-                [worker(5)],
-                "hash {hash}"
-            );
-        }
+        assert_eq!(held_by(&directory, 1_000, 1 << 3), [worker(3)]);
+        assert_eq!(held_by(&directory, 2_000, 1 << 7), [worker(7)]);
 
         // The new table holds no count that the records do not: once every
         // set empties, every slot clears.
         publish(0, 0, 0);
         publish(1, 0, 0);
-        publish(6, 1, 0);
-        publish(2, 2, 0);
-        publish(3, 1_000, 0);
-        for hash in 4..256 {
+        publish(8, 1, 0);
+        publish(0, 3, 0);
+        publish(5, 3, 0);
+        publish(6, 5, 0);
+        for hash in 6..256 {
             publish(0, hash, 0);
         }
-        for hash in 2_100..2_300 {
-            publish(4, hash, 0);
-        }
-        for hash in 3_001..3_300 {
-            publish(5, hash, 0);
-        }
+        publish(3, 1_000, 0);
+        publish(7, 2_000, 0);
         assert!(directory.is_empty());
         assert_eq!(filter_slots(&directory), 512);
         assert!(table.slots.iter().all(|slot| {
@@ -2849,6 +2807,87 @@ mod tests {
         }));
         assert_eq!(table.crowded.0.load(Ordering::Relaxed), 0);
         assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    /// Device sets that arrive during a walk can crowd the table it swaps
+    /// in. The rebuild then runs again, sized from the sets live by then.
+    #[test]
+    fn a_device_filter_rebuild_runs_again_while_its_table_is_crowded() {
+        let directory = directory_with_filter(64);
+        let count = AtomicUsize::new(0);
+        let worker = |id: u64| WorkerWithDpRank::new(id, 0);
+        let publish = |id: u64, hash: u64| {
+            let _ = directory.publish_counted(
+                ResidencyOwner::worker(worker(id)),
+                vec![(hash, 1)],
+                &count,
+                1 << id,
+            );
+        };
+        for hash in 0..256 {
+            publish(0, hash);
+        }
+
+        let mut pauses = 0;
+        directory.grow_filter_with(|| {
+            pauses += 1;
+            match pauses {
+                // The first run sized its table for the 256 sets. A
+                // thousand more arrive before its walk.
+                1 => {
+                    for hash in 1_000..2_000 {
+                        publish(1, hash);
+                    }
+                }
+                2 => {}
+                // The second run starts from the table the first swapped in.
+                3 => assert_eq!(filter_slots(&directory), 512),
+                4 => {}
+                _ => unreachable!("the rebuild ran a third time"),
+            }
+        });
+        assert_eq!(pauses, 4);
+        // Twice the 1,256 sets, rounded up to a power of two.
+        assert_eq!(filter_slots(&directory), 4_096);
+        let table = directory.filter.get().unwrap().load_full();
+        assert!(!table.should_grow());
+        assert_eq!(table.device_sets(), 1_256);
+        for hash in 0..256 {
+            assert_eq!(held_by(&directory, hash, 1), [worker(0)], "hash {hash}");
+        }
+        for hash in 1_000..2_000 {
+            assert_eq!(
+                held_by(&directory, hash, 1 << 1),
+                [worker(1)],
+                "hash {hash}"
+            );
+        }
+    }
+
+    /// A rebuild that unwinds takes its table back from the publishers, and
+    /// the next rebuild runs.
+    #[test]
+    fn a_device_filter_rebuild_that_unwinds_leaves_the_live_table_in_place() {
+        let directory = directory_with_filter(64);
+        let count = AtomicUsize::new(0);
+        let owner = ResidencyOwner::worker(WorkerWithDpRank::new(0, 0));
+        for hash in 0..256 {
+            let _ = directory.publish_counted(owner, vec![(hash, 1)], &count, 1);
+        }
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            directory.grow_filter_with(|| panic!("the walk failed"));
+        }));
+        assert!(unwound.is_err());
+        assert!(directory.filter_gate.rebuild.read().is_none());
+        assert_eq!(filter_slots(&directory), 64);
+
+        // A publisher goes on with the live table alone.
+        let _ = directory.publish_counted(owner, vec![(0, 0)], &count, 1);
+        directory.grow_filter();
+        assert_eq!(filter_slots(&directory), 512);
+        let table = directory.filter.get().unwrap().load_full();
+        assert_eq!(table.device_sets(), 255);
     }
 
     /// Publishers keep storing and removing checkpoints while the table is
@@ -3596,7 +3635,7 @@ mod tests {
             StableDpSlotId::new([4; 16], IdentitySource::Explicit),
         ));
         let directory = Arc::new(directory_with_filter(64));
-        let rebuild = directory.filter_gate.lock.write();
+        let rebuild = directory.filter_gate.rebuild.write();
         let (done, finished) = std::sync::mpsc::channel();
         let publisher = directory.clone();
         let thread = std::thread::spawn(move || {
