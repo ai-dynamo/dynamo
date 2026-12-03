@@ -187,6 +187,22 @@ _KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY: Final = "kv_transfer_params"
 _RESERVED_VLLM_XARGS_KEYS: Final = frozenset(
     {_KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY, "ec_transfer_params"}
 )
+
+
+def _stale_prefix_cache_error(source: str) -> dict:
+    # vLLM returns False, without raising, while running requests hold KV blocks.
+    return {
+        "status": "error",
+        "message": (
+            f"Weights were updated ({source}), but the prefix cache was not "
+            "reset because in-flight requests still hold KV blocks. The "
+            "declared weight version was not recorded. Keep generation "
+            "paused, abort or drain the in-flight requests (a 'keep' pause "
+            "leaves them holding KV blocks), then retry the update."
+        ),
+    }
+
+
 _DISTRIBUTED_WEIGHT_UPDATE_RESERVED_KEYS: Final = frozenset(
     {
         "allow_unpaused",
@@ -1916,7 +1932,15 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         # weight-update / pause / resume mutating engine cache state.
         async with self._pause_lock:
             try:
-                await self.engine_client.reset_prefix_cache()
+                if await self.engine_client.reset_prefix_cache() is False:
+                    return {
+                        "status": "error",
+                        "message": (
+                            "Prefix cache was not reset: in-flight requests "
+                            "still hold KV blocks. Abort or drain them, then "
+                            "flush again."
+                        ),
+                    }
                 logger.debug("[RL] Prefix cache flushed")
                 return {"status": "ok", "message": "Cache flushed"}
             except EngineDeadError as e:
@@ -2016,7 +2040,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 # Weights changed: any prefix/KV cache computed under the old
                 # weights is now stale and must not be reused. Invalidate it
                 # while still holding _pause_lock (generation is paused).
-                await self.engine_client.reset_prefix_cache()
+                if await self.engine_client.reset_prefix_cache() is False:
+                    return _stale_prefix_cache_error(f"from {path}")
                 if "weight_version" in body:
                     self._weight_version = version
                 logger.info(
@@ -2084,7 +2109,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 if reset_prefix_cache:
                     # Weights changed: stale prefix/KV cache must be invalidated
                     # before resume so it is not reused under the new weights.
-                    await self.engine_client.reset_prefix_cache()
+                    if await self.engine_client.reset_prefix_cache() is False:
+                        return _stale_prefix_cache_error(f"engine RPC {rpc!r}")
                 if "weight_version" in body:
                     self._weight_version = version
                 logger.info(

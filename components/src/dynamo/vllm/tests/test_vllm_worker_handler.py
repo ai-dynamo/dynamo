@@ -3632,6 +3632,42 @@ class TestRLAdminRouteHardening:
         handler.engine_client.reset_prefix_cache.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("route", "body"),
+        [
+            ("update_weights_from_disk", {"model_path": "/models/checkpoint-44"}),
+            ("update_weights_from_distributed", {"engine_rpc": "update_weights"}),
+        ],
+    )
+    async def test_refused_cache_reset_fails_the_update(self, route, body):
+        # vLLM returns False, without raising, when running requests still
+        # hold KV blocks (for example after a keep-mode pause).
+        handler = self._make_rl_handler()
+        handler._paused = True
+        await handler.set_weight_version({"weight_version": "policy-43"})
+        handler.engine_client.reset_prefix_cache = AsyncMock(return_value=False)
+
+        response = await getattr(handler, route)(
+            {**body, "weight_version": "policy-44"}
+        )
+
+        assert response["status"] == "error"
+        assert "prefix cache was not reset" in response["message"]
+        assert (await handler.get_weight_version({}))["version"] == "policy-43"
+        assert handler._paused is True
+        handler.engine_client.reset_prefix_cache.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    async def test_flush_cache_reports_a_refused_reset(self):
+        handler = self._make_rl_handler()
+        handler.engine_client.reset_prefix_cache = AsyncMock(return_value=False)
+
+        response = await handler.flush_cache({})
+
+        assert response["status"] == "error"
+        assert "Prefix cache was not reset" in response["message"]
+
+    @pytest.mark.asyncio
     async def test_set_weight_version_rejects_a_missing_version(self):
         handler = self._make_rl_handler()
 

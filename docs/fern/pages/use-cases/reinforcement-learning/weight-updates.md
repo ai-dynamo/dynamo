@@ -84,6 +84,8 @@ curl --fail-with-body "$WORKER_URL/engine/resume_generation" \
   -d '{}' | jq -e '.status == "ok"'
 ```
 
+The update resets the prefix cache before it reports success. vLLM refuses that reset while in-flight requests still hold KV blocks, which happens after a `keep` pause. The update then returns an error, leaves the worker paused, and does not record the target version, even though the new weights are loaded. Use `wait` or `abort` for updates, or abort the kept requests and retry.
+
 Repeat the operation under one framework-owned barrier for the complete target set. The version is caller-supplied metadata, not a tensor digest; pair it with update success, cache handling, and post-update generation.
 
 For distributed vLLM updates, use the advertised group lifecycle and distributed-update routes only with the exact request schema and rank mapping validated by the integration. Treat group-initialization timeout as worker failure because the backend process can remain blocked.
