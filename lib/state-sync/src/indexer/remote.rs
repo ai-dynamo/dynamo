@@ -640,6 +640,11 @@ mod tests {
             .await
             .unwrap();
         let _ = primary.flush().await;
+        // The checkpoint is applied on the table's own lanes, not by `apply_event_routed`.
+        let Indexer::Single { lower_tier, .. } = &indexer else {
+            unreachable!()
+        };
+        lower_tier.flush_checkpoints().await.unwrap();
         let engine = ServedIndexerQueryEngine {
             bindings: Arc::new(RwLock::new(HashMap::from([("m".to_string(), indexer)]))),
         };
