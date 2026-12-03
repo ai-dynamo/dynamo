@@ -131,7 +131,10 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{name: "snapshot failover rejects conflicting backend selection", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 			enableBetaContainerDiscovery(dgd)
 			enableBetaSnapshotFailover(dgd.GetComponentByName("worker"), sglangBackendFramework)
-		}), wantWebhookErrs: []string{"spec.components[1].experimental.failover: Forbidden: Snapshot-backed intra-pod failover requires a consistent vLLM or SGLang backend"}},
+		}), wantWebhookErrs: []string{
+			"spec.components[1].experimental.failover: Forbidden: Snapshot-backed intra-pod failover requires a consistent vLLM or SGLang backend",
+			`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`,
+		}},
 		{name: "automatic snapshot failover cannot use Immediate startup", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 			enableBetaContainerDiscovery(dgd)
 			worker := dgd.GetComponentByName("worker")
@@ -1035,7 +1038,10 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				worker.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
 				worker.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].compilationCache: Forbidden: requires a resolvable backend framework: backend framework mismatch: detected "vllm" from command but explicitly configured as "sglang"`},
+			wantWebhookErrs: []string{
+				`spec.components[1].compilationCache: Forbidden: requires a resolvable backend framework: backend framework mismatch: detected "vllm" from command but explicitly configured as "sglang"`,
+				`spec.backendFramework: Invalid value: "sglang": component "worker": backend framework mismatch: detected "vllm" from command but explicitly configured as "sglang"`,
+			},
 		},
 		{
 			name: "frontend compilation cache without mountPath is rejected",
@@ -4291,6 +4297,96 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				dgd.Spec.Restart = betaRestart(nvidiacomv1beta1.RestartStrategyTypeParallel, "frontend", "worker")
 			}),
 			wantWebhookErrs: []string{"spec.restart.strategy.order: Forbidden: cannot be specified when strategy is parallel"},
+		},
+		// Backend framework resolution. Admission runs the resolution that
+		// rendering runs, so a graph rendering cannot resolve is never admitted.
+		{
+			name: "explicit backend framework that disagrees with the worker command is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "inferred backend frameworks that differ between workers are rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				worker := betaWorkerComponent(dgd)
+				worker.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+				sibling := worker.DeepCopy()
+				sibling.ComponentName = "sibling"
+				sibling.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+				dgd.Spec.Components = append(dgd.Spec.Components, *sibling)
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "": multiple backend frameworks detected for generated DynamoComponentDeployments: vllm and sglang`},
+		},
+		{
+			name: "one worker command that launches two backend frameworks is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"sh", "-c", "python3 -m dynamo.vllm; python3 -m dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "": failed to determine backend framework for component worker: could not determine backend framework: multiple backend frameworks detected from command: [sglang vllm]`},
+		},
+		{
+			name: "role pod templates that launch different backend frameworks are rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				worker := betaWorkerComponent(dgd)
+				setBetaExplicitMultinodeRoleTemplates(worker, 4)
+				worker.Roles[0].PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+				worker.Roles[1].PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "": failed to determine backend framework for component worker: multiple backend frameworks detected across pod templates: vllm and sglang`},
+		},
+		{
+			name:               "unchanged stored backend framework mismatch is rejected on update",
+			seedWithoutWebhook: true,
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+				dgd.Labels = map[string]string{"updated": "true"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "backend framework mismatch split across the worker command and args is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.PodTemplate.Spec.Containers[0].Command = []string{"python3"}
+				worker.PodTemplate.Spec.Containers[0].Args = []string{"-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "explicit backend framework that matches the worker command is admitted",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+			}),
+		},
+		{
+			name: "explicit backend framework with an engine command the operator does not detect is admitted",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "sglang.launch_server"}
+			}),
+		},
+		{
+			name:          "update that makes the worker command disagree with the backend framework is rejected",
+			oldDeployment: betaDGDForAdmission(nil),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
+		},
+		{
+			name: "v1alpha1 converted backend framework that disagrees with the worker command is rejected",
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				dgd.Spec.Services["worker"].ExtraPodSpec.MainContainer.Command = []string{"python3", "-m", "dynamo.sglang"}
+			}),
+			wantWebhookErrs: []string{`spec.backendFramework: Invalid value: "vllm": component "worker": backend framework mismatch: detected "sglang" from command but explicitly configured as "vllm"`},
 		},
 		{
 			name:          "v1beta1 backend framework update reaches the webhook and warns",

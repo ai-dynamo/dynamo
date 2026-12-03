@@ -274,6 +274,29 @@ when that value is empty. v1beta1 Requests that set `spec.image` keep that image
 
 ### v1.8.0
 
+#### CRD and admission breaking changes
+
+##### Backend framework resolution failures rejected on admission
+
+**Change:** Admission resolves `spec.backendFramework` the same way rendering does and rejects a
+DGD or DCD that rendering cannot resolve. Previously, admission accepted the resource and the
+failure appeared later as a failed status. The error is reported on `spec.backendFramework`.
+
+**Affected:** DGDs and standalone DCDs in one of these states:
+
+- `spec.backendFramework` names a different framework than the Dynamo launcher
+  (`python -m dynamo.<backend>`) in a worker's `main` container.
+- `spec.backendFramework` is omitted and one worker command contains more than one Dynamo launcher.
+- The Pod templates of one component detect different frameworks.
+- `spec.backendFramework` is omitted and the workers of one DGD detect different frameworks.
+
+**Action:** Make `spec.backendFramework` and the worker commands name one framework. A DGD has one
+backend framework; deploy workers of different frameworks as separate DGDs.
+
+**Existing deployments:** A stored resource in one of these states already fails to render. After
+the upgrade, admission also rejects updates to it until the update corrects the field or the
+command. Deletion is not affected.
+
 #### Operator behavior breaking changes
 
 ##### Live Retune uses explicit component wiring

@@ -40,7 +40,7 @@ spec:
 The DCD spec contains `backendFramework`, general environment defaults in `env`, and the [shared component spec](#shared-component-spec) inlined at the same level.
 
 <ParamField path="backendFramework" type="string">
-  Inference backend framework for this component. Drives backend-specific defaults the operator injects into the `spec.podTemplate.spec.containers[name=main]` container.
+  Inference backend framework for this component. Drives backend-specific defaults the operator injects into the `spec.podTemplate.spec.containers[name=main]` container. When omitted, the operator infers the framework from the Dynamo launcher (`python -m dynamo.<backend>`) in the `main` container. When set, it must match the detected launcher. Admission resolves the framework the same way rendering does and rejects a mismatch, Pod templates that detect different frameworks, and, when the field is omitted, a command that contains more than one launcher.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>sglang</Badge> <Badge intent="note" minimal>vllm</Badge> <Badge intent="note" minimal>trtllm</Badge></span>
 

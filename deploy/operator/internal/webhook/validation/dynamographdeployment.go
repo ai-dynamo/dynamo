@@ -70,6 +70,7 @@ type dynamoGraphDeploymentSpecValidationOptions struct {
 	generation              int64
 	workloadProvider        string
 	componentFrameworks     map[string]string
+	backendFrameworkErr     error
 	grovePathway            bool
 	grovePathwayRequirement string
 	oldComponents           map[string]*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
@@ -259,6 +260,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 		generation:              dgd.Generation,
 		workloadProvider:        workloadProvider,
 		componentFrameworks:     componentFrameworks,
+		backendFrameworkErr:     frameworkErr,
 		grovePathway:            grovePathway,
 		grovePathwayRequirement: grovePathwayRequirement,
 		oldComponents:           oldComponents,
@@ -550,6 +552,24 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 	// The source-alpha recursion owns its differently named root envs field.
 	if !v.hasRuntimeVersionSource(runtimeVersionSourceV1Alpha1) {
 		allErrs = append(allErrs, v.validateEnvVars(spec.Env, opts.oldEnv, fldPath.Child("env"), opts.orderedEnvironment)...)
+	}
+
+	// Report every backend framework resolution failure rendering would hit, so no admitted graph fails later.
+	backendFrameworkPath := fldPath.Child("backendFramework")
+	if opts.backendFrameworkErr != nil {
+		allErrs = append(allErrs, field.Invalid(backendFrameworkPath, spec.BackendFramework, opts.backendFrameworkErr.Error()))
+	} else if spec.BackendFramework != "" {
+		// Graph resolution returns an explicit value without detection, so check each component against it.
+		for i := range spec.Components {
+			component := &spec.Components[i]
+			if _, err := dynamo.DetermineBackendFrameworkForComponent(component, spec.BackendFramework); err != nil {
+				allErrs = append(allErrs, field.Invalid(
+					backendFrameworkPath,
+					spec.BackendFramework,
+					fmt.Sprintf("component %q: %v", component.ComponentName, err),
+				))
+			}
+		}
 	}
 
 	if spec.Restart != nil {
