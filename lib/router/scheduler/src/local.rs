@@ -681,7 +681,7 @@ where
         Ok(outcome)
     }
 
-    /// The cleanup ingress a host hands to its request lease, so a dropped lease frees
+    /// The booking release a host hands to its request lease, so a dropped lease frees
     /// its booking.
     pub fn booking_cleanup(&self) -> SchedulerBookingCleanup {
         self.queue.booking_cleanup()
