@@ -20,7 +20,7 @@ import torch
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import HttpError, InvalidArgument
 from dynamo.vllm import decision_execution as decisions
 from dynamo.vllm import envs, errors
 from dynamo.vllm.args import (
@@ -667,7 +667,7 @@ def test_vllm_publishes_llguidance_lark_grammar(backend: str, expected: bool) ->
 
 _MOCK_TEKKEN_DIR = (
     Path(__file__).resolve().parents[5]
-    / "lib/llm/tests/data/sample-models/mock-mistral-tekken"
+    / "lib/frontend/llm/tests/data/sample-models/mock-mistral-tekken"
 )
 
 
@@ -1903,7 +1903,6 @@ def test_build_sampling_params_maps_guided_decoding(constraint_name, constraint_
     ],
 )
 def test_build_sampling_params_rejects_guided_json_reference_cycles(schema):
-    from dynamo.llm import HttpError
     from dynamo.vllm.handlers import build_sampling_params
 
     request = {
@@ -1922,6 +1921,7 @@ def test_build_sampling_params_rejects_guided_json_reference_cycles(schema):
 @pytest.mark.parametrize(
     ("error_type", "expected_status"),
     [
+        ("VLLMClientError", 400),
         ("VLLMValidationError", 400),
         ("VLLMNotFoundError", 404),
         ("VLLMUnprocessableEntityError", 422),
@@ -1932,9 +1932,15 @@ def test_vllm_client_error_preserves_http_status(error_type, expected_status):
 
     from dynamo.vllm.errors import vllm_client_error_to_http_error
 
-    error = getattr(vllm_exceptions, error_type)("invalid request")
+    diagnostic = "/private/worker.py: enum array must not be empty"
+    if error_type != "VLLMValidationError":
+        diagnostic = f"Grammar error: {diagnostic}"
+    error = getattr(vllm_exceptions, error_type)(diagnostic)
+    translated = vllm_client_error_to_http_error(error)
 
-    assert vllm_client_error_to_http_error(error).code == expected_status
+    assert isinstance(translated, HttpError)
+    assert translated.code == expected_status
+    assert translated.message == diagnostic
 
 
 @pytest.mark.parametrize(
@@ -1949,7 +1955,6 @@ def test_vllm_client_error_public_error_keeps_status_for_non_400(
 ):
     from vllm import exceptions as vllm_exceptions
 
-    from dynamo.llm.exceptions import HttpError
     from dynamo.vllm.errors import vllm_client_error_to_public_error
 
     error = getattr(vllm_exceptions, error_type)("invalid request")
@@ -2998,6 +3003,7 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
     for name in (
         "ModelRuntimeConfig",
         "publish_vllm_structural_tag_reasoning_policy",
+        "publish_vllm_structural_tag_backend",
         "publish_vllm_qwen_video_processor_contract",
         "publish_vllm_nemotron_video_processor_contract",
         "apply_data_parallel_runtime_config",
@@ -3047,3 +3053,27 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
     )
 
     assert order == ["freeze_gc_heap", "register_model"]
+
+
+@pytest.mark.parametrize(
+    "backend,expected",
+    [
+        ("auto", True),
+        ("xgrammar", True),
+        ("guidance", False),
+        ("outlines", False),
+        ("lm-format-enforcer", False),
+        ("future", None),
+    ],
+)
+def test_publish_structural_tag_backend(backend, expected):
+    main = _load_vllm_main()
+    runtime = SimpleNamespace(set_engine_specific=Mock())
+    main.publish_vllm_structural_tag_backend(
+        runtime,
+        SimpleNamespace(structured_outputs_config=SimpleNamespace(backend=backend)),
+    )
+    assert runtime.set_engine_specific.call_args_list == [
+        (("vllm_structured_output_backend", json.dumps(backend)),),
+        (("vllm_structural_tag_format_supported", json.dumps(expected)),),
+    ]

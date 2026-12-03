@@ -20,8 +20,8 @@ The `JailedStream` is a standalone implementation for handling "jail" detection 
 ## Implementation
 
 ### Location
-- Main implementation: `lib/llm/src/protocols/openai/chat_completions/jail.rs`
-- Examples: `lib/llm/src/protocols/openai/chat_completions/jail_example.rs`
+- Main implementation: `lib/frontend/llm/src/protocols/openai/chat_completions/jail.rs`
+- Examples: `lib/frontend/llm/src/protocols/openai/chat_completions/jail_example.rs`
 
 ### Usage
 
@@ -84,7 +84,7 @@ The implementation includes comprehensive tests:
 
 Run tests with:
 ```bash
-cargo test -p dynamo-llm jail --lib
+cargo test -p dynamo-preprocessor jail --lib
 ```
 
 ## Benefits
