@@ -4666,24 +4666,27 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
         join,
     } = ImageOmissionService::start().await;
     for name in ["text-only", "vision", "unknown"] {
-        for (path, mut body) in [
+        let mut cases = vec![
             (
                 "/v1/chat/completions",
                 serde_json::json!({"messages":[{"role":"user","content":[
                 {"type":"text","text":"before"}, {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
                 {"type":"text","text":"after"}]}]}),
+                "AAAA",
             ),
             (
                 "/v1/responses",
                 serde_json::json!({"input":[{"role":"user","content":[
                 {"type":"input_text","text":"before"}, {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
                 {"type":"input_text","text":"after"}]}]}),
+                "AAAA",
             ),
             (
                 "/v1/messages",
                 serde_json::json!({"max_tokens":1,"messages":[{"role":"user","content":[
                 {"type":"text","text":"before"}, {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},
                 {"type":"text","text":"after"}]}]}),
+                "AAAA",
             ),
             (
                 "/v1/responses",
@@ -4695,8 +4698,44 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
                         {"type":"input_text", "text":"after"}
                     ]}
                 ]}),
+                "AAAA",
             ),
-        ] {
+        ];
+        if name == "text-only" {
+            cases.extend([
+                (
+                    "/v1/responses",
+                    serde_json::json!({"input":[{"role":"user","content":[
+                        {"type":"input_text","text":"before"},
+                        {"type":"input_image","file_id":"file_123"},
+                        {"type":"input_text","text":"after"}
+                    ]}]}),
+                    "file_123",
+                ),
+                (
+                    "/v1/responses",
+                    serde_json::json!({"input":[
+                        {"type":"function_call","call_id":"call_1","name":"inspect","arguments":"{}"},
+                        {"type":"function_call_output","call_id":"call_1","output":[
+                            {"type":"input_text","text":"before"},
+                            {"type":"input_image","file_id":"file_123"},
+                            {"type":"input_text","text":"after"}
+                        ]}
+                    ]}),
+                    "file_123",
+                ),
+                (
+                    "/v1/messages",
+                    serde_json::json!({"max_tokens":1,"messages":[{"role":"user","content":[
+                        {"type":"text","text":"before"},
+                        {"type":"image","source":{"type":"url","url":"https://example.com/image.png"}},
+                        {"type":"text","text":"after"}
+                    ]}]}),
+                    "https://example.com/image.png",
+                ),
+            ]);
+        }
+        for (path, mut body, image_reference) in cases {
             body["model"] = serde_json::json!(name);
             let input_kind = body
                 .pointer("/input/0/type")
@@ -4710,8 +4749,12 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
                 .await
                 .unwrap();
             let status = response.status();
-            let body = response.text().await.unwrap();
-            assert_eq!(status, StatusCode::OK, "{name} {path} {input_kind}: {body}");
+            let response_body = response.text().await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{name} {path} {input_kind}: {response_body}"
+            );
             let captured = engine.messages.lock().unwrap().take().unwrap();
             let captured = captured.to_string();
             assert_eq!(
@@ -4733,8 +4776,19 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
                 let payload = record.payload.unwrap();
                 let snapshot = serde_json::to_string(&payload.request.unwrap()).unwrap();
                 assert!(snapshot.contains("image_url"), "{path}: {snapshot}");
-                assert!(snapshot.contains("AAAA"), "{path}: {snapshot}");
+                assert!(snapshot.contains(image_reference), "{path}: {snapshot}");
                 assert!(!snapshot.contains("[image omitted]"), "{path}: {snapshot}");
+                if image_reference != "AAAA" {
+                    body["model"] = serde_json::json!("vision");
+                    let response = client
+                        .post(format!("http://127.0.0.1:{port}{path}"))
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert!(!response.status().is_success(), "{path}: {image_reference}");
+                    assert!(engine.messages.lock().unwrap().is_none());
+                }
                 assert!(
                     captured.find("before").unwrap() < captured.find("[image omitted]").unwrap()
                 );

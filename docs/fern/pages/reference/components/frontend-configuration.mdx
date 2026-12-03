@@ -1224,6 +1224,9 @@ At debug log level, the frontend records the model name and number of replaced
 images. Image replacement doesn't emit a dedicated metric.
 The `request_payload` trace row keeps the images from before replacement.
 Responses and Anthropic inputs are recorded in the converted chat request format.
+Responses image file IDs appear as image `uuid` values, and Anthropic URL images
+appear as `image_url` parts. These trace representations do not enable those
+sources for generation.
 `dynamo_frontend_images_per_request` records 0 after images are replaced.
 
 Replacement applies to:

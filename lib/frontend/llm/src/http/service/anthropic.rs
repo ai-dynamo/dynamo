@@ -497,7 +497,7 @@ async fn handler_anthropic_messages(
         && dynamo_telemetry::request_trace::payload::capture_active()
     {
         // Trace the converted client input before replacing its images.
-        NvCreateChatCompletionRequest::try_from(request.clone())
+        NvCreateChatCompletionRequest::from_anthropic_for_trace(request.clone())
             .ok()
             .and_then(|mut snapshot| {
                 snapshot.inner.model = canonical_model.clone();

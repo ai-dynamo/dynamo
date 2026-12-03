@@ -342,6 +342,7 @@ pub enum ResponsesConversionError {
 
 fn convert_input_image_to_chat_image(
     img: &InputImageContent,
+    preserve_image_references: bool,
 ) -> Result<ChatCompletionRequestMessageContentPartImage, anyhow::Error> {
     let url_str = match (img.file_id.as_deref(), img.image_url.as_deref()) {
         (None, None) => {
@@ -355,6 +356,11 @@ fn convert_input_image_to_chat_image(
                 "input_image file_id must be non-empty".to_string(),
             )
             .into());
+        }
+        (Some(file_id), None) if preserve_image_references => {
+            return Ok(ChatCompletionRequestMessageContentPartImageArgs::default()
+                .uuid(file_id.to_string())
+                .build()?);
         }
         (Some(_), None) => {
             return Err(ResponsesConversionError::UnsupportedContent(
@@ -377,6 +383,7 @@ fn convert_input_image_to_chat_image(
 /// Convert a slice of InputContent to ChatCompletionRequestUserMessageContent.
 fn convert_input_content_to_user_content(
     content: &[InputContent],
+    preserve_image_references: bool,
 ) -> Result<ChatCompletionRequestUserMessageContent, anyhow::Error> {
     // If there's a single InputText, treat as simple text
     if content.len() == 1
@@ -399,7 +406,9 @@ fn convert_input_content_to_user_content(
                 ));
             }
             InputContent::InputImage(img) => {
-                chat_parts.push(convert_input_image_to_chat_image(img)?.into());
+                chat_parts.push(
+                    convert_input_image_to_chat_image(img, preserve_image_references)?.into(),
+                );
             }
             // TODO: handle InputVideo / InputAudio when upstream adds them
             InputContent::InputFile(file) => {
@@ -457,6 +466,7 @@ fn convert_input_content_to_text(content: &[InputContent]) -> String {
 
 fn convert_function_call_output_content(
     content: &[InputContent],
+    preserve_image_references: bool,
 ) -> Result<ChatCompletionRequestToolMessageContent, anyhow::Error> {
     if content
         .iter()
@@ -480,7 +490,7 @@ fn convert_function_call_output_content(
             }
             InputContent::InputImage(img) => {
                 parts.push(ChatCompletionRequestToolMessageContentPart::ImageUrl(
-                    convert_input_image_to_chat_image(img)?,
+                    convert_input_image_to_chat_image(img, preserve_image_references)?,
                 ));
             }
             InputContent::InputFile(_) => {
@@ -596,6 +606,7 @@ impl PendingAssistant {
 fn convert_input_items_to_messages(
     items: &[InputItem],
     names: &ToolNameMap,
+    preserve_image_references: bool,
 ) -> Result<Vec<ChatCompletionRequestMessage>, anyhow::Error> {
     let mut messages = Vec::with_capacity(items.len());
     let mut pending = PendingAssistant::default();
@@ -620,7 +631,10 @@ fn convert_input_items_to_messages(
                                 )
                             }
                             InputRole::User => {
-                                let content = convert_input_content_to_user_content(&msg.content)?;
+                                let content = convert_input_content_to_user_content(
+                                    &msg.content,
+                                    preserve_image_references,
+                                )?;
                                 ChatCompletionRequestMessage::User(
                                     ChatCompletionRequestUserMessage {
                                         content,
@@ -667,7 +681,7 @@ fn convert_input_items_to_messages(
                     let content = match &fco.output {
                         FunctionCallOutput::Text(text) => text.clone().into(),
                         FunctionCallOutput::Content(parts) => {
-                            convert_function_call_output_content(parts)?
+                            convert_function_call_output_content(parts, preserve_image_references)?
                         }
                     };
                     messages.push(ChatCompletionRequestMessage::Tool(
@@ -735,7 +749,10 @@ fn convert_input_items_to_messages(
                                 ChatCompletionRequestUserMessageContent::Text(t.clone())
                             }
                             EasyInputContent::ContentList(parts) => {
-                                convert_input_content_to_user_content(parts)?
+                                convert_input_content_to_user_content(
+                                    parts,
+                                    preserve_image_references,
+                                )?
                             }
                         };
                         std::mem::take(&mut pending).flush_into(&mut messages);
@@ -1167,6 +1184,20 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
     /// Convert a Responses request using one alias map for tools, history, and choices.
     /// Return an error for tool types or choices that Chat Completions cannot represent.
     fn try_from(resp: NvCreateResponse) -> Result<Self, Self::Error> {
+        Self::convert_response(resp, false)
+    }
+}
+
+impl NvCreateChatCompletionRequest {
+    /// Build trace input with file IDs preserved as image UUIDs. Do not dispatch it.
+    pub fn from_response_for_trace(resp: NvCreateResponse) -> anyhow::Result<Self> {
+        Self::convert_response(resp, true)
+    }
+
+    fn convert_response(
+        resp: NvCreateResponse,
+        preserve_image_references: bool,
+    ) -> anyhow::Result<Self> {
         let effective_tools = effective_response_tools(&resp)?;
         let inner_tools: Vec<_> = effective_tools
             .iter()
@@ -1198,7 +1229,8 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
                 ));
             }
             InputParam::Items(items) => {
-                let (item_messages, phases) = convert_input_items_with_phases(items, &names)?;
+                let (item_messages, phases) =
+                    convert_input_items_with_phases(items, &names, preserve_image_references)?;
                 history_phases.extend(
                     phases
                         .into_iter()
@@ -1217,7 +1249,11 @@ impl TryFrom<NvCreateResponse> for NvCreateChatCompletionRequest {
                     .iter()
                     .map(normalize_template_input)
                     .collect::<anyhow::Result<_>>()?;
-                let mut legacy = convert_input_items_to_messages(&normalized, &names)?;
+                let mut legacy = convert_input_items_to_messages(
+                    &normalized,
+                    &names,
+                    preserve_image_references,
+                )?;
                 if let Some(instructions) = &resp.inner.instructions {
                     legacy.insert(
                         0,

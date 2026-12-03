@@ -5224,7 +5224,7 @@ async fn responses(
         && dynamo_telemetry::request_trace::payload::capture_active()
     {
         // Trace the converted client input before replacing its images.
-        NvCreateChatCompletionRequest::try_from(request.content().clone())
+        NvCreateChatCompletionRequest::from_response_for_trace(request.content().clone())
             .ok()
             .and_then(|snapshot| {
                 dynamo_telemetry::request_trace::payload::create_handle(
