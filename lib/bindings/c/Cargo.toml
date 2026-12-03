@@ -30,8 +30,9 @@ crate-type = ["cdylib", "staticlib"]
 cbindgen = "0.27"
 
 [dependencies]
-dynamo-kv-events = { path = "../../kv-events" }
-dynamo-kv-hashing = { path = "../../kv-hashing" }
+dynamo-backend-common = { path = "../../backends/common" }
+dynamo-kv-events = { path = "../../router/kv-events" }
+dynamo-kv-hashing = { path = "../../router/kv-hashing" }
 dynamo-runtime = { path = "../../runtime" }
 
 anyhow = { workspace = true }
@@ -42,9 +43,3 @@ async-once-cell = { version = "0.5.4" }
 libc = { version = "0.2" }
 once_cell = { version = "1" }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-dynamo-llm = { workspace = true, default-features = true }
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-dynamo-llm = { workspace = true }

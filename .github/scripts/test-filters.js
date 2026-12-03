@@ -61,26 +61,6 @@ function checkFilter(file, patterns) {
 // expectations: { filterName: expectedValue, ... }
 const testCases = [
   {
-    file: 'lib/llm/tests/data/media/triangle_240p_10.mp4',
-    expect: { sidecar_trtllm_image: true },
-    desc: 'the video fixture triggers the nightly harness checksum tests'
-  },
-  {
-    file: 'lib/sidecar/trtllm/ci/resolve_nightly.py',
-    expect: { sidecar_trtllm_image: true },
-    desc: 'nightly resolver changes run its CPU tests'
-  },
-  {
-    file: '.github/workflows/pr.yaml',
-    expect: { sidecar_trtllm_image: true },
-    desc: 'PR workflow wiring runs the nightly resolver CPU tests'
-  },
-  {
-    file: 'lib/llm/src/lib.rs',
-    expect: { sidecar_trtllm_image: false },
-    desc: 'unrelated Rust changes do not run resolver CPU tests'
-  },
-  {
     file: 'scripts/protocol_compatibility/composition/openai.py',
     expect: { ignore: true, rust: false, core: false, frontend: false },
     desc: 'protocol tooling is covered without unrelated runtime builds'
@@ -111,12 +91,12 @@ const testCases = [
     desc: 'artifact documentation alone avoids runtime builds'
   },
   {
-    file: 'lib/llm/tests/fixtures/openapi/requests.json',
+    file: 'lib/frontend/llm/tests/fixtures/openapi/requests.json',
     expect: { rust: true },
     desc: 'native request schema fixtures trigger Rust checks'
   },
   {
-    file: 'lib/llm/tests/fixtures/openapi/responses.json',
+    file: 'lib/frontend/llm/tests/fixtures/openapi/responses.json',
     expect: { rust: true },
     desc: 'native response schema fixtures trigger Rust checks'
   },
@@ -222,7 +202,7 @@ const testCases = [
     desc: 'common sidecar source avoids unrelated build and E2E filters'
   },
   {
-    file: 'lib/sidecar/trtllm/proto/openengine/v1/generation.proto',
+    file: 'lib/backends/trtllm/proto/openengine/v1/generation.proto',
     expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
     desc: 'sidecar proto contracts trigger Rust checks without backend E2E'
   },
@@ -232,9 +212,29 @@ const testCases = [
     desc: 'the SGLang engine crate serves both the sidecar and the frontend'
   },
   {
+    file: 'lib/backends/common/src/transport/pool.rs',
+    expect: { sidecar: true, rust: true, core: true, frontend: true },
+    desc: 'the engine connection runs the sidecar suites as well as the frontend checks'
+  },
+  {
     file: 'lib/backends/vllm/src/engine.rs',
     expect: { sidecar: true, rust: true, core: true, frontend: true },
     desc: 'the vLLM engine crate serves both the sidecar and the frontend'
+  },
+  {
+    file: 'lib/backends/trtllm/src/engine.rs',
+    expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
+    desc: 'the TensorRT-LLM engine crate is classified with its sidecar crate'
+  },
+  {
+    file: 'lib/backends/lpx/src/engine.rs',
+    expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
+    desc: 'the LPX engine crate serves only its sidecar and avoids backend E2E'
+  },
+  {
+    file: 'lib/backends/triton/src/engine.rs',
+    expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false, triton: false },
+    desc: 'the Triton engine crate serves only its sidecar'
   },
   {
     file: 'lib/sidecar/sglang/src/lib.rs',
@@ -243,7 +243,7 @@ const testCases = [
   },
   {
     file: 'lib/sidecar/trtllm/src/lib.rs',
-    expect: { sidecar: true, sidecar_trtllm_image: false, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
+    expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
     desc: 'trtllm sidecar source does not route to sglang or trtllm E2E'
   },
   {
@@ -273,7 +273,7 @@ const testCases = [
   },
   {
     file: 'Cargo.lock',
-    expect: { sidecar: true, sidecar_trtllm_image: false, rust: true },
+    expect: { sidecar: true, rust: true },
     desc: 'root lockfile is a sidecar image build input'
   },
 
@@ -365,6 +365,28 @@ const testCases = [
     file: 'deploy/helm/charts/platform/values.yaml',
     expect: { core: false, deploy: true },
     desc: 'helm file triggers deploy'
+  },
+
+  // Multi-Cluster Services registry module and chart
+  {
+    file: 'deploy/global-discovery-mcs/internal/server/app.go',
+    expect: { core: false, operator: false, global_discovery_mcs: true },
+    desc: 'MCS module source triggers the MCS checks only'
+  },
+  {
+    file: 'deploy/global-discovery-mcs/.golangci.yml',
+    expect: { global_discovery_mcs: true },
+    desc: 'MCS module dotfile triggers the MCS checks'
+  },
+  {
+    file: 'deploy/helm/charts/global-discovery-mcs/files/controller-role.yaml',
+    expect: { operator: false, global_discovery_mcs: true },
+    desc: 'MCS chart triggers the MCS checks'
+  },
+  {
+    file: 'deploy/global-discovery-mcs/docs/api.md',
+    expect: { global_discovery_mcs: false, ignore: true },
+    desc: 'MCS documentation alone skips the MCS checks'
   },
 
   // Framework snapshot lifecycle: backend filter + that framework's checkpoint filter

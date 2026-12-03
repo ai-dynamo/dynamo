@@ -2,83 +2,47 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Dynamo sidecar for TensorRT-LLM's OpenEngine (`openengine.v1`) gRPC API.
+//!
+//! Hosts [`dynamo_trtllm::TrtllmEngine`] in a Dynamo worker beside an
+//! out-of-process TensorRT-LLM engine: it parses the sidecar's command line
+//! into [`dynamo_trtllm::TrtllmEngineOptions`]. Once the shared sidecar runner
+//! has started probes and connected the runtime, it asks the engine which node
+//! this is, then serves inference on a leader or relays node-local telemetry
+//! on a follower.
 
-mod args;
-mod client;
-mod convert;
-/// Disaggregation wire contract, shared with the Mocker server so the two do
-/// not carry separate copies of the same keys.
-#[doc(hidden)]
-pub mod disagg;
-mod engine;
-mod headless;
-mod model;
-mod node;
+use std::sync::Arc;
 
-/// Generated OpenEngine gRPC types, exposed for the Mocker server until
-/// `openengine.v1` is published as a standalone protocol crate.
-#[doc(hidden)]
-pub mod proto;
+use clap::Parser;
+use dynamo_backend_common::Worker;
+use dynamo_sidecar_common::SidecarStartupError;
+use dynamo_trtllm::TrtllmNode;
 
-pub use engine::TrtllmSidecarEngine;
+use args::Args;
+
+pub mod args;
 
 /// Discover the local engine role before constructing an inference worker.
 pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
-    use clap::Parser;
-    use dynamo_backend_common::Worker;
-    use dynamo_sidecar_common::SidecarStartupError;
-    use std::sync::Arc;
-    let args = args::Args::try_parse_from(argv).map_err(SidecarStartupError::from)?;
-    let (engine, config) =
-        TrtllmSidecarEngine::from_parsed(args.clone()).map_err(SidecarStartupError::from)?;
-    let runtime_config = config.runtime.clone();
+    let args = Args::try_parse_from(argv).map_err(SidecarStartupError::from)?;
+    let options = args.engine_options().map_err(SidecarStartupError::from)?;
+    options.validate().map_err(SidecarStartupError::from)?;
+    let runtime_config = options.worker.runtime.clone();
     let bootstrap = async move {
-        let metadata = discover_node(&args)
+        TrtllmNode::connect(options)
             .await
-            .map_err(SidecarStartupError::from)?;
-        let (engine, config) = if metadata.as_ref().is_some_and(|node| !node.leader) {
-            (engine, config)
-        } else {
-            TrtllmSidecarEngine::bootstrap((engine, config))
-                .await
-                .map_err(SidecarStartupError::from)?
-        };
-        Ok::<_, anyhow::Error>((args, metadata, engine, config))
+            .map_err(|error| SidecarStartupError::from(error).into())
     };
     dynamo_sidecar_common::run_with_drt(
         runtime_config,
         bootstrap,
-        move |drt, (args, metadata, engine, config), shutdown| async move {
-            if let Some(node) = metadata.filter(|node| !node.leader) {
-                headless::relay(drt, args, node, shutdown).await
-            } else {
-                Worker::new(Arc::new(engine), config)
+        move |drt, node, shutdown| async move {
+            match node {
+                TrtllmNode::Follower(follower) => follower.relay(drt, shutdown).await,
+                TrtllmNode::Leader(engine, config) => Worker::new(Arc::new(engine), config)
                     .run_with_drt(drt, shutdown)
                     .await
-                    .map_err(Into::into)
+                    .map_err(Into::into),
             }
         },
     )
 }
-
-async fn discover_node(
-    args: &args::Args,
-) -> Result<Option<node::NodeMetadata>, dynamo_backend_common::DynamoError> {
-    let transport = args.sidecar.grpc.config();
-    tokio::time::timeout(transport.startup_deadline, async {
-        let client = client::TrtllmClient::connect(&args.sidecar.grpc_endpoint, transport).await?;
-        node::NodeMetadata::from_info(client.server_info().await?.as_ref())
-    })
-    .await
-    .map_err(|_| {
-        dynamo_backend_common::error::connection_timeout(
-            "OpenEngine node discovery exceeded the gRPC startup deadline",
-        )
-    })?
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod test_fixtures;

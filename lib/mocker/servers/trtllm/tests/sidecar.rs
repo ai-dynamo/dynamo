@@ -10,10 +10,10 @@ use dynamo_backend_common::{
     PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
 };
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
+use dynamo_trtllm::proto::control_server::ControlServer;
+use dynamo_trtllm::proto::inference_server::InferenceServer;
+use dynamo_trtllm::{GrpcEndpoint, GrpcTransportConfig, TrtllmEngine, TrtllmEngineOptions};
 use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
-use dynamo_trtllm_sidecar::TrtllmSidecarEngine;
-use dynamo_trtllm_sidecar::proto::control_server::ControlServer;
-use dynamo_trtllm_sidecar::proto::inference_server::InferenceServer;
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -101,28 +101,19 @@ fn fast_engine_args() -> MockerConfig {
 /// does not compare it against its own `--model` -- only an empty model is
 /// refused -- so this matches the server's name to keep registration and
 /// routing readable, not to get the request served.
-async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> TrtllmSidecarEngine {
-    let mut argv = vec![
-        "dynamo-trtllm-sidecar".to_string(),
-        "--grpc-endpoint".to_string(),
-        endpoint.to_string(),
-        "--model-path".to_string(),
+async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> TrtllmEngine {
+    let mut options = TrtllmEngineOptions::new(
+        GrpcEndpoint::parse(endpoint, "--grpc-endpoint").unwrap(),
         MODEL.to_string(),
-        "--grpc-connections".to_string(),
-        "1".to_string(),
-        "--grpc-startup-deadline-secs".to_string(),
-        "5".to_string(),
-        "--grpc-connect-attempt-timeout-secs".to_string(),
-        "1".to_string(),
-    ];
-    if mode != DisaggregationMode::Aggregated {
-        argv.extend(["--disaggregation-mode".to_string(), mode.to_string()]);
-    }
-    tokio::task::spawn_blocking(move || TrtllmSidecarEngine::from_args(argv))
-        .await
-        .unwrap()
-        .unwrap()
-        .0
+    );
+    options.transport = GrpcTransportConfig {
+        connections: std::num::NonZeroUsize::new(1).unwrap(),
+        startup_deadline: std::time::Duration::from_secs(5),
+        connect_attempt_timeout: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    options.worker.disaggregation_mode = mode;
+    TrtllmEngine::connect(options).await.unwrap().0
 }
 
 /// Note the absence of `prompt_logprobs`: the TensorRT-LLM sidecar rejects it
@@ -149,7 +140,7 @@ fn request(max_tokens: u32) -> PreprocessedRequest {
 }
 
 async fn collect(
-    engine: &TrtllmSidecarEngine,
+    engine: &TrtllmEngine,
     request: PreprocessedRequest,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
     let context = dynamo_backend_common::testing::mock_context();
@@ -325,7 +316,7 @@ async fn prefill_handoff_round_trips_through_a_decode_server() {
     );
 }
 
-fn handoff_first_token(session: &dynamo_trtllm_sidecar::proto::KvSessionRef) -> Option<u32> {
+fn handoff_first_token(session: &dynamo_trtllm::proto::KvSessionRef) -> Option<u32> {
     use prost_types::value::Kind;
     let attributes = session.attributes_struct.as_ref()?;
     let Some(Kind::ListValue(list)) = attributes.fields.get("first_gen_tokens")?.kind.as_ref()

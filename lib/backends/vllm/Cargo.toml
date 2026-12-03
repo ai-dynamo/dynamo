@@ -13,20 +13,21 @@ description = "Dynamo's vLLM integration: the engine for vLLM's native gRPC serv
 
 [features]
 # Resolve the image placeholder token for exact multimodal KV routing.
-mm-routing = ["dynamo-llm/mm-routing"]
+mm-routing = ["dynamo-preprocessor/mm-routing"]
 
 [dependencies]
-dynamo-backend-common = { workspace = true }
+dynamo-backend-common = { workspace = true, features = ["tonic-v14"] }
+dynamo-preprocessor = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
-dynamo-llm = { workspace = true }
+dynamo-lora = { workspace = true }
+dynamo-generate-format = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-runtime = { workspace = true }
-dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }
 
 anyhow = { workspace = true }
 async-stream = { workspace = true }
@@ -49,5 +50,6 @@ vllm-proto = { workspace = true }
 
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
+dynamo-router-protocol = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }

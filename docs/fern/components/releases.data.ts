@@ -75,7 +75,7 @@ export const CURRENT_WHEEL = "1.7.0";
 
 export const MAIN_TOT: BackendPins = {
   sglang: "1.0.0",
-  trtllm: "1.4.0rc4",
+  trtllm: "1.4.0rc5",
   vllm: "0.34.0",
   nixlSglang: "1.5.2",
   nixlTrtllm: "1.5.2",
@@ -1559,7 +1559,7 @@ export const FEATURE_INTERACTIONS: BackendInteractions[] = [
       // SLA-Based Planner
       [{ status: "yes" }, { status: "yes" }, { status: "na" }],
       // Multimodal
-      [{ status: "yes", label: "Audio and video support", note: "Supports Qwen2-Audio experimentally and video input with frame sampling.", source: "/dynamo/dev/knowledge-base/modular-components/backends/v-llm/vllm-multimodal" }, { status: "yes", label: "Image-aware KV routing", note: "The Rust frontend supports models handled by `llm-multimodal`; the Python path delegates to vLLM's multimodal processor.", source: "/dynamo/dev/multimodal/multimodal-kv-routing" }, { status: "na" }, { status: "na" }],
+      [{ status: "yes", label: "Audio and video support", note: "Supports Qwen2-Audio experimentally and video input with frame sampling.", source: "/dynamo/dev/knowledge-base/modular-components/backends/v-llm/vllm-multimodal" }, { status: "yes", label: "Image-aware KV routing", note: "The Rust frontend supports a fixed list of model families; the Python path delegates to vLLM's multimodal processor.", source: "/dynamo/dev/multimodal/multimodal-kv-routing" }, { status: "na" }, { status: "na" }],
       // Request Migration
       [{ status: "yes" }, { status: "yes" }, { status: "yes" }, { status: "yes" }, { status: "na" }],
       // Request Cancellation
