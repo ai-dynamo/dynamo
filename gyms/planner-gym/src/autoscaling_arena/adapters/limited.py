@@ -24,6 +24,17 @@ _RECONFIGURATION_METHODS = ("apply_runtime_configuration", "next_scheduled_tick"
 
 
 class LimitedEngine:
+    """Hold the fleet a controller requests to the run's feasible targets.
+
+    The wrapper tracks the target fleet: the expected worker counts replay
+    reports at each tick, which include workers still starting, or else the
+    last target it applied. A request outside ``targets`` is moved to the
+    nearest feasible fleet, and the requested and applied fleets are appended
+    to ``log_path``. Draining workers are not part of the target. The GPUs
+    that starting and draining workers still hold are enforced separately, by
+    the budget-holding replay adapter.
+    """
+
     def __init__(
         self,
         engine: EngineProtocol,

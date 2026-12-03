@@ -20,7 +20,18 @@ class BudgetedReplayPlannerAdapter(ReplayPlannerAdapter):
     finish draining. Constrain effects before the parent records its targets
     and scaling events, so subsequent observations and GPU accounting describe
     the admitted transition.
+
+    ``feasible_targets`` are the fleets the run allows, and every admitted
+    fleet is one of them: a reduction is applied only as far as they allow
+    until the growth it makes room for can start. Without them a requested
+    reduction is always applied in full.
     """
+
+    def __init__(self, *args, feasible_targets=None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._feasible_targets = (
+            None if feasible_targets is None else frozenset(feasible_targets)
+        )
 
     def _compute_scale_decision(
         self, effects: PlannerEffects, result: dict[str, Any], now_s: float
@@ -59,28 +70,37 @@ class BudgetedReplayPlannerAdapter(ReplayPlannerAdapter):
                 max(0, desired[role] - current[role]) * costs[role] for role in roles
             )
             if allocated + additions > budget:
-                # Keep every requested reduction. Growing either pool can use
-                # only current headroom, never capacity promised by that reduction.
+                # Growing either pool can use only current headroom, never
+                # capacity promised by a reduction. The closest admissible
+                # fleet keeps a requested reduction wherever the run's
+                # feasible fleets allow it.
                 headroom = budget - allocated
                 p_current = current.get("prefill", 0)
                 p_desired = desired.get("prefill", 0)
+                d_current, d_desired = current["decode"], desired["decode"]
+                allowed = self._feasible_targets
                 candidates = (
                     (p, d)
-                    for p in range(min(p_current, p_desired), p_desired + 1)
+                    for p in range(
+                        min(p_current, p_desired), max(p_current, p_desired) + 1
+                    )
                     for d in range(
-                        min(current["decode"], desired["decode"]), desired["decode"] + 1
+                        min(d_current, d_desired), max(d_current, d_desired) + 1
                     )
                     if max(0, p - p_current) * costs.get("prefill", 0)
-                    + max(0, d - current["decode"]) * costs["decode"]
+                    + max(0, d - d_current) * costs["decode"]
                     <= headroom
+                    and (allowed is None or (p, d) in allowed)
                 )
+                # Holding the current fleet is the answer when nothing else fits.
                 p, d = min(
                     candidates,
                     key=lambda pair: (
-                        (pair[0] - p_desired) ** 2 + (pair[1] - desired["decode"]) ** 2,
+                        (pair[0] - p_desired) ** 2 + (pair[1] - d_desired) ** 2,
                         sum(pair),
                         pair,
                     ),
+                    default=(p_current, d_current),
                 )
                 logger.info(
                     "GPU budget deferred scale-up at t=%s: requested=%s admitted=%s allocated=%s budget=%s",

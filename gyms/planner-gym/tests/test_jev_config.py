@@ -3,6 +3,7 @@
 
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -13,6 +14,9 @@ from autoscaling_arena.match_config import (
 )
 from autoscaling_arena.match_runner import (
     MatchPublishError,
+    _redact_report_paths,
+    execution_signature,
+    match_replay_sha256,
     preflight_publish_destinations,
 )
 
@@ -268,3 +272,54 @@ def test_publication_preflight_protects_the_recovery_log(tmp_path):
     results.symlink_to(source)
     with pytest.raises(MatchPublishError, match="refusing to overwrite input"):
         preflight_publish_destinations(config)
+
+
+def test_checkpoint_reuse_requires_the_configured_recovery_log(tmp_path):
+    source = tmp_path / "previous.jsonl"
+    config = load_example(tmp_path, _recovery(source), edit=one_run)
+    signature = execution_signature(config)
+    # An unchanged log keeps the signature that guards saved checkpoints.
+    assert execution_signature(config) == signature
+    source.write_text('{"decision_index": 0}\n')
+    with pytest.raises(ValueError, match="does not match replay_decisions_sha256"):
+        execution_signature(config)
+
+
+def test_recovery_log_location_stays_out_of_the_portable_digest(tmp_path):
+    digests = []
+    for name in ("left", "right"):
+        root = tmp_path / name
+        root.mkdir()
+        digests.append(
+            match_replay_sha256(
+                load_example(root, _recovery(root / "previous.jsonl"), edit=one_run)
+            )
+        )
+    assert digests[0] == digests[1]
+    # The log's content is still part of the digest through its checksum.
+    other = tmp_path / "other"
+    other.mkdir()
+    log = other / "previous.jsonl"
+    changed = _recovery(log)
+    log.write_text("{}\n")
+    changed["replay_decisions_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+    assert match_replay_sha256(load_example(other, changed, edit=one_run)) != digests[0]
+
+
+def test_reports_do_not_publish_the_recovery_log_location(tmp_path):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    source = outside / "previous.jsonl"
+    root = tmp_path / "config"
+    root.mkdir()
+    recovery = _recovery(source)
+    recovery["replay_decisions"] = str(source)
+    config = load_example(root, recovery, edit=one_run)
+    context = SimpleNamespace(
+        session_root=tmp_path / "session", external_trace_root=None
+    )
+    resolved = config.to_dict()["backend"]["autoscalers"][0]["config"]
+    assert resolved["replay_decisions"] == str(source)
+    redacted = _redact_report_paths(resolved, config, context)
+    assert redacted["replay_decisions"] == "<decision-log>"
+    assert redacted["replay_decisions_sha256"] == recovery["replay_decisions_sha256"]

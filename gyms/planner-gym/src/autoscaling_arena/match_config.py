@@ -1075,16 +1075,12 @@ def feasible_worker_targets(
         ),
     }
     if autoscaler.type == "planner":
-        bounds["min_prefill"] = int(
-            backend.planner_config.get(
-                "prefill_min_endpoint", backend.planner_config.get("min_endpoint", 1)
-            )
-        )
-        bounds["min_decode"] = int(
-            backend.planner_config.get(
-                "decode_min_endpoint", backend.planner_config.get("min_endpoint", 1)
-            )
-        )
+        # Planner reads a null role minimum as "use min_endpoint".
+        for role in ("prefill", "decode"):
+            minimum = backend.planner_config.get(f"{role}_min_endpoint")
+            if minimum is None:
+                minimum = backend.planner_config.get("min_endpoint", 1)
+            bounds[f"min_{role}"] = int(minimum)
     p_engine = backend.engines.prefill
     d_engine = (
         backend.engines.decode

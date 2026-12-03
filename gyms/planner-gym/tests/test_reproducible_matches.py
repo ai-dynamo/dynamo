@@ -199,6 +199,7 @@ def test_gpu_budget_is_held_in_transitions_only_with_worker_limits(
     # and the replay adapter that holds the budget in transitions. Without
     # them a match keeps its own engine and Dynamo's replay adapter.
     assert calls[0]["hold_gpu_budget"] is (limits is not None)
+    assert (calls[0]["feasible_targets"] is not None) is (limits is not None)
     assert calls[0]["autoscaler"] is (limited if limits is not None else plain)
     assert wrapped == ([plain] if limits is not None else [])
 

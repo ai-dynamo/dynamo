@@ -326,7 +326,11 @@ def scorecard(
                 if measurement_window
                 else "reject"
             ),
-            "idle_tail_s": max(0.0, measurement_window.end_s - replay_duration_s)
+            "idle_tail_s": max(
+                0.0,
+                measurement_window.end_s
+                - max(measurement_window.start_s, replay_duration_s),
+            )
             if measurement_window
             else 0.0,
         },

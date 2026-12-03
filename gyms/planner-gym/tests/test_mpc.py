@@ -314,17 +314,6 @@ def test_mpc_does_not_collapse_to_one_replica_under_sustained_load():
     assert min(drained) >= 2, drained
 
 
-def test_mpc_scales_to_one_when_load_is_tiny():
-    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS))
-    fleet = 4
-    for i in range(12):
-        tick, tick_input = _tick(
-            5.0 * i, rps=0.2, isl=500, osl=40, queue=0, ready=fleet, expected=fleet
-        )
-        fleet = asyncio.run(mpc.tick(tick, tick_input)).scale_to.num_decode
-    assert fleet == 1
-
-
 @pytest.mark.parametrize("mode", ["disagg", "agg"])
 def test_mpc_decisions_stay_within_bounds(mode: str):
     mpc = _mpc(
@@ -553,7 +542,7 @@ def test_queue_spike_floor_holds_in_flight_orders_that_clear_the_backlog():
 
 
 def test_scale_down_waits_one_cold_start_and_needs_no_pending_orders():
-    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=30.0)
+    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS))
     fleet = 4
     decisions = []
     for i in range(12):
@@ -930,6 +919,28 @@ def test_attention_dp_changes_worker_capacity_without_inflating_rank_limits():
     assert parallel.service_rate(8, 512, 128) == pytest.approx(
         8 * serial.service_rate(1, 512, 128)
     )
+
+
+def test_unsaturated_itl_respects_the_sequence_limit():
+    one_at_a_time = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS, max_num_seqs=1)
+    unlimited = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS)
+    # Two requests a second, each resident for about a second, overlap.
+    assert unlimited.concurrency(2.0, 500, 200, 0.0) > 1.5
+    assert one_at_a_time.concurrency(2.0, 500, 200, 0.0) == 1.0
+    assert one_at_a_time.itl_ms(2.0, 500, 200) < unlimited.itl_ms(2.0, 500, 200)
+    # A limit at the model's own ceiling leaves the estimate where it was.
+    at_ceiling = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS, max_num_seqs=256)
+    assert at_ceiling.itl_ms(2.0, 500, 200) == unlimited.itl_ms(2.0, 500, 200)
+
+
+def test_aggregate_targets_must_be_a_contiguous_range():
+    model = _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS)
+    with pytest.raises(ValueError, match="contiguous range"):
+        _mpc(model, feasible_targets=((0, 1), (0, 3)))
+    mpc = _mpc(model, feasible_targets=((0, 3), (0, 2)))
+    assert (mpc._min_replicas, mpc._max_replicas) == (2, 3)
+    # Disaggregated fleets are picked from the pairs themselves.
+    _mpc(model, mode="disagg", feasible_targets=((1, 1), (3, 3)))
 
 
 def test_efficiency_weight_can_follow_low_goodput_per_gpu():

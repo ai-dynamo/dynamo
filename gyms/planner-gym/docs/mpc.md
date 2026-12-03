@@ -33,19 +33,30 @@ worker_mu = attention_dp / (prefill_seconds + (osl - 1) * decode_step_seconds(c_
 ```
 
 Prefill produces a request's first token, so it takes `osl - 1` decode steps.
+The latency estimate below saturation uses the same limit `c_sat` on the
+requests a rank decodes together.
 
 Capacity is evaluated at saturation. Offered load also enters the latency
 estimate, while a bounded correction learns scheduler effects from observed
 completions during saturated intervals. That correction applies to aggregate
 workers only: in disaggregated mode the prefill and decode rates stay at the
-capacity model's prediction. Arrival-rate forecasts use coarse
+capacity model's prediction. An interval counts as saturated when the queue is
+above `reactive_queue_threshold` at both of its ends and the ready fleet did
+not change; the controller sees no queue reading in between, so a queue that
+empties and refills within one interval is read as saturated too. Each such
+interval moves the correction by at most a tenth of the way toward a measured
+ratio that is itself held between 0.25 and 4. Arrival-rate forecasts use coarse
 bins, an exponentially weighted level, change-point detection and significant
 linear trends. Token lengths and cache-hit rates use smoothed observations.
 
 A pending replica costs GPUs immediately but contributes service capacity only
-after its cold-start delay. A replica still starting after that delay is late:
-the plan expects it at the next control interval and does not count it in the
-current one. While no replica of a pool is ready, the plan gives that pool no
+after its cold-start delay. The plan counts replicas in three ways. Replicas
+the replay reports ready serve from the first plan step. A replica whose
+cold-start delay ends exactly at the decision time also serves from the first
+step, although the replay snapshot of that instant still lists it as starting.
+A replica still starting after that delay is late: the plan expects it at the
+next control interval and does not count it in the current one. While no
+replica of a pool is ready or due, the plan gives that pool no
 serving capacity. Candidate plans cover the cold-start delay plus `horizon`
 control intervals. The controller maximizes an approximation of good requests
 per GPU-second using a Dinkelbach objective: predicted good requests minus
@@ -67,7 +78,12 @@ no starting or draining workers. It reads the newest telemetry sample at each
 decision, so a `poll_interval_s` of 10 or 15 seconds uses the pairs of every
 second or third sample. Candidate joint success uses these paired
 residuals, blending with the model's smooth prior until 32 samples arrive.
-One-token outputs obey the scoring profile's `short_output_itl` rule.
+In the residuals, one-token outputs obey the scoring profile's
+`short_output_itl` rule. The prior does not: it multiplies a TTFT term and an
+ITL term for every request, because the controller observes the mean output
+length and not the share of one-token outputs. Until residuals arrive, a
+workload of one-token outputs is therefore scored by the prior as if it had
+decode steps.
 The correction remains an approximation: completed requests can have started
 under an earlier fleet, and observed residuals need not transfer perfectly to
 an untried fleet.
@@ -140,7 +156,9 @@ disaggregated match whose prefill and decode engines have different
 the engine's delay or an engine delay set to `null`.
 `poll_interval_s` must be a multiple of the telemetry interval, and
 `backend.replay.telemetry_sample_interval_s` must be 5; both are checked by
-`--validate-only`.
+`--validate-only`. The aggregated search considers every fleet size between
+its smallest and largest feasible size, so the controller rejects a feasible
+set with a gap; the Match runner always supplies a contiguous range.
 
 `forward_model: ais` uses the AISimulate identity of the configured engines
 and does not follow a custom `extra_args.timing_model`. Where AISimulate has

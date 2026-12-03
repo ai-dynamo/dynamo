@@ -10,6 +10,7 @@ skip without it. Controller behaviour is covered by ``test_mpc.py``.
 from __future__ import annotations
 
 import asyncio
+import copy
 import sys
 import textwrap
 import types
@@ -479,7 +480,7 @@ def test_build_sim_factory_mpc_builds_fresh_capacity_models(
             """,
         )
     )
-    config_before = dict(mpc.config)
+    config_before = copy.deepcopy(mpc.config)
     created = _install_fake_mpc_module(monkeypatch)
     capabilities = SimpleNamespace(
         decode=SimpleNamespace(max_kv_tokens=4096, max_num_seqs=64)

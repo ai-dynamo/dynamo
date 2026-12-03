@@ -414,16 +414,19 @@ def execution_signature(config: MatchConfig) -> dict[str, Any]:
                 source_paths.update(
                     path.rglob("*.jsonl*") if path.is_dir() else (path,)
                 )
-    inputs = []
-    for path in sorted(source_paths):
-        digest = hashlib.sha256()
-        try:
-            with path.open("rb") as source:
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    digest.update(chunk)
-        except OSError as exc:
-            raise ValueError(_redact_exception_message(config, str(exc))) from exc
-        inputs.append({"sha256": digest.hexdigest()})
+        # The configured checksum is part of the config digest. A checkpoint is
+        # reused without building the autoscaler, so the log is checked here.
+        for autoscaler in config.backend.autoscalers:
+            log = autoscaler.config.get("replay_decisions")
+            if log is not None and (
+                _file_sha256(config, Path(log))
+                != autoscaler.config["replay_decisions_sha256"]
+            ):
+                raise ValueError(
+                    f"backend.autoscalers.{autoscaler.name}.config.replay_decisions: "
+                    "the decision log does not match replay_decisions_sha256"
+                )
+    inputs = [{"sha256": _file_sha256(config, path)} for path in sorted(source_paths)]
     versions = _package_versions()
     return {
         "config_sha256": hashlib.sha256(
@@ -433,6 +436,17 @@ def execution_signature(config: MatchConfig) -> dict[str, Any]:
         "versions": versions,
         "git_commit": _git_commit(),
     }
+
+
+def _file_sha256(config: MatchConfig, path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise ValueError(_redact_exception_message(config, str(exc))) from exc
+    return digest.hexdigest()
 
 
 def _package_versions() -> dict:
@@ -867,6 +881,11 @@ def _run_sim_item(
         "capture_planner_details": backend.replay.planner_details,
         # Worker limits come with the budget held while workers start and drain.
         "hold_gpu_budget": backend.worker_limits is not None,
+        "feasible_targets": (
+            feasible_worker_targets(backend, autoscaler)
+            if backend.worker_limits is not None
+            else None
+        ),
         "telemetry_sample_interval_s": (backend.replay.telemetry_sample_interval_s),
         "telemetry_jsonl_path": (
             str(run_dir / "telemetry.jsonl")
@@ -1869,7 +1888,8 @@ def match_replay_sha256(config: MatchConfig) -> str:
 
     Source trace locations are guarded independently by replay trace digests.
     Parsed planner and endpoint-catalog contents are already represented in the
-    resolved backend, so their source filenames are omitted as well.
+    resolved backend, so their source filenames are omitted as well. A decision
+    log is identified by its checksum, so its location is omitted too.
     """
 
     payload = config.to_dict()
@@ -1882,6 +1902,10 @@ def match_replay_sha256(config: MatchConfig) -> str:
         planner = backend.get("planner_config", {})
         if planner.get("load_predictor_warmup_trace") is not None:
             planner["load_predictor_warmup_trace"] = "<predictor-warmup>"
+        for autoscaler in backend.get("autoscalers") or []:
+            adapter = autoscaler.get("config") or {}
+            if adapter.get("replay_decisions") is not None:
+                adapter["replay_decisions"] = "<decision-log>"
     evaluations = payload.get("evaluations", [])
     if isinstance(evaluations, list):
         for evaluation in evaluations:
@@ -1988,6 +2012,10 @@ def _redact_report_paths(
         warmup = config.backend.planner_config.get("load_predictor_warmup_trace")
         if warmup is not None:
             protect(Path(warmup), "<predictor-warmup>")
+        for autoscaler in config.backend.autoscalers:
+            log = autoscaler.config.get("replay_decisions")
+            if log is not None:
+                protect(Path(log), "<decision-log>")
 
     ordered = sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True)
 

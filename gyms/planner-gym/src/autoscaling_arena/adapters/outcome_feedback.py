@@ -9,8 +9,25 @@ import json
 import math
 from collections import deque
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from autoscaling_arena.worker_limits import resident_workers
+
+
+@dataclass(frozen=True)
+class _Interval:
+    """What one telemetry interval added to the cumulative counters."""
+
+    start_s: float
+    end_s: float
+    terminal: int
+    completed: int
+    good: int
+    gpu_seconds: float
+    ttft_sum: float
+    ttft_count: int
+    itl_sum: float
+    itl_count: int
 
 
 class OutcomeFeedback:
@@ -110,26 +127,28 @@ class OutcomeFeedback:
                 raise ValueError("invalid latency pair")
         for pool in ("prefill", "decode"):
             resident_workers(sample, pool)
+        interval = None
+        if at > previous_at:
+            traffic = sample["traffic"]
+            interval = _Interval(
+                start_s=previous_at,
+                end_s=at,
+                terminal=delta["terminal_requests"],
+                completed=delta["completed_requests"],
+                good=delta[key],
+                gpu_seconds=delta["gpu_seconds"],
+                ttft_sum=traffic["avg_ttft_ms"] * traffic["ttft_count"],
+                ttft_count=traffic["ttft_count"],
+                itl_sum=traffic["avg_itl_ms"] * traffic["itl_count"],
+                itl_count=traffic["itl_count"],
+            )
+        # State advances only for a sample that was read in full, so a
+        # rejected sample can be corrected and observed again.
         self._counters = counters
         self.latest = dict(sample)
-        if at > previous_at:
-            self._windows.append(
-                {
-                    "start_s": previous_at,
-                    "end_s": at,
-                    "terminal": delta["terminal_requests"],
-                    "completed": delta["completed_requests"],
-                    "good": delta[key],
-                    "gpu_seconds": delta["gpu_seconds"],
-                    "ttft_sum": sample["traffic"]["avg_ttft_ms"]
-                    * sample["traffic"]["ttft_count"],
-                    "ttft_count": sample["traffic"]["ttft_count"],
-                    "itl_sum": sample["traffic"]["avg_itl_ms"]
-                    * sample["traffic"]["itl_count"],
-                    "itl_count": sample["traffic"]["itl_count"],
-                }
-            )
-        while self._windows and self._windows[0]["end_s"] <= at - self.window_s:
+        if interval is not None:
+            self._windows.append(interval)
+        while self._windows and self._windows[0].end_s <= at - self.window_s:
             self._windows.popleft()
 
     def view(self, now_s):
@@ -142,39 +161,30 @@ class OutcomeFeedback:
             raise ValueError("completion feedback is stale")
         if not self._windows:
             return None
-        sums = {
-            key: sum(w[key] for w in self._windows)
-            for key in (
-                "terminal",
-                "completed",
-                "good",
-                "gpu_seconds",
-                "ttft_sum",
-                "ttft_count",
-                "itl_sum",
-                "itl_count",
-            )
-        }
-        duration = at - self._windows[0]["start_s"]
+        windows = self._windows
+        terminal = sum(w.terminal for w in windows)
+        good = sum(w.good for w in windows)
+        gpu_seconds = sum(w.gpu_seconds for w in windows)
+        ttft_count = sum(w.ttft_count for w in windows)
+        itl_count = sum(w.itl_count for w in windows)
+        duration = at - windows[0].start_s
         return {
             "basis": "past_completion_window",
-            "start_s": self._windows[0]["start_s"],
+            "start_s": windows[0].start_s,
             "end_s": at,
-            "terminal_requests": sums["terminal"],
-            "completed_requests": sums["completed"],
-            "good_requests": sums["good"],
-            "gpu_seconds": sums["gpu_seconds"],
-            "good_rate": sums["good"] / sums["terminal"] if sums["terminal"] else None,
-            "goodput_rps": sums["good"] / duration,
-            "goodput_per_gpu": (
-                sums["good"] / sums["gpu_seconds"] if sums["gpu_seconds"] else None
-            ),
-            "average_gpus": sums["gpu_seconds"] / duration,
+            "terminal_requests": terminal,
+            "completed_requests": sum(w.completed for w in windows),
+            "good_requests": good,
+            "gpu_seconds": gpu_seconds,
+            "good_rate": good / terminal if terminal else None,
+            "goodput_rps": good / duration,
+            "goodput_per_gpu": good / gpu_seconds if gpu_seconds else None,
+            "average_gpus": gpu_seconds / duration,
             "mean_ttft_ms": (
-                sums["ttft_sum"] / sums["ttft_count"] if sums["ttft_count"] else None
+                sum(w.ttft_sum for w in windows) / ttft_count if ttft_count else None
             ),
             "mean_itl_ms": (
-                sums["itl_sum"] / sums["itl_count"] if sums["itl_count"] else None
+                sum(w.itl_sum for w in windows) / itl_count if itl_count else None
             ),
             "short_output_itl": self.short_output_itl,
         }

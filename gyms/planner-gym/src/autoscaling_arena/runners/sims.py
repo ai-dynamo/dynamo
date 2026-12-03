@@ -1432,6 +1432,7 @@ def run_arena_replay(
     capture_per_request: bool = True,
     capture_planner_details: bool = True,
     hold_gpu_budget: bool = False,
+    feasible_targets: Optional[tuple[tuple[int, int], ...]] = None,
     telemetry_sample_interval_s: Optional[float] = 5.0,
     telemetry_jsonl_path: Optional[str] = None,
     ais_bootstrap: bool = True,
@@ -1479,6 +1480,8 @@ def run_arena_replay(
         hold_gpu_budget: count starting and draining workers against the GPU
             budget, and admit a scale-up only against GPUs that are free.
             Without it the budget bounds the target fleet only.
+        feasible_targets: with ``hold_gpu_budget``, the ``(prefill, decode)``
+            fleets the run allows; every admitted fleet is one of them.
         telemetry_sample_interval_s: simulated-time cadence for persisted
             replay telemetry. ``None`` disables telemetry capture.
         telemetry_jsonl_path: optional durable JSONL destination for the replay
@@ -1615,17 +1618,20 @@ def run_arena_replay(
         engine, telemetry_sample_interval_s=telemetry_sample_interval_s
     )
     warmup_observations = _planner_warmup_observations(config, engine)
-    adapter_class = (
-        BudgetedReplayPlannerAdapter if hold_gpu_budget else ReplayPlannerAdapter
-    )
-    adapter = adapter_class(
-        planner_config=config,
-        engine=engine,
-        capabilities=capabilities,
-        warmup_observations=warmup_observations,
-        benchmark_granularity=benchmark_granularity,
-        capture_details=capture_planner_details,
-    )
+    adapter_options: dict[str, Any] = {
+        "planner_config": config,
+        "engine": engine,
+        "capabilities": capabilities,
+        "warmup_observations": warmup_observations,
+        "benchmark_granularity": benchmark_granularity,
+        "capture_details": capture_planner_details,
+    }
+    if hold_gpu_budget:
+        adapter = BudgetedReplayPlannerAdapter(
+            **adapter_options, feasible_targets=feasible_targets
+        )
+    else:
+        adapter = ReplayPlannerAdapter(**adapter_options)
 
     temporary_telemetry_dir: Optional[tempfile.TemporaryDirectory[str]] = None
     try:

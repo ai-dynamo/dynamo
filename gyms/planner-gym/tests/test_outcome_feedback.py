@@ -47,6 +47,20 @@ def test_feedback_uses_actual_completed_slo_counts_and_all_gpu_time(
     assert feedback.view(5) == result
 
 
+def test_a_rejected_sample_can_be_corrected_and_observed_again():
+    feedback = OutcomeFeedback(slo=SLO)
+    feedback.observe(sample())
+    feedback.observe(sample(5, terminal=10, completed=10, good=7, gpu_seconds=60))
+    before = feedback.view(5)
+    incomplete = sample(10, terminal=20, completed=20, good=14, gpu_seconds=120)
+    del incomplete["traffic"]["itl_count"]
+    with pytest.raises(KeyError):
+        feedback.observe(incomplete)
+    assert feedback.view(5) == before
+    feedback.observe(sample(10, terminal=20, completed=20, good=14, gpu_seconds=120))
+    assert feedback.view(10)["terminal_requests"] == 20
+
+
 def test_empty_completions_are_unknown_and_old_intervals_expire():
     feedback = OutcomeFeedback(slo=SLO, window_s=5)
     feedback.observe(sample())

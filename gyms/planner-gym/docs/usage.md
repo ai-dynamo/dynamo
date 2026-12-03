@@ -123,7 +123,10 @@ whole-worker fleets that fit these limits, the pool bounds and
 feasible one and recorded in the run's `worker-limit-decisions.jsonl`.
 Starting and draining workers then count against the budget, so a scale-up
 waits for GPUs that are still draining, and a pool's maximum may be larger
-than the budget alone would allow. Without `worker_limits` a match is
+than the budget alone would allow. Each fleet admitted on the way is itself
+feasible: a reduction is applied only as far as `min_total` allows until the
+growth it makes room for can start, and a rebalance that no feasible step can
+begin is held at the current fleet. Without `worker_limits` a match is
 unchanged: the budget bounds the target fleet only.
 
 `fail` preserves the default AIPerf-style treatment of undefined ITL for a
@@ -134,8 +137,13 @@ The optional measurement window selects arrivals in `[start_s, end_s)` on the
 replay clock after trace preparation and arrival speedup. Their eventual
 outcomes include drain completions. Goodput and provisioned GPU-hours use the
 same interval; starting and draining workers count until removed. Static fleets
-may extend through a final idle tail. Dynamic windows cannot extend past replay
-termination, because subsequent controller actions have not been simulated.
+may extend through a final idle tail. By default a dynamic window cannot extend
+past replay termination, because subsequent controller actions have not been
+simulated. Setting `idle_tail_policy: hold_final` in the window is the explicit
+exception: the scorer accepts such a window and charges the last provisioned
+fleet until the window ends. The replay still stops where it did, so no further
+controller decision is simulated, and the report records the policy and the
+length of the tail under `measurement`.
 Original replay totals and full-replay latency context remain in the report.
 
 ## Preserve trace time while changing request count

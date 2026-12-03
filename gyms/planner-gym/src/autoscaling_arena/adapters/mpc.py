@@ -231,7 +231,7 @@ class CapacityModel(abc.ABC):
     ) -> float:
         """Little's-law concurrency per rank at the given worker arrival rate."""
         load_per_rank = load_per_worker / self.decode_parallelism
-        cap = self.kv_concurrency_cap(isl, osl)
+        cap = self.saturated_concurrency(isl, osl)
         c = 1.0
         for _ in range(30):
             c_new = min(
@@ -637,8 +637,13 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         if not self._fleet_targets:
             raise ValueError("MPC has no feasible fleet within this run's limits")
         if mode == "agg":
-            self._min_replicas = min(d for _, d in self._fleet_targets)
-            self._max_replicas = max(d for _, d in self._fleet_targets)
+            counts = sorted({d for _, d in self._fleet_targets})
+            self._min_replicas, self._max_replicas = counts[0], counts[-1]
+            # The aggregate search considers every size between its bounds.
+            if len(counts) != counts[-1] - counts[0] + 1:
+                raise ValueError(
+                    "MPC needs a contiguous range of aggregate fleet sizes"
+                )
 
         self._scale_up_penalty = scale_up_penalty
         self._scale_down_penalty = scale_down_penalty
@@ -677,8 +682,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._cold_start_s = max(0.0, cold_start_s)
         self._lag_steps = math.ceil(self._cold_start_s / max(1e-6, poll_interval_s))
         self._plan_steps = self._lag_steps + horizon
-        # Match the forecast's smoothing time to startup lag, with a 30 s
-        # smoothing window when startup is instantaneous.
         self._forecaster = _ArrivalForecaster(
             bin_s=3 * poll_interval_s,
             tau_s=self._cold_start_s or 30.0,
@@ -686,7 +689,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             plan_s=self._plan_steps * poll_interval_s,
         )
 
-        # Per-pool GPU cost and KV transfer.
         self._prefill_gpus = prefill_gpus_per_worker or gpus_per_worker
         self._kv_transfer_gbps = kv_transfer_gbps
         self._kv_bytes_per_token = kv_bytes_per_token
@@ -964,8 +966,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         if not self._traffic_observed:
             return self._effects(t_s, None, expected)
 
-        # No rank reported (None) means no observed backlog, as before the
-        # helper distinguished "unreported" from an idle zero.
+        # None (no rank reported) counts as no observed backlog.
         queue_depth = aggregate_queue_depth(fpm, pool="all") or 0
 
         self._update_bias(fpm, book.ready, observed_rps, queue_depth)

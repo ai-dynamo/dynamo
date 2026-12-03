@@ -40,7 +40,7 @@ def sample(
         },
         "completion_feedback": {
             "schema_version": 1,
-            "sla": slo or SLO,
+            "sla": dict(slo or SLO),
             "terminal_requests": terminal,
             "completed_requests": completed,
             "good_requests": good,
@@ -54,7 +54,7 @@ def sample(
 
 def knowline_context(budget=24, *, minimum=2, maximum=16):
     return {
-        "slo": SLO,
+        "slo": dict(SLO),
         "gpu_budget": budget,
         "worker_limits": {"min_total": minimum, "max_total": maximum},
         "engines": {

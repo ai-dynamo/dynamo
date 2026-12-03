@@ -11,9 +11,12 @@ pytest.importorskip("dynamo.planner.offline.replay_adapter")
 from autoscaling_arena.runners.budgeted_replay import (  # noqa: E402
     BudgetedReplayPlannerAdapter,
 )
+from autoscaling_arena.worker_limits import WorkerLimits  # noqa: E402
 
 from dynamo.planner.core.types import PlannerEffects, ScalingDecision  # noqa: E402
 from dynamo.planner.offline.replay_adapter import ReplayPlannerAdapter  # noqa: E402
+
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 
 def admit(
@@ -26,8 +29,10 @@ def admit(
     starting=(0, 0),
     desired,
     mode="disagg",
+    targets=None,
 ):
     adapter = object.__new__(BudgetedReplayPlannerAdapter)
+    adapter._feasible_targets = None if targets is None else frozenset(targets)
     adapter._config = SimpleNamespace(
         max_gpu_budget=budget,
         prefill_engine_num_gpu=costs[0],
@@ -135,3 +140,60 @@ def test_aggregate_rebound_waits_for_drain(monkeypatch):
         desired=(None, 2),
         mode="agg",
     ) == (None, 2)
+
+
+def _fleets(budget, costs, minimum, maximum):
+    return WorkerLimits(minimum, maximum).targets(
+        topology="disagg",
+        gpu_budget=budget,
+        prefill_gpus=costs[0],
+        decode_gpus=costs[1],
+    )
+
+
+def test_admitted_fleets_stay_within_the_runs_worker_limits(monkeypatch):
+    def step(current, targets):
+        return admit(
+            monkeypatch,
+            budget=128,
+            costs=(8, 8),
+            current=current,
+            desired=(15, 1),
+            targets=targets,
+        )
+
+    # Sixteen workers exactly and no free GPU: no step toward (15, 1) keeps
+    # sixteen workers, so the fleet is held.
+    assert step((12, 4), _fleets(128, (8, 8), 16, 16)) == (12, 4)
+    # With two workers of slack the reduction goes as far as the floor allows
+    # and continues as the drained GPUs become free.
+    slack = _fleets(128, (8, 8), 14, 16)
+    assert step((12, 4), slack) == (12, 2)
+    assert step((12, 2), slack) == (14, 1)
+    assert step((14, 1), slack) == (15, 1)
+
+
+@pytest.mark.parametrize("budget,costs", [(40, (4, 8)), (72, (8, 8))])
+def test_limits_at_the_pool_minimums_do_not_change_admission(
+    monkeypatch, budget, costs
+):
+    targets = _fleets(budget, costs, 2, budget)
+    compared = 0
+    for current in targets:
+        for desired in targets:
+            for draining in ((0, 0), (1, 0), (0, 1), (2, 1)):
+                resident = [n + extra for n, extra in zip(current, draining)]
+                if sum(n * cost for n, cost in zip(resident, costs)) > budget:
+                    continue
+                request = {
+                    "budget": budget,
+                    "costs": costs,
+                    "current": current,
+                    "draining": draining,
+                    "desired": desired,
+                }
+                assert admit(monkeypatch, **request, targets=targets) == admit(
+                    monkeypatch, **request
+                )
+                compared += 1
+    assert compared > 200

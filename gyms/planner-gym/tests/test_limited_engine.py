@@ -13,6 +13,8 @@ LimitedEngine = importlib.import_module(
     "autoscaling_arena.adapters.limited"
 ).LimitedEngine
 
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
 
 class ScriptedEngine:
     supports_ais_bootstrap = False
