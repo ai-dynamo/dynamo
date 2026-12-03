@@ -267,7 +267,6 @@ impl SnapshotBootstrap {
                     Err(mpsc::error::TrySendError::Full(frame)) => frame,
                 };
 
-                // Wait for channel capacity, cancellation, or the progress deadline.
                 let result = runtime.block_on(async {
                     tokio::select! {
                         biased;
