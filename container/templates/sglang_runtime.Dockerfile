@@ -349,6 +349,26 @@ RUN set -eux; \
     ldconfig
 {% endif %}
 
+# SGLang 1.0.0 stopped publishing -runtime images (sgl-project/sglang#48983), so
+# the base is the full dev image. It adds ~400 Debian dev packages (debuggers,
+# compilers, Boost, Qt/GTK, Nsight Systems, ...); the ones the license policy
+# rejects are purged here, along with packages that depend on them. Serving does
+# not use them. No --auto-remove: it would also drop system python3, which later
+# stages use. This runs after the ffmpeg purge above for the same reason.
+# Remove this step (and container/deps/sglang/runtime-purge-packages.txt) once
+# the runtime image is built from an SGLang -runtime (or other slim) base again.
+{% if device == "cuda" %}
+RUN --mount=type=bind,source=./container/deps/sglang/runtime-purge-packages.txt,target=/tmp/runtime-purge-packages.txt,readonly \
+    set -eux; \
+    purge="$(grep -v '^#' /tmp/runtime-purge-packages.txt | xargs dpkg-query -W -f='${Package}\n' 2>/dev/null || true)"; \
+    if [ -n "$purge" ]; then \
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y $purge; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*; \
+    python3 -c "import sys"; \
+    ldconfig
+{% endif %}
+
 # Drop the Nsight efa_metrics plugin the CUDA floor carries: a Go NIC sampler
 # nothing in the serving path loads. On this image it arrives under Nsight
 # Compute rather than Nsight Systems, and both roots move with every base bump,
