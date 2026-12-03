@@ -1648,11 +1648,10 @@ fn glm_trailing_open_call(content: &str) -> Option<usize> {
 /// Resolve the input a quote-aware GLM grammar still holds at EOF, as the end of
 /// the response.
 ///
-/// A prose quote can hold markers until EOF. Quotes never span a tool call the
-/// grammar owns, so a held marker is literal only if its quote closes before the
-/// next owned call; otherwise the grammar parses from it. Returns the call the
-/// grammar leaves open, with the events before it. Their calls are numbered from
-/// `calls`, the count already parsed.
+/// A prose quote can hold markers until EOF. A held marker is literal if its
+/// quote closes before the next owned call; otherwise the grammar parses from
+/// it. Returns the call the grammar leaves open, with the events before it.
+/// Their calls are numbered from `calls`, the count already parsed.
 fn resolve_glm_pending(
     parser: &mut dyn UnifiedParser,
     pending: &str,
@@ -1670,27 +1669,25 @@ fn resolve_glm_pending(
         else {
             break;
         };
-        if !glm_owns_call(rest) {
-            let segment_end = rest
-                .match_indices(GLM_CALL_START)
-                .map(|(at, _)| at)
-                .find(|&at| at > 0 && glm_owns_call(&rest[at..]))
-                .unwrap_or(rest.len());
-            let segment = &rest[..segment_end];
-            let can_close = ['"', '\'', '`']
-                .into_iter()
-                .any(|quote| prose.text.contains(quote) && segment.contains(quote));
-            let held = prose.text.len();
-            let quoted = can_close.then(|| format!("{}{segment}", prose.text));
-            let control = quoted.as_deref().map_or(Some(held), |quoted| {
-                first_unquoted_markers_position_after(quoted, &GLM_HELD_MARKERS, held)
-            });
-            if control != Some(held) {
-                let end = control.map_or(segment_end, |end| end - held);
-                events.push(prose.literal(initial, &rest[..end]));
-                start += end;
-                continue;
-            }
+        let segment_end = rest
+            .match_indices(GLM_CALL_START)
+            .map(|(at, _)| at)
+            .find(|&at| at > 0 && glm_owns_call(&rest[at..]))
+            .unwrap_or(rest.len());
+        let segment = &rest[..segment_end];
+        let can_close = ['"', '\'', '`']
+            .into_iter()
+            .any(|quote| prose.text.contains(quote) && segment.contains(quote));
+        let held = prose.text.len();
+        let quoted = can_close.then(|| format!("{}{segment}", prose.text));
+        let control = quoted.as_deref().map_or(Some(held), |quoted| {
+            first_unquoted_markers_position_after(quoted, &GLM_HELD_MARKERS, held)
+        });
+        if control != Some(held) {
+            let end = control.map_or(segment_end, |end| end - held);
+            events.push(prose.literal(initial, &rest[..end]));
+            start += end;
+            continue;
         }
         parser.reset();
         parser.initialize_request(UnifiedParserInit {
@@ -16650,22 +16647,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn glm_prose_after_a_call_reaches_the_client_once() {
+    async fn glm_prose_and_quoted_examples_reach_the_client_once() {
         let tools = weather_tools();
         let call =
             "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
         let literal = r#"The literal "<tool_call>" stays visible."#;
+        let example =
+            r#"The syntax is "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston""#;
         // Without quote-aware parsing the quoted opener starts an unfinished call.
-        for (input, quote_aware, plain) in [
+        for (input, quote_aware, plain, call_count) in [
             (
                 format!("<think>plan</think>{call}Done in Paris"),
                 ("Done in Paris", FinishReason::ToolCalls),
                 ("Done in Paris", FinishReason::ToolCalls),
+                1,
             ),
             (
                 format!("{call}{literal}"),
                 (literal, FinishReason::ToolCalls),
                 (r#"The literal ""#, FinishReason::Length),
+                1,
+            ),
+            (
+                example.to_string(),
+                (example, FinishReason::Stop),
+                (r#"The syntax is ""#, FinishReason::Length),
+                0,
             ),
         ] {
             let (expected_text, finish) = if quote_aware_parsing() {
@@ -16686,7 +16693,7 @@ pub(crate) mod tests {
                 "batch: {input}"
             );
             assert_eq!(batch.text, expected_text, "batch: {input}");
-            assert_eq!(batch.tool_calls.len(), 1, "batch: {input}");
+            assert_eq!(batch.tool_calls.len(), call_count, "batch: {input}");
 
             for split in input
                 .char_indices()
@@ -16703,6 +16710,13 @@ pub(crate) mod tests {
                 )
                 .collect::<Vec<_>>()
                 .await;
+                if quote_aware_parsing() {
+                    assert_eq!(
+                        streamed_calls(&collect_choices(&output)).len(),
+                        call_count,
+                        "split={split} input={input}"
+                    );
+                }
                 let aggregated = super::super::aggregator::DeltaAggregator::apply(
                     stream::iter(output),
                     crate::openai::ParsingOptions::default(),
@@ -16720,8 +16734,13 @@ pub(crate) mod tests {
                     "{context}"
                 );
                 assert_eq!(
-                    choice.message.tool_calls.as_ref().map(Vec::len),
-                    Some(1),
+                    choice
+                        .message
+                        .tool_calls
+                        .as_deref()
+                        .unwrap_or_default()
+                        .len(),
+                    call_count,
                     "{context}"
                 );
             }
