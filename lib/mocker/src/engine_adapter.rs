@@ -785,7 +785,10 @@ mod tests {
     }
 
     #[test]
-    fn canonical_mtp_host_offload_preserves_timing_identity_for_replay_factory() {
+    fn external_ais_timing_identity_survives_dynamo_perf_timing() {
+        // Canonical MTP with host offload is validated against this identity;
+        // test_simulation.py replays that case through the bindings, since its
+        // depth resolves through the AISimulate Python registry.
         let mut args = MockerConfig::from_value(serde_json::json!({
             "num_gpu_blocks_is_explicit": true,
             "engine": {
@@ -795,14 +798,6 @@ mod tests {
                 "block_size": 64,
                 "enable_prefix_caching": true,
                 "async_scheduling": false,
-                "aic_nextn": 3,
-                "aic_nextn_accept_rates": "1,1,0",
-                "kv_cache_bytes_per_token": 4096,
-                "native_host_offload": {
-                    "scope": "cluster_shared",
-                    "num_host_blocks": 64,
-                    "kv_layout_id": "test-layout"
-                },
                 "timing_model": {
                     "type": "external",
                     "provider": "aic",
@@ -810,8 +805,7 @@ mod tests {
                         "model": "test/model",
                         "system": "h200_sxm",
                         "backend": "vllm",
-                        "worker_type": "prefill",
-                        "speculation": {"kind": "mtp", "params": {"depth": 3}}
+                        "worker_type": "prefill"
                     }
                 }
             }
@@ -824,8 +818,6 @@ mod tests {
             components.rank.timing_model,
             TimingModelConfig::External { ref provider, .. } if provider == "aic"
         ));
-        let timing = components.timing.as_ref().map(Arc::clone);
-        assert!(timing.is_some());
-        engine_factory(components.rank, timing).unwrap();
+        assert!(components.timing.is_some());
     }
 }

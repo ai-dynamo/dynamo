@@ -1617,25 +1617,11 @@ def test_use_engine_marker_must_be_true_and_without_mapping(
     assert native_calls == []
 
 
-def test_canonical_mtp_speculation_and_host_offload_are_supported() -> None:
+def _canonical_mtp_host_offload_spec():
     from pathlib import Path
 
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config.cli import CorePredictionConfig
-
-    engine_caps = simulation.EngineReplayRunnerFactory().capabilities()
-    dynamo_caps = simulation.DynamoReplayRunnerFactory().capabilities()
-    assert (
-        dynamo_caps.supports_generic_speculation
-        is engine_caps.supports_generic_speculation
-    )
-    assert (
-        dynamo_caps.supports_mtp_expected_acceptance
-        is engine_caps.supports_mtp_expected_acceptance
-    )
-    assert (
-        dynamo_caps.supports_mtp_host_offload is engine_caps.supports_mtp_host_offload
-    )
 
     model_dir = str(
         Path(__file__).parent / "e2e/configs/unified_cli/fixtures/tiny-model"
@@ -1709,7 +1695,25 @@ def test_canonical_mtp_speculation_and_host_offload_are_supported() -> None:
             },
         }
     )
-    spec = prediction_to_replay_spec(cfg)
+    return prediction_to_replay_spec(cfg)
+
+
+def test_canonical_mtp_speculation_and_host_offload_are_supported() -> None:
+    engine_caps = simulation.EngineReplayRunnerFactory().capabilities()
+    dynamo_caps = simulation.DynamoReplayRunnerFactory().capabilities()
+    assert (
+        dynamo_caps.supports_generic_speculation
+        is engine_caps.supports_generic_speculation
+    )
+    assert (
+        dynamo_caps.supports_mtp_expected_acceptance
+        is engine_caps.supports_mtp_expected_acceptance
+    )
+    assert (
+        dynamo_caps.supports_mtp_host_offload is engine_caps.supports_mtp_host_offload
+    )
+
+    spec = _canonical_mtp_host_offload_spec()
     dynamo_caps.require_compatible(spec)
 
     prefill_args = simulation.DynamoReplayRunner._engine_args(
@@ -1729,3 +1733,14 @@ def test_canonical_mtp_speculation_and_host_offload_are_supported() -> None:
         "kind": "mtp",
         "params": {"depth": 3},
     }
+
+
+def test_dynamo_replay_runs_canonical_mtp_with_host_offload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The mocker validates each rank's canonical MTP timing identity, which
+    # resolves the depth through the AISimulate Python registry.
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    spec = _canonical_mtp_host_offload_spec()
+    report = simulation.DynamoReplayRunnerFactory().create(0).run(spec)
+    assert report.metrics["completed_requests"] == 4.0
