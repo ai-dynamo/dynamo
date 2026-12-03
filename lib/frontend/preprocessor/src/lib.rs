@@ -851,7 +851,10 @@ impl ReasoningUsageEstimator {
 fn record_reply_end(
     tracker: &RequestTracker,
     response: &Annotated<NvCreateChatCompletionStreamResponse>,
+    single_choice: bool,
 ) {
+    use dynamo_protocols::types::FinishReason;
+
     let finished = response
         .data
         .iter()
@@ -859,9 +862,11 @@ fn record_reply_end(
         .filter_map(|choice| choice.finish_reason);
     for finish_reason in finished {
         if let Some(progress) = tracker.classifier_progress() {
-            progress.record_reply_end(
-                finish_reason == dynamo_protocols::types::FinishReason::ToolCalls,
-            );
+            if single_choice && finish_reason == FinishReason::Stop {
+                progress.record_single_choice_stop();
+            } else {
+                progress.record_reply_end(finish_reason == FinishReason::ToolCalls);
+            }
         }
     }
 }
@@ -8982,8 +8987,9 @@ impl
                         )
                 })
         });
+        let choice_count = request.inner.n.unwrap_or(1);
         validate_legacy_jail_nvext_choice_count(
-            request.inner.n.unwrap_or(1),
+            choice_count,
             request
                 .nvext
                 .as_ref()
@@ -9066,7 +9072,7 @@ impl
         let reply_tracker = reply_tracker.filter(|tracker| tracker.classifier_progress().is_some());
         let transformed_stream = edit::edit_items(transformed_stream, move |response| {
             if let Some(tracker) = &reply_tracker {
-                record_reply_end(tracker, response);
+                record_reply_end(tracker, response, choice_count == 1);
             }
         });
         let transformed_stream = Self::normalize_chat_stream_roles(transformed_stream);
@@ -13308,24 +13314,41 @@ mod tests {
             );
             chunk
         }
-        fn recorded(chunks: &[Annotated<NvCreateChatCompletionStreamResponse>]) -> Option<bool> {
+        fn recorded(
+            chunks: &[Annotated<NvCreateChatCompletionStreamResponse>],
+            single_choice: bool,
+        ) -> (Option<bool>, Option<bool>) {
             let (progress, updater) = dynamo_admission::host::request_progress(0);
             let tracker = RequestTracker::new();
             tracker.set_classifier_progress(updater);
             for chunk in chunks {
-                record_reply_end(&tracker, chunk);
+                record_reply_end(&tracker, chunk, single_choice);
             }
-            progress.reply_tool_call()
+            (
+                progress.reply_tool_call(),
+                progress.reply_single_choice_stop(),
+            )
         }
-        use FinishReason::{Stop, ToolCalls};
+        use FinishReason::{Length, Stop, ToolCalls};
 
         let both = chunk(&[Some(Stop), Some(ToolCalls)]);
-        assert_eq!(recorded(&[both]), Some(true));
+        assert_eq!(recorded(&[both], false), (Some(true), Some(false)));
         // A choice that stops later does not clear it.
         let then_stop = [chunk(&[Some(ToolCalls)]), chunk(&[Some(Stop)])];
-        assert_eq!(recorded(&then_stop), Some(true));
-        assert_eq!(recorded(&[chunk(&[Some(Stop)])]), Some(false));
-        assert_eq!(recorded(&[chunk(&[None])]), None);
+        assert_eq!(recorded(&then_stop, false), (Some(true), Some(false)));
+        assert_eq!(
+            recorded(&[chunk(&[Some(Stop)])], false),
+            (Some(false), Some(false))
+        );
+        assert_eq!(
+            recorded(&[chunk(&[Some(Stop)])], true),
+            (Some(false), Some(true))
+        );
+        assert_eq!(
+            recorded(&[chunk(&[Some(Length)])], true),
+            (Some(false), Some(false))
+        );
+        assert_eq!(recorded(&[chunk(&[None])], true), (None, None));
     }
 
     fn glm47_stream_chunk(
@@ -16936,7 +16959,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_operator_tells_the_classifier_a_reply_ended_in_a_tool_call() {
+    async fn chat_operator_reports_reply_end_after_tool_parsing() {
         let mut mdc = ModelDeploymentCard::load_from_disk(
             "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
@@ -16958,22 +16981,38 @@ mod tests {
             "tool_choice": "auto",
         }))
         .unwrap();
-        let (progress, classifier_progress) = dynamo_admission::host::request_progress(0);
-        let next: Arc<
-            dyn AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>,
-        > = Arc::new(RepliesWith {
-            text: r#"<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>"#,
-            classifier_progress,
-        });
+        for (text, tool_call) in [
+            (
+                r#"<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>"#,
+                true,
+            ),
+            ("The weather is clear.", false),
+        ] {
+            let (progress, classifier_progress) = dynamo_admission::host::request_progress(0);
+            let next: Arc<
+                dyn AsyncEngine<
+                        SingleIn<PreprocessedRequest>,
+                        ManyOut<Annotated<BackendOutput>>,
+                        Error,
+                    >,
+            > = Arc::new(RepliesWith {
+                text,
+                classifier_progress,
+            });
 
-        let mut stream =
-            Operator::generate(preprocessor.as_ref(), PipelineContext::new(request), next)
-                .await
-                .unwrap();
-        while stream.next().await.is_some() {}
+            let mut stream = Operator::generate(
+                preprocessor.as_ref(),
+                PipelineContext::new(request.clone()),
+                next,
+            )
+            .await
+            .unwrap();
+            while stream.next().await.is_some() {}
 
-        // The worker finished with `stop`; only the tool-call parser makes that `tool_calls`.
-        assert_eq!(progress.reply_tool_call(), Some(true));
+            // The worker reports stop in both cases. The parser turns the tool reply into ToolCalls.
+            assert_eq!(progress.reply_tool_call(), Some(tool_call));
+            assert_eq!(progress.reply_single_choice_stop(), Some(!tool_call));
+        }
     }
 
     /// Records dispatched requests, then fails before any output.
