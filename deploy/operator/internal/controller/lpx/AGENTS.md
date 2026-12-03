@@ -73,8 +73,10 @@ SPDX-License-Identifier: Apache-2.0
   and the placement reads Node metadata from the cache. Do not widen the Pod
   watch or add a complete Node cache. Agent cleanup reads one Pod by name.
 - Do not add a Node watch or a Node event handler. A change of a Node label
-  starts no pass. A placement reads the Node labels in its next pass, and only
-  before the scheduler commits a plan; a committed placement does not change.
+  starts no pass. A placement reads the Node labels in its next pass, until
+  each request of the workload replica is Bound or Degraded; a settled
+  placement does not change. Before that, a label change can remove a fabric
+  pod from the selection, and the pass then deletes its bound Pod as surplus.
   It is accepted that a label change during a placement can leave a Pod with a
   node selector that matches no Node, or a new fabric pod without a Pod until
   the next event of the workload.
@@ -196,7 +198,10 @@ SPDX-License-Identifier: Apache-2.0
   placement label, its template count in the observed PodCliqueSet, the
   observed LPRs and the Node labels. Do not read the DGD. Run after the DGD
   identity and input-handoff checks, and do not wait for a download or the
-  desired workload. The Pods of an observed PodClique have
+  desired workload. While the DGD is missing or its input revision is not
+  delivered, no Pod is pinned: a replacement Pod stays behind its placement
+  gate, and its fabric pod has no new bound Pod, until the handoff succeeds.
+  The Pods of an observed PodClique have
   the placement gate of its template, and only the placement removes it.
 - Set the placement label and the placement gate only on a Cyborg template
   whose Pods this controller pins. A gated Pod that no pass pins never runs.

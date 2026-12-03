@@ -370,6 +370,8 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 	}
 	changed := request(bound, "b")
 	changed.Generation++
+	releasing := request(degraded, "b")
+	releasing.Status.Committed.Execution.Release = &lpxv1alpha1.ReleaseJournal{RequestedAtGeneration: 1}
 
 	for _, tc := range []struct {
 		name string
@@ -464,6 +466,20 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			requests: []*lpxv1alpha1.LPUPipelineRequest{request(degraded, "b")},
 			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)},
 			want:     []string{"1 b 0/1"}, wantCapacity: 3,
+		},
+		{
+			name:     "a Degraded request that the scheduler releases keeps the provision in every fabric pod",
+			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
+			requests: []*lpxv1alpha1.LPUPipelineRequest{releasing},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)},
+			want:     []string{"0 a 0/0", "1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
+		},
+		{
+			name:     "a bound plan with a selected row that has no fabric pod keeps the provision in every fabric pod",
+			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b", "")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)},
+			want:     []string{"0 a 0/0", "1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
 		},
 		{
 			name:     "the capacity follows when Grove has created a Pod for each removed one",

@@ -144,7 +144,8 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 
 // committedFabricPods returns the sorted fabric pods that hold the LPUs of one
 // workload replica. settled is false until every request of that replica is
-// Bound or Degraded on a committed NodeLocal plan for its current generation.
+// Bound or Degraded on a committed NodeLocal plan for its current generation,
+// with no release in progress and a fabric pod in each selected row.
 func committedFabricPods(requests map[string]*lpxv1alpha1.LPUPipelineRequest, scalingGroup string, replica int32) (fabricPods []string, settled bool) {
 	selected := make(map[string]struct{})
 	for _, request := range requests {
@@ -157,12 +158,17 @@ func committedFabricPods(requests map[string]*lpxv1alpha1.LPUPipelineRequest, sc
 		// So can the plan of an earlier generation of the request.
 		status := request.Status
 		if !request.DeletionTimestamp.IsZero() || status == nil || status.Committed == nil || status.Committed.Plan.Placement.NodeLocal == nil ||
+			status.Committed.Execution.Release != nil ||
 			(status.Phase != lpxv1alpha1.RequestPhaseBound && status.Phase != lpxv1alpha1.RequestPhaseDegraded) ||
 			!isPipelineRequestDeadlineExempt(request) {
 			return nil, false
 		}
 		for _, partition := range status.Committed.Plan.Placement.NodeLocal.PartitionSelections {
 			for _, row := range partition.SelectedRows {
+				// A row without a fabric pod names no position for a Pod.
+				if row.Endpoint.FabricID == "" {
+					return nil, false
+				}
 				selected[row.Endpoint.FabricID] = struct{}{}
 			}
 		}
