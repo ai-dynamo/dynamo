@@ -1701,7 +1701,8 @@ fn resolve_glm_pending(
         parser.parse_into(rest, &mut output)?;
         let open = parser.has_pending_native_tool_call();
         let held = parser.reset();
-        if !open && held.len() == rest.len() {
+        // A bare invoke left open recovers at EOF through the grammar's own finish.
+        if open && !held.starts_with(GLM_CALL_START) || !open && held.len() == rest.len() {
             break;
         }
         prose.control(marker);
@@ -1750,7 +1751,7 @@ pub(super) fn glm_unfinished_call(
     let pending = parser.reset();
     let held = input.len() - pending.len();
     if open || !quote_aware_parsing() {
-        return Ok(open.then_some(held));
+        return Ok((open && pending.starts_with(GLM_CALL_START)).then_some(held));
     }
     let prose = GlmProse::of(&output.events);
     let call = resolve_glm_pending(parser.as_mut(), &pending, prose, starting_state, 0)?;
@@ -1764,23 +1765,30 @@ fn finish_glm_batch(
     init: &UnifiedParserInit,
     output: &mut UnifiedParserOutput,
 ) -> anyhow::Result<bool> {
-    if parser.has_pending_native_tool_call() {
-        return Ok(true);
-    }
-    if !quote_aware_parsing() || !input.contains(GLM_CALL_START) {
+    let open = parser.has_pending_native_tool_call();
+    let held_call = open || (quote_aware_parsing() && input.contains(GLM_CALL_START));
+    if !held_call {
         output.append(&mut parser.finish()?);
         return Ok(false);
     }
     let pending = parser.reset();
-    if pending.is_empty() {
-        return Ok(false);
-    }
-    let prose = GlmProse::of(&output.events);
-    let calls = GlmEmitted::of(&output.events).calls;
-    if let Some(call) = resolve_glm_pending(parser, &pending, prose, init.starting_state, calls)? {
-        output.events.extend(call.events);
+    if open && pending.starts_with(GLM_CALL_START) {
         return Ok(true);
     }
+    if !open {
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let prose = GlmProse::of(&output.events);
+        let calls = GlmEmitted::of(&output.events).calls;
+        if let Some(call) =
+            resolve_glm_pending(parser, &pending, prose, init.starting_state, calls)?
+        {
+            output.events.extend(call.events);
+            return Ok(true);
+        }
+    }
+    // A bare invoke or literal held input: the grammar's own finish decides.
     parser.reset();
     parser.initialize_request(init.clone())?;
     *output = UnifiedParserOutput::default();
@@ -1952,8 +1960,7 @@ struct QwenXmlStreamState {
 
 #[derive(Default)]
 struct GlmNativeStreamState {
-    /// Generated text under quote-aware parsing, replayed when EOF holds input but
-    /// no unfinished call.
+    /// Generated text, for EOF checks that need the grammar's view of all of it.
     source: String,
     prefix: Option<std::sync::Arc<str>>,
     starting_state: UnifiedParserStartingState,
@@ -2021,12 +2028,30 @@ impl GlmNativeStreamState {
         }
     }
 
-    fn observe(&mut self, text: &str, events: &[UnifiedParserEvent]) {
-        self.source.push_str(text);
+    fn observe(&mut self, events: &[UnifiedParserEvent]) {
         for event in events {
             self.prose.observe(event);
             self.emitted.observe(event);
         }
+    }
+
+    /// Whether the call left open starts at a `<tool_call>` opener. A bare invoke
+    /// left open recovers at EOF instead.
+    fn open_call_has_opener(&self) -> anyhow::Result<bool> {
+        if glm_trailing_open_call(&self.source).is_some() {
+            return Ok(true);
+        }
+        let mut parser = create_unified_parser_for_family(GLM47_UNIFIED_FAMILY, &[])?;
+        parser.initialize_request(UnifiedParserInit {
+            starting_state: self.starting_state,
+            ..UnifiedParserInit::default()
+        })?;
+        let mut output = UnifiedParserOutput::default();
+        if let Some(prefix) = &self.prefix {
+            parser.parse_into(prefix, &mut output)?;
+        }
+        parser.parse_into(&self.source, &mut output)?;
+        Ok(parser.reset().starts_with(GLM_CALL_START))
     }
 
     /// The parser's exact flush of the stream, after what it already emitted.
@@ -2721,8 +2746,9 @@ impl ChoiceState {
 
     fn parse_segment(&mut self, text: &str) -> Vec<UnifiedParserEvent> {
         match &mut self.native_grammar_state {
+            NativeGrammarState::Glm(glm) => glm.source.push_str(text),
             NativeGrammarState::QwenXml(qwen) => qwen.lexical_state.observe(text),
-            NativeGrammarState::Glm(_) | NativeGrammarState::None => {}
+            NativeGrammarState::None => {}
         }
         let mut output = UnifiedParserOutput::default();
         match self.parser.parse_into(text, &mut output) {
@@ -2730,7 +2756,7 @@ impl ChoiceState {
                 if let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state
                     && quote_aware_parsing()
                 {
-                    glm.observe(text, &output.events);
+                    glm.observe(&output.events);
                 }
                 output.events
             }
@@ -2922,6 +2948,18 @@ impl ChoiceState {
         };
         let mut glm = std::mem::take(glm);
         if self.parser.has_pending_native_tool_call() {
+            match glm.open_call_has_opener() {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        family = self.family,
+                        "GLM open-call check failed; using the parser's finish"
+                    );
+                    return None;
+                }
+            }
             let pending = self.parser.reset();
             self.suppress_unfinished_call(pending.len());
             return Some(Vec::new());
@@ -16684,6 +16722,88 @@ pub(crate) mod tests {
                 assert_eq!(
                     choice.message.tool_calls.as_ref().map(Vec::len),
                     Some(1),
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn glm_bare_invoke_at_eof_recovers_with_and_without_closer() {
+        let tools = weather_tools();
+        let call = ("get_weather".to_string(), r#"{"city":"Paris"}"#.to_string());
+        let calls = |calls: &[ChatCompletionMessageToolCall]| {
+            calls
+                .iter()
+                .map(|call| (call.function.name.clone(), call.function.arguments.clone()))
+                .collect::<Vec<_>>()
+        };
+        for input in [
+            "Checking. get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>",
+            "Checking. get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>",
+        ] {
+            let batch = parse_complete(
+                GLM47_UNIFIED_FAMILY,
+                input,
+                &GuidedToolConstraint::None,
+                &tools,
+            )
+            .unwrap();
+            assert!(!batch.incomplete_native_call, "batch: {input}");
+            assert_eq!(batch.text, "Checking. ", "batch: {input}");
+            assert_eq!(
+                calls(&batch.tool_calls),
+                std::slice::from_ref(&call),
+                "batch: {input}"
+            );
+
+            for split in input
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain(std::iter::once(input.len()))
+            {
+                let output = apply_stream(
+                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    Some(tools.clone()),
+                    None,
+                    false,
+                    UnifiedParserStartingState::None,
+                    GLM47_UNIFIED_FAMILY,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let context = format!("split={split} input={input}");
+                let choices = collect_choices(&output);
+                assert_eq!(
+                    streamed_calls(&choices),
+                    std::slice::from_ref(&call),
+                    "{context}"
+                );
+                assert_eq!(
+                    choices.last().and_then(|choice| choice.finish_reason),
+                    Some(FinishReason::ToolCalls),
+                    "{context}"
+                );
+                let aggregated = super::super::aggregator::DeltaAggregator::apply(
+                    stream::iter(output),
+                    crate::openai::ParsingOptions::default(),
+                )
+                .await
+                .unwrap();
+                let choice = &aggregated.inner.choices[0];
+                assert_eq!(
+                    choice.finish_reason,
+                    Some(FinishReason::ToolCalls),
+                    "{context}"
+                );
+                assert_eq!(
+                    choice.message.content,
+                    Some(ChatCompletionMessageContent::Text("Checking. ".to_string())),
+                    "{context}"
+                );
+                assert_eq!(
+                    calls(choice.message.tool_calls.as_deref().unwrap_or_default()),
+                    std::slice::from_ref(&call),
                     "{context}"
                 );
             }
