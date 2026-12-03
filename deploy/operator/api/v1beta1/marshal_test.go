@@ -378,41 +378,77 @@ func TestDCDMarshal_StripsEmptyPodTemplateMetadata(t *testing.T) {
 	}
 }
 
-// TestDGDMarshal_PreservesScalingAdapterSentinel is the regression test that
+// TestDGDMarshal_PreservesMarkerSentinels is the regression test that
 // protects presence-sensitive marker types from the normalization pass. The
-// v1beta1 API uses a deliberately empty struct (`ScalingAdapter`) whose
-// *presence* at `services[i].scalingAdapter: {}` opts a service into the
-// DGDSA autoscaling path. Because the field is declared as a POINTER
-// (`*ScalingAdapter` with `,omitempty`), Go's encoder already elides it when
+// v1beta1 API uses deliberately empty structs whose *presence* opts a
+// component into a feature: `ScalingAdapter` at
+// `components[i].scalingAdapter: {}` (the DGDSA autoscaling path) and
+// `FrontendReadinessGate` at
+// `components[i].experimental.frontendReadinessGate: {}` (the frontend
+// readiness gate). Because each field is declared as a POINTER (for example
+// `*ScalingAdapter` with `,omitempty`), Go's encoder already elides it when
 // nil, so any `{}` that makes it to the wire was put there intentionally by
 // the user -- stripping it would silently turn an opt-in into an opt-out.
 // The reflection-driven stripper keys on "value-typed struct field" to
 // distinguish encoder artefacts from sentinels; this test asserts that
 // rule holds.
-func TestDGDMarshal_PreservesScalingAdapterSentinel(t *testing.T) {
-	dgd := &DynamoGraphDeployment{
-		Spec: DynamoGraphDeploymentSpec{
-			Components: []DynamoComponentDeploymentSharedSpec{{
-				ComponentName:  "decode",
-				ScalingAdapter: &ScalingAdapter{},
-				PodTemplate: &corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "x"}}},
-				}}},
+func TestDGDMarshal_PreservesMarkerSentinels(t *testing.T) {
+	tests := []struct {
+		name      string
+		component DynamoComponentDeploymentSharedSpec
+		path      []string
+	}{
+		{
+			name:      "scalingAdapter",
+			component: DynamoComponentDeploymentSharedSpec{ScalingAdapter: &ScalingAdapter{}},
+			path:      []string{"scalingAdapter"},
+		},
+		{
+			name: "experimental.frontendReadinessGate",
+			component: DynamoComponentDeploymentSharedSpec{
+				Experimental: &ExperimentalSpec{FrontendReadinessGate: &FrontendReadinessGate{}},
+			},
+			path: []string{"experimental", "frontendReadinessGate"},
 		},
 	}
-	b, err := json.Marshal(dgd)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	t.Logf("marshaled: %s", string(b))
-	m := unmarshalToMap(t, b)
-	comp := m["spec"].(map[string]any)["components"].([]any)[0].(map[string]any)
-	sa, ok := comp["scalingAdapter"]
-	if !ok {
-		t.Fatalf("expected scalingAdapter sentinel to be preserved, but field was stripped")
-	}
-	if saMap, isMap := sa.(map[string]any); !isMap || len(saMap) != 0 {
-		t.Errorf("expected scalingAdapter to remain an empty object, got: %v", sa)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Marshal a DGD whose component sets the marker to the empty object")
+			component := tt.component
+			component.ComponentName = "decode"
+			component.PodTemplate = &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "x"}}},
+			}
+			dgd := &DynamoGraphDeployment{
+				Spec: DynamoGraphDeploymentSpec{
+					Components: []DynamoComponentDeploymentSharedSpec{component},
+				},
+			}
+			b, err := json.Marshal(dgd)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			t.Logf("marshaled: %s", string(b))
+
+			t.Log("Verify the marker is still present as an empty object")
+			m := unmarshalToMap(t, b)
+			var sentinel any = m["spec"].(map[string]any)["components"].([]any)[0]
+			for _, key := range tt.path {
+				parent, isMap := sentinel.(map[string]any)
+				if !isMap {
+					t.Fatalf("expected an object above %q, got: %v", key, sentinel)
+				}
+				value, found := parent[key]
+				if !found {
+					t.Fatalf("expected %q to be preserved, but the field was stripped", key)
+				}
+				sentinel = value
+			}
+			if sentinelMap, isMap := sentinel.(map[string]any); !isMap || len(sentinelMap) != 0 {
+				t.Errorf("expected %s to remain an empty object, got: %v", tt.name, sentinel)
+			}
+		})
 	}
 }
 

@@ -217,6 +217,7 @@ func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeploymentS
 			validateInferencePoolAvailability: validateInferencePoolAvailability,
 			backendFramework:                  spec.BackendFramework,
 			oldComponent:                      oldSharedSpec,
+			podAnnotations:                    dynamo.GetPodTemplateAnnotations(&spec.DynamoComponentDeploymentSharedSpec),
 		},
 	)...)
 	return allErrs

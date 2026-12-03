@@ -1933,6 +1933,13 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 		}
 	}
 
+	// Hold the Pod unready until its frontends admit it, keeping the gates the template declares.
+	if component.HasFrontendReadinessGate() && !slices.ContainsFunc(podSpec.ReadinessGates, isFrontendReadinessGate) {
+		podSpec.ReadinessGates = append(podSpec.ReadinessGates, corev1.PodReadinessGate{
+			ConditionType: commonconsts.KubePodConditionDynamoFrontendAdmitted,
+		})
+	}
+
 	// Apply default security context ONLY if user didn't provide any security context
 	// If user provides ANY securityContext (even partial), they get full control with no defaults injected
 	// This allows users to intentionally set fields to nil (e.g., to run as root)
@@ -2064,6 +2071,11 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 	}
 
 	return &podSpec, nil
+}
+
+// isFrontendReadinessGate reports whether gate waits for the frontend admission condition.
+func isFrontendReadinessGate(gate corev1.PodReadinessGate) bool {
+	return gate.ConditionType == commonconsts.KubePodConditionDynamoFrontendAdmitted
 }
 
 func validateContainerVolumeMounts(volumeMounts []corev1.VolumeMount) error {
@@ -3339,6 +3351,11 @@ func generatePodSpecForRole(
 			return nil, fmt.Errorf("failed to get GPU count for GMS weight server: %w", err)
 		}
 		gmsPodSpec := gmsWeightServerPodSpec(basePodSpec, r.Rank, int(gpuCount), environment)
+
+		// The weight server never registers a worker, so no frontend can admit it.
+		if component.HasFrontendReadinessGate() {
+			gmsPodSpec.ReadinessGates = slices.DeleteFunc(gmsPodSpec.ReadinessGates, isFrontendReadinessGate)
+		}
 		if err := FinalizePodEnvironment(gmsPodSpec, environment.capture(gmsPodSpec), backendFramework, nil, containerGPUs); err != nil {
 			return nil, err
 		}

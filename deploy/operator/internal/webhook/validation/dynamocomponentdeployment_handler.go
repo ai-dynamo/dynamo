@@ -20,6 +20,7 @@ package validation
 import (
 	"context"
 
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
@@ -104,14 +105,17 @@ func (h *DynamoComponentDeploymentHandler) ValidateDelete(ctx context.Context, o
 
 // RegisterWithManager registers the webhook with the manager.
 // The handler is automatically wrapped with LeaseAwareValidator to add namespace exclusion logic
-// and ObservedValidator to add metrics collection.
-func (h *DynamoComponentDeploymentHandler) RegisterWithManager(mgr manager.Manager, gate features.Gate) error {
-	registerValidationWebhook(
-		mgr,
+// and ObservedValidator to add metrics collection. Validation reads gate and
+// defaultDiscoveryBackend, the operator's configured discovery backend, from the request context.
+func (h *DynamoComponentDeploymentHandler) RegisterWithManager(
+	mgr manager.Manager,
+	gate features.Gate,
+	defaultDiscoveryBackend configv1alpha1.DiscoveryBackend,
+) error {
+	webhook := newValidationWebhook(mgr, h, consts.ResourceTypeDynamoComponentDeployment, gate)
+	mgr.GetWebhookServer().Register(
 		dynamoComponentDeploymentV1Beta1WebhookPath,
-		h,
-		consts.ResourceTypeDynamoComponentDeployment,
-		gate,
+		internalwebhook.WithDefaultDiscoveryBackend(webhook, defaultDiscoveryBackend),
 	)
 	return nil
 }

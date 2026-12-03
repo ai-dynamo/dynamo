@@ -284,6 +284,13 @@ type GroveSpec struct {
 	ForceScalingGroup *bool `json:"forceScalingGroup,omitempty"`
 }
 
+// FrontendReadinessGate opts a worker component into the operator-controlled
+// Pod readiness gate `nvidia.com/dynamo-frontend-admitted`. It is a marker
+// struct: setting `frontendReadinessGate` at all -- even as the empty object
+// `frontendReadinessGate: {}` -- enables the gate. Omit the field to opt out.
+// See ExperimentalSpec for the stability caveat.
+type FrontendReadinessGate struct{}
+
 // ExperimentalSpec groups opt-in preview features whose API shape and behavior
 // may change in breaking ways between v1beta1 releases (including disappearing
 // without a name-preserving graduation path). Fields placed under
@@ -317,6 +324,23 @@ type ExperimentalSpec struct {
 	// instead of at the top level.
 	// +optional
 	Checkpoint *ComponentCheckpointConfig `json:"checkpoint,omitempty"`
+
+	// frontendReadinessGate is experimental. Setting it, even as the empty
+	// object `frontendReadinessGate: {}`, holds each Pod of this component
+	// unready until the frontends have admitted the worker in that Pod. The
+	// operator adds the readiness gate `nvidia.com/dynamo-frontend-admitted`
+	// to the Pod template and keeps any readiness gates set in `podTemplate`.
+	// The operator sets that Pod condition to True after it has asked every
+	// frontend Pod of the same DynamoGraphDeployment and each one has
+	// admitted the worker.
+	//
+	// The field is supported only for worker, prefill, and decode components
+	// that use Kubernetes discovery in `pod` mode. It is not supported
+	// together with `multinode`, `failover`, or `frontendSidecar`. The
+	// frontends that the operator asks are the frontend Pods of the same
+	// DynamoGraphDeployment, so the graph must contain a frontend component.
+	// +optional
+	FrontendReadinessGate *FrontendReadinessGate `json:"frontendReadinessGate,omitempty"`
 }
 
 // GPUMemoryServiceSpec configures the GPU Memory Service (GMS) for a

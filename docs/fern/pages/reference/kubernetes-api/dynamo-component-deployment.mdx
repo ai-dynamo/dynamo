@@ -613,6 +613,14 @@ The upgrade does not delete the legacy `DynamoCheckpoint` CRD, instances, `PodSn
   </Indent>
 </Indent>
 
+<ParamField path="frontendReadinessGate" type="FrontendReadinessGate">
+  **Experimental.** Holds each Pod of the component unready until the frontends have admitted the worker in that Pod. Set it, even as an empty object, `frontendReadinessGate: {}`, to opt in. Omit the field to opt out. The operator adds the readiness gate `nvidia.com/dynamo-frontend-admitted` to the Pod template and keeps any readiness gates set in `podTemplate.spec.readinessGates`. The operator sets that Pod condition to `True` after it has asked every frontend Pod and each one has admitted the worker. See [Worker Admission](../observability/health-checks.mdx#worker-admission).
+
+  Supported only on `worker`, `prefill`, and `decode` components that use Kubernetes discovery in `pod` mode. Not supported together with `multinode`, `failover`, or `frontendSidecar`. The graph must contain a `frontend` component, because the frontends that the operator asks are the frontend Pods of the same DynamoGraphDeployment.
+
+  Frontends that serve TLS are not supported yet. Frontends and workers need a Dynamo version that has the admission route, `GET /v1/workers/{instance_id}/admitted`.
+</ParamField>
+
 ## Inspect a DCD
 
 ```bash

@@ -2418,6 +2418,182 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 			wantWebhookErrs: []string{"spec.components[0].experimental.gpuMemoryService: Forbidden: GPU memory service is only supported for worker, prefill, or decode components"},
 		},
+		// Frontend readiness gate rules.
+		{
+			name: "frontend readiness gate is admitted on a worker beside a frontend",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaFrontendReadinessGate(betaWorkerComponent(dgd))
+			}),
+		},
+		{
+			name: "frontend readiness gate is admitted on a prefill component",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.ComponentType = nvidiacomv1beta1.ComponentTypePrefill
+				enableBetaFrontendReadinessGate(worker)
+			}),
+		},
+		{
+			name: "frontend readiness gate is admitted on a decode component",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.ComponentType = nvidiacomv1beta1.ComponentTypeDecode
+				enableBetaFrontendReadinessGate(worker)
+			}),
+		},
+		{
+			name: "frontend readiness gate is admitted with GPU memory service",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				enableBetaIntraPodGMS(worker)
+				enableBetaFrontendReadinessGate(worker)
+			}),
+		},
+		{
+			name: "frontend readiness gate rejects a frontend component",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaFrontendReadinessGate(&dgd.Spec.Components[0])
+			}),
+			wantWebhookErrs: []string{"spec.components[0].experimental.frontendReadinessGate: Forbidden: is supported only for worker, prefill, and decode components"},
+		},
+		{
+			name: "frontend readiness gate rejects a graph without a frontend component",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.Components = dgd.Spec.Components[1:]
+				enableBetaFrontendReadinessGate(betaWorkerComponent(dgd))
+			}),
+			wantWebhookErrs: []string{"spec.components[0].experimental.frontendReadinessGate: Forbidden: the gate asks the frontend Pods of the same DynamoGraphDeployment, but the graph has no component of type frontend"},
+		},
+		{
+			name: "frontend readiness gate rejects the container discovery mode of the DGD",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaContainerDiscovery(dgd)
+				enableBetaFrontendReadinessGate(betaWorkerComponent(dgd))
+			}),
+			wantWebhookErrs: []string{`spec.components[1].experimental.frontendReadinessGate: Forbidden: requires the "pod" Kubernetes discovery mode, but annotation nvidia.com/dynamo-kube-discovery-mode selects "container"`},
+		},
+		{
+			name: "frontend readiness gate rejects the container discovery mode of the component",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.PodTemplate.Annotations = map[string]string{consts.KubeAnnotationDynamoKubeDiscoveryMode: "container"}
+				enableBetaFrontendReadinessGate(worker)
+			}),
+			wantWebhookErrs: []string{`spec.components[1].experimental.frontendReadinessGate: Forbidden: requires the "pod" Kubernetes discovery mode, but annotation nvidia.com/dynamo-kube-discovery-mode selects "container"`},
+		},
+		{
+			name: "frontend readiness gate rejects the container discovery mode of the graph spec annotations",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.Annotations = map[string]string{consts.KubeAnnotationDynamoKubeDiscoveryMode: "container"}
+				enableBetaFrontendReadinessGate(betaWorkerComponent(dgd))
+			}),
+			wantWebhookErrs: []string{`spec.components[1].experimental.frontendReadinessGate: Forbidden: requires the "pod" Kubernetes discovery mode, but annotation nvidia.com/dynamo-kube-discovery-mode selects "container"`},
+		},
+		{
+			name: "frontend readiness gate follows the pod discovery mode of the component over the DGD",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaContainerDiscovery(dgd)
+				worker := betaWorkerComponent(dgd)
+				worker.PodTemplate.Annotations = map[string]string{consts.KubeAnnotationDynamoKubeDiscoveryMode: "pod"}
+				enableBetaFrontendReadinessGate(worker)
+			}),
+		},
+		{
+			name: "frontend readiness gate rejects the etcd discovery backend of the DGD",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{consts.KubeAnnotationDynamoDiscoveryBackend: "etcd"}
+				enableBetaFrontendReadinessGate(betaWorkerComponent(dgd))
+			}),
+			wantWebhookErrs: []string{`spec.components[1].experimental.frontendReadinessGate: Forbidden: requires the "kubernetes" discovery backend, but annotation nvidia.com/dynamo-discovery-backend selects "etcd"`},
+		},
+		{
+			name: "frontend readiness gate rejects the etcd discovery backend of a component on the DCD pathway",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				setBetaDCDPathRouting(dgd)
+				worker := betaWorkerComponent(dgd)
+				worker.PodTemplate.Annotations = map[string]string{consts.KubeAnnotationDynamoDiscoveryBackend: "etcd"}
+				enableBetaFrontendReadinessGate(worker)
+			}),
+			wantWebhookErrs: []string{`spec.components[1].experimental.frontendReadinessGate: Forbidden: requires the "kubernetes" discovery backend, but annotation nvidia.com/dynamo-discovery-backend selects "etcd"`},
+		},
+		{
+			// Grove renders every component with the graph's own discovery backend.
+			name: "frontend readiness gate ignores the discovery backend of a component on the Grove pathway",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.PodTemplate.Annotations = map[string]string{consts.KubeAnnotationDynamoDiscoveryBackend: "etcd"}
+				enableBetaFrontendReadinessGate(worker)
+			}),
+		},
+		{
+			name: "frontend readiness gate rejects a multinode component",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+				enableBetaFrontendReadinessGate(worker)
+			}),
+			wantWebhookErrs: []string{"spec.components[1].experimental.frontendReadinessGate: Forbidden: cannot be combined with multinode"},
+		},
+		{
+			name: "frontend readiness gate rejects a component with a frontend sidecar",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				worker.FrontendSidecar = new("frontend")
+				worker.PodTemplate.Spec.Containers = append(worker.PodTemplate.Spec.Containers, corev1.Container{
+					Name: "frontend", Image: "registry.example/runtime:1.1.0",
+				})
+				enableBetaFrontendReadinessGate(worker)
+			}),
+			wantWebhookErrs: []string{"spec.components[1].experimental.frontendReadinessGate: Forbidden: cannot be combined with frontendSidecar"},
+		},
+		{
+			// Intra-pod failover needs the container discovery mode, which the gate rejects.
+			name: "frontend readiness gate rejects intra-pod failover through its discovery mode",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaContainerDiscovery(dgd)
+				worker := betaWorkerComponent(dgd)
+				enableBetaSnapshotFailover(worker, "vllm")
+				enableBetaFrontendReadinessGate(worker)
+			}),
+			wantWebhookErrs: []string{`spec.components[1].experimental.frontendReadinessGate: Forbidden: requires the "pod" Kubernetes discovery mode, but annotation nvidia.com/dynamo-kube-discovery-mode selects "container"`},
+		},
+		{
+			name: "frontend readiness gate reports every violated rule",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Annotations = map[string]string{
+					consts.KubeAnnotationDynamoDiscoveryBackend:  "etcd",
+					consts.KubeAnnotationDynamoKubeDiscoveryMode: "container",
+				}
+				dgd.Spec.Components = dgd.Spec.Components[1:]
+				worker := betaWorkerComponent(dgd)
+				worker.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+				enableBetaFrontendReadinessGate(worker)
+			}),
+			wantWebhookErrs: []string{
+				"spec.components[0].experimental.frontendReadinessGate: Forbidden: the gate asks the frontend Pods of the same DynamoGraphDeployment, but the graph has no component of type frontend",
+				"spec.components[0].experimental.frontendReadinessGate: Forbidden: cannot be combined with multinode",
+				`spec.components[0].experimental.frontendReadinessGate: Forbidden: requires the "kubernetes" discovery backend, but annotation nvidia.com/dynamo-discovery-backend selects "etcd"`,
+				`spec.components[0].experimental.frontendReadinessGate: Forbidden: requires the "pod" Kubernetes discovery mode, but annotation nvidia.com/dynamo-kube-discovery-mode selects "container"`,
+			},
+		},
+		{
+			name:          "frontend readiness gate can be added on update",
+			oldDeployment: betaDGDForAdmission(nil),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaFrontendReadinessGate(betaWorkerComponent(dgd))
+			}),
+		},
+		{
+			name: "frontend readiness gate cannot be added on update in the container discovery mode",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaContainerDiscovery(dgd)
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaContainerDiscovery(dgd)
+				enableBetaFrontendReadinessGate(betaWorkerComponent(dgd))
+			}),
+			wantWebhookErrs: []string{`spec.components[1].experimental.frontendReadinessGate: Forbidden: requires the "pod" Kubernetes discovery mode, but annotation nvidia.com/dynamo-kube-discovery-mode selects "container"`},
+		},
 		{
 			name: "GMS client container names are validated by the schema",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
@@ -5006,6 +5182,15 @@ func enableAlphaInterPodGMSFailover(
 		Mode:       nvidiacomv1alpha1.GMSModeInterPod,
 		NumShadows: numShadows,
 	}
+}
+
+// enableBetaFrontendReadinessGate opts the component into the frontend
+// readiness gate and keeps its other experimental features.
+func enableBetaFrontendReadinessGate(component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+	if component.Experimental == nil {
+		component.Experimental = &nvidiacomv1beta1.ExperimentalSpec{}
+	}
+	component.Experimental.FrontendReadinessGate = &nvidiacomv1beta1.FrontendReadinessGate{}
 }
 
 func enableBetaInterPodGMS(component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {

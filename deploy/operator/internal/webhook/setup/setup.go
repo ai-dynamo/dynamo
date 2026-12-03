@@ -60,12 +60,12 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 	}
 
 	dcdHandler := webhookvalidation.NewDynamoComponentDeploymentHandler()
-	if err := dcdHandler.RegisterWithManager(mgr, gate); err != nil {
+	if err := dcdHandler.RegisterWithManager(mgr, gate, cfg.Discovery.Backend); err != nil {
 		return fmt.Errorf("unable to register DynamoComponentDeployment webhook: %w", err)
 	}
 
 	dgdHandler := webhookvalidation.NewDynamoGraphDeploymentHandler(mgr, opts.OperatorPrincipal)
-	if err := dgdHandler.RegisterWithManager(mgr, gate); err != nil {
+	if err := dgdHandler.RegisterWithManager(mgr, gate, cfg.Discovery.Backend); err != nil {
 		return fmt.Errorf("unable to register DynamoGraphDeployment webhook: %w", err)
 	}
 
