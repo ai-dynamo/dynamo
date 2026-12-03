@@ -779,9 +779,13 @@ def keep_dynamo_root_logging() -> None:
     Remove together with that check once Dynamo pins an SGLang release that
     includes sgl-project/sglang#50803.
     """
-    from dynamo.runtime.logging import sglang_logging_config_is_broken
+    from dynamo.runtime.logging import get_bool_env_var, sglang_logging_config_is_broken
 
-    if not sglang_logging_config_is_broken():
+    # DYN_SKIP_SGLANG_LOG_FORMATTING leaves logging to SGLang's --log-level.
+    if (
+        get_bool_env_var("DYN_SKIP_SGLANG_LOG_FORMATTING")
+        or not sglang_logging_config_is_broken()
+    ):
         return
     from sglang.srt.entrypoints import engine
 

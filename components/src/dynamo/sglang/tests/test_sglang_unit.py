@@ -1811,7 +1811,7 @@ async def test_tool_call_parser_both_flags_error(mock_sglang_cli):
         "--dyn-tool-call-parser",
         "hermes",
         "--tool-call-parser",
-        "qwen25",
+        "qwen",
     )
 
     with pytest.raises(SystemExit):
