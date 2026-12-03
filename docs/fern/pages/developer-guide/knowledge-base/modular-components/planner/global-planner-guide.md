@@ -5,9 +5,31 @@ title: Global Planner Deployment Guide
 subtitle: Deploys GlobalPlanner as the centralized scaling layer for multi-DGD policy enforcement and single-endpoint multi-pool deployments.
 ---
 
-This guide explains how to deploy `GlobalPlanner` and when to use it. `GlobalPlanner` is the centralized scaling execution layer for deployments where multiple DGDs should delegate scaling through one component, whether those DGDs expose separate endpoints or sit behind one shared endpoint.
+import { TableCodeStyles } from "@/components/TableCodeStyles";
 
-> **New to Planner?** We recommend starting with a single-DGD deployment using either throughput-based or load-based scaling before adopting GlobalPlanner. See the [Planner overview](overview.md) and [Planner Guide](planner-guide.md) to get started.
+<TableCodeStyles />
+
+Use GlobalPlanner when independently scaled deployments need shared control over
+capacity, such as a common GPU budget. Start with
+[single-deployment autoscaling](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
+before composing multiple pools.
+
+For example, two pools can each request more replicas while their combined GPU
+requirements exceed the shared budget. Local Planners calculate the requested
+counts; GlobalPlanner applies the configured shared scaling policy. GlobalRouter
+selects a pool for each request when the pools share a public endpoint.
+
+| Component | Decision |
+|---|---|
+| Local Planner | How many replicas does this configured pool need? |
+| GlobalPlanner | Which requested scale changes can be applied under shared policy? |
+| GlobalRouter | Which configured pool should receive this request? |
+| Dynamo operator | How are the accepted replica changes applied on Kubernetes? |
+
+This guide covers the current centralized scaling execution layer. Pools are
+configured explicitly. Automatic discovery of worker types, creation of a new
+pool mix, and joint optimization of every pool and routing setting are outside
+this workflow.
 
 ## Why Global Planner?
 
@@ -183,7 +205,7 @@ metadata:
 spec:
   model: meta-llama/Llama-3.3-70B-Instruct
   backend: vllm
-  image: nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.6.0  # dynamo-frontend for Dynamo < 1.1.0
+  image: nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.0  # dynamo-frontend for Dynamo < 1.1.0
   workload:
     isl: 2048
     osl: 256
@@ -271,7 +293,7 @@ The planner inside each pool must be configured for `global-planner` mode so it 
 
 `global_planner_namespace` must point to the control stack's **Dynamo namespace**. In the reference manifests, that is the namespace string passed to the control `Frontend` and `GlobalRouter`.
 
-`throughput_metrics_source: "router"` is required for pool-local Planner in GlobalPlanner deployments. The pool Planner should forecast demand from its own `LocalRouter` `dynamo_component_router_*` Prometheus metrics, not from the shared public `Frontend`. See the [Planner overview](overview.md#prometheus-metrics) for the exact frontend and router metric sources.
+`throughput_metrics_source: "router"` is required for pool-local Planner in GlobalPlanner deployments. The pool Planner should forecast demand from its own `LocalRouter` `dynamo_component_router_*` Prometheus metrics, not from the shared public `Frontend`. See the [Planner metrics](planner-operations.md#prometheus-metrics) for the exact frontend and router metric sources.
 
 Use:
 
@@ -420,7 +442,7 @@ This keeps profiling and pool selection simple while still giving you one public
 ## See Also
 
 - [Planner README](overview.md) — Planner overview and quick start
-- [Planner Guide](planner-guide.md) — Planner configuration reference
+- [Configure Planner](planner-guide.md) — Where each setting is documented, performance models, and retune
 - [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) — DGDR examples for generating per-pool configs
 - [Profiler Guide](../profiler/profiler-guide.md) — Pre-deployment profiling workflow
 - [Global Planner README](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/global_planner/README.md) — Centralized scale execution

@@ -704,6 +704,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         sampling_params = {
             k: v for k, v in param_mapping.items() if v is not None or k in keep_if_none
         }
+        self._validate_structural_tag_backend(sampling_params)
         _apply_model_default_sampling_params(
             sampling_params,
             request,
@@ -846,6 +847,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 sglang_request_id,
                 priority,
             )
+            if self.serving_mode == DisaggregationMode.DECODE:
+                request.pop("token_ids", None)
+                input_param.clear()
             async for output in self._process_native_generate_stream(
                 stream,
                 context,
@@ -944,6 +948,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 **agent_session_kwargs(self.engine, request),
                 **kv_hint_kwargs(self.engine, request),
             )
+            request.pop("token_ids", None)
+            input_param.clear()
             if not self.use_sglang_tokenizer:
                 async for out in self._process_token_stream(
                     decode,

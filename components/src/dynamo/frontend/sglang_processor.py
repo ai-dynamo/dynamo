@@ -8,14 +8,13 @@
 import asyncio
 import json
 import logging
-import math
 import os
 import time
 from collections.abc import AsyncGenerator
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import wait as _futures_wait
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 from sglang.srt.parser.conversation import chat_template_exists
 
@@ -36,21 +35,30 @@ from dynamo.llm.exceptions import (
     WorkerUnavailable,
 )
 
+from .perf_instrumentation import enter_generator, exit_generator
 from .responses_history import responses_tools_request
+from .sglang_deepseek import create_recipe_output_parser
 from .sglang_prepost import (
+    JsonArrayParser,
     ReasoningParser,
     SglangStreamingPostProcessor,
     ToolCallParserType,
     _client_wants_separate_reasoning,
+    _effective_reasoning_parser_name,
     _get_history_tool_calls_count,
     _guided_output_requires_reasoning,
+    _with_thinking_template_kwargs,
     convert_tools,
     create_parsers,
     detect_force_reasoning_from_template,
     preprocess_chat_request,
     resolve_skip_special_tokens,
 )
-from .sglang_prompt_renderer import PromptRenderer, build_prompt_renderer
+from .sglang_prompt_renderer import (
+    DeepSeekPromptRenderer,
+    PromptRenderer,
+    build_prompt_renderer,
+)
 from .structural_tag_policy import runtime_structural_tag_options
 from .thinking import runtime_default_thinking_mode
 from .usage import response_usage, update_usage_metadata
@@ -62,8 +70,8 @@ from .utils import (
     handle_engine_error,
     make_internal_error,
     nvext_extra_field_requested,
-    random_uuid,
     read_jinja_chat_template,
+    request_id_from_context,
     resolve_chat_template,
     worker_warmup,
 )
@@ -130,64 +138,6 @@ def _normalize_eos_token_ids(value: Any) -> list[int]:
                     seen.add(token_id)
         return token_ids
     return []
-
-
-_I32_MIN = -(2**31)
-_I32_MAX = 2**31 - 1
-_U32_MAX = 2**32 - 1
-
-
-def _is_i32(value: Any) -> bool:
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and _I32_MIN <= value <= _I32_MAX
-    )
-
-
-def _is_u32(value: Any) -> bool:
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 0 <= value <= _U32_MAX
-    )
-
-
-def _finite_float(value: Any) -> float | None:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return None
-    try:
-        result = float(value)
-    except OverflowError:
-        return None
-    return result if math.isfinite(result) else None
-
-
-def _routing_from_agent_hints(nvext: dict[str, Any]) -> dict[str, Any] | None:
-    agent_hints = nvext.get("agent_hints")
-    if not isinstance(agent_hints, dict):
-        return None
-
-    routing: dict[str, Any] = {}
-    priority = agent_hints.get("priority")
-    if _is_i32(priority):
-        priority_value = cast(int, priority)
-        routing["priority"] = priority_value
-        routing["priority_jump"] = float(max(priority_value, 0))
-    else:
-        latency_sensitivity = _finite_float(agent_hints.get("latency_sensitivity"))
-        if latency_sensitivity is not None:
-            routing["priority_jump"] = latency_sensitivity
-
-    strict_priority = agent_hints.get("strict_priority")
-    if _is_u32(strict_priority):
-        routing["strict_priority"] = strict_priority
-
-    expected_output_tokens = agent_hints.get("osl")
-    if _is_u32(expected_output_tokens):
-        routing["expected_output_tokens"] = expected_output_tokens
-
-    return routing or None
 
 
 def _request_stop_strings(request: dict[str, Any]) -> set[str]:
@@ -434,10 +384,8 @@ class SglangPreprocessWorkerResult:
     request: dict[str, Any]
     force_reasoning: bool = False
     named_zero_arg_tool: str | None = None
-    # ``effective_reasoning_parser_name`` is None when the request opted out
-    # via ``separate_reasoning=False``; the main process must skip creating
-    # a reasoning parser in that case so the pool path matches the inline
-    # path byte-for-byte.
+    # Keep the same boundary parser in the pool and inline paths, including
+    # tool requests that display reasoning as content.
     effective_reasoning_parser_name: str | None = None
 
 
@@ -521,10 +469,12 @@ def _preprocess_worker(
             request, pre.force_reasoning, _w_reasoning_parser_name, pre.guided_decoding
         ),
         force_reasoning=pre.force_reasoning,
+        rendered_image_urls=pre.rendered_image_urls,
+        positional_tool_history=pre.positional_tool_history,
     )
 
-    effective_reasoning_parser_name = (
-        _w_reasoning_parser_name if _client_wants_separate_reasoning(request) else None
+    effective_reasoning_parser_name = _effective_reasoning_parser_name(
+        request, _w_reasoning_parser_name, pre.force_reasoning
     )
 
     return SglangPreprocessWorkerResult(
@@ -547,8 +497,15 @@ def _build_dynamo_preproc(
     reasoning_parser: ReasoningParser | None = None,
     require_reasoning: bool = False,
     force_reasoning: bool = False,
+    *,
+    positional_tool_history: list[dict[str, Any]] | None = None,
+    rendered_image_urls: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build the Dynamo preprocessed request dict from request fields."""
+    """Build the Dynamo preprocessed request dict from request fields.
+
+    RoutedEngine.generate fills what is left out here from the client's
+    request: routing hints, the cache salt and nvext passthrough arguments.
+    """
     thinking_token_budget = resolve_thinking_token_budget(request)
     require_reasoning = require_reasoning or (
         thinking_token_budget is not None and force_reasoning
@@ -565,33 +522,6 @@ def _build_dynamo_preproc(
         stop = []
     elif stop is None:
         stop = []
-
-    nvext = request.get("nvext") or {}
-    routing = request.get("routing")
-    nvext_routing = (
-        _routing_from_agent_hints(nvext) if isinstance(nvext, dict) else None
-    )
-    if isinstance(nvext, dict):
-        # Preserve explicit targets for the router to resolve in the current phase.
-        # Rank zero is a valid target; only absent/null values are omitted.
-        worker_routing = {
-            key: nvext[key]
-            for key in (
-                "backend_instance_id",
-                "decode_worker_id",
-                "prefill_worker_id",
-                "dp_rank",
-                "prefill_dp_rank",
-            )
-            if nvext.get(key) is not None
-        }
-        if worker_routing:
-            nvext_routing = {**(nvext_routing or {}), **worker_routing}
-    if isinstance(routing, dict):
-        if nvext_routing:
-            routing = {**nvext_routing, **routing}
-    else:
-        routing = nvext_routing
 
     # PreprocessedRequest.logit_bias is HashMap<u32, f32>, so JSON's str keys must
     # become int; the HTTP layer has already validated the keys and values.
@@ -644,23 +574,23 @@ def _build_dynamo_preproc(
         },
         "eos_token_ids": _normalize_eos_token_ids(eos_token_ids),
         "annotations": [],
-        "routing": routing,
     }
 
     try:
         # Forward multimodal URLs so the backend handler can load the media.
-        mm_data, mm_uuids = extract_mm_urls(request.get("messages", []))
+        media_messages = (
+            positional_tool_history
+            if positional_tool_history is not None
+            else request.get("messages", [])
+        )
+        mm_data, mm_uuids = extract_mm_urls(media_messages)
         reject_unsupported_multimodal_uuids(mm_uuids)
     except ValueError as exc:
         raise PreprocessError(str(exc)) from exc
     if mm_data:
+        if rendered_image_urls is not None:
+            mm_data["image_url"] = [{"Url": url} for url in rendered_image_urls]
         preproc["multi_modal_data"] = mm_data
-
-    nvext_passthrough = {
-        key: nvext[key] for key in ("metadata_upload", "extra_fields") if key in nvext
-    }
-    if nvext_passthrough:
-        preproc["extra_args"] = {"nvext": nvext_passthrough}
 
     return preproc
 
@@ -710,6 +640,11 @@ class SglangProcessor:
         self.structural_tag_scope = structural_tag_scope
         self.structural_tag_schema = structural_tag_schema
         self.prompt_renderer = prompt_renderer
+        self.deepseek_spec = (
+            prompt_renderer.recipe_spec
+            if isinstance(prompt_renderer, DeepSeekPromptRenderer)
+            else None
+        )
         self.preprocess_pool = preprocess_pool
         if preprocess_pool is not None:
             self._worker_semaphore: asyncio.Semaphore | None = asyncio.Semaphore(
@@ -736,11 +671,6 @@ class SglangProcessor:
                 ),
             )
         if self.debug_perf:
-            from .perf_instrumentation import (  # type: ignore[import-not-found, import-untyped]
-                enter_generator,
-                exit_generator,
-            )
-
             active = enter_generator()
             t_start = time.monotonic()
             logger.info("[perf] sglang generator enter: active_requests=%d", active)
@@ -775,6 +705,25 @@ class SglangProcessor:
         """Parsers are passed in because the pool path must recreate them in the
         main process; they are not picklable.
         """
+        recipe_parser = None
+        if self.deepseek_spec is not None and not isinstance(
+            tool_call_parser, JsonArrayParser
+        ):
+            recipe_request = _with_thinking_template_kwargs(
+                request, self.default_thinking_mode
+            )
+            recipe_request["separate_reasoning"] = _client_wants_separate_reasoning(
+                request
+            )
+            recipe_parser = create_recipe_output_parser(
+                recipe_request,
+                tokenizer=self.tokenizer,
+                spec=self.deepseek_spec,
+                reasoning_parser_name=self.reasoning_parser_name,
+                tool_call_parser_name=self.tool_call_parser_name,
+                parse_tool_calls=tool_call_parser is not None,
+                json_content=_guided_json_is_content(dynamo_preproc),
+            )
         return SglangStreamingPostProcessor(
             tokenizer=self.tokenizer,
             tool_call_parser=tool_call_parser,
@@ -782,22 +731,26 @@ class SglangProcessor:
             history_tool_calls_count=_get_history_tool_calls_count(
                 request.get("messages", [])
             ),
-            sglang_tools=convert_tools(request.get("tools")),
+            sglang_tools=convert_tools(
+                request.get("chat_template_tools") or request.get("tools")
+            ),
             tool_call_parser_name=self.tool_call_parser_name,
             named_zero_arg_tool=named_zero_arg_tool,
             guided_json_is_content=_guided_json_is_content(dynamo_preproc),
+            separate_reasoning=_client_wants_separate_reasoning(request),
             eos_token_ids=self.eos_token_ids,
             prompt_token_ids=prompt_token_ids,
             stop_strings=_request_stop_strings(request),
             skip_special_tokens=request.get("skip_special_tokens"),
             stop_token_ids=set(_request_stop_token_ids(request)),
+            recipe_parser=recipe_parser,
         )
 
     async def _generator_inner(
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Single-process path: preprocess, dispatch, stream post-process."""
-        request_id = random_uuid()
+        request_id = request_id_from_context(context)
 
         try:
             if self.debug_perf:
@@ -847,6 +800,8 @@ class SglangProcessor:
                     pre.guided_decoding,
                 ),
                 force_reasoning=pre.force_reasoning,
+                rendered_image_urls=pre.rendered_image_urls,
+                positional_tool_history=pre.positional_tool_history,
             )
         except PreprocessError as exc:
             raise InvalidArgument(str(exc)) from exc
@@ -874,7 +829,7 @@ class SglangProcessor:
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Pool path: preprocess in worker, stream in main process."""
-        request_id = random_uuid()
+        request_id = request_id_from_context(context)
 
         # --- Phase 1: Preprocess (semaphore held) ---
         assert self._worker_semaphore is not None
@@ -989,6 +944,7 @@ class SglangProcessor:
                 stop_reason: Any | None,
                 stop_terminated: bool,
                 engine_data: Any | None,
+                aborted: bool = False,
             ) -> dict[str, Any]:
                 nonlocal pending_token_ids
                 nonlocal pending_log_probs
@@ -1005,6 +961,7 @@ class SglangProcessor:
                     "finish_reason": finish_reason,
                     "stop_reason": stop_reason,
                     "stop_terminated": stop_terminated,
+                    "aborted": aborted,
                 }
                 if pending_log_probs is not None:
                     mapped_response["log_probs"] = pending_log_probs
@@ -1038,7 +995,7 @@ class SglangProcessor:
                 envelope: dict[str, Any] = {"_dynamo_annotated": True}
                 if choice:
                     dynamo_out: dict[str, Any] = {
-                        "id": request_id,
+                        "id": f"chatcmpl-{request_id}",
                         "choices": [choice],
                         "created": created_ts,
                         "model": request["model"],
@@ -1164,6 +1121,10 @@ class SglangProcessor:
                     )
                     break
                 finish_reason = _map_finish_reason(raw_finish_reason)
+                aborted = isinstance(raw_finish_reason, str) and (
+                    raw_finish_reason == "cancelled"
+                    or raw_finish_reason.startswith("abort")
+                )
                 backend_finished = raw_finish_reason is not None
                 prompt_logprobs.update(engine_response)
                 if usage := engine_response.get("completion_usage"):
@@ -1188,7 +1149,7 @@ class SglangProcessor:
                         entries[:logprobs_count] for entries in top_logprobs
                     ]
 
-                if new_ids and pending_token_ids:
+                if new_ids and pending_token_ids and not aborted:
                     pending_logprob_shape = (
                         pending_log_probs is not None,
                         pending_top_logprobs is not None,
@@ -1243,6 +1204,7 @@ class SglangProcessor:
                         stop_reason=stop_reason,
                         stop_terminated=stop_terminated,
                         engine_data=engine_data,
+                        aborted=aborted,
                     )
                     if (
                         post.locally_finished
@@ -1253,7 +1215,7 @@ class SglangProcessor:
                         pending_terminal = envelope
                         continue
                     yield envelope
-                    if post.locally_finished:
+                    if post.locally_finished or aborted:
                         break
             else:
                 if pending_terminal is not None:
