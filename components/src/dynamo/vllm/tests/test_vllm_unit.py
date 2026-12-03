@@ -20,6 +20,7 @@ import torch
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
+from dynamo.common.decision import DecisionWorkerCapabilities
 from dynamo.llm.exceptions import HttpError, InvalidArgument
 from dynamo.vllm import decision_execution as decisions
 from dynamo.vllm import envs, errors
@@ -3064,21 +3065,25 @@ async def test_register_vllm_model_freezes_gc_before_register_model(model_regist
     registration.module.publish_vllm_decision_capability.assert_called_once()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "model_input", [dynamo_llm.ModelInput.Tokens, dynamo_llm.ModelInput.Text]
-)
-async def test_canonical_capability_registration_is_independent_of_model_input(
-    model_registration, model_input
-):
-    registration = model_registration
-    capabilities = {
+@pytest.fixture
+def decision_worker_capabilities() -> DecisionWorkerCapabilities:
+    return {
         "max_questions": 8,
         "max_candidates": 26,
         "question_types": ["Predicate", "Choice", "Score"],
         "measured_cache_reads": True,
         "prompt_format_version": 1,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_input", [dynamo_llm.ModelInput.Tokens, dynamo_llm.ModelInput.Text]
+)
+async def test_canonical_capability_registration_is_independent_of_model_input(
+    model_registration, model_input, decision_worker_capabilities
+):
+    registration = model_registration
     await registration.module.register_vllm_model(
         model_input,
         dynamo_llm.ModelType.Chat,
@@ -3087,12 +3092,12 @@ async def test_canonical_capability_registration_is_independent_of_model_input(
         Mock(),
         registration.vllm_config,
         worker_type=dynamo_llm.WorkerType.Aggregated,
-        worker_decision_capabilities=capabilities,
+        worker_decision_capabilities=decision_worker_capabilities,
     )
     args, kwargs = registration.registrations[0]
     assert args[0] == model_input
     kwargs["runtime_config"].set_engine_specific.assert_any_call(
-        registration.module.DECISION_WORKER_V1, json.dumps(capabilities)
+        registration.module.DECISION_WORKER_V1, json.dumps(decision_worker_capabilities)
     )
     registration.module.publish_vllm_decision_capability.assert_not_called()
 
@@ -3106,7 +3111,7 @@ async def test_canonical_capability_registration_is_independent_of_model_input(
     ],
 )
 async def test_canonical_capability_registration_requires_an_independent_worker(
-    model_registration, worker_type, needs
+    model_registration, worker_type, needs, decision_worker_capabilities
 ):
     registration = model_registration
     with pytest.raises(ValueError, match="aggregated worker without peers"):
@@ -3119,7 +3124,7 @@ async def test_canonical_capability_registration_requires_an_independent_worker(
             registration.vllm_config,
             worker_type=worker_type,
             needs=needs,
-            worker_decision_capabilities={},
+            worker_decision_capabilities=decision_worker_capabilities,
         )
     assert not registration.registrations
 
