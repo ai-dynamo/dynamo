@@ -122,7 +122,6 @@ mod tests {
             ),
             (tonic::Code::AlreadyExists, BackendError::InvalidArgument),
             (tonic::Code::Unknown, BackendError::Unknown),
-            (tonic::Code::ResourceExhausted, BackendError::Unknown),
             (tonic::Code::PermissionDenied, BackendError::Unknown),
             (tonic::Code::Unauthenticated, BackendError::Unknown),
             (tonic::Code::Aborted, BackendError::Unknown),

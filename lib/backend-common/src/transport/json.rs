@@ -11,8 +11,8 @@
 //! `what` names the payload in error messages; `peer` names the engine whose
 //! response failed to decode.
 //!
-//! The sidecars do not agree on a protobuf version -- vLLM generates against
-//! prost 0.14 while TensorRT-LLM and SGLang are on 0.13 -- and the two
+//! The engines do not agree on a protobuf version -- vLLM and SGLang generate
+//! against prost 0.14 while TensorRT-LLM and LPX are on 0.13 -- and the two
 //! `prost_types::Struct` types are unrelated. Rather than keep a copy of the
 //! codec per version, [`json_codec`] emits it once per `prost_types` path, the
 //! same shape `status::status_to_dynamo_v14` uses for the equivalent problem.

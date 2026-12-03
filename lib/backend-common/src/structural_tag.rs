@@ -78,5 +78,11 @@ mod tests {
                 "{value}"
             );
         }
+        // Boolean strings: `true` is `always`, `false` turns the tag off.
+        assert_eq!(
+            parse_structural_tag("true"),
+            Ok(StructuralTagFlag(Some(always_on())))
+        );
+        assert_eq!(parse_structural_tag("false"), Ok(StructuralTagFlag(None)));
     }
 }
