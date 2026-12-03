@@ -91,12 +91,12 @@ const testCases = [
     desc: 'artifact documentation alone avoids runtime builds'
   },
   {
-    file: 'lib/llm/tests/fixtures/openapi/requests.json',
+    file: 'lib/frontend/llm/tests/fixtures/openapi/requests.json',
     expect: { rust: true },
     desc: 'native request schema fixtures trigger Rust checks'
   },
   {
-    file: 'lib/llm/tests/fixtures/openapi/responses.json',
+    file: 'lib/frontend/llm/tests/fixtures/openapi/responses.json',
     expect: { rust: true },
     desc: 'native response schema fixtures trigger Rust checks'
   },
@@ -210,6 +210,11 @@ const testCases = [
     file: 'lib/backends/sglang/src/engine.rs',
     expect: { sidecar: true, rust: true, core: true, frontend: true },
     desc: 'the SGLang engine crate serves both the sidecar and the frontend'
+  },
+  {
+    file: 'lib/backends/common/src/transport/pool.rs',
+    expect: { sidecar: true, rust: true, core: true, frontend: true },
+    desc: 'the engine connection runs the sidecar suites as well as the frontend checks'
   },
   {
     file: 'lib/backends/vllm/src/engine.rs',
