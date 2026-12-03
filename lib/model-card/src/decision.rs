@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::model_card::ScoringBackend;
 
 /// Whole-request canonical execution, independent of the serving framework.
-pub const WORKER_CANONICAL_V1: &str = "worker_canonical_decision_v1";
+pub const DECISION_WORKER_V1: &str = "worker_canonical_decision_v1";
 
 /// Selects who owns decision prompt preparation and score interpretation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

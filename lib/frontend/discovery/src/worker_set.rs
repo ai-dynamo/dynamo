@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
 use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
-    decision::CanonicalDecisionStreamingEngine,
+    decision::DecisionWorkerStreamingEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
         audios::OpenAIAudiosStreamingEngine,
@@ -218,7 +218,7 @@ pub struct WorkerSet {
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
-    pub(crate) canonical_decision_engine: Option<CanonicalDecisionStreamingEngine>,
+    pub(crate) canonical_decision_engine: Option<DecisionWorkerStreamingEngine>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
@@ -564,7 +564,7 @@ impl WorkerSet {
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn set_canonical_decision_engine(&mut self, engine: CanonicalDecisionStreamingEngine) {
+    pub fn set_canonical_decision_engine(&mut self, engine: DecisionWorkerStreamingEngine) {
         self.canonical_decision_engine = Some(engine);
     }
 
@@ -773,7 +773,7 @@ mod tests {
         NvCreateVideoRequest, NvVideosResponse,
     };
     use dynamo_frontend_protocols::worker::decision::{
-        CanonicalDecisionWorkerRequest, CanonicalDecisionWorkerResponse,
+        DecisionWorkerRequest, DecisionWorkerResponse,
     };
     use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
@@ -867,10 +867,8 @@ mod tests {
         )
         .unwrap();
         let mut base = WorkerSet::new("ns1".to_string(), "abc123".to_string(), card);
-        base.canonical_decision_engine = Some(StubEngine::<
-            CanonicalDecisionWorkerRequest,
-            CanonicalDecisionWorkerResponse,
-        >::new());
+        base.canonical_decision_engine =
+            Some(StubEngine::<DecisionWorkerRequest, DecisionWorkerResponse>::new());
         base.set_input_policy(ChatInputPolicy::from_card(base.card()));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
         adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
@@ -1110,7 +1108,7 @@ mod tests {
         check!(
             canonical_decision_engine,
             has_canonical_decision_engine,
-            StubEngine::<CanonicalDecisionWorkerRequest, CanonicalDecisionWorkerResponse>::new(),
+            StubEngine::<DecisionWorkerRequest, DecisionWorkerResponse>::new(),
             "canonical decision"
         );
     }

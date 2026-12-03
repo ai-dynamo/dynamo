@@ -19,7 +19,7 @@ KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY = (
     "router_hint_source_control_endpoints"
 )
 
-WORKER_CANONICAL_V1 = "worker_canonical_decision_v1"
+DECISION_WORKER_V1 = "worker_canonical_decision_v1"
 
 
 class DisaggregationMode(Enum):

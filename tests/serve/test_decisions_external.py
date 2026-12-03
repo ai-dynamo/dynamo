@@ -73,15 +73,19 @@ def _sdk(module_name):
 def test_external_decision_wire_contract(external_decision_server, dialect):
     base_url, model, tokens_per_question, profile = external_decision_server
     route = "systemone" if dialect == "systemone" else "decisions"
+    payload = decision_payload(model, dialect, execution_profile=profile)
     response = requests.post(
         f"{base_url}/v1/{route}",
-        json=decision_payload(model, dialect, execution_profile=profile),
+        json=payload,
         timeout=60,
     )
     assert response.status_code == 200, response.text
     assert_request_headers(response)
     assert_decision_body(
-        response.json(), model, dialect, expected_output_tokens=3 * tokens_per_question
+        response.json(),
+        model,
+        dialect,
+        expected_output_tokens=len(payload["questions"]) * tokens_per_question,
     )
 
 
@@ -108,7 +112,7 @@ def test_external_openai_sdk_evaluation(external_decision_server):
             result.model_dump(),
             model,
             "oai",
-            expected_output_tokens=3 * tokens_per_question,
+            expected_output_tokens=len(payload["questions"]) * tokens_per_question,
         )
         assert result._request_id == response.headers["x-request-id"]
         typed = client.decisions.create(
@@ -194,7 +198,7 @@ def test_external_typesafe_sdk_evaluation(external_decision_server):
             result.raw_http_response.json(),
             model,
             "systemone",
-            expected_output_tokens=3 * tokens_per_question,
+            expected_output_tokens=len(questions) * tokens_per_question,
         )
         with pytest.raises(sdk.TypeSafeUnprocessableEntityError) as error:
             client.system_one(

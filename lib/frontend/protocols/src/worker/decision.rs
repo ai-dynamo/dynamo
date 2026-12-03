@@ -20,7 +20,7 @@ pub enum CanonicalDecisionProtocol {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CanonicalDecisionWorkerRequest {
+pub struct DecisionWorkerRequest {
     #[serde(rename = "type")]
     pub protocol: CanonicalDecisionProtocol,
     pub request: Arc<CanonicalRequest>,
@@ -28,7 +28,7 @@ pub struct CanonicalDecisionWorkerRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CanonicalDecisionWorkerResponse {
+pub struct DecisionWorkerResponse {
     #[serde(rename = "type")]
     pub protocol: CanonicalDecisionProtocol,
     pub outcomes: Vec<WorkerDecisionOutcome>,
@@ -38,7 +38,7 @@ pub struct CanonicalDecisionWorkerResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_model_card::decision::WORKER_CANONICAL_V1;
+    use dynamo_model_card::decision::DECISION_WORKER_V1;
     use serde_json::json;
 
     #[test]
@@ -51,35 +51,33 @@ mod tests {
             dynamo_decisions::Route::Decisions,
         )
         .unwrap();
-        let request = CanonicalDecisionWorkerRequest {
+        let request = DecisionWorkerRequest {
             protocol: CanonicalDecisionProtocol::V1,
             request: Arc::new(canonical),
             max_input_tokens: 100,
         };
         let request = serde_json::to_value(request).unwrap();
-        assert_eq!(request["type"], WORKER_CANONICAL_V1);
+        assert_eq!(request["type"], DECISION_WORKER_V1);
         assert_eq!(request["request"]["input"], "evidence");
         assert_eq!(request.as_object().unwrap().len(), 3);
-        let response = json!({"type":WORKER_CANONICAL_V1,"outcomes":[],"usage":{
+        let response = json!({"type":DECISION_WORKER_V1,"outcomes":[],"usage":{
             "input_tokens":1,"output_tokens":0,"cached_tokens":0,"reasoning_tokens":0
         }});
-        assert!(serde_json::from_value::<CanonicalDecisionWorkerRequest>(request.clone()).is_ok());
-        assert!(
-            serde_json::from_value::<CanonicalDecisionWorkerResponse>(response.clone()).is_ok()
-        );
+        assert!(serde_json::from_value::<DecisionWorkerRequest>(request.clone()).is_ok());
+        assert!(serde_json::from_value::<DecisionWorkerResponse>(response.clone()).is_ok());
         for protocol in [
             serde_json::Value::Null,
             json!("worker_canonical_decision_v2"),
         ] {
             let mut request = request.clone();
             request["type"] = protocol.clone();
-            assert!(serde_json::from_value::<CanonicalDecisionWorkerRequest>(request).is_err());
+            assert!(serde_json::from_value::<DecisionWorkerRequest>(request).is_err());
             let mut response = response.clone();
             response["type"] = protocol;
-            assert!(serde_json::from_value::<CanonicalDecisionWorkerResponse>(response).is_err());
+            assert!(serde_json::from_value::<DecisionWorkerResponse>(response).is_err());
         }
         let mut additive = response;
         additive["future_metadata"] = json!({});
-        assert!(serde_json::from_value::<CanonicalDecisionWorkerResponse>(additive).is_ok());
+        assert!(serde_json::from_value::<DecisionWorkerResponse>(additive).is_ok());
     }
 }

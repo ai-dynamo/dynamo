@@ -1421,8 +1421,8 @@ impl ModelDeploymentCard {
         crate::decision::DecisionExecution,
         dynamo_decisions::Capabilities,
     )> {
-        use crate::decision::{DecisionExecution, WORKER_CANONICAL_V1, WorkerDecisionCapabilities};
-        if let Some(value) = self.runtime_config.runtime_data.get(WORKER_CANONICAL_V1) {
+        use crate::decision::{DECISION_WORKER_V1, DecisionExecution, WorkerDecisionCapabilities};
+        if let Some(value) = self.runtime_config.runtime_data.get(DECISION_WORKER_V1) {
             // Presence is authoritative: malformed or ambiguous metadata cannot fall back to causal scoring.
             if self
                 .runtime_config
@@ -1635,11 +1635,11 @@ impl ModelDeploymentCard {
                     }
                 }
 
-                if let Some(value) = self.runtime_config.runtime_data.get(crate::decision::WORKER_CANONICAL_V1) {
+                if let Some(value) = self.runtime_config.runtime_data.get(crate::decision::DECISION_WORKER_V1) {
                     let normalized = crate::decision::WorkerDecisionCapabilities::parse(value)
                         .ok().and_then(|caps| serde_json::to_value(caps).ok())
                         .unwrap_or_else(|| value.clone());
-                    append_contract_checksum(&mut bytes_to_hash, crate::decision::WORKER_CANONICAL_V1, &normalized);
+                    append_contract_checksum(&mut bytes_to_hash, crate::decision::DECISION_WORKER_V1, &normalized);
                 }
 
                 // Opaque JSON cannot be dispatched to older workers that ignore it.
@@ -4778,7 +4778,7 @@ mod worker_type_tests {
     }
     #[test]
     fn canonical_worker_profiles_normalize_descriptors_and_isolate_capabilities() {
-        use crate::decision::{DecisionExecution, WORKER_CANONICAL_V1};
+        use crate::decision::{DECISION_WORKER_V1, DecisionExecution};
         fn card(value: serde_json::Value) -> ModelDeploymentCard {
             let mut card = ModelDeploymentCard::with_name_only("generic-model");
             card.model_input = ModelInput::Tokens;
@@ -4787,7 +4787,7 @@ mod worker_type_tests {
             card.runtime_config.data_parallel_size = 4;
             card.runtime_config
                 .runtime_data
-                .insert(WORKER_CANONICAL_V1.into(), value);
+                .insert(DECISION_WORKER_V1.into(), value);
             card
         }
         let descriptor = serde_json::json!({"max_questions":8,"max_candidates":64,

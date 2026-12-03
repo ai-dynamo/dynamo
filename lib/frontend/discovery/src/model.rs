@@ -27,7 +27,7 @@ use dynamo_preprocessor::OpenAIPreprocessor;
 
 use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
-    decision::CanonicalDecisionStreamingEngine,
+    decision::DecisionWorkerStreamingEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
         audios::OpenAIAudiosStreamingEngine,
@@ -114,7 +114,7 @@ pub enum DecisionEngine {
         engine: GenerateStreamingEngine,
         preprocessor: Arc<OpenAIPreprocessor>,
     },
-    WorkerCanonicalV1(CanonicalDecisionStreamingEngine),
+    WorkerCanonicalV1(DecisionWorkerStreamingEngine),
 }
 
 /// Decision engine and model assets selected from one WorkerSet snapshot.
@@ -1206,7 +1206,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use dynamo_frontend_protocols::worker::decision::{
-        CanonicalDecisionWorkerRequest, CanonicalDecisionWorkerResponse,
+        DecisionWorkerRequest, DecisionWorkerResponse,
     };
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_frontend_protocols::{Annotated, worker::llm_backend::LLMEngineOutput};
@@ -1304,15 +1304,15 @@ mod tests {
     #[async_trait]
     impl
         AsyncEngine<
-            SingleIn<CanonicalDecisionWorkerRequest>,
-            ManyOut<Annotated<CanonicalDecisionWorkerResponse>>,
+            SingleIn<DecisionWorkerRequest>,
+            ManyOut<Annotated<DecisionWorkerResponse>>,
             Error,
         > for StubGenerateEngine
     {
         async fn generate(
             &self,
-            _request: SingleIn<CanonicalDecisionWorkerRequest>,
-        ) -> Result<ManyOut<Annotated<CanonicalDecisionWorkerResponse>>, Error> {
+            _request: SingleIn<DecisionWorkerRequest>,
+        ) -> Result<ManyOut<Annotated<DecisionWorkerResponse>>, Error> {
             unimplemented!("stub for canonical engine selection tests only")
         }
     }
@@ -1808,13 +1808,13 @@ mod tests {
 
     #[test]
     fn canonical_decision_selection_uses_its_own_engine_without_a_tokenizer() {
-        use dynamo_model_card::decision::WORKER_CANONICAL_V1;
+        use dynamo_model_card::decision::DECISION_WORKER_V1;
         let model = Model::new("decision-model".to_string());
         let mut card = ModelDeploymentCard::with_name_only("decision-model");
         card.model_input = dynamo_model_card::model_type::ModelInput::Tokens;
         card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
         card.runtime_config.runtime_data.insert(
-            WORKER_CANONICAL_V1.into(),
+            DECISION_WORKER_V1.into(),
             serde_json::json!({
                 "max_questions":8,"max_candidates":64,"question_types":["Predicate"],
                 "measured_cache_reads":false,"prompt_format_version":1

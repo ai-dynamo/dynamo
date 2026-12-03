@@ -3092,7 +3092,7 @@ async def test_canonical_capability_registration_is_independent_of_model_input(
     args, kwargs = registration.registrations[0]
     assert args[0] == model_input
     kwargs["runtime_config"].set_engine_specific.assert_any_call(
-        registration.module.WORKER_CANONICAL_V1, json.dumps(capabilities)
+        registration.module.DECISION_WORKER_V1, json.dumps(capabilities)
     )
     registration.module.publish_vllm_decision_capability.assert_not_called()
 

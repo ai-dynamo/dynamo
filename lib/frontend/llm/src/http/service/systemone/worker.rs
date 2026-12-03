@@ -4,14 +4,14 @@
 use super::*;
 use dynamo_discovery::DecisionEngine;
 use dynamo_frontend_protocols::worker::decision::{
-    CanonicalDecisionProtocol, CanonicalDecisionWorkerRequest,
+    CanonicalDecisionProtocol, DecisionWorkerRequest,
 };
 
 pub(super) fn prepare(
     request: Arc<CanonicalRequest>,
     max_input_tokens: usize,
-) -> CanonicalDecisionWorkerRequest {
-    CanonicalDecisionWorkerRequest {
+) -> DecisionWorkerRequest {
+    DecisionWorkerRequest {
         protocol: CanonicalDecisionProtocol::V1,
         request,
         max_input_tokens,
@@ -20,7 +20,7 @@ pub(super) fn prepare(
 
 pub(super) async fn execute(
     selection: &SystemOneExecutionSelection,
-    worker_request: CanonicalDecisionWorkerRequest,
+    worker_request: DecisionWorkerRequest,
     request_id: &str,
     parent: Arc<dyn AsyncEngineContext>,
 ) -> Result<(Vec<QuestionOutcome>, Usage), DispatchError> {
@@ -119,9 +119,9 @@ mod tests {
     };
     use dynamo_decisions::Distribution;
     use dynamo_frontend_protocols::worker::decision::{
-        CanonicalDecisionWorkerResponse, WorkerDecisionOutcome,
+        DecisionWorkerResponse, WorkerDecisionOutcome,
     };
-    use dynamo_model_card::decision::{DecisionExecution, WORKER_CANONICAL_V1};
+    use dynamo_model_card::decision::{DECISION_WORKER_V1, DecisionExecution};
     use dynamo_runtime::{
         engine::AsyncEngine,
         pipeline::{Error, ResponseStream, SingleIn},
@@ -164,15 +164,15 @@ mod tests {
     #[async_trait]
     impl
         AsyncEngine<
-            SingleIn<CanonicalDecisionWorkerRequest>,
-            ManyOut<Annotated<CanonicalDecisionWorkerResponse>>,
+            SingleIn<DecisionWorkerRequest>,
+            ManyOut<Annotated<DecisionWorkerResponse>>,
             Error,
         > for CanonicalWorker
     {
         async fn generate(
             &self,
-            request: SingleIn<CanonicalDecisionWorkerRequest>,
-        ) -> Result<ManyOut<Annotated<CanonicalDecisionWorkerResponse>>, Error> {
+            request: SingleIn<DecisionWorkerRequest>,
+        ) -> Result<ManyOut<Annotated<DecisionWorkerResponse>>, Error> {
             assert!(request.max_input_tokens > 0);
             if let Some(parent) = &self.parent {
                 let child = Context::new(()).context();
@@ -212,7 +212,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let output = CanonicalDecisionWorkerResponse {
+            let output = DecisionWorkerResponse {
                 protocol: CanonicalDecisionProtocol::V1,
                 outcomes,
                 usage: Usage {
@@ -292,7 +292,7 @@ mod tests {
         card.runtime_config.data_parallel_size = 4;
         card.runtime_config
             .runtime_data
-            .insert(WORKER_CANONICAL_V1.into(), capabilities);
+            .insert(DECISION_WORKER_V1.into(), capabilities);
         assert!(matches!(
             card.decision_profile(),
             Some((DecisionExecution::WorkerCanonicalV1, _))

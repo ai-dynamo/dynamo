@@ -40,7 +40,7 @@ use dynamo_frontend_protocols::{
         videos::{NvCreateVideoRequest, NvVideosResponse},
     },
     tensor::{NvCreateTensorRequest, NvCreateTensorResponse},
-    worker::decision::{CanonicalDecisionWorkerRequest, CanonicalDecisionWorkerResponse},
+    worker::decision::{DecisionWorkerRequest, DecisionWorkerResponse},
     worker::llm_backend::EmbeddingsEngineOutput,
 };
 use dynamo_metrics::request::Metrics;
@@ -584,7 +584,7 @@ impl ModelWatcher {
             && card
                 .runtime_config
                 .runtime_data
-                .contains_key(dynamo_model_card::decision::WORKER_CANONICAL_V1)
+                .contains_key(dynamo_model_card::decision::DECISION_WORKER_V1)
             && card.decision_profile().is_none()
         {
             anyhow::bail!("invalid or unsupported canonical decision worker capability");
@@ -606,8 +606,8 @@ impl ModelWatcher {
             };
             worker_set.canonical_decision_engine = Some(Arc::new(
                 PushRouter::<
-                    CanonicalDecisionWorkerRequest,
-                    Annotated<CanonicalDecisionWorkerResponse>,
+                    DecisionWorkerRequest,
+                    Annotated<DecisionWorkerResponse>,
                 >::from_client_with_options(
                     client.clone(),
                     mode,
@@ -1781,13 +1781,13 @@ mod tests {
     use super::*;
     use crate::Model;
     use dynamo_frontend_protocols::worker::decision::{
-        CanonicalDecisionProtocol, CanonicalDecisionWorkerRequest, CanonicalDecisionWorkerResponse,
+        CanonicalDecisionProtocol, DecisionWorkerRequest, DecisionWorkerResponse,
     };
     use dynamo_frontend_protocols::worker::{
         llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
     };
     use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
-    use dynamo_model_card::decision::WORKER_CANONICAL_V1;
+    use dynamo_model_card::decision::DECISION_WORKER_V1;
     use dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_router_host::session_affinity::SessionAffinityMode;
@@ -1987,7 +1987,7 @@ mod tests {
         }
     }
 
-    fn canonical_worker_request(model: &str, input: &str) -> CanonicalDecisionWorkerRequest {
+    fn canonical_worker_request(model: &str, input: &str) -> DecisionWorkerRequest {
         let request = dynamo_decisions::parse_request(
             &serde_json::to_vec(&serde_json::json!({
                 "model": model, "input": input,
@@ -1997,7 +1997,7 @@ mod tests {
             dynamo_decisions::Route::Decisions,
         )
         .unwrap();
-        CanonicalDecisionWorkerRequest {
+        DecisionWorkerRequest {
             protocol: CanonicalDecisionProtocol::V1,
             request: Arc::new(request),
             max_input_tokens: 1024,
@@ -2029,18 +2029,18 @@ mod tests {
         #[async_trait]
         impl
             AsyncEngine<
-                SingleIn<CanonicalDecisionWorkerRequest>,
-                ManyOut<Annotated<CanonicalDecisionWorkerResponse>>,
+                SingleIn<DecisionWorkerRequest>,
+                ManyOut<Annotated<DecisionWorkerResponse>>,
                 Error,
             > for CanonicalWorker
         {
             async fn generate(
                 &self,
-                request: SingleIn<CanonicalDecisionWorkerRequest>,
-            ) -> Result<ManyOut<Annotated<CanonicalDecisionWorkerResponse>>, Error> {
+                request: SingleIn<DecisionWorkerRequest>,
+            ) -> Result<ManyOut<Annotated<DecisionWorkerResponse>>, Error> {
                 assert_eq!(request.request.input, "unrendered");
                 assert_eq!(request.max_input_tokens, 1024);
-                let output = CanonicalDecisionWorkerResponse {
+                let output = DecisionWorkerResponse {
                     protocol: CanonicalDecisionProtocol::V1,
                     outcomes: Vec::new(),
                     usage: Default::default(),
@@ -2064,7 +2064,7 @@ mod tests {
         card.model_input = ModelInput::Text;
         card.worker_type = Some(WorkerType::Aggregated);
         card.runtime_config.runtime_data.insert(
-            WORKER_CANONICAL_V1.into(),
+            DECISION_WORKER_V1.into(),
             serde_json::json!({
                 "max_questions":8,"max_candidates":64,"question_types":["Predicate"],
                 "measured_cache_reads":false,"prompt_format_version":1
@@ -2218,10 +2218,10 @@ mod tests {
                 &self,
                 request: SingleIn<serde_json::Value>,
             ) -> Result<ManyOut<Annotated<serde_json::Value>>, Error> {
-                let output = if request["type"] == WORKER_CANONICAL_V1 {
+                let output = if request["type"] == DECISION_WORKER_V1 {
                     assert_eq!(request["max_input_tokens"], 1024);
                     let mut output = serde_json::json!({
-                        "type": WORKER_CANONICAL_V1,
+                        "type": DECISION_WORKER_V1,
                         "outcomes": [],
                         "usage": {"input_tokens": 0, "output_tokens": 0,
                             "cached_tokens": null, "reasoning_tokens": 0}
@@ -2305,7 +2305,7 @@ mod tests {
             let mut card = fixture.spec.representative.card.clone();
             card.model_type = surface;
             card.runtime_config.runtime_data.insert(
-                WORKER_CANONICAL_V1.into(),
+                DECISION_WORKER_V1.into(),
                 serde_json::json!({
                     "max_questions":8,"max_candidates":64,"question_types":["Predicate"],
                     "measured_cache_reads":false,"prompt_format_version":1

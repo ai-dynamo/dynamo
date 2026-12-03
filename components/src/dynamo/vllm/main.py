@@ -29,7 +29,7 @@ from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 
 from dynamo.common.config_dump import dump_config
 from dynamo.common.configuration.groups.router_args import build_router_config
-from dynamo.common.constants import WORKER_CANONICAL_V1
+from dynamo.common.constants import DECISION_WORKER_V1
 from dynamo.common.model_fetch import fetch_model, needs_local_model_path
 from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.snapshot.restore_context import (
@@ -997,7 +997,7 @@ async def register_vllm_model(
                 "canonical decisions require an aggregated worker without peers"
             )
         runtime_config.set_engine_specific(
-            WORKER_CANONICAL_V1, json.dumps(worker_decision_capabilities)
+            DECISION_WORKER_V1, json.dumps(worker_decision_capabilities)
         )
     else:
         publish_vllm_decision_capability(

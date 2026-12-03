@@ -36,7 +36,7 @@ use dynamo_frontend_protocols::{
         parse_candidate_scores,
     },
     worker::{
-        FinishReason, decision::CanonicalDecisionWorkerRequest, llm_backend::LLMEngineOutput,
+        FinishReason, decision::DecisionWorkerRequest, llm_backend::LLMEngineOutput,
         preprocessor::PreprocessedRequest,
     },
 };
@@ -81,7 +81,7 @@ fn metric_endpoint(dialect: Dialect) -> Endpoint {
 
 enum PreparedDecision {
     DynamoFrontend(Vec<PreparedBranch>),
-    WorkerCanonicalV1(CanonicalDecisionWorkerRequest),
+    WorkerCanonicalV1(DecisionWorkerRequest),
 }
 
 struct PreparedBranch {
