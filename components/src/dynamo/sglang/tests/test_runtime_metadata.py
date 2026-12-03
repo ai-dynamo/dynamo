@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from dynamo.common.token_budget import TOKEN_BUDGET_RUNTIME_KEY, TokenBudget
+from dynamo.sglang import mooncake
 from dynamo.sglang.capacity import (
     get_hicache_native_offloading_capacity,
     get_spec_decode_runtime_data,
@@ -574,7 +575,7 @@ def test_mooncake_key_prefix_reads_at_file_extra_config(
 
     config_path = tmp_path / filename
     config_path.write_bytes(content.encode("utf-8"))
-    monkeypatch.setattr(register, "open", open_with_ascii_default, raising=False)
+    monkeypatch.setattr(mooncake, "open", open_with_ascii_default, raising=False)
     monkeypatch.setattr(register, "sglang_uses_mla_backend", lambda _: False)
     server_args = SimpleNamespace(
         hicache_storage_backend="mooncake",
@@ -713,3 +714,43 @@ def test_mooncake_runtime_data_describes_the_direct_linker(register):
 
     neither = SimpleNamespace(hicache_storage_backend=None)
     assert register._get_mooncake_runtime_data(neither) is None
+
+
+@pytest.mark.parametrize("linker", [False, True])
+def test_mooncake_cache_tag_follows_scorer_owner(tmp_path, linker):
+    options = {"tenant_id": "research", "prefetch_threshold": 8}
+    path = tmp_path / "mooncake.json"
+    path.write_text(json.dumps(options))
+    for owner in ("zone-a", "zone-b"):
+        args = SimpleNamespace(
+            activation_monitor_sidecar_probes=["probe"],
+            hicache_storage_backend=None if linker else "mooncake",
+            hicache_storage_backend_extra_config=None if linker else f"@{path}",
+            enable_unified_cache_external_linker=linker,
+            unified_cache_external_linker_backend="mooncake",
+            unified_cache_external_linker_config=options if linker else None,
+        )
+        mooncake.apply_monitor_cache_owner(args, owner)
+        actual = (
+            args.unified_cache_external_linker_config
+            if linker
+            else json.loads(args.hicache_storage_backend_extra_config)
+        )
+        assert actual == {**options, "extra_backend_tag": owner}
+    assert json.loads(path.read_text()) == options
+
+
+def test_mooncake_explicit_cache_tag_requires_matching_score_owner():
+    original = '{"extra_backend_tag":"existing"}'
+    args = SimpleNamespace(
+        activation_monitor_sidecar_probes=["probe"],
+        hicache_storage_backend="mooncake",
+        hicache_storage_backend_extra_config=original,
+    )
+    mooncake.apply_monitor_cache_owner(args, None)
+    assert args.hicache_storage_backend_extra_config == original
+    with pytest.raises(ValueError, match="extra_backend_tag"):
+        mooncake.apply_monitor_cache_owner(args, "zone-b")
+    args.hicache_storage_backend = "file"
+    mooncake.apply_monitor_cache_owner(args, "zone-b")
+    assert args.hicache_storage_backend_extra_config == original

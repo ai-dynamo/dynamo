@@ -46,6 +46,7 @@ from dynamo.sglang.backend_args import DynamoSGLangArgGroup, DynamoSGLangConfig
 from dynamo.sglang.capacity import sglang_dp_layout
 from dynamo.sglang.elastic_ep_preflight import check_elastic_ep_backend
 from dynamo.sglang.gateway import effective_gateway_workers
+from dynamo.sglang.mooncake import apply_monitor_cache_owner
 
 configure_dynamo_logging()
 PREFILL_DECODE_DISAGGREGATION_MODE = "pd"
@@ -927,6 +928,7 @@ async def parse_args(args: list[str]) -> Config:
         parsed_args.kv_events_config = kv_events_config_with_dynamo_format(
             parsed_args.kv_events_config
         )
+        apply_monitor_cache_owner(parsed_args, os.getenv("DYN_MONITOR_SCORES_OWNER"))
         server_args = ServerArgs.from_cli_args(parsed_args)
         _default_cuda_coredump_wait(server_args)
 
