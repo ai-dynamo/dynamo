@@ -508,22 +508,31 @@ mod tests {
         assert_eq!(restored.overlap_scores.scores.get(&worker), Some(&1));
     }
 
+    /// The registry is read at emission, like the checkpoints. A worker
+    /// that registers during the walk is settled as hybrid: with no
+    /// checkpoint it earns nothing, where the dense worker it was when the
+    /// walk began would have kept its block.
     #[test]
-    fn late_worker_registration_keeps_initial_unknown_classification() {
+    fn a_worker_registered_during_the_walk_is_settled_as_hybrid() {
         let table = KvCacheGroupResidency::new();
         let known = WorkerWithDpRank::new(1, 0);
-        let unknown = WorkerWithDpRank::new(2, 0);
+        let late = WorkerWithDpRank::new(2, 0);
         table.declare_layout(ResidencyOwner::worker(known));
         store_device_checkpoint(&table, known, 1);
-        let mut raw = raw_device([(known, 1), (unknown, 1)].into_iter());
+        let mut raw = raw_device([(known, 1), (late, 1)].into_iter());
         let mut observer = ForwardDeviceEvaluator::new(&table, None);
         begin_forward(&mut observer, &raw, 1);
         observer.observe_block(1, ExternalSequenceBlockHash(1));
-        table.declare_layout(ResidencyOwner::worker(unknown));
-        store_device_checkpoint(&table, unknown, 1);
+        table.declare_layout(ResidencyOwner::worker(late));
         observer.finish(&mut raw);
         assert_eq!(raw.overlap_scores.scores.get(&known), Some(&1));
-        assert_eq!(raw.overlap_scores.scores.get(&unknown), Some(&1));
+        assert!(!raw.overlap_scores.scores.contains_key(&late));
+
+        // With a checkpoint at the block it is credited like any hybrid worker.
+        store_device_checkpoint(&table, late, 1);
+        let raw = raw_device([(known, 1), (late, 1)].into_iter());
+        let settled = forward_details(&table, &raw, None, 1);
+        assert_eq!(settled.overlap_scores.scores.get(&late), Some(&1));
     }
 
     #[test]

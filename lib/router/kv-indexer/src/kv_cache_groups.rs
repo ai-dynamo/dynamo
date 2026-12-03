@@ -259,8 +259,11 @@ impl DeviceFilterSlot {
         crowded: &CrowdedSlots,
     ) -> Option<usize> {
         // A set that was already nonempty keeps this slot from being cleared
-        // while its shard guard is held, so a bit seen here stays.
-        if !first && self.workers.load(Ordering::Relaxed) & bit != 0 {
+        // while its shard guard is held, so a bit seen here stays. Another
+        // hash, under another shard guard, may have set it: `Acquire` pairs
+        // with that `Release`, so that whoever is ordered after this publish
+        // is ordered after the bit as well.
+        if !first && self.workers.load(Ordering::Acquire) & bit != 0 {
             return None;
         }
         let mut records = self.records.lock();
@@ -868,11 +871,20 @@ impl CheckpointDirectory {
     /// rebuild, where it holds no gate and no shard guard: before the walk
     /// and after it. A test publishes there.
     fn grow_filter_with(&self, mut paused: impl FnMut()) {
+        // Given back also when a run unwinds. A claim that stayed taken
+        // would refuse every later publish, and the table would keep its
+        // size for the life of the process.
+        struct Growing<'a>(&'a AtomicBool);
+        impl Drop for Growing<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _growing = Growing(&self.filter_gate.growing);
         if let Some(filter) = self.filter.get() {
             let _turn = self.filter_gate.turn.lock();
             while self.rebuild_filter(filter, &mut paused) {}
         }
-        self.filter_gate.growing.store(false, Ordering::Release);
     }
 
     /// One run of [`Self::grow_filter`]. Returns whether it replaced the
@@ -2952,16 +2964,20 @@ mod tests {
         }
     }
 
-    /// A rebuild that unwinds takes its table back from the publishers, and
-    /// the next rebuild runs.
+    /// A rebuild that unwinds takes its table back from the publishers and
+    /// gives up its claim, so a publisher can ask for the next rebuild.
     #[test]
     fn a_device_filter_rebuild_that_unwinds_leaves_the_live_table_in_place() {
         let directory = directory_with_filter(64);
         let count = AtomicUsize::new(0);
         let owner = ResidencyOwner::worker(WorkerWithDpRank::new(0, 0));
-        for hash in 0..256 {
-            let _ = directory.publish_counted(owner, vec![(hash, 1)], &count, 1);
-        }
+        // The publish that crowds the table claims the rebuild, as the one
+        // that starts the rebuild thread does.
+        let claimed = (0..256)
+            .filter(|&hash| directory.publish_counted(owner, vec![(hash, 1)], &count, 1))
+            .count();
+        assert_eq!(claimed, 1);
+        assert!(!directory.claim_filter_growth(), "the claim is taken");
 
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             directory.grow_filter_with(|| panic!("the walk failed"));
@@ -2969,6 +2985,9 @@ mod tests {
         assert!(unwound.is_err());
         assert!(directory.filter_gate.rebuild.read().is_none());
         assert_eq!(filter_slots(&directory), 64);
+        // The table is still crowded, and the next publisher to ask gets
+        // the claim.
+        assert!(directory.claim_filter_growth());
 
         // A publisher goes on with the live table alone.
         let _ = directory.publish_counted(owner, vec![(0, 0)], &count, 1);

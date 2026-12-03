@@ -487,6 +487,20 @@ impl Indexer {
         }
     }
 
+    /// Forget the layout of a worker rank that left discovery. A remote
+    /// primary's table hears of a worker only through declarations, so no
+    /// removal reaches it another way, and the rank would stay hybrid for the
+    /// life of the router. A local indexer keeps the rank listed: a reset of
+    /// the rank clears its checkpoints, and a removal unlists it.
+    pub fn retire_recurrent_layout(&self, worker: WorkerWithDpRank) {
+        if let Self::Remote {
+            recurrent_layouts, ..
+        } = self
+        {
+            recurrent_layouts.remove_worker_rank(worker);
+        }
+    }
+
     /// Queue the event's part in recurrent checkpoint presence on the
     /// checkpoint lanes: nothing of it is applied on the calling task.
     ///
@@ -2047,13 +2061,53 @@ mod tests {
             .await
             .unwrap();
         assert!(!direct.scores.contains_key(&predicted));
+
+        // A rank that left discovery stops being hybrid, so its prediction
+        // counts again; no other removal reaches a remote primary's table.
+        let layouts = match &indexer {
+            Indexer::Remote {
+                recurrent_layouts, ..
+            } => recurrent_layouts.clone(),
+            _ => unreachable!("the indexer under test is remote"),
+        };
+        indexer.retire_recurrent_layout(WorkerWithDpRank::new(predicted.worker_id, 1));
+        assert!(
+            layouts.is_active(),
+            "another rank's retirement is no change"
+        );
+        indexer.retire_recurrent_layout(predicted);
+        assert!(!layouts.is_active());
+        let departed = indexer
+            .find_matches(vec![
+                LocalBlockHash(11),
+                LocalBlockHash(12),
+                LocalBlockHash(13),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(departed.scores.get(&predicted).copied(), Some(1));
+
+        indexer.declare_recurrent_layout(predicted);
+        assert!(layouts.is_active());
         indexer.remove_worker(predicted.worker_id).await;
-        if let Indexer::Remote {
-            recurrent_layouts, ..
-        } = &indexer
-        {
-            assert!(!recurrent_layouts.is_active());
-        }
+        assert!(!layouts.is_active());
+    }
+
+    /// A local indexer keeps a departed rank's layout: its checkpoint table
+    /// is cleared by the rank's reset and unlisted by its removal.
+    #[tokio::test]
+    async fn retiring_a_recurrent_layout_leaves_a_local_indexer_s_table_alone() {
+        let indexer = create_indexer(4, 1);
+        let worker = WorkerWithDpRank::new(7, 0);
+        indexer.declare_recurrent_layout(worker);
+        flush(&indexer).await;
+        let Indexer::Single { lower_tier, .. } = &indexer else {
+            unreachable!("one event thread builds a single indexer");
+        };
+        assert!(lower_tier.group_residency().is_hybrid(worker));
+        indexer.retire_recurrent_layout(worker);
+        flush(&indexer).await;
+        assert!(lower_tier.group_residency().is_hybrid(worker));
     }
 
     #[test]
