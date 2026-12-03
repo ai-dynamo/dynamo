@@ -276,6 +276,7 @@ Health of the frontend's Tokio async runtime and of its request path to workers.
 |---|---|---|---|---|
 | `dynamo_frontend_event_loop_delay_seconds` | histogram | — | Delay of a 10 ms timer on the async runtime. Higher values mean the runtime is overloaded. | |
 | `dynamo_frontend_event_loop_stall_total` | counter | — | Timer delays longer than 5 ms. Use `dynamo_frontend_event_loop_delay_seconds`. The old value is `dynamo_frontend_event_loop_delay_seconds_count - ignoring(le) dynamo_frontend_event_loop_delay_seconds_bucket{le="0.005"}`. | Deprecated |
+| `dynamo_frontend_console_log_dropped_lines_total` | counter | — | Console log lines dropped because stderr was not read fast enough. The frontend writes console logs through a bounded queue, so a slow log reader drops lines instead of blocking requests. See `DYN_LOGGING_CONSOLE_QUEUE_LINES`. | Experimental |
 | `dynamo_tokio_alive_tasks` | gauge | — | Live async tasks. | |
 | `dynamo_tokio_global_queue_depth` | gauge | — | Tasks in the runtime's global queue. | |
 | `dynamo_tokio_blocking_threads` | gauge | — | Threads in the blocking pool. | |

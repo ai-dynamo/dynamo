@@ -45,6 +45,9 @@ pub mod logging {
     /// Enable span event logging (create/close events)
     pub const DYN_LOGGING_SPAN_EVENTS: &str = "DYN_LOGGING_SPAN_EVENTS";
 
+    /// Console log lines queued for the stderr writer thread; 0 writes synchronously
+    pub const DYN_LOGGING_CONSOLE_QUEUE_LINES: &str = "DYN_LOGGING_CONSOLE_QUEUE_LINES";
+
     /// OTLP (OpenTelemetry Protocol) tracing and logging configuration
     pub mod otlp {
         /// Enable OTLP export for traces and logs (set to "1" to enable). Fallback for
@@ -1132,6 +1135,7 @@ mod tests {
             logging::DYN_SDK_DISABLE_ANSI_LOGGING,
             logging::DYN_LOG_USE_LOCAL_TZ,
             logging::DYN_LOGGING_SPAN_EVENTS,
+            logging::DYN_LOGGING_CONSOLE_QUEUE_LINES,
             logging::otlp::OTEL_EXPORT_ENABLED,
             logging::otlp::OTEL_TRACES_EXPORTER,
             logging::otlp::OTEL_LOGS_EXPORTER,

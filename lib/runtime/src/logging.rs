@@ -72,6 +72,7 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::Registry;
 use tracing_subscriber::field::Visit;
 use tracing_subscriber::fmt::format::FmtSpan;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::layer::Filter;
 use tracing_subscriber::registry::SpanData;
@@ -104,6 +105,12 @@ use crate::otlp::{
     resolve_otlp_endpoint, resolve_signal_otlp_protocol,
 };
 use crate::telemetry::{LIFECYCLE_TARGET, lifecycle_tracing_enabled};
+
+mod console_writer;
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub use console_writer::NonBlockingWriter;
+pub use console_writer::console_dropped_lines;
 
 /// Default log level
 const DEFAULT_FILTER_LEVEL: &str = "info";
@@ -1550,12 +1557,58 @@ fn console_layer<S>(
 where
     S: Subscriber + for<'a> LookupSpan<'a> + 'static,
 {
+    let ansi = format == ConsoleLogFormat::Readable && !disable_ansi_logging();
+    let queue_lines = console_writer::console_queue_lines();
+    let writer = if queue_lines == 0 {
+        BoxMakeWriter::new(std::io::stderr)
+    } else {
+        BoxMakeWriter::new(
+            console_writer::console(queue_lines, move |dropped_lines| {
+                console_drop_notice(format, ansi, dropped_lines)
+            })
+            .clone(),
+        )
+    };
     fmt::layer()
-        .with_ansi(format == ConsoleLogFormat::Readable && !disable_ansi_logging())
+        .with_ansi(ansi)
         .with_span_events(span_events)
         .event_format(ConsoleEventFormatter::new(format))
-        .with_writer(std::io::stderr)
+        .with_writer(writer)
         .with_filter(filter_layer)
+}
+
+/// Formats the console writer's drop notice with the console's event format.
+/// The writer thread writes it straight to stderr: sent through the full queue,
+/// it would be dropped too.
+fn console_drop_notice(format: ConsoleLogFormat, ansi: bool, dropped_lines: u64) -> Vec<u8> {
+    #[derive(Clone, Default)]
+    struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buffer = Buffer::default();
+    let sink = buffer.clone();
+    let subscriber = tracing_subscriber::registry().with(
+        fmt::layer()
+            .with_ansi(ansi)
+            .event_format(ConsoleEventFormatter::new(format))
+            .with_writer(move || sink.clone()),
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::warn!(
+            dropped_lines,
+            "Dropped console log lines because stderr was not being read fast enough"
+        );
+    });
+    std::mem::take(&mut *buffer.0.lock().unwrap())
 }
 
 type ReadableEventFormatter = tracing_subscriber::fmt::format::Format<
@@ -2791,6 +2844,26 @@ pub mod tests {
         );
     }
 
+    #[test]
+    fn console_drop_notice_uses_the_console_format() {
+        let jsonl = console_drop_notice(ConsoleLogFormat::Jsonl, false, 7);
+        let line = String::from_utf8(jsonl).unwrap();
+        assert_eq!(line.lines().count(), 1, "{line}");
+        let event: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(event["level"], "WARN", "{line}");
+        assert!(line.contains("Dropped console log lines"), "{line}");
+        assert!(line.contains('7'), "{line}");
+
+        let readable = console_drop_notice(ConsoleLogFormat::Readable, false, 7);
+        let line = String::from_utf8(readable).unwrap();
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains("dropped_lines=7"), "{line}");
+        assert!(
+            serde_json::from_str::<Value>(line.trim()).is_err(),
+            "{line}"
+        );
+    }
+
     #[tokio::test]
     async fn test_json_log_capture() -> Result<()> {
         #[allow(clippy::redundant_closure_call)]
@@ -2802,6 +2875,7 @@ pub mod tests {
                 let guard = StderrOverride::from_file(file_name)?;
                 init();
                 parent().await;
+                console_writer::flush_console(Duration::from_secs(5));
                 drop(guard);
 
                 let lines = load_log(file_name)?;
@@ -3379,6 +3453,7 @@ pub mod tests {
         let guard = StderrOverride::from_file(file_name)?;
         init();
         tracing::info!("readable console with otel marker");
+        console_writer::flush_console(Duration::from_secs(5));
         drop(guard);
 
         let content = std::fs::read_to_string(file_name)?;
@@ -3454,6 +3529,7 @@ pub mod tests {
         let guard = StderrOverride::from_file(file_name)?;
         init();
         tracing::info!("tokio console jsonl marker");
+        console_writer::flush_console(Duration::from_secs(5));
         drop(guard);
 
         let content = std::fs::read_to_string(file_name)?;
@@ -3533,6 +3609,7 @@ pub mod tests {
         );
 
         tracing::info!("readable console with legacy trace marker");
+        console_writer::flush_console(Duration::from_secs(5));
         drop(guard);
 
         let content = std::fs::read_to_string(file_name)?;
@@ -3628,6 +3705,8 @@ pub mod tests {
 
         // Run span from different target (should be filtered out)
         other_target_info_span().await;
+
+        console_writer::flush_console(Duration::from_secs(5));
 
         drop(guard);
 
