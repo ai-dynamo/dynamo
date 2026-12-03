@@ -238,7 +238,6 @@ areas:
   - lib/sidecar/common/
   - lib/sidecar/testkit/
   - lib/bindings/
-  - lib/bindings/c/
   - lib/bindings/python/
   - lib/error/
   - lib/frontend/llm/

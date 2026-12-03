@@ -76,7 +76,6 @@ members = [
     "lib/sidecar/trtllm",
     "lib/sidecar/lpx",
     "lib/mocker/servers/trtllm",
-    "lib/bindings/c",
     "lib/bindings/python/codegen",
     "deploy/inference-gateway/ext-proc",
     "deploy/inference-gateway/sidecar",
