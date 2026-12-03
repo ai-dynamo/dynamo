@@ -201,7 +201,7 @@ async fn limit_zstd_request_body(
         .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
         .is_some_and(|length| length > limit as u64)
     {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        return super::openai::payload_too_large_error().into_response();
     }
 
     // tower-http expects a lowercase token.
@@ -220,11 +220,19 @@ async fn limit_zstd_request_body(
         }))
     });
     let response = next.run(request).await;
-    // Body extractors can translate the decoder's read error before it reaches this layer.
-    if wire_limit_exceeded.load(Ordering::Relaxed) {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    if !wire_limit_exceeded.load(Ordering::Relaxed) {
+        return response;
     }
-    response
+    // Preserve a protocol error already rendered and recorded by the route.
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value == "application/json")
+    {
+        return response;
+    }
+    super::openai::payload_too_large_error().into_response()
 }
 
 /// HTTP service shared state
@@ -2038,19 +2046,20 @@ mod tests {
         let router = axum::Router::new()
             .route(
                 "/",
-                axum::routing::post(|body: Result<bytes::Bytes, axum::extract::rejection::BytesRejection>| async move {
-                    match body {
-                        Ok(bytes) => (StatusCode::OK, bytes).into_response(),
-                        Err(_) => StatusCode::BAD_REQUEST.into_response(),
-                    }
+                axum::routing::post(|headers: axum::http::HeaderMap, body: Body| async move {
+                    super::super::openai::read_json_request_body(&headers, body).await
                 }),
             )
             .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true))
-            .layer(axum::middleware::from_fn_with_state(limit, limit_zstd_request_body));
+            .layer(axum::middleware::from_fn_with_state(
+                limit,
+                limit_zstd_request_body,
+            ));
 
         for known_length in [true, false] {
-            let request =
-                axum::extract::Request::post("/").header(header::CONTENT_ENCODING, "Zstd");
+            let request = axum::extract::Request::post("/")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_ENCODING, "Zstd");
             let request = if known_length {
                 request.header(header::CONTENT_LENGTH, encoded.len())
             } else {
@@ -2070,10 +2079,24 @@ mod tests {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "known length: {known_length}"
             );
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["code"], 413);
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(env_llm::DYN_HTTP_BODY_LIMIT_MB),
+                "{error}"
+            );
         }
 
         let plain = vec![b' '; encoded.len()];
         let request = axum::extract::Request::post("/")
+            .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_LENGTH, plain.len())
             .body(Body::from(plain))
             .unwrap();
