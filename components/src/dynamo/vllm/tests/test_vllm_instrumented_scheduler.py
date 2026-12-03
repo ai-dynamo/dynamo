@@ -39,10 +39,15 @@ from vllm.config import CUDAGraphMode  # noqa: E402
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_manager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    MambaSpec,
     SlidingWindowSpec,
 )
 from vllm.v1.request import Request, RequestStatus  # noqa: E402
@@ -4189,9 +4194,7 @@ def test_prefill_real_seed_auto_follows_recurrent_state_layout(monkeypatch, valu
         monkeypatch.delenv("DYN_BENCH_PREFILL_REAL_SEED", raising=False)
     else:
         monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", value)
-    state_subclass = type(
-        "GatedDeltaStateSpec", (instrumented_scheduler_module.MambaSpec,), {}
-    )
+    state_subclass = type("GatedDeltaStateSpec", (MambaSpec,), {})
     hybrid = _realseed_layout_stub("FullAttentionSpec", "MambaSpec")
     hybrid_subclass = _realseed_layout_stub(
         "FullAttentionSpec", state_subclass.__new__(state_subclass)
@@ -7754,6 +7757,57 @@ def test_kvwarm_live_state_keeps_circular_kpool_geometry():
     assert InstrumentedScheduler._kvwarm_shadow_tail_blocks(stub, 3) == 2
 
 
+def _newer_vllm_shadow_stub(manager_cls, chain_len, cap=None):
+    """Shadow stub on newer vLLM: the manager has no kv_cache_spec, and its group,
+    found through kv_cache_group_id, names the manager class."""
+    stub, mgr, pool, chain = _shadow_stub(cow=True)
+    mgr.req_to_blocks["chain"] = chain[:chain_len]
+    mgr.kv_cache_group_id = 0
+    if cap is not None:
+        mgr.max_admission_blocks_per_request = cap
+    stub.kv_cache_manager.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_specs={"l0": object()},
+                manager_cls=manager_cls,
+                prefix_cacheable=False,
+            )
+        ]
+    )
+    return stub, mgr, pool, chain
+
+
+def test_kvwarm_shadow_registration_forks_the_ring_block_on_newer_vllm():
+    """CircularBufferManager claims one ring block per request and has no
+    admission cap. Walking positions at ctx 64 with headroom 2 would need 5
+    blocks of 16 tokens, so the shadow must fork the ring block instead."""
+    stub, mgr, pool, chain = _newer_vllm_shadow_stub(CircularBufferManager, 1)
+    table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", 64, 2
+    )
+    assert table == ([1000],)
+    assert mgr.cows == [(0, 1000)]
+    assert zero_ids == []
+    assert stub._kvwarm_circular_table_manager(mgr)
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 64, 2) == 1
+    assert stub._bench_blocks_per_req(152, apply_admission_cap=True) == 1
+
+
+def test_kvwarm_bounded_replay_window_keeps_its_positional_table_on_newer_vllm():
+    """A bounded-replay sliding window is left out of prefix caching like a
+    ring, but its table stays positional: the shadow at ctx 40 shares blocks
+    0 and 1 and forks block 2."""
+    stub, mgr, pool, chain = _newer_vllm_shadow_stub(SlidingWindowManager, 4, cap=4)
+    assert not stub._kvwarm_circular_table_manager(mgr)
+    table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", 40, 3
+    )
+    assert table == ([0, 1, 1000],)
+    assert mgr.cows == [(2, 1000)]
+    assert zero_ids == []
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 40, 3) == 1
+
+
 def test_kvwarm_plan_keeps_kimi_long_context_real_kv_coverage(monkeypatch):
     """Kimi K3 TP8/DCP8 layout (three align-mode recurrent groups, block 1536;
     one attention group, effective block 12288): a 1M-token batch-8 point must
@@ -8911,7 +8965,7 @@ def test_random_kda_shadow_keeps_attention_prefix_but_owns_sparse_state(context)
     stub._bench_random_kda = True
     state_chain = [_FakeBlock(900)]  # a deep chain retains one current state
     kda = _FakeManager(state_chain)
-    kda.kv_cache_spec = instrumented_scheduler_module.MambaSpec(
+    kda.kv_cache_spec = MambaSpec(
         block_size=16, shapes=(), dtypes=(), mamba_cache_mode="align"
     )
     pool.null_block = _FakeBlock(0)
@@ -8931,9 +8985,70 @@ def test_random_kda_shadow_keeps_attention_prefix_but_owns_sparse_state(context)
     assert set(table[0]).isdisjoint(zero_ids)
 
 
+def test_random_kda_state_manager_resolves_specs_through_group_binding():
+    """Newer vLLM managers carry kv_cache_group_id and no kv_cache_spec; the
+    random-state predicate must resolve them like the state-group detection."""
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_random_kda = True
+    state = MambaSpec(block_size=16, shapes=(), dtypes=(), mamba_cache_mode="align")
+    groups = [
+        SimpleNamespace(kv_cache_specs={"mla": object()}, layer_names=["mla"]),
+        SimpleNamespace(kv_cache_specs={"kda": state}, layer_names=["kda"]),
+    ]
+    attention = SimpleNamespace(kv_cache_group_id=0, block_size=16)
+    kda = SimpleNamespace(kv_cache_group_id=1, block_size=16)
+    stub.kv_cache_manager = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        coordinator=SimpleNamespace(single_type_managers=[attention, kda]),
+    )
+    assert not stub._kvwarm_random_state_manager(attention)
+    assert stub._kvwarm_random_state_manager(kda)
+    assert stub._kvwarm_random_state_resolved()
+    # A state manager that cannot be bound to its group must not admit random mode.
+    kda.kv_cache_group_id = None
+    assert not stub._kvwarm_random_state_manager(kda)
+    assert not stub._kvwarm_random_state_resolved()
+
+
+@pytest.mark.parametrize(
+    "manager_name,base,reach,policy",
+    [
+        ("FullAttentionManager", None, 0, "full"),
+        ("RSWAManager", "full_base", 0, "full"),
+        ("SinkFullAttentionManager", "full_base", 0, "full"),
+        ("SlidingWindowManager", object, 127, "window"),
+        ("DFlashSlidingWindowManager", object, 127, "window"),
+        ("CircularBufferManager", object, 0, "other"),
+    ],
+)
+def test_kv_group_policy_reads_the_manager_policy_on_newer_vllm(
+    manager_name, base, reach, policy
+):
+    """Newer vLLM groups carry no kv_cache_spec; the policy comes from the
+    group's manager class (subclasses included) and its sliding-window reach."""
+    full = instrumented_scheduler_module.FullAttentionManager
+    if base is None:
+        manager_cls = full
+    else:
+        manager_cls = type(manager_name, (full if base == "full_base" else base,), {})
+    group = SimpleNamespace(
+        kv_cache_specs={"l0": object()},
+        manager_cls=manager_cls,
+        sliding_window_reach=reach,
+    )
+    assert instrumented_scheduler_module._kv_group_policy(group) == policy
+
+
 def test_random_kda_allows_hybrid_warm_chains_without_expert_parallelism(monkeypatch):
     monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
     stub = _kvwarm_gate_stub(state_groups=("FullAttentionSpec", "MambaSpec"), ep=False)
+    # The random-state gate counts vLLM's single-type managers, one per group.
+    stub.kv_cache_manager.coordinator = SimpleNamespace(
+        single_type_managers=[
+            SimpleNamespace(kv_cache_spec=group.kv_cache_spec)
+            for group in stub.kv_cache_manager.kv_cache_config.kv_cache_groups
+        ]
+    )
     stub._bench_random_kda = True
     assert stub._kvwarm_warm_eligible()
     assert stub._kvwarm_meta["skip_reason"] is None

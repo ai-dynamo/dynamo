@@ -218,11 +218,25 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn loads(State(state): State<Arc<AppState>>, Query(params): Query<FilterQuery>) -> Response {
-    Json(state.service.loads(
-        params.model_name.as_deref(),
-        params.routing_group.as_deref(),
-    ))
-    .into_response()
+    // The age scan walks every active request and the body grows with the rank count: build
+    // the response off the async workers, so a poll at fleet scale does not occupy one. The
+    // scan still takes each active rank's request lock in turn.
+    let response = tokio::task::spawn_blocking(move || {
+        Json(state.service.inspect_loads(
+            params.model_name.as_deref(),
+            params.routing_group.as_deref(),
+        ))
+        .into_response()
+    })
+    .await;
+    match response {
+        Ok(response) => response,
+        // The scan panicked, or the runtime is shutting down.
+        Err(error) => {
+            tracing::error!(error = %error, "load inspection task failed");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "load inspection failed")
+        }
+    }
 }
 
 async fn potential_loads(

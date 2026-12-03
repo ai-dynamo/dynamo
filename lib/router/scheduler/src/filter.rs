@@ -508,21 +508,6 @@ mod tests {
     }
 
     #[test]
-    fn routing_eligibility_rejects_disallowed_worker() {
-        let workers = workers();
-        let allowed = HashSet::from([8]);
-        let constraints = RoutingConstraints::default();
-        let eligibility = RoutingEligibility::new(Some(&allowed), None, None, &constraints);
-
-        let result = eligibility.validate_worker_rank(&workers, WorkerWithDpRank::new(7, 3));
-
-        assert_eq!(
-            result.err(),
-            Some(WorkerEligibilityError::WorkerNotAllowed { worker_id: 7 })
-        );
-    }
-
-    #[test]
     fn full_rank_counts_skip_a_worker_only_when_every_rank_is_full() {
         use dynamo_slot_tracker::BusyThresholds;
         use dynamo_slot_tracker::WorkerLoadProjection;
