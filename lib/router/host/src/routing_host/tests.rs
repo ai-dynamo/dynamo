@@ -4286,7 +4286,7 @@ async fn runtime_lora_router(namespace: &str, is_registered: bool) -> RuntimeLor
     for worker in &workers {
         tracker.handle_mdc_addition(
             WorkerWithDpRank::new(*worker, 0),
-            &crate::lora::LoraInfo {
+            &dynamo_lora::LoraInfo {
                 name: "adapter".into(),
                 max_gpu_lora_count: Some(2),
             },
