@@ -6,7 +6,8 @@
 use std::num::NonZeroUsize;
 
 use dynamo_sglang::{
-    BootstrapHostFallback, DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEngineOptions,
+    BootstrapHostFallback, DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEncoderOptions,
+    SglangEngineOptions,
 };
 use dynamo_sidecar_common::SidecarArgs;
 
@@ -14,7 +15,7 @@ use dynamo_sidecar_common::SidecarArgs;
 #[derive(clap::Parser, Debug, Clone)]
 #[command(
     name = "dynamo-sglang-sidecar",
-    about = "Dynamo sidecar for an out-of-process SGLang native gRPC server."
+    about = "Dynamo sidecar for an out-of-process SGLang native gRPC server or HTTP encoder."
 )]
 pub struct Args {
     #[command(flatten)]
@@ -27,6 +28,29 @@ pub struct Args {
     /// wildcard addresses.
     #[arg(long, env = "SGLANG_DISAGGREGATION_BOOTSTRAP_HOST")]
     pub bootstrap_host: Option<String>,
+
+    /// Model path of the native encoder, registered as this encode worker's
+    /// model. Required with `--disaggregation-mode encode`, where
+    /// `--grpc-endpoint` names the encoder's HTTP listener (`--port`) and the
+    /// sidecar speaks no gRPC. Use the language workers' model path.
+    #[arg(long, env = "SGLANG_ENCODER_MODEL_PATH")]
+    pub encoder_model_path: Option<String>,
+
+    /// Tokenizer path registered for the encode worker. Defaults to
+    /// --encoder-model-path.
+    #[arg(long, env = "SGLANG_ENCODER_TOKENIZER_PATH")]
+    pub encoder_tokenizer_path: Option<String>,
+
+    /// Served model name registered for the encode worker. Set it to the
+    /// language workers' served model name when they have one.
+    #[arg(long, env = "SGLANG_ENCODER_SERVED_MODEL_NAME")]
+    pub encoder_served_model_name: Option<String>,
+
+    /// HTTP address of this native encoder reachable from the language
+    /// workers, as `host:port`. Defaults to --grpc-endpoint. Set it when the
+    /// sidecar dials a local address.
+    #[arg(long, env = "SGLANG_ENCODER_ADVERTISE_ENDPOINT")]
+    pub encoder_advertise_endpoint: Option<String>,
 
     /// Maximum size, in bytes, of one event line in SGLang's native `/generate`
     /// stream. Each in-flight request may buffer up to this much.
@@ -50,6 +74,12 @@ impl Args {
             bootstrap_host_fallback: BootstrapHostFallback::LocalAddress,
             native_http_max_event_bytes: self.native_http_max_event_bytes,
             structural_tag: common.dyn_structural_tag.take(),
+            encoder: SglangEncoderOptions {
+                model_path: self.encoder_model_path,
+                tokenizer_path: self.encoder_tokenizer_path,
+                served_model_name: self.encoder_served_model_name,
+                advertise_endpoint: self.encoder_advertise_endpoint,
+            },
             worker: common.worker_config(),
         }
     }
@@ -148,12 +178,45 @@ mod tests {
     }
 
     #[test]
+    fn engine_options_carry_the_encoder_arguments() {
+        let options = Args::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            "encoder.example:30002",
+            "--disaggregation-mode",
+            "encode",
+            "--encoder-model-path",
+            "native-model",
+            "--encoder-tokenizer-path",
+            "native-tokenizer",
+            "--encoder-served-model-name",
+            "chat-model",
+            "--encoder-advertise-endpoint",
+            "encoder.example:30002",
+        ])
+        .unwrap()
+        .engine_options();
+
+        assert!(options.worker.disaggregation_mode.is_encode());
+        let encoder = &options.encoder;
+        assert_eq!(encoder.model_path.as_deref(), Some("native-model"));
+        assert_eq!(encoder.tokenizer_path.as_deref(), Some("native-tokenizer"));
+        assert_eq!(encoder.served_model_name.as_deref(), Some("chat-model"));
+        assert_eq!(
+            encoder.advertise_endpoint.as_deref(),
+            Some("encoder.example:30002")
+        );
+        options.validate().unwrap();
+    }
+
+    #[test]
     fn structural_tags_are_left_to_the_engine_when_the_flag_is_absent() {
         let options = Args::try_parse_from(["sidecar", "--grpc-endpoint", "worker.example:30001"])
             .unwrap()
             .engine_options();
         assert_eq!(options.structural_tag, None);
         assert_eq!(options.bootstrap_host, None);
+        assert_eq!(options.encoder.model_path, None);
         assert_eq!(
             options.native_http_max_event_bytes,
             DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES

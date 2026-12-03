@@ -15,6 +15,7 @@ fn routing_metadata(
         tower_connector_lora_enabled,
         lora_name,
         supports_content_parts: true,
+        requires_encoder_result: false,
     }
 }
 

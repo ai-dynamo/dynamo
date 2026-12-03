@@ -16,6 +16,7 @@ use serde::Serialize;
 use super::ModelManagerError;
 use super::worker_set::WorkerSet;
 use crate::chat_input::ChatInputPolicy;
+use crate::controller::EncoderPolicy;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_model_card::local_model::runtime_config::{
     VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY, VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
@@ -96,6 +97,9 @@ pub struct GenerateEngineSelection {
     pub lora_name: Option<String>,
     pub tower_connector_lora_enabled: bool,
     pub supports_content_parts: bool,
+    /// The worker set takes media only as an encoder result, so the format
+    /// routes the request's media through the set's encoder.
+    pub requires_encoder_result: bool,
     /// What the worker set advertises to its `/generate` format.
     pub engine_info: serde_json::Value,
 }
@@ -867,6 +871,8 @@ impl Model {
                         .runtime_flag_enabled(VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY),
                     supports_content_parts: ws
                         .supports_runtime_capability(VLLM_GENERATE_CONTENT_PARTS_CAPABILITY),
+                    requires_encoder_result: EncoderPolicy::from_card(ws.card())
+                        == EncoderPolicy::EncoderRequired,
                     engine_info: ws
                         .card()
                         .runtime_config
@@ -1322,6 +1328,7 @@ mod tests {
         block_size: u32,
         lora_name: Option<&str>,
         tower_connector_lora_enabled: bool,
+        requires_encoder_result: bool,
     ) -> (
         Arc<WorkerSet>,
         GenerateStreamingEngine,
@@ -1341,6 +1348,10 @@ mod tests {
         card.runtime_config.runtime_data.insert(
             VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY.to_string(),
             tower_connector_lora_enabled.into(),
+        );
+        card.runtime_config.runtime_data.insert(
+            dynamo_frontend_protocols::worker::preprocessor::REQUIRES_ENCODER_RESULT.to_string(),
+            requires_encoder_result.into(),
         );
         let engine: GenerateStreamingEngine = Arc::new(StubGenerateEngine);
         let mut worker_set =
@@ -1582,9 +1593,9 @@ mod tests {
     fn test_generate_engine_selection_keeps_worker_set_metadata_atomic() {
         let model = Model::new("generate-model".to_string());
         let (worker_set_a, engine_a, worker_tx_a) =
-            make_generate_worker_set("ns-a", 16, None, false);
+            make_generate_worker_set("ns-a", 16, None, false, false);
         let (worker_set_b, engine_b, worker_tx_b) =
-            make_generate_worker_set("ns-b", 32, Some("adapter-b"), true);
+            make_generate_worker_set("ns-b", 32, Some("adapter-b"), true, true);
         worker_tx_b.send(vec![]).expect("disable worker set B");
         model.add_worker_set("ns-a".to_string(), worker_set_a);
         model.add_worker_set("ns-b".to_string(), worker_set_b);
@@ -1596,6 +1607,7 @@ mod tests {
         assert_eq!(selection_a.kv_cache_block_size, 16);
         assert_eq!(selection_a.lora_name, None);
         assert!(!selection_a.tower_connector_lora_enabled);
+        assert!(!selection_a.requires_encoder_result);
 
         worker_tx_a.send(vec![]).expect("disable worker set A");
         worker_tx_b.send(vec![2]).expect("enable worker set B");
@@ -1607,6 +1619,7 @@ mod tests {
         assert_eq!(selection_b.kv_cache_block_size, 32);
         assert_eq!(selection_b.lora_name.as_deref(), Some("adapter-b"));
         assert!(selection_b.tower_connector_lora_enabled);
+        assert!(selection_b.requires_encoder_result);
     }
 
     #[test]

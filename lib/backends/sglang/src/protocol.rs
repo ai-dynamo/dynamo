@@ -138,7 +138,18 @@ pub(crate) fn build_generate_request(
     };
     let routing = request.routing.as_ref();
     let disaggregated = resolve_disaggregated_params(request, mode, target)?;
-    let [image_data, video_data, audio_data] = media_data(request)?;
+    // The selected encoder delivers the embeddings. SGLang refuses source
+    // media beside a handoff, though Dynamo retains it for routing and retries.
+    let encoder_handoff = request
+        .encoder_result
+        .as_ref()
+        .map(|result| crate::encoder::handoff(result).map(|handoff| handoff.to_string()))
+        .transpose()?;
+    let [image_data, video_data, audio_data] = if encoder_handoff.is_some() {
+        [None, None, None]
+    } else {
+        media_data(request)?
+    };
 
     // `routed_dp_rank` is not sent: SGLang's Rust listeners run a request on
     // their own rank, so the rank chose the listener.
@@ -174,6 +185,7 @@ pub(crate) fn build_generate_request(
             .and_then(|params| params.disagg_prefill_dp_rank)
             .map(i64::from),
         image_data,
+        encoder_handoff,
         video_data,
         audio_data,
         priority: routing.and_then(|routing| routing.priority).map(i64::from),
@@ -216,7 +228,7 @@ fn media_data(request: &PreprocessedRequest) -> Result<[Option<pb::MediaInput>; 
             }
         };
         for item in items {
-            data.push(media_source(item)?);
+            data.push(media_source(item)?.to_owned());
         }
     }
     let media = [image_data, video_data, audio_data];
@@ -244,7 +256,7 @@ fn media_data(request: &PreprocessedRequest) -> Result<[Option<pb::MediaInput>; 
 
 /// SGLang would read `file://` URLs and bare paths from its own disk, so only
 /// network and inline sources are forwarded.
-fn media_source(item: &MultimodalData) -> Result<String, DynamoError> {
+pub(crate) fn media_source(item: &MultimodalData) -> Result<&str, DynamoError> {
     let source = match item {
         MultimodalData::Json(_) => {
             return Err(client::invalid_request(
@@ -264,11 +276,23 @@ fn media_source(item: &MultimodalData) -> Result<String, DynamoError> {
             ));
         }
     };
+    validate_media_url(source)
+}
+
+pub(crate) fn into_media_source(item: MultimodalData) -> Result<String, DynamoError> {
+    match item {
+        MultimodalData::RawUrl(source) => validate_media_url(source),
+        MultimodalData::Url(url) => validate_media_url(String::from(url)),
+        other => media_source(&other).map(str::to_owned),
+    }
+}
+
+fn validate_media_url<S: AsRef<str>>(source: S) -> Result<S, DynamoError> {
     if ["http://", "https://", "data:"]
         .iter()
-        .any(|scheme| source.starts_with(scheme))
+        .any(|scheme| source.as_ref().starts_with(scheme))
     {
-        Ok(source.to_string())
+        Ok(source)
     } else {
         Err(client::invalid_request(
             "the SGLang sidecar accepts media only as http://, https://, or data: URLs",
@@ -503,7 +527,7 @@ fn kv_hint_to_proto(hint: &KvHint) -> pb::KvHintsEnvelope {
 /// Refuse what SGLang's Generate cannot represent. Empty guided-decoding
 /// constraints are refused too: SGLang's Rust server treats them as unset and
 /// would run unconstrained.
-fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
+pub(crate) fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     // prompt_embeds requests arrive with empty token_ids, so check them first.
     if request.prompt_embeds.is_some() {
         return Err(client::invalid_request(
@@ -526,11 +550,6 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     {
         return Err(client::invalid_request(
             "media uuids are not supported by SGLang's native Generate RPC",
-        ));
-    }
-    if request.encoder_result.is_some() {
-        return Err(client::invalid_request(
-            "encoder handoff (encoder_result) is not supported by the SGLang sidecar",
         ));
     }
     if request.sampling_options.n.unwrap_or(1) != 1 {

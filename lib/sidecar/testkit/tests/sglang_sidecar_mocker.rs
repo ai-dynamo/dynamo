@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use dynamo_backend_common::{
     AsyncEngineContext, BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext,
-    LLMEngine, OutputOptions, PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
+    LLMEngine, MultimodalData, OutputOptions, PrefillResult, PreprocessedRequest, SamplingOptions,
+    StopConditions,
 };
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
 use dynamo_sglang::{
@@ -80,7 +81,7 @@ fn fast_engine_args() -> MockerConfig {
     .unwrap()
 }
 
-async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> SglangEngine {
+fn options(endpoint: &str) -> SglangEngineOptions {
     let mut options =
         SglangEngineOptions::new(GrpcEndpoint::parse(endpoint, "--grpc-endpoint").unwrap());
     options.transport = GrpcTransportConfig {
@@ -89,6 +90,11 @@ async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> SglangEngine {
         retry_interval: std::time::Duration::from_secs(1),
         startup_deadline: std::time::Duration::from_secs(5),
     };
+    options
+}
+
+async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> SglangEngine {
+    let mut options = options(endpoint);
     if mode.is_prefill() {
         options.bootstrap_host = Some("127.0.0.1".to_string());
     }
@@ -327,6 +333,191 @@ async fn request_cancellation_is_isolated_and_shutdown_reaches_grpc_streams() {
     })
     .await
     .expect("request cancellation and engine shutdown must finish promptly");
+}
+
+/// SGLang's native HTTP encoder: `/health` answers, and `/encode` stays open
+/// as it does until a language worker has taken the embedding.
+struct FakeEncoder {
+    address: String,
+    /// The body of every `/encode` request.
+    encodes: tokio::sync::watch::Receiver<Vec<serde_json::Value>>,
+}
+
+impl FakeEncoder {
+    async fn start() -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (record, encodes) = tokio::sync::watch::channel(Vec::new());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let record = record.clone();
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let (head, length) = loop {
+                        let mut chunk = [0; 4096];
+                        let read = socket.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        received.extend_from_slice(&chunk[..read]);
+                        let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&received[..end]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+                        break (end + 4, length);
+                    };
+                    while received.len() < head + length {
+                        let mut chunk = [0; 4096];
+                        let read = socket.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        received.extend_from_slice(&chunk[..read]);
+                    }
+                    if received.starts_with(b"POST /encode ") {
+                        let body = serde_json::from_slice(&received[head..head + length]).unwrap();
+                        record.send_modify(|encodes| encodes.push(body));
+                        std::future::pending::<()>().await;
+                    }
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        Self { address, encodes }
+    }
+}
+
+/// What the engine refuses `request` with before SGLang sees it.
+async fn refusal(
+    engine: &SglangEngine,
+    request: PreprocessedRequest,
+    context: &Arc<dyn AsyncEngineContext>,
+) -> ErrorType {
+    let refused = engine
+        .generate(request, GenerateContext::new(Arc::clone(context), None))
+        .await;
+    match refused {
+        Ok(_) => panic!("the request must be refused"),
+        Err(error) => error.error_type(),
+    }
+}
+
+/// An encode worker starts the native encoder's `/encode` under the request
+/// ID and describes it. A `--route-to-encoder` language worker takes media
+/// only with that description, and SGLang generates from it.
+#[tokio::test]
+async fn a_language_worker_generates_from_an_encode_workers_result() {
+    dynamo_sidecar_testkit::bounded(
+        "the encode and the generation from its result",
+        encode_then_generate(),
+    )
+    .await;
+}
+
+async fn encode_then_generate() {
+    let mut encoder = FakeEncoder::start().await;
+    let server = RunningServer::start(ServerMode::Aggregated, fast_engine_args()).await;
+
+    let mut encode_options = options(&encoder.address);
+    encode_options.worker.disaggregation_mode = DisaggregationMode::Encode;
+    encode_options.encoder.model_path = Some("mocker-model".into());
+    let (encode_worker, config) = SglangEngine::connect(encode_options).await.unwrap();
+    assert_eq!(config.component, "encode");
+    assert_eq!(config.model_name, "mocker-model");
+    assert_eq!(encode_worker.start(0).await.unwrap().model, "mocker-model");
+    assert!(encode_worker.kv_event_sources().await.unwrap().is_empty());
+
+    let mut language_options = options(&server.endpoint);
+    language_options.worker.route_to_encoder = true;
+    let (language, config) = SglangEngine::connect(language_options).await.unwrap();
+    assert!(config.route_to_encoder);
+    let advertised = language.start(1).await.unwrap().runtime_data;
+    assert_eq!(advertised["requires_encoder_result"], true);
+
+    let mut media = request(3);
+    media.multi_modal_data = Some(std::collections::HashMap::from([(
+        "image_url".to_string(),
+        vec![MultimodalData::RawUrl("data:image/png;base64,AAAA".into())],
+    )]));
+    let context = dynamo_backend_common::testing::mock_context();
+
+    // The language worker cannot encode media itself.
+    assert_eq!(
+        refusal(&language, media.clone(), &context).await,
+        ErrorType::Backend(BackendError::CannotConnect)
+    );
+
+    let encoded = collect_with_context(&encode_worker, media.clone(), Arc::clone(&context)).await;
+    let [terminal] = encoded.as_slice() else {
+        panic!("an encode yields one terminal, got {encoded:?}");
+    };
+    assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
+    assert!(terminal.token_ids.is_empty());
+    let result = *terminal.encoder_result.clone().unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({
+            "encoder_url": format!("http://{}", encoder.address),
+            "request_id": context.id(),
+            "token": 0,
+            "parts": [{"modality": "image", "items": 1}],
+        })
+    );
+    let encodes = encoder
+        .encodes
+        .wait_for(|encodes| !encodes.is_empty())
+        .await
+        .unwrap()
+        .clone();
+    assert_eq!(encodes.len(), 1);
+    assert_eq!(
+        encodes[0]["req_id"],
+        format!("{}_local_part_0", context.id())
+    );
+    assert_eq!(encodes[0]["modality"], "IMAGE");
+
+    // A result of another request is refused before SGLang sees it.
+    let mut foreign = media.clone();
+    let mut other = result.clone();
+    other["request_id"] = "another-request".into();
+    foreign.encoder_result = Some(other);
+    assert_eq!(
+        refusal(&language, foreign, &context).await,
+        ErrorType::Backend(BackendError::InvalidArgument)
+    );
+
+    media.encoder_result = Some(result);
+    let generated = collect_with_context(&language, media, Arc::clone(&context)).await;
+    assert_eq!(generated.len(), 3);
+    assert_eq!(
+        generated.last().unwrap().finish_reason,
+        Some(FinishReason::Length)
+    );
+    // SGLang registers with the encoder under its rid, so the rid must be the
+    // request ID the parts were addressed to. The Mocker derives its tokens
+    // from the rid it received.
+    let tokens: Vec<u32> = generated
+        .iter()
+        .flat_map(|output| output.token_ids.iter().copied())
+        .collect();
+    let seed = server.service.config().seed;
+    let expected = dynamo_mocker::live::deterministic_output_tokens(seed, context.id(), 3);
+    assert_eq!(tokens, expected);
+    assert_eq!(server.service.active_request_count(), 0);
+
+    encode_worker.cleanup().await.unwrap();
+    language.cleanup().await.unwrap();
 }
 
 #[path = "../../../mocker/servers/tests/common/mod.rs"]

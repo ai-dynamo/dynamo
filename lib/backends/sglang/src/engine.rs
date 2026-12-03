@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Dynamo backend for SGLang's native `sglang.api.v1` gRPC server.
+//! Dynamo backend for SGLang's native `sglang.api.v1` gRPC server and its
+//! native HTTP encoder.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -27,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{self, AbortRpc, Client, GRPC_SERVICE, Pool, Retry, WORKER_GROUP_KEY};
 use crate::discovery::{self, EngineInfo, sglang_eagle_enabled};
+use crate::encoder::{self, Encoder};
 use crate::listeners::{Listener, NodeListeners};
 use crate::native_http::{self, NativeHttp};
 use crate::node::{self, NodeInfo, NodeTable};
@@ -38,15 +40,22 @@ pub struct SglangEngine {
     transport: GrpcTransportConfig,
     disaggregation_mode: DisaggregationMode,
     bootstrap_host: Option<String>,
-    /// The node's listeners, as the endpoint's listener reported them at
-    /// bootstrap.
-    table: NodeTable,
+    service: NativeService,
+    /// Media requests must carry an encoder result, which SGLang then consumes.
+    route_to_encoder: bool,
     native_http_max_event_bytes: usize,
     state: OnceCell<StartedState>,
     cancel: CancellationToken,
     /// Cancelled once SGLang is lost after `start`, with the reason set first.
     lost: CancellationToken,
     lost_reason: Arc<std::sync::OnceLock<String>>,
+}
+
+enum NativeService {
+    /// The node's listeners, as the endpoint's listener reported them at
+    /// bootstrap.
+    Language(NodeTable),
+    Encoder(Box<Encoder>),
 }
 
 struct StartedState {
@@ -82,10 +91,37 @@ pub enum BootstrapHostFallback {
     EndpointHost,
 }
 
+/// What an encode worker serves. SGLang's native HTTP encoder reports no
+/// metadata, so the caller names its model. Set only when
+/// [`SglangEngineOptions::worker`] has the encode role.
+#[derive(Clone, Debug, Default)]
+pub struct SglangEncoderOptions {
+    /// The model the encoder loaded. Required for an encode worker.
+    pub model_path: Option<String>,
+    /// The tokenizer the language workers register with, when it is not
+    /// `model_path`.
+    pub tokenizer_path: Option<String>,
+    /// The model name the language workers serve under.
+    pub served_model_name: Option<String>,
+    /// The encoder URL its language workers dial, when they cannot reach
+    /// [`SglangEngineOptions::endpoint`] as it is given.
+    pub advertise_endpoint: Option<String>,
+}
+
+impl SglangEncoderOptions {
+    fn is_set(&self) -> bool {
+        self.model_path.is_some()
+            || self.tokenizer_path.is_some()
+            || self.served_model_name.is_some()
+            || self.advertise_endpoint.is_some()
+    }
+}
+
 /// What [`SglangEngine::connect`] needs beyond what SGLang reports about itself.
 #[derive(Clone, Debug)]
 pub struct SglangEngineOptions {
-    /// A listener of the SGLang node this engine serves.
+    /// A listener of the SGLang node this engine serves. For an encode
+    /// worker, the native encoder's HTTP listener.
     pub endpoint: GrpcEndpoint,
     pub transport: GrpcTransportConfig,
     /// Reachable host that decode engines use to connect to a prefill engine's
@@ -98,12 +134,20 @@ pub struct SglangEngineOptions {
     pub native_http_max_event_bytes: NonZeroUsize,
     /// An explicit structural-tag setting. When unset, structural tags are on.
     pub structural_tag: Option<StructuralTagFlag>,
+    /// The model of an encode worker. Left at its default for a language
+    /// worker.
+    pub encoder: SglangEncoderOptions,
     /// The caller's worker settings. [`SglangEngine::connect`] replaces
     /// `disaggregation_mode`, `model_name` and `served_model_name` with what
     /// SGLang reports, sets `model_input` to `Tokens`, and replaces a
     /// disaggregated role's `component` with that role's. A parser the caller
     /// set is kept; one left unset is SGLang's. `structural_tag` comes from
     /// the option above, not from this field.
+    ///
+    /// The encode role is the caller's to set, since the native encoder
+    /// reports none: `disaggregation_mode` then stays `Encode`, and the model
+    /// comes from `encoder`. `route_to_encoder` is kept on an aggregated
+    /// language worker, which then takes media only as an encoder result.
     pub worker: WorkerConfig,
 }
 
@@ -118,6 +162,7 @@ impl SglangEngineOptions {
             bootstrap_host_fallback: BootstrapHostFallback::default(),
             native_http_max_event_bytes: DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES,
             structural_tag: None,
+            encoder: SglangEncoderOptions::default(),
             worker: WorkerConfig::default(),
         }
     }
@@ -125,12 +170,34 @@ impl SglangEngineOptions {
     /// Reject settings this engine cannot serve, before contacting SGLang.
     pub fn validate(&self) -> Result<(), DynamoError> {
         self.transport.validate()?;
+        if !self.worker.disaggregation_mode.is_encode() {
+            if self.encoder.is_set() {
+                return Err(client::invalid_argument(
+                    "the --encoder-* options require --disaggregation-mode encode",
+                ));
+            }
+            return Ok(());
+        }
         if self.worker.route_to_encoder {
             return Err(client::invalid_argument(
-                "route-to-encoder is not supported by the SGLang sidecar",
+                "--route-to-encoder is not meaningful on an encode worker",
             ));
         }
-        Ok(())
+        self.encoder_model_path().map(|_| ())
+    }
+
+    /// The model an encode worker serves, which the native encoder does not
+    /// report.
+    fn encoder_model_path(&self) -> Result<&str, DynamoError> {
+        self.encoder
+            .model_path
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| {
+                client::invalid_argument(
+                    "--disaggregation-mode encode requires --encoder-model-path",
+                )
+            })
     }
 }
 
@@ -142,10 +209,80 @@ impl SglangEngine {
         options: SglangEngineOptions,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
         options.validate()?;
+        // The native encoder serves HTTP only, so it has no discovery RPCs.
+        if options.worker.disaggregation_mode.is_encode() {
+            return Self::from_encoder_options(options);
+        }
         let discovery = client::bootstrap_discover(&options.endpoint, &options.transport).await?;
         Self::from_discovered(options, discovery)
     }
 
+    /// An encode worker for SGLang's native HTTP encoder at `endpoint`. The
+    /// encoder reports no metadata, so the model comes from the options.
+    fn from_encoder_options(
+        options: SglangEngineOptions,
+    ) -> Result<(Self, WorkerConfig), DynamoError> {
+        let model_path = options.encoder_model_path()?.to_string();
+        let SglangEngineOptions {
+            endpoint,
+            transport,
+            native_http_max_event_bytes,
+            structural_tag,
+            encoder,
+            worker,
+            ..
+        } = options;
+        let nonblank = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+        let tokenizer = nonblank(encoder.tokenizer_path).unwrap_or_else(|| model_path.clone());
+        let served_model_name = nonblank(encoder.served_model_name);
+        let service = Encoder::new(
+            &endpoint,
+            encoder.advertise_endpoint.as_deref(),
+            model_path,
+            served_model_name.clone(),
+            transport.connect_attempt_timeout,
+        )?;
+        // A loopback address here reaches only language workers on this host.
+        tracing::info!(
+            %endpoint,
+            advertised = service.advertised(),
+            model = %tokenizer,
+            "sglang sidecar configured for a native HTTP encoder"
+        );
+
+        let disaggregation_mode = DisaggregationMode::Encode;
+        let config = WorkerConfig {
+            component: disaggregation_mode
+                .registration_component(&worker.component)
+                .to_string(),
+            disaggregation_mode,
+            model_name: tokenizer,
+            served_model_name,
+            model_input: ModelInput::Tokens,
+            structural_tag: resolve_structural_tag(structural_tag.as_ref(), true),
+            route_to_encoder: false,
+            ..worker
+        };
+
+        Ok((
+            Self {
+                endpoint,
+                transport,
+                disaggregation_mode,
+                bootstrap_host: None,
+                service: NativeService::Encoder(Box::new(service)),
+                route_to_encoder: false,
+                native_http_max_event_bytes: native_http_max_event_bytes.get(),
+                state: OnceCell::new(),
+                cancel: CancellationToken::new(),
+                lost: CancellationToken::new(),
+                lost_reason: Arc::default(),
+            },
+            config,
+        ))
+    }
+
+    /// A language worker, whose role and identity SGLang reports.
     fn from_discovered(
         options: SglangEngineOptions,
         discovery: EngineInfo,
@@ -157,9 +294,17 @@ impl SglangEngine {
             bootstrap_host_fallback,
             native_http_max_event_bytes,
             structural_tag,
+            encoder: _,
             worker,
         } = options;
         let disaggregation_mode = discovery.disaggregation_mode;
+        let route_to_encoder = worker.route_to_encoder;
+        if route_to_encoder && disaggregation_mode != DisaggregationMode::Aggregated {
+            return Err(client::invalid_argument(
+                "--route-to-encoder requires an aggregated SGLang worker; split prefill/decode \
+                 with an external encoder is not supported",
+            ));
+        }
         let bootstrap_host = if disaggregation_mode.is_prefill() {
             resolve_bootstrap_host(
                 bootstrap_host.as_deref(),
@@ -196,7 +341,7 @@ impl SglangEngine {
                 .tool_call_parser
                 .or_else(|| discovery.tool_call_parser.clone()),
             structural_tag: resolve_structural_tag(structural_tag.as_ref(), true),
-            route_to_encoder: false,
+            route_to_encoder,
             ..worker
         };
 
@@ -206,7 +351,8 @@ impl SglangEngine {
                 transport,
                 disaggregation_mode,
                 bootstrap_host,
-                table: discovery.table,
+                service: NativeService::Language(discovery.table),
+                route_to_encoder,
                 native_http_max_event_bytes: native_http_max_event_bytes.get(),
                 state: OnceCell::new(),
                 cancel: CancellationToken::new(),
@@ -217,12 +363,28 @@ impl SglangEngine {
         ))
     }
 
+    /// Report the engine lost once `serving` resolves with the reason.
+    fn monitor(&self, serving: impl Future<Output = String> + Send + 'static) {
+        let (stop, lost) = (self.cancel.child_token(), self.lost.clone());
+        let reason = Arc::clone(&self.lost_reason);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stop.cancelled() => {}
+                why = serving => {
+                    let _ = reason.set(why);
+                    lost.cancel();
+                }
+            }
+        });
+    }
+
     /// Connect to the listener for `dp_rank` and wait until it is healthy,
     /// then discover it. Errors name the listener.
     async fn start_listener(
         &self,
         endpoint: &GrpcEndpoint,
         dp_rank: u32,
+        table: &NodeTable,
         deadline: Instant,
     ) -> Result<(Pool, EngineInfo), DynamoError> {
         async {
@@ -237,7 +399,7 @@ impl SglangEngine {
                     self.disaggregation_mode, info.disaggregation_mode
                 )));
             }
-            if info.dp_rank != dp_rank || info.table.listeners != self.table.listeners {
+            if info.dp_rank != dp_rank || info.table.listeners != table.listeners {
                 return Err(client::invalid_argument(
                     "SGLang's node listener table changed since bootstrap",
                 ));
@@ -331,7 +493,14 @@ impl LLMEngine for SglangEngine {
             return Err(client::engine_shutdown("sglang sidecar already started"));
         }
         let mode = self.disaggregation_mode;
-        let table = &self.table;
+        let table = match &self.service {
+            NativeService::Language(table) => table,
+            NativeService::Encoder(encoder) => {
+                let config = encoder.start(&self.transport).await?;
+                self.monitor(encoder.watch_serving(self.transport.connect_attempt_timeout));
+                return Ok(config);
+            }
+        };
 
         // Every listener, concurrently, under one startup deadline: a node
         // registers only when all of its ranks can serve.
@@ -339,13 +508,9 @@ impl LLMEngine for SglangEngine {
         let endpoints = (0..table.len())
             .map(|index| node::listener_endpoint(&self.endpoint, table, index))
             .collect::<Result<Vec<_>, _>>()?;
-        let started = futures::future::try_join_all(
-            table
-                .listeners
-                .iter()
-                .zip(&endpoints)
-                .map(|(entry, endpoint)| self.start_listener(endpoint, entry.dp_rank, deadline)),
-        )
+        let started = futures::future::try_join_all(table.listeners.iter().zip(&endpoints).map(
+            |(entry, endpoint)| self.start_listener(endpoint, entry.dp_rank, table, deadline),
+        ))
         .await?;
         let infos: Vec<_> = started.iter().map(|(_, info)| info).collect();
         let node = NodeInfo::from_listeners(table, &infos, mode)?;
@@ -360,6 +525,9 @@ impl LLMEngine for SglangEngine {
         // startup deadline: the worker group's DNS lookup needs some of it.
         let kv_event_sources = discover_kv_event_sources(&node, &mut config, deadline).await?;
         let native_http = self.native_http(&started, &endpoints, deadline).await?;
+        if self.route_to_encoder {
+            encoder::require_encoder_result(&mut config);
+        }
         if native_http.is_some() {
             config
                 .runtime_data
@@ -415,17 +583,7 @@ impl LLMEngine for SglangEngine {
             kv_event_sources = kv_event_source_count,
             "sglang sidecar started"
         );
-        let (stop, lost) = (self.cancel.child_token(), self.lost.clone());
-        let reason = Arc::clone(&self.lost_reason);
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = stop.cancelled() => {}
-                why = serving => {
-                    let _ = reason.set(why);
-                    lost.cancel();
-                }
-            }
-        });
+        self.monitor(serving);
         Ok(config)
     }
 
@@ -434,15 +592,25 @@ impl LLMEngine for SglangEngine {
         mut request: PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+        if let NativeService::Encoder(encoder) = &self.service {
+            return encoder.encode(request, ctx, self.cancel.child_token());
+        }
         let state = self
             .state
             .get()
             .ok_or_else(|| client::engine_shutdown("generate called before start"))?;
+        encoder::validate_consumer(&request, ctx.id(), self.route_to_encoder)?;
         let mode = self.disaggregation_mode;
         let listeners = &state.listeners;
         let dispatch = listeners.select(&request, mode)?;
         let listener = &listeners.listeners[dispatch.index];
-        let dispatched = listeners.dispatch(ctx.inner_arc(), dispatch.index);
+        let dispatched = if request.encoder_result.is_some() {
+            // The encoder addressed its parts to the request ID, and SGLang
+            // registers with it under the rid.
+            listeners.dispatch_public(ctx.inner_arc(), dispatch.index)
+        } else {
+            listeners.dispatch(ctx.inner_arc(), dispatch.index)
+        };
         tracing::debug!(
             request_id = %ctx.id(),
             rid = dispatched.rid(),
@@ -594,6 +762,11 @@ impl LLMEngine for SglangEngine {
         })))
     }
 
+    /// An encode worker's release of an earlier encode runs no inference.
+    fn is_cleanup_request(&self, request: &PreprocessedRequest) -> bool {
+        self.disaggregation_mode.is_encode() && request.is_encoder_result_release()
+    }
+
     /// Aborts the request by its dispatch's rid, on the listener that runs
     /// it, whether it was opened through gRPC or native HTTP.
     async fn abort(&self, ctx: Arc<dyn AsyncEngineContext>) {
@@ -619,6 +792,9 @@ impl LLMEngine for SglangEngine {
     }
 
     async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
+        if self.disaggregation_mode.is_encode() {
+            return Ok(Vec::new());
+        }
         let state = self
             .state
             .get()
@@ -930,9 +1106,10 @@ mod tests {
 
     use super::{
         BootstrapHostFallback, DisaggregationMode, DiscoveredKvEventSource, EngineConfig,
-        EngineInfo, SglangEngine, SglangEngineOptions, WORKER_GROUP_KEY, combined_token_limit,
-        discovery_bootstrap_port, lacks_draft_reserve, omitted_max_tokens_default,
-        resolve_bootstrap_host, resolve_bootstrap_host_with_local, sglang_eagle_enabled,
+        EngineInfo, SglangEncoderOptions, SglangEngine, SglangEngineOptions, WORKER_GROUP_KEY,
+        combined_token_limit, discovery_bootstrap_port, lacks_draft_reserve,
+        omitted_max_tokens_default, resolve_bootstrap_host, resolve_bootstrap_host_with_local,
+        sglang_eagle_enabled,
     };
     use crate::discovery;
     use crate::node::node_of;
@@ -1070,7 +1247,9 @@ mod tests {
             assert_eq!(engine.transport.retry_interval.as_secs(), 2);
             assert_eq!(engine.transport.startup_deadline.as_secs(), 11);
             assert!(engine.bootstrap_host.is_none());
-            assert_eq!(engine.table.len(), 1);
+            assert!(
+                matches!(&engine.service, super::NativeService::Language(table) if table.len() == 1)
+            );
             assert!(!engine.state.initialized());
         }
     }
@@ -1137,24 +1316,129 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn encoder_routing_is_rejected_before_discovery() {
+    /// Options for an encode worker, whose endpoint nothing answers at.
+    fn encoder_options(encoder: SglangEncoderOptions) -> SglangEngineOptions {
         let mut options = options();
-        options.worker.route_to_encoder = true;
-        // Nothing answers at the fixture's endpoint, so reaching discovery
-        // would spend the startup deadline and fail as a connection error.
+        options.endpoint = GrpcEndpoint::parse("encoder.example:30002", "--grpc-endpoint").unwrap();
+        options.worker.disaggregation_mode = DisaggregationMode::Encode;
+        options.encoder = encoder;
+        options
+    }
+
+    async fn connect_error(options: SglangEngineOptions) -> DynamoError {
         let Err(error) = SglangEngine::connect(options).await else {
-            panic!("unsupported encoder routing must be rejected");
+            panic!("the options must be rejected");
         };
         assert_eq!(
             error.error_type(),
             ErrorType::Backend(BackendError::InvalidArgument)
         );
+        error
+    }
+
+    /// The native encoder has no discovery RPCs, so `connect` builds an encode
+    /// worker from its options without contacting the encoder.
+    #[tokio::test]
+    async fn encode_mode_registers_an_independent_encode_worker_from_its_options() {
+        let (engine, config) = SglangEngine::connect(encoder_options(SglangEncoderOptions {
+            model_path: Some("native-model".into()),
+            tokenizer_path: Some("native-tokenizer".into()),
+            served_model_name: Some("chat-model".into()),
+            advertise_endpoint: None,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(engine.service, super::NativeService::Encoder(_)));
+        assert_eq!(engine.disaggregation_mode, DisaggregationMode::Encode);
+        assert_eq!(config.disaggregation_mode, DisaggregationMode::Encode);
+        assert_eq!(config.namespace, "test-namespace");
+        assert_eq!(config.component, "encode");
+        assert_eq!(config.model_name, "native-tokenizer");
+        assert_eq!(config.served_model_name.as_deref(), Some("chat-model"));
+        assert!(matches!(config.model_input, ModelInput::Tokens));
+        assert!(!config.route_to_encoder);
+
+        let (_, config) = SglangEngine::connect(encoder_options(SglangEncoderOptions {
+            model_path: Some("native-model".into()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(config.model_name, "native-model");
+        assert!(config.served_model_name.is_none());
+    }
+
+    #[tokio::test]
+    async fn encode_mode_rejects_options_it_cannot_serve() {
+        // The native encoder reports no model, so the caller must name it.
+        for model_path in [None, Some("  ".to_string())] {
+            let error = connect_error(encoder_options(SglangEncoderOptions {
+                model_path,
+                ..Default::default()
+            }))
+            .await;
+            assert!(
+                error.to_string().contains("--encoder-model-path"),
+                "{error}"
+            );
+        }
+
+        let mut routed = encoder_options(SglangEncoderOptions {
+            model_path: Some("model".into()),
+            ..Default::default()
+        });
+        routed.worker.route_to_encoder = true;
+        let error = connect_error(routed).await;
+        assert!(error.to_string().contains("--route-to-encoder"), "{error}");
+
+        let wildcard = encoder_options(SglangEncoderOptions {
+            model_path: Some("model".into()),
+            advertise_endpoint: Some("0.0.0.0:30002".into()),
+            ..Default::default()
+        });
+        let error = connect_error(wildcard).await;
+        assert!(error.to_string().contains("wildcard"), "{error}");
+    }
+
+    /// Reaching discovery would spend the startup deadline at the fixture's
+    /// unanswered endpoint and fail as a connection error.
+    #[tokio::test]
+    async fn encoder_options_are_refused_on_a_language_worker() {
+        let mut options = options();
+        options.encoder.model_path = Some("model".into());
+        let error = connect_error(options).await;
         assert!(
-            error
-                .to_string()
-                .contains("route-to-encoder is not supported")
+            error.to_string().contains("--disaggregation-mode encode"),
+            "{error}"
         );
+    }
+
+    #[test]
+    fn route_to_encoder_requires_an_aggregated_worker() {
+        for mode in ["aggregated", "prefill", "decode"] {
+            let mut options = options();
+            options.bootstrap_host = Some("prefill".into());
+            options.worker.route_to_encoder = true;
+            let info = discovery(|reported| {
+                reported.server.disaggregation_mode = mode.into();
+                reported.deployment.disaggregation_bootstrap_port = Some(4100);
+            });
+            match SglangEngine::from_discovered(options, info) {
+                Ok((engine, config)) => {
+                    assert_eq!(mode, "aggregated");
+                    assert!(engine.route_to_encoder);
+                    assert!(config.route_to_encoder);
+                }
+                Err(error) => {
+                    assert_ne!(mode, "aggregated");
+                    assert_eq!(
+                        error.error_type(),
+                        ErrorType::Backend(BackendError::InvalidArgument)
+                    );
+                    assert!(error.to_string().contains("split prefill/decode"));
+                }
+            }
+        }
     }
 
     #[tokio::test]
