@@ -74,6 +74,11 @@ latency-performance model. DGDR still uses its default profiling latency targets
 in rapid search to choose the initial worker configuration; these are separate
 from the runtime Planner policy.
 
+With Planner enabled, rapid search picks a disaggregated configuration, so
+`mode: disagg` matches the generated prefill and decode workers. On hardware
+outside the support matrix, the profiler logs `Naive fallback` and generates an
+aggregated configuration instead; set `mode: agg` in that case.
+
 In a terminal, set the namespace to the one prepared in the quickstart and apply
 the request:
 
