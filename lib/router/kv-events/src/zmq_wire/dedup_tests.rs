@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
+use rustc_hash::FxHashMap;
 
 use crate::event::{KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData};
 use crate::residency::{ResidencyDomain, StorageTier};
@@ -30,6 +31,78 @@ fn remove_data(hashes: &[u64]) -> KvCacheRemoveData {
             .map(|&h| ExternalSequenceBlockHash(h))
             .collect(),
     }
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct CountMapSnapshot {
+    per_rank_tier:
+        FxHashMap<(u32, StorageTier, ResidencyDomain), FxHashMap<ExternalSequenceBlockHash, usize>>,
+}
+
+#[test]
+fn snapshot_preserves_count_map_wire_and_refcounts() {
+    let mut filter = EventDedupFilter::new();
+    filter.track_store(0, StorageTier::Device, &store_data(&[1, 2]));
+    filter.track_store(0, StorageTier::Device, &store_data(&[2]));
+    filter.track_store(0, StorageTier::Device, &store_data(&[2]));
+    let snapshot = CountMapSnapshot {
+        per_rank_tier: FxHashMap::from_iter([(
+            (0, StorageTier::Device, ResidencyDomain::Worker),
+            FxHashMap::from_iter([
+                (ExternalSequenceBlockHash(1), 1),
+                (ExternalSequenceBlockHash(2), 3),
+            ]),
+        )]),
+    };
+    let encoded = rmp_serde::to_vec_named(&filter).unwrap();
+    assert_eq!(
+        rmp_serde::from_slice::<CountMapSnapshot>(&encoded).unwrap(),
+        snapshot
+    );
+    let restored: EventDedupFilter =
+        rmp_serde::from_slice(&rmp_serde::to_vec_named(&snapshot).unwrap()).unwrap();
+
+    for mut resumed in [filter.clone(), restored] {
+        // A new store must recognize a restored single reference, not start at one.
+        resumed.track_store(0, StorageTier::Device, &store_data(&[1]));
+        assert!(
+            resumed
+                .filter_remove(0, StorageTier::Device, remove_data(&[1, 2]))
+                .is_none()
+        );
+        assert_eq!(
+            resumed
+                .filter_remove(0, StorageTier::Device, remove_data(&[1, 2]))
+                .unwrap()
+                .block_hashes,
+            vec![ExternalSequenceBlockHash(1)]
+        );
+        assert_eq!(
+            resumed
+                .filter_remove(0, StorageTier::Device, remove_data(&[2]))
+                .unwrap()
+                .block_hashes,
+            vec![ExternalSequenceBlockHash(2)]
+        );
+    }
+    assert_eq!(
+        rmp_serde::from_slice::<CountMapSnapshot>(&rmp_serde::to_vec_named(&filter).unwrap())
+            .unwrap(),
+        snapshot,
+        "consuming the clone must leave the original counts intact"
+    );
+}
+
+#[test]
+fn snapshot_rejects_zero_refcounts() {
+    let snapshot = CountMapSnapshot {
+        per_rank_tier: FxHashMap::from_iter([(
+            (0, StorageTier::Device, ResidencyDomain::Worker),
+            FxHashMap::from_iter([(ExternalSequenceBlockHash(1), 0)]),
+        )]),
+    };
+    let encoded = rmp_serde::to_vec_named(&snapshot).unwrap();
+    assert!(rmp_serde::from_slice::<EventDedupFilter>(&encoded).is_err());
 }
 
 #[test]
@@ -152,6 +225,34 @@ fn duplicate_removes_are_filtered() {
     let result = filter.filter_remove(0, StorageTier::Device, remove_data(&[1]));
     assert!(result.is_some());
     assert_eq!(result.unwrap().block_hashes.len(), 1);
+}
+
+#[test]
+fn only_repeated_stores_keep_a_count() {
+    let mut filter = EventDedupFilter::new();
+
+    filter.track_store(0, StorageTier::Device, &store_data(&[1, 2, 3]));
+    assert_eq!(filter.repeated_hashes(), 0);
+
+    // Two repeats of hash 2 share one count entry.
+    filter.track_store(0, StorageTier::Device, &store_data(&[2]));
+    filter.track_store(0, StorageTier::Device, &store_data(&[2]));
+    assert_eq!(filter.repeated_hashes(), 1);
+
+    // The first two removes are filtered out; the second drops the count entry.
+    let result = filter.filter_remove(0, StorageTier::Device, remove_data(&[2]));
+    assert!(result.is_none());
+    assert_eq!(filter.repeated_hashes(), 1);
+    let result = filter.filter_remove(0, StorageTier::Device, remove_data(&[2]));
+    assert!(result.is_none());
+    assert_eq!(filter.repeated_hashes(), 0);
+
+    // The third remove passes the hash through.
+    let result = filter.filter_remove(0, StorageTier::Device, remove_data(&[2]));
+    assert_eq!(
+        result.unwrap().block_hashes,
+        vec![ExternalSequenceBlockHash(2)]
+    );
 }
 
 #[test]

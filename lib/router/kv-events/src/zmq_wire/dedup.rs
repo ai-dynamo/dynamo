@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::hash_map::Entry;
-
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 use crate::event::{KvCacheRemoveData, KvCacheStoreData};
 use crate::residency::{ResidencyDomain, StorageTier};
@@ -28,8 +27,52 @@ pub enum EventDedupPolicy {
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EventDedupFilter {
     /// Per-(dp_rank, storage_tier, residency_domain) refcounts.
-    per_rank_tier:
-        FxHashMap<(u32, StorageTier, ResidencyDomain), FxHashMap<ExternalSequenceBlockHash, usize>>,
+    per_rank_tier: FxHashMap<(u32, StorageTier, ResidencyDomain), RefCounts>,
+}
+
+/// A hash's refcount is one if it is in `stored`, plus its `extra` entry.
+#[derive(Default, Clone)]
+struct RefCounts {
+    /// Hashes stored at least once.
+    stored: FxHashSet<ExternalSequenceBlockHash>,
+    /// Stores beyond the first. Repeated stores are rare, so counting only them keeps
+    /// the per-block cost to a set entry instead of a `hash -> count` map entry.
+    extra: FxHashMap<ExternalSequenceBlockHash, usize>,
+}
+
+// Keep the peer snapshot's hash-to-total-count wire representation.
+impl Serialize for RefCounts {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_map(
+            self.stored
+                .iter()
+                .map(|hash| (hash, 1 + self.extra.get(hash).copied().unwrap_or(0))),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for RefCounts {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let counts = FxHashMap::<ExternalSequenceBlockHash, usize>::deserialize(deserializer)?;
+        let mut refcounts = Self::default();
+        refcounts.stored.reserve(counts.len());
+        for (hash, count) in counts {
+            let extra = count
+                .checked_sub(1)
+                .ok_or_else(|| serde::de::Error::custom("dedup refcount must be positive"))?;
+            refcounts.stored.insert(hash);
+            if extra > 0 {
+                refcounts.extra.insert(hash, extra);
+            }
+        }
+        Ok(refcounts)
+    }
 }
 
 impl EventDedupFilter {
@@ -56,7 +99,9 @@ impl EventDedupFilter {
             .entry((dp_rank, storage_tier, residency_domain))
             .or_default();
         for block in &data.blocks {
-            *refcounts.entry(block.block_hash).or_insert(0) += 1;
+            if !refcounts.stored.insert(block.block_hash) {
+                *refcounts.extra.entry(block.block_hash).or_insert(0) += 1;
+            }
         }
     }
 
@@ -79,20 +124,17 @@ impl EventDedupFilter {
             .entry((dp_rank, storage_tier, residency_domain))
             .or_default();
         data.block_hashes.retain(|hash| {
-            match refcounts.entry(*hash) {
-                Entry::Occupied(mut entry) => {
-                    *entry.get_mut() -= 1;
-                    if *entry.get() == 0 {
-                        entry.remove();
-                        true // refcount hit 0 -> pass through
-                    } else {
-                        false // still has references -> filter out
-                    }
-                }
-                Entry::Vacant(_) => {
-                    true // not tracked -> pass through defensively
-                }
+            let Some(extra) = refcounts.extra.get_mut(hash) else {
+                // Refcount hit 0 -> pass through. A hash that was never tracked passes
+                // through defensively.
+                refcounts.stored.remove(hash);
+                return true;
+            };
+            *extra -= 1;
+            if *extra == 0 {
+                refcounts.extra.remove(hash);
             }
+            false // still has references -> filter out
         });
         if data.block_hashes.is_empty() {
             None
@@ -153,5 +195,14 @@ impl EventDedupFilter {
     pub(super) fn clear_rank(&mut self, dp_rank: u32) {
         self.per_rank_tier
             .retain(|(tracked_dp_rank, _, _), _| *tracked_dp_rank != dp_rank);
+    }
+
+    /// Hashes that hold a count beyond their first store.
+    #[cfg(test)]
+    pub(super) fn repeated_hashes(&self) -> usize {
+        self.per_rank_tier
+            .values()
+            .map(|refcounts| refcounts.extra.len())
+            .sum()
     }
 }
