@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Create a reproducible, open-loop RAGPulse-derived Mooncake workload.
 
 The input is component IDs, not original token sequences. This deliberately

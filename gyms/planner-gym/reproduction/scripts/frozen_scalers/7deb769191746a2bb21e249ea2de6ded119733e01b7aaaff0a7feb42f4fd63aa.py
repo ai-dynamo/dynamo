@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Stream request-count scaling with a bounded time-ordering heap.
 
 No giant prefix trie or whole-trace Python list is constructed. Hash namespaces
@@ -62,13 +64,15 @@ def main():
     temp=a.output.with_suffix(a.output.suffix+'.tmp')
     sha=hashlib.sha256(); seen_count=source_count=count=0
     input_tokens=output_tokens=0;first=last=None;max_rounding_delta=0.
+    max_isl=max_osl=max_hash_out=0
+    hourly=[0]*(int(duration//3600)+1);five_minute=[0]*(int(duration//300)+1)
     heap=[];source_previous=-float('inf');peak_heap=0
     source_origin=float(m.get('source_origin_seconds',m.get('test_start_seconds',0)))
     def guard():
         if time.monotonic()-start>a.max_wall_seconds:raise TimeoutError('trace preparation wall guard')
         if resource.getrusage(resource.RUSAGE_SELF).ru_maxrss>a.max_rss_gib*1024**2:raise MemoryError('trace preparation RSS guard')
     def emit(f,row):
-        nonlocal count,input_tokens,output_tokens,first,last,max_rounding_delta
+        nonlocal count,input_tokens,output_tokens,first,last,max_rounding_delta,max_isl,max_osl,max_hash_out
         if count>=a.max_output_requests:raise RuntimeError('max_output_requests guard')
         if count%4096==0:guard()
         timestamp=row['timestamp']
@@ -85,6 +89,10 @@ def main():
         line=(json.dumps(serialized,separators=(',',':'))+'\n').encode()
         f.write(line);sha.update(line);count+=1
         input_tokens+=row['input_length'];output_tokens+=row['output_length']
+        max_isl=max(max_isl,row['input_length']);max_osl=max(max_osl,row['output_length'])
+        max_hash_out=max(max_hash_out,max(row['hash_ids'],default=0))
+        hourly[min(len(hourly)-1,int(timestamp/3600000))]+=1
+        five_minute[min(len(five_minute)-1,int(timestamp/300000))]+=1
         if first is None:first=timestamp
         last=timestamp
     try:
@@ -131,11 +139,17 @@ def main():
         assert count,'no requests after thinning'
         temp.replace(a.output)
         manifest={**m,'dataset':dataset,'alpha':a.alpha,'seed':a.seed,
+                  'requested_alpha':a.alpha,
+                  'realized_request_multiplier':count/source_count if source_count else None,
                   'requests':count,'duration_seconds':duration,
                   'source_origin_seconds':source_origin+begin,'trace_block_size':block,
                   'namespace_stride':stride,'base_sha256':m.get('output_sha256',m.get('sha256')),
                   'base_manifest_sha256':digest(base_manifest),
                   'output_sha256':sha.hexdigest(),'mean_rps':count/duration,
+                  'output_bytes':a.output.stat().st_size,'output_path':str(a.output),
+                  'total_input_tokens':input_tokens,'total_output_tokens':output_tokens,
+                  'max_isl':max_isl,'max_osl':max_osl,'max_hash_id':max_hash_out,
+                  'hourly_request_counts':hourly,'five_minute_request_counts':five_minute,
                   'mean_isl':input_tokens/count,'mean_osl':output_tokens/count,
                   'first_arrival_ms':first,'last_arrival_ms':last,
                   'source_requests_in_window':source_count,'base_records_scanned':seen_count,

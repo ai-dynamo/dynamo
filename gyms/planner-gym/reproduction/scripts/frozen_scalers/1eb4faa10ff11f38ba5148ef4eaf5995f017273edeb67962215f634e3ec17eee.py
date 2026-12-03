@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Stream request-count scaling with a bounded time-ordering heap.
 
 No giant prefix trie or whole-trace Python list is constructed. Hash namespaces
@@ -137,8 +139,6 @@ def main():
         assert count,'no requests after thinning'
         temp.replace(a.output)
         manifest={**m,'dataset':dataset,'alpha':a.alpha,'seed':a.seed,
-                  'requested_alpha':a.alpha,
-                  'realized_request_multiplier':count/source_count if source_count else None,
                   'requests':count,'duration_seconds':duration,
                   'source_origin_seconds':source_origin+begin,'trace_block_size':block,
                   'namespace_stride':stride,'base_sha256':m.get('output_sha256',m.get('sha256')),

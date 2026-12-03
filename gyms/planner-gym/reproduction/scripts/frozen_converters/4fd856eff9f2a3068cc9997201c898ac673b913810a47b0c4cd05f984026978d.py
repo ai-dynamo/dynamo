@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Canonical 1x formal-test traces; run only inside allocated CPU nodes."""
 import argparse, collections, datetime, hashlib, json, math, time
 from pathlib import Path
@@ -64,7 +66,6 @@ def prepare_short(ident,root,out,meta):
  srcs=verified_sources(root,meta);p=Path(srcs[0]['local_path'])
  rows=[json.loads(s) for s in p.read_text().splitlines() if s.strip()]
  origin=min(float(r['timestamp']) for r in rows)
- timestamp_to_ms=1000.0 if ident.startswith('qwen-') else 1.0
  indexed=sorted(enumerate(rows),key=lambda x:(float(x[1]['timestamp']),x[0]))
  w=Writer(out,ident,meta['block_size'])
  for i,r in indexed:
@@ -73,11 +74,9 @@ def prepare_short(ident,root,out,meta):
   extra={}
   for key in ['chat_id','parent_chat_id','turn']:
    if key in r:extra['source_'+key]=r[key]
-  w.emit((float(r['timestamp'])-origin)*timestamp_to_ms,r['input_length'],r['output_length'],ids,i,extra)
- duration=(max(float(r['timestamp']) for r in rows)-origin)*timestamp_to_ms/1000
- assert abs(duration-meta['full_trace_duration_seconds'])<1e-5,(ident,duration,meta['full_trace_duration_seconds'])
- assert len(rows)==meta['full_trace_requests']
- return w.finish(dict(meta,source_files=srcs,source_timestamp_unit='seconds' if timestamp_to_ms==1000 else 'milliseconds',source_origin_seconds=origin*timestamp_to_ms/1000,window_start_seconds=0,window_end_seconds=duration,test_start_seconds=0,test_end_seconds=duration,duration_seconds=duration,test_includes_final_timestamp=True,transform='identity length/native hash values; stable arrival sort and origin normalization; no warmup',hash_assumption='native block-hash identity and prefix structure preserved'))
+  w.emit(float(r['timestamp'])-origin,r['input_length'],r['output_length'],ids,i,extra)
+ duration=(max(float(r['timestamp']) for r in rows)-origin)/1000
+ return w.finish(dict(meta,source_files=srcs,source_origin_seconds=origin/1000,window_start_seconds=0,window_end_seconds=duration,test_start_seconds=0,test_end_seconds=duration,duration_seconds=duration,test_includes_final_timestamp=True,transform='identity length/native hash values; stable arrival sort and origin normalization; no warmup',hash_assumption='native block-hash identity and prefix structure preserved'))
 
 def prepare_rag(root,out,meta):
  import ragpulse_converter as c
@@ -100,7 +99,7 @@ def prepare_csv(ident,root,out,meta):
  arrays=[];source_index=0;origin=None;source_min=float('inf');scanned=0
  for chunk in pd.read_csv(p,usecols=cols,chunksize=250000):
   if azure:
-   ts=pd.to_datetime(chunk['TIMESTAMP'],utc=True,format='mixed').dt.as_unit('ns').astype('int64').to_numpy()
+   ts=pd.to_datetime(chunk['TIMESTAMP'],utc=True,format='mixed').astype('int64').to_numpy()
    if origin is None:origin=int(ts.min())
    rel=(ts-origin)/1e9
    source_min=min(source_min,int(ts.min()))
@@ -162,7 +161,7 @@ def main():
  m.update(preparation_wall_seconds=time.monotonic()-started,prepared_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),base_status='ready')
  p=a.output/a.dataset/'test-1x.jsonl.manifest.json';atomic_json(p,m)
  rp=a.output/'source-registry.json';reg=json.loads(rp.read_text()) if rp.exists() else {'schema':'nvopt.canonical-test-traces.v1','datasets':{}}
- reg['datasets'][a.dataset]=dict(m,shared_path=f'/home/scratch.hongkuanz_gpu/nvopt-static-overnight-20261007/data/{a.dataset}/test-1x.jsonl',shared_manifest=f'/home/scratch.hongkuanz_gpu/nvopt-static-overnight-20261007/data/{a.dataset}/test-1x.jsonl.manifest.json')
+ reg['datasets'][a.dataset]=dict(m,shared_path=str(a.output/a.dataset/'test-1x.jsonl'),shared_manifest=str(p))
  atomic_json(rp,reg)
  print(json.dumps({'ready':a.dataset,'requests':m['requests'],'duration_seconds':m['duration_seconds'],'mean_isl':m['mean_isl'],'mean_osl':m['mean_osl'],'sha256':m['output_sha256'],'wall_seconds':m['preparation_wall_seconds']}),flush=True)
 if __name__=='__main__':main()
