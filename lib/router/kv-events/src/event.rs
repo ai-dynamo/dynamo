@@ -282,6 +282,9 @@ impl RouterEvent {
             return Err(UnsupportedResidencyDomain);
         }
         if self.kv_cache_group.is_some() {
+            // A tagged event never targets the attention indexes. One whose
+            // domain does not resolve is unsupported like an untagged one.
+            self.resolved_residency_domain()?;
             return Ok(false);
         }
         if let Some(scope) = self.reset_scope()? {
@@ -439,6 +442,37 @@ mod tests {
             let bytes = rmp_serde::to_vec_named(&untagged).unwrap();
             let old: PreTagRouterEvent = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(old.residency_domain.as_deref(), Some("worker"));
+        }
+
+        /// A tag keeps an event off the attention indexes; it does not make
+        /// an event whose domain does not resolve a supported one.
+        #[test]
+        fn a_tagged_event_with_an_unresolved_domain_is_unsupported() {
+            let tag = KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            };
+            let tagged = RouterEvent::with_storage_tier(7, stored(1), StorageTier::HostPinned)
+                .with_kv_cache_group(tag);
+            assert!(!tagged.targets_primary().unwrap());
+
+            for domain in [
+                WireResidencyDomain::Unknown("future_domain+kv_cache_group".into()),
+                WireResidencyDomain::Invalid,
+            ] {
+                let mut unresolved = tagged.clone();
+                unresolved.residency_domain = domain;
+                assert!(unresolved.targets_primary().is_err());
+            }
+
+            // A cache owner holds nothing on Device, tagged or not.
+            let on_device = RouterEvent::with_residency_domain(
+                7,
+                stored(1),
+                StorageTier::Device,
+                ResidencyDomain::CacheOwner,
+            )
+            .with_kv_cache_group(tag);
+            assert!(on_device.targets_primary().is_err());
         }
 
         #[test]
