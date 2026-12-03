@@ -229,7 +229,7 @@ def test_rl_worker_discovery_and_engine_admin_routes(
 
     pause = _post_json(
         f"{admin_url}/engine/pause_generation",
-        {"mode": "keep", "clear_cache": False},
+        {"mode": "wait", "clear_cache": False},
     )
     assert _status_is_ok(pause)
 
