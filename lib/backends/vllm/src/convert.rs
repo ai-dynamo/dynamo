@@ -13,7 +13,7 @@ use dynamo_frontend_protocols::worker::{preprocessed_mm_identifier, preprocessed
 use serde::Deserialize;
 
 use crate::client;
-use dynamo_sidecar_common::{json_to_struct_v14, struct_to_json_v14};
+use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
 
 /// Payload names and peer, used only to name the source in codec errors.
 const PEER: &str = "vLLM";

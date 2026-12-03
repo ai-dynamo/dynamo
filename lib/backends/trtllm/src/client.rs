@@ -13,10 +13,10 @@ use sha2::Sha256;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use dynamo_backend_common::error::connection_timeout;
-use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
-use dynamo_sidecar_common::{
+use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
 };
+use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use tonic::transport::Channel;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
@@ -24,7 +24,9 @@ use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
-pub(crate) use dynamo_sidecar_common::{cancelled, status_to_dynamo, stream_status_to_dynamo};
+pub(crate) use dynamo_backend_common::transport::{
+    cancelled, status_to_dynamo, stream_status_to_dynamo,
+};
 
 use crate::proto as pb;
 use crate::proto::control_client::ControlClient;
@@ -456,7 +458,7 @@ impl TrtllmClient {
                         && (matches!(
                             status.code(),
                             tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
-                        ) || dynamo_sidecar_common::is_broken_stream(&status)) =>
+                        ) || dynamo_backend_common::transport::is_broken_stream(&status)) =>
                 {
                     attempt += 1;
                     sleep_until((Instant::now() + ENCODER_RELEASE_RETRY_DELAY).min(deadline)).await;
@@ -515,7 +517,7 @@ fn is_terminal_discovery_error(status: &tonic::Status) -> bool {
 }
 
 pub(crate) fn protocol_error(message: impl Into<String>) -> DynamoError {
-    dynamo_sidecar_common::protocol_error("TensorRT-LLM", message)
+    dynamo_backend_common::transport::protocol_error("TensorRT-LLM", message)
 }
 
 /// Follows TensorRT-LLM's `liveness` gRPC health until TensorRT-LLM stops

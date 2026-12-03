@@ -21,7 +21,7 @@ mm-routing = ["dep:dynamo-preprocessor", "dynamo-preprocessor/mm-routing"]
 testkit = ["dep:proptest"]
 
 [dependencies]
-dynamo-backend-common = { workspace = true }
+dynamo-backend-common = { workspace = true, features = ["tonic-v14"] }
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-generate-format = { workspace = true }
@@ -30,7 +30,6 @@ dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-runtime = { workspace = true }
-dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }
 
 anyhow = { workspace = true }
 async-stream = { workspace = true }

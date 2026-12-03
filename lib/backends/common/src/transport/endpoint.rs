@@ -3,9 +3,9 @@
 
 use std::fmt;
 
-use dynamo_backend_common::DynamoError;
+use crate::DynamoError;
 
-use dynamo_backend_common::error::invalid_argument;
+use crate::error::invalid_argument;
 
 /// The host a Unix-socket engine is reached at for any other port it serves.
 /// The socket is on this host, and the engine shares this pod's network, so
