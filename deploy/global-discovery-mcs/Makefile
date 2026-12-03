@@ -192,8 +192,9 @@ build: fmt vet ## Build mcs-registry, mcs-controller and mcs-admin into bin/.
 	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(LOCALBIN)/mcs-admin ./cmd/mcs-admin
 
 .PHONY: docker-build
-docker-build: ## Build the image with the three binaries; VERSION and GIT_HASH go into them.
-	$(CONTAINER_TOOL) build --build-arg VERSION=$(VERSION) --build-arg GIT_HASH=$(GIT_HASH) -t $(IMG) .
+docker-build: ## Build the image with the three binaries and /legal; VERSION and GIT_HASH go into them.
+	$(CONTAINER_TOOL) build --build-context compliance=../../container/compliance \
+		--build-arg VERSION=$(VERSION) --build-arg GIT_HASH=$(GIT_HASH) -t $(IMG) .
 
 .PHONY: docker-push
 docker-push: ## Push the image.
