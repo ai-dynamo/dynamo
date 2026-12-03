@@ -37,6 +37,7 @@ COPY --from=helm_binary --chmod=755 /out/helm /usr/local/bin/helm
 # of the layer rather than trading that for the version hazard.
 USER root
 RUN --mount=type=bind,source=./container/deps/requirements.test.txt,target=/tmp/requirements.test.txt \
+    --mount=type=tmpfs,target=/tmp/image-constraints \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     --mount=type=secret,id=pip-index-url,env=PIP_INDEX_URL \
     --mount=type=secret,id=uv-default-index,env=UV_DEFAULT_INDEX \
@@ -44,11 +45,17 @@ RUN --mount=type=bind,source=./container/deps/requirements.test.txt,target=/tmp/
     export NETRC=/run/secrets/pypi-netrc \
         UV_NO_CACHE=1 UV_GIT_LFS=1 UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
     export PIP_CACHE_DIR=/root/.cache/pip && \
+    # Keep the base image's huggingface-hub and protobuf; uv re-resolves over them in a venv.
+    PYTHON=python3 && \
+    if [ -n "$VIRTUAL_ENV" ]; then PYTHON="$VIRTUAL_ENV/bin/python"; fi && \
+    "$PYTHON" -c 'import importlib.metadata as m, sys; have = {(d.metadata.get("Name") or "").lower().replace("_", "-") for d in m.distributions()}; print("\n".join(f"{p}=={m.version(p)}" for p in sys.argv[1:] if p in have))' \
+        huggingface-hub protobuf > /tmp/image-constraints/constraints.txt && \
+    CONSTRAINT_ARGS="--constraint /tmp/image-constraints/constraints.txt" && \
     if [ -n "$VIRTUAL_ENV" ]; then \
-        uv pip install \
+        uv pip install ${CONSTRAINT_ARGS} \
             --requirement /tmp/requirements.test.txt; \
     else \
-        pip install --break-system-packages \
+        pip install --break-system-packages ${CONSTRAINT_ARGS} \
             --requirement /tmp/requirements.test.txt; \
     fi
 
