@@ -21,7 +21,6 @@ dynamo-backend-common = { workspace = true }
 # `logging::get_distributed_tracing_context` for W3C trace metadata and the
 # metrics label names.
 dynamo-runtime = { workspace = true }
-dynamo-sidecar-common = { workspace = true }
 # Generated `openengine.v1` types; see `src/lib.rs`. The Mocker server
 # (`lib/mocker/servers/trtllm`) reuses them the same way.
 dynamo-trtllm = { workspace = true }
