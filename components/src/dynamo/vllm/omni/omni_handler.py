@@ -23,6 +23,7 @@ from typing import (
 
 import PIL.Image
 from fsspec.implementations.dirfs import DirFileSystem
+from vllm.exceptions import VLLMClientError
 from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
@@ -54,6 +55,7 @@ from dynamo.llm import (
     register_model,
 )
 from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
+from dynamo.vllm.errors import vllm_client_error_to_public_error
 from dynamo.vllm.handlers import get_lora_manager
 from dynamo.vllm.omni.audio_handler import AudioGenerationHandler
 from dynamo.vllm.omni.base_handler import BaseOmniHandler
@@ -68,6 +70,14 @@ from dynamo.vllm.omni.output_formatter import (
     AudioStreamState,
     OutputFormatter,
     _normalize_image_output_options,
+)
+from dynamo.vllm.omni.request_validation import (
+    UNSUPPORTED_JSON_SCHEMA_MESSAGE,
+    apply_json_schema_response_format,
+    is_json_schema_request,
+    is_llm_stage,
+    json_schema_stage_index,
+    output_modalities_for_request,
 )
 from dynamo.vllm.omni.utils import (
     audio_output_is_cumulative,
@@ -338,13 +348,18 @@ class OmniHandler(BaseOmniHandler):
             yield {}
             return
 
-        async with aclosing(
-            self._generate_openai_mode(request, context, request_id)
-        ) as response:
-            async for chunk in response:
-                if error := generation_error(chunk):
-                    raise RuntimeError(f"Omni generation failed: {error}")
-                yield chunk
+        try:
+            async with aclosing(
+                self._generate_openai_mode(request, context, request_id)
+            ) as response:
+                async for chunk in response:
+                    if error := generation_error(chunk):
+                        raise RuntimeError(f"Omni generation failed: {error}")
+                    yield chunk
+        except VLLMClientError as exc:
+            # vLLM request errors (prompt too long, too many multimodal items) are
+            # not ValueErrors, so the bindings would otherwise answer 500.
+            raise vllm_client_error_to_public_error(exc) from exc
 
     async def _check_health(
         self, request: Dict[str, Any], context: Context, request_id: str
@@ -355,7 +370,10 @@ class OmniHandler(BaseOmniHandler):
 
         # A probe acknowledges a complete protocol result, never progress. This
         # also protects releases whose runtime checks only the first response.
-        _, request_type = parse_request_type(request, self.config.output_modalities)
+        _, request_type = parse_request_type(
+            request,
+            output_modalities_for_request(request, self.config.output_modalities),
+        )
         has_output = False
         async with aclosing(
             self._generate_openai_mode(request, context, request_id)
@@ -375,9 +393,17 @@ class OmniHandler(BaseOmniHandler):
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Single generation path for all request protocols and output modalities."""
 
+        schema_request = is_json_schema_request(request)
+        if schema_request:
+            json_schema_stage_index(
+                request,
+                self.engine_client.stage_configs,
+                output_modalities=self.config.output_modalities,
+            )
         try:
             parsed_request_raw, request_type = parse_request_type(
-                request, self.config.output_modalities
+                request,
+                output_modalities_for_request(request, self.config.output_modalities),
             )
         except ValueError as error:
             raise InvalidArgument(str(error)) from error
@@ -418,20 +444,20 @@ class OmniHandler(BaseOmniHandler):
             "prompt": inputs.prompt,
             "request_id": request_id,
         }
+        if schema_request:
+            generate_kwargs["output_modalities"] = ["text"]
         if inputs.request_type == RequestType.AUDIO_GENERATION:
             inputs.sampling_params_list = streaming_sampling_params(
                 self.engine_client, inputs.sampling_params_list
             )
         if inputs.sampling_params_list is not None:
             generate_kwargs["sampling_params_list"] = inputs.sampling_params_list
-            # Note: For diffusion paths, lora_request is embedded in sampling_params_list
-            # and will be refreshed in create_generator under the admission lock.
-            # We do NOT add it here; instead, it's updated via _apply_lora_to_sampling_params.
-        # Keep top-level LoRA only for paths that do not carry stage params.
-        if inputs.lora_request is not None and inputs.sampling_params_list is None:
+        # Diffusion embeds LoRA in stage params; text LoRA remains top-level.
+        if inputs.lora_request is not None and (
+            inputs.sampling_params_list is None or schema_request
+        ):
             generate_kwargs["lora_request"] = inputs.lora_request
 
-        previous_text = ""
         audio_stream_state = AudioStreamState() if inputs.stream_audio else None
         # Read the coerced params, not the request's: the coercion above is what
         # decides whether the engine emits disjoint deltas or whole-waveform
@@ -446,20 +472,9 @@ class OmniHandler(BaseOmniHandler):
             else None
         )
 
-        def update_previous_text(stage_output: Any, current: str) -> str:
-            if getattr(stage_output, "final_output_type", None) == "text" and getattr(
-                stage_output, "request_output", None
-            ):
-                outputs = stage_output.request_output.outputs
-                if outputs:
-                    return outputs[0].text
-            return current
-
         async def create_generator(
             admitted_lora_request: LoRARequest | None,
         ) -> AsyncIterator[Dict[str, Any]]:
-            nonlocal previous_text
-
             per_request_kwargs = dict(generate_kwargs)
             # Critical: Apply the re-resolved adapter under the admission lock.
             # This ensures that if a hot-swap occurred between build time and lock
@@ -468,7 +483,7 @@ class OmniHandler(BaseOmniHandler):
             # because AsyncOmni diffusion stages read LoRA from the params, not from
             # the top-level generate() argument.
             if admitted_lora_request is not None:
-                if inputs.sampling_params_list is not None:
+                if inputs.sampling_params_list is not None and not schema_request:
                     # Diffusion path: update embedded LoRA in sampling params
                     # This must happen BEFORE generate() is called to take effect
                     self._apply_lora_to_sampling_params(
@@ -486,14 +501,14 @@ class OmniHandler(BaseOmniHandler):
                     fps=inputs.fps,
                     response_format=inputs.response_format,
                     output_format=inputs.output_format,
-                    previous_text=previous_text,
+                    # No previous_text: with no sampling_params_list the text stage
+                    # streams as DELTA, so each outputs[0].text is new text to emit.
                     speed=inputs.speed,
                     audio_stream_state=audio_stream_state,
                     audio_aggregate_state=audio_aggregate_state,
                     input_images=inputs.input_images,
                     num_inference_steps=inputs.num_inference_steps,
                 )
-                previous_text = update_previous_text(stage_output, previous_text)
                 yield {"stage_output": stage_output, "formatted_chunk": chunk}
 
             if audio_aggregate_state is not None:
@@ -724,6 +739,15 @@ class OmniHandler(BaseOmniHandler):
     def _engine_inputs_from_chat(self, request: Dict[str, Any]) -> EngineInputs:
         """Build engine inputs from a chat completions request dict."""
 
+        schema_stage = (
+            json_schema_stage_index(
+                request,
+                self.engine_client.stage_configs,
+                output_modalities=self.config.output_modalities,
+            )
+            if is_json_schema_request(request)
+            else None
+        )
         text_prompt = self._extract_text_prompt(request)
         if text_prompt is None:
             raise ValueError("No user message found in chat completion request")
@@ -731,7 +755,28 @@ class OmniHandler(BaseOmniHandler):
         output_modalities = {
             str(modality).lower() for modality in (self.config.output_modalities or [])
         }
-        if "image" in output_modalities:
+        if schema_stage is not None:
+            prompt = OmniTextPrompt(prompt=text_prompt)
+            stages = self.engine_client.stage_configs
+            defaults = list(self.engine_client.default_sampling_params_list or [])
+            if not defaults:
+                defaults = [None] * len(stages)
+            if len(defaults) != len(stages):
+                raise InvalidArgument(UNSUPPORTED_JSON_SCHEMA_MESSAGE)
+            sampling_params_list = []
+            for default, stage in zip(defaults, stages, strict=True):
+                if default is None or isinstance(default, dict):
+                    if not is_llm_stage(stage):
+                        raise InvalidArgument(UNSUPPORTED_JSON_SCHEMA_MESSAGE)
+                    default = SamplingParams(**(default or {}))
+                sampling_params_list.append(copy.deepcopy(default))
+            sampling_params_list[schema_stage] = apply_json_schema_response_format(
+                request, sampling_params_list[schema_stage]
+            )
+            sampling_params_list = streaming_sampling_params(
+                self.engine_client, sampling_params_list
+            )
+        elif "image" in output_modalities:
             width, height = image_generation_size_from_request(request)
             prompt = build_image_generation_prompt(
                 text_prompt,
