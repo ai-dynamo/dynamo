@@ -323,7 +323,7 @@ impl WorkerSet {
         self.endpoint_id.as_ref()
     }
 
-    pub fn set_topology_target(&mut self, target: CommittedWorkerSetTarget) {
+    pub(crate) fn set_topology_target(&mut self, target: CommittedWorkerSetTarget) {
         self.endpoint_id = Some(target.endpoint.id());
         self.topology_target = Some(target);
     }
@@ -567,6 +567,12 @@ impl WorkerSet {
         self.completions_engine = Some(engine);
     }
 
+    /// Install the committed admission target directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_committed_target(&mut self, target: CommittedWorkerSetTarget) {
+        self.set_topology_target(target);
+    }
+
     /// Install the System One generate pipeline directly, for frontend tests that skip discovery.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_generate_engine(&mut self, engine: GenerateStreamingEngine) {
@@ -712,7 +718,7 @@ impl WorkerSet {
         self.lifecycle_cancellation.clone()
     }
 
-    pub fn set_lifecycle_cancellation(&mut self, cancellation: CancellationToken) {
+    pub(crate) fn set_lifecycle_cancellation(&mut self, cancellation: CancellationToken) {
         self.lifecycle_cancellation = Some(cancellation);
     }
 

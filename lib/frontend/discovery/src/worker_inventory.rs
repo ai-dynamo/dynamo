@@ -65,7 +65,7 @@ impl WorkerInventory {
     /// Whether discovery has observed `worker_id` in a group that has not committed it. A
     /// worker can publish several model cards, and a group that has committed the worker
     /// cannot vouch for another group that has not.
-    pub(crate) fn has_uncommitted_worker(&self, worker_id: u64) -> bool {
+    pub(super) fn has_uncommitted_worker(&self, worker_id: u64) -> bool {
         self.groups.lock().values().any(|group| {
             group.workers.contains_key(&worker_id) && !group.committed.contains(&worker_id)
         })

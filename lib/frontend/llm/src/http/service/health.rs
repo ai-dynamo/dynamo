@@ -179,7 +179,6 @@ mod tests {
     };
     use dynamo_state_sync::load::RouterLoadSource;
     use tokio::sync::watch;
-    use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
     const MODEL: &str = "test-model";
@@ -223,9 +222,10 @@ mod tests {
         }
     }
 
-    /// Commit a WorkerSet with one unready worker, as discovery does once it has built the
-    /// set: the worker is admitted and dispatchable, and automatic routing does not select it.
-    /// A Prefill set and an Encode set get no public engine. Every other set serves completions.
+    /// Publish a WorkerSet with one unready worker in the state that discovery commits once it
+    /// has built the set: the worker is admitted and dispatchable, and automatic routing does
+    /// not select it. A Prefill set and an Encode set get no public engine. Every other set
+    /// serves completions.
     fn commit_worker(
         manager: &ModelManager,
         endpoint: Endpoint,
@@ -256,21 +256,18 @@ mod tests {
             watch::channel(DispatchableInstances::new(vec![id], vec![id]));
         let (routable, routable_rx) = watch::channel(Vec::new());
         let committed = observation(&endpoint, role, card.model_type, id, true);
-        set.set_topology_target(CommittedWorkerSetTarget {
+        set.set_committed_target(CommittedWorkerSetTarget {
             endpoint,
             group: key.clone(),
             generation: 1,
-            card: Arc::new(card.clone()),
+            card: Arc::new(card),
             admitted_ids,
             excludes_images: false,
         });
         set.set_dispatch_watcher(dispatch_rx);
         set.set_instance_watcher(routable_rx);
-        set.set_lifecycle_cancellation(CancellationToken::new());
-        manager
-            .commit_discovery_group(&key, &key, set, vec![(key.clone(), card)], vec![])
-            .unwrap();
-        manager.publish_worker_group_observation(key, Some(committed));
+        assert!(manager.add_worker_set(MODEL, &key, set));
+        manager.set_worker_group_observation(key, Some(committed));
         WorkerWatches {
             admitted,
             dispatchable,
@@ -281,7 +278,7 @@ mod tests {
     /// Discovery has observed a worker and has not committed it yet. `commit_worker` for the
     /// same endpoint replaces the observation.
     fn observe_uncommitted(manager: &ModelManager, group: String, endpoint: &Endpoint, id: u64) {
-        manager.publish_worker_group_observation(
+        manager.set_worker_group_observation(
             group,
             Some(observation(
                 endpoint,
@@ -378,7 +375,7 @@ mod tests {
         assert_eq!(probe(router, 7).await, StatusCode::SERVICE_UNAVAILABLE);
         fixture
             .manager()
-            .publish_worker_group_observation("another-group".into(), None);
+            .set_worker_group_observation("another-group".into(), None);
         assert_eq!(probe(router, 7).await, StatusCode::NO_CONTENT);
 
         // The worker turns ready. The frontend had admitted it before, and still has.
