@@ -6,10 +6,8 @@ subtitle: Inspect replica decisions, diagnose missing inputs, and adjust runtime
 ---
 
 Compare Planner recommendations with ready workers, request latency, and errors.
-Start with the [Kubernetes getting-started guide](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
-for deployment and verification commands. Use this page to investigate a running
-Planner; use [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx)
-when the observed behavior calls for a policy change.
+When the observed behavior calls for a policy change, use
+[Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx).
 
 | Symptom | Check |
 |---|---|
@@ -72,7 +70,7 @@ Throughput prediction gauges `dynamo_planner_predicted_requests_per_second`, `dy
 
 ### Advisory mode
 
-Set `advisory: true` to run the local Planner in suggestion-only mode. This is recommended when you are evaluating a new Planner configuration, validating SLA targets, or reviewing how the Planner would react to production traffic before allowing it to scale workers.
+Set `advisory: true` to run the local Planner in suggestion-only mode. To validate a configuration this way on Kubernetes, see [Validate before you scale for real](../../../../kubernetes/auto-deployment/dynamo-planner.mdx#validate-before-you-scale-for-real).
 
 In advisory mode, the Planner still observes traffic and FPM data, computes recommended prefill and decode replica counts, logs recommendation summaries, exports predicted replica metrics, and includes recommendations in diagnostics reports. The recommendations are not applied as scaling decisions: the Planner does not execute scaling actions, send replica changes to Kubernetes or GlobalPlanner, or mutate the deployment. A planner-in-the-loop replay of an advisory configuration keeps the simulated deployment fixed, reports the recommendations, and records [retune](planner-guide.md#periodic-retune-experimental) decisions, which run only in simulation, without applying them; see [Replay in Advisory Mode](aisimulate-planner-replay.mdx#replay-in-advisory-mode).
 

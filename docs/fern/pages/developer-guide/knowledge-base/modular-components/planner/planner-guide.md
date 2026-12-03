@@ -6,10 +6,7 @@ subtitle: Find where each Planner setting is documented, and configure the perfo
 ---
 
 Deploy with [Get Started with Planner](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
-first. On Kubernetes, [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx)
-walks through latency targets, guardrails, and advisory validation. Use this page
-to find a specific setting, or to configure the performance model or periodic
-retune. The [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx)
+first. The [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx)
 lists every field, default, and validation rule.
 
 <a id="plannerconfig-reference"></a>

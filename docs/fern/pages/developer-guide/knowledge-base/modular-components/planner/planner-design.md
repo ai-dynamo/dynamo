@@ -51,9 +51,7 @@ For compatibility with existing configs and DGDR-generated planner payloads,
 `load_adjustment_interval_seconds` and `throughput_adjustment_interval_seconds`
 still define the builtin plugin fire intervals: `load_adjustment_interval_seconds`
 schedules `builtin_load_propose`, and `throughput_adjustment_interval_seconds`
-schedules `builtin_load_predict` and `builtin_throughput_propose`. The throughput
-proposer needs the same tick's prediction, so it fires only when the predict
-plugin fires. The base
+schedules the predict and throughput-propose pair above. The base
 `scheduling.scale_interval_seconds` defaults to the greatest common divisor of
 those enabled intervals, so existing load and throughput fire times are preserved.
 

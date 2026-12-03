@@ -17,14 +17,10 @@ resizing the deployment for every traffic change.
 <a id="sla-based-scaling-advanced"></a>
 <a id="documentation"></a>
 
-Choose the guide that matches your task. The Kubernetes Guide owns deployment
-commands and manifests.
-
-| Your task | Start here |
-|---|---|
-| Deploy one model on Kubernetes with built-in autoscaling | [Get Started with Planner](../../../../kubernetes/auto-deployment/planner-get-started.mdx) |
-| Adjust a Kubernetes deployment for latency targets or scaling behavior | [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx) |
-| Integrate with a custom deployment system | [Virtual Connector examples](planner-examples.md#virtual-connector) |
+Deploy one model on Kubernetes with built-in autoscaling using
+[Get Started with Planner](../../../../kubernetes/auto-deployment/planner-get-started.mdx).
+The table under [Start with the capability you need](#start-with-the-capability-you-need)
+lists where to go next.
 
 ## What Planner changes
 
@@ -80,12 +76,8 @@ your workload before relying on a policy.
 | Add and remove workers as demand changes | Built-in replica autoscaling for a configured worker topology | [Get started](../../../../kubernetes/auto-deployment/planner-get-started.mdx) |
 | Scale toward specific response-latency targets | Model-based sizing with the `sla` target | [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx) |
 | Revisit router and scaling settings as traffic changes | **Experimental** periodic retune; live retune is restricted to development clusters | [Periodic Retune](planner-guide.md#periodic-retune-experimental) |
-| Coordinate scaling across deployments | GlobalPlanner receives local scaling requests and applies shared policy | [Global Planner Guide](global-planner-guide.md) |
-
-The current GlobalPlanner workflow composes explicitly configured pools. Do not
-assume it automatically discovers worker types, creates the best pool mix, or
-searches every engine configuration. The global guide describes the supported
-composition and its limitations.
+| Coordinate scaling across deployments | GlobalPlanner receives local scaling requests and applies shared policy to explicitly configured pools | [Global Planner Guide](global-planner-guide.md) |
+| Scale from a custom deployment system | The VirtualConnector reports scaling decisions to your own orchestrator | [Virtual Connector examples](planner-examples.md#virtual-connector) |
 
 ## Current Limitations
 

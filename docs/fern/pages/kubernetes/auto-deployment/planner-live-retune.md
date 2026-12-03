@@ -15,10 +15,6 @@ Autoscaling changes how many workers serve traffic. Retune changes the router
 and Planner settings used to serve that traffic. Use it to test whether settings
 that worked for an earlier workload still suit the current request mix.
 
-Retune records recent requests, compares candidate settings in simulation, and
-keeps the current settings unless a candidate clears the configured improvement
-threshold. A simulated improvement still needs validation on the live workload.
-
 Live retune is the Kubernetes form of [Periodic Retune](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#periodic-retune-experimental).
 Every `retune.interval_seconds`, the Planner cuts the window of request traces that just ended,
 creates DynamoGraphDeploymentRequests (DGDR) v1beta2 that replay the window for a grid of KV
@@ -26,7 +22,7 @@ router and Planner parameters, scores the candidates the Runs report on `retune.
 keeps the current parameters unless a candidate beats them by more than
 `retune.min_improvement_percentage`. Outside advisory mode it then sets the winning router
 parameters on every frontend router with `PATCH /router_policy` and applies the winning Planner
-parameters to itself.
+parameters to itself. A simulated improvement still needs validation on the live workload.
 
 Live retune searches the three router knobs a DGDR Request can express,
 `overlap_score_credit`, `prefill_load_scale` and `temperature`, in one of two setups:

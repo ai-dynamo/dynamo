@@ -137,4 +137,4 @@ Set replica floors and `max_gpu_budget` before disabling advisory mode. See [Tun
 
 **Legend:** ✅ Supported; — Not applicable.
 
-Router mode does not constrain either scaling method. Load-based scaling consumes FPM directly from the engines through the Dynamo event plane, so it does not require the KV router. When runtime metrics are available, both scaling methods account for KV cache reuse through KV hit rate and speculative decoding through accepted tokens per forward pass. The Planner uses these signals for capacity estimates; it does not enable the engine features.
+Router mode does not constrain either scaling method. When runtime metrics are available, both scaling methods account for KV cache reuse through KV hit rate and speculative decoding through accepted tokens per forward pass. The Planner uses these signals for capacity estimates; it does not enable the engine features.
