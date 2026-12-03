@@ -280,6 +280,9 @@ impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
     fn raw_tools(&self) -> Option<Value> {
         // Native formatters need the original catalog without Jinja schema
         // backfill. allowed_tools narrows inner.tools only for call enforcement.
+        if let Some(tools) = self.declared_template_tools() {
+            return Some(Value::from_serialize(tools));
+        }
         self.chat_template_tools
             .as_deref()
             .or(self.inner.tools.as_deref())

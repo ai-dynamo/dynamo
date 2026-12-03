@@ -264,6 +264,7 @@ impl DeltaGenerator {
 
     /// Keep each parser event in its own choice delta so channel order survives
     /// a backend chunk containing reasoning, visible text and complete calls.
+    /// The SSE boundary splits these into single-choice chunks (`split_stream_choices`).
     fn project_token_output(
         &mut self,
         response: &mut NvCreateChatCompletionStreamResponse,
@@ -591,6 +592,42 @@ mod tests {
                     .all(|choice| choice.delta.role.is_none())
             );
             assert!(choices.iter().all(|choice| choice.logprobs.is_none()));
+
+            // Clients see one choice per chunk, in channel order (SGLang's native shape).
+            let mut with_usage = response.clone();
+            with_usage.inner.usage = Some(
+                serde_json::from_value(serde_json::json!({
+                    "prompt_tokens": 1, "completion_tokens": 4, "total_tokens": 5
+                }))
+                .unwrap(),
+            );
+            with_usage.nvext = Some(serde_json::json!({"marker": true}));
+            with_usage.llm_metrics = Some(Default::default());
+            let parts = super::super::split_stream_choices(
+                dynamo_runtime::protocols::annotated::Annotated::from_data(with_usage),
+            )
+            .collect::<Vec<_>>();
+            assert_eq!(parts.len(), 4);
+            let split: Vec<_> = parts
+                .iter()
+                .map(|part| part.data.as_ref().unwrap())
+                .collect();
+            assert!(split.iter().all(|data| data.inner.choices.len() == 1));
+            for (data, expected) in split.iter().zip(choices) {
+                assert_eq!(&data.inner.choices[0], expected);
+            }
+            assert!(split[..3].iter().all(|data| data.inner.usage.is_none()));
+            assert!(split[..3].iter().all(|data| data.nvext.is_none()));
+            assert!(split[0].llm_metrics.is_some());
+            assert!(split[1..].iter().all(|data| data.llm_metrics.is_none()));
+            assert!(
+                split[1..]
+                    .iter()
+                    .all(|data| data.tool_call_completion.is_empty())
+            );
+            assert_eq!(split[3].inner.usage.as_ref().unwrap().total_tokens, 5);
+            assert!(split[3].nvext.is_some());
+            assert!(split.iter().all(|data| data.inner.id == response.inner.id));
 
             let mut terminal = final_backend_output();
             terminal.token_parser_output = Some(Box::new(TokenParserOutput {

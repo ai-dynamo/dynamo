@@ -83,7 +83,7 @@ use crate::protocols::openai::{
     audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
     chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
-        NvCreateChatCompletionStreamResponse,
+        NvCreateChatCompletionStreamResponse, split_stream_choices,
     },
     classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
     completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
@@ -4545,7 +4545,7 @@ async fn chat_completions(
                     set_stream_semantic_error(&response, &producer_error_signal);
                 // Conversion consumes the typed error. Preserve only its cheap,
                 // borrowed classification before it becomes an SSE error string.
-                let response_error_type = response.error.as_ref().map(stream_error_type);
+                let mut response_error_type = response.error.as_ref().map(stream_error_type);
 
                 // When parallel_tool_calls is false, surface only the first tool call
                 // Keep index 0 and drop any higher indexes
@@ -4610,28 +4610,31 @@ async fn chat_completions(
                     );
                 }
 
-                // Convert to SSE event (this consumes the response).
+                // Convert to SSE events (this consumes the response), one choice per chunk.
                 // EventConverter will detect `event: "error"` and convert to SSE error events.
-                let sse_result = process_chat_response_using_event_converter_and_observe_metrics(
-                    EventConverter::from(response),
-                    &mut response_collector,
-                    &mut http_queue_guard,
-                    reasoning_field,
-                );
+                for part in split_stream_choices(response) {
+                    let sse_result =
+                        process_chat_response_using_event_converter_and_observe_metrics(
+                            EventConverter::from(part),
+                            &mut response_collector,
+                            &mut http_queue_guard,
+                            reasoning_field,
+                        );
 
-                if semantic_error && matches!(&sse_result, Ok(Some(_))) {
-                    producer_error_signal.mark_terminal_event_emitted();
-                }
+                    if semantic_error && matches!(&sse_result, Ok(Some(_))) {
+                        producer_error_signal.mark_terminal_event_emitted();
+                    }
 
-                // Side-channel events come first, then the regular data event.
-                match sse_result {
-                    Ok(Some(ev)) => events.push(Ok(ev)),
-                    Ok(None) => {}
-                    Err(e) => {
-                        if let Some(error_type) = response_error_type {
-                            producer_error_signal.set(error_type);
+                    // Side-channel events come first, then the regular data events.
+                    match sse_result {
+                        Ok(Some(ev)) => events.push(Ok(ev)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            if let Some(error_type) = response_error_type.take() {
+                                producer_error_signal.set(error_type);
+                            }
+                            events.push(Err(e));
                         }
-                        events.push(Err(e));
                     }
                 }
 

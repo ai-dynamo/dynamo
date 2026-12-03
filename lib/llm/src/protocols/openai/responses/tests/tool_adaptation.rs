@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 use super::super::*;
-use dynamo_renderer::{ChatTemplate, ContextMixins, OAIPromptFormatter, PromptFormatter};
+use dynamo_renderer::{
+    ChatTemplate, ContextMixins, OAIChatLikeRequest, OAIPromptFormatter, PromptFormatter,
+    ergo::ErgoFormatter, mistral::MistralFormatter,
+};
 use serde_json::{Value, json};
 
 const TEMPLATE: &str =
@@ -75,6 +78,145 @@ fn allowed_tools_keep_declared_catalog_in_legacy_prompt() {
         rendered.contains("beta"),
         "declared tool missing from prompt: {rendered}"
     );
+}
+
+fn prompt_tools(
+    formatter: &dyn OAIPromptFormatter,
+    chat: &NvCreateChatCompletionRequest,
+    start: &str,
+    end: &str,
+) -> Value {
+    let prompt = formatter.render(chat).unwrap();
+    let tools = prompt
+        .split_once(start)
+        .unwrap()
+        .1
+        .split_once(end)
+        .unwrap()
+        .0;
+    serde_json::from_str(tools).unwrap()
+}
+
+fn tool_names(tools: &Value) -> Vec<&str> {
+    tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn allowed_tools_keep_full_raw_catalog_for_native_formatters() {
+    use crate::protocols::openai::tools::get_json_schema_from_tools;
+
+    for mode in ["auto", "required"] {
+        let req: NvCreateResponse = serde_json::from_value(json!({
+            "model":"m", "input":"hi", "tools":[func("lookup"),
+                {"type":"namespace","name":"fs","description":"Files","tools":[func("read"),func("write")]},
+                {"type":"namespace","name":"db","description":"Database","tools":[func("read")]}
+            ],
+            "tool_choice":{"type":"allowed_tools","mode":mode,"tools":[
+                {"type":"function","namespace":"fs","name":"read"}
+            ]}
+        })).unwrap();
+        let mut chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        chat.normalize_responses_tools(false).unwrap();
+        let raw = serde_json::to_value(chat.raw_tools().unwrap()).unwrap();
+        let expected = ["lookup", "fs__read", "write", "db__read"];
+        assert_eq!(tool_names(&raw), expected);
+        let callable = chat.inner.tools.as_ref().unwrap();
+        assert_eq!(callable.len(), 1);
+        assert_eq!(callable[0].function.name, "fs__read");
+        assert_eq!(serde_json::to_value(&chat.inner.tool_choice).unwrap(), mode);
+        let schema = get_json_schema_from_tools(
+            chat.inner.tool_choice.as_ref(),
+            chat.inner.tools.as_deref(),
+            None,
+        )
+        .unwrap();
+        if mode == "required" {
+            let schema = schema.unwrap();
+            let alternatives = schema["items"]["anyOf"].as_array().unwrap();
+            assert_eq!(alternatives.len(), 1);
+            assert_eq!(
+                alternatives[0]["properties"]["name"]["enum"],
+                json!(["fs__read"])
+            );
+        } else {
+            assert!(schema.is_none());
+        }
+
+        let formatters: [(Box<dyn OAIPromptFormatter>, &str, &str); 2] = [
+            (Box::new(ErgoFormatter), "```json\n", "\n```"),
+            (
+                Box::new(MistralFormatter::new(13, None).unwrap()),
+                "[AVAILABLE_TOOLS]",
+                "[/AVAILABLE_TOOLS]",
+            ),
+        ];
+        for (formatter, start, end) in formatters {
+            let rendered = prompt_tools(formatter.as_ref(), &chat, start, end);
+            assert_eq!(tool_names(&rendered), expected);
+        }
+    }
+}
+
+#[test]
+fn named_namespace_choice_matches_raw_alias_in_native_prompt() {
+    let req: NvCreateResponse = serde_json::from_value(json!({
+        "model":"m", "input":"hi", "tools":[
+            {"type":"namespace","name":"fs","description":"Files","tools":[func("read")]},
+            {"type":"namespace","name":"db","description":"Database","tools":[func("read")]}
+        ],
+        "tool_choice":{"type":"function","name":"fs.read"}
+    }))
+    .unwrap();
+    let mut chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+    chat.normalize_responses_tools(false).unwrap();
+    let raw = serde_json::to_value(chat.raw_tools().unwrap()).unwrap();
+    assert_eq!(tool_names(&raw), ["fs__read", "db__read"]);
+    let choice = serde_json::to_value(chat.tool_choice().unwrap()).unwrap();
+    assert_eq!(choice["function"]["name"], "fs__read");
+    let rendered = prompt_tools(&ErgoFormatter, &chat, "```json\n", "\n```");
+    assert_eq!(tool_names(&rendered), ["fs__read"]);
+}
+
+#[test]
+fn native_raw_tools_preserve_unrepaired_schema_for_responses_and_chat() {
+    let response: NvCreateResponse = serde_json::from_value(json!({
+        "model":"m", "input":"hi", "tools":[
+            {"type":"function","name":"lookup","parameters":{}}
+        ]
+    }))
+    .unwrap();
+    let chat: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+        "model":"m", "messages":[{"role":"user","content":"hi"}], "tools":[
+            {"type":"function","function":{"name":"lookup","parameters":{}}}
+        ]
+    }))
+    .unwrap();
+    let formatter = MistralFormatter::new(13, None).unwrap();
+    for request in [
+        NvCreateChatCompletionRequest::try_from(response).unwrap(),
+        chat,
+    ] {
+        let raw = serde_json::to_value(request.raw_tools().unwrap()).unwrap();
+        assert_eq!(raw[0]["function"]["parameters"], json!({}));
+        let repaired = serde_json::to_value(request.tools().unwrap()).unwrap();
+        assert_ne!(
+            repaired[0]["function"]["parameters"],
+            raw[0]["function"]["parameters"]
+        );
+        let rendered = prompt_tools(
+            &formatter,
+            &request,
+            "[AVAILABLE_TOOLS]",
+            "[/AVAILABLE_TOOLS]",
+        );
+        assert_eq!(tool_names(&rendered), ["lookup"]);
+        assert_eq!(rendered[0]["function"]["parameters"], json!({}));
+    }
 }
 
 #[test]
