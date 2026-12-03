@@ -355,13 +355,16 @@ async fn handle_request(
         SystemOnePhase::Preflight,
         preflight_started.elapsed().as_secs_f64(),
     );
-    if let PreparedDecision::DynamoFrontend(branches) = &branches {
-        metrics.observe_systemone_work(
+    match &branches {
+        PreparedDecision::DynamoFrontend(branches) => metrics.observe_systemone_work(
             metric_model,
             branches.len(),
             branches.iter().map(|branch| branch.prompt_ids.len()).sum(),
             branches.iter().map(|branch| branch.label_ids.len()).sum(),
-        );
+        ),
+        PreparedDecision::WorkerCanonicalV1(_) => {
+            metrics.observe_systemone_admission(metric_model, request.questions.len());
+        }
     }
 
     let parent = Context::with_id_and_metadata((), request_id.clone(), Default::default());
@@ -548,24 +551,14 @@ async fn dispatch(
             .await
         }
         PreparedDecision::WorkerCanonicalV1(native) => {
-            let started = Instant::now();
             let result =
                 worker::execute(&selection, native, &request_id, parent_context.clone()).await;
-            metrics.observe_systemone_phase(
-                &selection.canonical_model,
-                SystemOnePhase::FirstBranch,
-                started.elapsed().as_secs_f64(),
-            );
             if let Ok((_, usage)) = &result {
-                metrics.observe_systemone_work(
+                metrics.observe_systemone_tokens(
                     &selection.canonical_model,
-                    request.questions.len(),
                     usage.input_tokens as usize,
                     0,
                 );
-                if let Some(cached) = usage.cached_tokens {
-                    metrics.observe_systemone_branch(&selection.canonical_model, cached as usize);
-                }
             }
             result
         }

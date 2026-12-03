@@ -408,7 +408,6 @@ mod tests {
             ("questions", 6.0),
             ("input_tokens", 20.0),
             ("candidate_ids", 0.0),
-            ("cached_tokens", 4.0),
         ] {
             let family = families
                 .iter()
@@ -422,17 +421,26 @@ mod tests {
             .iter()
             .find(|family| family.name().ends_with("_systemone_phase_seconds"))
             .unwrap();
-        let first_branch = phases
-            .get_metric()
+        assert!(!phases.get_metric().iter().any(|metric| {
+            metric
+                .get_label()
+                .iter()
+                .any(|label| label.name() == "phase" && label.value() == "first_branch")
+        }));
+        assert!(
+            !families
+                .iter()
+                .any(|family| family.name().ends_with("_systemone_cached_tokens"))
+        );
+        let admitted = families
             .iter()
-            .find(|metric| {
-                metric
-                    .get_label()
-                    .iter()
-                    .any(|label| label.name() == "phase" && label.value() == "first_branch")
+            .find(|family| {
+                family
+                    .name()
+                    .ends_with("_systemone_admitted_branches_total")
             })
             .unwrap();
-        assert_eq!(first_branch.get_histogram().sample_count(), 2);
+        assert_eq!(admitted.get_metric()[0].get_counter().value(), 6.0);
         members.send_replace(vec![]);
         assert!(matches!(
             state
@@ -440,6 +448,74 @@ mod tests {
                 .get_systemone_execution_selection("public-model", |caps| caps.max_candidates >= 2),
             Err(dynamo_discovery::SystemOneSelectionError::Unavailable)
         ));
+    }
+
+    #[tokio::test]
+    async fn canonical_admission_is_counted_when_worker_results_fail() {
+        for (reply, expected) in [
+            (Reply::Good, StatusCode::OK),
+            (Reply::ErrorAfterResult, StatusCode::SERVICE_UNAVAILABLE),
+            (Reply::InvalidUsage, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let service = service_v2::HttpService::builder().build().unwrap();
+            let state = service.state_clone();
+            let registry = prometheus::Registry::new();
+            state.metrics_clone().register(&registry).unwrap();
+            let _members = register(&state, CanonicalWorker::new(reply, None));
+            let available = state.systemone_admission().available_permits();
+            let request = dynamo_decisions::parse_request(
+                &serde_json::to_vec(&json!({
+                    "model":"public-model", "input":"test", "questions":[
+                        {"type":"predicate", "instructions":"First?"},
+                        {"type":"predicate", "instructions":"Second?"}
+                    ]
+                }))
+                .unwrap(),
+                dynamo_decisions::Route::Decisions,
+            )
+            .unwrap();
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                super::super::handle_request(state.clone(), "admission-metrics".into(), request),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), expected);
+            assert_eq!(state.systemone_admission().available_permits(), available);
+            let families = registry.gather();
+            let admitted = families
+                .iter()
+                .find(|family| {
+                    family
+                        .name()
+                        .ends_with("_systemone_admitted_branches_total")
+                })
+                .unwrap();
+            assert_eq!(admitted.get_metric()[0].get_counter().value(), 2.0);
+            let questions = families
+                .iter()
+                .find(|family| family.name().ends_with("_systemone_questions"))
+                .unwrap()
+                .get_metric()[0]
+                .get_histogram();
+            assert_eq!(questions.sample_count(), 1);
+            assert_eq!(questions.sample_sum(), 2.0);
+            for suffix in ["input_tokens", "candidate_ids"] {
+                let work = families
+                    .iter()
+                    .find(|family| family.name().ends_with(&format!("_systemone_{suffix}")));
+                if expected.is_success() {
+                    let histogram = work.unwrap().get_metric()[0].get_histogram();
+                    assert_eq!(histogram.sample_count(), 1);
+                    assert_eq!(
+                        histogram.sample_sum(),
+                        if suffix == "input_tokens" { 10.0 } else { 0.0 }
+                    );
+                } else {
+                    assert!(work.is_none());
+                }
+            }
+        }
     }
 
     fn canonical_request() -> CanonicalRequest {
