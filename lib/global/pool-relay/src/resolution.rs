@@ -206,7 +206,8 @@ pub(crate) fn resolve_indexer_domain(
     card: &ModelDeploymentCard,
     serving_endpoint: &EndpointId,
 ) -> Result<ResolvedIndexerDomain, KvQuerySemanticsError> {
-    let hash_format = KvQueryHashFormat::from_enable_eagle(card.runtime_config.enable_eagle);
+    let hash_format =
+        KvQueryHashFormat::from_lookahead_tokens(card.runtime_config.hash_lookahead_tokens())?;
     let query_semantics = KvQuerySemantics::new(card.kv_cache_block_size, hash_format)?;
     let spec = card.indexer_identity.as_ref();
     let semantic_material = CanonicalIdentityMaterial::cache_semantics(

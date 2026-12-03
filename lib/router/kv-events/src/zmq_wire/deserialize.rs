@@ -44,15 +44,6 @@ enum BlockStoredNamespace {
     SglangMetadata { cache_salt: String },
 }
 
-/// Positional `lookahead_token_ids` slot; any other shape is ignored.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum LookaheadSlot {
-    Tokens(Vec<Vec<u64>>),
-    #[allow(dead_code)]
-    Other(IgnoredAny),
-}
-
 impl<'de> Visitor<'de> for RawKvEventVisitor {
     type Value = RawKvEvent;
 
@@ -277,17 +268,6 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                     trailing[trailing_len] = field;
                     trailing_len += 1;
                 }
-                // vLLM's fixed layout continues with `session_id` (index 14) and
-                // `lookahead_token_ids` (index 15) after the five trailing fields.
-                let mut lookahead_token_ids = None;
-                if trailing_len == trailing.len() {
-                    let _session_id = seq.next_element::<IgnoredAny>()?;
-                    if let Some(Some(LookaheadSlot::Tokens(tokens))) =
-                        seq.next_element::<Option<LookaheadSlot>>()?
-                    {
-                        lookahead_token_ids = Some(tokens);
-                    }
-                }
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
 
                 let parsed = parse_block_stored_trailing::<A::Error>(trailing, trailing_len)?;
@@ -295,13 +275,7 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 let cache_namespace = cache_namespace.or_else(|| {
                     extra_keys_to_cache_namespace(extra_keys.as_deref(), lora_name.as_deref())
                 });
-                let (raw_token_ids, lookahead_tokens) = normalize_token_ids(token_ids);
-                let (mut raw_token_ids, lookahead_tokens) = apply_lookahead_token_ids(
-                    raw_token_ids,
-                    lookahead_tokens,
-                    block_size,
-                    lookahead_token_ids,
-                );
+                let (mut raw_token_ids, lookahead_tokens) = normalize_token_ids(token_ids);
                 mark_first_raw_key_block(&mut raw_token_ids, block_size, extra_keys.as_deref());
                 let block_mm_infos = parsed
                     .block_mm_infos

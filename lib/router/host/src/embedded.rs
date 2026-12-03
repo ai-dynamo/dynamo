@@ -675,7 +675,7 @@ mod tests {
                 .to_string(),
             serde_json::json!({"0": "tcp://engine:5557", "1": "tcp://engine:5558"}),
         );
-        let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
+        let request = worker_request_from_runtime_config(7, &config, &key, 16, 0);
         assert_eq!(
             request.kv_events_endpoints,
             HashMap::from([
@@ -691,7 +691,7 @@ mod tests {
                 .to_string(),
             true.into(),
         );
-        let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
+        let request = worker_request_from_runtime_config(7, &config, &key, 16, 0);
         assert_eq!(request.idempotent_stores, Some(true));
     }
 
