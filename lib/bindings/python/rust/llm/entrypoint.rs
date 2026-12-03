@@ -672,7 +672,14 @@ impl EntrypointArgs {
         runtime_config.validate_config()?;
 
         // TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
-        let _ = enable_anthropic_api;
+        if enable_anthropic_api.is_some() {
+            static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+            WARN_ONCE.call_once(|| {
+                tracing::warn!(
+                    "enable_anthropic_api is deprecated and ignored and will be removed in v1.9; /v1/messages is on by default"
+                );
+            });
+        }
         let mut frontend_api_config = FrontendApiConfig::from_optional_flags(
             enable_systemone_api,
             strip_anthropic_preamble,
