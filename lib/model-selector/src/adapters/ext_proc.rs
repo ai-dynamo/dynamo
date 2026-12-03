@@ -22,7 +22,7 @@ use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use url::Url;
 
 use crate::headers::HeaderFilter;
@@ -30,6 +30,7 @@ use crate::proto::envoy::config::core::v3::{
     HeaderMap as EnvoyHeaderMap, HeaderValue as EnvoyHeaderValue,
 };
 use crate::proto::envoy::extensions::filters::http::ext_proc::v3::processing_mode::BodySendMode;
+use crate::proto::envoy::service::ext_proc::v3::common_response::ResponseStatus;
 use crate::proto::envoy::service::ext_proc::v3::external_processor_client::ExternalProcessorClient;
 use crate::proto::envoy::service::ext_proc::v3::{
     BodyMutation, CommonResponse, HeaderMutation, HttpBody, HttpHeaders, ImmediateResponse,
@@ -113,12 +114,22 @@ impl ExtProcModelSelector {
         if model_header.is_empty() {
             return Err("ext-proc model_header must be nonempty".to_owned());
         }
-        let authority = config
-            .authority
-            .unwrap_or_else(|| config.endpoint.host_str().unwrap_or("localhost").to_owned());
-        let endpoint = Endpoint::from_shared(config.endpoint.to_string())
+        let host = config
+            .endpoint
+            .host_str()
+            .ok_or_else(|| format!("ext-proc endpoint missing host: {}", config.endpoint))?;
+        let authority = config.authority.unwrap_or_else(|| host.to_owned());
+        let mut endpoint = Endpoint::from_shared(config.endpoint.to_string())
             .map_err(|error| format!("invalid ext-proc gRPC endpoint: {error}"))?
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms.max(1)));
+        if config.endpoint.scheme() == "https" {
+            let tls = ClientTlsConfig::new()
+                .with_webpki_roots()
+                .domain_name(host.to_owned());
+            endpoint = endpoint
+                .tls_config(tls)
+                .map_err(|error| format!("configure ext-proc TLS: {error}"))?;
+        }
         let virtual_models = config
             .virtual_models
             .into_iter()
@@ -170,13 +181,15 @@ impl ExtProcModelSelector {
     fn apply_common_response(
         &self,
         common: &CommonResponse,
+        allow_body_mutation: bool,
         selected_model: &mut Option<String>,
         response_headers: &mut Vec<(HeaderName, HeaderValue)>,
     ) {
         if let Some(mutation) = &common.header_mutation {
             self.extract_header_mutation(mutation, selected_model, response_headers);
         }
-        if let Some(body_mutation) = &common.body_mutation
+        if allow_body_mutation
+            && let Some(body_mutation) = &common.body_mutation
             && let Some(model) = extract_model_from_body_mutation(body_mutation)
         {
             // Only fall back to rewritten body model if the authoritative
@@ -320,7 +333,7 @@ impl ModelSelector for ExtProcModelSelector {
                 )
             })?;
 
-        let skip_body = header_resp
+        let mut skip_body = header_resp
             .mode_override
             .as_ref()
             .is_some_and(|mode| mode.request_body_mode == BodySendMode::None as i32);
@@ -331,7 +344,16 @@ impl ModelSelector for ExtProcModelSelector {
             }
             Some(processing_response::Response::RequestHeaders(headers_resp)) => {
                 if let Some(common) = &headers_resp.response {
-                    self.apply_common_response(common, &mut selected_model, &mut response_headers);
+                    let replace = common.status == ResponseStatus::ContinueAndReplace as i32;
+                    self.apply_common_response(
+                        common,
+                        replace,
+                        &mut selected_model,
+                        &mut response_headers,
+                    );
+                    if replace {
+                        skip_body = true;
+                    }
                 }
             }
             other => {
@@ -341,7 +363,6 @@ impl ModelSelector for ExtProcModelSelector {
             }
         }
 
-        // Phase 2: send RequestBody (if present and not skipped by mode_override).
         if !skip_body && let Some(raw_body) = request.raw_body {
             let body_req = ProcessingRequest {
                 request: Some(processing_request::Request::RequestBody(HttpBody {
@@ -375,6 +396,7 @@ impl ModelSelector for ExtProcModelSelector {
                     if let Some(common) = &body_resp.response {
                         self.apply_common_response(
                             common,
+                            true,
                             &mut selected_model,
                             &mut response_headers,
                         );
@@ -390,7 +412,22 @@ impl ModelSelector for ExtProcModelSelector {
             drop(tx);
         }
 
-        let target = selected_model.unwrap_or_else(|| request.requested_model.to_owned());
+        let target = match selected_model {
+            Some(model) => model,
+            None => {
+                let is_virtual = self
+                    .virtual_models
+                    .iter()
+                    .any(|model| model.id == request.requested_model);
+                if is_virtual {
+                    return Err(ModelSelectionError::InvalidResponse(format!(
+                        "ext_proc did not resolve virtual model `{}`",
+                        request.requested_model
+                    )));
+                }
+                request.requested_model.to_owned()
+            }
+        };
         let mut decision = ModelSelectionDecision::new(target);
         for (name, value) in response_headers {
             decision = decision.with_response_header(name, value);
@@ -571,9 +608,12 @@ mod tests {
         server.abort();
     }
 
+    #[derive(Clone, Copy)]
     enum MockBehavior {
         BodyRewriteOnly(&'static str),
         Immediate(u16, &'static str),
+        ContinueAndReplace(&'static str),
+        NoModelMutation,
     }
 
     struct ScriptedExtProc {
@@ -590,10 +630,7 @@ mod tests {
             request: Request<Streaming<ProcessingRequest>>,
         ) -> Result<Response<Self::ProcessStream>, Status> {
             let mut inbound = request.into_inner();
-            let behavior = match &self.behavior {
-                MockBehavior::BodyRewriteOnly(model) => MockBehavior::BodyRewriteOnly(model),
-                MockBehavior::Immediate(code, body) => MockBehavior::Immediate(*code, body),
-            };
+            let behavior = self.behavior;
             let (tx, rx) = mpsc::channel(4);
 
             tokio::spawn(async move {
@@ -617,7 +654,33 @@ mod tests {
                                     ),
                                     ..Default::default()
                                 },
-                                MockBehavior::BodyRewriteOnly(_) => ProcessingResponse {
+                                MockBehavior::ContinueAndReplace(model) => {
+                                    let rewritten =
+                                        format!(r#"{{"model":"{model}","messages":[]}}"#);
+                                    ProcessingResponse {
+                                        response: Some(
+                                            processing_response::Response::RequestHeaders(
+                                                HeadersResponse {
+                                                    response: Some(CommonResponse {
+                                                        status: ResponseStatus::ContinueAndReplace
+                                                            as i32,
+                                                        body_mutation: Some(BodyMutation {
+                                                            mutation: Some(
+                                                                body_mutation::Mutation::Body(
+                                                                    rewritten.into_bytes(),
+                                                                ),
+                                                            ),
+                                                        }),
+                                                        ..Default::default()
+                                                    }),
+                                                },
+                                            ),
+                                        ),
+                                        ..Default::default()
+                                    }
+                                }
+                                MockBehavior::BodyRewriteOnly(_)
+                                | MockBehavior::NoModelMutation => ProcessingResponse {
                                     response: Some(processing_response::Response::RequestHeaders(
                                         HeadersResponse {
                                             response: Some(CommonResponse::default()),
@@ -627,12 +690,15 @@ mod tests {
                                 },
                             };
                             let _ = tx.send(Ok(resp)).await;
-                            if matches!(behavior, MockBehavior::Immediate(_, _)) {
+                            if matches!(
+                                behavior,
+                                MockBehavior::Immediate(_, _) | MockBehavior::ContinueAndReplace(_)
+                            ) {
                                 break;
                             }
                         }
-                        Some(processing_request::Request::RequestBody(_)) => {
-                            if let MockBehavior::BodyRewriteOnly(model) = behavior {
+                        Some(processing_request::Request::RequestBody(_)) => match behavior {
+                            MockBehavior::BodyRewriteOnly(model) => {
                                 let rewritten = format!(r#"{{"model":"{model}","messages":[]}}"#);
                                 let resp = ProcessingResponse {
                                     response: Some(processing_response::Response::RequestBody(
@@ -651,7 +717,19 @@ mod tests {
                                 };
                                 let _ = tx.send(Ok(resp)).await;
                             }
-                        }
+                            MockBehavior::NoModelMutation => {
+                                let resp = ProcessingResponse {
+                                    response: Some(processing_response::Response::RequestBody(
+                                        BodyResponse {
+                                            response: Some(CommonResponse::default()),
+                                        },
+                                    )),
+                                    ..Default::default()
+                                };
+                                let _ = tx.send(Ok(resp)).await;
+                            }
+                            _ => {}
+                        },
                         _ => {}
                     }
                 }
@@ -741,5 +819,73 @@ mod tests {
 
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn ends_request_phase_on_continue_and_replace_and_rejects_unresolved_virtual_model() {
+        // 1. CONTINUE_AND_REPLACE ends the request phase without expecting a RequestBody response.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let replace_server = tokio::spawn(async move {
+            Server::builder()
+                .add_service(ExternalProcessorServer::new(ScriptedExtProc {
+                    behavior: MockBehavior::ContinueAndReplace("replaced-model"),
+                }))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let selector = ExtProcModelSelector::new(ExtProcSelectorConfig {
+            endpoint: format!("http://{addr}").parse().unwrap(),
+            virtual_models: vec!["auto".to_owned()],
+            handle_all: false,
+            model_header: DEFAULT_EXT_PROC_MODEL_HEADER.to_owned(),
+            forward_headers: vec![],
+            connect_timeout_ms: 2_000,
+            authority: None,
+        })
+        .unwrap();
+        let catalog = StaticCatalogView::new(["replaced-model"]);
+        let headers = HeaderMap::new();
+        let req = ModelSelectionRequest::new("auto", "/v1/chat/completions", &headers)
+            .with_raw_body(Some(br#"{"model":"auto"}"#));
+        let decision = selector.select(&req, &catalog).await.unwrap();
+        assert_eq!(decision.selected_model, "replaced-model");
+        replace_server.abort();
+
+        // 2. Unresolved virtual model returns InvalidResponse, while concrete pass-through under handle_all succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let noop_server = tokio::spawn(async move {
+            Server::builder()
+                .add_service(ExternalProcessorServer::new(ScriptedExtProc {
+                    behavior: MockBehavior::NoModelMutation,
+                }))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let selector = ExtProcModelSelector::new(ExtProcSelectorConfig {
+            endpoint: format!("http://{addr}").parse().unwrap(),
+            virtual_models: vec!["auto".to_owned()],
+            handle_all: true,
+            model_header: DEFAULT_EXT_PROC_MODEL_HEADER.to_owned(),
+            forward_headers: vec![],
+            connect_timeout_ms: 2_000,
+            authority: None,
+        })
+        .unwrap();
+
+        let err = selector.select(&req, &catalog).await.unwrap_err();
+        assert!(matches!(err, ModelSelectionError::InvalidResponse(_)));
+
+        let concrete =
+            ModelSelectionRequest::new("concrete-model", "/v1/chat/completions", &headers)
+                .with_raw_body(Some(br#"{"model":"concrete-model"}"#));
+        let decision = selector.select(&concrete, &catalog).await.unwrap();
+        assert_eq!(decision.selected_model, "concrete-model");
+        noop_server.abort();
     }
 }

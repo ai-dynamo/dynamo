@@ -8,6 +8,7 @@
 //! contract.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
@@ -53,6 +54,14 @@ pub struct HttpSelectorConfig {
     /// example an internal service token).
     #[serde(default)]
     pub static_headers: BTreeMap<String, String>,
+    /// Allow credential-bearing `static_headers` (`authorization`, `x-api-key`,
+    /// `cookie`, `proxy-authorization`) over plaintext `http://` endpoints.
+    /// Defaults to `false` (HTTPS required when sending credentials).
+    #[serde(default)]
+    pub allow_insecure_http_credentials: bool,
+    /// Timeout in milliseconds for async `on_outcome` POST callbacks (default 5000).
+    #[serde(default = "default_outcome_timeout_ms")]
+    pub outcome_timeout_ms: u64,
 }
 
 fn default_virtual_models() -> Vec<String> {
@@ -61,6 +70,10 @@ fn default_virtual_models() -> Vec<String> {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_outcome_timeout_ms() -> u64 {
+    5_000
 }
 
 #[derive(Serialize)]
@@ -106,6 +119,7 @@ pub struct HttpModelSelector {
     client: reqwest::Client,
     url: Url,
     outcome_url: Option<Url>,
+    outcome_timeout: Duration,
     virtual_models: Vec<VirtualModel>,
     handle_all: bool,
     include_body: bool,
@@ -126,17 +140,22 @@ impl HttpModelSelector {
         config: HttpSelectorConfig,
         client: reqwest::Client,
     ) -> Result<Self, String> {
-        validate_http_url(&config.url, "url")?;
-        if let Some(outcome_url) = &config.outcome_url {
-            validate_http_url(outcome_url, "outcome_url")?;
-        }
         let mut static_headers = Vec::with_capacity(config.static_headers.len());
+        let mut has_credentials = false;
         for (name, value) in config.static_headers {
             let header_name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|error| format!("invalid static header name {name:?}: {error}"))?;
             let header_value = HeaderValue::from_str(&value)
                 .map_err(|error| format!("invalid static header value for {name:?}: {error}"))?;
+            if is_credential_header(header_name.as_str()) {
+                has_credentials = true;
+            }
             static_headers.push((header_name, header_value));
+        }
+        let require_https = has_credentials && !config.allow_insecure_http_credentials;
+        validate_http_url(&config.url, "url", require_https)?;
+        if let Some(outcome_url) = &config.outcome_url {
+            validate_http_url(outcome_url, "outcome_url", require_https)?;
         }
         let virtual_models = config
             .virtual_models
@@ -148,6 +167,7 @@ impl HttpModelSelector {
             client,
             url: config.url,
             outcome_url: config.outcome_url,
+            outcome_timeout: Duration::from_millis(config.outcome_timeout_ms.max(1)),
             virtual_models,
             handle_all: config.handle_all,
             include_body: config.include_body,
@@ -158,10 +178,23 @@ impl HttpModelSelector {
     }
 }
 
-fn validate_http_url(url: &Url, field: &str) -> Result<(), String> {
+fn is_credential_header(name: &str) -> bool {
+    matches!(
+        name,
+        "authorization" | "proxy-authorization" | "x-api-key" | "cookie"
+    )
+}
+
+fn validate_http_url(url: &Url, field: &str, require_https: bool) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(format!(
             "http model selector {field} must be an http(s) URL, got {url}"
+        ));
+    }
+    if require_https && url.scheme() != "https" {
+        return Err(format!(
+            "http model selector {field} must use https:// when static_headers contain credentials \
+             (set allow_insecure_http_credentials: true to override), got {url}"
         ));
     }
     Ok(())
@@ -291,7 +324,11 @@ impl ModelSelector for HttpModelSelector {
             duration_ms: outcome.duration.as_secs_f64() * 1000.0,
             cancelled: outcome.cancelled,
         };
-        let mut req = self.client.post(url.clone()).json(&payload);
+        let mut req = self
+            .client
+            .post(url.clone())
+            .timeout(self.outcome_timeout)
+            .json(&payload);
         for (name, value) in &self.static_headers {
             req = req.header(name, value);
         }
@@ -369,6 +406,8 @@ mod tests {
             include_catalog: true,
             forward_headers: vec![],
             static_headers: BTreeMap::new(),
+            allow_insecure_http_credentials: false,
+            outcome_timeout_ms: 5_000,
         })
         .unwrap();
 
@@ -418,6 +457,81 @@ mod tests {
         assert_eq!(reported["decision_id"], "dec-42");
         assert_eq!(reported["status"], 200);
 
+        server.abort();
+    }
+
+    #[test]
+    fn rejects_plaintext_http_when_static_headers_carry_credentials() {
+        let mut creds = BTreeMap::new();
+        creds.insert("Authorization".to_owned(), "Bearer secret".to_owned());
+
+        let base = HttpSelectorConfig {
+            url: "http://selector.internal:9000/select".parse().unwrap(),
+            outcome_url: None,
+            virtual_models: vec!["auto".to_owned()],
+            handle_all: false,
+            include_body: true,
+            include_catalog: true,
+            forward_headers: vec![],
+            static_headers: creds,
+            allow_insecure_http_credentials: false,
+            outcome_timeout_ms: 5_000,
+        };
+        assert!(HttpModelSelector::new(base.clone()).is_err());
+
+        let mut https_cfg = base.clone();
+        https_cfg.url = "https://selector.internal:9000/select".parse().unwrap();
+        assert!(HttpModelSelector::new(https_cfg).is_ok());
+
+        let mut mixed_cfg = base.clone();
+        mixed_cfg.url = "https://selector.internal:9000/select".parse().unwrap();
+        mixed_cfg.outcome_url = Some("http://selector.internal:9000/outcome".parse().unwrap());
+        assert!(HttpModelSelector::new(mixed_cfg).is_err());
+
+        let mut opt_in = base;
+        opt_in.allow_insecure_http_credentials = true;
+        assert!(HttpModelSelector::new(opt_in).is_ok());
+    }
+
+    #[tokio::test]
+    async fn outcome_request_obeys_configured_timeout() {
+        let app = Router::new().route(
+            "/v1/outcome",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                StatusCode::NO_CONTENT
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let selector = HttpModelSelector::with_client(
+            HttpSelectorConfig {
+                url: format!("http://{addr}/v1/select").parse().unwrap(),
+                outcome_url: Some(format!("http://{addr}/v1/outcome").parse().unwrap()),
+                virtual_models: vec!["auto".to_owned()],
+                handle_all: false,
+                include_body: false,
+                include_catalog: false,
+                forward_headers: vec![],
+                static_headers: BTreeMap::new(),
+                allow_insecure_http_credentials: false,
+                outcome_timeout_ms: 40,
+            },
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        selector
+            .on_outcome(ModelSelectionOutcome::new(
+                "auto",
+                "m1",
+                Duration::from_millis(5),
+            ))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
         server.abort();
     }
 }

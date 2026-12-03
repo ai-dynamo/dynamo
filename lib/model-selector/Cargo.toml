@@ -29,7 +29,7 @@ serde_yaml = "0.9.34"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true, features = ["sync"], optional = true }
-tonic = { workspace = true, optional = true }
+tonic = { workspace = true, features = ["tls-ring", "tls-webpki-roots"], optional = true }
 tracing = { workspace = true }
 url = { workspace = true }
 

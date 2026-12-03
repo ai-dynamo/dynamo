@@ -42,6 +42,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tracing::Instrument;
 use url::Url;
 
 use crate::metrics::{Metrics, ResponseMetrics};
@@ -302,9 +303,12 @@ impl Drop for OutcomeGuard {
         .with_decision_id(self.decision_id.take())
         .with_status(self.status)
         .with_cancelled(!self.completed);
-        tokio::spawn(async move {
-            selector.on_outcome(outcome).await;
-        });
+        tokio::spawn(
+            async move {
+                selector.on_outcome(outcome).await;
+            }
+            .in_current_span(),
+        );
     }
 }
 
@@ -544,6 +548,9 @@ async fn forward(
     let mut headers = upstream.headers().clone();
     remove_hop_headers(&mut headers);
     for (name, value) in selector_response_headers {
+        if is_disallowed_selector_response_header(&name) {
+            continue;
+        }
         headers.append(name, value);
     }
     let expected_bytes = outcome_guard
@@ -577,12 +584,28 @@ async fn forward(
     response
 }
 
+fn is_disallowed_selector_response_header(name: &HeaderName) -> bool {
+    name == header::CONTENT_LENGTH
+        || name == header::TRANSFER_ENCODING
+        || name == header::CONNECTION
+        || name == header::TE
+        || name == header::TRAILER
+        || name == header::UPGRADE
+        || name == header::PROXY_AUTHENTICATE
+        || name == header::PROXY_AUTHORIZATION
+        || name.as_str().eq_ignore_ascii_case("keep-alive")
+}
+
 fn model_selector_error_response(metrics: &Metrics, failure: ModelSelectionError) -> Response {
     match failure {
         ModelSelectionError::Rejected { status, message } => {
             metrics.rejected(error_type::VALIDATION);
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
             error(status, message)
+        }
+        ModelSelectionError::MissingInput(message) => {
+            metrics.rejected(error_type::VALIDATION);
+            error(StatusCode::BAD_REQUEST, message)
         }
         ModelSelectionError::BodyTooLarge { size, limit } => {
             metrics.rejected(error_type::VALIDATION);

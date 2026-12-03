@@ -344,6 +344,8 @@ pub enum ModelSelectionError {
     CircuitOpen,
     #[error("request body size {size} bytes exceeds model selector limit of {limit} bytes")]
     BodyTooLarge { size: usize, limit: usize },
+    #[error("missing required input for model selection: {0}")]
+    MissingInput(String),
     #[error("invalid response from model selector: {0}")]
     InvalidResponse(String),
     #[error("model selector rejected request (status {status}): {message}")]
@@ -360,6 +362,7 @@ impl ModelSelectionError {
             Self::Timeout(_) => "timeout",
             Self::CircuitOpen => "breaker_open",
             Self::BodyTooLarge { .. } => "body_too_large",
+            Self::MissingInput(_) => "missing_input",
             Self::InvalidResponse(_) => "invalid_response",
             Self::Rejected { .. } => "rejected",
             Self::Internal(_) => "internal",
@@ -367,8 +370,8 @@ impl ModelSelectionError {
     }
 
     /// Whether this error indicates backend/transport trouble that should trip
-    /// a circuit breaker (as opposed to a client-driven rejection or oversize
-    /// request).
+    /// a circuit breaker (as opposed to a client-driven rejection, missing
+    /// request input, or oversize request).
     pub fn counts_toward_breaker(&self) -> bool {
         matches!(
             self,

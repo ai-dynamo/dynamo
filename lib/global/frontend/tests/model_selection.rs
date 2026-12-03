@@ -356,7 +356,10 @@ async fn http_webhook_selector_routes_strips_credentials_and_posts_outcome() {
                     Json(json!({
                         "model": chosen,
                         "decision_id": "http-dec-1",
-                        "response_headers": {"x-router-mode": "http-webhook"}
+                        "response_headers": {
+                            "x-router-mode": "http-webhook",
+                            "content-length": "0"
+                        }
                     }))
                 },
             ),
@@ -391,6 +394,8 @@ async fn http_webhook_selector_routes_strips_credentials_and_posts_outcome() {
             include_catalog: true,
             forward_headers: vec![],
             static_headers: Default::default(),
+            allow_insecure_http_credentials: false,
+            outcome_timeout_ms: 5_000,
         })
         .unwrap(),
     );
@@ -767,7 +772,7 @@ async fn resilient_selector_falls_back_on_timeout_and_exports_metrics() {
         "missing timeout counter:\n{metrics_text}"
     );
     assert!(
-        metrics_text.contains("dynamo_global_frontend_overhead_model_selection_ms_count 1"),
+        metrics_text.contains("dynamo_global_frontend_overhead_model_selection_seconds_count 1"),
         "missing overhead histogram:\n{metrics_text}"
     );
 }

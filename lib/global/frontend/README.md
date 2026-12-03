@@ -342,8 +342,8 @@ serves:
 
 When a model selector is configured, `/metrics` also serves:
 
-- `overhead_model_selection_ms`, time spent in the model selector per handled
-  request, in milliseconds;
+- `overhead_model_selection_seconds`, time spent in the model selector per
+  handled request, in seconds;
 - `model_selection_total` by `outcome`: `selected` or `fallback`;
 - `model_selection_errors_total` by `kind`: `error`, `timeout`, `breaker_open`,
   `body_too_large`, or `rejected`.

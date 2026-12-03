@@ -193,12 +193,13 @@ impl ModelSelectorRegistry {
         config: &ModelSelectorConfig,
         stats: Arc<SelectorStats>,
     ) -> Result<Arc<ResilientModelSelector>, RegistryError> {
-        let Some(factory) = self.providers.get(&config.kind) else {
+        let kind = config.kind.trim();
+        let Some(factory) = self.providers.get(kind) else {
             let registered = self.registered_types().join(", ");
-            return Err(RegistryError::UnknownType(config.kind.clone(), registered));
+            return Err(RegistryError::UnknownType(kind.to_owned(), registered));
         };
         let inner = factory(&config.parameters).map_err(|message| RegistryError::BuildFailed {
-            kind: config.kind.clone(),
+            kind: kind.to_owned(),
             message,
         })?;
         Ok(Arc::new(ResilientModelSelector::with_stats(
@@ -262,23 +263,37 @@ mod tests {
             .unwrap();
 
         let yaml = r#"
-type: custom-embedded
+type: " custom-embedded "
 parameters:
   target: Qwen/Qwen3.5-27B
 resilience:
   timeout_ms: 250
   on_failure:
     mode: fallback
-    model: Qwen/Qwen3.5-27B
+    model: Qwen/Qwen3.5-9B
 "#;
         let config = ModelSelectorConfig::parse(yaml).unwrap();
         let selector = registry.build(&config).unwrap();
 
         let headers = HeaderMap::new();
         let req = ModelSelectionRequest::new("auto", "/v1/chat/completions", &headers);
-        let catalog = StaticCatalogView::new(["Qwen/Qwen3.5-27B"]);
+        let catalog = StaticCatalogView::new(["Qwen/Qwen3.5-27B", "Qwen/Qwen3.5-9B"]);
         let decision = selector.select(&req, &catalog).await.unwrap();
         assert_eq!(decision.selected_model, "Qwen/Qwen3.5-27B");
+        assert_eq!(
+            selector
+                .stats()
+                .selected
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            selector
+                .stats()
+                .fallbacks
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 
     #[test]
@@ -312,12 +327,14 @@ parameters:
   header_name: x-gateway-model-name
   virtual_models: ["auto"]
 "#,
+            #[cfg(feature = "http")]
             r#"
 type: http
 parameters:
   url: http://127.0.0.1:9000/v1/select
   virtual_models: ["auto"]
 "#,
+            #[cfg(feature = "ext-proc")]
             r#"
 type: ext-proc
 parameters:

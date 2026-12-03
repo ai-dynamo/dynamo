@@ -169,9 +169,18 @@ struct ModelSelectorMetrics {
     stats: Arc<SelectorStats>,
     decisions: IntCounterVec,
     errors: IntCounterVec,
-    overhead_ms: Histogram,
+    overhead_seconds: Histogram,
     reported: Mutex<[u64; 7]>,
 }
+
+const MODEL_SELECTION_OUTCOMES: [&str; 2] = ["selected", "fallback"];
+const MODEL_SELECTION_ERROR_KINDS: [&str; 5] = [
+    "error",
+    "timeout",
+    "breaker_open",
+    "body_too_large",
+    "rejected",
+];
 
 impl ModelSelectorMetrics {
     fn drain(&self) {
@@ -185,23 +194,15 @@ impl ModelSelectorMetrics {
             self.stats.body_too_large.load(Ordering::Relaxed),
             self.stats.rejected.load(Ordering::Relaxed),
         ];
-        let decision_labels = ["selected", "fallback"];
-        for (i, label) in decision_labels.iter().enumerate() {
+        for (i, label) in MODEL_SELECTION_OUTCOMES.iter().enumerate() {
             let arrived = current[i].saturating_sub(reported[i]);
             if arrived > 0 {
                 self.decisions.with_label_values(&[*label]).inc_by(arrived);
                 reported[i] = current[i];
             }
         }
-        let error_labels = [
-            "error",
-            "timeout",
-            "breaker_open",
-            "body_too_large",
-            "rejected",
-        ];
-        for (offset, label) in error_labels.iter().enumerate() {
-            let i = offset + 2;
+        for (offset, label) in MODEL_SELECTION_ERROR_KINDS.iter().enumerate() {
+            let i = offset + MODEL_SELECTION_OUTCOMES.len();
             let arrived = current[i].saturating_sub(reported[i]);
             if arrived > 0 {
                 self.errors.with_label_values(&[*label]).inc_by(arrived);
@@ -349,6 +350,9 @@ impl Metrics {
                 &["outcome"],
             ),
         );
+        for outcome in MODEL_SELECTION_OUTCOMES {
+            let _ = decisions.with_label_values(&[outcome]);
+        }
         let errors = register(
             &self.registry,
             IntCounterVec::new(
@@ -360,21 +364,26 @@ impl Metrics {
                 &["kind"],
             ),
         );
-        let overhead_ms = register(
+        for kind in MODEL_SELECTION_ERROR_KINDS {
+            let _ = errors.with_label_values(&[kind]);
+        }
+        let overhead_seconds = register(
             &self.registry,
             Histogram::with_opts(
                 HistogramOpts::new(
-                    name("overhead_model_selection_ms"),
-                    "Time spent in the model selector per handled request, in milliseconds",
+                    name("overhead_model_selection_seconds"),
+                    "Time spent in the model selector per handled request, in seconds",
                 )
-                .buckets(prometheus::exponential_buckets(0.01, 3.0, 17).expect("valid buckets")),
+                .buckets(vec![
+                    0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+                ]),
             ),
         );
         self.model_selector = Some(ModelSelectorMetrics {
             stats,
             decisions,
             errors,
-            overhead_ms,
+            overhead_seconds,
             reported: Mutex::new([0; 7]),
         });
         self
@@ -383,8 +392,8 @@ impl Metrics {
     pub(crate) fn model_selected(&self, started: Instant) {
         if let Some(metrics) = &self.model_selector {
             metrics
-                .overhead_ms
-                .observe(started.elapsed().as_secs_f64() * 1000.0);
+                .overhead_seconds
+                .observe(started.elapsed().as_secs_f64());
         }
     }
 
@@ -635,6 +644,20 @@ mod tests {
             Metrics::new(None, Arc::new(InFlightTracker::new())).with_model_selector(stats.clone());
         let pools = PoolSnapshot::new(Vec::new());
 
+        // Bounded counter children are pre-created at zero before any traffic arrives.
+        let initial = metrics.render(&pools).unwrap();
+        for series in [
+            r#"dynamo_global_frontend_model_selection_total{outcome="selected"}"#,
+            r#"dynamo_global_frontend_model_selection_total{outcome="fallback"}"#,
+            r#"dynamo_global_frontend_model_selection_errors_total{kind="error"}"#,
+            r#"dynamo_global_frontend_model_selection_errors_total{kind="timeout"}"#,
+            r#"dynamo_global_frontend_model_selection_errors_total{kind="breaker_open"}"#,
+            r#"dynamo_global_frontend_model_selection_errors_total{kind="body_too_large"}"#,
+            r#"dynamo_global_frontend_model_selection_errors_total{kind="rejected"}"#,
+        ] {
+            assert_eq!(sample(&initial, series), Some("0"), "{series}");
+        }
+
         stats.selected.fetch_add(4, Ordering::Relaxed);
         stats.fallbacks.fetch_add(1, Ordering::Relaxed);
         stats.timeouts.fetch_add(2, Ordering::Relaxed);
@@ -660,7 +683,7 @@ mod tests {
                 "1",
             ),
             (
-                "dynamo_global_frontend_overhead_model_selection_ms_count",
+                "dynamo_global_frontend_overhead_model_selection_seconds_count",
                 "1",
             ),
         ];

@@ -54,6 +54,13 @@ impl StaticModelSelector {
                 return Err("static selector route keys and targets must be nonempty".to_owned());
             }
         }
+        for (header_value, target) in &config.header_routes {
+            if header_value.trim().is_empty() || target.trim().is_empty() {
+                return Err(
+                    "static selector header_routes keys and targets must be nonempty".to_owned(),
+                );
+            }
+        }
         if let Some(default_model) = &config.default_model
             && default_model.trim().is_empty()
         {
@@ -169,6 +176,17 @@ mod tests {
                 .unwrap()
                 .selected_model,
             "qwen-large"
+        );
+
+        assert!(
+            StaticModelSelector::new(StaticSelectorConfig {
+                routes: BTreeMap::from([("auto".to_owned(), "qwen-small".to_owned())]),
+                route_header: Some("x-route-tier".to_owned()),
+                header_routes: BTreeMap::from([("capable".to_owned(), "   ".to_owned())]),
+                default_model: None,
+                handle_all: false,
+            })
+            .is_err()
         );
     }
 }

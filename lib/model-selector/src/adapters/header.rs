@@ -130,7 +130,7 @@ impl ModelSelector for HeaderModelSelector {
             None if self.passthrough_if_missing => {
                 Ok(ModelSelectionDecision::new(request.requested_model))
             }
-            None => Err(ModelSelectionError::InvalidResponse(format!(
+            None => Err(ModelSelectionError::MissingInput(format!(
                 "missing or empty model header `{}`",
                 self.header_name
             ))),
@@ -140,9 +140,14 @@ impl ModelSelector for HeaderModelSelector {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use http::{HeaderMap, HeaderName, HeaderValue};
 
     use super::*;
+    use crate::resilience::{
+        BreakerConfig, FailurePolicy, ResilienceConfig, ResilientModelSelector,
+    };
     use crate::types::StaticCatalogView;
 
     #[tokio::test]
@@ -167,9 +172,49 @@ mod tests {
 
         let empty = HeaderMap::new();
         let req = ModelSelectionRequest::new("auto", "/v1/chat/completions", &empty);
+        let err = selector.select(&req, &catalog).await.unwrap_err();
+        assert!(matches!(err, ModelSelectionError::MissingInput(_)));
+        assert!(!err.counts_toward_breaker());
+    }
+
+    #[tokio::test]
+    async fn missing_gateway_header_does_not_open_circuit_breaker() {
+        let inner = Arc::new(HeaderModelSelector::new(HeaderSelectorConfig::default()).unwrap());
+        let selector = ResilientModelSelector::new(
+            inner,
+            ResilienceConfig {
+                breaker: BreakerConfig {
+                    failures: 1,
+                    cooldown_ms: 60_000,
+                },
+                on_failure: FailurePolicy::FailClosed,
+                ..ResilienceConfig::default()
+            },
+        );
+        let catalog = StaticCatalogView::new(["Qwen/Qwen3.5-27B"]);
+
+        // Request missing the header fails with MissingInput without tripping the breaker.
+        let empty = HeaderMap::new();
+        let missing_req = ModelSelectionRequest::new("auto", "/v1/chat/completions", &empty);
         assert!(matches!(
-            selector.select(&req, &catalog).await,
-            Err(ModelSelectionError::InvalidResponse(_))
+            selector.select(&missing_req, &catalog).await,
+            Err(ModelSelectionError::MissingInput(_))
         ));
+
+        // Subsequent request with a valid header still succeeds immediately.
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert(
+            HeaderName::from_static("x-gateway-model-name"),
+            HeaderValue::from_static("Qwen/Qwen3.5-27B"),
+        );
+        let valid_req = ModelSelectionRequest::new("auto", "/v1/chat/completions", &valid_headers);
+        assert_eq!(
+            selector
+                .select(&valid_req, &catalog)
+                .await
+                .unwrap()
+                .selected_model,
+            "Qwen/Qwen3.5-27B"
+        );
     }
 }
