@@ -183,17 +183,10 @@ data:
       {{- end }}
       {{- end }}
     {{- end }}
-    {{- $multiCluster := .Values.dynamo.multiCluster | default dict }}
-    {{- $mcsImplementation := $multiCluster.mcsImplementation | default "" }}
-    {{- $clusterID := $multiCluster.clusterId | default "" }}
-    {{- if or $mcsImplementation $clusterID }}
+    {{- $mcsImplementation := (.Values.dynamo.multiCluster | default dict).mcsImplementation | default "" }}
+    {{- if $mcsImplementation }}
     multiCluster:
-      {{- if $mcsImplementation }}
       mcsImplementation: {{ $mcsImplementation | quote }}
-      {{- end }}
-      {{- if $clusterID }}
-      clusterId: {{ $clusterID | quote }}
-      {{- end }}
     {{- end }}
     {{- if not .Values.namespaceRestriction.enabled }}
     rbac:

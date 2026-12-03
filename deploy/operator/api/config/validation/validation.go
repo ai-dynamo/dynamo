@@ -24,7 +24,6 @@ import (
 	"slices"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	kubevalidation "k8s.io/apimachinery/pkg/util/validation"
@@ -58,10 +57,12 @@ func ValidateOperatorConfiguration(config *configv1alpha1.OperatorConfiguration)
 func validateGlobalDiscovery(globalDiscovery *configv1alpha1.GlobalDiscoveryConfiguration, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
 
-	// A region is used only with the URL, which the PoolRelay also uses to find Global
-	// Routers; both must be in forms that the PoolRelay accepts.
-	if globalDiscovery.URL == "" && globalDiscovery.Region != "" {
+	// A PoolRelay needs both settings to register, in forms that it accepts.
+	switch {
+	case globalDiscovery.URL == "" && globalDiscovery.Region != "":
 		allErrs = append(allErrs, field.Required(fldPath.Child("url"), "must be set with region"))
+	case globalDiscovery.URL != "" && globalDiscovery.Region == "":
+		allErrs = append(allErrs, field.Required(fldPath.Child("region"), "must be set with url"))
 	}
 	if globalDiscovery.URL != "" {
 		if err := CheckHTTPURL(globalDiscovery.URL); err != nil {
@@ -92,8 +93,8 @@ func CheckHTTPURL(value string) error {
 	return nil
 }
 
-// HasSurroundingSpace reports whether value starts or ends with a character that
-// the PoolRelay's Python CLI rejects there: Unicode white space or U+001C-U+001F.
+// HasSurroundingSpace reports whether value starts or ends with a character
+// that the PoolRelay's Python CLI strips: Unicode white space or U+001C-U+001F.
 func HasSurroundingSpace(value string) bool {
 	return strings.TrimFunc(value, func(r rune) bool {
 		return unicode.IsSpace(r) || r >= '\x1c' && r <= '\x1f'
@@ -264,38 +265,15 @@ func validateDiscovery(discovery *configv1alpha1.DiscoveryConfiguration, fldPath
 }
 
 func validateMultiCluster(multiCluster *configv1alpha1.MultiClusterConfiguration, fldPath *field.Path) field.ErrorList {
-	allErrs := field.ErrorList{}
 	switch multiCluster.MCSImplementation {
 	case configv1alpha1.MCSImplementationNone, configv1alpha1.MCSImplementationStandard, configv1alpha1.MCSImplementationKarmada:
-	default:
-		allErrs = append(allErrs, field.NotSupported(
-			fldPath.Child("mcsImplementation"),
-			multiCluster.MCSImplementation,
-			[]string{"", "mcs", "karmada"},
-		))
+		return nil
 	}
-	if multiCluster.ClusterID != "" {
-		if err := CheckClusterID(multiCluster.ClusterID); err != nil {
-			allErrs = append(allErrs, field.Invalid(fldPath.Child("clusterId"), multiCluster.ClusterID, err.Error()))
-		}
-	}
-	return allErrs
-}
-
-// MaxClusterIDLength is the most characters that a DynamoPoolRelay's cluster ID
-// may have: the MaxLength of its clusterId.
-const MaxClusterIDLength = 128
-
-// CheckClusterID returns an error unless value can be the cluster ID of a
-// DynamoPoolRelay that omits its clusterId, from the operator or the About API.
-// The pool's registration key holds it too, so it has no control characters or /.
-func CheckClusterID(value string) error {
-	if value == "" || utf8.RuneCountInString(value) > MaxClusterIDLength || HasSurroundingSpace(value) ||
-		strings.ContainsFunc(value, unicode.IsControl) || strings.Contains(value, "/") {
-		return fmt.Errorf("must have 1 to %d characters, and no surrounding whitespace, control characters or /",
-			MaxClusterIDLength)
-	}
-	return nil
+	return field.ErrorList{field.NotSupported(
+		fldPath.Child("mcsImplementation"),
+		multiCluster.MCSImplementation,
+		[]string{"", "mcs", "karmada"},
+	)}
 }
 
 // validateRBAC is mode-aware: validates RBAC fields based on namespace mode.

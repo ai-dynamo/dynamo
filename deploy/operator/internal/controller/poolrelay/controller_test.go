@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -736,7 +735,7 @@ func TestDeploymentApplyUsesResponseWhenCacheIsStale(t *testing.T) {
 			{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeWorker},
 		}},
 	}
-	_, old, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	_, old, err := render(relay, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -750,7 +749,7 @@ func TestDeploymentApplyUsesResponseWhenCacheIsStale(t *testing.T) {
 	}
 	stale := old.DeepCopy()
 	relay.Spec.PodTemplate.Spec.Containers[0].Image = "relay:new"
-	_, wanted, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	_, wanted, err := render(relay, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -937,7 +936,7 @@ func TestRelayEnvironmentOwnership(t *testing.T) {
 	}
 	relay.Spec.PodTemplate.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "relay-registry"}}
 	relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_RELAY_PUBLICATION_THRESHOLD", Value: "32"}}
-	_, deployment, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	_, deployment, err := render(relay, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
 	if err != nil {
 		t.Fatalf("supported Relay tuning was rejected: %v", err)
 	}
@@ -950,7 +949,7 @@ func TestRelayEnvironmentOwnership(t *testing.T) {
 		t.Fatal("PodTemplate image pull secrets were not preserved")
 	}
 	relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_RELAY_CONNECTION_REVISION", Value: "wrong"}}
-	if _, _, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{}); err == nil {
+	if _, _, err := render(relay, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{}); err == nil {
 		t.Fatal("operator-owned connection revision was accepted")
 	}
 }
@@ -964,7 +963,7 @@ func TestRelayClusterIDRejectsSurroundingWhitespace(t *testing.T) {
 				ObjectMeta: relayMeta,
 				Spec:       relaySpec(clusterID),
 			}
-			if _, _, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{}); err == nil {
+			if _, _, err := render(relay, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{}); err == nil {
 				t.Fatalf("accepted cluster ID %q", clusterID)
 			}
 		})
@@ -1018,15 +1017,6 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 			},
 		},
 		{
-			name:            "a URL without a region sets no region, which only registrations need",
-			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{},
-			settings:        configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/"},
-			want: map[string]string{
-				"DYN_RELAY_GLOBAL_DISCOVERY_URL": "http://discovery:8080/",
-				"DYN_RELAY_ROUTING_POOL":         "east/inference/green",
-			},
-		},
-		{
 			name:            "the operator has no settings",
 			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{},
 			wantErr:         true,
@@ -1060,7 +1050,7 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 				Spec: relaySpec(cmp.Or(tc.clusterID, "east")),
 			}
 			relay.Spec.GlobalDiscovery = tc.globalDiscovery
-			_, deployment, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, tc.settings)
+			_, deployment, err := render(relay, []string{"green-runtime"}, tc.settings)
 			if tc.wantErr {
 				if err == nil || errors.Is(err, errGlobalDiscoveryNotConfigured) != tc.held {
 					t.Fatalf("render error = %v, want held = %v", err, tc.held)
@@ -1079,27 +1069,8 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 	}
 }
 
-func TestAMissingClusterIDHoldsOnlyAValidRelay(t *testing.T) {
-	t.Log("Render a relay with the block, without a cluster ID or the operator's settings")
-	relay := &v1alpha1.DynamoPoolRelay{
-		Name: "green", Namespace: "inference",
-		Spec: relaySpec(""),
-	}
-	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{}
-	none := configv1alpha1.GlobalDiscoveryConfiguration{}
-	if _, _, err := render(relay, "", []string{"green-runtime"}, none); !errors.Is(err, errNoClusterID) {
-		t.Fatalf("render error = %v, want the missing cluster ID ahead of the missing settings", err)
-	}
-
-	t.Log("An invalid spec fails ahead of the missing cluster ID")
-	relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_CLUSTER_ID", Value: "east"}}
-	if _, _, err := render(relay, "", []string{"green-runtime"}, none); err == nil || errors.Is(err, errNoClusterID) {
-		t.Fatalf("render error = %v, want the spec error", err)
-	}
-}
-
-func TestSchemaPatternsAreTheOperatorsChecks(t *testing.T) {
-	t.Log("Read the DynamoPoolRelay schema from the generated CRD")
+func TestFrontendsSchemaIsCheckHTTPURL(t *testing.T) {
+	t.Log("Read the frontends' schema from the generated CRD")
 	data, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "crd", "bases", "nvidia.com_dynamopoolrelays.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -1108,22 +1079,9 @@ func TestSchemaPatternsAreTheOperatorsChecks(t *testing.T) {
 	if err := yaml.Unmarshal(data, crd); err != nil {
 		t.Fatal(err)
 	}
-	spec := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
-
-	t.Log("clusterId's schema accepts exactly what CheckClusterID accepts")
-	clusterID := spec.Properties["clusterId"]
-	if clusterID.MaxLength == nil || *clusterID.MaxLength != configvalidation.MaxClusterIDLength {
-		t.Fatalf("clusterId's MaxLength is %v, but MaxClusterIDLength is %d", clusterID.MaxLength, configvalidation.MaxClusterIDLength)
-	}
-	pattern := regexp.MustCompile(clusterID.Pattern)
-	for _, value := range []string{"aws-east", "a", "us east", " east", "east\u00a0", "east\x1f", "aws/east", "ea\tst", "ea\u0085st"} {
-		if accepted := configvalidation.CheckClusterID(value) == nil; pattern.MatchString(value) != accepted {
-			t.Errorf("for %q, the pattern says %v but CheckClusterID says %v", value, !accepted, accepted)
-		}
-	}
 
 	t.Log("Each frontend must match the pattern that CheckHTTPURL uses for the operator's URL")
-	frontends := spec.Properties["globalDiscovery"].Properties["frontends"]
+	frontends := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["globalDiscovery"].Properties["frontends"]
 	if frontends.Items == nil || frontends.Items.Schema == nil || frontends.Items.Schema.Pattern != configvalidation.HTTPURLPattern {
 		t.Fatalf("the frontends' pattern is not HTTPURLPattern: %+v", frontends.Items)
 	}
@@ -1139,7 +1097,7 @@ func TestRegistrationNamesAreReservedOnlyWithTheBlock(t *testing.T) {
 				Spec: relaySpec("east"),
 			}
 			relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: name, Value: "hand-set"}}
-			_, deployment, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, settings)
+			_, deployment, err := render(relay, []string{"green-runtime"}, settings)
 			if err != nil {
 				t.Fatalf("render: %v", err)
 			}
@@ -1152,7 +1110,7 @@ func TestRegistrationNamesAreReservedOnlyWithTheBlock(t *testing.T) {
 			t.Log("With the block, the operator owns the name and refuses a hand-set value, with or without its settings")
 			relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{}
 			for _, operatorSettings := range []configv1alpha1.GlobalDiscoveryConfiguration{settings, {}} {
-				if _, _, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, operatorSettings); err == nil || !strings.Contains(err.Error(), "env "+name+" is reserved") {
+				if _, _, err := render(relay, []string{"green-runtime"}, operatorSettings); err == nil || !strings.Contains(err.Error(), "env "+name+" is reserved") {
 					t.Fatalf("hand-set %s next to the block was not refused as reserved: %v", name, err)
 				}
 			}
@@ -1310,11 +1268,11 @@ func TestRegisteringChangesTheConnectionRevision(t *testing.T) {
 	settings := configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/", Region: "us-east-1"}
 
 	t.Log("Operator settings do not roll a relay without the block")
-	_, plain, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	_, plain, err := render(relay, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
-	_, withSettings, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, settings)
+	_, withSettings, err := render(relay, []string{"green-runtime"}, settings)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -1324,7 +1282,7 @@ func TestRegisteringChangesTheConnectionRevision(t *testing.T) {
 
 	t.Log("Registering rolls the Relay's Pods")
 	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{}
-	_, registered, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, settings)
+	_, registered, err := render(relay, []string{"green-runtime"}, settings)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}

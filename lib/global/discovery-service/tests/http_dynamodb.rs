@@ -40,7 +40,10 @@ fn registration() -> Value {
             "availability_zone": null,
             "datacenter": null
         },
-        "frontends": ["http://10.43.1.2:8000/"]
+        "model": "Qwen/Qwen3-0.6B",
+        "capabilities": ["aggregated"],
+        "frontends": ["http://10.43.1.2:8000/"],
+        "capacity": [{"sku": "H100", "workers": 8}]
     })
 }
 
@@ -129,7 +132,10 @@ async fn a_pool_registered_on_one_replica_is_listed_by_another() {
                     "availability_zone": null,
                     "datacenter": null
                 },
+                "model": "Qwen/Qwen3-0.6B",
+                "capabilities": ["aggregated"],
                 "frontends": ["http://10.43.1.2:8000/"],
+                "capacity": [{"sku": "H100", "workers": 8}],
                 "relay_identities": []
             }],
             "complete": complete
@@ -145,11 +151,7 @@ async fn a_pool_registered_on_one_replica_is_listed_by_another() {
     let (_, routers) = get_json(&b, "/routers").await;
     assert_eq!(
         routers,
-        json!({
-            "routers": [{"replica": "aws-ohio/global-router-0", "url": "http://10.42.0.5:50051/"}],
-            "complete": true,
-            "accepts_pool_registrations": true
-        })
+        json!({"routers": [{"replica": "aws-ohio/global-router-0", "url": "http://10.42.0.5:50051/"}], "complete": true})
     );
 
     // A lease later, both lists are complete at their next poll, and the

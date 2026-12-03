@@ -10,9 +10,9 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use dynamo_global_discovery_client::{
-    DiscoveryClientError, GlobalDiscoveryClient, Lease, PoolKey, PoolListing, PoolLocation,
-    PoolRegistration, RegistrationStatus, RouterHeartbeat, RouterRegistration, RouterReplica,
-    RouterReplicaId,
+    Capacity, DiscoveryClientError, GlobalDiscoveryClient, Lease, PoolKey, PoolListing,
+    PoolLocation, PoolRegistration, RegistrationStatus, RouterHeartbeat, RouterRegistration,
+    RouterReplica, RouterReplicaId,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -112,7 +112,13 @@ fn registration() -> PoolRegistration {
             availability_zone: Some("usw2-az1".into()),
             datacenter: None,
         },
+        model: "Qwen/Qwen3-0.6B".into(),
+        capabilities: vec!["aggregated".into()],
         frontends: vec!["http://10.1.22.20:8000".parse().unwrap()],
+        capacity: vec![Capacity {
+            sku: "H100".into(),
+            workers: 8,
+        }],
     }
 }
 
@@ -227,8 +233,6 @@ async fn a_cut_off_body_is_a_request_error() {
 #[tokio::test]
 async fn lists_pools_and_whether_the_list_is_complete() {
     let fake = FakeService::new(r#"{ "routers": [] }"#);
-    // An older service still lists a model, capabilities and capacity,
-    // which the client ignores.
     fake.0.lock().unwrap().pools_body = r#"{
         "pools": [{
             "key": { "cluster_id": "aws-west", "namespace": "dynamo", "dgd_name": "mocker-west-1" },
@@ -253,7 +257,10 @@ async fn lists_pools_and_whether_the_list_is_complete() {
         [PoolListing {
             key: registered.key,
             location: registered.location,
+            model: Some(registered.model),
+            capabilities: registered.capabilities,
             frontends: registered.frontends,
+            capacity: registered.capacity,
             relay_identities: vec!["ip:10.1.22.30".into()],
         }]
     );
@@ -293,7 +300,10 @@ async fn registers_a_pool() {
                 "availability_zone": "usw2-az1",
                 "datacenter": null
             },
-            "frontends": ["http://10.1.22.20:8000/"]
+            "model": "Qwen/Qwen3-0.6B",
+            "capabilities": ["aggregated"],
+            "frontends": ["http://10.1.22.20:8000/"],
+            "capacity": [{ "sku": "H100", "workers": 8 }]
         })]
     );
 }
@@ -326,7 +336,8 @@ fn pools_body(dgd_names: &[&str], complete: bool) -> String {
         .map(|dgd_name| {
             json!({
                 "key": { "cluster_id": "aws-west", "namespace": "dynamo", "dgd_name": dgd_name },
-                "location": { "region": "us-west-2", "availability_zone": null, "datacenter": null }
+                "location": { "region": "us-west-2", "availability_zone": null, "datacenter": null },
+                "model": "Qwen/Qwen3-0.6B"
             })
         })
         .collect::<Vec<_>>();

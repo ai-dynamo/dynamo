@@ -19,14 +19,3 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: '(?m)^globalDiscovery:\n  url: "http://discovery.global-router.svc:8080/"\n  region: "us-east-1"$'
-
-  - it: renders the Global Discovery URL alone, which MCS modes need
-    set:
-      dynamo-operator.dynamo.globalDiscovery.url: http://discovery.global-router.svc:8080/
-    asserts:
-      - matchRegex:
-          path: data["config.yaml"]
-          pattern: '(?m)^globalDiscovery:\n  url: "http://discovery.global-router.svc:8080/"$'
-      - notMatchRegex:
-          path: data["config.yaml"]
-          pattern: '(?m)^  region:'

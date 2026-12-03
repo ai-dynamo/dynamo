@@ -36,7 +36,7 @@ mod replicas;
 mod watch;
 
 pub use discovery::{
-    Lease, LeaseError, PoolListing, PoolRegistration, PoolsResponse, RouterRegistration,
+    Capacity, Lease, LeaseError, PoolListing, PoolRegistration, PoolsResponse, RouterRegistration,
     RouterRegistrationError, RoutersResponse, address_identity,
 };
 pub use pool::{PoolId, PoolIdDeriver, PoolKey, PoolKeyError, PoolLocation, V1PoolIdDeriver};

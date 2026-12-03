@@ -1418,7 +1418,7 @@ See [DynamoPoolRelayStatus](#dynamopoolrelaystatus).
 </Accordion>
 
 <Accordion id="dynamopoolrelayglobaldiscovery" title="DynamoPoolRelayGlobalDiscovery">
-DynamoPoolRelayGlobalDiscovery connects the pool to Global Discovery. The Global
+DynamoPoolRelayGlobalDiscovery turns on the pool's registration. The Global
 Discovery Service's URL and the region are the operator's settings.
 
 
@@ -1438,9 +1438,9 @@ DynamoPoolRelaySpec configures Relay Pods for the DGD with the same name and nam
 **Kind:** `type`
 **Appears in:** [DynamoPoolRelay](#dynamopoolrelay)
 
-<ParamField path="clusterId" type="string">
-ClusterID is the Relay's logical cluster ID. Omitted, it is the operator's multiCluster.clusterId, or else, with mcsImplementation mcs, the cluster's ID in its ClusterSet from the About API's ClusterProperty cluster.clusterset.k8s.io. Set it when the main container sets DYN_RELAY_ROUTING_POOL itself. A changed ID restarts the Relay's Pods.
-**Validation:** MaxLength: 128  MinLength: 1  Pattern: `^[^\p\{Cc\}\p\{Z\}/]([^\p\{Cc\}/]*[^\p\{Cc\}\p\{Z\}/])?$`  Optional: \&#123;\&#125;
+<ParamField path="clusterId" type="string" required={true}>
+ClusterID is the Relay's stable logical cluster ID across restarts.
+**Validation:** MaxLength: 128  MinLength: 1  Pattern: `^[^[:space:]\p\{Z\}\x85\x1c-\x1f](.*[^[:space:]\p\{Z\}\x85\x1c-\x1f])?$`  Required: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="podTemplate" type="PodTemplateSpec" required={true}>
@@ -1455,7 +1455,7 @@ Replicas sets the number of active Relay Pods. Each watches the DGD.
 </ParamField>
 
 <ParamField path="globalDiscovery" type="DynamoPoolRelayGlobalDiscovery">
-GlobalDiscovery connects the pool, as `<cluster ID>/<namespace>/<name>`, to the operator's Global Discovery Service and its Global Routers, so that the routers send it requests. Unset, the operator sets no registration env. Set, it reserves the env names that the "Deploy the Pool Relay" guide lists; until the operator has a Global Discovery URL, the Relay is left as it is and reported unready.
+GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with the operator's Global Discovery Service, so that Global Routers send it requests. Unset, the operator sets no registration env. Set, it reserves the env names that the "Deploy the Pool Relay" guide lists; until the operator has a Global Discovery URL and region, the Relay is left as it is and reported unready.
 See [DynamoPoolRelayGlobalDiscovery](#dynamopoolrelayglobaldiscovery).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -1484,7 +1484,7 @@ AvailableReplicas is the number of Relay Pods the Deployment reports available.
 </ParamField>
 
 <ParamField path="conditions" type="Condition array">
-Conditions includes Ready, whose reason is ListenerAvailable, DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers, InvalidConfiguration, ClusterIDUnavailable, GlobalDiscoveryNotConfigured, ReconcileFailed, or ResourceOwnershipConflict. With multi-cluster export configured, it also includes Exported, whose reasons the "Deploy the Pool Relay" guide lists.
+Conditions includes Ready, whose reason is ListenerAvailable, DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers, InvalidConfiguration, GlobalDiscoveryNotConfigured, ReconcileFailed, or ResourceOwnershipConflict. With multi-cluster export configured, it also includes Exported, whose reasons the "Deploy the Pool Relay" guide lists.
 See [Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -6112,8 +6112,8 @@ DiscoveryEnabled indicates whether GPU discovery is enabled
 </Accordion>
 
 <Accordion id="globaldiscoveryconfiguration" title="GlobalDiscoveryConfiguration">
-GlobalDiscoveryConfiguration is the Global Discovery Service of the
-DynamoPoolRelays with spec.globalDiscovery. Set the region only with the URL.
+GlobalDiscoveryConfiguration is where the DynamoPoolRelays with
+spec.globalDiscovery register their pools. Set both fields or neither.
 
 
 **Kind:** `type`
@@ -6125,7 +6125,7 @@ URL is the Global Discovery Service's root, such as `http://global-discovery.glo
 </ParamField>
 
 <ParamField path="region" type="string">
-Region is this cluster's region, which the pools register in. Only a Global Discovery Service run with --pool-discovery registrations needs it.
+Region is this cluster's region, which the pools register in.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
@@ -6447,11 +6447,6 @@ MCSImplementation is set and a DynamoPoolRelay with its DGD's name exists.
 <ParamField path="mcsImplementation" type="MCSImplementation">
 MCSImplementation is the MCS implementation that imports the exports. Empty, the default, exports nothing: Global Router pools are then discovered without Kubernetes. Clearing it leaves earlier exports in place until their DynamoPoolRelays are deleted.
 See [MCSImplementation](#mcsimplementation).
-**Validation:** Optional: \&#123;\&#125;
-</ParamField>
-
-<ParamField path="clusterId" type="string">
-ClusterID is this cluster's ID for every DynamoPoolRelay that omits its clusterId, in every Global Discovery mode: a stable name, unique per cluster. Empty, such a Relay uses the cluster's ID in its ClusterSet from the About API, with mcsImplementation mcs.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
