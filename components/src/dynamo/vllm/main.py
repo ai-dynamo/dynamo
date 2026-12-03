@@ -1084,8 +1084,9 @@ async def register_vllm_model(
         logging.info("Published vLLM spec decode runtime metadata: %s", spec_decode)
 
     if model_type != ModelType.Embedding and worker_type != WorkerType.Encode:
-        publish_vllm_mooncake_store_config(
+        await publish_vllm_mooncake_store_config(
             runtime_config,
+            engine_client,
             vllm_config,
             block_size=runtime_values["kv_event_block_size"],
         )

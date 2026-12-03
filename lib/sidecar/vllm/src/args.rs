@@ -186,7 +186,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             file.path(),
-            r#"{"model_name":"GLM-5.3","block_size":256,"hash_algo":"sha256_cbor","cache_prefix":"prod","key_layout":"logical_page"}"#,
+            r#"{"model_name":"GLM-5.3","block_size":256,"hash_algo":"sha256_cbor","cache_prefix":"prod","key_layout":"logical_page","store_shard_count":1}"#,
         )
         .unwrap();
         let at_path = format!("@{}", file.path().display());
@@ -207,6 +207,7 @@ mod tests {
         assert_eq!(file_cfg.hash_algo, "sha256_cbor");
         assert_eq!(file_cfg.cache_prefix, "prod");
         assert_eq!(file_cfg.key_layout.as_deref(), Some("logical_page"));
+        assert_eq!(file_cfg.store_shard_count, Some(1));
     }
 
     #[test]
@@ -217,6 +218,7 @@ mod tests {
             r#"{"model_name":"Qwen3-0.6B","block_size":0}"#,
             r#"{"model_name":"Qwen3-0.6B","block_size":16,"hash_algo":"xxhash"}"#,
             r#"{"model_name":"Qwen3-0.6B","block_size":16,"key_layout":"bogus"}"#,
+            r#"{"model_name":"Qwen3-0.6B","block_size":16,"key_layout":"logical_page"}"#,
         ] {
             assert!(
                 Args::try_parse_from([

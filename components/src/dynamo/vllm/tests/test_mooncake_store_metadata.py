@@ -5,11 +5,12 @@ import json
 import sys
 import types
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from dynamo.vllm.mooncake_store import (
+    STORE_WORKER_MODULES,
     VLLM_MOONCAKE_STORE_RUNTIME_KEY,
     get_mooncake_store_runtime_data,
     publish_vllm_mooncake_store_config,
@@ -37,26 +38,23 @@ def _vllm_config(
     num_kv_heads=8,
     use_eagle=False,
     num_hash_lookahead_tokens=0,
-    is_hybrid=False,
-    has_inner_state=False,
-    kv_cache_groups=None,
-    kv_cache_config=None,
 ):
     return SimpleNamespace(
         kv_transfer_config=kv_transfer_config,
         model_config=SimpleNamespace(
             model=model,
             use_mla=use_mla,
-            is_hybrid=is_hybrid,
-            has_inner_state=has_inner_state,
-            kv_cache_groups=kv_cache_groups,
             get_total_num_kv_heads=lambda: num_kv_heads,
+            get_num_kv_heads=lambda parallel_config: (
+                1
+                if use_mla
+                else max(1, num_kv_heads // parallel_config.tensor_parallel_size)
+            ),
         ),
         cache_config=SimpleNamespace(
             block_size=block_size,
             prefix_caching_hash_algo=hash_algo,
         ),
-        kv_cache_config=kv_cache_config,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size,
             pipeline_parallel_size=pp_size,
@@ -72,7 +70,44 @@ def _vllm_config(
     )
 
 
-def test_direct_mooncake_store_connector_derives_rank_local_metadata(
+def _mooncake(**extra_config):
+    return SimpleNamespace(
+        kv_connector="MooncakeStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+    )
+
+
+def _engine_client(kv_cache_groups):
+    return SimpleNamespace(
+        engine_core=SimpleNamespace(
+            call_utility_async=AsyncMock(return_value=kv_cache_groups)
+        )
+    )
+
+
+def _install_fake_store_worker(
+    monkeypatch, module_path=STORE_WORKER_MODULES[0], **attrs
+):
+    for name in list(sys.modules):
+        if name == "vllm" or name.startswith("vllm."):
+            monkeypatch.delitem(sys.modules, name)
+    parent = None
+    parts = module_path.split(".")
+    for idx in range(len(parts)):
+        mod = types.ModuleType(".".join(parts[: idx + 1]))
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+        if parent is not None:
+            setattr(parent, parts[idx], mod)
+        parent = mod
+    attrs.setdefault(
+        "resolve_store_tp_size", lambda extra_config: extra_config.get("store_tp_size")
+    )
+    for name, value in attrs.items():
+        setattr(parent, name, value)
+
+
+async def test_direct_mooncake_store_connector_derives_rank_local_metadata(
     monkeypatch, tmp_path
 ):
     cfg_file = tmp_path / "mooncake.json"
@@ -81,15 +116,15 @@ def test_direct_mooncake_store_connector_derives_rank_local_metadata(
     monkeypatch.setenv("DYN_MOONCAKE_KV_EVENTS_ENDPOINT", "tcp://127.0.0.1:5557")
     monkeypatch.delenv("PYTHONHASHSEED", raising=False)
 
-    kv_cfg = SimpleNamespace(
-        kv_connector="MooncakeStoreConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={"cache_prefix": "prod"},
+    vllm_cfg = _vllm_config(
+        _mooncake(cache_prefix="prod"), tp_size=4, num_kv_heads=2, use_eagle=True
     )
-    vllm_cfg = _vllm_config(kv_cfg, tp_size=4, num_kv_heads=2, use_eagle=True)
+    engine_client = _engine_client([{"group_idx": 0, "kind": "full_attention"}])
 
     runtime_config = SimpleNamespace(set_engine_specific=Mock())
-    data = publish_vllm_mooncake_store_config(runtime_config, vllm_cfg, block_size=32)
+    data = await publish_vllm_mooncake_store_config(
+        runtime_config, engine_client, vllm_cfg, block_size=32
+    )
 
     assert data == {
         "model_name": "Qwen3-0.6B",
@@ -107,17 +142,22 @@ def test_direct_mooncake_store_connector_derives_rank_local_metadata(
         "cache_prefix": "prod",
         "store_namespace": "",
         "key_layout": "rank_local",
+        "store_shard_count": None,
         "kv_events_endpoint": "tcp://127.0.0.1:5557",
         "enable_lookup": True,
         "use_eagle": True,
         "num_hash_lookahead_tokens": 0,
     }
+    engine_client.engine_core.call_utility_async.assert_awaited_once_with(
+        "get_kv_cache_group_metadata"
+    )
     runtime_config.set_engine_specific.assert_called_once_with(
         VLLM_MOONCAKE_STORE_RUNTIME_KEY, json.dumps(data)
     )
 
 
 def test_multiconnector_with_store_tp_size_selects_logical_page_layout(monkeypatch):
+    _install_fake_store_worker(monkeypatch)
     monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
     monkeypatch.delenv("DYN_MOONCAKE_KV_EVENTS_ENDPOINT", raising=False)
     monkeypatch.setenv("PYTHONHASHSEED", "42")
@@ -149,7 +189,7 @@ def test_multiconnector_with_store_tp_size_selects_logical_page_layout(monkeypat
         num_hash_lookahead_tokens=1,
     )
 
-    data = get_mooncake_store_runtime_data(vllm_cfg)
+    data = get_mooncake_store_runtime_data(vllm_cfg, 1)
     assert data is not None
     assert data["model_name"] == "GLM-5.3"
     assert data["block_size"] == 256
@@ -160,32 +200,50 @@ def test_multiconnector_with_store_tp_size_selects_logical_page_layout(monkeypat
     assert data["tp_replication_factor"] == 4
     assert data["cache_prefix"] == "glm-cluster"
     assert data["key_layout"] == "logical_page"
+    assert data["store_shard_count"] == 1
     assert data["enable_lookup"] is True
     assert data["num_hash_lookahead_tokens"] == 1
 
 
-def _install_fake_vllm_resolver(monkeypatch, resolver):
-    module_names = [
-        "vllm",
-        "vllm.distributed",
-        "vllm.distributed.kv_transfer",
-        "vllm.distributed.kv_transfer.kv_connector",
-        "vllm.distributed.kv_transfer.kv_connector.v1",
-        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store",
-        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker",
-    ]
-    parent = None
-    for name in module_names:
-        mod = types.ModuleType(name)
-        monkeypatch.setitem(sys.modules, name, mod)
-        if parent is not None:
-            setattr(parent, name.rsplit(".", 1)[-1], mod)
-        parent = mod
-    setattr(parent, "_resolve_cache_prefix", resolver)
+@pytest.mark.parametrize(
+    ("config_kwargs", "store_tp_size", "expected"),
+    [
+        ({"use_mla": True, "tp_size": 4}, 4, 1),
+        ({"num_kv_heads": 8, "tp_size": 4}, 4, 4),
+        ({"num_kv_heads": 8, "tp_size": 4}, 8, 8),
+        ({"num_kv_heads": 8, "tp_size": 4}, 16, 8),
+        ({"num_kv_heads": 2, "tp_size": 4}, 4, 2),
+        ({"num_kv_heads": 8, "tp_size": 4}, 12, None),
+        ({"num_kv_heads": 8, "tp_size": 4}, 2, None),
+        ({"num_kv_heads": 8, "tp_size": 4, "dcp_size": 2}, 4, None),
+        ({"num_kv_heads": 8, "tp_size": 4, "pcp_size": 2}, 4, None),
+    ],
+)
+def test_store_shard_count_follows_vllm_store_tp_layout(
+    monkeypatch, config_kwargs, store_tp_size, expected
+):
+    _install_fake_store_worker(monkeypatch)
+    vllm_cfg = _vllm_config(_mooncake(store_tp_size=store_tp_size), **config_kwargs)
+    data = get_mooncake_store_runtime_data(vllm_cfg, 1)
+    if expected is None:
+        assert data is None
+    else:
+        assert data is not None
+        assert data["key_layout"] == "logical_page"
+        assert data["store_shard_count"] == expected
 
 
+def test_cross_layer_blocks_fall_back_to_rank_local_store_keys(monkeypatch):
+    _install_fake_store_worker(monkeypatch)
+    kv_cfg = _mooncake(store_tp_size=4, enable_cross_layers_blocks="True")
+    assert get_mooncake_store_runtime_data(_vllm_config(kv_cfg, tp_size=4), 1) is None
+
+
+@pytest.mark.parametrize("module_path", STORE_WORKER_MODULES)
 @pytest.mark.parametrize("nested", [False, True])
-def test_auto_cache_prefix_resolves_direct_and_nested_connector(monkeypatch, nested):
+def test_auto_cache_prefix_resolves_direct_and_nested_connector(
+    monkeypatch, module_path, nested
+):
     seen_configs = []
 
     def fake_resolve(cfg):
@@ -195,7 +253,9 @@ def test_auto_cache_prefix_resolves_direct_and_nested_connector(monkeypatch, nes
         assert "connectors" not in extra
         return "auto-deadbeef"
 
-    _install_fake_vllm_resolver(monkeypatch, fake_resolve)
+    _install_fake_store_worker(
+        monkeypatch, module_path, _resolve_cache_prefix=fake_resolve
+    )
 
     if nested:
         kv_cfg = SimpleNamespace(
@@ -213,14 +273,10 @@ def test_auto_cache_prefix_resolves_direct_and_nested_connector(monkeypatch, nes
             },
         )
     else:
-        kv_cfg = SimpleNamespace(
-            kv_connector="MooncakeStoreConnector",
-            kv_role="kv_both",
-            kv_connector_extra_config={"cache_prefix": "auto"},
-        )
+        kv_cfg = _mooncake(cache_prefix="auto")
 
     vllm_cfg = _vllm_config(kv_cfg)
-    data = get_mooncake_store_runtime_data(vllm_cfg)
+    data = get_mooncake_store_runtime_data(vllm_cfg, 1)
     assert data is not None
     assert data["cache_prefix"] == "auto-deadbeef"
     assert len(seen_configs) == 1
@@ -233,13 +289,9 @@ def test_auto_cache_prefix_resolution_failure_omits_metadata(monkeypatch):
     def fail_resolve(_cfg):
         raise ValueError("missing VLLM_IMAGE_TAG")
 
-    _install_fake_vllm_resolver(monkeypatch, fail_resolve)
-    kv_cfg = SimpleNamespace(
-        kv_connector="MooncakeStoreConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={"cache_prefix": "auto"},
-    )
-    assert get_mooncake_store_runtime_data(_vllm_config(kv_cfg)) is None
+    _install_fake_store_worker(monkeypatch, _resolve_cache_prefix=fail_resolve)
+    kv_cfg = _mooncake(cache_prefix="auto")
+    assert get_mooncake_store_runtime_data(_vllm_config(kv_cfg), 1) is None
 
 
 @pytest.mark.parametrize(
@@ -260,51 +312,61 @@ def test_enable_lookup_false_propagates_to_metadata(kv_role, save_decode_cache):
             "save_decode_cache": save_decode_cache,
         },
     )
-    data = get_mooncake_store_runtime_data(_vllm_config(kv_cfg))
+    data = get_mooncake_store_runtime_data(_vllm_config(kv_cfg), 1)
     assert data is not None
     assert data["enable_lookup"] is False
 
 
-@pytest.mark.parametrize(
-    "hybrid_kwargs",
-    [
-        {"is_hybrid": True},
-        {"has_inner_state": True},
-        {"kv_cache_groups": [object(), object()]},
-    ],
-)
-def test_hybrid_models_skip_unverified_rank_local_but_allow_logical_or_explicit_groups(
-    hybrid_kwargs,
-):
-    rank_local = SimpleNamespace(
-        kv_connector="MooncakeStoreConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={},
-    )
+@pytest.mark.parametrize("extra_config", [{}, {"store_tp_size": 4}])
+async def test_multi_group_engines_publish_no_metadata(monkeypatch, extra_config):
+    _install_fake_store_worker(monkeypatch)
+    vllm_cfg = _vllm_config(_mooncake(**extra_config), tp_size=4)
+    assert get_mooncake_store_runtime_data(vllm_cfg, 2) is None
+
+    runtime_config = SimpleNamespace(set_engine_specific=Mock())
+    groups = [
+        {"group_idx": 0, "kind": "full_attention"},
+        {"group_idx": 1, "kind": "sliding_window"},
+    ]
     assert (
-        get_mooncake_store_runtime_data(_vllm_config(rank_local, **hybrid_kwargs))
+        await publish_vllm_mooncake_store_config(
+            runtime_config, _engine_client(groups), vllm_cfg
+        )
         is None
     )
+    runtime_config.set_engine_specific.assert_not_called()
 
-    logical = SimpleNamespace(
-        kv_connector="MooncakeStoreConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={"store_tp_size": 4},
-    )
-    logical_data = get_mooncake_store_runtime_data(
-        _vllm_config(logical, **hybrid_kwargs)
-    )
-    assert logical_data is not None
-    assert logical_data["key_layout"] == "logical_page"
 
-    explicit_groups = _vllm_config(
-        rank_local,
-        kv_cache_config=SimpleNamespace(prefix_cacheable_group_ids=[0, 2]),
-        **hybrid_kwargs,
+async def test_publish_skips_engine_query_without_mooncake_and_survives_failures():
+    runtime_config = SimpleNamespace(set_engine_specific=Mock())
+    engine_client = _engine_client([{"group_idx": 0}])
+    non_mooncake = _vllm_config(
+        SimpleNamespace(
+            kv_connector="NixlConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={},
+        )
     )
-    explicit_data = get_mooncake_store_runtime_data(explicit_groups)
-    assert explicit_data is not None
-    assert explicit_data["group_ids"] == [0, 1]
+    assert (
+        await publish_vllm_mooncake_store_config(
+            runtime_config, engine_client, non_mooncake
+        )
+        is None
+    )
+    engine_client.engine_core.call_utility_async.assert_not_awaited()
+
+    failing_engine = SimpleNamespace(
+        engine_core=SimpleNamespace(
+            call_utility_async=AsyncMock(side_effect=RuntimeError("engine down"))
+        )
+    )
+    assert (
+        await publish_vllm_mooncake_store_config(
+            runtime_config, failing_engine, _vllm_config(_mooncake())
+        )
+        is None
+    )
+    runtime_config.set_engine_specific.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -325,53 +387,35 @@ def test_hybrid_models_skip_unverified_rank_local_but_allow_logical_or_explicit_
             )
         ),
         SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(
-                kv_connector="MooncakeStoreConnector",
-                kv_role="kv_both",
-                kv_connector_extra_config={},
-            ),
+            kv_transfer_config=_mooncake(),
             model_config=None,
             cache_config=SimpleNamespace(block_size=16),
         ),
         SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(
-                kv_connector="MooncakeStoreConnector",
-                kv_role="kv_both",
-                kv_connector_extra_config={},
-            ),
+            kv_transfer_config=_mooncake(),
             model_config=SimpleNamespace(model="Qwen/Qwen3-0.6B"),
             cache_config=None,
         ),
     ],
 )
 def test_malformed_or_incomplete_configs_return_none(bad_vllm_cfg):
-    assert get_mooncake_store_runtime_data(bad_vllm_cfg) is None
+    assert get_mooncake_store_runtime_data(bad_vllm_cfg, 1) is None
 
 
 def test_tp_replication_factor_falls_back_on_kv_head_errors():
-    kv_cfg = SimpleNamespace(
-        kv_connector="MooncakeStoreConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={},
-    )
-    vllm_cfg = _vllm_config(kv_cfg, tp_size=4)
+    vllm_cfg = _vllm_config(_mooncake(), tp_size=4)
     vllm_cfg.model_config.get_total_num_kv_heads = Mock(
         side_effect=ValueError("unavailable")
     )
-    data = get_mooncake_store_runtime_data(vllm_cfg)
+    data = get_mooncake_store_runtime_data(vllm_cfg, 1)
     assert data is not None
     assert data["tp_replication_factor"] == 1
 
 
 def test_unsupported_hash_algo_and_non_mooncake_return_none():
-    unsupported_algo = SimpleNamespace(
-        kv_connector="MooncakeStoreConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={},
-    )
     assert (
         get_mooncake_store_runtime_data(
-            _vllm_config(unsupported_algo, hash_algo="xxhash")
+            _vllm_config(_mooncake(), hash_algo="xxhash"), 1
         )
         is None
     )
@@ -381,4 +425,4 @@ def test_unsupported_hash_algo_and_non_mooncake_return_none():
         kv_role="kv_both",
         kv_connector_extra_config={},
     )
-    assert get_mooncake_store_runtime_data(_vllm_config(non_mooncake)) is None
+    assert get_mooncake_store_runtime_data(_vllm_config(non_mooncake), 1) is None

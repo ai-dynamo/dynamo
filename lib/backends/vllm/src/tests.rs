@@ -1173,7 +1173,7 @@ async fn start_publishes_mooncake_store_config_except_for_encode_workers() {
     use dynamo_llm::kv_router::shared_cache::VLLM_MOONCAKE_STORE_RUNTIME_KEY;
 
     let mooncake = crate::parse_vllm_mooncake_store_config(
-        r#"{"model_name":"Qwen3-0.6B","block_size":16,"tp_size":2,"key_layout":"logical_page","kv_events_endpoint":"tcp://127.0.0.1:5557"}"#,
+        r#"{"model_name":"Qwen3-0.6B","block_size":16,"tp_size":2,"key_layout":"logical_page","store_shard_count":2,"kv_events_endpoint":"tcp://127.0.0.1:5557"}"#,
     )
     .expect("valid mooncake config");
 

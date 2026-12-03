@@ -13,6 +13,7 @@
 //! 4. Tracks object residency from the Mooncake master's KV event stream.
 
 use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -126,9 +127,9 @@ impl SglangHicacheMooncakeConfig {
                     .unwrap_or(SGLANG_DEFAULT_PREFETCH_THRESHOLD)
                     .max(self.page_size),
             ),
-            MooncakeKeyLayout::Linker | MooncakeKeyLayout::VllmLogicalNamespace => {
-                self.prefetch_threshold
-            }
+            MooncakeKeyLayout::Linker
+            | MooncakeKeyLayout::VllmLogicalPage
+            | MooncakeKeyLayout::VllmLogicalNamespace => self.prefetch_threshold,
         }
     }
 
@@ -200,6 +201,10 @@ pub struct VllmMooncakeStoreConfig {
     /// `"rank_local"` (default) or `"logical_page"`.
     #[serde(default)]
     pub key_layout: Option<String>,
+    /// Store objects per page for each pipeline stage and KV cache group under
+    /// `logical_page` (vLLM's Store shard count); a page counts only once all are stored.
+    #[serde(default)]
+    pub store_shard_count: Option<u32>,
     #[serde(default)]
     pub kv_events_endpoint: Option<String>,
     #[serde(default)]
@@ -270,7 +275,19 @@ impl VllmMooncakeStoreConfig {
         if self.group_ids.is_empty() && !self.has_explicit_prefixes() {
             return Err("group_ids must not be empty".to_string());
         }
-        if !is_logical_page && !self.has_explicit_prefixes() {
+        if is_logical_page {
+            if self.store_shard_count.unwrap_or(0) == 0 {
+                return Err("logical_page requires store_shard_count greater than 0".to_string());
+            }
+            match self.logical_page_objects() {
+                Some(objects) if objects <= MAX_VLLM_LOOKUP_PREFIXES => {}
+                _ => {
+                    return Err(format!(
+                        "Store objects per logical page exceed maximum {MAX_VLLM_LOOKUP_PREFIXES}"
+                    ));
+                }
+            }
+        } else if !self.has_explicit_prefixes() {
             let expanded = self.derived_lookup_prefix_count()?;
             if expanded > MAX_VLLM_LOOKUP_PREFIXES {
                 return Err(format!(
@@ -279,6 +296,15 @@ impl VllmMooncakeStoreConfig {
             }
         }
         Ok(())
+    }
+
+    /// Store objects that make up one `logical_page` page: every Store shard of every
+    /// pipeline stage and KV cache group. `None` when unset or on overflow.
+    fn logical_page_objects(&self) -> Option<usize> {
+        usize::try_from(self.store_shard_count?)
+            .ok()?
+            .checked_mul(usize::try_from(self.pp_size).ok()?)?
+            .checked_mul(self.group_ids.len().max(1))
     }
 
     fn derived_lookup_prefix_count(&self) -> Result<usize, String> {
@@ -323,7 +349,7 @@ impl VllmMooncakeStoreConfig {
     fn key_layout(&self) -> MooncakeKeyLayout {
         if self.key_layout.as_deref() == Some("logical_page") {
             if self.store_namespace.is_empty() {
-                MooncakeKeyLayout::Linker
+                MooncakeKeyLayout::VllmLogicalPage
             } else {
                 MooncakeKeyLayout::VllmLogicalNamespace
             }
@@ -354,7 +380,9 @@ impl VllmMooncakeStoreConfig {
         if self.key_layout() == MooncakeKeyLayout::Hicache {
             canonical_vllm_lookup_key_prefixes(self) == canonical_vllm_lookup_key_prefixes(other)
         } else {
-            true
+            self.store_shard_count == other.store_shard_count
+                && self.pp_size == other.pp_size
+                && self.group_ids == other.group_ids
         }
     }
 }
@@ -527,14 +555,22 @@ fn mooncake_page_with_namespace(
     None
 }
 
+/// Identity of one stored object within its vLLM logical page.
+fn object_key_hash(object_key: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    object_key.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Which presence set a Mooncake config's object keys feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MooncakeKeyLayout {
     /// Exact per-rank/shard object keys (SGLang HiCache and vLLM `rank_local`).
     Hicache,
-    /// Logical page tracking (SGLang direct linker and vLLM `logical_page` without
-    /// an explicit `store_namespace`).
+    /// SGLang direct linker: a logical page counts once any component is stored.
     Linker,
+    /// vLLM `logical_page`: a logical page counts once all its Store objects are stored.
+    VllmLogicalPage,
     /// vLLM `logical_page` scoped to an explicit `store_namespace`.
     VllmLogicalNamespace,
 }
@@ -649,8 +685,10 @@ type TenantKey = (Arc<str>, String);
 pub struct HicacheSharedKvCache {
     runtime_configs: RuntimeConfigWatch,
     present_keys: Arc<DashSet<TenantKey>>,
-    /// Logical-page layouts: logical page keys with at least one stored object.
+    /// SGLang linker: logical page keys with at least one stored component.
     present_pages: Arc<DashSet<TenantKey>>,
+    /// vLLM `logical_page`: hashes of the stored object keys of each logical page.
+    page_objects: Arc<DashMap<TenantKey, Vec<u64>>>,
     group_states: Arc<DashMap<TenantKey, (u64, bool)>>,
     next_group_generation: Arc<AtomicU64>,
     last_sequence: Arc<AtomicU64>,
@@ -682,6 +720,7 @@ impl HicacheSharedKvCache {
             runtime_configs,
             present_keys: Arc::new(DashSet::new()),
             present_pages: Arc::new(DashSet::new()),
+            page_objects: Arc::new(DashMap::new()),
             group_states: Arc::new(DashMap::new()),
             next_group_generation: Arc::new(AtomicU64::new(0)),
             last_sequence: Arc::new(AtomicU64::new(0)),
@@ -843,9 +882,11 @@ impl HicacheSharedKvCache {
             // Only the set the active layout's lookup reads is filled, so unused entries
             // never count toward the size limit.
             match layout {
-                MooncakeKeyLayout::Linker | MooncakeKeyLayout::VllmLogicalNamespace => {
-                    // A page counts as present once its first component/shard is stored;
-                    // losing any component/shard makes the page unrestorable.
+                MooncakeKeyLayout::Linker => {
+                    // A page counts as present once its first component is stored, while
+                    // SGLang's `batch_exists_v2` needs every component to restore it, so a
+                    // page is over-credited for the rest of its write. A routing hint can
+                    // tolerate that window.
                     if let Some(page) = page {
                         let page_key = (Arc::clone(tenant), page.logical_key.into_owned());
                         match event.event_type.as_str() {
@@ -853,8 +894,20 @@ impl HicacheSharedKvCache {
                                 self.present_pages.insert(page_key);
                             }
                             "removed" => {
+                                // Any missing component makes the page unrestorable.
                                 self.present_pages.remove(&page_key);
                             }
+                            _ => {}
+                        }
+                    }
+                }
+                MooncakeKeyLayout::VllmLogicalPage | MooncakeKeyLayout::VllmLogicalNamespace => {
+                    if let Some(page) = page {
+                        let page_key = (Arc::clone(tenant), page.logical_key.into_owned());
+                        let object = object_key_hash(&object_key);
+                        match event.event_type.as_str() {
+                            "stored" => self.insert_page_object(page_key, object),
+                            "removed" => self.remove_page_object(&page_key, object),
                             _ => {}
                         }
                     }
@@ -919,6 +972,7 @@ impl HicacheSharedKvCache {
     fn clear_entries(&self) {
         self.present_keys.clear();
         self.present_pages.clear();
+        self.page_objects.clear();
         self.group_states.clear();
         if let Some(index) = self.session_index.load_full() {
             index.clear_owner_frontiers(MOONCAKE_SESSION_OWNER);
@@ -931,11 +985,33 @@ impl HicacheSharedKvCache {
         self.has_sequence.store(false, Ordering::Release);
     }
 
+    fn insert_page_object(&self, page_key: TenantKey, object: u64) {
+        let mut objects = self.page_objects.entry(page_key).or_default();
+        if objects.len() < MAX_VLLM_LOOKUP_PREFIXES && !objects.contains(&object) {
+            objects.push(object);
+        }
+    }
+
+    fn remove_page_object(&self, page_key: &TenantKey, object: u64) {
+        let emptied = self
+            .page_objects
+            .get_mut(page_key)
+            .is_some_and(|mut objects| {
+                objects.retain(|stored| *stored != object);
+                objects.is_empty()
+            });
+        if emptied {
+            self.page_objects
+                .remove_if(page_key, |_, objects| objects.is_empty());
+        }
+    }
+
     fn clear_if_index_too_large(&self, max_entries: usize) {
         let present_entries = self
             .present_keys
             .len()
-            .saturating_add(self.present_pages.len());
+            .saturating_add(self.present_pages.len())
+            .saturating_add(self.page_objects.len());
         let group_states = self.group_states.len();
         if present_entries.saturating_add(group_states) > max_entries {
             self.clear();
@@ -1166,18 +1242,22 @@ impl HicacheSharedKvCache {
         let layout = config.key_layout();
         let prefixes =
             (layout == MooncakeKeyLayout::Hicache).then(|| vllm_lookup_key_prefixes(config));
+        let page_objects = config.logical_page_objects();
         let mut block_hits = block_hashes
             .iter()
             .map(|digest| {
                 let hash_hex = hex_encode(digest);
                 let group_id = vllm_group_id(&hash_hex, config);
                 self.check_block_presence(&tenant, group_id.as_deref(), || match layout {
-                    MooncakeKeyLayout::Linker | MooncakeKeyLayout::VllmLogicalNamespace => {
-                        self.present_pages.contains(&(
+                    MooncakeKeyLayout::VllmLogicalPage
+                    | MooncakeKeyLayout::VllmLogicalNamespace => self
+                        .page_objects
+                        .get(&(
                             Arc::clone(&tenant),
                             vllm_logical_page_key(&hash_hex, config),
                         ))
-                    }
+                        .is_some_and(|objects| Some(objects.len()) == page_objects),
+                    MooncakeKeyLayout::Linker => false,
                     MooncakeKeyLayout::Hicache => {
                         let prefixes = prefixes.as_deref().unwrap_or(&[]);
                         !prefixes.is_empty()
@@ -2798,6 +2878,7 @@ mod tests {
             store_namespace: String::new(),
             key_prefixes: None,
             key_layout: None,
+            store_shard_count: None,
             kv_events_endpoint: Some("tcp://127.0.0.1:5557".to_string()),
             prefetch_threshold: None,
             enable_lookup: true,
@@ -3004,6 +3085,7 @@ mod tests {
             tp_size: 4,
             cache_prefix: "cluster-a".to_string(),
             key_layout: Some("logical_page".to_string()),
+            store_shard_count: Some(2),
             ..vllm_mooncake_config()
         };
         let worker_tp2 = VllmMooncakeStoreConfig {
@@ -3019,59 +3101,89 @@ mod tests {
         let (_tx, runtime_configs) = watch::channel(HashMap::from([(1, rt1), (2, rt2)]));
         let cache = HicacheSharedKvCache::new(runtime_configs);
 
-        let tokens = [1, 2, 3, 4, 5, 6, 7, 8];
+        let tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9];
         let hashes = vllm_block_hexes(&tokens, &worker_tp4, None);
-        let canonical_key = format!(
-            "cluster-a@GLM-5.3@store_tp:4@store_pp:1@store_format:attention_head_major@store_schema:deadbeef01234567@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0@{}",
-            hashes[0]
-        );
-        let wrong_prefix_key = format!(
-            "cluster-b@GLM-5.3@store_tp:4@store_pp:1@store_format:attention_head_major@store_schema:deadbeef01234567@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0@{}",
-            hashes[1]
-        );
-        cache.apply_batch(
-            &"default".into(),
-            MooncakeKeyLayout::Linker,
+        let key = |scope: &str, shard: u32, hash: &str| {
+            format!(
+                "{scope}@GLM-5.3@store_tp:4@store_pp:1@store_format:attention_head_major@store_schema:deadbeef01234567@tp_rank:{shard}@pcp0@dcp0@pp_rank:0@group:0@{hash}"
+            )
+        };
+        let event = |event_type: &str, object_key: String| MooncakeObjectEvent {
+            event_type: event_type.to_string(),
+            object_key: Some(object_key),
+            tenant_id: "default".to_string(),
+            ..Default::default()
+        };
+        let apply = |sequence: u64, events: Vec<MooncakeObjectEvent>| {
+            cache.apply_batch(
+                &"default".into(),
+                MooncakeKeyLayout::VllmLogicalPage,
+                sequence,
+                events,
+            )
+        };
+
+        apply(
             1,
             vec![
-                MooncakeObjectEvent {
-                    event_type: "stored".to_string(),
-                    object_key: Some(canonical_key.clone()),
-                    tenant_id: "default".to_string(),
-                    ..Default::default()
-                },
-                MooncakeObjectEvent {
-                    event_type: "stored".to_string(),
-                    object_key: Some(wrong_prefix_key),
-                    tenant_id: "default".to_string(),
-                    ..Default::default()
-                },
+                event("stored", key("cluster-a", 0, &hashes[0])),
+                event("stored", key("cluster-b", 0, &hashes[1])),
+                event("stored", key("cluster-b", 1, &hashes[1])),
             ],
         );
+        let hits = cache.check_blocks(&tokens, 4, None).await.unwrap();
+        assert_eq!(hits.total_hits(), 0);
 
+        apply(2, vec![event("stored", key("cluster-a", 1, &hashes[0]))]);
         let hits = cache.check_blocks(&tokens, 4, None).await.unwrap();
         assert_eq!(hits.ranges(), vec![Range { start: 0, end: 1 }]);
 
-        // Removing any shard removes the logical page.
+        apply(3, vec![event("removed", key("cluster-a", 0, &hashes[0]))]);
+        let hits = cache.check_blocks(&tokens, 4, None).await.unwrap();
+        assert_eq!(hits.total_hits(), 0);
+
+        apply(4, vec![event("stored", key("cluster-a", 0, &hashes[0]))]);
+        let hits = cache.check_blocks(&tokens, 4, None).await.unwrap();
+        assert_eq!(hits.ranges(), vec![Range { start: 0, end: 1 }]);
+    }
+
+    #[tokio::test]
+    async fn test_vllm_logical_page_requires_every_group() {
+        let config = VllmMooncakeStoreConfig {
+            key_layout: Some("logical_page".to_string()),
+            store_shard_count: Some(1),
+            group_ids: vec![0, 1],
+            ..vllm_mooncake_config()
+        };
+        let tokens = [1, 2, 3, 4, 5];
+        let hash = vllm_block_hexes(&tokens, &config, None).remove(0);
+        let cache = HicacheSharedKvCache::new(runtime_watch_with_vllm_config(config));
+        let stored = |group: u32| MooncakeObjectEvent {
+            event_type: "stored".to_string(),
+            object_key: Some(format!(
+                "Qwen3-0.6B@tp_rank:0@pcp0@dcp0@pp_rank:0@group:{group}@{hash}"
+            )),
+            tenant_id: "default".to_string(),
+            ..Default::default()
+        };
+
         cache.apply_batch(
             &"default".into(),
-            MooncakeKeyLayout::Linker,
+            MooncakeKeyLayout::VllmLogicalPage,
+            1,
+            vec![stored(0)],
+        );
+        let hits = cache.check_blocks(&tokens, 4, None).await.unwrap();
+        assert_eq!(hits.total_hits(), 0);
+
+        cache.apply_batch(
+            &"default".into(),
+            MooncakeKeyLayout::VllmLogicalPage,
             2,
-            vec![MooncakeObjectEvent {
-                event_type: "removed".to_string(),
-                object_key: Some(canonical_key),
-                tenant_id: "default".to_string(),
-                ..Default::default()
-            }],
+            vec![stored(1)],
         );
-        assert_eq!(
-            cache
-                .check_blocks(&tokens, 4, None)
-                .await
-                .unwrap()
-                .total_hits(),
-            0
-        );
+        let hits = cache.check_blocks(&tokens, 4, None).await.unwrap();
+        assert_eq!(hits.ranges(), vec![Range { start: 0, end: 1 }]);
     }
 
     #[tokio::test]
@@ -3258,6 +3370,7 @@ mod tests {
         let ns_cfg = VllmMooncakeStoreConfig {
             store_namespace: ns_a.to_string(),
             key_layout: Some("logical_page".to_string()),
+            store_shard_count: Some(1),
             none_hash_seed: Some("custom-seed".to_string()),
             prefetch_threshold: Some(5),
             ..vllm_mooncake_config()
@@ -3376,6 +3489,18 @@ mod tests {
             ..vllm_mooncake_config()
         };
         assert!(too_many_explicit.validate().is_err());
+
+        let logical_page = |store_shard_count, pp_size| VllmMooncakeStoreConfig {
+            key_layout: Some("logical_page".to_string()),
+            store_shard_count,
+            pp_size,
+            ..vllm_mooncake_config()
+        };
+        assert!(logical_page(Some(128), 128).validate().is_ok());
+        assert!(logical_page(None, 1).validate().is_err());
+        assert!(logical_page(Some(0), 1).validate().is_err());
+        assert!(logical_page(Some(256), 128).validate().is_err());
+        assert!(logical_page(Some(u32::MAX), u32::MAX).validate().is_err());
     }
 
     #[test]
@@ -3394,6 +3519,23 @@ mod tests {
         };
         assert!(cfg_ab.has_same_layout(&cfg_ba));
         assert!(!cfg_ab.has_same_layout(&cfg_ac));
+
+        let logical_tp4 = VllmMooncakeStoreConfig {
+            tp_size: 4,
+            key_layout: Some("logical_page".to_string()),
+            store_shard_count: Some(4),
+            ..vllm_mooncake_config()
+        };
+        let logical_tp2 = VllmMooncakeStoreConfig {
+            tp_size: 2,
+            ..logical_tp4.clone()
+        };
+        let fewer_shards = VllmMooncakeStoreConfig {
+            store_shard_count: Some(2),
+            ..logical_tp4.clone()
+        };
+        assert!(logical_tp4.has_same_layout(&logical_tp2));
+        assert!(!logical_tp4.has_same_layout(&fewer_shards));
     }
 
     #[test]
@@ -3582,6 +3724,7 @@ mod tests {
             dcp_size: 8,
             tp_size: 8,
             key_layout: Some("logical_page".to_string()),
+            store_shard_count: Some(1),
             prefetch_threshold: Some(1024),
             ..vllm_mooncake_config()
         };
@@ -3593,7 +3736,7 @@ mod tests {
         // Store 15 of 16 sub-blocks (full router block 0 + 7/8 of router block 1).
         cache.apply_batch(
             &"default".into(),
-            MooncakeKeyLayout::Linker,
+            MooncakeKeyLayout::VllmLogicalPage,
             1,
             hashes_64[..15]
                 .iter()
@@ -3615,7 +3758,7 @@ mod tests {
         // Storing the 16th sub-block completes router block 1.
         cache.apply_batch(
             &"default".into(),
-            MooncakeKeyLayout::Linker,
+            MooncakeKeyLayout::VllmLogicalPage,
             2,
             vec![MooncakeObjectEvent {
                 event_type: "stored".to_string(),
@@ -3662,6 +3805,7 @@ mod tests {
             dcp_size: 4,
             tp_size: 4,
             key_layout: Some("logical_page".to_string()),
+            store_shard_count: Some(1),
             num_hash_lookahead_tokens: 1,
             ..vllm_mooncake_config()
         };
@@ -3672,7 +3816,7 @@ mod tests {
         let dcp4_cache = HicacheSharedKvCache::new(runtime_watch_with_vllm_config(dcp4_cfg));
         dcp4_cache.apply_batch(
             &"default".into(),
-            MooncakeKeyLayout::Linker,
+            MooncakeKeyLayout::VllmLogicalPage,
             1,
             hashes_256
                 .iter()
