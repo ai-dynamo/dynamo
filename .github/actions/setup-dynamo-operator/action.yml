@@ -232,9 +232,11 @@ runs:
           vcluster delete "${name}" --namespace "${NAMESPACE}" 2>&1 \
             || helm uninstall "${name}" --namespace "${NAMESPACE}" --wait --timeout 5m 2>&1 \
             || true
-          kubectl delete pvc -n "${NAMESPACE}" -l "release=${name}" --ignore-not-found 2>&1 || true
-          kubectl wait statefulsets,deployments -n "${NAMESPACE}" -l "app=vcluster,release=${name}" \
-            --for=delete --timeout=120s 2>/dev/null || true
+          # Both commands above fail when the Helm release record is gone.
+          kubectl delete statefulsets,deployments -n "${NAMESPACE}" -l "app=vcluster,release=${name}" \
+            --ignore-not-found --timeout=120s 2>&1 || true
+          kubectl delete pvc,secret,svc,configmap -n "${NAMESPACE}" -l "release=${name}" \
+            --ignore-not-found --wait=false 2>&1 || true
         done <<< "${STALE}"
         echo "::endgroup::"
 
