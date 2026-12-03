@@ -373,7 +373,7 @@ Implement `on_event` when the classifier tracks active requests or session capac
 | `Completed` | Release request state and read final context-token usage when available |
 | `Aborted` | Release request state after rejection, cancellation, or failure |
 
-Dynamo delivers events in lifecycle order. Keep callbacks short so they do not delay new admission decisions, and release waiting-request state when a client cancels. For a working stateful implementation, see the [ThunderAgent classifier](https://github.com/ai-dynamo/dynamo/blob/main/lib/router-plugins/builtin/src/thunderagent/request_classifier/mod.rs).
+Dynamo delivers events in lifecycle order. Keep callbacks short so they do not delay new admission decisions, and release waiting-request state when a client cancels. For a working stateful implementation, see the [ThunderAgent classifier](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/plugins/builtin/src/thunderagent/request_classifier/mod.rs).
 
 ## Link the Classifier Into Dynamo
 
