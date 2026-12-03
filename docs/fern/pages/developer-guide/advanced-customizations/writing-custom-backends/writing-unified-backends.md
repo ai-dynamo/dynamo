@@ -902,8 +902,6 @@ path = "src/main.rs"
 # Replace <SHA> with the dynamo commit you want to build against.
 # `branch = "main"` works too but moves under you on every rebuild.
 dynamo-backend-common = { git = "https://github.com/ai-dynamo/dynamo.git", rev = "<SHA>" }
-# `CommonArgs`, the shared command-line flags.
-dynamo-sidecar-common = { git = "https://github.com/ai-dynamo/dynamo.git", rev = "<SHA>" }
 
 anyhow = "1"
 async-stream = "0.3"
@@ -959,12 +957,11 @@ inside `dynamo-runtime`:
 
    Older toolchains fail with `feature edition2024 is required`.
 
-> **Tip — local development**: while iterating against an unreleased change in `dynamo-backend-common`, point every Dynamo dependency at the same local clone, the `[dev-dependencies]` entry included: `dynamo-backend-common = { path = "/path/to/dynamo/lib/backend-common" }` and `dynamo-sidecar-common = { path = "/path/to/dynamo/lib/sidecar/common" }`. A git `dynamo-sidecar-common` beside a local `dynamo-backend-common` builds a second copy of `dynamo-backend-common`, and the two copies' types do not match. Switch back to the git deps before publishing your crate.
+> **Tip — local development**: while iterating against an unreleased change in `dynamo-backend-common`, point every Dynamo dependency at the same local clone, the `[dev-dependencies]` entry included: `dynamo-backend-common = { path = "/path/to/dynamo/lib/backend-common" }`. A git dependency beside a local one builds a second copy of `dynamo-backend-common`, and the two copies' types do not match. Switch back to the git deps before publishing your crate.
 
 If you'd rather develop *inside* the dynamo workspace as a new
 sub-crate, drop your crate under `dynamo/lib/` and use
-`dynamo-backend-common = { workspace = true }` and
-`dynamo-sidecar-common = { workspace = true }` instead. The trait
+`dynamo-backend-common = { workspace = true }` instead. The trait
 contract is identical, and the `.cargo/config.toml` plus toolchain
 pin in the dynamo repo cover the two requirements above for you.
 
@@ -980,10 +977,9 @@ use async_trait::async_trait;
 use dynamo_backend_common::engine::GenerateContext;
 use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::{
-    DynamoError, EngineConfig, FinishReason, LLMEngine, LLMEngineOutput,
+    CommonArgs, DynamoError, EngineConfig, FinishReason, LLMEngine, LLMEngineOutput,
     LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig, chunk, usage,
 };
-use dynamo_sidecar_common::CommonArgs;
 use futures::stream::BoxStream;
 use tokio::sync::RwLock;
 
@@ -1008,7 +1004,7 @@ also works — pick whichever fits your shutdown semantics.
 ### Rust Step 3: Wire up CLI arguments
 
 The shared worker flags (`--namespace`, `--component`, `--endpoint`, etc.)
-are in `dynamo_sidecar_common::CommonArgs`. Flatten that into your
+are in `dynamo_backend_common::CommonArgs`. Flatten that into your
 engine's `Args` struct and add your engine-specific flags.
 
 ```rust

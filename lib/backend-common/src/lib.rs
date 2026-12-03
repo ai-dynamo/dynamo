@@ -21,6 +21,7 @@
 
 mod adapter;
 pub mod admission_gate;
+pub mod args;
 pub mod direct;
 pub mod disagg;
 pub mod engine;
@@ -47,6 +48,7 @@ pub mod worker;
 #[allow(dead_code)]
 #[path = "../../runtime/src/test_utils.rs"]
 mod test_utils;
+pub use args::CommonArgs;
 pub use disagg::DisaggregationMode;
 pub use dynamo_model_card::model_type::ModelInput;
 pub use engine::{

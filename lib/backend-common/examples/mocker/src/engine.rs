@@ -35,7 +35,7 @@ use dynamo_mocker::common::protocols::{
 };
 use dynamo_mocker::engine::create_engine;
 use dynamo_mocker::scheduler::SchedulerHandle;
-use dynamo_sidecar_common::CommonArgs;
+use dynamo_backend_common::CommonArgs;
 use futures::stream::BoxStream;
 use rand::Rng;
 use tokio::sync::{OnceCell, mpsc};
