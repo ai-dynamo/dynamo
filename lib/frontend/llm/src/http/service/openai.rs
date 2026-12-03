@@ -3871,15 +3871,19 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
 
     if let Some(error) = &semantic {
         let is_classified = is_classified_error(error);
-        // A worker class derived from the envelope doesn't supersede its HTTP
-        // status. Keep independent classifications and explicit public details.
+        // Keep the legacy client status or required 5xx coercion. Otherwise,
+        // use the safe typed message for statuses that already agree.
         let class = error.class().normalized();
         let legacy_status = has_explicit_status
             && class != ErrorClass::CapacityExhausted
-            // A typed 5xx must not be mistaken for a configurable overload.
-            && (!status.is_server_error() || status != overload_status_code())
             && error.public_message().is_none()
             && error.public_details().is_none()
+            && (status.is_client_error()
+                || (status != StatusCode::INTERNAL_SERVER_ERROR
+                    && matches!(
+                        BackendStatusAction::triage(status),
+                        BackendStatusAction::CoerceToInternal(_)
+                    )))
             && (class == error_class_for_http_status(status.as_u16())
                 // Older workers use one invalid-argument class for many 4xx errors.
                 || (status.is_client_error() && status.as_u16() != 499
@@ -9229,6 +9233,18 @@ mod tests {
                 ErrorClass::BackendProtocol,
                 500,
                 "Internal server error",
+            ),
+            (
+                503,
+                ErrorClass::Unavailable,
+                503,
+                "Service temporarily unavailable",
+            ),
+            (
+                504,
+                ErrorClass::DeadlineExceeded,
+                504,
+                "Request deadline exceeded",
             ),
         ] {
             let event = Annotated::<serde_json::Value> {
