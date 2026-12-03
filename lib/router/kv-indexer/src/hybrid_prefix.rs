@@ -119,38 +119,53 @@ impl TierBlocks {
     }
 }
 
+/// Who asks a lower tier about its checkpoints. A cache owner's id is several
+/// times a worker's, and the settle copies and hashes the asker of every
+/// query, so a hybrid cache owner is named by its place in the evaluator's
+/// `cache_askers`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Asker {
+    Worker(WorkerWithDpRank),
+    CacheOwner(u32),
+}
+
+/// No query: the end of a chain of query slots.
+const NO_QUERY: u32 = u32::MAX;
+
 /// One owner's question on a lower tier: its deepest checkpoint among the
 /// tier's visited blocks in `(floor, end]`. A hybrid worker asks it for its
 /// hits, and a transfer hint for each of its sources.
 struct LowerQuery {
-    owner: ResidencyOwner,
+    asker: Asker,
     end: usize,
     floor: usize,
     /// The checkpoint, once settled; `ZERO` if the owner holds none.
     point: Checkpoint,
-    /// Settled, or past its floor.
-    done: bool,
-    /// The previous query of the same owner, set when the settle indexes the
-    /// queries by owner.
-    same_owner: Option<u32>,
+    settled: bool,
+    /// The next query that opens at the same block.
+    opens_with: u32,
+    /// The asker's previous query, set when the settle indexes the queries
+    /// by asker.
+    same_asker: u32,
 }
 
 impl LowerQuery {
-    fn new(owner: ResidencyOwner, end: usize, floor: usize) -> Self {
+    fn new(asker: Asker, end: usize, floor: usize) -> Self {
         Self {
-            owner,
+            asker,
             end,
             floor,
             point: Checkpoint::ZERO,
-            done: false,
-            same_owner: None,
+            settled: false,
+            opens_with: NO_QUERY,
+            same_asker: NO_QUERY,
         }
     }
 }
 
 /// What a transfer hint asks about one of its sources on a lower tier, as
-/// `(owner, end, floor)`: see [`LowerQuery`].
-type HintQuery = (ResidencyOwner, usize, usize);
+/// `(asker, end, floor)`: see [`LowerQuery`].
+type HintQuery = (Asker, usize, usize);
 
 /// Caps hybrid workers at their checkpoints across the Device and lower tiers.
 ///
@@ -171,10 +186,16 @@ pub(crate) struct HybridPrefixEvaluator {
     device_prepared: bool,
     /// Blocks each tier's walks visited, indexed like `StorageTier`.
     visited: [TierBlocks; 4],
-    /// The checkpoint each transfer hint source is capped at on a lower
-    /// tier, by what the hint asks. A tier's sources are settled together,
-    /// by [`Self::settle_hint_sources`], before its hints are trimmed.
-    hint_points: [FxHashMap<HintQuery, Checkpoint>; 4],
+    /// Each lower tier's settled queries: its hybrid workers' hits, then what
+    /// its transfer hints ask about their sources. One pass down the tier's
+    /// blocks settles them together, before the hints are trimmed.
+    lower_queries: [Vec<LowerQuery>; 4],
+    /// Where `lower_queries` holds what a transfer hint asks about a source.
+    hint_slots: [FxHashMap<HintQuery, u32>; 4],
+    /// The hybrid cache owners that are a hint's source, as
+    /// [`Asker::CacheOwner`] numbers them, and each one's number.
+    cache_askers: Vec<ResidencyOwner>,
+    cache_asker_ids: FxHashMap<ResidencyOwner, u32>,
 }
 
 impl HybridPrefixEvaluator {
@@ -187,7 +208,10 @@ impl HybridPrefixEvaluator {
             workers: FxHashMap::default(),
             device_prepared: false,
             visited: Default::default(),
-            hint_points: Default::default(),
+            lower_queries: Default::default(),
+            hint_slots: Default::default(),
+            cache_askers: Vec::new(),
+            cache_asker_ids: FxHashMap::default(),
         }
     }
 
@@ -242,50 +266,85 @@ impl HybridPrefixEvaluator {
         floor: usize,
     ) -> Option<Checkpoint> {
         let end = end.min(self.max_blocks);
-        if tier == StorageTier::Device
-            && let Some(worker) = owner.as_worker()
-            && let Some(state) = self.workers.get(&worker)
+        if tier == StorageTier::Device {
+            if let Some(worker) = owner.as_worker()
+                && let Some(state) = self.workers.get(&worker)
+            {
+                return state.checkpoint(end, floor);
+            }
+            return self.layout(owner).map(|_| Checkpoint::ZERO);
+        }
+        // On a lower tier: the deepest visited block in `(floor, end]` where
+        // the owner holds a complete checkpoint. A source that was settled
+        // with its tier's queries is a known hybrid owner.
+        let index = tier_index(tier);
+        if let Some(asker) = self.asker(&owner)
+            && let Some(&slot) = self.hint_slots[index].get(&(asker, end, floor))
         {
-            return state.checkpoint(end, floor);
+            return Some(self.lower_queries[index][slot as usize].point);
         }
         self.layout(owner)?;
-        if tier == StorageTier::Device {
-            return Some(Checkpoint::ZERO);
-        }
-        Some(self.latest_checkpoint(owner, tier, end, floor))
+        Some(self.settle_alone(owner, tier, end, floor))
     }
 
-    /// The deepest visited block of a lower `tier` in `(floor, end]` where
-    /// `owner` holds a complete checkpoint, for any owner and range.
-    fn latest_checkpoint(
-        &self,
-        owner: ResidencyOwner,
-        tier: StorageTier,
-        end: usize,
-        floor: usize,
-    ) -> Checkpoint {
-        if let Some(&point) = self.hint_points[tier_index(tier)].get(&(owner, end, floor)) {
-            return point;
+    /// The asker that stands for `owner` in a query: any worker, and a cache
+    /// owner that is some hint's hybrid source.
+    fn asker(&self, owner: &ResidencyOwner) -> Option<Asker> {
+        match owner.as_worker() {
+            Some(worker) => Some(Asker::Worker(worker)),
+            None if self.cache_askers.is_empty() => None,
+            None => self
+                .cache_asker_ids
+                .get(owner)
+                .copied()
+                .map(Asker::CacheOwner),
         }
-        // Not one of the sources that were settled together: settle it alone.
-        let mut query = [LowerQuery::new(owner, end, floor)];
-        self.settle_lower(tier, &mut query);
-        query[0].point
     }
 
-    /// Settle, in one pass down the blocks `tier`'s walks visited, the
-    /// checkpoint that each transfer hint source of `details` is capped at.
+    fn asker_owner(&self, asker: Asker) -> ResidencyOwner {
+        match asker {
+            Asker::Worker(worker) => ResidencyOwner::worker(worker),
+            Asker::CacheOwner(id) => self.cache_askers[id as usize],
+        }
+    }
+
+    /// The asker for a hybrid cache owner, numbered at its first query.
+    fn cache_asker(&mut self, owner: ResidencyOwner) -> Asker {
+        let next = self.cache_askers.len() as u32;
+        let id = *self.cache_asker_ids.entry(owner).or_insert(next);
+        if id == next {
+            self.cache_askers.push(owner);
+        }
+        Asker::CacheOwner(id)
+    }
+
+    /// Add what each transfer hint of `details` asks about its sources on
+    /// `tier` to the tier's `queries`, so that the pass that settles the
+    /// workers' hits settles them too. The trims then ask
+    /// [`Self::checkpoint`] one source at a time and find the answer.
     ///
-    /// The trims ask [`Self::latest_checkpoint`] one source at a time.
-    /// Settled here first, the sources share the record reads: a record is
-    /// read at most once, only while a source is waiting at its block, and
-    /// reading stops when none is. A read costs about the smaller of the
-    /// record's owners and the sources still waiting, so a source that holds
-    /// no checkpoint in its range keeps the pass going down to its floor.
-    fn settle_hint_sources(&mut self, tier: StorageTier, details: &LowerTierMatchDetails) {
+    /// The sources share the record reads with the workers: a record is read
+    /// at most once, only while a query is waiting at its block, and reading
+    /// stops when none is. A read costs about the smaller of the record's
+    /// owners and the queries still waiting, so a source that holds no
+    /// checkpoint in its range keeps the pass going down to its floor.
+    ///
+    /// A source that is not hybrid is skipped with no read outside the
+    /// lookup: a worker is looked up among the workers the walks observed,
+    /// and a cache owner among the hybrid cache owners the view tracks.
+    fn add_hint_queries(
+        &mut self,
+        tier: StorageTier,
+        details: &LowerTierMatchDetails,
+        queries: &mut Vec<LowerQuery>,
+    ) {
+        let index = tier_index(tier);
+        let mut slots = std::mem::take(&mut self.hint_slots[index]);
+        slots.clear();
         // With no checkpoint on the tier, every answer is "none" and
-        // `latest_checkpoint` gives it without a read.
+        // `checkpoint` gives it without a read.
         if !self.view.tier_has_checkpoints(tier) {
+            self.hint_slots[index] = slots;
             return;
         }
         let candidates = details.kv_transfer_candidates.as_ref();
@@ -308,120 +367,163 @@ impl HybridPrefixEvaluator {
                     .flat_map(|extensions| extensions.source_intervals.iter()),
             )
             .map(|interval| (interval.source, interval.end, interval.start));
-        let mut points = std::mem::take(&mut self.hint_points[tier_index(tier)]);
-        let mut asked: Vec<HintQuery> = Vec::new();
-        let mut queries = Vec::new();
+        // An upper bound on the queries: every hint entry.
+        let entries = candidates.map_or(0, |data| {
+            data.owner_prefix_blocks.len() + data.source_intervals.len()
+        }) + extensions.map_or(0, |extensions| {
+            extensions.owner_prefix_blocks.len() + extensions.source_intervals.len()
+        });
         for (source, end, floor) in prefixes.chain(extended).chain(intervals) {
-            let owner = match source {
-                KvTransferCandidateSource::Worker(worker) => Some(ResidencyOwner::worker(worker)),
-                KvTransferCandidateSource::CacheOwner(key) => self.view.owner_for_key(key),
-            };
             // Only a known hybrid owner is capped at a checkpoint.
-            let Some(owner) = owner.filter(|&owner| self.layout(owner).is_some()) else {
+            let asker = match source {
+                KvTransferCandidateSource::Worker(worker) => self
+                    .layout(ResidencyOwner::worker(worker))
+                    .map(|_| Asker::Worker(worker)),
+                KvTransferCandidateSource::CacheOwner(key) => self
+                    .view
+                    .hybrid_cache_owner(key)
+                    .map(|owner| self.cache_asker(owner)),
+            };
+            let Some(asker) = asker else {
                 continue;
             };
-            let query = (owner, end.min(self.max_blocks), floor);
+            if slots.is_empty() {
+                // Room for every entry, taken once and only if one is hybrid.
+                slots.reserve(entries);
+                queries.reserve(entries);
+            }
+            let end = end.min(self.max_blocks);
             // Hints of one tier often name a source and range twice.
-            if let std::collections::hash_map::Entry::Vacant(point) = points.entry(query) {
-                point.insert(Checkpoint::ZERO);
-                asked.push(query);
-                queries.push(LowerQuery::new(owner, query.1, floor));
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                slots.entry((asker, end, floor))
+            {
+                slot.insert(queries.len() as u32);
+                queries.push(LowerQuery::new(asker, end, floor));
             }
         }
-        self.settle_lower(tier, &mut queries);
-        for (query, settled) in asked.into_iter().zip(queries) {
-            points.insert(query, settled.point);
+        self.hint_slots[index] = slots;
+    }
+
+    /// `owner`'s deepest checkpoint among a lower `tier`'s visited blocks in
+    /// `(floor, end]`, read block by block: for a source that was not
+    /// settled with its tier's queries. At one position the hash seen first
+    /// is tried first.
+    fn settle_alone(
+        &self,
+        owner: ResidencyOwner,
+        tier: StorageTier,
+        end: usize,
+        floor: usize,
+    ) -> Checkpoint {
+        if !self.view.tier_has_checkpoints(tier) {
+            return Checkpoint::ZERO;
         }
-        self.hint_points[tier_index(tier)] = points;
+        let visited = &self.visited[tier_index(tier)];
+        let mut position = end.min(visited.first.len().saturating_sub(1));
+        while position > floor {
+            for hash in visited.at(position) {
+                let mut held = false;
+                self.view
+                    .visit_owners(hash, tier, |owners| held = owners.contains(&owner));
+                if held {
+                    return Checkpoint { position, hash };
+                }
+            }
+            position -= 1;
+        }
+        Checkpoint::ZERO
     }
 
     /// Settle each query's deepest checkpoint on a lower `tier`, from the
     /// deepest block downward. A record is read once for every query open at
     /// its block, and reading stops when no query is open. At one position
     /// the hash seen first is tried first. Several queries may name one
-    /// owner.
+    /// asker.
     fn settle_lower(&self, tier: StorageTier, queries: &mut [LowerQuery]) {
-        if !self.view.tier_has_checkpoints(tier) {
+        if queries.is_empty() || !self.view.tier_has_checkpoints(tier) {
             return;
         }
         let visited = &self.visited[tier_index(tier)];
         let last = visited.first.len().saturating_sub(1);
-        // A query opens at its end and closes at its floor.
-        let mut by_end: Vec<u32> = Vec::with_capacity(queries.len());
+        // A query opens at its end and closes at its floor. Per block: the
+        // first query that opens there, and how many unsettled queries close
+        // there. Filling it costs the blocks plus the queries, with no sort.
+        let mut blocks = vec![(NO_QUERY, 0u32); last + 1];
+        let (mut top, mut asked) = (0, 0usize);
         for (slot, query) in queries.iter_mut().enumerate() {
             query.end = query.end.min(last);
-            if query.end > query.floor {
-                by_end.push(slot as u32);
+            if query.end <= query.floor {
+                continue;
             }
+            query.opens_with = std::mem::replace(&mut blocks[query.end].0, slot as u32);
+            blocks[query.floor].1 += 1;
+            top = top.max(query.end);
+            asked += 1;
         }
-        if by_end.is_empty() {
-            return;
-        }
-        by_end.sort_unstable_by_key(|&slot| std::cmp::Reverse(queries[slot as usize].end));
-        let mut by_floor = by_end.clone();
-        by_floor.sort_unstable_by_key(|&slot| std::cmp::Reverse(queries[slot as usize].floor));
-        let (mut opened, mut closed) = (0, 0);
-        let mut open: Vec<u32> = Vec::with_capacity(by_end.len());
-        let mut waiting = 0usize;
-        // Built after the first record with few owners meets many open
-        // queries, outside its shard guard, and used from the next record on.
-        // It names an owner's last query, and `same_owner` links the others.
-        let mut slots: Option<FxHashMap<ResidencyOwner, u32>> = None;
-        let mut sparse = false;
-        let mut position = queries[by_end[0] as usize].end;
+        let mut open: Vec<u32> = Vec::with_capacity(asked);
+        let (mut opened, mut waiting) = (0usize, 0usize);
+        // An asker's last query, with `same_asker` linking its others. A
+        // record with few owners is compared with every open query until
+        // those comparisons outnumber twice the queries. Building the index
+        // costs about as much, and from then on such a record costs its
+        // owners. It is built outside the record's shard guard.
+        let mut by_asker: Option<FxHashMap<Asker, u32>> = None;
+        let mut compared = 0usize;
+        let mut position = top;
         while position > 0 {
-            while let Some(&slot) = by_end.get(opened)
-                && queries[slot as usize].end >= position
-            {
+            let (mut slot, closing) = blocks[position];
+            // A query whose floor is this block is past it.
+            waiting -= closing as usize;
+            while slot != NO_QUERY {
                 open.push(slot);
-                waiting += 1;
+                slot = queries[slot as usize].opens_with;
                 opened += 1;
-            }
-            while let Some(&slot) = by_floor.get(closed)
-                && queries[slot as usize].floor >= position
-            {
-                let query = &mut queries[slot as usize];
-                if !query.done {
-                    query.done = true;
-                    waiting -= 1;
-                }
-                closed += 1;
+                waiting += 1;
             }
             if waiting == 0 {
-                // Nobody can use the blocks above the next query's end.
-                let Some(&slot) = by_end.get(opened) else {
+                if opened == asked {
                     break;
-                };
-                position = queries[slot as usize].end;
+                }
+                // Nobody can use the blocks above the next query's end.
                 open.clear();
+                position -= 1;
                 continue;
             }
             for hash in visited.at(position) {
                 self.view.visit_owners(hash, tier, |owners| {
                     let few_owners = owners.len() * 2 < waiting;
-                    if few_owners && let Some(slots) = &slots {
+                    if few_owners && let Some(by_asker) = &by_asker {
                         for owner in owners {
-                            let mut next = slots.get(owner).copied();
-                            while let Some(slot) = next {
-                                let query = &mut queries[slot as usize];
-                                next = query.same_owner;
-                                if !query.done && query.end >= position {
+                            let Some(asker) = self.asker(owner) else {
+                                continue;
+                            };
+                            let mut next = by_asker.get(&asker).copied().unwrap_or(NO_QUERY);
+                            while next != NO_QUERY {
+                                let query = &mut queries[next as usize];
+                                next = query.same_asker;
+                                // Open: not settled, opened, and above its floor.
+                                if !query.settled && query.end >= position && query.floor < position
+                                {
                                     query.point = Checkpoint { position, hash };
-                                    query.done = true;
+                                    query.settled = true;
+                                    blocks[query.floor].1 -= 1;
                                     waiting -= 1;
                                 }
                             }
                         }
                     } else {
-                        sparse |= few_owners;
+                        if few_owners {
+                            compared += open.len();
+                        }
                         open.retain(|&slot| {
                             let query = &mut queries[slot as usize];
-                            if query.done {
+                            if query.settled || query.floor >= position {
                                 return false;
                             }
-                            if owners.contains(&query.owner) {
+                            if owners.contains(&self.asker_owner(query.asker)) {
                                 query.point = Checkpoint { position, hash };
-                                query.done = true;
+                                query.settled = true;
+                                blocks[query.floor].1 -= 1;
                                 waiting -= 1;
                                 return false;
                             }
@@ -429,14 +531,16 @@ impl HybridPrefixEvaluator {
                         });
                     }
                 });
-                if sparse && slots.is_none() {
-                    let mut by_owner = FxHashMap::default();
-                    by_owner.reserve(by_end.len());
-                    for &slot in &by_end {
-                        let query = &mut queries[slot as usize];
-                        query.same_owner = by_owner.insert(query.owner, slot);
+                if by_asker.is_none() && compared > 2 * asked {
+                    let mut index = FxHashMap::default();
+                    index.reserve(asked);
+                    for (slot, query) in queries.iter_mut().enumerate() {
+                        if query.end > query.floor {
+                            query.same_asker =
+                                index.insert(query.asker, slot as u32).unwrap_or(NO_QUERY);
+                        }
                     }
-                    slots = Some(by_owner);
+                    by_asker = Some(index);
                 }
                 if waiting == 0 {
                     break;
@@ -611,16 +715,26 @@ impl HybridPrefixEvaluator {
                 if self.layout(ResidencyOwner::worker(*worker)).is_none() {
                     continue;
                 }
+                if queries.capacity() == 0 {
+                    // Room for every worker, taken once and only if one is
+                    // hybrid.
+                    queries.reserve(details.hits.len());
+                }
                 queries.push(LowerQuery::new(
-                    ResidencyOwner::worker(*worker),
+                    Asker::Worker(*worker),
                     next.start_pos.min(self.max_blocks),
                     next.start_pos.saturating_sub(*hits),
                 ));
             }
+            // One pass down the tier's blocks settles the workers' hits and
+            // what the tier's hints ask about their sources. The hints keep
+            // their ranges until the tier is trimmed below.
+            let workers = queries.len();
+            self.add_hint_queries(*tier, details, &mut queries);
             self.settle_lower(*tier, &mut queries);
-            for query in queries {
+            for query in &queries[..workers] {
                 // Each of these queries was made for a worker.
-                let Some(worker) = query.owner.as_worker() else {
+                let Asker::Worker(worker) = query.asker else {
                     continue;
                 };
                 lower_points.insert((*tier, worker), query.point);
@@ -632,6 +746,7 @@ impl HybridPrefixEvaluator {
                     cap
                 });
             }
+            self.lower_queries[tier_index(*tier)] = queries;
         }
         device.overlap_scores.scores.retain(|worker, blocks| {
             let state = self.worker_state(*worker);
@@ -713,8 +828,6 @@ impl HybridPrefixEvaluator {
                     }
                 }
             }
-            // Before the trims: they change the ranges the hints ask about.
-            self.settle_hint_sources(*tier, details);
             trim_candidates(&mut details.kv_transfer_candidates, self, *tier);
             if let Some(extensions) = &mut details.kv_transfer_extensions {
                 extensions.owner_prefix_blocks.retain(|source, blocks| {
@@ -765,8 +878,9 @@ impl HybridPrefixEvaluator {
                 )
             }
             KvTransferCandidateSource::CacheOwner(key) => (
+                // Only a hybrid cache owner the view tracks has a layout.
                 self.view
-                    .owner_for_key(key)
+                    .hybrid_cache_owner(key)
                     .and_then(|owner| self.checkpoint(owner, tier, end, floor)),
                 snapshot
                     .and_then(|snapshot| snapshot.projection().project_key(key))
@@ -1561,16 +1675,24 @@ mod tests {
     /// at its own deepest checkpoint in the range its hint asks about: one
     /// owner asked about several ranges, a source and range named twice, and
     /// owners with no checkpoint in range. The owners without a checkpoint
-    /// keep enough sources waiting that the settle indexes them by owner.
+    /// keep sources waiting, and a worker that no hint names holds a
+    /// checkpoint on blocks 3 to 6: after the records at 6, 5 and 4 the
+    /// settle indexes the queries by asker, and settles block 2 through
+    /// that index.
     #[test]
     fn lower_tier_hint_sources_are_capped_at_their_own_checkpoints_together() {
         let hash = ExternalSequenceBlockHash;
         let deep = WorkerWithDpRank::new(7, 0);
         let shallow = WorkerWithDpRank::new(8, 0);
         let dense = WorkerWithDpRank::new(9, 0);
+        let unasked = WorkerWithDpRank::new(10, 0);
         let bare: Vec<_> = (20..24).map(|id| WorkerWithDpRank::new(id, 0)).collect();
         let residency = KvCacheGroupResidency::new();
-        for (worker, checkpoints) in [(deep, &[2, 5][..]), (shallow, &[2][..])] {
+        for (worker, checkpoints) in [
+            (deep, &[2, 5][..]),
+            (shallow, &[2][..]),
+            (unasked, &[3, 4, 5, 6][..]),
+        ] {
             for &position in checkpoints {
                 residency.apply(&crate::testing::recurrent_store(
                     worker,
@@ -1652,6 +1774,213 @@ mod tests {
                 interval(dense, 0, 6),
             ]
         );
+        let settled = &evaluator.lower_queries[tier_index(StorageTier::HostPinned)];
+        // The settle did index the queries by asker: an asker with several
+        // queries has them linked.
+        assert!(settled.iter().any(|query| query.same_asker != NO_QUERY));
+        // The index names every query of an asker. The one that had passed
+        // its floor at block 5 was not credited at block 2.
+        let past_floor = settled
+            .iter()
+            .find(|query| query.asker == Asker::Worker(deep) && query.floor == 5)
+            .unwrap();
+        assert_eq!(past_floor.point.position, 0);
+    }
+
+    /// A query is not credited at or below its floor, and a query that
+    /// passes its floor does not end the pass for the ones still waiting.
+    /// One source is asked about block 6 alone and holds its checkpoint at
+    /// block 5. The other source's checkpoint is at block 2.
+    #[test]
+    fn lower_tier_query_past_its_floor_gets_no_credit_and_does_not_end_the_pass() {
+        let hash = ExternalSequenceBlockHash;
+        let below = WorkerWithDpRank::new(7, 0);
+        let shallow = WorkerWithDpRank::new(8, 0);
+        let residency = KvCacheGroupResidency::new();
+        for (worker, position) in [(below, 5), (shallow, 2)] {
+            residency.apply(&crate::testing::recurrent_store(
+                worker,
+                StorageTier::HostPinned,
+                position,
+            ));
+        }
+        let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
+        evaluator.on_tier(StorageTier::HostPinned);
+        for worker in [below, shallow] {
+            evaluator.observe_worker(worker);
+        }
+        for position in 1..=6 {
+            evaluator.observe_block(position, hash(position as u64));
+        }
+        let interval = |source: WorkerWithDpRank, start, end| KvTransferSourceInterval {
+            source: source.into(),
+            start,
+            end,
+        };
+        let details = LowerTierMatchDetails {
+            kv_transfer_extensions: Some(KvTransferExtensions {
+                source_intervals: vec![interval(below, 5, 6), interval(shallow, 0, 6)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut tiers = HashMap::from([(StorageTier::HostPinned, details)]);
+        evaluator.finish(
+            &mut MatchDetails::default(),
+            &mut tiers,
+            &ResidencyRoutingSnapshot::default(),
+        );
+        let intervals = &tiers[&StorageTier::HostPinned]
+            .kv_transfer_extensions
+            .as_ref()
+            .unwrap()
+            .source_intervals;
+        assert_eq!(*intervals, vec![interval(shallow, 0, 2)]);
+        let settled = &evaluator.lower_queries[tier_index(StorageTier::HostPinned)];
+        let points: Vec<_> = settled.iter().map(|query| query.point.position).collect();
+        assert_eq!(points, [0, 2]);
+    }
+
+    /// One pass settles a tier's worker hits and what its hints ask: a worker
+    /// that has hits and is also a hint's source gets each answer for its own
+    /// range, beside a source that only the hint names.
+    #[test]
+    fn lower_tier_hits_and_hint_sources_are_settled_by_one_pass() {
+        use crate::LowerTierContinuation;
+        let hash = ExternalSequenceBlockHash;
+        let walker = WorkerWithDpRank::new(7, 0);
+        let source = WorkerWithDpRank::new(8, 0);
+        let residency = KvCacheGroupResidency::new();
+        for (worker, checkpoints) in [(walker, &[2, 5][..]), (source, &[3][..])] {
+            for &position in checkpoints {
+                residency.apply(&crate::testing::recurrent_store(
+                    worker,
+                    StorageTier::HostPinned,
+                    position,
+                ));
+            }
+        }
+        let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
+        evaluator.on_tier(StorageTier::HostPinned);
+        for worker in [walker, source] {
+            evaluator.observe_worker(worker);
+        }
+        for position in 1..=6 {
+            evaluator.observe_block(position, hash(position as u64));
+        }
+        let details = LowerTierMatchDetails {
+            // The walker's host hits are blocks 3 to 6.
+            hits: FxHashMap::from_iter([(walker, 4)]),
+            next_continuations: FxHashMap::from_iter([(
+                walker,
+                LowerTierContinuation::new(6, hash(6)),
+            )]),
+            kv_transfer_candidates: Some(KvTransferCandidates {
+                block_hashes: (1..=6).map(hash).collect(),
+                owner_prefix_blocks: vec![(walker.into(), 4), (source.into(), 6)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut tiers = HashMap::from([(StorageTier::HostPinned, details)]);
+        evaluator.finish(
+            &mut MatchDetails::default(),
+            &mut tiers,
+            &ResidencyRoutingSnapshot::default(),
+        );
+        // The walker's hits end at its checkpoint at block 5. Its hint asks
+        // about blocks 1 to 4, where its checkpoint is at block 2.
+        let host = &tiers[&StorageTier::HostPinned];
+        assert_eq!(host.hits[&walker], 3);
+        assert_eq!(host.next_continuations[&walker].start_pos, 5);
+        let hints = host.kv_transfer_candidates.as_ref().unwrap();
+        assert_eq!(
+            hints.owner_prefix_blocks,
+            vec![(walker.into(), 2), (source.into(), 3)]
+        );
+        assert_eq!(hints.block_hashes.len(), 3);
+        // The walker's hits, then the two sources, from one pass.
+        let settled = &evaluator.lower_queries[tier_index(StorageTier::HostPinned)];
+        let points: Vec<_> = settled.iter().map(|query| query.point.position).collect();
+        assert_eq!(points, [5, 2, 3]);
+    }
+
+    /// A transfer hint names a cache owner by its key. A hybrid cache owner
+    /// that the lookup tracked is capped at its own checkpoint, settled with
+    /// its tier's queries. A cache owner the table does not know keeps its
+    /// hint.
+    #[test]
+    fn lower_tier_hint_caps_a_tracked_hybrid_cache_owner_at_its_checkpoint() {
+        use crate::prelude::{ResidencyOwnerKeyExt, RouterEvent};
+        use dynamo_router_protocol::identity::{
+            CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
+            RoutingScopeId, StableDpSlotId,
+        };
+        let cache_owner = |slot: u8| {
+            CacheOwnerId::new(
+                PoolId::new(
+                    IndexerDomainId::new(
+                        CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
+                        RoutingScopeId::new([2; 16], IdentitySource::Explicit),
+                    ),
+                    ClusterId::new(3),
+                ),
+                StableDpSlotId::new([slot; 16], IdentitySource::Explicit),
+            )
+        };
+        let hybrid = cache_owner(4);
+        let hybrid_key = ResidencyOwner::cache_owner(hybrid).compact_key();
+        let unknown_key = ResidencyOwner::cache_owner(cache_owner(5)).compact_key();
+        let residency = KvCacheGroupResidency::new();
+        let stored = crate::testing::recurrent_store(
+            WorkerWithDpRank::new(7, 0),
+            StorageTier::HostPinned,
+            2,
+        );
+        let mut event =
+            RouterEvent::with_cache_owner(7, stored.event, StorageTier::HostPinned, hybrid);
+        event.kv_cache_group = stored.kv_cache_group;
+        residency.apply(&event);
+        let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
+        // As the lower-tier walk announces its hint sources and the blocks
+        // it visits.
+        evaluator.on_tier(StorageTier::HostPinned);
+        evaluator.observe_cache_owner(hybrid_key);
+        evaluator.observe_cache_owner(unknown_key);
+        for position in 1..=4 {
+            evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
+        }
+        let hybrid_source = KvTransferCandidateSource::CacheOwner(hybrid_key);
+        let unknown_source = KvTransferCandidateSource::CacheOwner(unknown_key);
+        let details = LowerTierMatchDetails {
+            kv_transfer_candidates: Some(KvTransferCandidates {
+                block_hashes: (1..=4).map(ExternalSequenceBlockHash).collect(),
+                owner_prefix_blocks: vec![(hybrid_source, 4), (unknown_source, 3)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut tiers = HashMap::from([(StorageTier::HostPinned, details)]);
+        evaluator.finish(
+            &mut MatchDetails::default(),
+            &mut tiers,
+            &ResidencyRoutingSnapshot::default(),
+        );
+        let hints = tiers[&StorageTier::HostPinned]
+            .kv_transfer_candidates
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            hints.owner_prefix_blocks,
+            vec![(hybrid_source, 2), (unknown_source, 3)]
+        );
+        assert_eq!(hints.block_hashes.len(), 3);
+        // Only the hybrid source asked, and it was settled with the tier's
+        // queries: the trim found its answer there.
+        let settled = &evaluator.lower_queries[tier_index(StorageTier::HostPinned)];
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].asker, Asker::CacheOwner(0));
+        assert_eq!(settled[0].point.position, 2);
     }
 
     #[tokio::test]

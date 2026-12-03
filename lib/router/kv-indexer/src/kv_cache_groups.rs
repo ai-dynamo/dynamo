@@ -1201,6 +1201,10 @@ impl Deref for RegistryRead {
 pub struct CheckpointReadView {
     registry: RegistryRead,
     layouts: FxHashMap<ResidencyOwner, Option<CheckpointLayout>>,
+    /// The tracked cache owners that have a layout, by the key a transfer
+    /// hint names its source with. Empty while no cache owner publishes
+    /// checkpoints.
+    hybrid_cache_owners: FxHashMap<ResidencyOwnerKey, ResidencyOwner>,
 }
 
 impl CheckpointReadView {
@@ -1231,12 +1235,34 @@ impl CheckpointReadView {
     }
 
     pub fn remember_layout(&mut self, owner: ResidencyOwner, captured: Option<CheckpointLayout>) {
-        self.layouts.entry(owner).or_insert(captured);
+        self.keep_layout(owner, captured, None);
     }
 
     pub fn track_owner(&mut self, owner: ResidencyOwner) -> Option<CheckpointLayout> {
         let captured = self.capture_layout(owner);
-        *self.layouts.entry(owner).or_insert(captured)
+        self.keep_layout(owner, captured, None)
+    }
+
+    /// Keep `captured` as the owner's layout unless the view already tracks
+    /// the owner, and return the layout the view holds. `key` is the cache
+    /// owner's key when the caller has it.
+    fn keep_layout(
+        &mut self,
+        owner: ResidencyOwner,
+        captured: Option<CheckpointLayout>,
+        key: Option<ResidencyOwnerKey>,
+    ) -> Option<CheckpointLayout> {
+        match self.layouts.entry(owner) {
+            std::collections::hash_map::Entry::Occupied(kept) => *kept.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(captured);
+                if captured.is_some() && matches!(owner, ResidencyOwner::CacheOwner(_)) {
+                    let key = key.unwrap_or_else(|| owner.compact_key());
+                    self.hybrid_cache_owners.insert(key, owner);
+                }
+                captured
+            }
+        }
     }
 
     pub fn layout(&self, owner: ResidencyOwner) -> Option<CheckpointLayout> {
@@ -1249,8 +1275,20 @@ impl CheckpointReadView {
 
     pub fn track_cache_owner(&mut self, key: ResidencyOwnerKey) -> Option<ResidencyOwner> {
         let owner = self.owner_for_key(key)?;
-        self.track_owner(owner);
+        let captured = self.capture_layout(owner);
+        self.keep_layout(owner, captured, Some(key));
         Some(owner)
+    }
+
+    /// The cache owner this view tracks under `key` with a layout: the only
+    /// cache owner [`Self::layout`] answers for. It reads the view alone, so
+    /// naming a transfer hint's source costs no registry probe, and nothing
+    /// at all while no tracked cache owner is hybrid.
+    pub(crate) fn hybrid_cache_owner(&self, key: ResidencyOwnerKey) -> Option<ResidencyOwner> {
+        if self.hybrid_cache_owners.is_empty() {
+            return None;
+        }
+        self.hybrid_cache_owners.get(&key).copied()
     }
 
     /// Visit the owners that hold a complete checkpoint at `hash` on a lower
@@ -1467,6 +1505,7 @@ impl KvCacheGroupResidency {
         CheckpointReadView {
             registry: RegistryRead::Guard(self.registry.load()),
             layouts: FxHashMap::default(),
+            hybrid_cache_owners: FxHashMap::default(),
         }
     }
 
@@ -2344,15 +2383,31 @@ mod tests {
             view.owner_for_key(cache_owner.compact_key()),
             Some(cache_owner)
         );
+        // A hint names a cache owner by its key. The view answers for the
+        // hybrid cache owners it tracks, and never for a worker.
+        assert_eq!(view.hybrid_cache_owner(cache_owner.compact_key()), None);
         assert_eq!(
             view.track_cache_owner(cache_owner.compact_key()),
             Some(cache_owner)
         );
         assert_eq!(
             view.track_cache_owner(cache_owner.compact_key()),
+            Some(cache_owner)
+        );
+        assert_eq!(
+            view.hybrid_cache_owner(cache_owner.compact_key()),
             Some(cache_owner)
         );
         view.track_owner(worker_owner);
+        assert_eq!(view.track_cache_owner(worker_owner.compact_key()), None);
+        assert_eq!(view.hybrid_cache_owner(worker_owner.compact_key()), None);
+        // Tracked by owner, the cache owner is found under the same key.
+        let mut by_owner = table.read_view();
+        by_owner.track_owner(cache_owner);
+        assert_eq!(
+            by_owner.hybrid_cache_owner(cache_owner.compact_key()),
+            Some(cache_owner)
+        );
         let owners = owners_at(
             &view,
             ExternalSequenceBlockHash(11),
