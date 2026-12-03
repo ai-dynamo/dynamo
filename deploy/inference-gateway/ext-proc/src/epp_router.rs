@@ -27,11 +27,11 @@ use anyhow::Result;
 use tokio::sync::Semaphore;
 
 use dynamo_frontend_protocols::agents::HEADER_DYNAMO_SESSION_ID;
+use dynamo_frontend_protocols::metadata::extract_metadata_from_header_pairs;
 use dynamo_frontend_protocols::nvext::{
     AgentHints, HEADER_REQUEST_PRIORITY, HEADER_REQUEST_STRICT_PRIORITY, resolve_request_priority,
 };
 use dynamo_kv_router::plugins::RouterPluginRegistry;
-use dynamo_llm::http::service::metadata::extract_metadata_from_header_pairs;
 use dynamo_scheduler::host::{KvSchedulerError, SelectionError};
 use serde::Deserialize;
 
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn requested_policy_class_preserves_typed_limit_error() {
-        use dynamo_llm::http::service::metadata::MetadataHeaderError;
+        use dynamo_frontend_protocols::metadata::MetadataHeaderError;
 
         let headers: Vec<(String, String)> = (0..65)
             .map(|i| (format!("x-dynamo-meta-key-{i:02}"), "v".to_string()))
