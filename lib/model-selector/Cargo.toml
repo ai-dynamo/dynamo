@@ -40,3 +40,8 @@ tonic-build = { workspace = true, optional = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true, features = ["net", "sync"] }
+
+[package.metadata.cargo-machete]
+# Referenced inside `tonic::include_proto!` generated code, which cargo-machete
+# does not expand.
+ignored = ["prost", "prost-types"]

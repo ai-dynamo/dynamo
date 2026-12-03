@@ -370,11 +370,12 @@ async fn forward(
 ) -> Response {
     let received = Instant::now();
     let metrics = &proxy.metrics;
-    let Ok(Model { mut model }) = serde_json::from_slice(&body) else {
+    let Ok(Model { model }) = serde_json::from_slice(&body) else {
         metrics.rejected(error_type::VALIDATION);
         let message = "the request body must be a JSON object with a string `model`";
         return error(StatusCode::BAD_REQUEST, message.to_owned());
     };
+    let mut model = model;
     let snapshot = proxy.pools.borrow().clone();
     let session = session_affinity_header_value(&headers);
     // Selection happens before the pool authorizes the request, so a session
