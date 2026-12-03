@@ -35,6 +35,7 @@ nvtx = ["dep:nvtx-sys"]
 [dependencies]
 velo = { workspace = true }
 # repo
+dynamo-env-names = { workspace = true }
 dynamo-error = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-truthy = { workspace = true }

@@ -2331,15 +2331,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "document-features"
-version = "0.2.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
-dependencies = [
- "litrs",
-]
-
-[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2388,7 +2379,7 @@ dependencies = [
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-model-card",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-rl",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -2396,9 +2387,12 @@ dependencies = [
  "dynamo-slot-tracker",
  "dynamo-state-sync",
  "futures",
+ "hyper-util",
  "opentelemetry",
  "parking_lot",
  "prometheus",
+ "prost-types 0.13.5",
+ "prost-types 0.14.3",
  "reqwest 0.12.28",
  "rmp-serde",
  "rstest 0.18.2",
@@ -2410,10 +2404,16 @@ dependencies = [
  "thiserror 2.0.18",
  "tmq",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "tonic 0.13.1",
+ "tonic 0.14.6",
+ "tonic-health 0.13.1",
+ "tower 0.5.3",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "url",
  "zmq",
 ]
 
@@ -2439,7 +2439,7 @@ dependencies = [
  "dynamo-tokens",
  "flate2",
  "futures-util",
- "hf-hub 0.4.3",
+ "hf-hub",
  "indicatif 0.18.4",
  "libc",
  "prometheus",
@@ -2556,11 +2556,11 @@ dependencies = [
 
 [[package]]
 name = "dynamo-decisions"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45fccc7c4e78332eca3b9d1580bed699db2dea71d0b67a6ae1232472dd6b71f"
+checksum = "ab35380d796b86efaff685d6a7622c81ec92dff683b651be13d113dff47f71d4"
 dependencies = [
- "dynamo-protocols 8.5.0",
+ "dynamo-protocols",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -2587,7 +2587,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-router-host",
  "dynamo-router-policies",
  "dynamo-router-protocol",
@@ -2617,6 +2617,10 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
 ]
+
+[[package]]
+name = "dynamo-env-names"
+version = "1.8.0"
 
 [[package]]
 name = "dynamo-epp-sidecar"
@@ -2665,7 +2669,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-router-host",
  "dynamo-router-policies",
  "dynamo-router-protocol",
@@ -2739,7 +2743,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-parsers",
  "dynamo-parsers-v2",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-renderer",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -3164,7 +3168,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-parsers",
  "dynamo-preprocessor",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-renderer",
  "dynamo-rl",
  "dynamo-router-host",
@@ -3178,7 +3182,7 @@ dependencies = [
  "dynamo-tokenizers",
  "futures",
  "half",
- "hf-hub 0.4.3",
+ "hf-hub",
  "http-body-util",
  "image",
  "indicatif 0.18.4",
@@ -3242,7 +3246,7 @@ dependencies = [
  "dynamo-slot-tracker",
  "dynamo-worker-selection",
  "futures",
- "hf-hub 0.4.3",
+ "hf-hub",
  "mockito",
  "object_store 0.12.5",
  "parking_lot",
@@ -3269,7 +3273,6 @@ dependencies = [
  "async-trait",
  "dynamo-backend-common",
  "dynamo-runtime",
- "dynamo-sidecar-common",
  "dynamo-trtllm",
  "futures",
  "prost-types 0.13.5",
@@ -3322,6 +3325,7 @@ name = "dynamo-metrics"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "dynamo-env-names",
  "dynamo-error",
  "once_cell",
  "parking_lot",
@@ -3357,7 +3361,7 @@ dependencies = [
  "fastrand",
  "flate2",
  "futures",
- "ndarray 0.16.1",
+ "ndarray",
  "ndarray-interp",
  "ndarray-npy",
  "parking_lot",
@@ -3411,7 +3415,7 @@ dependencies = [
  "dynamo-kv-events",
  "dynamo-kv-hashing",
  "dynamo-mocker",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-router-host",
  "dynamo-runtime",
  "futures",
@@ -3451,7 +3455,7 @@ dependencies = [
  "either",
  "futures",
  "half",
- "hf-hub 0.4.3",
+ "hf-hub",
  "json-five",
  "libc",
  "mockito",
@@ -3477,9 +3481,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-multimodal"
-version = "0.2.2"
+version = "0.2.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de29c14a8d1952ceb6dbeebfb144be1d7167d333008f3f829c1324c78dde6344"
+checksum = "4359b2852dfeab3f718e8f2ec88df9f75df88eb3456fb332d6aca141a580c3ce"
 dependencies = [
  "blake3",
  "gif",
@@ -3493,14 +3497,14 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers"
-version = "11.0.11"
+version = "11.0.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8816a88cab33166978daa5090cea8f50e23519ddcdfd01bfd8463ee32e1032f"
+checksum = "01a0fa6957ba756c85d50c84e7d4fcf2be80737c2447b1e049bfec0eb19b16c7"
 dependencies = [
  "aho-corasick",
  "anyhow",
  "async-stream",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-structural-tag",
  "futures",
  "num-traits",
@@ -3518,9 +3522,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.10.3"
+version = "0.10.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1211739971e54b388ccfe341e9cabb5cb77dfe0c17c43effae542d5c76640ec"
+checksum = "6db80bf048ec6d68d8bd35cd7e2d109c3f0609a876c2ca3afffb203dafa35f94"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
@@ -3602,7 +3606,7 @@ dependencies = [
  "dynamo-multimodal",
  "dynamo-parsers",
  "dynamo-parsers-v2",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-renderer",
  "dynamo-runtime",
  "dynamo-telemetry",
@@ -3612,20 +3616,18 @@ dependencies = [
  "flate2",
  "futures",
  "galil-seiferas",
- "hf-hub 0.4.3",
+ "hf-hub",
  "image",
  "insta",
  "ipnet",
  "libc",
  "libloading",
- "llm-multimodal",
- "llm-tokenizer",
  "lru",
  "memfile",
  "minijinja",
  "mockito",
  "moka",
- "ndarray 0.16.1",
+ "ndarray",
  "parking_lot",
  "rayon",
  "reqwest 0.12.28",
@@ -3651,28 +3653,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-protocols"
-version = "8.5.0"
+version = "10.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "834c27ac7acebd32a223e36eec6e17d39abb4b1fc4db7610748d245f51af6b26"
-dependencies = [
- "async-openai",
- "derive_builder",
- "futures",
- "indexmap 2.14.0",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tracing",
- "url",
- "utoipa 5.5.0",
- "uuid",
-]
-
-[[package]]
-name = "dynamo-protocols"
-version = "10.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f53c5d0072e9d22fd046ff157d1ac14aa36534491d6fad07e314c8255d37873b"
+checksum = "b5b09675775fb8bcc5a4dc03ae5cd44724693ec00121309351000eb72d66668a"
 dependencies = [
  "async-openai",
  "derive_builder",
@@ -3689,14 +3672,14 @@ dependencies = [
 
 [[package]]
 name = "dynamo-renderer"
-version = "10.4.3"
+version = "10.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f19978746d8472c58fb380960e51c72aa963d30e0b441227f9d8d15961854eb7"
+checksum = "b2c8426227ac6b90de3236f6d8f610004ae457802575086fa9f87dec7f91d15d"
 dependencies = [
  "aho-corasick",
  "anyhow",
  "chrono",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-tokenizers",
  "either",
  "memchr",
@@ -3744,7 +3727,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-router-policies",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -3830,6 +3813,7 @@ dependencies = [
  "dashmap",
  "derive-getters",
  "derive_builder",
+ "dynamo-env-names",
  "dynamo-error",
  "dynamo-metrics",
  "dynamo-truthy",
@@ -3969,10 +3953,9 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-runtime",
  "dynamo-sglang-mocker",
- "dynamo-sidecar-common",
  "futures",
  "proptest",
  "rand 0.9.4",
@@ -4026,22 +4009,12 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-runtime",
  "futures",
- "hyper-util",
- "prost-types 0.13.5",
- "prost-types 0.14.3",
- "serde_json",
+ "serial_test",
  "temp-env",
- "tempfile",
  "tikv-jemallocator",
  "tokio",
- "tokio-stream",
  "tokio-util",
- "tonic 0.13.1",
- "tonic 0.14.6",
- "tonic-health 0.13.1",
- "tower 0.5.3",
  "tracing",
- "url",
 ]
 
 [[package]]
@@ -4185,7 +4158,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-hashing",
  "dynamo-model-card",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-runtime",
  "dynamo-tokens",
  "dynamo-worker-selection",
@@ -4211,9 +4184,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-tokenizers"
-version = "4.3.1"
+version = "4.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a733cf7d77e9ce3c12e38b514ef50ffdcb68f0e7c54b2ea6d384a88338e8b14"
+checksum = "fadd50afb636289cf15024f577011252837a4458a0bca26357deb91d6cbff8f1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4228,7 +4201,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum",
- "tiktoken-rs 0.9.1",
+ "tiktoken-rs",
  "tokenizers",
  "tracing",
 ]
@@ -4262,8 +4235,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-llm",
  "dynamo-model-card",
- "dynamo-protocols 10.0.1",
- "dynamo-sidecar-common",
+ "dynamo-protocols",
  "dynamo-triton-mocker",
  "futures",
  "prost 0.13.5",
@@ -4315,6 +4287,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "dynamo-backend-common",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
@@ -4323,7 +4296,6 @@ dependencies = [
  "dynamo-preprocessor",
  "dynamo-router-protocol",
  "dynamo-runtime",
- "dynamo-sidecar-common",
  "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
@@ -4402,10 +4374,9 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 10.0.1",
+ "dynamo-protocols",
  "dynamo-router-protocol",
  "dynamo-runtime",
- "dynamo-sidecar-common",
  "futures",
  "pep440_rs",
  "prost-types 0.14.3",
@@ -4435,7 +4406,6 @@ dependencies = [
  "dynamo-kv-indexer",
  "dynamo-mocker",
  "dynamo-runtime",
- "dynamo-sidecar-common",
  "dynamo-vllm",
  "futures",
  "prost-types 0.14.3",
@@ -4689,12 +4659,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "extended"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af9673d8203fcb076b19dfd17e38b3d4ae9f44959416ea532ce72415a6020365"
-
-[[package]]
 name = "fancy-regex"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4738,20 +4702,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fast_image_resize"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12dd43e5011e8d8411a3215a0d57a2ec5c68282fb90eb5d7221fab0113442174"
-dependencies = [
- "bytemuck",
- "cfg-if",
- "document-features",
- "image",
- "num-traits",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "fastokens"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4761,7 +4711,7 @@ dependencies = [
  "daachorse 1.0.1",
  "fancy-regex 0.17.0",
  "fastrand",
- "hf-hub 0.4.3",
+ "hf-hub",
  "icu_normalizer",
  "libc",
  "memchr",
@@ -5615,27 +5565,6 @@ dependencies = [
  "tokio",
  "ureq",
  "windows-sys 0.60.2",
-]
-
-[[package]]
-name = "hf-hub"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aef3982638978efa195ff11b305f51f1f22f4f0a6cabee7af79b383ebee6a213"
-dependencies = [
- "dirs",
- "futures",
- "indicatif 0.18.4",
- "libc",
- "log",
- "num_cpus",
- "rand 0.9.4",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6709,72 +6638,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92daf443525c4cce67b150400bc2316076100ce0b3686209eb8cf3c31612e6f0"
 
 [[package]]
-name = "litrs"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
-
-[[package]]
-name = "llm-multimodal"
-version = "1.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61a58bbec7086006825c689d0c85c6f52a0ee0783d4eff7a1fa48cb27eb8d947"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "blake3",
- "bytes",
- "cc",
- "fast_image_resize",
- "hf-hub 0.5.0",
- "image",
- "libloading",
- "llm-tokenizer",
- "ndarray 0.17.2",
- "once_cell",
- "pkg-config",
- "rayon",
- "reqwest 0.13.4",
- "rustfft",
- "serde",
- "serde_bytes",
- "serde_json",
- "symphonia",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "llm-tokenizer"
-version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eee54060aec00d09337d5c5879ea2be19f92c191054ad5e9fa393c66b35a7df"
-dependencies = [
- "aho-corasick",
- "anyhow",
- "base64 0.22.1",
- "blake3",
- "dashmap",
- "futures",
- "hf-hub 0.5.0",
- "minijinja",
- "minijinja-contrib",
- "rayon",
- "rustc-hash 2.1.2",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tiktoken-rs 0.12.0",
- "tokenizers",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "local-ip-address"
 version = "0.6.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7083,7 +6946,6 @@ dependencies = [
  "memo-map",
  "percent-encoding",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -7197,7 +7059,7 @@ dependencies = [
  "fd-lock",
  "futures",
  "google-cloud-storage",
- "hf-hub 0.4.3",
+ "hf-hub",
  "jiff",
  "object_store 0.14.2",
  "prost 0.13.5",
@@ -7307,27 +7169,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "ndarray"
-version = "0.17.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "520080814a7a6b4a6e9070823bb24b4531daac8c4627e08ba5de8c5ef2f2752d"
-dependencies = [
- "matrixmultiply",
- "num-complex",
- "num-integer",
- "num-traits",
- "portable-atomic",
- "portable-atomic-util",
- "rawpointer",
-]
-
-[[package]]
 name = "ndarray-interp"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e43087829efb5ec2736598e88587df286425b59df5a9ce991994cdd2c5855d3f"
 dependencies = [
- "ndarray 0.16.1",
+ "ndarray",
  "num-traits",
  "thiserror 2.0.18",
 ]
@@ -7339,7 +7186,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b313788c468c49141a9d9b6131fc15f403e6ef4e8446a0b2e18f664ddb278a9"
 dependencies = [
  "byteorder",
- "ndarray 0.16.1",
+ "ndarray",
  "num-traits",
  "py_literal",
 ]
@@ -8553,15 +8400,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "primal-check"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc0d895b311e3af9902528fbb8f928688abbd95872819320517cc24ca6b2bd08"
-dependencies = [
- "num-integer",
-]
-
-[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9605,20 +9443,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustfft"
-version = "6.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21db5f9893e91f41798c88680037dba611ca6674703c1a18601b01a72c8adb89"
-dependencies = [
- "num-complex",
- "num-integer",
- "num-traits",
- "primal-check",
- "strength_reduce",
- "transpose",
-]
-
-[[package]]
 name = "rustix"
 version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10424,12 +10248,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "strength_reduce"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
-
-[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10467,203 +10285,6 @@ name = "symlink"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7973cce6668464ea31f176d85b13c7ab3bba2cb3b77a2ed26abd7801688010a"
-
-[[package]]
-name = "symphonia"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7edef6a96b696d4e0cab5ee9ebb7ca155ed95f30a6b45bbb8b97d2727f02424"
-dependencies = [
- "lazy_static",
- "symphonia-bundle-flac",
- "symphonia-bundle-mp3",
- "symphonia-codec-aac",
- "symphonia-codec-adpcm",
- "symphonia-codec-alac",
- "symphonia-codec-pcm",
- "symphonia-codec-vorbis",
- "symphonia-core",
- "symphonia-format-caf",
- "symphonia-format-isomp4",
- "symphonia-format-mkv",
- "symphonia-format-ogg",
- "symphonia-format-riff",
- "symphonia-metadata",
-]
-
-[[package]]
-name = "symphonia-bundle-flac"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6405d5c34ff6f8f7ca08a4101efe66d21e180f7322ef9359900a0e55698a7892"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
- "symphonia-metadata",
-]
-
-[[package]]
-name = "symphonia-bundle-mp3"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98ea5ffc8716bff677dfb3b01b420c7b758de901a72b8c330bf2040ab74b4add"
-dependencies = [
- "lazy_static",
- "log",
- "symphonia-core",
-]
-
-[[package]]
-name = "symphonia-codec-aac"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5bf8e39552d34a3c4c98333370e62f48c92456d2e814f273b5c3ad7c4a5f45c"
-dependencies = [
- "lazy_static",
- "log",
- "symphonia-common",
- "symphonia-core",
-]
-
-[[package]]
-name = "symphonia-codec-adpcm"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "445932ecb0c59362fde9c082dd63a75380650c5077fdb8b80b8cac850442a74c"
-dependencies = [
- "log",
- "symphonia-core",
-]
-
-[[package]]
-name = "symphonia-codec-alac"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "920a78f96f3cf62932d0c497959c0cc2100ef36b03c7ca1417b260f432a482d8"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
-]
-
-[[package]]
-name = "symphonia-codec-pcm"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e04ba75686acbe43542fdd374571195f0530c0b7785ca25cc6840e9c6c4b6eea"
-dependencies = [
- "log",
- "symphonia-core",
-]
-
-[[package]]
-name = "symphonia-codec-vorbis"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73d90b4fcf796137cc683c538282804ff9629f8ad9dbfd881fcbba331ac4e986"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
-]
-
-[[package]]
-name = "symphonia-common"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acc3fcc18ec9b8cdd48614e259c4cf0d27b71d41e5d9b120b42c5adab12d7c4"
-dependencies = [
- "log",
- "symphonia-core",
- "symphonia-metadata",
-]
-
-[[package]]
-name = "symphonia-core"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01c412864d599d4750d0c3d684d7e093ec05e5309681ef5252cc1096a437f6e0"
-dependencies = [
- "bitflags 2.13.2",
- "bytemuck",
- "lazy_static",
- "log",
- "num-complex",
- "smallvec",
-]
-
-[[package]]
-name = "symphonia-format-caf"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab64327ee1920531c5bf86cf7e9cd1a599d57013ddc30691da62683cefc65191"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
-]
-
-[[package]]
-name = "symphonia-format-isomp4"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e681a70e1870d34e02abf1dbc51e4267c3f1827801474e8870be8c689fc4dc3"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
- "symphonia-metadata",
-]
-
-[[package]]
-name = "symphonia-format-mkv"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d015c5c0558864665894b3f4cbd95e10abb01b9c868e751c72670f326a56360e"
-dependencies = [
- "lazy_static",
- "log",
- "symphonia-common",
- "symphonia-core",
-]
-
-[[package]]
-name = "symphonia-format-ogg"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5495e7f7e3c7035328d82b6d6e377eef289bb0c4105bdeb557fc93a833f994"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
- "symphonia-metadata",
-]
-
-[[package]]
-name = "symphonia-format-riff"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ff70929083a8c1a5f6cd7c904b6071c7914ad04739b510c2f7239dfc9b7dabe"
-dependencies = [
- "extended",
- "log",
- "symphonia-core",
- "symphonia-metadata",
-]
-
-[[package]]
-name = "symphonia-metadata"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83713a97705d77bdef7cdbc0768fd6e5a54e4cd7e48d60a806ae85639e2c87c6"
-dependencies = [
- "lazy_static",
- "log",
- "regex-lite",
- "smallvec",
- "symphonia-core",
-]
 
 [[package]]
 name = "syn"
@@ -10907,21 +10528,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiktoken-rs"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "027853bbf8c7763b77c5c595f1c271c7d536ced7d6f83452911b944621e57fc2"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "bstr",
- "fancy-regex 0.17.0",
- "lazy_static",
- "regex",
- "rustc-hash 2.1.2",
-]
-
-[[package]]
 name = "tikv-jemalloc-sys"
 version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11053,8 +10659,7 @@ dependencies = [
  "derive_builder",
  "esaxx-rs",
  "getrandom 0.3.4",
- "hf-hub 0.4.3",
- "indicatif 0.18.4",
+ "hf-hub",
  "itertools 0.14.0",
  "log",
  "macro_rules_attribute",
@@ -11639,16 +11244,6 @@ dependencies = [
  "tracing-core",
  "tracing-log",
  "tracing-serde",
-]
-
-[[package]]
-name = "transpose"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ad61aed86bc3faea4300c7aee358b4c6d0c8d6ccc36524c96e4c92ccf26e77e"
-dependencies = [
- "num-integer",
- "strength_reduce",
 ]
 
 [[package]]
