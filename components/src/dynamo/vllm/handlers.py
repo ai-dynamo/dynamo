@@ -196,9 +196,8 @@ def _stale_prefix_cache_error(source: str) -> dict:
         "message": (
             f"Weights were updated ({source}), but the prefix cache was not "
             "reset because in-flight requests still hold KV blocks. The "
-            "declared weight version was not recorded. Keep generation "
-            "paused, abort or drain the in-flight requests (a 'keep' pause "
-            "leaves them holding KV blocks), then retry the update."
+            "weight version was not recorded. Abort or drain those requests, "
+            "then retry the update."
         ),
     }
 
