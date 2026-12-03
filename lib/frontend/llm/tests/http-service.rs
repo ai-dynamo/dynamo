@@ -4848,8 +4848,8 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
         .expect("disabled NvExt discarded the image payload")
         .unwrap();
     let snapshot = record.payload.unwrap().request.unwrap();
-    assert!(snapshot["nvext"].is_null());
-    let snapshot = snapshot.to_string();
+    assert!(snapshot.nvext.is_none());
+    let snapshot = serde_json::to_string(snapshot.as_ref()).unwrap();
     assert!(snapshot.contains("image_url") && snapshot.contains("AAAA"));
     assert!(!snapshot.contains("[image omitted]"));
     disabled_nvext.cancel.cancel();
