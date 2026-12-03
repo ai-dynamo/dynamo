@@ -50,6 +50,113 @@ def test_gpu_submission_does_not_check_the_runtime_on_login_node(
     )
 
 
+def test_gpu_submission_takes_the_node_shape(entrypoint, monkeypatch):
+    invoke, _, workspace = entrypoint
+    submit = Mock()
+    monkeypatch.setattr(campaign, "submit_knowline", submit)
+    invoke(
+        "knowline",
+        *("--nodes", "3", "--lanes-per-node", "2"),
+        *("--node-cpus", "32", "--node-memory-gib", "512"),
+    )
+    submit.assert_called_once_with(
+        workspace,
+        campaign.GYM / POLICY,
+        None,
+        None,
+        nodes=3,
+        lanes_per_node=2,
+        cpu_cores=32,
+        memory_gib=512,
+    )
+
+
+@pytest.fixture
+def gpu_campaign(monkeypatch, tmp_path):
+    """A prepared model and core plan, with `sbatch` replaced by a recorder."""
+    import run_knowline as parallel
+
+    core = parallel.core
+    monkeypatch.setattr(core, "BASE", tmp_path)
+    monkeypatch.setattr(core, "ROOT", tmp_path / "campaign")
+    monkeypatch.setattr(parallel, "PLAN", tmp_path / "campaign/parallel-plan.json")
+    manifest = tmp_path / "models/KnowLine-31B-Gen1-8f052a8/model-manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("{}")
+    cases = [
+        {
+            "case_id": f"A-HT-L0{i}",
+            "group": "A-HT",
+            "duration_s": 100 * i,
+            "bytes": 0,
+            "config": str(tmp_path / f"{i}.yaml"),
+        }
+        for i in range(1, 7)
+    ]
+    monkeypatch.setattr(core, "TRACE_DIR", tmp_path / "traces")
+    core.TRACE_DIR.mkdir()
+    for job in cases:
+        Path(job["config"]).write_text("{}")
+        job["config_sha256"] = core.digest(job["config"])
+        (core.TRACE_DIR / f"{job['case_id']}.jsonl").write_bytes(b"")
+    core.save(
+        core.ROOT / "plan.json",
+        {"cases": cases, "launcher_sha256": core.digest(core.__file__)},
+    )
+    monkeypatch.setattr(campaign, "knowline_modules", lambda path: (core, parallel))
+    submitted = []
+
+    def sbatch(command, **kwargs):
+        submitted.append(command)
+        return "4242\n"
+
+    monkeypatch.setattr(campaign.subprocess, "check_output", sbatch)
+    return tmp_path, submitted, parallel
+
+
+def test_gpu_submission_requests_the_node_shape_of_its_plan(gpu_campaign):
+    workspace, submitted, parallel = gpu_campaign
+    policy = campaign.GYM / POLICY
+    campaign.submit_knowline(
+        workspace, policy, "team", None, nodes=3, lanes_per_node=2, memory_gib=512
+    )
+    (command,) = submitted
+    assert command[:2] == ["sbatch", "--parsable"]
+    # One array task per node queue, all at once, on nodes of the planned shape.
+    assert command[2:] == [
+        "--array=0-2%3",
+        "--cpus-per-task=64",
+        "--mem=512G",
+        "--account=team",
+        str(parallel.BATCH),
+    ]
+    plan = json.loads(parallel.PLAN.read_text())
+    assert plan["node"]["gpus"] == 4 and plan["lanes_per_node"] == 2
+    receipt = json.loads((workspace / "campaign/submission.json").read_text())
+    assert receipt["nodes"] == 3
+    # The receipt prevents a second submission; the plan keeps its node shape.
+    campaign.submit_knowline(workspace, policy, "team", None)
+    assert len(submitted) == 1
+    with pytest.raises(ValueError, match="another value of: lanes_per_node, nodes"):
+        campaign.submit_knowline(
+            workspace, policy, "team", None, nodes=2, lanes_per_node=4
+        )
+
+
+def test_gpu_submission_defaults_to_the_reference_nodes(gpu_campaign):
+    workspace, submitted, parallel = gpu_campaign
+    campaign.submit_knowline(workspace, campaign.GYM / POLICY, None, "gpu")
+    (command,) = submitted
+    assert command[2:] == [
+        "--array=0-1%2",
+        "--cpus-per-task=64",
+        "--mem=1900G",
+        "--partition=gpu",
+        str(parallel.BATCH),
+    ]
+    assert json.loads(parallel.PLAN.read_text())["node"] == parallel.node_shape(4)
+
+
 def test_compute_worker_checks_runtime_before_replay(entrypoint, monkeypatch):
     invoke, runtime, _ = entrypoint
     run = Mock(side_effect=lambda *args: runtime.assert_called_once_with())

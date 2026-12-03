@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import run_knowline as parallel
-from run_knowline import assign_shards
+from run_knowline import assign_shards, node_options, node_shape
 
 
 class ParallelPlanTests(unittest.TestCase):
@@ -72,9 +72,14 @@ class ParallelPlanTests(unittest.TestCase):
         )
 
     def test_invalid_lane_count_rejected(self):
-        for lanes in (0, 5, True, 1.5):
+        for lanes in (0, -1, True, 1.5):
             with self.subTest(lanes=lanes), self.assertRaises(ValueError):
                 assign_shards(self.cases(), lanes_per_node=lanes)
+
+    def test_lane_count_follows_the_node_and_not_a_fixed_limit(self):
+        shards = assign_shards(self.cases(), lanes_per_node=6, nodes=3)
+        self.assertEqual(len(shards), 3)
+        self.assertEqual(sum(len(shard["case_ids"]) for shard in shards), 60)
 
     def test_invalid_node_count_rejected(self):
         for nodes in (0, -1, True, 1.5):
@@ -83,6 +88,47 @@ class ParallelPlanTests(unittest.TestCase):
 
     def test_node_count_never_creates_empty_owners(self):
         self.assertEqual(len(assign_shards(self.cases()[:1], nodes=2)), 1)
+
+
+def test_reference_node_keeps_the_guards_of_the_saved_results():
+    assert node_shape(4) == {
+        "gpus": 8,
+        "cpu_cores": 64,
+        "memory_gib": 1900,
+        "memory_headroom_gib": 200,
+        "run_memory_gib": 384,
+        "isolated_run_memory_gib": 1400,
+    }
+    assert node_options(node_shape(4)) == ["--cpus-per-task=64", "--mem=1900G"]
+
+
+def test_smaller_node_lowers_the_guards_to_what_it_holds():
+    node = node_shape(2, cpu_cores=32, memory_gib=512)
+    assert node["gpus"] == 4
+    # An eighth of the node stays free; the lanes share the rest.
+    assert node["memory_headroom_gib"] == 64
+    assert node["run_memory_gib"] == 224
+    assert node["isolated_run_memory_gib"] == 448
+    assert 2 * node["run_memory_gib"] + node["memory_headroom_gib"] <= 512
+    assert node_options(node) == ["--cpus-per-task=32", "--mem=512G"]
+    # A larger node does not raise the guards above the reference ones.
+    assert node_shape(2, cpu_cores=128, memory_gib=4000)["run_memory_gib"] == 384
+
+
+@pytest.mark.parametrize(
+    "shape, message",
+    [
+        ({"lanes": 0}, "lanes per node"),
+        ({"lanes": True}, "lanes per node"),
+        ({"lanes": 4, "cpu_cores": 7}, "4 lanes need 8 CPU cores"),
+        ({"lanes": 4, "cpu_cores": 0}, "CPU cores per node"),
+        ({"lanes": 4, "memory_gib": 1.5}, "GiB RAM per node"),
+        ({"lanes": 4, "memory_gib": 32}, "under 8 GiB for each of 4 lanes"),
+    ],
+)
+def test_node_shape_rejects_a_node_that_cannot_hold_its_lanes(shape, message):
+    with pytest.raises(ValueError, match=message):
+        node_shape(**shape)
 
 
 @pytest.fixture
@@ -151,7 +197,7 @@ def test_two_lanes_drain_queue_once_reuse_servers_and_skip_completed(
     seen_lanes = set()
     processed = []
 
-    def run(job, lane, cpus, port, deadline, isolated):
+    def run(job, lane, cpus, port, deadline, isolated, memory_gib):
         if lane not in seen_lanes:
             seen_lanes.add(lane)
             barrier.wait(timeout=5)
@@ -314,6 +360,33 @@ def test_replay_timeout_recycles_server_without_retrying_in_same_allocation(
     )
     assert processed.count("case-0") == 1
     assert len(fixture.server_history) == 2
+
+
+def test_lane_passes_its_memory_guard_and_waits_for_its_headroom(
+    lane_fixture, monkeypatch
+):
+    fixture = lane_fixture
+    guards = []
+
+    def run(job, lane, cpus, port, deadline, isolated, memory_gib):
+        guards.append(memory_gib)
+        fixture.states[job["case_id"]]["state"] = "completed"
+
+    monkeypatch.setattr(parallel.core, "run_case", run)
+    deadline = time.monotonic() + 600
+    assert (
+        parallel.run_lane(0, fixture.jobs, [0], fixture.root, deadline, False, 224, 64)
+        == []
+    )
+    assert guards == [224] * 10
+    # The host of the fixture has 1900 GiB free: a larger headroom is not met.
+    fixture.jobs.put({"case_id": "case-0", "bytes": 1})
+    fixture.states["case-0"]["state"] = "pending"
+    with pytest.raises(RuntimeError, match="memory headroom"):
+        parallel.run_lane(
+            0, fixture.jobs, [0], fixture.root, deadline, False, 224, 2000
+        )
+    assert fixture.states["case-0"]["state"] == "pending"
 
 
 def test_deadline_preserves_unstarted_queue(lane_fixture):

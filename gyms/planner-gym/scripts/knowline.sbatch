@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #SBATCH --job-name=planner-knowline
 #SBATCH --exclusive
+# Memory and cores of the reference node. run_campaign.py passes --mem and
+# --cpus-per-task for the node shape of its plan, which override these.
 #SBATCH --mem=1900G
 #SBATCH --nodes=1
 #SBATCH --ntasks=1

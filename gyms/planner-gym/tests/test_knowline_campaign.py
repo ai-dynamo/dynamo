@@ -41,6 +41,10 @@ def test_server_failure_classification(kind, retry):
     assert not campaign.is_server_failure(state)
 
 
+def test_each_lane_owns_a_consecutive_gpu_pair():
+    assert [campaign.lane_gpus(lane) for lane in range(3)] == [[0, 1], [2, 3], [4, 5]]
+
+
 def test_hung_server_is_killed_and_reaped():
     from unittest.mock import Mock
 

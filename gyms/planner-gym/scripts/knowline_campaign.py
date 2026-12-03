@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Selected full traces, four GPU pairs, durable exact-decision continuation."""
+"""Selected full traces, one GPU pair per lane, durable exact-decision continuation."""
 
 from __future__ import annotations
 
@@ -35,6 +35,12 @@ TRACE_DIR = Path(
 MODEL = "PelaAI/KnowLine-31B-Gen1"
 REVISION = "8f052a8130e599b53e5324c34f0f5ff90696e1c6"
 MAX_ROUNDS = 16
+# A lane serves the model on two GPUs and replays one trace beside it.
+GPUS_PER_LANE = 2
+# Replay RSS guards on the nodes the saved results ran on; run_knowline.py
+# scales them to the node shape of its plan.
+RUN_MEMORY_GIB = 384
+ISOLATED_RUN_MEMORY_GIB = 1400
 TERMINAL = {"completed", "failed", "needs_longer_allocation"}
 
 
@@ -123,7 +129,7 @@ def prepare(case_ids=None, *, policy=None):
             "case_id": name,
             "planner": "knowline31b",
             "timeout_s": 13200,
-            "memory_gib": 385,
+            "memory_gib": RUN_MEMORY_GIB + 1,
         }
         config = make_config(original, job, policy, path, ROOT)
         config["description"] += " Independent open decision model."
@@ -194,10 +200,6 @@ def prepare(case_ids=None, *, policy=None):
         "revision": REVISION,
         "cases": jobs,
         "total_cases": len(jobs),
-        "simultaneous_runs": 4,
-        "gpu_pairs": [[0, 1], [2, 3], [4, 5], [6, 7]],
-        "memory_guard_gib_per_run": 384,
-        "isolated_memory_guard_gib": 1400,
         "round_wall_budget_s": 13200,
         "max_rounds": MAX_ROUNDS,
         "continuation": "Replay exact saved decisions from full trace start; reject changed requests.",
@@ -225,7 +227,7 @@ def collect_status(plan):
 
 
 def stop_server(process):
-    """Release the GPU pair before starting another server on it."""
+    """Release the lane's GPUs before starting another server on them."""
     if process is None or process.poll() is not None:
         return
     process.terminate()
@@ -261,6 +263,11 @@ def is_server_failure(state):
     )
 
 
+def lane_gpus(lane):
+    """GPU indices of a lane: consecutive groups, lane 0 first."""
+    return list(range(lane * GPUS_PER_LANE, (lane + 1) * GPUS_PER_LANE))
+
+
 def start_server(lane, cpus, allocation):
     model = BASE / "models/KnowLine-31B-Gen1-8f052a8"
     provenance = json.loads((model / "model-manifest.json").read_text())
@@ -274,7 +281,7 @@ def start_server(lane, cpus, allocation):
                 f"{model / name}: serving source differs from the model manifest"
             )
     port = 18080 + lane
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": f"{lane * 2},{lane * 2 + 1}"}
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(map(str, lane_gpus(lane)))}
     log = (allocation / f"server-{lane}.log").open("x")
     command = [
         "taskset",
@@ -326,7 +333,10 @@ def start_server(lane, cpus, allocation):
         raise
 
 
-def run_case(job, lane, cpus, port, deadline, isolated):
+def run_case(job, lane, cpus, port, deadline, isolated, memory_gib=None):
+    """Replay one case; ``memory_gib`` is its RSS guard on this node."""
+    if memory_gib is None:
+        memory_gib = ISOLATED_RUN_MEMORY_GIB if isolated else RUN_MEMORY_GIB
     name = job["case_id"]
     directory = ROOT / "cases" / name
     state = read_state(name)
@@ -354,9 +364,7 @@ def run_case(job, lane, cpus, port, deadline, isolated):
     attempt_dir = directory / f"attempt-{len(state['attempts']) + 1:03d}"
     attempt_dir.mkdir()
     config = yaml.safe_load(Path(job["config"]).read_text())
-    config["execution"].update(
-        timeout_s=remaining, max_memory_mb=(1400 if isolated else 384) * 1024
-    )
+    config["execution"].update(timeout_s=remaining, max_memory_mb=memory_gib * 1024)
     adapter = config["backend"]["autoscalers"][0]["config"]
     adapter["base_url"] = f"http://127.0.0.1:{port}"
     if rows:
@@ -380,8 +388,9 @@ def run_case(job, lane, cpus, port, deadline, isolated):
         "prior_decisions": before,
         "isolated": isolated,
         "timeout_s": remaining,
+        "memory_gib": memory_gib,
         "cpu_ids": cpus,
-        "gpu_pair": [lane * 2, lane * 2 + 1],
+        "gpu_pair": lane_gpus(lane),
     }
     state["attempts"].append(attempt)
     state.update(state="running", updated_at=now())

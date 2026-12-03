@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Run a frozen selection with one to four independent lanes per GPU node."""
+"""Run a frozen selection with independent model/replay lanes on each GPU node."""
 
 from __future__ import annotations
 
@@ -21,15 +21,61 @@ from autoscaling_arena.jev_report import summarize_decisions
 
 PLAN = Path(os.environ.get("KNOWLINE_PARALLEL_PLAN", core.ROOT / "parallel-plan.json"))
 MAX_SERVER_RETRIES = 2
+# The nodes the saved results ran on: 64 CPU cores, about 2 TiB RAM and
+# eight GPUs for four lanes. Another node shape is a choice of `prepare`.
+NODE_CPU_CORES = 64
+NODE_MEMORY_GIB = 1900
+# Host memory that must be free before a replay starts.
+MEMORY_HEADROOM_GIB = 200
 BATCH = Path(
     os.environ.get("KNOWLINE_BATCH", Path(__file__).with_name("knowline.sbatch"))
 )
 
 
+def node_shape(lanes, cpu_cores=NODE_CPU_CORES, memory_gib=NODE_MEMORY_GIB):
+    """What a node of the campaign provides and the memory guards that follow.
+
+    Every lane needs ``GPUS_PER_LANE`` GPUs and two CPU cores. The replay RSS
+    guards are those of the reference node, lowered to what a smaller node
+    holds after the host headroom: all lanes together, or one case alone.
+    """
+    for name, value in (
+        ("lanes per node", lanes),
+        ("CPU cores per node", cpu_cores),
+        ("GiB RAM per node", memory_gib),
+    ):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"Expected a positive integer number of {name}")
+    if cpu_cores < 2 * lanes:
+        raise ValueError(
+            f"{lanes} lanes need {2 * lanes} CPU cores per node, not {cpu_cores}"
+        )
+    headroom = min(MEMORY_HEADROOM_GIB, memory_gib // 8)
+    usable = memory_gib - headroom
+    if usable // lanes < 8:
+        raise ValueError(
+            f"{memory_gib} GiB RAM per node leaves under 8 GiB for each of "
+            f"{lanes} lanes"
+        )
+    return {
+        "gpus": core.GPUS_PER_LANE * lanes,
+        "cpu_cores": cpu_cores,
+        "memory_gib": memory_gib,
+        "memory_headroom_gib": headroom,
+        "run_memory_gib": min(core.RUN_MEMORY_GIB, usable // lanes),
+        "isolated_run_memory_gib": min(core.ISOLATED_RUN_MEMORY_GIB, usable),
+    }
+
+
+def node_options(node):
+    """The `sbatch` options that request this node shape."""
+    return [f"--cpus-per-task={node['cpu_cores']}", f"--mem={node['memory_gib']}G"]
+
+
 def assign_shards(cases, lanes_per_node=4, nodes=2):
     """Balance longest cases first across a fixed number of node queues."""
-    if type(lanes_per_node) is not int or not 1 <= lanes_per_node <= 4:
-        raise ValueError("Expected between one and four lanes per node")
+    if type(lanes_per_node) is not int or lanes_per_node < 1:
+        raise ValueError("Expected a positive integer number of lanes per node")
     if type(nodes) is not int or nodes < 1:
         raise ValueError("Expected a positive integer node count")
     if not 1 <= len(cases) <= 60 or len({job["case_id"] for job in cases}) != len(
@@ -57,7 +103,13 @@ def assign_shards(cases, lanes_per_node=4, nodes=2):
     return shards
 
 
-def prepare(*, lanes_per_node=4, nodes=2):
+def prepare(
+    *,
+    lanes_per_node=4,
+    nodes=2,
+    cpu_cores=NODE_CPU_CORES,
+    memory_gib=NODE_MEMORY_GIB,
+):
     if PLAN.exists():
         raise RuntimeError("Parallel plan already exists; inspect before replacing")
     original_path = core.ROOT / "plan.json"
@@ -74,6 +126,7 @@ def prepare(*, lanes_per_node=4, nodes=2):
         trace = core.TRACE_DIR / f"{job['case_id']}.jsonl"
         if not trace.stat().st_size == job["bytes"]:
             raise ValueError(f"{trace}: size differs from the prepared campaign")
+    node = node_shape(lanes_per_node, cpu_cores, memory_gib)
     shards = assign_shards(original["cases"], lanes_per_node, nodes)
     plan = {
         "created_at": core.now(),
@@ -85,10 +138,7 @@ def prepare(*, lanes_per_node=4, nodes=2):
         ),
         "maximum_concurrent_nodes": len(shards),
         "lanes_per_node": lanes_per_node,
-        "gpus_per_node": 8,
-        "cpu_cores_per_node": 64,
-        "simulation_memory_guard_gib": 384,
-        "isolated_simulation_memory_guard_gib": 1400,
+        "node": node,
         "original_plan_sha256": core.digest(original_path),
         "core_sha256": core.digest(core.__file__),
         "wrapper_sha256": core.digest(__file__),
@@ -102,7 +152,7 @@ def prepare(*, lanes_per_node=4, nodes=2):
             {
                 "prepared_shards": len(plan["shards"]),
                 "maximum_parallel_traces": plan["maximum_parallel_traces"],
-                "maximum_gpus": len(plan["shards"]) * 8,
+                "maximum_gpus": len(plan["shards"]) * node["gpus"],
                 "plan": str(PLAN),
             },
             indent=2,
@@ -203,8 +253,21 @@ def aggregate_status():
         return result
 
 
-def run_lane(lane, jobs, cpus, allocation, deadline, isolated):
-    """Reuse healthy servers; resume failed calls only after replacing the server."""
+def run_lane(
+    lane,
+    jobs,
+    cpus,
+    allocation,
+    deadline,
+    isolated,
+    memory_gib=None,
+    headroom_gib=MEMORY_HEADROOM_GIB,
+):
+    """Reuse healthy servers; resume failed calls only after replacing the server.
+
+    ``memory_gib`` is the RSS guard of each replay of this lane and
+    ``headroom_gib`` the free host memory a replay needs before it starts.
+    """
     process = None
     generation = 0
     errors = []
@@ -228,7 +291,7 @@ def run_lane(lane, jobs, cpus, allocation, deadline, isolated):
                     continue
                 # A lane/server startup failure leaves unstarted cases pending
                 # for the next allocation instead of labelling them failed runs.
-                if psutil.virtual_memory().available < 200 * 1024**3:
+                if psutil.virtual_memory().available < headroom_gib * 1024**3:
                     raise RuntimeError(
                         "Insufficient host memory headroom before replay"
                     )
@@ -248,7 +311,9 @@ def run_lane(lane, jobs, cpus, allocation, deadline, isolated):
                         generation += 1
                         process, port = core.start_server(lane, cpus, logs)
                     try:
-                        core.run_case(job, lane, cpus, port, deadline, isolated)
+                        core.run_case(
+                            job, lane, cpus, port, deadline, isolated, memory_gib
+                        )
                     except Exception as exc:
                         state = core.read_state(case)
                         core.harvest(directory, state)
@@ -329,9 +394,11 @@ def run(shard, round_number):
             return
         allocation = core.ROOT / "allocations" / os.environ["SLURM_JOB_ID"]
         allocation.mkdir(parents=True)
-        if psutil.virtual_memory().total < 1900 * 1024**3:
+        node = plan["node"]
+        lanes = plan["lanes_per_node"]
+        if psutil.virtual_memory().total < node["memory_gib"] * 1024**3:
             raise RuntimeError(
-                "This allocation requires a GPU node with approximately 2 TiB RAM"
+                f"This campaign was prepared for nodes with {node['memory_gib']} GiB RAM"
             )
         gpu_inventory = subprocess.check_output(
             [
@@ -341,8 +408,11 @@ def run(shard, round_number):
             ],
             text=True,
         )
-        if len(gpu_inventory.strip().splitlines()) != 8:
-            raise RuntimeError("Expected eight visible GPUs on the exclusive GPU node")
+        if len(gpu_inventory.strip().splitlines()) < node["gpus"]:
+            raise RuntimeError(
+                f"Expected {node['gpus']} visible GPUs: "
+                f"{core.GPUS_PER_LANE} for each of the {lanes} lanes"
+            )
         (allocation / "gpus.csv").write_text(gpu_inventory)
         core.save(
             allocation / "started.json",
@@ -369,6 +439,7 @@ def run(shard, round_number):
                         if os.environ.get("SLURM_JOB_PARTITION")
                         else []
                     ),
+                    *node_options(node),
                     f"--dependency=afterany:{os.environ['SLURM_JOB_ID']}",
                     str(BATCH),
                     str(shard),
@@ -382,10 +453,11 @@ def run(shard, round_number):
             )
         else:
             successor = None
-        cpus = sorted(os.sched_getaffinity(0))[:64]
-        if len(cpus) < 8:
-            raise RuntimeError("Fewer than eight allocated CPU cores")
-        lanes = plan["lanes_per_node"]
+        cpus = sorted(os.sched_getaffinity(0))[: node["cpu_cores"]]
+        if len(cpus) < 2 * lanes:
+            raise RuntimeError(
+                f"{lanes} lanes need {2 * lanes} allocated CPU cores, not {len(cpus)}"
+            )
         deadline = started + plan["round_work_budget_s"]
         regular = [
             job
@@ -410,6 +482,8 @@ def run(shard, round_number):
                     allocation,
                     deadline,
                     isolated,
+                    node["isolated_run_memory_gib" if isolated else "run_memory_gib"],
+                    node["memory_headroom_gib"],
                 )
                 for lane in range(active_lanes)
             ]
@@ -449,11 +523,18 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=["prepare", "run", "status"])
     parser.add_argument("--shard", type=int)
     parser.add_argument("--round", type=int, default=1)
-    parser.add_argument("--lanes-per-node", type=int, choices=range(1, 5), default=4)
+    parser.add_argument("--lanes-per-node", type=int, default=4)
     parser.add_argument("--nodes", type=int, default=2)
+    parser.add_argument("--node-cpus", type=int, default=NODE_CPU_CORES)
+    parser.add_argument("--node-memory-gib", type=int, default=NODE_MEMORY_GIB)
     args = parser.parse_args()
     if args.command == "prepare":
-        prepare(lanes_per_node=args.lanes_per_node, nodes=args.nodes)
+        prepare(
+            lanes_per_node=args.lanes_per_node,
+            nodes=args.nodes,
+            cpu_cores=args.node_cpus,
+            memory_gib=args.node_memory_gib,
+        )
     elif args.command == "status":
         print(json.dumps(aggregate_status()["counts"]))
     else:

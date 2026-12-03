@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Single entry point for CPU replay, two-node KnowLine execution and publication."""
+"""Single entry point for CPU replay, KnowLine execution on GPU nodes and publication."""
 
 from __future__ import annotations
 
@@ -118,7 +118,13 @@ def knowline_modules(workspace):
     return knowline_campaign, run_knowline
 
 
-def submit_knowline(workspace, policy_path, account, partition):
+def submit_knowline(workspace, policy_path, account, partition, **shape):
+    """Prepare the GPU campaign once, then submit one array task per node queue.
+
+    ``shape`` holds the options of ``run_knowline.prepare`` that differ from
+    the reference nodes: ``nodes``, ``lanes_per_node``, ``cpu_cores`` and
+    ``memory_gib``.
+    """
     core, parallel = knowline_modules(workspace)
     model = core.BASE / "models/KnowLine-31B-Gen1-8f052a8/model-manifest.json"
     if not model.exists():
@@ -127,11 +133,30 @@ def submit_knowline(workspace, policy_path, account, partition):
         )
     if not (core.ROOT / "plan.json").exists():
         core.prepare(policy=yaml.safe_load(policy_path.read_text()))
-    if not parallel.PLAN.exists():
-        parallel.prepare(nodes=2, lanes_per_node=4)
+    prepared = parallel.PLAN.exists()
+    if not prepared:
+        parallel.prepare(**shape)
     plan = parallel.check_plan()
-    if plan["maximum_concurrent_nodes"] != 2:
-        raise ValueError("The benchmark uses exactly two GPU node queues")
+    queues = len(plan["shards"])
+    if prepared:
+        # The plan fixes the node shape; a later call cannot change it.
+        planned = {
+            "lanes_per_node": plan["lanes_per_node"],
+            "cpu_cores": plan["node"]["cpu_cores"],
+            "memory_gib": plan["node"]["memory_gib"],
+        }
+        differing = [
+            key for key, value in planned.items() if shape.get(key, value) != value
+        ]
+        # Fewer cases than nodes leave no empty queue.
+        cases = sum(len(shard["case_ids"]) for shard in plan["shards"])
+        if min(shape.get("nodes", queues), cases) != queues:
+            differing.append("nodes")
+        if differing:
+            raise ValueError(
+                f"{parallel.PLAN} was prepared with another value of: "
+                + ", ".join(differing)
+            )
     receipt = core.ROOT / "submission.json"
     if receipt.exists():
         print(receipt.read_text())
@@ -141,7 +166,8 @@ def submit_knowline(workspace, policy_path, account, partition):
         [
             "sbatch",
             "--parsable",
-            "--array=0-1%2",
+            f"--array=0-{queues - 1}%{queues}",
+            *parallel.node_options(plan["node"]),
             *(["--account=" + account] if account else []),
             *(["--partition=" + partition] if partition else []),
             str(parallel.BATCH),
@@ -149,7 +175,7 @@ def submit_knowline(workspace, policy_path, account, partition):
         cwd=GYM,
         text=True,
     ).strip()
-    core.save(receipt, {"job_id": job, "submitted_at": core.now(), "nodes": 2})
+    core.save(receipt, {"job_id": job, "submitted_at": core.now(), "nodes": queues})
     print(receipt.read_text())
 
 
@@ -224,6 +250,22 @@ def main():
         type=int,
         help="cpu: RAM of the launch host, when the plan is prepared elsewhere",
     )
+    parser.add_argument(
+        "--nodes", type=int, help="knowline: GPU nodes that run at once (default 2)"
+    )
+    parser.add_argument(
+        "--lanes-per-node",
+        type=int,
+        help="knowline: model/replay lanes per node, two GPUs each (default 4)",
+    )
+    parser.add_argument(
+        "--node-cpus", type=int, help="knowline: CPU cores per node (default 64)"
+    )
+    parser.add_argument(
+        "--node-memory-gib",
+        type=int,
+        help="knowline: GiB RAM per node (default 1900)",
+    )
     parser.add_argument("--output", type=Path, default=GYM / "leaderboards/60traces")
     args = parser.parse_args()
     workspace = args.workspace.resolve()
@@ -292,7 +334,19 @@ def main():
             ]
             run_cpu(workspace, args.policy, host)
         else:
-            submit_knowline(workspace, args.policy, args.account, args.partition)
+            shape = {
+                key: value
+                for key, value in (
+                    ("nodes", args.nodes),
+                    ("lanes_per_node", args.lanes_per_node),
+                    ("cpu_cores", args.node_cpus),
+                    ("memory_gib", args.node_memory_gib),
+                )
+                if value is not None
+            }
+            submit_knowline(
+                workspace, args.policy, args.account, args.partition, **shape
+            )
 
 
 if __name__ == "__main__":
