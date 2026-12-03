@@ -186,6 +186,7 @@ def recurrent_kv_layout(
         extra = transfer.kv_connector_extra_config
         if (
             transfer.kv_connector != "OffloadingConnector"
+            or not isinstance(extra, dict)
             or extra.get("self_describing_kv_events") is not True
             or type(extra.get("blocks_per_chunk")) is not int
             or extra["blocks_per_chunk"] != 1

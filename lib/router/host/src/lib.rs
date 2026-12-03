@@ -371,22 +371,40 @@ async fn reconcile_approximate_lru_snapshot(
     Ok(())
 }
 
-/// The hybrid ranks in `workers` that `declared` does not hold yet; it holds
-/// them afterwards. A worker that left is forgotten, so it is declared again
-/// when it returns. The caller holds the watch's borrow, which blocks the
-/// watch's sender, so this touches no indexer.
+/// What an earlier pass found for a worker: the ranks it declared when the
+/// worker is hybrid, `None` when the worker is dense.
+type RecurrentRanksSeen = HashMap<WorkerId, Option<std::ops::Range<u32>>>;
+
+/// The hybrid ranks in `workers` that no earlier pass declared; `seen` holds
+/// them afterwards.
+///
+/// A worker's layout is read once. It follows from the model the worker
+/// serves, which does not change under a worker id, so `seen` keeps dense
+/// workers too and a later pass skips them: a change to one worker's runtime
+/// config does not read the layout of the whole fleet again. A worker that
+/// left is forgotten, so it is read and declared again when it returns.
+///
+/// The caller holds the watch's borrow, which blocks the watch's sender, so
+/// this touches no indexer.
 fn undeclared_recurrent_ranks(
     workers: &HashMap<WorkerId, ModelRuntimeConfig>,
-    declared: &mut HashMap<WorkerId, std::ops::Range<u32>>,
+    seen: &mut RecurrentRanksSeen,
 ) -> Vec<WorkerWithDpRank> {
-    declared.retain(|worker_id, _| workers.contains_key(worker_id));
+    let seen_before = seen.len();
+    let mut still_here = 0;
     let mut pending = Vec::new();
     for (&worker_id, config) in workers {
+        let earlier = seen.get(&worker_id);
+        still_here += usize::from(earlier.is_some());
+        // Dense, as an earlier pass found.
+        if matches!(earlier, Some(None)) {
+            continue;
+        }
         let Ok(ranks) = config.data_parallel_rank_range() else {
             continue;
         };
         // Declared with these ranks on an earlier pass.
-        if declared.get(&worker_id) == Some(&ranks) {
+        if earlier.and_then(Option::as_ref) == Some(&ranks) {
             continue;
         }
         // The worker joins its recurrent groups and publishes one event per
@@ -398,6 +416,7 @@ fn undeclared_recurrent_ranks(
             .and_then(serde_json::Value::as_array)
             .is_some_and(|groups| !groups.is_empty());
         if !is_hybrid {
+            seen.insert(worker_id, None);
             continue;
         }
         pending.extend(
@@ -405,7 +424,11 @@ fn undeclared_recurrent_ranks(
                 .clone()
                 .map(|rank| WorkerWithDpRank::new(worker_id, rank)),
         );
-        declared.insert(worker_id, ranks);
+        seen.insert(worker_id, Some(ranks));
+    }
+    // A worker of an earlier pass has left.
+    if still_here < seen_before {
+        seen.retain(|worker_id, _| workers.contains_key(worker_id));
     }
     pending
 }
@@ -416,12 +439,12 @@ fn start_recurrent_layout_reconciler(
     cancellation: CancellationToken,
 ) {
     tokio::spawn(async move {
-        // What earlier passes declared, so that a change to one worker's
-        // runtime config does not declare the whole fleet again.
-        let mut declared = HashMap::new();
+        // What earlier passes found, so that a change to one worker's
+        // runtime config does not read or declare the whole fleet again.
+        let mut seen = RecurrentRanksSeen::new();
         loop {
             // The borrow ends with this statement, before the indexer is touched.
-            let pending = undeclared_recurrent_ranks(&workers.borrow_and_update(), &mut declared);
+            let pending = undeclared_recurrent_ranks(&workers.borrow_and_update(), &mut seen);
             for worker in pending {
                 indexer.declare_recurrent_layout(worker);
             }
@@ -2558,6 +2581,31 @@ mod tests {
         assert!(pass(&workers).is_empty());
         workers.insert(7, vllm_hybrid_worker(2));
         assert_eq!(pass(&workers), ranks(7, 0..2));
+    }
+
+    /// A dense worker is remembered, so a later pass does not read its
+    /// layout again; it is forgotten when it leaves.
+    #[test]
+    fn a_reconciler_pass_reads_a_dense_worker_s_layout_once() {
+        let mut seen = RecurrentRanksSeen::new();
+        let mut workers = HashMap::from([(8, ModelRuntimeConfig::default())]);
+        assert!(undeclared_recurrent_ranks(&workers, &mut seen).is_empty());
+        assert_eq!(seen.get(&8), Some(&None));
+
+        // Under the same worker id the layout is not read a second time.
+        workers.insert(8, vllm_hybrid_worker(1));
+        assert!(undeclared_recurrent_ranks(&workers, &mut seen).is_empty());
+
+        workers.remove(&8);
+        workers.insert(9, ModelRuntimeConfig::default());
+        assert!(undeclared_recurrent_ranks(&workers, &mut seen).is_empty());
+        assert!(!seen.contains_key(&8));
+
+        workers.insert(8, vllm_hybrid_worker(1));
+        assert_eq!(
+            undeclared_recurrent_ranks(&workers, &mut seen),
+            vec![WorkerWithDpRank::new(8, 0)]
+        );
     }
 
     fn is_hybrid(indexer: &Indexer, worker: WorkerWithDpRank) -> bool {

@@ -612,13 +612,6 @@ def setup_kv_event_publisher(
                 "--kv-events-config with enable_kv_cache_events=true"
             )
         return None
-    if recurrent_layout is not None:
-        # Registration advertises the layout from here, so only a worker that
-        # sets up KV event publishers is advertised as hybrid. A publisher that
-        # fails after it is constructed leaves the worker advertised with no
-        # events: it then gets no checkpoint credit, the safe side.
-        metadata = recurrent_layout.runtime_metadata()
-        vllm_config.additional_config[DYNAMO_RECURRENT_KV_LAYOUT_KEY] = metadata
 
     # Get DP rank range managed by this worker to create publishers for corresponding dp_ranks,
     # all served workers should cover all ranks.
@@ -663,6 +656,14 @@ def setup_kv_event_publisher(
         logger.info(
             f"Worker reading KV events for dp_rank={dp_rank} from {zmq_endpoint}"
         )
+
+    if recurrent_layout is not None and kv_publishers:
+        # Registration advertises the layout from here, so only a worker whose
+        # KV event publishers were all constructed is advertised as hybrid. A
+        # publisher that fails later leaves the worker advertised with no
+        # events: it then gets no checkpoint credit, the safe side.
+        metadata = recurrent_layout.runtime_metadata()
+        vllm_config.additional_config[DYNAMO_RECURRENT_KV_LAYOUT_KEY] = metadata
 
     return kv_publishers if kv_publishers else None
 

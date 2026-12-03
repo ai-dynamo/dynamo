@@ -320,9 +320,10 @@ impl ZmqEventNormalizer {
             return Err(ZmqEventFilterReason::NonLocalLocality);
         }
 
-        // A Mamba store teaches its group first, on every medium, so that a
-        // recurrent event never takes the lower-tier bypass below: it is
-        // classified with every other event after the medium check.
+        // The kind is resolved first, so that a recurrent event never takes
+        // the lower-tier bypass below: it is classified with every other
+        // event after the medium check. A store names its kind, and a removal
+        // resolves through the group an earlier store taught.
         //
         // Other events are then classified by medium:
         //  - Device / HostPinned (GPU, CPU offload #10368) stay on the normalizer
@@ -339,13 +340,10 @@ impl ZmqEventNormalizer {
         //    an engine drop -- the same trap the locality gate above avoids.
         let metadata = raw.metadata();
         let is_store = matches!(raw, RawKvEvent::BlockStored { .. });
-        let learned_early = is_store && metadata.kv_cache_spec_kind == Some(KvCacheSpecKind::Mamba);
-        if learned_early {
-            self.learn_metadata(metadata, worker.dp_rank);
-        }
-        // Resolved once. A later store of another kind is learned below, and
-        // an event that names its kind does not resolve through what is
-        // learned, so this stays the event's kind for the rest of the call.
+        // Resolved once. A store's group is learned below, after the medium
+        // check, and an event that names its kind does not resolve through
+        // what is learned, so this stays the event's kind for the rest of
+        // the call.
         let kind = self.resolved_kind(metadata, worker.dp_rank);
         let recurrent_group = match kind {
             Some((group_idx, KvCacheSpecKind::Mamba)) => group_idx,
@@ -364,7 +362,9 @@ impl ZmqEventNormalizer {
             }
         }
 
-        if is_store && !learned_early {
+        // An event of an unrecognized medium is rejected above and teaches
+        // nothing.
+        if is_store {
             self.learn_metadata(metadata, worker.dp_rank);
         }
         match self.filter_reason(kind, metadata) {
@@ -733,6 +733,9 @@ impl ZmqEventNormalizer {
         metadata: KvCacheEventMetadata,
         dp_rank: DpRank,
     ) -> Option<KvCacheGroupTag> {
+        // Without declared groups no recurrent event passes `preprocess`, so
+        // nothing is tagged, and the group lookup is skipped.
+        self.recurrent_groups.as_ref()?;
         self.recurrent_group(metadata, dp_rank)
             .map(|_| KvCacheGroupTag {
                 kind: KvCacheGroupKind::RecurrentCheckpoint,
@@ -786,11 +789,12 @@ impl ZmqEventNormalizer {
                 parent_block_hash,
                 ..
             } => {
-                // A store that repeats a hash is malformed. Conversion turns
-                // it into a no-op that keeps its event id; do not remember
-                // its group as resident either.
+                // A store that repeats a hash is malformed. It is left with
+                // no hash, which conversion turns into a no-op that keeps its
+                // event id; its group is not remembered as resident either.
                 if convert::has_duplicate_block_hashes(block_hashes.as_slice(), *parent_block_hash)
                 {
+                    block_hashes.clear();
                     return true;
                 }
                 block_hashes.retain(|hash| {
@@ -812,14 +816,20 @@ impl ZmqEventNormalizer {
             RawKvEvent::BlockRemoved { block_hashes, .. } => {
                 block_hashes.retain(|hash| {
                     let hash = (*hash).into_u64();
-                    let key = (worker, hash);
-                    let Some(tiers) = presence.get_mut(&key) else {
+                    // One probe: the entry is also what a last group removes.
+                    let Entry::Occupied(mut entry) = presence.entry((worker, hash)) else {
                         return false;
                     };
+                    let tiers = entry.get_mut();
                     if tiers[slot] & bit == 0 {
                         return false;
                     }
-                    if let Entry::Occupied(mut extra) = copies.entry(copy_key(hash)) {
+                    // Most hashes have one copy, and a source with idempotent
+                    // stores counts none: skip the probe while no copy is
+                    // counted.
+                    if !copies.is_empty()
+                        && let Entry::Occupied(mut extra) = copies.entry(copy_key(hash))
+                    {
                         // The engine still holds this group's state in
                         // another block.
                         *extra.get_mut() -= 1;
@@ -831,7 +841,7 @@ impl ZmqEventNormalizer {
                     let was_complete = tiers[slot] == complete;
                     tiers[slot] &= !bit;
                     if tiers.iter().all(|resident| *resident == 0) {
-                        presence.remove(&key);
+                        entry.remove();
                     }
                     was_complete
                 });

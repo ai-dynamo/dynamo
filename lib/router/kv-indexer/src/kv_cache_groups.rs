@@ -442,7 +442,7 @@ impl KvCacheGroupResidency {
     /// Declare that an owner publishes recurrent checkpoints, so that it is
     /// known as hybrid before its first one arrives. It stops being hybrid
     /// when it is removed.
-    pub fn declare_layout(&self, owner: ResidencyOwner) {
+    pub(crate) fn declare_layout(&self, owner: ResidencyOwner) {
         // An owner that is already declared takes one lookup: no registry
         // lock, and no reference count on its handle.
         if !self.registry.owners.contains_key(&owner) {
@@ -451,7 +451,7 @@ impl KvCacheGroupResidency {
     }
 
     /// Tagged events are consumed even if unsupported; never send them to attention.
-    pub fn apply(&self, event: &RouterEvent) -> bool {
+    pub(crate) fn apply(&self, event: &RouterEvent) -> bool {
         let Some(tag) = event.kv_cache_group else {
             return false;
         };
@@ -505,7 +505,7 @@ impl KvCacheGroupResidency {
         true
     }
 
-    pub fn clear_event(&self, event: &RouterEvent) {
+    pub(crate) fn clear_event(&self, event: &RouterEvent) {
         for owner in cleared_owners(event).into_iter().flatten() {
             self.clear_checkpoints(owner);
         }
@@ -519,20 +519,25 @@ impl KvCacheGroupResidency {
         }
     }
 
-    pub fn clear_worker(&self, worker: WorkerWithDpRank) {
+    #[cfg(test)]
+    pub(crate) fn clear_worker(&self, worker: WorkerWithDpRank) {
         self.clear_checkpoints(ResidencyOwner::worker(worker));
     }
 
-    pub fn remove_worker_rank(&self, worker: WorkerWithDpRank) {
-        self.retire_workers(|known| known == worker);
+    /// Retire one rank of a worker. The rank is its registry key, so it is
+    /// looked up. Only the removal of a whole worker walks the registry, to
+    /// find the worker's ranks.
+    pub(crate) fn remove_worker_rank(&self, worker: WorkerWithDpRank) {
+        let owner = ResidencyOwner::worker(worker);
+        if let Some(state) = self.owner(owner) {
+            let retired = [(owner, state)];
+            self.retire(&retired);
+            self.unlist(&retired);
+        }
     }
 
-    pub fn remove_worker(&self, worker_id: WorkerId) {
-        self.retire_workers(|worker| worker.worker_id == worker_id);
-    }
-
-    fn retire_workers(&self, matches: impl Fn(WorkerWithDpRank) -> bool) {
-        let retired = self.retire_registered(matches);
+    pub(crate) fn remove_worker(&self, worker_id: WorkerId) {
+        let retired = self.retire_registered(|worker| worker.worker_id == worker_id);
         // Most removals name a worker this table never registered: a dense
         // fleet registers none. Nothing to lock or publish then.
         if !retired.is_empty() {
@@ -566,7 +571,13 @@ impl KvCacheGroupResidency {
             )
             .map(|entry| (*entry.key(), entry.state.clone()))
             .collect();
-        for (owner, state) in &retired {
+        self.retire(&retired);
+        retired
+    }
+
+    /// Retire each owner and clear its checkpoints, under the owner's lock.
+    fn retire(&self, owners: &[RetiredOwner]) {
+        for (owner, state) in owners {
             let mut state = state.write();
             // Another removal of the same worker may have got here first.
             if !state.is_retired {
@@ -575,7 +586,6 @@ impl KvCacheGroupResidency {
                 self.clear_owner(*owner, &mut state);
             }
         }
-        retired
     }
 
     /// Drop retired owners from the registry. Each is dropped only while
@@ -602,6 +612,12 @@ impl KvCacheGroupResidency {
     /// left out: where the dump is replayed, its empty store would register
     /// the removed worker again.
     pub fn dump_events(&self) -> Vec<RouterEvent> {
+        const TIERS: [StorageTier; 4] = [
+            StorageTier::Device,
+            StorageTier::HostPinned,
+            StorageTier::Disk,
+            StorageTier::External,
+        ];
         // The handles are copied out: no registry shard is held while an
         // owner's lock is taken.
         let owners: Vec<_> = self
@@ -612,33 +628,35 @@ impl KvCacheGroupResidency {
             .collect();
         let mut out = Vec::new();
         for (owner, state) in owners {
-            let state = state.read();
-            if state.is_retired {
-                continue;
+            // One pass over the owner's checkpoints under its lock, which the
+            // owner's events wait for. The events are built once it is
+            // released.
+            let mut tier_blocks: [Vec<KvCacheStoredBlockData>; 4] = Default::default();
+            {
+                let state = state.read();
+                if state.is_retired {
+                    continue;
+                }
+                for (&hash, &mask) in &state.complete_checkpoints {
+                    for (blocks, tier) in tier_blocks.iter_mut().zip(TIERS) {
+                        if mask & tier_bit(tier) != 0 {
+                            blocks.push(KvCacheStoredBlockData {
+                                block_hash: ExternalSequenceBlockHash(hash),
+                                tokens_hash: LocalBlockHash(0),
+                                mm_extra_info: None,
+                            });
+                        }
+                    }
+                }
             }
             let home_tier = match owner {
                 ResidencyOwner::Worker(_) => StorageTier::Device,
                 ResidencyOwner::CacheOwner(_) => StorageTier::HostPinned,
             };
-            for tier in [
-                StorageTier::Device,
-                StorageTier::HostPinned,
-                StorageTier::Disk,
-                StorageTier::External,
-            ] {
+            for (blocks, tier) in tier_blocks.into_iter().zip(TIERS) {
                 if matches!(owner, ResidencyOwner::CacheOwner(_)) && tier == StorageTier::Device {
                     continue;
                 }
-                let blocks: Vec<_> = state
-                    .complete_checkpoints
-                    .iter()
-                    .filter(|(_, mask)| **mask & tier_bit(tier) != 0)
-                    .map(|(&hash, _)| KvCacheStoredBlockData {
-                        block_hash: ExternalSequenceBlockHash(hash),
-                        tokens_hash: LocalBlockHash(0),
-                        mm_extra_info: None,
-                    })
-                    .collect();
                 if blocks.is_empty() && tier != home_tier {
                     continue;
                 }
