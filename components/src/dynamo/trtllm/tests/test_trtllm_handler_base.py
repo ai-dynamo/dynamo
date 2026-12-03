@@ -1021,8 +1021,10 @@ class TestGenerateLocally:
     def _make_context(self):
         """Mock Context whose cancellation never fires."""
         context = MagicMock()
-        never_resolve = asyncio.get_event_loop().create_future()
-        context.async_killed_or_stopped.return_value = never_resolve
+        # Each call returns a new future, as the binding does.
+        context.async_killed_or_stopped.side_effect = (
+            asyncio.get_event_loop().create_future
+        )
         context.id.return_value = "test-priority"
         return context
 
@@ -1212,6 +1214,98 @@ class TestGenerateLocally:
         inputs = handler.engine.llm.generate_async.call_args.kwargs["inputs"]
         assert inputs["multi_modal_data"]["audio"] == [(audio, 16000)]
         assert inputs["prompt"] == "<|audio|> Transcribe this"
+
+    def _make_image_handler(self) -> HandlerBase:
+        """Handler whose multimodal processor decodes one image per request."""
+        handler = self._make_handler()
+        handler.multimodal_processor = MagicMock()
+        handler.multimodal_processor.process_openai_request = mock.AsyncMock(
+            return_value={
+                "prompt": "<image> Describe this",
+                "multi_modal_data": {"image": [object()]},
+            }
+        )
+        return handler
+
+    @staticmethod
+    def _image_request() -> dict:
+        return {
+            "token_ids": [1],
+            "multi_modal_data": {"image_url": [{"Url": "https://example.com/a.png"}]},
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+
+    @staticmethod
+    async def _collect(chunks) -> list:
+        return [chunk async for chunk in chunks]
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    async def test_media_is_decoded_once_a_preprocessing_slot_is_free(self):
+        handler = self._make_image_handler()
+        slots = asyncio.Semaphore(1)
+        handler.engine.preprocess_slots = slots
+        handler.engine.preprocess = mock.AsyncMock(
+            side_effect=lambda inputs, *_: inputs
+        )
+        slot_free_at_submission = []
+
+        def generate_async(**kwargs):
+            slot_free_at_submission.append(not slots.locked())
+            return self._make_mock_generation_result()
+
+        handler.engine.llm.generate_async = MagicMock(side_effect=generate_async)
+
+        # Another request holds the only slot.
+        await slots.acquire()
+        task = asyncio.create_task(
+            self._collect(
+                handler.generate_locally(self._image_request(), self._make_context())
+            )
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+        handler.multimodal_processor.process_openai_request.assert_not_awaited()
+
+        slots.release()
+        assert await asyncio.wait_for(task, timeout=10)
+        handler.multimodal_processor.process_openai_request.assert_awaited_once()
+        # The request gives its slot back before it is submitted.
+        assert slot_free_at_submission == [True]
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
+    async def test_request_stopped_during_preprocessing_is_not_submitted(self):
+        handler = self._make_image_handler()
+        preprocessing, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def preprocess(inputs, *_):
+            preprocessing.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        handler.engine.preprocess = preprocess
+        handler.engine.llm.generate_async = MagicMock()
+        context = self._make_context()
+        stopped = asyncio.get_running_loop().create_future()
+        context.async_killed_or_stopped.side_effect = lambda: stopped
+
+        task = asyncio.create_task(
+            self._collect(handler.generate_locally(self._image_request(), context))
+        )
+        await asyncio.wait_for(preprocessing.wait(), timeout=10)
+        stopped.set_result(True)
+
+        # The stop alone ends the request.
+        done, _ = await asyncio.wait({task}, timeout=10)
+        assert task in done
+        assert task.result() == []
+        assert cancelled.is_set()
+        handler.engine.llm.generate_async.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

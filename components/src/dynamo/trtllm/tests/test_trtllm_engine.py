@@ -18,6 +18,7 @@ if not torch.cuda.is_available():
     )
 import tensorrt_llm.llmapi.llm as trtllm_llm_module
 
+from dynamo.llm.exceptions import EngineShutdown
 from dynamo.trtllm.engine import TensorRTLLMEngine, get_llm_engine
 
 pytestmark = [
@@ -189,6 +190,53 @@ class TestPreprocess:
         # Preprocessing finishes after the request was cancelled.
         finish.set()
         assert await asyncio.to_thread(released.wait, 10)
+
+    @pytest.mark.asyncio
+    async def test_cleanup_waits_for_running_preprocessing_and_releases_it(
+        self, engine
+    ):
+        llm = engine._llm
+        started, finish = threading.Event(), threading.Event()
+        preprocessed = mock.Mock()
+
+        def preprocess(*args):
+            started.set()
+            assert finish.wait(timeout=10)
+            return preprocessed
+
+        llm.preprocess.side_effect = preprocess
+        request = asyncio.create_task(engine.preprocess("inputs", None, None))
+        assert await asyncio.to_thread(started.wait, 10)
+        cleanup = asyncio.create_task(engine.cleanup())
+        await asyncio.sleep(0)
+
+        # Shutdown admits no more requests, and the LLM stays up while
+        # preprocessing runs.
+        with pytest.raises(EngineShutdown):
+            await engine.preprocess("late", None, None)
+        done, _ = await asyncio.wait({cleanup}, timeout=0.5)
+        assert not done
+        llm.shutdown.assert_not_called()
+
+        finish.set()
+        await cleanup
+        llm.shutdown.assert_called_once_with()
+        # The LLM can no longer take the preprocessed inputs, so they are released.
+        with pytest.raises(EngineShutdown):
+            await request
+        preprocessed.multimodal_params.release_handles.assert_called_once_with()
+        llm.preprocess.assert_called_once_with("inputs", None, None)
+
+    @pytest.mark.asyncio
+    async def test_has_two_slots_per_preprocessing_thread(self, engine):
+        with mock.patch("dynamo.trtllm.engine.PreprocessPool.start"):
+            await engine.start_preprocess_pool(3, [])
+        slots = engine.preprocess_slots
+
+        for _ in range(6):
+            assert not slots.locked()
+            await slots.acquire()
+        assert slots.locked()
 
     @pytest.mark.asyncio
     async def test_closes_a_pool_that_starts_after_startup_was_cancelled(self, engine):

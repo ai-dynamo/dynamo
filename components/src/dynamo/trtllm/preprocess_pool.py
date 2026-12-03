@@ -19,6 +19,8 @@ import multiprocessing.synchronize
 import os
 import pickle
 import signal
+import threading
+import time
 from collections.abc import Callable, Iterator
 from types import ModuleType, SimpleNamespace
 from typing import Any, Optional
@@ -29,6 +31,8 @@ logger = logging.getLogger(__name__)
 # the CPUs.
 TORCH_THREADS_PER_PROCESS = 4
 STARTUP_TIMEOUT_S = 600.0
+# How long terminated processes have to exit before they are killed.
+TERMINATE_TIMEOUT_S = 5.0
 
 # A processor returned by create_input_processor_with_hash.
 Processor = Callable[[Any, Any], Any]
@@ -113,26 +117,44 @@ def build_input_processor(spec: InputProcessorSpec) -> Processor:
     )
 
 
+# Set on a thread while it starts a pool process.
+_starting = threading.local()
+
+
+class _PoolPreparationData:
+    """Wraps multiprocessing.spawn.get_preparation_data to leave out the parent's
+    main module for the pool processes that the calling thread starts."""
+
+    def __init__(self, get_preparation_data: Callable[[str], dict[str, Any]]) -> None:
+        self._get_preparation_data = get_preparation_data
+
+    def __call__(self, name: str) -> dict[str, Any]:
+        data = self._get_preparation_data(name)
+        if getattr(_starting, "pool_process", False):
+            data.pop("init_main_from_name", None)
+            data.pop("init_main_from_path", None)
+        return data
+
+
 class _SpawnProcess(multiprocessing.context.SpawnProcess):
     """A spawned process that does not re-run the parent's main module, which
     may import TensorRT-LLM or start serving."""
 
     @staticmethod
     def _Popen(process_obj):
+        # Popen reads the preparation data while it starts the child. The wrapper
+        # is installed once and acts only on this thread, so processes that other
+        # threads start keep the main module.
         get_preparation_data = multiprocessing.spawn.get_preparation_data
-
-        def without_main_module(name):
-            data = get_preparation_data(name)
-            data.pop("init_main_from_name", None)
-            data.pop("init_main_from_path", None)
-            return data
-
-        # Popen reads the preparation data while it starts the child.
-        multiprocessing.spawn.get_preparation_data = without_main_module
+        if not isinstance(get_preparation_data, _PoolPreparationData):
+            multiprocessing.spawn.get_preparation_data = _PoolPreparationData(
+                get_preparation_data
+            )
+        _starting.pool_process = True
         try:
             return multiprocessing.context.SpawnProcess._Popen(process_obj)
         finally:
-            multiprocessing.spawn.get_preparation_data = get_preparation_data
+            _starting.pool_process = False
 
 
 class _SpawnContext(multiprocessing.context.SpawnContext):
@@ -155,20 +177,37 @@ def _ready(timeout_s: float) -> int:
     return os.getpid()
 
 
-def _process(inputs: Any, sampling_params: Any) -> tuple[Any, Optional[Exception]]:
+def _process(
+    inputs: Any, sampling_params: Any
+) -> tuple[Any, dict[str, Any], Optional[Exception]]:
+    # The processor may set sampling parameters, as Whisper's caps max_tokens. It
+    # runs on a copy, so the fields it sets are returned with the result.
+    fields = (
+        [field.name for field in dataclasses.fields(sampling_params)]
+        if dataclasses.is_dataclass(sampling_params)
+        else []
+    )
+    before = {name: getattr(sampling_params, name) for name in fields}
     # Processing errors are returned rather than raised, so the caller can tell
     # them apart from failures to pickle the request or its result.
     try:
-        return _state.processor(inputs, sampling_params), None
+        processed = _state.processor(inputs, sampling_params)
     except Exception as e:
-        return None, e
+        return None, {}, e
+    changed = {
+        name: value
+        for name in fields
+        if (value := getattr(sampling_params, name)) is not before[name]
+    }
+    return processed, changed, None
 
 
 class PreprocessPool:
     """Runs a hashing input processor in ``num_processes`` spawned processes.
 
-    Processing errors are raised to the caller. A request or result that cannot
-    be pickled is processed in this process by ``local`` instead.
+    Processing errors are raised to the caller, and sampling parameters that the
+    processor sets are copied to the caller's. A request or result that cannot be
+    pickled is processed in this process by ``local`` instead.
     """
 
     def __init__(
@@ -212,7 +251,7 @@ class PreprocessPool:
         try:
             pool.wait_until_ready()
         except BaseException:
-            pool.close()
+            pool.terminate()
             raise
         pool.route(llm_module, llm.input_processor, spec.encoder_cache_enabled)
         logger.info("Multimodal input processing runs in %d processes", num_processes)
@@ -271,7 +310,7 @@ class PreprocessPool:
     def __call__(self, inputs: Any, sampling_params: Any) -> Any:
         future = self._executor.submit(_process, inputs, sampling_params)
         try:
-            processed, error = future.result()
+            processed, changed, error = future.result()
         except (pickle.PicklingError, TypeError, AttributeError) as e:
             # The request or its result could not be pickled.
             log = logger.debug if self._fallback_logged else logger.warning
@@ -284,11 +323,31 @@ class PreprocessPool:
             return self._local(inputs, sampling_params)
         if error is not None:
             raise error
+        # The processor ran on a copy of the sampling parameters.
+        for name, value in changed.items():
+            setattr(sampling_params, name, value)
         return processed
 
     def close(self) -> None:
-        """Restore in-process input processing and stop the processes."""
+        """Restore in-process input processing and stop the processes once they
+        finish their work."""
         if self._restore is not None:
             self._restore()
             self._restore = None
         self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def terminate(self, timeout_s: float = TERMINATE_TIMEOUT_S) -> None:
+        """Restore in-process input processing and stop the processes without
+        waiting for their work, killing any still running after ``timeout_s``."""
+        # The executor exposes its processes only privately and drops them on
+        # shutdown.
+        processes = list((self._executor._processes or {}).values())
+        self.close()
+        for process in processes:
+            process.terminate()
+        deadline = time.monotonic() + timeout_s
+        for process in processes:
+            process.join(max(0.0, deadline - time.monotonic()))
+            if process.is_alive():
+                process.kill()
+                process.join(timeout_s)
