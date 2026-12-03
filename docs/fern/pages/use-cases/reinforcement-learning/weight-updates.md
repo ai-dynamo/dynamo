@@ -84,7 +84,7 @@ curl --fail-with-body "$WORKER_URL/engine/resume_generation" \
   -d '{}' | jq -e '.status == "ok"'
 ```
 
-The update resets the prefix cache before it reports success. vLLM refuses that reset while in-flight requests still hold KV blocks, which happens after a `keep` pause. The update then returns an error, leaves the worker paused, and does not record the target version, even though the new weights are loaded. Use `wait` or `abort` for updates, or abort the kept requests and retry.
+The update resets the prefix cache before it reports success. vLLM refuses that reset while in-flight requests still hold KV blocks, which happens after a `keep` pause. The update then returns an error, leaves the worker paused, and does not record the target version, even though the new weights are loaded. Pause with `wait` or `abort` before an update. To recover from this error, pause again with `abort`, which drops the kept requests, and retry the update. Do not resume or pause with `wait` first: the kept requests would then generate with the new weights on KV computed under the old ones.
 
 Repeat the operation under one framework-owned barrier for the complete target set. The version is caller-supplied metadata, not a tensor digest; pair it with update success, cache handling, and post-update generation.
 

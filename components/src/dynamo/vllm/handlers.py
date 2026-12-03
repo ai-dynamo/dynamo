@@ -196,8 +196,8 @@ def _stale_prefix_cache_error(source: str) -> dict:
         "message": (
             f"Weights were updated ({source}), but the prefix cache was not "
             "reset because in-flight requests still hold KV blocks. The "
-            "weight version was not recorded. Abort or drain those requests, "
-            "then retry the update."
+            "weight version was not recorded. Pause again with mode 'abort' "
+            "to drop those requests, then retry the update."
         ),
     }
 
@@ -1936,8 +1936,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         "status": "error",
                         "message": (
                             "Prefix cache was not reset: in-flight requests "
-                            "still hold KV blocks. Abort or drain them, then "
-                            "flush again."
+                            "still hold KV blocks. Pause again with mode "
+                            "'abort', then flush again."
                         ),
                     }
                 logger.debug("[RL] Prefix cache flushed")
