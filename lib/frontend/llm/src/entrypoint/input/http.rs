@@ -430,10 +430,7 @@ fn update_http_endpoints(service: Arc<HttpService>, model_type: ModelUpdate) -> 
     match model_type {
         ModelUpdate::Added(card) => {
             // Handle all supported endpoint types, not just the first one
-            for endpoint_type in card
-                .model_type
-                .as_endpoint_types_with_anthropic(service.anthropic_api_enabled())
-            {
+            for endpoint_type in card.model_type.as_endpoint_types() {
                 service.enable_model_endpoint(endpoint_type, true)?;
             }
         }
@@ -447,9 +444,7 @@ fn update_http_endpoints(service: Arc<HttpService>, model_type: ModelUpdate) -> 
                 .into_iter()
                 .filter(|unit| !manager.has_models_of_type(*unit))
                 .fold(ModelType::empty(), |vacated, unit| vacated | unit);
-            for endpoint_type in
-                vacated.as_endpoint_types_with_anthropic(service.anthropic_api_enabled())
-            {
+            for endpoint_type in vacated.as_endpoint_types() {
                 service.enable_model_endpoint(endpoint_type, false)?;
             }
         }
@@ -635,6 +630,7 @@ mod tests {
         update_http_endpoints(service.clone(), ModelUpdate::Added(adapter_card.clone())).unwrap();
         assert!(service.model_endpoint_enabled(EndpointType::Chat));
         assert!(service.model_endpoint_enabled(EndpointType::Responses));
+        assert!(service.model_endpoint_enabled(EndpointType::AnthropicMessages));
 
         // The watcher drops the model from the manager before it emits the removal,
         // so the frontend observes the post-removal catalog.
@@ -648,6 +644,10 @@ mod tests {
             service.model_endpoint_enabled(EndpointType::Responses),
             "unloading one adapter must leave /v1/responses serving the base model"
         );
+        assert!(
+            service.model_endpoint_enabled(EndpointType::AnthropicMessages),
+            "unloading one adapter must leave /v1/messages serving the base model"
+        );
 
         manager.remove_model("base-model");
         update_http_endpoints(service.clone(), ModelUpdate::Removed(base_card)).unwrap();
@@ -658,6 +658,10 @@ mod tests {
         assert!(
             !service.model_endpoint_enabled(EndpointType::Responses),
             "removing the last chat model must disable /v1/responses"
+        );
+        assert!(
+            !service.model_endpoint_enabled(EndpointType::AnthropicMessages),
+            "removing the last chat model must disable /v1/messages"
         );
     }
 }

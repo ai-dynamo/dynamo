@@ -63,7 +63,7 @@ You need a running Dynamo endpoint. To start a local one, follow [Run an agent o
   </Tab>
   <Tab title="Claude Code">
 
-    Claude Code uses the Anthropic-compatible Messages API. The local launcher above starts `dynamo.frontend` with `--enable-anthropic-api`; for other deployments, pass that flag when starting the frontend. Then set:
+    Claude Code uses the Anthropic-compatible Messages API, which the frontend serves by default. Set:
 
     ```bash
     export ANTHROPIC_BASE_URL=http://localhost:8000

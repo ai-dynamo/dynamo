@@ -1471,3 +1471,43 @@ fn proto_upgrade_keeps_structured_output_readable_by_older_servers() {
         Some(vllm_proto_legacy::decoding_parameters::StructuredOutput::Json(_))
     ));
 }
+
+#[test]
+fn the_prompt_codec_writes_the_message_prost_writes() {
+    use dynamo_backend_common::transport::v14::encode_prompt_request;
+    use pb::generate_request::Prompt;
+    use prost_v14::Message;
+
+    // `temperature` (field 5) follows the prompt (field 4), so prost writes the prompt before
+    // it. The codec writes every other field, then the prompt, each as prost writes it.
+    let token_ids = pb::GenerateRequest {
+        request_id: "request-1".to_string(),
+        prompt: Some(Prompt::TokenIds(pb::TokenIds {
+            ids: vec![1, 300, 70_000],
+        })),
+        temperature: Some(0.7),
+        ..Default::default()
+    };
+    let rest = pb::GenerateRequest {
+        prompt: None,
+        ..token_ids.clone()
+    };
+    let prompt = pb::GenerateRequest {
+        prompt: token_ids.prompt.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(token_ids.clone()),
+        [rest.encode_to_vec(), prompt.encode_to_vec()].concat()
+    );
+
+    // A text prompt is left to prost.
+    let text = pb::GenerateRequest {
+        prompt: Some(Prompt::Text("hello".to_string())),
+        ..token_ids
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(text.clone()),
+        text.encode_to_vec()
+    );
+}

@@ -915,19 +915,6 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 
 ### Other experimental options
 
-<ParamField path="--enable-anthropic-api" type="boolean" default="false">
-  Enable `/v1/messages` (the Anthropic Messages API).
-
-  With a V2 unified parser that provides per-call completion evidence, streaming responses release
-  completed tool blocks in call order once the identity is available and the arguments form a valid
-  JSON object. This lets clients receive a completed call while later calls are still generating.
-  V1 parsers, including those selected with `DYN_PARSER_VERSION=1`, retain the finish-reason or
-  end-of-stream fallback. Calls whose argument string remains empty wait until end of stream,
-  even if the parser reports completion.
-
-  Environment variable: `DYN_ENABLE_ANTHROPIC_API`
-</ParamField>
-
 The `dynamo` chat processor runs Rust parsing in the frontend; workers publish parser choices through `--dyn-tool-call-parser` and `--dyn-reasoning-parser`. See [Parser Generation Routing](../../use-cases/tool-calling-and-reasoning/troubleshooting-tool-calls.md#parser-generation-routing) for `DYN_PARSER_VERSION`, aliases, fallback, and migration settings.
 
 <ParamField path="--dyn-chat-processor" type="string" default="dynamo">
@@ -1109,12 +1096,21 @@ accepted fields, limits, errors, and rolling upgrades, and
 [Create a Variation with Image Edits](../../use-cases/diffusion/workflows/text-to-image.md#create-a-variation-with-image-edits)
 for a reference-image-plus-prompt example.
 
-### Anthropic (Experimental)
+### Anthropic
+
+The Anthropic Messages API is available by default for chat models.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/v1/messages` | Anthropic Messages API (requires `--enable-anthropic-api`) |
+| `POST` | `/v1/messages` | Anthropic Messages API |
 | `POST` | `/v1/messages/count_tokens` | Token counting for the Anthropic API |
+
+With a V2 unified parser that provides per-call completion evidence, streaming responses release
+completed tool blocks in call order once the identity is available and the arguments form a valid
+JSON object. This lets clients receive a completed call while later calls are still generating.
+V1 parsers, including those selected with `DYN_PARSER_VERSION=1`, retain the finish-reason or
+end-of-stream fallback. Calls whose argument string remains empty wait until end of stream,
+even if the parser reports completion.
 
 Responses from the Messages handlers, including request parsing and validation errors, return
 the assigned request ID in the `request-id` response header. HTTP errors from these handlers
@@ -1330,6 +1326,13 @@ All endpoint paths can be overridden via environment variables:
   and `DYN_ADMISSION_CONTROL` are accepted only so older launch commands continue to start.
 
   Environment variable: `DYN_ADMISSION_CONTROL`
+</ParamField>
+
+<ParamField path="--enable-anthropic-api" type="boolean" default="null" deprecated={true}>
+  **Deprecated and ignored.** The Anthropic Messages API is on by default for chat models.
+  Both flag forms and the environment variable have no effect and will be removed in v1.9.
+
+  Environment variable: `DYN_ENABLE_ANTHROPIC_API`
 </ParamField>
 
 ## Related pages

@@ -2173,6 +2173,8 @@ dependencies = [
  "opentelemetry",
  "parking_lot",
  "prometheus",
+ "prost 0.13.5",
+ "prost 0.14.4",
  "prost-types 0.13.5",
  "prost-types 0.14.4",
  "rmp-serde",

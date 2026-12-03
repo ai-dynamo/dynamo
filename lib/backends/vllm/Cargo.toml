@@ -49,10 +49,10 @@ tonic-health-v14 = { workspace = true }
 vllm-proto = { workspace = true }
 
 [dev-dependencies]
+prost-v14 = { workspace = true }
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-router-protocol = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 # Verify that the schema upgrade preserves requests sent to older servers.
-prost-v14 = { package = "prost", version = "0.14.3" }
 vllm-proto-legacy = { package = "vllm-proto", version = "=0.6.0" }
