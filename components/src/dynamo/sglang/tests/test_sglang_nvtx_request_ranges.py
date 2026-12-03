@@ -208,6 +208,7 @@ async def test_prefill_handler_ranges_end_on_early_close(nvtx_log, monkeypatch):
     handler.config = SimpleNamespace(server_args=SimpleNamespace())
     handler.bootstrap_host = "127.0.0.1"
     handler.bootstrap_port = 8998
+    handler.use_sglang_tokenizer = False
     handler._generate_bootstrap_room = lambda: 42
     _stub_common(handler)
 
