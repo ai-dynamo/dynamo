@@ -88,7 +88,7 @@ class SglangUtils:
         engine: Any | None = None,
     ) -> dict:
         """Build sampling parameters for SGLang engine (generic functionality)"""
-        sampling_params = {}
+        sampling_params: dict[str, Any] = {}
 
         # Extract sampling options from request
         sampling_options = request.request.sampling_options
@@ -102,6 +102,13 @@ class SglangUtils:
             sampling_params["top_k"] = sampling_options.top_k
         if sampling_options.n is not None:
             sampling_params["n"] = sampling_options.n
+        # SGLang validates token ids against the vocab.
+        if sampling_options.logit_bias:
+            # SGLang declares SamplingParams.logit_bias as Dict[str, float].
+            sampling_params["logit_bias"] = {
+                str(token_id): bias
+                for token_id, bias in sampling_options.logit_bias.items()
+            }
         if stop_conditions.max_tokens:
             sampling_params["max_new_tokens"] = stop_conditions.max_tokens
         if stop_conditions.min_tokens:
@@ -229,8 +236,10 @@ class StreamProcessor:
         With stream_output=True (enforced by Dynamo), SGLang sends disjoint segments
         containing only new tokens since the last output. We pass these through directly.
         """
+        received_output = False
         try:
             async for res in stream_source:
+                received_output = True
                 try:
                     # With stream_output=True, output_ids contains only new tokens (disjoint)
                     output_ids = res.get("output_ids", [])
@@ -288,6 +297,10 @@ class StreamProcessor:
                     break
 
         except Exception as e:
+            # SGLang validates the request on the first read of the stream and
+            # raises ValueError for a bad one, before producing any output.
+            if isinstance(e, ValueError) and not received_output:
+                raise InvalidArgument(str(e)) from e
             logger.error(f"Error in stream processing: {e}")
             error_output = {
                 "token_ids": [],
@@ -627,6 +640,8 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             external_trace_header=trace_header,
             rid=context.trace_id if context else None,
         )
+        del input_ids, request_data
+        request.request.token_ids = []
 
         rng_first = _nvtx.start_range("mm:dec:first_token", color="purple")
         first_token = True
@@ -1148,6 +1163,8 @@ class MultimodalPrefillWorkerHandler(
                         raise RuntimeError(
                             "SGLang prefill stream ended before producing a result"
                         ) from e
+                    except ValueError as e:
+                        raise InvalidArgument(str(e)) from e
                     finally:
                         first_result_task = None
                     first_result_ready = True
@@ -1182,6 +1199,8 @@ class MultimodalPrefillWorkerHandler(
                         raise RuntimeError(
                             "SGLang prefill stream ended before producing a result"
                         ) from e
+                    except ValueError as e:
+                        raise InvalidArgument(str(e)) from e
                     finally:
                         first_result_task = None
                 process_result(first_result)

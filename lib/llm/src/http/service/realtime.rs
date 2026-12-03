@@ -73,15 +73,16 @@ const REQUEST_CHANNEL_CAPACITY: usize = 64;
 /// half-broken peer from parking the connection indefinitely.
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-use super::{RouteDoc, error::SanitizedError, service_v2};
-use crate::discovery::ModelManagerError;
-use crate::migration::realtime::{RealtimeRecovery, UnexpectedEnd};
-use crate::types::RealtimeBidirectionalEngine;
+use super::{RouteDoc, service_v2};
+use dynamo_discovery::ModelManagerError;
+use dynamo_error::http::SanitizedError;
+use dynamo_frontend_protocols::types::RealtimeBidirectionalEngine;
 use dynamo_protocols::types::realtime::{
     DynamoRealtimeClientEvent, EventType, RealtimeAPIError, RealtimeClientEvent,
     RealtimeClientEventSessionUpdate, RealtimeServerEvent, RealtimeServerEventError,
     RealtimeServerEventSessionCreated, Session,
 };
+use dynamo_router_host::migration::realtime::{RealtimeRecovery, UnexpectedEnd};
 use uuid::Uuid;
 
 pub fn realtime_router(

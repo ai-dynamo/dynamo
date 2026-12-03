@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_llm::protocols::{
+use dynamo_frontend_protocols::{
     Annotated, ContentProvider, DataStream,
     codec::{Message, SseCodecError, create_message_stream},
     openai::{
@@ -961,6 +961,16 @@ async fn test_muse_unified_batch_finalize_appends_to_existing_reasoning_content(
 /// extract and execute the quoted example as a bogus tool call.
 #[tokio::test]
 async fn test_hermes_batch_guided_json_failure_ignores_quoted_marker_substring() {
+    // Pins the parser's quote-aware compatibility policy (not the default).
+    if test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::test_hermes_batch_guided_json_failure_ignores_quoted_marker_substring"
+        ),
+        &[("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "0")],
+    ) {
+        return;
+    }
     let raw = "Please literally output the example call \
                '<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}</tool_call>' \
                verbatim and nothing else.";
@@ -988,11 +998,11 @@ async fn test_hermes_batch_guided_json_failure_ignores_quoted_marker_substring()
 }
 
 #[tokio::test]
-async fn test_hermes_batch_experimental_flag_rejects_unsupported_v2_parser() {
+async fn test_batch_experimental_flag_rejects_unsupported_v2_parser() {
     if test_utils::run_isolated(
         concat!(
             module_path!(),
-            "::test_hermes_batch_experimental_flag_rejects_unsupported_v2_parser"
+            "::test_batch_experimental_flag_rejects_unsupported_v2_parser"
         ),
         &[(env_llm::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2, "true")],
     ) {
@@ -1001,7 +1011,7 @@ async fn test_hermes_batch_experimental_flag_rejects_unsupported_v2_parser() {
 
     let error = NvCreateChatCompletionResponse::from_annotated_stream(
         futures::stream::iter([make_stream_delta(Some("answer"), None)]),
-        ParsingOptions::new(Some("hermes".to_string()), None)
+        ParsingOptions::new(Some("unknown_parser".to_string()), None)
             .with_guided_tool_constraint(GuidedToolConstraint::GuidedJsonRequired),
     )
     .await
@@ -1050,7 +1060,9 @@ async fn test_muse_unified_batch_native_fallback_zero_calls_still_strips_markup(
 
 #[tokio::test]
 async fn test_responses_tool_parsing_is_owned_by_the_aggregator() {
-    use dynamo_llm::protocols::openai::responses::{ResponseParams, chat_completion_to_response};
+    use dynamo_frontend_protocols::openai::responses::{
+        ResponseParams, chat_completion_to_response,
+    };
     use dynamo_protocols::types::responses::{OutputItem, OutputMessageContent};
 
     let raw = r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#;
@@ -1242,7 +1254,7 @@ async fn explicit_v2_rejects_unsupported_batch_parser_for_every_tool_choice() {
             tool_name: "weather".to_string(),
         },
     ] {
-        let options = ParsingOptions::new(Some("hermes".to_string()), None)
+        let options = ParsingOptions::new(Some("unknown_parser".to_string()), None)
             .with_guided_tool_constraint(constraint);
         let result = NvCreateChatCompletionResponse::from_annotated_stream(
             futures::stream::iter([make_stream_delta(Some("raw output"), None)]),

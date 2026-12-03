@@ -8,31 +8,41 @@
 import asyncio
 import json
 import logging
-import math
 import os
 import time
 from collections.abc import AsyncGenerator
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import wait as _futures_wait
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 from sglang.srt.parser.conversation import chat_template_exists
-from sglang.srt.utils.hf_transformers_utils import get_tokenizer
+
+try:
+    import fastokens
+except ImportError:  # Optional: only `--tokenizer fastokens` needs it.
+    fastokens = None
 
 from dynamo._internal import ModelDeploymentCard
 from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
 from dynamo.common.utils.input_params import resolve_thinking_token_budget
 from dynamo.frontend.frontend_args import FrontendConfig
 from dynamo.llm import ModelCardInstanceId, PythonAsyncEngine, RoutedEngine
-from dynamo.llm.exceptions import InvalidArgument, Unknown, WorkerUnavailable
+from dynamo.llm.exceptions import (
+    InvalidArgument,
+    RoutedEngineError,
+    Unknown,
+    WorkerUnavailable,
+)
 
+from .perf_instrumentation import enter_generator, exit_generator
 from .responses_history import responses_tools_request
 from .sglang_prepost import (
     ReasoningParser,
     SglangStreamingPostProcessor,
     ToolCallParserType,
     _client_wants_separate_reasoning,
+    _effective_reasoning_parser_name,
     _get_history_tool_calls_count,
     _guided_output_requires_reasoning,
     convert_tools,
@@ -41,6 +51,7 @@ from .sglang_prepost import (
     preprocess_chat_request,
     resolve_skip_special_tokens,
 )
+from .sglang_prompt_renderer import PromptRenderer, build_prompt_renderer
 from .structural_tag_policy import runtime_structural_tag_options
 from .thinking import runtime_default_thinking_mode
 from .usage import response_usage, update_usage_metadata
@@ -52,11 +63,21 @@ from .utils import (
     handle_engine_error,
     make_internal_error,
     nvext_extra_field_requested,
-    random_uuid,
     read_jinja_chat_template,
+    request_id_from_context,
     resolve_chat_template,
     worker_warmup,
 )
+
+try:
+    from sglang.srt.hf_transformers import get_tokenizer
+except ModuleNotFoundError as exc:
+    if exc.name != "sglang.srt.hf_transformers":
+        raise
+    # SGLang 0.5.11 to 0.5.23 (current CUDA and XPU pins).
+    # Remove once both pins are newer.
+    from sglang.srt.utils.hf_transformers import get_tokenizer
+
 
 logger = logging.getLogger(__name__)
 
@@ -110,64 +131,6 @@ def _normalize_eos_token_ids(value: Any) -> list[int]:
                     seen.add(token_id)
         return token_ids
     return []
-
-
-_I32_MIN = -(2**31)
-_I32_MAX = 2**31 - 1
-_U32_MAX = 2**32 - 1
-
-
-def _is_i32(value: Any) -> bool:
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and _I32_MIN <= value <= _I32_MAX
-    )
-
-
-def _is_u32(value: Any) -> bool:
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 0 <= value <= _U32_MAX
-    )
-
-
-def _finite_float(value: Any) -> float | None:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return None
-    try:
-        result = float(value)
-    except OverflowError:
-        return None
-    return result if math.isfinite(result) else None
-
-
-def _routing_from_agent_hints(nvext: dict[str, Any]) -> dict[str, Any] | None:
-    agent_hints = nvext.get("agent_hints")
-    if not isinstance(agent_hints, dict):
-        return None
-
-    routing: dict[str, Any] = {}
-    priority = agent_hints.get("priority")
-    if _is_i32(priority):
-        priority_value = cast(int, priority)
-        routing["priority"] = priority_value
-        routing["priority_jump"] = float(max(priority_value, 0))
-    else:
-        latency_sensitivity = _finite_float(agent_hints.get("latency_sensitivity"))
-        if latency_sensitivity is not None:
-            routing["priority_jump"] = latency_sensitivity
-
-    strict_priority = agent_hints.get("strict_priority")
-    if _is_u32(strict_priority):
-        routing["strict_priority"] = strict_priority
-
-    expected_output_tokens = agent_hints.get("osl")
-    if _is_u32(expected_output_tokens):
-        routing["expected_output_tokens"] = expected_output_tokens
-
-    return routing or None
 
 
 def _request_stop_strings(request: dict[str, Any]) -> set[str]:
@@ -233,13 +196,70 @@ def _model_eos_token_ids(tokenizer: Any, source_path: str) -> list[int]:
     return token_ids
 
 
-def _load_tokenizer(source_path: str, trust_remote_code: bool):
+def _sglang_tokenizer_backend(frontend_backend: str) -> str:
+    """Map the frontend `--tokenizer` value to SGLang's `tokenizer_backend`."""
+    if frontend_backend == "fastokens":
+        return "fastokens"
+    if frontend_backend != "default":
+        logger.warning(
+            "--tokenizer %s has no SGLang chat processor equivalent; using HuggingFace",
+            frontend_backend,
+        )
+    return "huggingface"
+
+
+def _load_tokenizer(
+    source_path: str, trust_remote_code: bool, tokenizer_backend: str = "huggingface"
+):
     """Load the SGLang tokenizer, falling back to an on-disk chat template
     (e.g. chat_template.json) when the tokenizer defines none."""
-    tokenizer = get_tokenizer(source_path, trust_remote_code=trust_remote_code)
+    if tokenizer_backend == "huggingface":
+        tokenizer = get_tokenizer(source_path, trust_remote_code=trust_remote_code)
+    else:
+        if tokenizer_backend == "fastokens" and fastokens is not None:
+            # Idempotent. SGLang patches only once per process, so re-patch here
+            # in case an earlier model's fallback unpatched transformers.
+            fastokens.patch_transformers()
+        tokenizer = get_tokenizer(
+            source_path,
+            trust_remote_code=trust_remote_code,
+            tokenizer_backend=tokenizer_backend,
+        )
     if getattr(tokenizer, "chat_template", None) is None:
         tokenizer.chat_template = resolve_chat_template(source_path, backend="sglang")
     return tokenizer
+
+
+def _load_tokenizer_with_fallback(
+    source_path: str,
+    trust_remote_code: bool,
+    tokenizer_backend: str,
+    tokenizer_fallback: bool,
+) -> tuple[Any, str]:
+    """Load the tokenizer; return it with the backend actually in use.
+
+    Follows the Rust frontend's `--tokenizer-fallback` contract: when fastokens
+    is missing or cannot load the model's tokenizer, log a warning and use
+    HuggingFace, or raise when fallback is disabled.
+    """
+    try:
+        return (
+            _load_tokenizer(source_path, trust_remote_code, tokenizer_backend),
+            tokenizer_backend,
+        )
+    except (ImportError, RuntimeError) as exc:
+        if tokenizer_backend == "huggingface" or not tokenizer_fallback:
+            raise
+        logger.warning(
+            "Failed to load the %s tokenizer backend, falling back to HuggingFace: %s",
+            tokenizer_backend,
+            exc,
+        )
+    if fastokens is not None:
+        # The failed load left transformers patched process-wide, which would
+        # also break the HuggingFace load.
+        fastokens.unpatch_transformers()
+    return _load_tokenizer(source_path, trust_remote_code), "huggingface"
 
 
 def _runtime_config_parser_name(
@@ -321,6 +341,7 @@ _w_default_thinking_mode: str | None = None
 _w_structural_tag_mode: str = "off"
 _w_structural_tag_scope: str = "auto"
 _w_structural_tag_schema: str = "auto"
+_w_prompt_renderer: PromptRenderer | None = None
 
 
 def _load_chat_template(chat_template: str | None) -> str | None:
@@ -356,10 +377,8 @@ class SglangPreprocessWorkerResult:
     request: dict[str, Any]
     force_reasoning: bool = False
     named_zero_arg_tool: str | None = None
-    # ``effective_reasoning_parser_name`` is None when the request opted out
-    # via ``separate_reasoning=False``; the main process must skip creating
-    # a reasoning parser in that case so the pool path matches the inline
-    # path byte-for-byte.
+    # Keep the same boundary parser in the pool and inline paths, including
+    # tool requests that display reasoning as content.
     effective_reasoning_parser_name: str | None = None
 
 
@@ -375,13 +394,18 @@ def _init_worker(
     structural_tag_mode: str = "off",
     structural_tag_scope: str = "auto",
     structural_tag_schema: str = "auto",
+    isolate_tool_call_markers: bool = False,
+    tokenizer_backend: str = "huggingface",
+    tokenizer_fallback: bool = True,
 ) -> None:
     """Initialize a worker process with its own tokenizer."""
     global _w_tokenizer, _w_tool_call_parser_name, _w_reasoning_parser_name
     global _w_exclude_tools_when_tool_choice_none, _w_template_force_reasoning
     global _w_default_thinking_mode, _w_structural_tag_mode
-    global _w_structural_tag_scope, _w_structural_tag_schema
-    _w_tokenizer = _load_tokenizer(model_path, trust_remote_code)
+    global _w_structural_tag_scope, _w_structural_tag_schema, _w_prompt_renderer
+    _w_tokenizer, _ = _load_tokenizer_with_fallback(
+        model_path, trust_remote_code, tokenizer_backend, tokenizer_fallback
+    )
     if chat_template is not None:
         _w_tokenizer.chat_template = chat_template
     _w_tool_call_parser_name = tool_call_parser_name
@@ -392,6 +416,14 @@ def _init_worker(
     _w_structural_tag_mode = structural_tag_mode
     _w_structural_tag_scope = structural_tag_scope
     _w_structural_tag_schema = structural_tag_schema
+    _w_prompt_renderer = build_prompt_renderer(
+        _w_tokenizer,
+        model_path=model_path,
+        chat_template=chat_template,
+        tool_call_parser_name=tool_call_parser_name,
+        reasoning_parser_name=reasoning_parser_name,
+        isolate_tool_call_markers=isolate_tool_call_markers,
+    )
 
 
 def _preprocess_worker(
@@ -411,6 +443,7 @@ def _preprocess_worker(
         structural_tag_mode=_w_structural_tag_mode,
         structural_tag_scope=_w_structural_tag_scope,
         structural_tag_schema=_w_structural_tag_schema,
+        prompt_renderer=_w_prompt_renderer,
     )
 
     n = request.get("n", 1)
@@ -429,10 +462,12 @@ def _preprocess_worker(
             request, pre.force_reasoning, _w_reasoning_parser_name, pre.guided_decoding
         ),
         force_reasoning=pre.force_reasoning,
+        rendered_image_urls=pre.rendered_image_urls,
+        positional_tool_history=pre.positional_tool_history,
     )
 
-    effective_reasoning_parser_name = (
-        _w_reasoning_parser_name if _client_wants_separate_reasoning(request) else None
+    effective_reasoning_parser_name = _effective_reasoning_parser_name(
+        request, _w_reasoning_parser_name, pre.force_reasoning
     )
 
     return SglangPreprocessWorkerResult(
@@ -455,8 +490,15 @@ def _build_dynamo_preproc(
     reasoning_parser: ReasoningParser | None = None,
     require_reasoning: bool = False,
     force_reasoning: bool = False,
+    *,
+    positional_tool_history: list[dict[str, Any]] | None = None,
+    rendered_image_urls: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build the Dynamo preprocessed request dict from request fields."""
+    """Build the Dynamo preprocessed request dict from request fields.
+
+    RoutedEngine.generate fills what is left out here from the client's
+    request: routing hints, the cache salt and nvext passthrough arguments.
+    """
     thinking_token_budget = resolve_thinking_token_budget(request)
     require_reasoning = require_reasoning or (
         thinking_token_budget is not None and force_reasoning
@@ -474,32 +516,12 @@ def _build_dynamo_preproc(
     elif stop is None:
         stop = []
 
-    nvext = request.get("nvext") or {}
-    routing = request.get("routing")
-    nvext_routing = (
-        _routing_from_agent_hints(nvext) if isinstance(nvext, dict) else None
+    # PreprocessedRequest.logit_bias is HashMap<u32, f32>, so JSON's str keys must
+    # become int; the HTTP layer has already validated the keys and values.
+    logit_bias = request.get("logit_bias")
+    logit_bias = (
+        {int(k): float(v) for k, v in logit_bias.items()} if logit_bias else None
     )
-    if isinstance(nvext, dict):
-        # Preserve explicit targets for the router to resolve in the current phase.
-        # Rank zero is a valid target; only absent/null values are omitted.
-        worker_routing = {
-            key: nvext[key]
-            for key in (
-                "backend_instance_id",
-                "decode_worker_id",
-                "prefill_worker_id",
-                "dp_rank",
-                "prefill_dp_rank",
-            )
-            if nvext.get(key) is not None
-        }
-        if worker_routing:
-            nvext_routing = {**(nvext_routing or {}), **worker_routing}
-    if isinstance(routing, dict):
-        if nvext_routing:
-            routing = {**nvext_routing, **routing}
-    else:
-        routing = nvext_routing
 
     preproc = {
         "model": model_name,
@@ -524,6 +546,7 @@ def _build_dynamo_preproc(
             "top_k": request.get("top_k", 0) or -1,
             "min_p": request.get("min_p", 0.0),
             "seed": request.get("seed"),
+            "logit_bias": logit_bias,
             "guided_decoding": guided_decoding,
         },
         "output_options": {
@@ -544,23 +567,23 @@ def _build_dynamo_preproc(
         },
         "eos_token_ids": _normalize_eos_token_ids(eos_token_ids),
         "annotations": [],
-        "routing": routing,
     }
 
     try:
         # Forward multimodal URLs so the backend handler can load the media.
-        mm_data, mm_uuids = extract_mm_urls(request.get("messages", []))
+        media_messages = (
+            positional_tool_history
+            if positional_tool_history is not None
+            else request.get("messages", [])
+        )
+        mm_data, mm_uuids = extract_mm_urls(media_messages)
         reject_unsupported_multimodal_uuids(mm_uuids)
     except ValueError as exc:
         raise PreprocessError(str(exc)) from exc
     if mm_data:
+        if rendered_image_urls is not None:
+            mm_data["image_url"] = [{"Url": url} for url in rendered_image_urls]
         preproc["multi_modal_data"] = mm_data
-
-    nvext_passthrough = {
-        key: nvext[key] for key in ("metadata_upload", "extra_fields") if key in nvext
-    }
-    if nvext_passthrough:
-        preproc["extra_args"] = {"nvext": nvext_passthrough}
 
     return preproc
 
@@ -581,6 +604,7 @@ class SglangProcessor:
         structural_tag_mode: str = "off",
         structural_tag_scope: str = "auto",
         structural_tag_schema: str = "auto",
+        prompt_renderer: PromptRenderer | None = None,
     ):
         self.tokenizer = tokenizer
         # Detect force_reasoning once from the chat template, matching
@@ -608,6 +632,7 @@ class SglangProcessor:
         self.structural_tag_mode = structural_tag_mode
         self.structural_tag_scope = structural_tag_scope
         self.structural_tag_schema = structural_tag_schema
+        self.prompt_renderer = prompt_renderer
         self.preprocess_pool = preprocess_pool
         if preprocess_pool is not None:
             self._worker_semaphore: asyncio.Semaphore | None = asyncio.Semaphore(
@@ -634,11 +659,6 @@ class SglangProcessor:
                 ),
             )
         if self.debug_perf:
-            from .perf_instrumentation import (  # type: ignore[import-not-found, import-untyped]
-                enter_generator,
-                exit_generator,
-            )
-
             active = enter_generator()
             t_start = time.monotonic()
             logger.info("[perf] sglang generator enter: active_requests=%d", active)
@@ -680,10 +700,13 @@ class SglangProcessor:
             history_tool_calls_count=_get_history_tool_calls_count(
                 request.get("messages", [])
             ),
-            sglang_tools=convert_tools(request.get("tools")),
+            sglang_tools=convert_tools(
+                request.get("chat_template_tools") or request.get("tools")
+            ),
             tool_call_parser_name=self.tool_call_parser_name,
             named_zero_arg_tool=named_zero_arg_tool,
             guided_json_is_content=_guided_json_is_content(dynamo_preproc),
+            separate_reasoning=_client_wants_separate_reasoning(request),
             eos_token_ids=self.eos_token_ids,
             prompt_token_ids=prompt_token_ids,
             stop_strings=_request_stop_strings(request),
@@ -695,7 +718,7 @@ class SglangProcessor:
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Single-process path: preprocess, dispatch, stream post-process."""
-        request_id = random_uuid()
+        request_id = request_id_from_context(context)
 
         try:
             if self.debug_perf:
@@ -712,6 +735,7 @@ class SglangProcessor:
                 structural_tag_mode=self.structural_tag_mode,
                 structural_tag_scope=self.structural_tag_scope,
                 structural_tag_schema=self.structural_tag_schema,
+                prompt_renderer=self.prompt_renderer,
             )
 
             if self.debug_perf:
@@ -744,6 +768,8 @@ class SglangProcessor:
                     pre.guided_decoding,
                 ),
                 force_reasoning=pre.force_reasoning,
+                rendered_image_urls=pre.rendered_image_urls,
+                positional_tool_history=pre.positional_tool_history,
             )
         except PreprocessError as exc:
             raise InvalidArgument(str(exc)) from exc
@@ -771,7 +797,7 @@ class SglangProcessor:
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Pool path: preprocess in worker, stream in main process."""
-        request_id = random_uuid()
+        request_id = request_id_from_context(context)
 
         # --- Phase 1: Preprocess (semaphore held) ---
         assert self._worker_semaphore is not None
@@ -935,7 +961,7 @@ class SglangProcessor:
                 envelope: dict[str, Any] = {"_dynamo_annotated": True}
                 if choice:
                     dynamo_out: dict[str, Any] = {
-                        "id": request_id,
+                        "id": f"chatcmpl-{request_id}",
                         "choices": [choice],
                         "created": created_ts,
                         "model": request["model"],
@@ -1155,7 +1181,7 @@ class SglangProcessor:
             else:
                 if pending_terminal is not None:
                     yield finalize_terminal(pending_terminal)
-        except (InvalidArgument, Unknown, WorkerUnavailable):
+        except (InvalidArgument, RoutedEngineError, Unknown, WorkerUnavailable):
             raise
         except Exception as e:
             logger.exception("Error generating response for request %s", request_id)
@@ -1190,6 +1216,8 @@ class SglangEngineFactory:
         self.chat_template = chat_template
 
         self.trust_remote_code = config.trust_remote_code
+        self.tokenizer_backend = _sglang_tokenizer_backend(config.tokenizer_backend)
+        self.tokenizer_fallback = config.tokenizer_fallback
         self.stream_interval = 20
         raw_stream_interval = os.getenv("DYN_SGLANG_STREAM_INTERVAL")
         if raw_stream_interval:
@@ -1224,7 +1252,13 @@ class SglangEngineFactory:
             )
 
         logger.info("Loading SGLang tokenizer from %s", local_dir)
-        tokenizer = _load_tokenizer(local_dir, self.trust_remote_code)
+        tokenizer, tokenizer_backend = _load_tokenizer_with_fallback(
+            local_dir,
+            self.trust_remote_code,
+            self.tokenizer_backend,
+            self.tokenizer_fallback,
+        )
+        logger.info("SGLang tokenizer backend: %s", tokenizer_backend)
         chat_template = _load_chat_template(self.chat_template)
         if chat_template is not None:
             logger.info("Using custom chat template override")
@@ -1261,6 +1295,14 @@ class SglangEngineFactory:
         if default_thinking_mode:
             logger.info("SGLang default thinking mode: %s", default_thinking_mode)
 
+        prompt_renderer = build_prompt_renderer(
+            tokenizer,
+            model_path=local_dir,
+            chat_template=chat_template,
+            tool_call_parser_name=tool_call_parser_name,
+            reasoning_parser_name=reasoning_parser_name,
+            isolate_tool_call_markers=self.config.isolate_tool_call_markers,
+        )
         preprocess_pool = None
         preprocess_workers = self.config.preprocess_workers
         assert preprocess_workers is not None  # Resolved by FrontendConfig.validate().
@@ -1285,6 +1327,10 @@ class SglangEngineFactory:
                     structural_tag_mode,
                     structural_tag_scope,
                     structural_tag_schema,
+                    self.config.isolate_tool_call_markers,
+                    # The main process's result, so workers skip a failed backend.
+                    tokenizer_backend,
+                    self.tokenizer_fallback,
                 ),
             )
             futures = [
@@ -1324,6 +1370,7 @@ class SglangEngineFactory:
             structural_tag_mode=structural_tag_mode,
             structural_tag_scope=structural_tag_scope,
             structural_tag_schema=structural_tag_schema,
+            prompt_renderer=prompt_renderer,
         )
         gen.exclude_tools_when_tool_choice_none = (
             self.config.exclude_tools_when_tool_choice_none

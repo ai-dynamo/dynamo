@@ -63,8 +63,7 @@ func (r *graphReconciler) setupWithManager(mgr ctrl.Manager) error {
 		return fmt.Errorf("register LPR owner UID index: %w", err)
 	}
 
-	return ctrlBuilder.Owns(&corev1.ConfigMap{}).
-		Owns(&corev1.Service{}).
+	return ctrlBuilder.Owns(&corev1.Service{}).
 		Owns(&grovev1alpha1.PodCliqueSet{}).
 		Watches(&grovev1alpha1.PodClique{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(podCliquePredicate())).
 		Watches(&grovev1alpha1.PodCliqueScalingGroup{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(podCliqueScalingGroupPredicate())).
@@ -157,7 +156,7 @@ func isLPXPodClique(obj client.Object) bool {
 	clique := obj.(*grovev1alpha1.PodClique)
 	role := clique.Annotations[lpxv1alpha1.PodRoleAnnotation]
 	return clique.Annotations[lpx.WorkloadDigestAnnotation] != "" &&
-		(role == lpxv1alpha1.PodRoleAgent || role == lpxv1alpha1.PodRoleConductor || role == lpxv1alpha1.PodRoleCyborgWorker)
+		(role == lpxv1alpha1.PodRoleAgent || role == lpxv1alpha1.PodRoleCyborgWorker)
 }
 
 func isLPXPodCliqueScalingGroup(obj client.Object) bool {
