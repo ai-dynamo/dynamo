@@ -2,8 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Planner Live Retune
-subtitle: Let the Planner tune the KV router and its own scaling parameters on a running DynamoGraphDeployment from its recorded traffic, through DGDR v1beta2 search runs.
+subtitle: Re-evaluate router and scaling settings against recent traffic on a development deployment.
 ---
+
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
 
 <Error>
 **Experimental, development clusters only.** Live retune builds on DGDR v1beta2, which is
@@ -12,6 +16,10 @@ router parameters through the frontend admin API, which has no authentication. D
 on a cluster that serves production traffic.
 </Error>
 
+Autoscaling changes how many workers serve traffic. Retune changes the router
+and Planner settings used to serve that traffic. Use it to test whether settings
+that worked for an earlier workload still suit the current request mix.
+
 Live retune is the Kubernetes form of [Periodic Retune](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#periodic-retune-experimental).
 Every `retune.interval_seconds`, the Planner cuts the window of request traces that just ended,
 creates DynamoGraphDeploymentRequests (DGDR) v1beta2 that replay the window for a grid of KV
@@ -19,7 +27,7 @@ router and Planner parameters, scores the candidates the Runs report on `retune.
 keeps the current parameters unless a candidate beats them by more than
 `retune.min_improvement_percentage`. Outside advisory mode it then sets the winning router
 parameters on every frontend router with `PATCH /router_policy` and applies the winning Planner
-parameters to itself.
+parameters to itself. A simulated improvement still needs validation on the live workload.
 
 Live retune searches the three router knobs a DGDR Request can express,
 `overlap_score_credit`, `prefill_load_scale` and `temperature`, in one of two setups:
