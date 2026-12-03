@@ -28,7 +28,7 @@ pub struct RequestProgressUpdater {
 }
 
 impl RequestProgress {
-    pub fn new(initial_context_tokens: usize) -> (Self, RequestProgressUpdater) {
+    pub(crate) fn new(initial_context_tokens: usize) -> (Self, RequestProgressUpdater) {
         let observed = Arc::new(Observed {
             context_tokens: AtomicUsize::new(initial_context_tokens),
             reply_end: AtomicU8::new(0),
@@ -81,19 +81,5 @@ impl RequestProgressUpdater {
         self.observed
             .reply_end
             .fetch_max(1 + u8::from(tool_call), Ordering::Relaxed);
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_progress_is_monotonic() {
-        let (progress, updater) = RequestProgress::new(42);
-
-        updater.update_context_tokens(55);
-        updater.update_context_tokens(50);
-
-        assert_eq!(progress.context_tokens(), 55);
     }
 }

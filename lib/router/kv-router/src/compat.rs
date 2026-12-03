@@ -20,8 +20,8 @@
 //! files.
 //!
 //! Gone with no replacement here: the dummy shared-cache server (`services::shared_cache`);
-//! `protocols::ActiveLoad`, which lives in `dynamo_llm::kv_router::ActiveLoad` (this crate cannot
-//! depend on `dynamo-llm`); and `protocols::RouterRequest` and `protocols::RouterResponse`, the
+//! `protocols::ActiveLoad`, which lives in `dynamo_state_sync::load::ActiveLoad` (that crate
+//! depends on this one); and `protocols::RouterRequest` and `protocols::RouterResponse`, the
 //! wire of the removed `AsyncEngine` impl on `dynamo_llm::kv_router::KvRouter`.
 
 /// Pre-split `dynamo_kv_router::conditional_disagg`; its items live in `dynamo_worker_selection` now.
@@ -1800,15 +1800,15 @@ pub mod services {
             note = "moved to dynamo_scheduler::WorkerRequest; removed in 1.10.0"
         )]
         pub type WorkerRequest = dynamo_scheduler::WorkerRequest;
-        pub use crate::plugins::WorkerSelectionPolicyParameters;
-        pub use crate::plugins::WorkerSelectionPolicyProvider;
+        pub use crate::plugins::worker_selection::WorkerSelectionPolicyParameters;
+        pub use crate::plugins::worker_selection::WorkerSelectionPolicyProvider;
         #[deprecated(
             since = "1.8.0",
-            note = "moved to dynamo_kv_router::plugins::WorkerSelectionPolicyProviderError; removed in 1.10.0"
+            note = "moved to dynamo_kv_router::plugins::worker_selection::WorkerSelectionPolicyProviderError; removed in 1.10.0"
         )]
         pub type WorkerSelectionPolicyProviderError =
-            crate::plugins::WorkerSelectionPolicyProviderError;
-        pub use crate::plugins::WorkerSelectionPolicyRegistryError;
+            crate::plugins::worker_selection::WorkerSelectionPolicyProviderError;
+        pub use crate::plugins::worker_selection::WorkerSelectionPolicyRegistryError;
     }
 
     /// Pre-split `dynamo_kv_router::services::overlap`; its items live in `dynamo_scheduler` now.
