@@ -3,78 +3,20 @@
 
 //! Common image-token accounting and placeholder resolution for MM-aware routing.
 //!
-//! Standard model families delegate to the `llm-multimodal` registry. Models
-//! whose routing contract cannot be expressed by that per-image interface use
-//! a focused adapter in this module tree.
+//! The families that `dynamo-multimodal` plans use its planners. Nemotron,
+//! whose routing contract cannot be expressed by a per-image interface, uses a
+//! focused adapter in this module tree. Other model types get no processor, so
+//! MM-aware routing is off for them.
 
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
-use llm_multimodal::vision::{PreProcessorConfig, VisionPreProcessor, VisionProcessorRegistry};
-use llm_multimodal::{ModelMetadata, ModelRegistry};
-use llm_tokenizer::traits::Tokenizer as ModelTokenizer;
-use llm_tokenizer::{Decoder, Encoder, Encoding, HuggingFaceTokenizer, SpecialTokens};
+use anyhow::{Result, anyhow};
 
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::traits::Tokenizer as RuntimeTokenizer;
 
-use super::{glm5_next, nemotron};
-
-/// No-op `Tokenizer` impl used when a model directory has no `tokenizer.json`
-/// (e.g. Kimi-K2.5 ships `tiktoken.model` instead of an HF fast tokenizer).
-///
-/// `ModelMetadata` always expects a tokenizer reference, but
-/// some `ModelProcessorSpec` impls — Kimi-K2.5 in particular — read the
-/// image-placeholder token id straight out of `config.json` and never call
-/// the tokenizer. Passing `NullTokenizer` lets those specs run; specs that
-/// do need vocab access (LLaVA) just get `None` from
-/// `token_to_id` and the resolver returns `None` gracefully.
-struct NullTokenizer;
-
-impl Encoder for NullTokenizer {
-    fn encode(&self, _input: &str, _add_special_tokens: bool) -> anyhow::Result<Encoding> {
-        Ok(Encoding::Plain(Vec::new()))
-    }
-    fn encode_batch(
-        &self,
-        inputs: &[&str],
-        _add_special_tokens: bool,
-    ) -> anyhow::Result<Vec<Encoding>> {
-        Ok(inputs.iter().map(|_| Encoding::Plain(Vec::new())).collect())
-    }
-}
-
-impl Decoder for NullTokenizer {
-    fn decode(&self, _ids: &[u32], _skip_special_tokens: bool) -> anyhow::Result<String> {
-        Ok(String::new())
-    }
-}
-
-impl ModelTokenizer for NullTokenizer {
-    fn vocab_size(&self) -> usize {
-        0
-    }
-    fn get_special_tokens(&self) -> &SpecialTokens {
-        static EMPTY: LazyLock<SpecialTokens> = LazyLock::new(SpecialTokens::default);
-        &EMPTY
-    }
-    fn token_to_id(&self, _token: &str) -> Option<u32> {
-        None
-    }
-    fn id_to_token(&self, _id: u32) -> Option<String> {
-        None
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-// Both registries borrow processor refs that callers hold across requests,
-// so they must outlive every consumer — `LazyLock` gives them `'static`.
-static REGISTRY: LazyLock<VisionProcessorRegistry> =
-    LazyLock::new(VisionProcessorRegistry::with_defaults);
-static MODEL_REGISTRY: LazyLock<ModelRegistry> = LazyLock::new(ModelRegistry::new);
+use super::{dmm, nemotron};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImagePromptKind {
@@ -105,8 +47,8 @@ pub(crate) enum ImageRoutingRuntime {
 
 /// Model-family behavior needed to construct a backend-exact routing prompt.
 ///
-/// Registry-backed processors use the default per-image behavior. Adapters
-/// such as Nemotron override the request-wide or runtime-specific pieces
+/// Per-image processors use the default behavior. Adapters such as Nemotron
+/// override the request-wide or runtime-specific pieces
 /// without leaking model checks into the generic preprocessor.
 pub(super) trait ImageRoutingBackend: Send + Sync {
     fn count_tokens(&self, width: u32, height: u32) -> Result<usize>;
@@ -125,11 +67,7 @@ pub(super) trait ImageRoutingBackend: Send + Sync {
 
     /// Check model-specific layout constraints before expanding placeholders.
     /// The default applies no constraints.
-    fn validate_image_prompt(
-        &self,
-        _token_ids: &[TokenIdType],
-        _dimensions: &[(u32, u32)],
-    ) -> Result<()> {
+    fn validate_image_prompt(&self, _token_ids: &[TokenIdType]) -> Result<()> {
         Ok(())
     }
 
@@ -143,6 +81,12 @@ pub(super) trait ImageRoutingBackend: Send + Sync {
 
     fn routing_prompt_kind(&self) -> Option<ImagePromptKind>;
 
+    /// The chat-template image placeholder, when the planner's configuration
+    /// owns it.
+    fn placeholder_token_id(&self) -> Option<TokenIdType> {
+        None
+    }
+
     fn context_budget_prompt(
         &self,
         _formatted_prompt: &str,
@@ -154,34 +98,13 @@ pub(super) trait ImageRoutingBackend: Send + Sync {
     }
 }
 
-struct RegistryImageRoutingBackend {
-    processor: &'static dyn VisionPreProcessor,
-    config: PreProcessorConfig,
-}
-
-impl ImageRoutingBackend for RegistryImageRoutingBackend {
-    fn count_tokens(&self, width: u32, height: u32) -> Result<usize> {
-        Ok(self
-            .processor
-            .calculate_num_tokens(width, height, &self.config))
-    }
-
-    fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
-        match self.processor.model_name() {
-            "kimi-k3" => Some(ImagePromptKind::KimiK3),
-            "inkling" | "kimi-k2.5" | "llama4-vision" | "llava" | "llava-next" | "phi3-vision"
-            | "qwen2-vl" | "qwen3-omni" | "qwen3-vl" => Some(ImagePromptKind::RepeatedPad),
-            _ => None,
-        }
-    }
-}
-
 impl ImageRoutingProcessor {
     /// Returns `Err` when the processor configuration is missing or invalid,
-    /// or no registered processor matches `model_id` / `model_type`. A
-    /// `glm5_next` checkpoint needs `config.json` plus
-    /// `preprocessor_config.json`, or `processor_config.json` when that file
-    /// is absent; every other model needs `preprocessor_config.json`. Callers
+    /// or neither `dynamo-multimodal` nor the Nemotron adapter handles
+    /// `model_type`. Every processor needs `config.json` plus
+    /// `preprocessor_config.json`; `glm5_next`, the Kimi families and
+    /// Qwen3-Omni also accept the nested `processor_config.json` when that file
+    /// is absent, and Qwen3-Omni reads the nested file first. Callers
     /// should treat the error as "MM-aware routing disabled for this model"
     /// rather than failing the request: the preprocessor logs a warning and
     /// routes by text prefix only.
@@ -193,58 +116,18 @@ impl ImageRoutingProcessor {
     /// Switching to async would cascade through `OpenAIPreprocessor::new`
     /// and every caller of it.
     pub fn try_new(model_id: &str, model_type: Option<&str>, model_dir: &Path) -> Result<Self> {
-        // GLM checkpoints may ship only the nested processor_config.json. Let
-        // the shared registry resolve it before the legacy flat-config path.
-        // Only model_type "glm5_next" takes this path. Other GLM model types
-        // use the legacy path below, which fails without
-        // preprocessor_config.json; the caller then logs why MM-aware
-        // routing is off.
-        if model_type == Some("glm5_next") {
+        if let Some(model_type) = model_type.filter(|t| dmm::supports_model_type(t)) {
             return Ok(Self {
-                processor: Box::new(glm5_next::Glm5NextImageRoutingBackend::try_new(model_dir)?),
+                processor: Box::new(dmm::DmmImageRoutingBackend::try_new(model_type, model_dir)?),
                 model_id: model_id.to_string(),
             });
         }
-        let cfg_path = model_dir.join("preprocessor_config.json");
-        let json = std::fs::read_to_string(&cfg_path).with_context(|| {
-            format!(
-                "mm-routing: failed to read preprocessor_config.json at {}",
-                cfg_path.display()
-            )
-        })?;
-        let config = PreProcessorConfig::from_json(&json).with_context(|| {
-            format!(
-                "mm-routing: failed to parse preprocessor_config.json at {}",
-                cfg_path.display()
-            )
-        })?;
-
-        let processor: Box<dyn ImageRoutingBackend> = if nemotron::supports_model_type(model_type) {
-            let model_config = read_json(model_dir, "config.json").ok_or_else(|| {
-                anyhow!(
-                    "mm-routing: failed to read Nemotron Nano Omni config.json at {}",
-                    model_dir.display()
-                )
-            })?;
-            Box::new(nemotron::NemotronImageTokenCounter::try_from_configs(
-                &config,
-                &model_config,
-            )?)
-        } else {
-            Box::new(RegistryImageRoutingBackend {
-                processor: REGISTRY.find(model_id, model_type).ok_or_else(|| {
-                    anyhow!(
-                        "mm-routing: no image processor registered for model_id={:?} model_type={:?}",
-                        model_id,
-                        model_type
-                    )
-                })?,
-                config,
-            })
-        };
-
+        anyhow::ensure!(
+            nemotron::supports_model_type(model_type),
+            "mm-routing: no image processor for model_id={model_id:?} model_type={model_type:?}"
+        );
         Ok(Self {
-            processor,
+            processor: Box::new(nemotron::NemotronImageTokenCounter::try_new(model_dir)?),
             model_id: model_id.to_string(),
         })
     }
@@ -268,17 +151,13 @@ impl ImageRoutingProcessor {
         self.processor.count_tokens(width, height)
     }
 
-    pub(crate) fn validate_image_prompt(
-        &self,
-        token_ids: &[TokenIdType],
-        dimensions: &[(u32, u32)],
-    ) -> Result<()> {
-        self.processor.validate_image_prompt(token_ids, dimensions)
+    pub(crate) fn validate_image_prompt(&self, token_ids: &[TokenIdType]) -> Result<()> {
+        self.processor.validate_image_prompt(token_ids)
     }
 
     /// Return backend-exact image counts for one request. Nemotron shares the
-    /// remaining context budget across the entire image batch; registry-backed
-    /// processors count each image independently.
+    /// remaining context budget across the entire image batch; the
+    /// `dynamo-multimodal` planners count each image independently.
     pub fn count_tokens_for_images(
         &self,
         dimensions: &[(u32, u32)],
@@ -298,6 +177,10 @@ impl ImageRoutingProcessor {
     /// Return the backend-exact prompt shape selected by the processor.
     pub fn routing_prompt_kind(&self) -> Option<ImagePromptKind> {
         self.processor.routing_prompt_kind()
+    }
+
+    pub(crate) fn placeholder_token_id(&self) -> Option<TokenIdType> {
+        self.processor.placeholder_token_id()
     }
 
     /// Tokenize the model-specific processor text used to derive a request-wide
@@ -359,128 +242,33 @@ impl ImageRoutingProcessor {
     }
 }
 
-/// Resolve the image-placeholder token id by delegating to a per-model
-/// `ModelProcessorSpec` from the registry. Each registered model (Qwen3-Omni,
-/// Qwen3-VL, Qwen2.5-VL, Qwen2-VL, LLaVA-NeXT, LLaVA-1.5, Llama-4,
-/// Kimi-K2.5, Kimi-K3, Inkling) reads the right field of `config.json`
-/// (`image_token_id`, `image_token_index`, `media_placeholder_token_id`) and
-/// falls back to the tokenizer's vocab when only the placeholder string is
-/// known.
-///
-/// `model_id` is the HF id or local path; `model_dir` is the directory
-/// containing `tokenizer.json` and `config.json`.
-///
-/// Returns `None` when:
-/// - `tokenizer.json` or `config.json` is missing or unparseable, or
-/// - no `ModelProcessorSpec` matches the model (caller should fall back to
-///   text-prefix routing).
-///
-/// Standalone token-only wrapper. Prefer [`resolve_routing_tokens`] when also
-/// fetching the chat-template placeholder or BOS token (one config-parse pass
-/// instead of two).
-pub fn resolve_image_token_id(model_id: &str, model_dir: &Path) -> Option<TokenIdType> {
-    let config = read_json(model_dir, "config.json")?;
-    resolve_model_token_with_config(model_id, model_dir, &config).map(|resolved| resolved.token_id)
-}
-
-struct ResolvedModelToken {
-    token_id: TokenIdType,
-}
-
 fn resolve_model_token_with_config(
     model_id: &str,
-    model_dir: &Path,
     config: &serde_json::Value,
-) -> Option<ResolvedModelToken> {
-    if nemotron::is_nemotron_config(config) {
-        let token_id = match nemotron::image_context_token_id(config) {
-            Ok(token_id) => token_id,
-            Err(error) => {
-                tracing::warn!(
-                    target: "mm_routing",
-                    model_id = %model_id,
-                    %error,
-                    "mm-routing: invalid Nemotron image prompt contract"
-                );
-                return None;
-            }
-        };
-        tracing::debug!(
-            target: "mm_routing",
-            model_id = %model_id,
-            image_token_id = token_id,
-            spec = "nemotron-nano-omni",
-            "resolved image-placeholder token id"
-        );
-        return Some(ResolvedModelToken { token_id });
+) -> Option<TokenIdType> {
+    if !nemotron::is_nemotron_config(config) {
+        return None;
     }
-
-    // K3.1 uses K3's placeholder field, but the pinned ModelRegistry does not
-    // recognize its model_type when the checkpoint path has no K3 name hint.
-    if config.get("model_type").and_then(serde_json::Value::as_str) == Some("kimi_k31") {
-        return config
-            .get("media_placeholder_token_id")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|id| u32::try_from(id).ok())
-            .map(|token_id| ResolvedModelToken { token_id });
-    }
-
-    // Try the HuggingFace fast tokenizer first; fall back to a no-op
-    // tokenizer when `tokenizer.json` is missing (Kimi-K2.5 ships only
-    // `tiktoken.model`, for example). Specs that read the placeholder
-    // token id from `config.json` (Kimi) still resolve; specs that need
-    // vocab access just return `None` here.
-    let tokenizer_path = model_dir.join("tokenizer.json");
-    let hf_tokenizer =
-        tokenizer_path
-            .to_str()
-            .and_then(|p| match HuggingFaceTokenizer::from_file(p) {
-                Ok(t) => Some(t),
-                Err(e) => {
-                    tracing::debug!(
-                        target: "mm_routing",
-                        model_dir = %model_dir.display(),
-                        err = %e,
-                        "mm-routing: tokenizer.json not loaded; falling back to NullTokenizer"
-                    );
-                    None
-                }
-            });
-    let null_tokenizer = NullTokenizer;
-    let tokenizer: &dyn ModelTokenizer = match hf_tokenizer.as_ref() {
-        Some(t) => t,
-        None => &null_tokenizer,
-    };
-
-    let metadata = ModelMetadata {
-        model_id,
-        tokenizer,
-        config,
-    };
-
-    let spec = MODEL_REGISTRY.lookup(&metadata)?;
-    let id = spec
-        .placeholder_token_id(&metadata)
-        .map_err(|e| {
+    let token_id = match nemotron::image_context_token_id(config) {
+        Ok(token_id) => token_id,
+        Err(error) => {
             tracing::warn!(
                 target: "mm_routing",
                 model_id = %model_id,
-                err = %e,
-                "mm-routing: ModelProcessorSpec could not resolve placeholder_token_id"
+                %error,
+                "mm-routing: invalid Nemotron image prompt contract"
             );
-            e
-        })
-        .ok()?;
+            return None;
+        }
+    };
     tracing::debug!(
         target: "mm_routing",
         model_id = %model_id,
-        image_token_id = id,
-        spec = spec.name(),
+        image_token_id = token_id,
+        spec = "nemotron-nano-omni",
         "resolved image-placeholder token id"
     );
-    Some(ResolvedModelToken {
-        token_id: id as TokenIdType,
-    })
+    Some(token_id)
 }
 
 /// Bundle of routing-side token info resolved from a model's HF JSON
@@ -490,14 +278,10 @@ fn resolve_model_token_with_config(
 /// Built by [`resolve_routing_tokens`]; reads `config.json` and
 /// `tokenizer_config.json` at most once each.
 pub struct RoutingTokens {
-    /// Image-placeholder token id resolved via `ModelProcessorSpec`
-    /// (per-family `config.json` field). `None` disables MM-aware routing.
+    /// Image-placeholder token id the chat template emits per image: from the
+    /// counter's planner, else Nemotron's `img_context_token_id` from
+    /// `config.json`. `None` disables MM-aware routing.
     pub image_token_id: Option<TokenIdType>,
-    /// Token id the chat template emits per image. Read from `config.json`'s
-    /// literal `image_token_id` field, falling back to `image_token_id`
-    /// above. Equals `image_token_id` for most VLMs; Qwen2-VL / Qwen2.5-VL
-    /// emit `<|image_pad|>` here while the per-patch id is `<|vision_pad|>`.
-    pub chat_placeholder_token_id: Option<TokenIdType>,
     /// Model-specific shape of the routing-side image prompt, derived from
     /// the same selected vision processor used for image-token counting.
     pub image_prompt_kind: Option<ImagePromptKind>,
@@ -516,14 +300,14 @@ impl RoutingTokens {
         &self,
         image_token_counter_available: bool,
     ) -> Option<TokenIdType> {
-        self.chat_placeholder_token_id
+        self.image_token_id
             .filter(|_| image_token_counter_available && self.image_prompt_kind.is_some())
     }
 }
 
 /// Resolve all routing-side token info from a model directory in a single
-/// pass. Reads `config.json` once for the per-spec image id + chat-template
-/// placeholder, and `tokenizer_config.json` once for BOS. Replaces the
+/// pass. Reads `config.json` only for the Nemotron placeholder fallback, and
+/// `tokenizer_config.json` once for BOS. Replaces the
 /// in-`preprocessor.rs` `read_image_token_id_from_config` /
 /// `read_bos_token_from_config` helpers so config parsing lives next to
 /// the rest of the MM-routing token resolution. `counter` is the processor
@@ -534,30 +318,22 @@ pub fn resolve_routing_tokens(
     model_dir: &Path,
     counter: Option<&ImageRoutingProcessor>,
 ) -> RoutingTokens {
-    let config = read_json(model_dir, "config.json");
     let tokenizer_config = read_json(model_dir, "tokenizer_config.json");
 
-    let resolved = config
-        .as_ref()
-        .and_then(|c| resolve_model_token_with_config(model_id, model_dir, c));
-    let image_token_id = resolved.as_ref().map(|r| r.token_id);
-    let chat_placeholder_token_id = config
-        .as_ref()
-        .and_then(extract_chat_placeholder_from_config)
-        .or(image_token_id);
-    // The counter's selected processor is the family authority for both
-    // token counting and routing layout. The independent ModelRegistry lookup
-    // above remains only a placeholder-token fallback; its alias set cannot
-    // silently disable a layout selected by the vision processor.
+    let image_token_id = counter
+        .and_then(ImageRoutingProcessor::placeholder_token_id)
+        .or_else(|| {
+            let config = read_json(model_dir, "config.json")?;
+            resolve_model_token_with_config(model_id, &config)
+        });
     let image_prompt_kind =
-        chat_placeholder_token_id.and(counter.and_then(ImageRoutingProcessor::routing_prompt_kind));
+        image_token_id.and(counter.and_then(ImageRoutingProcessor::routing_prompt_kind));
     let bos_token_string = tokenizer_config
         .as_ref()
         .and_then(extract_bos_token_from_tokenizer_config);
 
     RoutingTokens {
         image_token_id,
-        chat_placeholder_token_id,
         image_prompt_kind,
         bos_token_string,
     }
@@ -609,19 +385,9 @@ fn read_json(model_dir: &Path, filename: &str) -> Option<serde_json::Value> {
     }
 }
 
-/// Read the literal `image_token_id` field from a pre-parsed `config.json`.
-/// Used by Qwen2-VL / Qwen2.5-VL where the chat-template-emitted placeholder
-/// differs from the per-patch expansion token returned by the spec.
-fn extract_chat_placeholder_from_config(config: &serde_json::Value) -> Option<TokenIdType> {
-    config
-        .get("image_token_id")
-        .and_then(|x| x.as_u64())
-        .and_then(|id| u32::try_from(id).ok())
-}
-
 /// Return the `bos_token` string from a pre-parsed `tokenizer_config.json`
 /// when `add_bos_token: true`. The routing-side sequence must prepend it to
-/// match the backend's HF-processor output (LLaVA-1.5 and other
+/// match the backend's HF-processor output (for example
 /// `LlamaTokenizer`-family models). Returns `None` otherwise.
 fn extract_bos_token_from_tokenizer_config(cfg: &serde_json::Value) -> Option<String> {
     if !cfg
@@ -645,10 +411,6 @@ fn extract_bos_token_from_tokenizer_config(cfg: &serde_json::Value) -> Option<St
 
 #[cfg(test)]
 mod tests {
-    //! Contract tests against the upstream `llm-multimodal` image-processor
-    //! registry. Pin the behavior `OpenAIPreprocessor::new_with_parts`
-    //! relies on so a future upstream matcher change shows up here instead
-    //! of as a silent runtime fallback to text-prefix-only routing.
     use super::*;
     use crate::{
         ModelDeploymentCard, NvCreateChatCompletionRequest, OpenAIPreprocessor,
@@ -764,55 +526,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn image_processor_registry_resolves_qwen3vl_via_path_substring() {
-        // HF id and any path containing "qwen3-vl" (or its underscore variant)
-        // match without a model_type hint — the existing happy path.
-        assert!(REGISTRY.find("Qwen/Qwen3-VL-2B-Instruct", None).is_some());
-        assert!(REGISTRY.find("/models/Qwen3-VL-2B/", None).is_some());
-    }
-
-    #[test]
-    fn image_processor_registry_uses_model_type_fallback() {
-        // Custom dir without a family substring would fail substring match;
-        // the model_type fallback parameter rescues those cases.
-        assert!(REGISTRY.find("/models/my-finetune", None).is_none());
-        assert!(
-            REGISTRY
-                .find("/models/my-finetune", Some("qwen3_vl"))
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn counter_loads_hf_config_and_counts_known_qwen3_vl_dimensions() {
-        let model_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            model_dir.path().join("preprocessor_config.json"),
-            serde_json::json!({
-                "patch_size": 16,
-                "merge_size": 2,
-                "min_pixels": 3136,
-                "max_pixels": 12_845_056,
-                "temporal_patch_size": 2
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let counter = ImageRoutingProcessor::try_new_for_runtime(
-            "Qwen/Qwen3-VL-2B-Instruct",
-            Some("qwen3_vl"),
-            model_dir.path(),
-            ImageRoutingRuntime::BackendNeutral,
-        )
-        .unwrap();
-
-        // 640x480 is already aligned to patch_size * merge_size (32).
-        // (640 / 16) * (480 / 16) / merge_size² = 300.
-        assert_eq!(counter.count_tokens(640, 480).unwrap(), 300);
-    }
-
     fn write_nemotron_omni_configs(model_dir: &Path) {
         std::fs::write(
             model_dir.join("config.json"),
@@ -865,7 +578,6 @@ mod tests {
             Some(ImagePromptKind::Nemotron)
         );
         assert_eq!(resolved.image_token_id, Some(18));
-        assert_eq!(resolved.chat_placeholder_token_id, Some(18));
         assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::Nemotron));
         assert_eq!(
             resolve_exact_routing_image_token_id(model_id, model_dir.path()),
@@ -936,26 +648,10 @@ mod tests {
         assert_eq!(resolved.image_prompt_kind, None);
     }
 
-    fn write_model_config(model_dir: &Path, model_type: &str) {
-        std::fs::write(
-            model_dir.join("config.json"),
-            serde_json::json!({
-                "model_type": model_type,
-                "media_placeholder_token_id": 163605
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-
     #[test]
     fn routing_tokens_classify_kimi_k3_via_selected_vision_processor() {
-        // Omit Kimi from the identifier so model-name fallback cannot mask
-        // missing config-based detection for locally renamed checkpoints.
         for model_type in ["kimi_k3", "kimi_k31"] {
-            let model_dir = tempfile::tempdir().unwrap();
-            write_model_config(model_dir.path(), model_type);
-            std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
+            let model_dir = dmm::tests::kimi_k3_model_dir(model_type);
             let counter = ImageRoutingProcessor::try_new(
                 "/models/internal-checkpoint",
                 Some(model_type),
@@ -971,7 +667,6 @@ mod tests {
             );
 
             assert_eq!(resolved.image_token_id, Some(163605));
-            assert_eq!(resolved.chat_placeholder_token_id, Some(163605));
             assert_eq!(resolved.image_prompt_kind, Some(ImagePromptKind::KimiK3));
             assert_eq!(
                 resolve_exact_routing_image_token_id(
@@ -984,194 +679,45 @@ mod tests {
     }
 
     #[test]
-    fn kimi_k31_rejects_invalid_placeholder_ids() {
-        let model_dir = tempfile::tempdir().unwrap();
-        for token_id in [
-            serde_json::Value::Null,
-            serde_json::json!(-1),
-            serde_json::json!(4294967296u64),
+    fn planner_placeholder_wins_over_a_literal_config_image_token_id() {
+        let model_dir = dmm::tests::kimi_k3_model_dir("kimi_k3");
+        std::fs::write(
+            model_dir.path().join("config.json"),
+            serde_json::json!({
+                "model_type": "kimi_k3",
+                "media_placeholder_token_id": 163605,
+                "image_token_id": 7
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_exact_routing_image_token_id("/models/internal-checkpoint", model_dir.path()),
+            Some(163605)
+        );
+    }
+
+    #[test]
+    fn model_types_outside_dmm_and_nemotron_get_no_image_processor() {
+        let model_dir = dmm::tests::qwen3_vl_model_dir();
+        for (model_id, model_type) in [
+            ("/models/vision-model", Some("qwen3_6")),
+            ("Qwen/Qwen3-VL-2B-Instruct", None),
+            ("llava-hf/llava-1.5-7b-hf", Some("llava")),
         ] {
-            let config = serde_json::json!({
-                "model_type": "kimi_k31",
-                "media_placeholder_token_id": token_id,
-            });
             assert!(
-                resolve_model_token_with_config(
-                    "/models/internal-checkpoint",
-                    model_dir.path(),
-                    &config
-                )
-                .is_none()
-            );
-        }
-    }
-
-    #[test]
-    fn routing_tokens_keep_kimi_k2_on_repeated_pad_prompt_shape() {
-        let model_dir = tempfile::tempdir().unwrap();
-        write_model_config(model_dir.path(), "kimi_k25");
-        std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
-        let counter = ImageRoutingProcessor::try_new(
-            "moonshotai/Kimi-K2.6",
-            Some("kimi_k25"),
-            model_dir.path(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            counter.routing_prompt_kind(),
-            Some(ImagePromptKind::RepeatedPad)
-        );
-        let resolved =
-            resolve_routing_tokens("moonshotai/Kimi-K2.6", model_dir.path(), Some(&counter));
-
-        assert_eq!(resolved.image_token_id, Some(163605));
-        assert_eq!(
-            resolved.image_prompt_kind,
-            Some(ImagePromptKind::RepeatedPad)
-        );
-    }
-
-    #[test]
-    fn routing_tokens_keep_phi3_vision_on_repeated_pad_prompt_shape() {
-        let model_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            model_dir.path().join("config.json"),
-            serde_json::json!({
-                "model_type": "phi3_v",
-                "image_token_id": 32044
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
-        let counter = ImageRoutingProcessor::try_new(
-            "microsoft/Phi-3-vision-128k-instruct",
-            Some("phi3_v"),
-            model_dir.path(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            counter.routing_prompt_kind(),
-            Some(ImagePromptKind::RepeatedPad)
-        );
-        let resolved = resolve_routing_tokens(
-            "microsoft/Phi-3-vision-128k-instruct",
-            model_dir.path(),
-            Some(&counter),
-        );
-        assert_eq!(
-            resolved.image_prompt_kind,
-            Some(ImagePromptKind::RepeatedPad)
-        );
-    }
-
-    #[test]
-    fn routing_tokens_keep_qwen3_omni_on_repeated_pad_prompt_shape() {
-        let model_dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            model_dir.path().join("config.json"),
-            serde_json::json!({
-                "model_type": "qwen3_omni_moe",
-                "thinker_config": {
-                    "image_token_id": 151655
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
-        let model_id = "Qwen/Qwen3-Omni-30B-A3B-Instruct";
-        let counter =
-            ImageRoutingProcessor::try_new(model_id, Some("qwen3_omni_moe"), model_dir.path())
-                .unwrap();
-
-        assert_eq!(
-            counter.routing_prompt_kind(),
-            Some(ImagePromptKind::RepeatedPad)
-        );
-        let resolved = resolve_routing_tokens(model_id, model_dir.path(), Some(&counter));
-        assert_eq!(resolved.chat_placeholder_token_id, Some(151655));
-        assert_eq!(
-            resolved.image_prompt_kind,
-            Some(ImagePromptKind::RepeatedPad)
-        );
-        assert_eq!(
-            resolve_exact_routing_image_token_id(model_id, model_dir.path()),
-            Some(151655)
-        );
-    }
-
-    #[test]
-    fn routing_prompt_classifies_inkling_as_repeated_pad() {
-        let model_dir = tempfile::tempdir().unwrap();
-        std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
-
-        let counter = ImageRoutingProcessor::try_new(
-            "/models/internal-checkpoint",
-            Some("inkling_mm_model"),
-            model_dir.path(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            counter.routing_prompt_kind(),
-            Some(ImagePromptKind::RepeatedPad)
-        );
-    }
-
-    #[test]
-    fn explicit_placeholder_keeps_repeated_pad_for_generic_qwen_aliases() {
-        for model_type in ["qwen2_5_vl", "qwen3_6"] {
-            let model_dir = tempfile::tempdir().unwrap();
-            std::fs::write(
-                model_dir.path().join("config.json"),
-                serde_json::json!({
-                    "model_type": model_type,
-                    "image_token_id": 151655
-                })
-                .to_string(),
-            )
-            .unwrap();
-            std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
-
-            let counter = ImageRoutingProcessor::try_new(
-                "/models/vision-model",
-                Some(model_type),
-                model_dir.path(),
-            )
-            .unwrap();
-            let resolved =
-                resolve_routing_tokens("/models/vision-model", model_dir.path(), Some(&counter));
-
-            assert_eq!(
-                resolved.image_token_id, None,
-                "{model_type} should reproduce the independent ModelRegistry alias gap"
-            );
-            assert_eq!(resolved.chat_placeholder_token_id, Some(151655));
-            assert_eq!(
-                counter.routing_prompt_kind(),
-                Some(ImagePromptKind::RepeatedPad),
-                "{model_type} counter selection should also choose its routing layout"
-            );
-            assert_eq!(
-                resolved.image_prompt_kind,
-                Some(ImagePromptKind::RepeatedPad),
-                "{model_type} should retain exact routing through an explicit placeholder"
-            );
-            assert_eq!(
-                resolve_exact_routing_image_token_id("/models/vision-model", model_dir.path()),
-                Some(151655),
-                "{model_type} should be fully ready through the counter's model_type fallback"
+                ImageRoutingProcessor::try_new(model_id, model_type, model_dir.path()).is_err(),
+                "{model_id} {model_type:?}"
             );
         }
     }
 
     #[test]
     fn exact_worker_token_requires_counter_and_prompt_layout() {
-        let model_dir = tempfile::tempdir().unwrap();
-        write_model_config(model_dir.path(), "kimi_k3");
+        let model_dir = dmm::tests::kimi_k3_model_dir("kimi_k3");
+        let preprocessor_config = model_dir.path().join("preprocessor_config.json");
+        let knobs = std::fs::read_to_string(&preprocessor_config).unwrap();
+        std::fs::remove_file(&preprocessor_config).unwrap();
 
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", model_dir.path()),
@@ -1179,69 +725,10 @@ mod tests {
             "a placeholder alone must not enable worker-side MM key rewriting"
         );
 
-        std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
+        std::fs::write(&preprocessor_config, knobs).unwrap();
         assert_eq!(
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", model_dir.path()),
             Some(163605)
-        );
-    }
-
-    /// Coverage table for the VLM families we claim to support. Each row is
-    /// a `(family_label, hf_id, model_type)` triple. A row "passes" when the
-    /// upstream registry can match it via either the HF id substring OR the
-    /// `model_type` config field. A failure here means either:
-    ///
-    /// - the documented family lost coverage in a smg release (need to
-    ///   pin or pick up the fix upstream), or
-    /// - we should remove that family from our supported-list claim.
-    ///
-    /// Update this list whenever we add a new supported family in docs.
-    #[test]
-    fn image_processor_registry_covers_documented_families() {
-        // (family, hf_id, model_type)
-        const FAMILIES: &[(&str, &str, &str)] = &[
-            (
-                "Qwen3-Omni",
-                "Qwen/Qwen3-Omni-30B-A3B-Instruct",
-                "qwen3_omni_moe",
-            ),
-            ("Qwen3-VL", "Qwen/Qwen3-VL-2B-Instruct", "qwen3_vl"),
-            ("Qwen2-VL", "Qwen/Qwen2-VL-7B-Instruct", "qwen2_vl"),
-            ("Qwen2.5-VL", "Qwen/Qwen2.5-VL-7B-Instruct", "qwen2_5_vl"),
-            (
-                "LLaVA-NeXT",
-                "llava-hf/llava-v1.6-mistral-7b-hf",
-                "llava_next",
-            ),
-            ("LLaVA-1.5", "llava-hf/llava-1.5-7b-hf", "llava"),
-            ("Llama-4", "meta-llama/Llama-4-Scout-17B-16E", "llama4"),
-            (
-                "Phi-3 Vision",
-                "microsoft/Phi-3-vision-128k-instruct",
-                "phi3_v",
-            ),
-            ("Kimi-K2.5", "moonshotai/Kimi-K2.5-Instruct", "kimi_k2_5"),
-            ("Kimi-K2.6", "moonshotai/Kimi-K2.6-Instruct", "kimi_k2_6"),
-            ("Qwen3.5", "Qwen/Qwen3.5-0.8B", "qwen3_5"),
-            ("Qwen3.6", "Qwen/Qwen3.6-35B-A3B", "qwen3_6"),
-            ("Kimi-K3", "moonshotai/Kimi-K3", "kimi_k3"),
-            ("Inkling", "/models/inkling", "inkling_mm_model"),
-        ];
-
-        let mut missing: Vec<&str> = Vec::new();
-        for (family, hf_id, model_type) in FAMILIES {
-            let by_id = REGISTRY.find(hf_id, None).is_some();
-            let by_type = REGISTRY.find("/local/finetune", Some(model_type)).is_some();
-            if !(by_id || by_type) {
-                missing.push(family);
-            }
-        }
-        assert!(
-            missing.is_empty(),
-            "image-processor registry has no processor for: {:?}. \
-             Either pick up an upstream release that registers these, or trim \
-             the supported-families list in docs.",
-            missing
         );
     }
 }

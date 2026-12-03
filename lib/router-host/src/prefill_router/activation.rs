@@ -20,24 +20,27 @@ use super::{
     PrefillLifecycleState, PrefillRouter,
 };
 
-/// Routing state of a prefill hop, resolved atomically by [`PrefillRouter::activation_snapshot`].
-pub(super) enum ActivationSnapshot {
-    Active(Arc<PrefillBinding>),
-    /// A target is set but its binding is not published yet: fail closed.
-    Pending,
-    /// No prefill target (never set, or cleared): passthrough to decode is safe.
-    Untargeted,
-}
 use crate::{
     RoutingHost, SelectionPolicySource,
     role_routing::{self, DecodeRouting},
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
     worker_set_target::WorkerSetTarget,
 };
-use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL;
+use dynamo_frontend_protocols::{
+    request_state::tracker::WORKER_TYPE_PREFILL,
+    worker::preprocessor::{PreprocessedRequest, REQUIRES_ENCODER_RESULT},
+};
 use dynamo_model_card::{model_card::ModelDeploymentCard, router_config::RouterConfig};
 use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
 
+/// Routing state of a prefill hop, resolved atomically by [`PrefillRouter::activation_snapshot`].
+pub(super) enum ActivationSnapshot {
+    Active(Arc<PrefillBinding>),
+    /// A target is set but its binding is not published yet: fail closed.
+    Pending,
+    /// No active prefill target; request policy decides whether decode is safe.
+    Untargeted,
+}
 /// What the prefill worker set's cards say about how to route to it.
 #[derive(Debug)]
 struct PrefillAdvertisement {
@@ -46,10 +49,20 @@ struct PrefillAdvertisement {
     /// `role_routing::prefill_routing` combines the two.
     router_config: Option<RouterConfig>,
     is_eagle: bool,
+    encoder_result_requires_prefill: bool,
     /// The prefill workers' own block size, which is what their KV events are
     /// keyed on. The decode set's value would index this pool at the wrong
     /// granularity if the two ever differ.
     kv_cache_block_size: u32,
+}
+
+fn requires_encoder_result(card: &ModelDeploymentCard) -> bool {
+    matches!(
+        card.runtime_config
+            .runtime_data
+            .get(REQUIRES_ENCODER_RESULT),
+        Some(serde_json::Value::Bool(true))
+    )
 }
 
 /// Read the prefill worker set's advertisement from its cards. The first card
@@ -72,6 +85,7 @@ fn resolve_advertisement_from_cards(
     let advertisement = PrefillAdvertisement {
         router_config: first.router_config.clone(),
         is_eagle: first.runtime_config.enable_eagle,
+        encoder_result_requires_prefill: cards.iter().any(requires_encoder_result),
         kv_cache_block_size: first.kv_cache_block_size,
     };
 
@@ -157,6 +171,7 @@ impl PrefillRouter {
     ) -> Arc<Self> {
         Arc::new(Self {
             binding: arc_swap::ArcSwapOption::empty(),
+            handoff_needs_prefill: std::sync::atomic::AtomicBool::new(false),
             target: parking_lot::Mutex::new(None),
             target_tx: None,
             decode_routing_host: std::sync::OnceLock::new(),
@@ -216,6 +231,7 @@ impl PrefillRouter {
 
         let router = Arc::new(Self {
             binding: arc_swap::ArcSwapOption::empty(),
+            handoff_needs_prefill: std::sync::atomic::AtomicBool::new(false),
             target: parking_lot::Mutex::new(None),
             target_tx: Some(target_tx),
             decode_routing_host: std::sync::OnceLock::new(),
@@ -420,6 +436,7 @@ impl PrefillRouter {
             endpoint_id,
             router,
             prefill_router_mode,
+            encoder_result_requires_prefill: advertisement.encoder_result_requires_prefill,
         })
     }
 
@@ -554,6 +571,9 @@ impl PrefillRouter {
                     if current_target.as_ref() != Some(&target_id) {
                         continue;
                     }
+                    router_ref
+                        .handoff_needs_prefill
+                        .store(binding.encoder_result_requires_prefill, Ordering::Release);
                     router_ref.binding.store(Some(Arc::new(binding)));
                     router_ref
                         .lifecycle
@@ -594,13 +614,17 @@ impl PrefillRouter {
     }
 
     /// Update the desired Prefill endpoint. Clearing is synchronous so requests
-    /// holding an older catalog snapshot bypass a removed endpoint before the
+    /// holding an older catalog snapshot cannot use a removed endpoint after the
     /// replacement catalog is published.
     pub fn set_target(&self, target: Option<WorkerSetTarget>) {
         let target_id = target.as_ref().map(WorkerSetTarget::id);
         let mut current = self.target.lock();
         if *current == target_id {
             return;
+        }
+        if let Some(WorkerSetTarget::Committed(target)) = &target {
+            self.handoff_needs_prefill
+                .store(requires_encoder_result(&target.card), Ordering::Release);
         }
         *current = target_id.clone();
         let reuses_binding = target_id.is_some()
@@ -633,19 +657,69 @@ impl PrefillRouter {
     /// way two separate lock-free reads can.
     pub(super) fn activation_snapshot(&self) -> ActivationSnapshot {
         let target = self.target.lock();
+        self.snapshot_for_target(target.is_some())
+    }
+
+    fn snapshot_for_target(&self, targeted: bool) -> ActivationSnapshot {
         match self.lifecycle_state() {
             PrefillLifecycleState::Active => match self.binding.load_full() {
                 Some(binding) => ActivationSnapshot::Active(binding),
                 // The binding is stored before `Active` under this lock, so this
                 // arm is not expected; resolve by target rather than panicking.
-                None if target.is_some() => ActivationSnapshot::Pending,
+                None if targeted => ActivationSnapshot::Pending,
                 None => ActivationSnapshot::Untargeted,
             },
-            PrefillLifecycleState::Pending if target.is_some() => ActivationSnapshot::Pending,
+            PrefillLifecycleState::Pending if targeted => ActivationSnapshot::Pending,
             PrefillLifecycleState::Pending | PrefillLifecycleState::Unavailable => {
                 ActivationSnapshot::Untargeted
             }
         }
+    }
+
+    pub(super) fn binding(&self) -> Option<Arc<PrefillBinding>> {
+        self.binding.load_full()
+    }
+
+    pub(super) fn binding_for_request(
+        &self,
+        request: &PreprocessedRequest,
+    ) -> Result<Option<Arc<PrefillBinding>>> {
+        if self.lifecycle_state() == PrefillLifecycleState::Active
+            && let Some(binding) = self.binding.load_full()
+        {
+            return Ok(Some(binding));
+        }
+        let target = self.target.lock();
+        match self.snapshot_for_target(target.is_some()) {
+            ActivationSnapshot::Active(binding) => Ok(Some(binding)),
+            ActivationSnapshot::Pending => Err(super::prefill_activation_pending_error(
+                &self.model_name,
+                &self.namespace,
+            )),
+            ActivationSnapshot::Untargeted => {
+                self.validate_passthrough(
+                    request,
+                    self.handoff_needs_prefill.load(Ordering::Acquire),
+                )?;
+                Ok(None)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_binding(&self, binding: Option<Arc<PrefillBinding>>) {
+        let _target = self.target.lock();
+        if let Some(binding) = &binding {
+            self.handoff_needs_prefill
+                .store(binding.encoder_result_requires_prefill, Ordering::Release);
+        }
+        let state = if binding.is_some() {
+            PrefillLifecycleState::Active
+        } else {
+            PrefillLifecycleState::Pending
+        };
+        self.binding.store(binding);
+        self.lifecycle.store(state as u8, Ordering::Release);
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -659,13 +733,13 @@ impl PrefillRouter {
 #[cfg(test)]
 mod tests {
     use dynamo_runtime::protocols::maybe_error::MaybeError;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use super::*;
     use crate::prefill_router::{PrefillRouterLifecycle, provider::TestEndpointProvider};
     use crate::worker_set_target::CommittedWorkerSetTarget;
-    use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+    use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
     use dynamo_kv_router::config::KvRouterConfig;
     use dynamo_model_card::router_config::RouterConfig;
     use dynamo_runtime::protocols::annotated::Annotated;
@@ -705,6 +779,28 @@ mod tests {
             resolved.router_config.map(|config| config.router_mode),
             Some(RouterMode::KV)
         );
+    }
+
+    #[test]
+    fn prefill_handoff_policy_defaults_to_optional_and_uses_strictest_card() {
+        let optional = card(None);
+        assert!(
+            !resolve_advertisement_from_cards(std::slice::from_ref(&optional), RouterMode::KV)
+                .unwrap()
+                .encoder_result_requires_prefill
+        );
+        let mut required = card(None);
+        required
+            .runtime_config
+            .runtime_data
+            .insert(REQUIRES_ENCODER_RESULT.into(), serde_json::json!(true));
+        for cards in [[optional.clone(), required.clone()], [required, optional]] {
+            assert!(
+                resolve_advertisement_from_cards(&cards, RouterMode::KV)
+                    .unwrap()
+                    .encoder_result_requires_prefill
+            );
+        }
     }
 
     #[test]
@@ -924,7 +1020,7 @@ mod tests {
         };
         let router = PrefillRouter::new_with_selection_policy(
             None,
-            Arc::new(TestEndpointProvider),
+            Arc::new(TestEndpointProvider::default()),
             RouterMode::RoundRobin,
             false,
             16,
@@ -951,7 +1047,7 @@ mod tests {
                 .available_worker_ids_for("other-group", &endpoint.id())
                 .is_none()
         );
-        let retired = router.binding.load_full().unwrap();
+        let retired = router.binding().unwrap();
         let chooser = retired
             .router
             .kv_router_if_enabled()
@@ -1055,8 +1151,7 @@ mod tests {
         );
         assert_eq!(
             router
-                .binding
-                .load_full()
+                .binding()
                 .unwrap()
                 .router
                 .kv_router_if_enabled()
@@ -1076,6 +1171,32 @@ mod tests {
             .expect("retired prefill admission must fail promptly")
             .is_err()
         );
+
+        for kill in [false, true] {
+            let mut input = request();
+            input.encoder_result = Some(serde_json::json!({"opaque": "legacy-producer"}));
+            input.annotations.push("query_instance_id:".into());
+            let input = SingleIn::new(input);
+            if kill {
+                input.context().kill();
+            } else {
+                input.context().stop_generating();
+            }
+            let mut response = tokio::time::timeout(
+                Duration::from_secs(5),
+                router.generate(input, Arc::new(PrefillWorker(99, None))),
+            )
+            .await
+            .unwrap()
+            .expect("producer without release support still needs consumption");
+            let output = response.next().await.unwrap().data.unwrap();
+            assert_eq!(
+                output.token_ids,
+                vec![2],
+                "Prefill must consume the cancelled handoff"
+            );
+            assert!(response.next().await.is_none());
+        }
 
         drop(router);
         for worker in workers {
@@ -1243,7 +1364,7 @@ mod tests {
             .endpoint("prefill");
         let router = PrefillRouter::new_with_selection_policy(
             None,
-            Arc::new(TestEndpointProvider),
+            Arc::new(TestEndpointProvider::default()),
             RouterMode::KV,
             false,
             64,
@@ -1268,7 +1389,7 @@ mod tests {
             excludes_images: false,
         })));
         tokio::time::timeout(Duration::from_secs(5), async {
-            while router.lifecycle_state() != PrefillLifecycleState::Active {
+            while !matches!(router.activation_snapshot(), ActivationSnapshot::Active(_)) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1572,7 +1693,7 @@ mod tests {
             .endpoint("prefill");
         let router = PrefillRouter::new_with_selection_policy(
             None,
-            Arc::new(TestEndpointProvider),
+            Arc::new(TestEndpointProvider::default()),
             RouterMode::KV,
             false,
             64,
@@ -1597,7 +1718,7 @@ mod tests {
             excludes_images: false,
         })));
         tokio::time::timeout(Duration::from_secs(5), async {
-            while router.lifecycle_state() != PrefillLifecycleState::Active {
+            while !matches!(router.activation_snapshot(), ActivationSnapshot::Active(_)) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1741,7 +1862,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let manager = Arc::new(TestEndpointProvider);
+        let manager = Arc::new(TestEndpointProvider::default());
         let disabled = PrefillRouter::disabled(manager.clone(), RouterMode::RoundRobin, None);
         let mut output = disabled
             .generate(
@@ -1793,10 +1914,8 @@ mod tests {
             );
             router.set_target(Some(target));
             tokio::time::timeout(Duration::from_secs(5), async {
-                while !router
-                    .binding
-                    .load_full()
-                    .is_some_and(|binding| binding.target_id == target_id)
+                while !matches!(router.activation_snapshot(), ActivationSnapshot::Active(binding)
+                    if binding.target_id == target_id)
                 {
                     tokio::task::yield_now().await;
                 }
