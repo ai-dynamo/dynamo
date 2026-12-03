@@ -52,11 +52,9 @@ func TestGroveMultinodeRestart_RecreatesOnlyOptedInReplica(t *testing.T) {
 	failover.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
 		Failover: &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeInterPod},
 	}
-	standaloneGMS := nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
-		ComponentName: "worker",
-		Experimental: &nvidiacomv1beta1.ExperimentalSpec{
-			GPUMemoryService: &nvidiacomv1beta1.GPUMemoryServiceSpec{Mode: nvidiacomv1beta1.GMSModeInterPod},
-		},
+	standaloneGMS := multinode
+	standaloneGMS.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
+		GPUMemoryService: &nvidiacomv1beta1.GPUMemoryServiceSpec{Mode: nvidiacomv1beta1.GMSModeInterPod},
 	}
 	allPods := []string{"wkr-0-ldr", "wkr-0-wkr", "wkr-1-ldr", "frontend"}
 	for _, tc := range []struct {

@@ -50,7 +50,7 @@ spec:
 
 ## Grove multinode restart cascade (opt-in)
 
-Set `metadata.annotations["nvidia.com/grove-recreate-group-on-pod-restart"]: "true"` on a Grove-backed DGD to delete and recreate all Pods of a multi-node replica when any of its containers restarts, instead of restarting the container in place. Use it for multi-node backends, such as vLLM, whose peers do not exit when the leader or a worker restarts. The operator recreates a replica at most once per minute. Inter-pod GMS, failover GMS, and LPX components are excluded.
+Set `metadata.annotations["nvidia.com/grove-recreate-group-on-pod-restart"]: "true"` on a Grove-backed DGD to delete and recreate all Pods of a multi-node replica when any of its containers restarts, instead of restarting the container in place. Use it for multi-node backends, such as vLLM, whose peers do not exit when the leader or a worker restarts. The operator recreates a replica at most once per minute. Inter-pod GMS, failover GMS, and LPX components are excluded. Each recreation records a `Warning` event with reason `MultinodeRestartCascade` on the Pod that restarted, so you can confirm it with `kubectl get events --field-selector reason=MultinodeRestartCascade`.
 
 ```yaml
 metadata:
