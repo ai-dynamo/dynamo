@@ -15,6 +15,7 @@ use serde::Deserialize;
 use super::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse,
+    tool_call_merge::{ToolCallMergeOutcome, merge_tool_call_chunk},
 };
 
 /// The HTTP adapter consumes the new choice object before the function-oriented
@@ -304,11 +305,11 @@ impl ToolAllowlist {
                     if let Some(name) = name {
                         self.check_name(name, true)?;
                         let approved = name.clone();
-                        merge_fragment(pending, std::mem::take(call));
+                        merge_unnamed_fragment(pending, std::mem::take(call))?;
                         *call = std::mem::take(pending);
                         entry.insert(CallState::Named(approved));
                     } else {
-                        merge_fragment(pending, std::mem::take(call));
+                        merge_unnamed_fragment(pending, std::mem::take(call))?;
                         return Ok(false);
                     }
                 }
@@ -318,28 +319,19 @@ impl ToolAllowlist {
     }
 }
 
-// A parser may deliver arguments before identity. Once the name is validated,
-// emit one first chunk with the original call index, identity and arguments.
-fn merge_fragment(
+// Dispatch only sees the merged chunk, so reject identity conflicts that
+// occur while the allowlist is still buffering arguments.
+fn merge_unnamed_fragment(
     pending: &mut ChatCompletionMessageToolCallChunk,
     fragment: ChatCompletionMessageToolCallChunk,
-) {
-    if fragment.id.as_ref().is_some_and(|id| !id.is_empty()) {
-        pending.id = fragment.id;
+) -> anyhow::Result<()> {
+    if let ToolCallMergeOutcome::IdentityConflict { field } =
+        merge_tool_call_chunk(pending, fragment)
+    {
+        anyhow::bail!(
+            "Backend changed {} before identifying an allowed_tools call",
+            field.as_str()
+        );
     }
-    if fragment.r#type.is_some() {
-        pending.r#type = fragment.r#type;
-    }
-    if let Some(function) = fragment.function {
-        let target = pending.function.get_or_insert_with(Default::default);
-        if function.name.as_ref().is_some_and(|name| !name.is_empty()) {
-            target.name = function.name;
-        }
-        if let Some(arguments) = function.arguments {
-            target
-                .arguments
-                .get_or_insert_with(String::new)
-                .push_str(&arguments);
-        }
-    }
+    Ok(())
 }

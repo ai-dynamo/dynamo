@@ -88,9 +88,10 @@ fn serialize_client_request<S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     let Some((catalog, tool_choice)) = request.as_deref().and_then(allowed_tools::client_tools)
     else {
-        return request.serialize(serializer);
+        return super::payload::serialize_trace_request(request, serializer);
     };
-    let mut value = serde_json::to_value(request).map_err(serde::ser::Error::custom)?;
+    let mut value = super::payload::serialize_trace_request(request, serde_json::value::Serializer)
+        .map_err(serde::ser::Error::custom)?;
     if let Some(fields) = value.as_object_mut() {
         fields.insert(
             "tools".to_string(),

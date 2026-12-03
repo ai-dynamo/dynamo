@@ -40,7 +40,7 @@ impl WorkerError {
         use dynamo_error::http::{Protocol, public_message_for};
 
         dynamo_error::http::find_canonical_error_in_chain(error)
-            .filter(|error| error.class() == dynamo_runtime::error::ErrorClass::InvalidRequest)
+            .filter(|error| error.class() == dynamo_error::ErrorClass::InvalidRequest)
             .map(|error| {
                 public_message_for(error, Protocol::OpenAi)
                     .unwrap_or_else(|| "Invalid request".to_string())
