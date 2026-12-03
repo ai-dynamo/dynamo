@@ -1002,15 +1002,19 @@ navigation:
             skip-slug: true
             collapsed: true
             contents:
-              - page: In-Process and Sidecar
-                path: pages/developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx
-                slug: sidecar-engines
               - page: Choose an Engine
                 path: pages/developer-guide/knowledge-base/modular-components/backends/choose-an-engine.mdx
                 slug: choose-an-engine
               - page: Switch Engines
                 path: pages/developer-guide/knowledge-base/modular-components/backends/switch-engines.mdx
                 slug: switch-engines
+          - section: Sidecar Engines
+            skip-slug: true
+            collapsed: true
+            contents:
+              - page: In-Process and Sidecar
+                path: pages/developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx
+                slug: sidecar-engines
               - page: Move an Engine to a Sidecar
                 path: pages/developer-guide/knowledge-base/modular-components/backends/move-to-a-sidecar.mdx
                 slug: move-to-a-sidecar

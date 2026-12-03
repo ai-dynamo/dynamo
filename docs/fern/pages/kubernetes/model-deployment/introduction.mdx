@@ -55,3 +55,10 @@ size, or distribute the deployment.
     Install a gang scheduler for workers that span Kubernetes nodes.
   </Card>
 </CardGroup>
+
+## Run the Engine as a Sidecar
+
+By default the engine runs inside the Dynamo worker. To run a stock vLLM, SGLang, or
+TensorRT-LLM server instead, with Dynamo beside it in a sidecar (**Experimental.**),
+see [Deploy with a Sidecar Engine](deploy-with-a-sidecar-engine.mdx). To compare the two,
+see [In-Process and Sidecar Engines](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx).

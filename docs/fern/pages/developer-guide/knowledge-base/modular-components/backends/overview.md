@@ -27,14 +27,22 @@ Work through the section in this order:
 
 To run a sidecar, see [Deploy with a Sidecar Engine](../../../../kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx) on Kubernetes or [locally](../../../../cli/model-deployment/deploy-with-a-sidecar-engine.mdx).
 
-## Run and Change Engines
+## Run an Engine
+
+| Task | Page |
+| --- | --- |
+| Pick an engine, or let a DGDR pick | [Choose an Engine](choose-an-engine.mdx) |
+| Move a deployment to another engine, keeping the frontend and routing | [Switch Engines](switch-engines.mdx) |
+
+## Sidecar Engines
+
+A sidecar engine is a stock vLLM, SGLang, or TensorRT-LLM server running beside a CPU-only Dynamo sidecar (**Experimental.**).
 
 | Task | Page |
 | --- | --- |
 | Compare in-process and sidecar engines | [In-Process and Sidecar Engines](../../concepts/system-architecture/sidecar-backends.mdx) |
-| Pick an engine, or let a DGDR pick | [Choose an Engine](choose-an-engine.mdx) |
-| Move a deployment to another engine, keeping the frontend and routing | [Switch Engines](switch-engines.mdx) |
 | Replace an in-process worker with a sidecar | [Move an Engine to a Sidecar](move-to-a-sidecar.mdx) |
+| Deploy a sidecar engine | [On Kubernetes](../../../../kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx) or [locally](../../../../cli/model-deployment/deploy-with-a-sidecar-engine.mdx) |
 
 ## Engine Guides
 
