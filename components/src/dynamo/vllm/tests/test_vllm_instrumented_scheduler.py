@@ -1752,6 +1752,8 @@ def heartbeat_scheduler(monkeypatch):
     )
     publisher._queue = instrumented_scheduler_module.queue.Queue()
     publisher._seq = count()
+    publisher._decode_only_passes = 0
+    publisher._mixed_passes = 0
     publisher._worker_id = "w"
     publisher._dp_rank = 0
     publisher._pub = MagicMock()
@@ -1855,6 +1857,34 @@ def heartbeat_scheduler(monkeypatch):
         return frames
 
     return stub, clock, heartbeat
+
+
+def test_fpm_frames_carry_cumulative_passes_by_kind(heartbeat_scheduler):
+    """Count decode passes by kind and repeat the totals on heartbeats."""
+    stub, _, heartbeat = heartbeat_scheduler
+    scheduled = instrumented_scheduler_module.ScheduledRequestMetrics
+    decode_only = scheduled(num_decode_requests=4)
+    mixed = scheduled(
+        num_prefill_requests=1, sum_prefill_tokens=512, num_decode_requests=3
+    )
+    prefill_only = scheduled(num_prefill_requests=1, sum_prefill_tokens=512)
+    for kind in (decode_only, mixed, prefill_only, decode_only):
+        stub._publisher._queue.put(
+            instrumented_scheduler_module.ForwardPassMetrics(
+                worker_id="w", wall_time=0.01, scheduled_requests=kind
+            )
+        )
+
+    frames = heartbeat()
+
+    assert [(f.num_decode_only_passes, f.num_mixed_passes) for f in frames] == [
+        (1, 0),
+        (1, 1),
+        (1, 1),
+        (2, 1),
+        (2, 1),
+    ]
+    assert frames[-1].wall_time == 0.0
 
 
 def test_long_pass_without_waiting_never_emits_idle(heartbeat_scheduler):

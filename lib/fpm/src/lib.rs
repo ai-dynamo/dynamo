@@ -333,6 +333,32 @@ struct ForwardPassMetricsSer<'a> {
     queued_requests: QueuedRequestMetricsSer,
     #[serde(skip_serializing_if = "Option::is_none")]
     iteration_id: Option<u64>,
+    num_decode_only_passes: u64,
+    num_mixed_passes: u64,
+}
+
+/// Cumulative completed passes of one DP rank by kind, published as Python
+/// `ForwardPassMetrics.num_decode_only_passes` and `num_mixed_passes`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PassCounts {
+    decode_only: u64,
+    mixed: u64,
+}
+
+impl PassCounts {
+    /// Count `snapshot` if it reports a completed pass that ran decode
+    /// requests: mixed if it also computed prefill tokens. Heartbeats
+    /// (`wall_time_secs == 0.0`) and prefill-only passes are not counted.
+    fn note(&mut self, snapshot: &ForwardPassSnapshot) {
+        if snapshot.wall_time_secs <= 0.0 || snapshot.num_decode_requests == 0 {
+            return;
+        }
+        if snapshot.sum_prefill_tokens > 0 {
+            self.mixed += 1;
+        } else {
+            self.decode_only += 1;
+        }
+    }
 }
 
 fn serialize_fpm_into(
@@ -342,6 +368,7 @@ fn serialize_fpm_into(
     dp_rank: u32,
     counter_id: i64,
     iteration_id: Option<u64>,
+    passes: PassCounts,
 ) -> Result<()> {
     buffer.clear();
     let metrics = ForwardPassMetricsSer {
@@ -368,6 +395,8 @@ fn serialize_fpm_into(
             var_decode_kv_tokens: snapshot.var_queued_decode_kv_tokens,
         },
         iteration_id,
+        num_decode_only_passes: passes.decode_only,
+        num_mixed_passes: passes.mixed,
     };
     metrics
         .serialize(&mut rmp_serde::Serializer::new(buffer).with_struct_map())
@@ -382,7 +411,15 @@ fn serialize_fpm(
     counter_id: i64,
 ) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
-    serialize_fpm_into(&mut buffer, snapshot, worker_id, dp_rank, counter_id, None)?;
+    serialize_fpm_into(
+        &mut buffer,
+        snapshot,
+        worker_id,
+        dp_rank,
+        counter_id,
+        None,
+        PassCounts::default(),
+    )?;
     Ok(buffer)
 }
 
@@ -395,6 +432,7 @@ struct PendingFpm {
     iteration_id: Option<u64>,
     dp_rank: u32,
     counter_id: i64,
+    passes: PassCounts,
 }
 
 /// Live FPM sink that forwards snapshots to the `FpmDirectPublisher`'s
@@ -478,6 +516,7 @@ impl FpmDirectPublisher {
                                     pending.dp_rank,
                                     pending.counter_id,
                                     pending.iteration_id,
+                                    pending.passes,
                                 ) {
                                     Ok(()) => {
                                         tap_direct_fpm(&payload, trace.as_ref());
@@ -525,6 +564,7 @@ impl FpmDirectPublisher {
 
             rt.spawn(async move {
                 let mut counter: i64 = 0;
+                let mut passes = PassCounts::default();
                 let mut own_frame = Duration::ZERO;
                 let heartbeat_sleep = tokio::time::sleep(IDLE_HEARTBEAT_INTERVAL);
                 tokio::pin!(heartbeat_sleep);
@@ -564,11 +604,13 @@ impl FpmDirectPublisher {
                     };
 
                     counter += 1;
+                    passes.note(&snapshot);
                     let _ = pub_tx.send(PendingFpm {
                         snapshot,
                         iteration_id,
                         dp_rank,
                         counter_id: counter,
+                        passes,
                     });
                 }
             });
@@ -763,6 +805,7 @@ mod tests {
             0,
             1,
             None,
+            PassCounts::default(),
         )
         .unwrap();
         serialize_fpm_into(
@@ -772,6 +815,7 @@ mod tests {
             0,
             2,
             None,
+            PassCounts::default(),
         )
         .unwrap();
 
@@ -793,11 +837,29 @@ mod tests {
         let snapshot = ForwardPassSnapshot::default();
         let mut buffer = Vec::new();
 
-        serialize_fpm_into(&mut buffer, &snapshot, "w", 0, 1, None).unwrap();
+        serialize_fpm_into(
+            &mut buffer,
+            &snapshot,
+            "w",
+            0,
+            1,
+            None,
+            PassCounts::default(),
+        )
+        .unwrap();
         let frame: HashMap<String, serde_json::Value> = rmp_serde::from_slice(&buffer).unwrap();
         assert!(!frame.contains_key("iteration_id"));
 
-        serialize_fpm_into(&mut buffer, &snapshot, "w", 0, 2, Some(7)).unwrap();
+        serialize_fpm_into(
+            &mut buffer,
+            &snapshot,
+            "w",
+            0,
+            2,
+            Some(7),
+            PassCounts::default(),
+        )
+        .unwrap();
         let frame: HashMap<String, serde_json::Value> = rmp_serde::from_slice(&buffer).unwrap();
         assert_eq!(frame["iteration_id"], 7);
     }
@@ -828,12 +890,76 @@ mod tests {
         assert_eq!(partial.dp_rank, 7);
     }
 
+    /// A rank counts its completed decode passes by kind, and a heartbeat
+    /// carries the totals so far under the Python field names.
+    #[test]
+    fn pass_counts_count_decode_passes_by_kind() {
+        let pass = |num_decode_requests, sum_prefill_tokens| ForwardPassSnapshot {
+            num_decode_requests,
+            sum_prefill_tokens,
+            wall_time_secs: 0.01,
+            ..Default::default()
+        };
+        let mut passes = PassCounts::default();
+        for snapshot in [
+            pass(4, 0),
+            pass(3, 512),
+            pass(4, 0),
+            pass(0, 512),
+            ForwardPassSnapshot::default(),
+        ] {
+            passes.note(&snapshot);
+        }
+        assert_eq!(
+            passes,
+            PassCounts {
+                decode_only: 2,
+                mixed: 1
+            }
+        );
+
+        let mut buffer = Vec::new();
+        serialize_fpm_into(
+            &mut buffer,
+            &ForwardPassSnapshot::default(),
+            "w",
+            0,
+            5,
+            None,
+            passes,
+        )
+        .unwrap();
+        let frame: HashMap<String, serde_json::Value> = rmp_serde::from_slice(&buffer).unwrap();
+        assert_eq!(frame["num_decode_only_passes"], 2);
+        assert_eq!(frame["num_mixed_passes"], 1);
+    }
+
     /// Verify all 7 expected field names appear in scheduled_requests and
     /// 6 in queued_requests — matching the Python schema exactly.
     #[test]
     fn test_serialize_fpm_field_names() {
         let snapshot = ForwardPassSnapshot::default();
         let bytes = serialize_fpm(&snapshot, "", 0, 0).unwrap();
+
+        // The top-level keys of Python `ForwardPassMetrics.__struct_fields__`,
+        // without `iteration_id`, which is left out when unset.
+        let top: HashMap<String, serde_json::Value> =
+            rmp_serde::from_slice(&bytes).expect("decode failed");
+        let mut top_keys: Vec<&str> = top.keys().map(String::as_str).collect();
+        top_keys.sort_unstable();
+        let mut expected_top = [
+            "version",
+            "worker_id",
+            "dp_rank",
+            "counter_id",
+            "wall_time",
+            "scheduled_requests",
+            "queued_requests",
+            "num_decode_only_passes",
+            "num_mixed_passes",
+        ];
+        expected_top.sort_unstable();
+        assert_eq!(top_keys, expected_top);
 
         // Deserialize the whole thing as nested HashMaps to inspect field names
         #[derive(Deserialize)]

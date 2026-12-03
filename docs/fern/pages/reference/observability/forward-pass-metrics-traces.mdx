@@ -120,7 +120,9 @@ Each line uses the shared gzip JSONL envelope:
         "sum_prefill_tokens": 128,
         "num_decode_requests": 0,
         "sum_decode_kv_tokens": 0
-      }
+      },
+      "num_decode_only_passes": 118,
+      "num_mixed_passes": 31
     }
   }
 }
@@ -137,6 +139,13 @@ rises with each iteration and never repeats, so a counter that starts again cann
 is. TensorRT-LLM workers set it on completed passes. Heartbeats omit it or set it to `null`. So do
 publishers whose ranks step on their own, even when each rank counts its steps, because a consumer
 reads equal ids as one iteration.
+
+`num_decode_only_passes` and `num_mixed_passes` count the completed passes of the rank since its
+publisher started: passes that ran decode requests without and with prefill tokens. Prefill-only
+passes are not counted. Heartbeats repeat the current totals, and the totals start again from 0 when
+the publisher restarts. A frame dropped on the way still adds to the totals of the next frame. The
+vLLM publisher and the Rust publisher, which the mocker and TensorRT-LLM workers use, set them;
+SGLang frames and older workers leave them `null` or omit them.
 
 ## Consuming the Raw FPM Stream
 

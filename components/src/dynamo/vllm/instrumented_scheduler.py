@@ -2577,6 +2577,9 @@ class _FpmPublisherThread:
             maxsize=max_queue_size
         )
         self._seq = count()
+        # Cumulative completed passes by kind, stamped on every frame.
+        self._decode_only_passes = 0
+        self._mixed_passes = 0
         self._worker_id = worker_id
         self._dp_rank = dp_rank
         self._publishing = threading.Event()
@@ -2667,9 +2670,22 @@ class _FpmPublisherThread:
 
     def _send(self, metrics: ForwardPassMetrics) -> bool:
         """Serialize and send one frame, returning whether it reached ZMQ."""
+        # Count a pass even if its frame is dropped below, so the next frame
+        # still carries the right totals. Heartbeats only repeat them.
+        scheduled = metrics.scheduled_requests
+        if metrics.wall_time > 0 and scheduled.num_decode_requests > 0:
+            if scheduled.sum_prefill_tokens > 0:
+                self._mixed_passes += 1
+            else:
+                self._decode_only_passes += 1
         try:
             seq = next(self._seq)
-            metrics = msgspec.structs.replace(metrics, counter_id=seq)
+            metrics = msgspec.structs.replace(
+                metrics,
+                counter_id=seq,
+                num_decode_only_passes=self._decode_only_passes,
+                num_mixed_passes=self._mixed_passes,
+            )
             payload = encode(metrics)
             seq_bytes = seq.to_bytes(8, "big")
             self._pub.send_multipart((b"", seq_bytes, payload), flags=zmq.NOBLOCK)

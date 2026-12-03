@@ -129,28 +129,35 @@ class _MovingAverage:
 
 @dataclass(frozen=True)
 class _PassMixSample:
-    """Per-worker pass mix of one load tick."""
+    """Per-worker pass mix of one load tick.
 
-    decode_passes: int
+    ``mixed_passes``, ``mixed_requests`` and ``mixed_tokens`` describe the
+    sampled latest passes. ``counted_decode_only`` and ``counted_mixed`` are
+    the decode passes the workers' publishers counted since the previous tick.
+    """
+
     mixed_passes: int
     mixed_requests: float
     mixed_tokens: float
+    counted_decode_only: int = 0
+    counted_mixed: int = 0
 
     @classmethod
     def from_iterations(
-        cls, iterations: list[list[ForwardPassMetrics]]
+        cls,
+        iterations: list[list[ForwardPassMetrics]],
+        counted: tuple[int, int] = (0, 0),
     ) -> _PassMixSample:
         by_worker: dict[str, list[ForwardPassMetrics]] = {}
         for metrics_by_rank in iterations:
             for metrics in metrics_by_rank:
                 by_worker.setdefault(metrics.worker_id, []).append(metrics)
 
-        decode_passes = mixed_passes = 0
+        mixed_passes = 0
         mixed_requests = mixed_tokens = 0.0
         for ranks in by_worker.values():
             if not any(m.scheduled_requests.num_decode_requests > 0 for m in ranks):
                 continue
-            decode_passes += 1
             prefill = [
                 m.scheduled_requests
                 for m in ranks
@@ -164,10 +171,11 @@ class _PassMixSample:
             )
             mixed_tokens += sum(r.sum_prefill_tokens for r in prefill) / len(prefill)
         return cls(
-            decode_passes=decode_passes,
             mixed_passes=mixed_passes,
             mixed_requests=mixed_requests,
             mixed_tokens=mixed_tokens,
+            counted_decode_only=counted[0],
+            counted_mixed=counted[1],
         )
 
 
@@ -227,24 +235,68 @@ class _AggPassMix:
         # worker: the ranks of one attention-DP worker finish a pass
         # together, so their FPMs of one tick describe the same pass.
         self._pass_mix: deque[_PassMixSample] = deque(maxlen=_PASS_MIX_WINDOW_TICKS)
+        # Latest (num_decode_only_passes, num_mixed_passes) per
+        # (worker_id, dp_rank), the baseline of the next tick's deltas.
+        self._pass_totals: dict[tuple[str, int], tuple[int, int]] = {}
 
     def observe_load_tick(self, iterations: list[list[ForwardPassMetrics]]) -> None:
-        """Sample the pass mix of one load tick: each worker's latest pass.
+        """Sample the pass mix of one load tick: each worker's latest pass,
+        and the decode passes each worker counted since the previous tick.
 
         Only a load tick is a sample. Bootstrap FPMs and the history that is
         replayed into a rebuilt model tune the fit and are not sampled here.
         """
         if iterations:
-            self._pass_mix.append(_PassMixSample.from_iterations(iterations))
+            self._pass_mix.append(
+                _PassMixSample.from_iterations(
+                    iterations, self._counted_since_last_tick(iterations)
+                )
+            )
 
-    def mixed_pass_share(self) -> Optional[float]:
-        """Share of the sampled decode passes that also carried prefill work
-        (a share of passes, not of time); ``None`` until a decode pass has
-        been sampled in the window."""
-        decode_passes = sum(entry.decode_passes for entry in self._pass_mix)
+    def _counted_since_last_tick(
+        self, iterations: list[list[ForwardPassMetrics]]
+    ) -> tuple[int, int]:
+        """``(decode_only, mixed)`` passes counted since the previous tick,
+        summed over workers. A worker contributes the deltas of its rank with
+        the highest mixed share: the ranks of an attention-DP worker step
+        together, so prefill on any rank slows the whole step.
+
+        A rank's first totals and totals below its previous ones (a restarted
+        publisher) only set the baseline. Frames without totals add nothing.
+        """
+        by_worker: dict[str, list[tuple[int, int]]] = {}
+        for metrics_by_rank in iterations:
+            for metrics in metrics_by_rank:
+                decode_only = metrics.num_decode_only_passes
+                mixed = metrics.num_mixed_passes
+                if decode_only is None or mixed is None:
+                    continue
+                key = (metrics.worker_id, metrics.dp_rank)
+                previous = self._pass_totals.get(key)
+                self._pass_totals[key] = (decode_only, mixed)
+                if previous is None or decode_only < previous[0] or mixed < previous[1]:
+                    continue
+                delta = (decode_only - previous[0], mixed - previous[1])
+                if sum(delta) > 0:
+                    by_worker.setdefault(metrics.worker_id, []).append(delta)
+
+        decode_only_total = mixed_total = 0
+        for deltas in by_worker.values():
+            decode_only, mixed = max(deltas, key=lambda d: d[1] / (d[0] + d[1]))
+            decode_only_total += decode_only
+            mixed_total += mixed
+        return (decode_only_total, mixed_total)
+
+    def counted_mixed_share(self) -> Optional[float]:
+        """Share of the counted decode passes in the window that also carried
+        prefill work; ``None`` until a counted decode pass is in the window."""
+        mixed = sum(entry.counted_mixed for entry in self._pass_mix)
+        decode_passes = mixed + sum(
+            entry.counted_decode_only for entry in self._pass_mix
+        )
         if decode_passes == 0:
             return None
-        return sum(entry.mixed_passes for entry in self._pass_mix) / decode_passes
+        return mixed / decode_passes
 
     def prefill_of_mixed_pass(self) -> Optional[tuple[int, int]]:
         """Mean per-rank ``(requests, tokens)`` of prefill in a mixed pass."""
@@ -447,16 +499,17 @@ class AISCoreEnginePerfModel:
     def _expected_decode_itl(
         self, metrics_by_rank: list[ForwardPassMetrics], prefill_share_scale: float
     ) -> Optional[float]:
-        """Expected decode-pass duration, ``1 / ((1 - s) / T_decode_only + s / T_mixed)``.
+        """Expected decode-pass duration, ``(1 - s) * T_decode_only + s * T_mixed``.
 
-        ``s`` is ``mixed_pass_share`` scaled by ``prefill_share_scale`` (the
+        ``s`` is ``counted_mixed_share`` scaled by ``prefill_share_scale`` (the
         consolidation factor) and clamped to ``[0, 1]``. Returns the default
-        (worst-case) estimate while no decode pass has been sampled in the
-        window or the fit has no positive answer for either duration.
+        (worst-case) estimate while no counted decode pass is in the window
+        (publishers that do not count, such as SGLang's, and offline replay)
+        or the fit has no positive answer for either duration.
         """
         typical = self._prefill_workload.typical_prefill_for_mixed_itl()
         worst_case = self._decode_pass_seconds(metrics_by_rank, typical)
-        share = self._pass_mix.mixed_pass_share()
+        share = self._pass_mix.counted_mixed_share()
         if share is None:
             return worst_case
 
@@ -473,11 +526,9 @@ class AISCoreEnginePerfModel:
         )
         if mixed is None or mixed <= 0.0:
             return worst_case
-        # TODO: the sampled share is a share of passes, not of time, so on
-        # average this form is below the mean inter-token latency, less so
-        # as passes of one kind come in longer runs. An exact estimate needs
-        # the engine to report pass counts by kind.
-        return 1.0 / ((1.0 - scaled_share) / decode_only + scaled_share / mixed)
+        # A share of passes, so the mean pass duration is the pass-weighted
+        # (arithmetic) mean.
+        return (1.0 - scaled_share) * decode_only + scaled_share * mixed
 
     def _decode_pass_seconds(
         self,
@@ -809,6 +860,9 @@ def _fpm_to_ais_dict(metrics: ForwardPassMetrics) -> dict[str, Any]:
         )
     if metrics.version == 0:
         payload["version"] = FPM_VERSION
+    # Pass counts feed the expected ITL, not the forward-pass model.
+    payload.pop("num_decode_only_passes", None)
+    payload.pop("num_mixed_passes", None)
     return payload
 
 
