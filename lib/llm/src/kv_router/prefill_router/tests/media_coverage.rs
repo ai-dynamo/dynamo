@@ -28,14 +28,26 @@ enum Media<'a> {
     NativeWithoutRouting,
     Blocks(&'a [usize]),
     Pads(&'a [(usize, usize)]),
+    RepeatedImage { transferred: usize },
+    Mixed,
+    Grouped,
+    Marked { valid: bool },
+    PaddedTail,
+    PromptLogprobs,
 }
 
 fn request_with_media(media: Media<'_>, seed: u32) -> PreprocessedRequest {
+    let media_layout = match media {
+        Media::RepeatedImage { .. } | Media::Mixed => Media::Pads(&[(1, 3), (17, 20)]),
+        Media::Grouped | Media::Marked { .. } | Media::PromptLogprobs => Media::Pads(&[(1, 3)]),
+        Media::PaddedTail => Media::Pads(&[(45, 49)]),
+        layout => layout,
+    };
     let mut request = inference_request();
     let mut tokens: Vec<u32> = (seed..seed + 64).collect();
     request.token_ids = Arc::new(tokens.clone());
     let mut blocks = vec![None; 4];
-    let count = match media {
+    let count = match media_layout {
         Media::Text => {
             Arc::make_mut(&mut request.token_ids)[0] = pad_value_for_mm_hash(200);
             return request;
@@ -75,6 +87,7 @@ fn request_with_media(media: Media<'_>, seed: u32) -> PreprocessedRequest {
             request.extra_args = Some(serde_json::json!({"mm_hashes": hashes}));
             spans.len()
         }
+        _ => unreachable!("special cases have a concrete media layout"),
     };
     request.mm_routing_info = Some(MmRoutingInfo {
         routing_token_ids: tokens,
@@ -87,6 +100,56 @@ fn request_with_media(media: Media<'_>, seed: u32) -> PreprocessedRequest {
             .map(|index| MultimodalData::RawUrl(format!("https://example.org/image-{index}.png")))
             .collect(),
     )]));
+    let routing = request.mm_routing_info.as_mut().unwrap();
+    let hash = || format!("{:016x}{}", 200, "1".repeat(48));
+    match media {
+        Media::RepeatedImage { transferred } => {
+            routing.routing_token_ids[17..20].fill(pad_value_for_mm_hash(200));
+            let hash = hash();
+            let specs =
+                vec![serde_json::json!({"field_name": "__pickled_kwargs_item__"}); transferred];
+            request.extra_args = Some(serde_json::json!({
+                "mm_hashes_by_modality": {"image": [&hash, &hash]},
+                "mm_kwargs_nixl": {"tensor_specs": specs, "mm_hashes": [&hash, &hash]}
+            }));
+            if transferred == count {
+                request.multi_modal_data = None;
+            }
+        }
+        Media::Mixed => {
+            routing.routing_token_ids[1..3].copy_from_slice(&request.token_ids[1..3]);
+            routing.block_mm_infos = vec![
+                Some(BlockExtraInfo {
+                    mm_objects: vec![BlockMmObjectInfo {
+                        mm_hash: 200,
+                        offsets: vec![(1, 3)],
+                    }],
+                }),
+                None,
+            ];
+            request.extra_args = Some(serde_json::json!({
+                "mm_hashes_by_modality": {"image": ["00000000000000c8"], "video": ["00000000000000c9"]}
+            }));
+        }
+        Media::Grouped => {
+            request.extra_args =
+                Some(serde_json::json!({"mm_hashes_by_modality": {"image": [hash()]}}));
+        }
+        Media::Marked { valid } => {
+            let marker = if valid {
+                mark_mm_hash_for_extra_key(200)
+            } else {
+                hash()
+            };
+            request.extra_args = Some(serde_json::json!({"dynamo_mm_routing_hashes": [marker]}));
+        }
+        Media::PaddedTail => {
+            routing.expanded_prompt_len = 49;
+            routing.routing_token_ids[49..].fill(0);
+        }
+        Media::PromptLogprobs => request.output_options.prompt_logprobs = Some(1),
+        _ => {}
+    }
     request
 }
 
@@ -102,216 +165,129 @@ async fn plans_media_bypass_for_the_actual_rank_and_indexed_prefix() {
     });
     assert!(router.decode_routing_host.set(host.clone()).is_ok());
 
+    // The labels are only used for failure output. Request and cache inputs are
+    // selected independently, including for the repeated-image cases.
+    use Media::*;
+    use StorageTier::{Device, Disk, HostPinned};
     let cases = [
-        ("text / zero overlap", Media::Text, 0, 0, 0, true),
-        ("UUID only / unknown", Media::UuidOnly, 0, 0, 0, false),
-        (
-            "native media / unknown",
-            Media::NativeWithoutRouting,
-            0,
-            0,
-            0,
-            false,
-        ),
+        ("text / zero overlap", Text, &[][..], true),
+        ("UUID only / unknown", UuidOnly, &[], false),
+        ("native media / unknown", NativeWithoutRouting, &[], false),
         (
             "block metadata / fully covered",
-            Media::Blocks(&[0]),
-            1,
-            0,
-            0,
+            Blocks(&[0]),
+            &[(1, Device, 1)],
             true,
         ),
-        ("text prefix only", Media::Blocks(&[1]), 1, 0, 0, false),
-        ("media / zero overlap", Media::Blocks(&[0]), 0, 0, 0, false),
+        ("text prefix only", Blocks(&[1]), &[(1, Device, 1)], false),
+        ("media / zero overlap", Blocks(&[0]), &[], false),
         (
             "two objects / all covered",
-            Media::Blocks(&[0, 1]),
-            2,
-            0,
-            0,
+            Blocks(&[0, 1]),
+            &[(1, Device, 2)],
             true,
         ),
         (
             "two objects / partially covered",
-            Media::Blocks(&[0, 1]),
-            1,
-            0,
-            0,
+            Blocks(&[0, 1]),
+            &[(1, Device, 1)],
             false,
         ),
         (
-            "pad-only / ends on the boundary",
-            Media::Pads(&[(17, 32)]),
-            2,
-            0,
-            0,
+            "pad ends on boundary",
+            Pads(&[(17, 32)]),
+            &[(1, Device, 2)],
             true,
         ),
         (
-            "pad-only / spans the boundary",
-            Media::Pads(&[(17, 33)]),
-            2,
-            0,
-            0,
+            "pad spans boundary",
+            Pads(&[(17, 33)]),
+            &[(1, Device, 2)],
             false,
         ),
         (
-            "pad-only / starts on the boundary",
-            Media::Pads(&[(32, 33)]),
-            2,
-            0,
-            0,
+            "pad starts on boundary",
+            Pads(&[(32, 33)]),
+            &[(1, Device, 2)],
             false,
         ),
         (
-            "pad-only / two objects",
-            Media::Pads(&[(1, 3), (17, 32)]),
-            2,
-            0,
-            0,
+            "two pad objects",
+            Pads(&[(1, 3), (17, 32)]),
+            &[(1, Device, 2)],
             true,
         ),
         (
-            "repeated image / partial transfer / second occurrence uncovered",
-            Media::Pads(&[(1, 3), (17, 20)]),
-            1,
-            0,
-            0,
+            "second occurrence uncovered",
+            RepeatedImage { transferred: 1 },
+            &[(1, Device, 1)],
             false,
         ),
         (
-            "repeated image / full transfer / both occurrences covered",
-            Media::Pads(&[(1, 3), (17, 20)]),
-            2,
-            0,
-            0,
+            "both occurrences covered",
+            RepeatedImage { transferred: 2 },
+            &[(1, Device, 2)],
             true,
         ),
         (
-            "mixed media / block metadata and later pad",
-            Media::Pads(&[(1, 3), (17, 20)]),
-            1,
-            0,
-            0,
+            "mixed block metadata and pad",
+            Mixed,
+            &[(1, Device, 1)],
+            false,
+        ),
+        ("grouped hashes", Grouped, &[(1, Device, 1)], true),
+        (
+            "valid vLLM marker",
+            Marked { valid: true },
+            &[(1, Device, 1)],
+            true,
+        ),
+        (
+            "invalid vLLM marker",
+            Marked { valid: false },
+            &[(1, Device, 1)],
             false,
         ),
         (
-            "grouped frontend hashes",
-            Media::Pads(&[(1, 3)]),
-            1,
-            0,
-            0,
-            true,
-        ),
-        (
-            "vLLM routing hash marker",
-            Media::Pads(&[(1, 3)]),
-            1,
-            0,
-            0,
-            true,
-        ),
-        (
-            "invalid vLLM routing hash marker",
-            Media::Pads(&[(1, 3)]),
-            1,
-            0,
-            0,
+            "other rank is warm",
+            Blocks(&[1]),
+            &[(0, Device, 2), (1, Device, 1)],
             false,
         ),
-        ("other DP rank is warm", Media::Blocks(&[1]), 1, 0, 0, false),
-        ("host credit rounds up", Media::Blocks(&[1]), 1, 1, 0, false),
-        ("disk credit rounds up", Media::Blocks(&[1]), 1, 0, 2, false),
+        (
+            "host credit rounds up",
+            Blocks(&[1]),
+            &[(1, Device, 1), (1, HostPinned, 1)],
+            false,
+        ),
+        (
+            "disk credit rounds up",
+            Blocks(&[1]),
+            &[(1, Device, 1), (1, Disk, 2)],
+            false,
+        ),
         (
             "media in final aligned block",
-            Media::Pads(&[(60, 64)]),
-            4,
-            0,
-            0,
+            Pads(&[(60, 64)]),
+            &[(1, Device, 4)],
             false,
         ),
         (
             "media in final padded block",
-            Media::Pads(&[(45, 49)]),
-            4,
-            0,
-            0,
+            PaddedTail,
+            &[(1, Device, 4)],
             false,
         ),
         (
-            "media / prompt logprobs",
-            Media::Pads(&[(1, 3)]),
-            2,
-            0,
-            0,
+            "media with prompt logprobs",
+            PromptLogprobs,
+            &[(1, Device, 2)],
             false,
         ),
     ];
     let mut mismatches = Vec::new();
-    for (index, (name, media, device, host_blocks, disk, expect_bypass)) in
-        cases.into_iter().enumerate()
-    {
+    for (index, (name, media, cache, expect_bypass)) in cases.into_iter().enumerate() {
         let mut request = request_with_media(media, 1000 + index as u32 * 64);
-        if name == "media in final padded block" {
-            let info = request.mm_routing_info.as_mut().unwrap();
-            info.expanded_prompt_len = 49;
-            info.routing_token_ids[49..].fill(0);
-        }
-        if name == "media / prompt logprobs" {
-            request.output_options.prompt_logprobs = Some(1);
-        }
-        match name {
-            "repeated image / partial transfer / second occurrence uncovered"
-            | "repeated image / full transfer / both occurrences covered" => {
-                let full_transfer = device == 2;
-                let hash = format!("{:016x}{}", 200, "1".repeat(48));
-                request.mm_routing_info.as_mut().unwrap().routing_token_ids[17..20]
-                    .fill(pad_value_for_mm_hash(200));
-                let tensor_specs = vec![
-                    serde_json::json!({"field_name": "__pickled_kwargs_item__"});
-                    if full_transfer { 2 } else { 1 }
-                ];
-                request.extra_args = Some(serde_json::json!({
-                    "mm_hashes_by_modality": {"image": [&hash, &hash]},
-                    "mm_kwargs_nixl": {"tensor_specs": tensor_specs, "mm_hashes": [&hash, &hash]}
-                }));
-                if full_transfer {
-                    request.multi_modal_data = None;
-                }
-            }
-            "mixed media / block metadata and later pad" => {
-                let routing = request.mm_routing_info.as_mut().unwrap();
-                routing.routing_token_ids[1..3].copy_from_slice(&request.token_ids[1..3]);
-                routing.block_mm_infos = vec![
-                    Some(BlockExtraInfo {
-                        mm_objects: vec![BlockMmObjectInfo {
-                            mm_hash: 200,
-                            offsets: vec![(1, 3)],
-                        }],
-                    }),
-                    None,
-                ];
-                request.extra_args = Some(serde_json::json!({
-                    "mm_hashes_by_modality": {"image": ["00000000000000c8"], "video": ["00000000000000c9"]}
-                }));
-            }
-            "grouped frontend hashes" => {
-                request.extra_args = Some(serde_json::json!({
-                    "mm_hashes_by_modality": { "image": [format!("{:016x}{}", 200, "1".repeat(48))] }
-                }));
-            }
-            "vLLM routing hash marker" => {
-                request.extra_args = Some(serde_json::json!({
-                    "dynamo_mm_routing_hashes": [mark_mm_hash_for_extra_key(200)]
-                }));
-            }
-            "invalid vLLM routing hash marker" => {
-                request.extra_args = Some(serde_json::json!({
-                    "dynamo_mm_routing_hashes": [format!("{:016x}{}", 200, "1".repeat(48))]
-                }));
-            }
-            _ => {}
-        }
         let hints = request.routing_mut();
         hints.decode_worker_id = Some(worker);
         hints.dp_rank = Some(1);
@@ -328,60 +304,40 @@ async fn plans_media_bypass_for_the_actual_rank_and_indexed_prefix() {
         .map(|hash| hash.0)
         .collect();
         let indexer = host.kv_router().indexer();
-        for (event, (rank, start, end, tier)) in [
-            (
-                0,
-                0,
-                if name == "other DP rank is warm" {
-                    2
-                } else {
-                    0
-                },
-                StorageTier::Device,
-            ),
-            (1, 0, device, StorageTier::Device),
-            (1, device, device + host_blocks, StorageTier::HostPinned),
-            (
-                1,
-                device + host_blocks,
-                device + host_blocks + disk,
-                StorageTier::Disk,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if start != end {
-                indexer
-                    .try_apply_event(store_event(
-                        worker,
-                        rank,
-                        (index * 4 + event + 1) as u64,
-                        &hashes[..start],
-                        &hashes[start..end],
-                        tier,
-                    ))
+        let mut prefix = [0; 2];
+        for (event, &(rank, tier, blocks)) in cache.iter().enumerate() {
+            let start = prefix[rank as usize];
+            let end = start + blocks;
+            indexer
+                .try_apply_event(store_event(
+                    worker,
+                    rank,
+                    (index * 4 + event + 1) as u64,
+                    &hashes[..start],
+                    &hashes[start..end],
+                    tier,
+                ))
+                .await
+                .unwrap();
+            prefix[rank as usize] = end;
+            if tier != Device {
+                let (Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. }) =
+                    indexer
+                else {
+                    panic!("fixture requires a local indexer");
+                };
+                lower_tier
+                    .get(tier)
+                    .unwrap()
+                    .flush_and_wait()
                     .await
                     .unwrap();
-                if tier != StorageTier::Device {
-                    let (Indexer::Single { lower_tier, .. }
-                    | Indexer::Concurrent { lower_tier, .. }) = indexer
-                    else {
-                        panic!("fixture requires a local indexer");
-                    };
-                    lower_tier
-                        .get(tier)
-                        .unwrap()
-                        .flush_and_wait()
-                        .await
-                        .unwrap();
-                }
             }
         }
         flush(indexer).await;
 
         let mut request = SingleIn::new(request);
-        if host_blocks + disk != 0 {
+        if cache.iter().any(|&(_, tier, _)| tier != Device) {
             let signals = host
                 .preview_kv_route(&request, RequestPhase::Decode)
                 .await
@@ -635,70 +591,19 @@ async fn continuation_prefill_host(
     runtime: dynamo_runtime::Runtime,
     dispatch: ContinuationPrefillDispatch,
 ) -> (Arc<PrefillBinding>, WorkerWithDpRank) {
-    use crate::kv_router::{KvRouter, LlmDispatch};
-    use crate::worker_type::WorkerType;
-    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
-    use dynamo_runtime::{DistributedRuntime, distributed::DistributedConfig};
-
-    let distributed = DistributedRuntime::new(runtime, DistributedConfig::process_local())
-        .await
-        .unwrap();
-    let endpoint = distributed
-        .namespace("media-coverage-eviction")
-        .unwrap()
-        .component("prefill")
-        .unwrap()
-        .endpoint("generate");
-    let endpoint_id = endpoint.id();
-    let client = endpoint.client().await.unwrap();
-    endpoint.register_endpoint_instance().await.unwrap();
-    let worker = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        client.wait_for_instances(),
-    )
-    .await
-    .unwrap()
-    .unwrap()[0]
-        .id();
-    let (_workers_tx, workers) =
-        watch::channel(HashMap::from([(worker, ModelRuntimeConfig::default())]));
-    let parent_token = distributed.child_token();
-    let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
-        endpoint,
-        client.clone(),
-        workers,
-        None,
-        16,
-        SelectionPolicySource::Registry,
-        Some(KvRouterConfig {
-            skip_initial_worker_wait: true,
-            use_kv_events: false,
-            ..Default::default()
-        }),
-        None,
-        Some(WorkerType::Prefill),
-        "prefill",
-        None,
+    let (router, endpoint_id, worker) = conditional_test_worker(
+        runtime,
+        crate::worker_type::WorkerType::Prefill,
         false,
         None,
-        None,
-        dynamo_state_sync::load::SchedulerLoadSender::disabled(parent_token.child_token()),
-        parent_token,
-        false,
+        Arc::new(dispatch),
     )
-    .await
-    .unwrap();
-    let router = RoutingHost::builder(client, RouterMode::KV)
-        .kv_router(Arc::new(chooser))
-        .dispatch(Arc::new(dispatch) as LlmDispatch)
-        .build()
-        .await
-        .unwrap();
+    .await;
     (
         Arc::new(PrefillBinding {
             target_id: WorkerSetTargetId::Legacy(endpoint_id.clone()),
             endpoint_id,
-            router: Arc::new(router),
+            router,
             prefill_router_mode: RouterMode::KV,
         }),
         WorkerWithDpRank::new(worker, 0),

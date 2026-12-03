@@ -1550,12 +1550,30 @@ mod tests {
         Arc<RoutingHost>,
         Arc<RecordingDecodeDispatch>,
     ) {
-        use crate::kv_router::KvRouter;
-        use crate::kv_router::LlmDispatch;
-        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
-        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+        let runtime = dynamo_runtime::Runtime::from_current().unwrap();
+        let dispatch = Arc::new(RecordingDecodeDispatch::default());
+        let (host, _, _) = conditional_test_worker(
+            runtime.clone(),
+            crate::worker_type::WorkerType::Decode,
+            use_kv_events,
+            predicted_ttl_secs,
+            dispatch.clone(),
+        )
+        .await;
+        (runtime, host, dispatch)
+    }
 
-        let runtime = Runtime::from_current().unwrap();
+    async fn conditional_test_worker(
+        runtime: dynamo_runtime::Runtime,
+        role: crate::worker_type::WorkerType,
+        use_kv_events: bool,
+        predicted_ttl_secs: Option<f64>,
+        dispatch: crate::kv_router::LlmDispatch,
+    ) -> (Arc<RoutingHost>, EndpointId, u64) {
+        use crate::kv_router::KvRouter;
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_runtime::{DistributedRuntime, distributed::DistributedConfig};
+
         let distributed =
             DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
                 .await
@@ -1563,12 +1581,20 @@ mod tests {
         let endpoint = distributed
             .namespace("conditional-bypass-marker")
             .unwrap()
-            .component("decode")
+            .component(role.as_str())
             .unwrap()
             .endpoint("generate");
+        let endpoint_id = endpoint.id();
         let client = endpoint.client().await.unwrap();
         endpoint.register_endpoint_instance().await.unwrap();
-        let worker_id = client.wait_for_instances().await.unwrap()[0].id();
+        let worker_id = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.wait_for_instances(),
+        )
+        .await
+        .unwrap()
+        .unwrap()[0]
+            .id();
         let (_workers_tx, workers) = watch::channel(HashMap::from([(
             worker_id,
             ModelRuntimeConfig {
@@ -1579,7 +1605,7 @@ mod tests {
         let config = KvRouterConfig {
             skip_initial_worker_wait: true,
             use_kv_events,
-            conditional_disagg_enabled: true,
+            conditional_disagg_enabled: role == crate::worker_type::WorkerType::Decode,
             router_predicted_ttl_secs: predicted_ttl_secs,
             router_event_threads: 1,
             router_track_active_blocks: false,
@@ -1595,28 +1621,25 @@ mod tests {
             SelectionPolicySource::Registry,
             Some(config),
             None,
-            Some(crate::worker_type::WorkerType::Decode),
-            "decode",
+            Some(role),
+            role.as_str(),
             None,
             false,
             None,
             None,
             dynamo_state_sync::load::SchedulerLoadSender::disabled(parent_token.child_token()),
             parent_token,
-            true,
+            role == crate::worker_type::WorkerType::Decode,
         )
         .await
         .unwrap();
-        let dispatch = Arc::new(RecordingDecodeDispatch::default());
-        let host = Arc::new(
-            RoutingHost::builder(client, RouterMode::KV)
-                .kv_router(Arc::new(chooser))
-                .dispatch(Arc::clone(&dispatch) as LlmDispatch)
-                .build()
-                .await
-                .unwrap(),
-        );
-        (runtime, host, dispatch)
+        let host = RoutingHost::builder(client, RouterMode::KV)
+            .kv_router(Arc::new(chooser))
+            .dispatch(dispatch)
+            .build()
+            .await
+            .unwrap();
+        (Arc::new(host), endpoint_id, worker_id)
     }
 
     #[tokio::test]
