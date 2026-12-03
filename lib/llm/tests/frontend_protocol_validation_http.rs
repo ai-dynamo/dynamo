@@ -152,7 +152,7 @@ async fn chat_custom_tools_unary_stream_and_replay_preserve_openai_shapes() {
             let captured = svc.engine.take_requests().await;
             assert_eq!(captured.len(),2);
             for request in &captured {
-                let worker = request.python_chat_processor_request_json(&Default::default()).unwrap();
+                let worker = request.python_chat_processor_request_json(Default::default()).unwrap();
                 assert_eq!(worker["tools"][0]["type"],"function");
                 assert!(worker["tools"][0].get("custom").is_none());
                 assert_eq!(worker["tools"][0]["function"]["parameters"]["properties"]["input"]["type"],"string");

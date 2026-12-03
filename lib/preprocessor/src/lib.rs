@@ -21882,7 +21882,7 @@ mod tests {
             let mut chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
             chat.normalize_responses_tools(true).unwrap();
             let python = chat
-                .python_chat_processor_request_json(&mdc.runtime_config)
+                .python_chat_processor_request_json(mdc.runtime_config.configured_parsers())
                 .unwrap();
             let spark = parser.is_some();
             assert_eq!(

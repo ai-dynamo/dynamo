@@ -6,6 +6,7 @@ members = [
     "lib/llm",
     "lib/frontend-protocols",
     "lib/model-card",
+    "lib/model-card-types",
     "lib/telemetry",
     "lib/preprocessor",
     "lib/state-sync",
@@ -117,6 +118,7 @@ dynamo-truthy = { path = "lib/truthy", version = "1.8.0" }
 dynamo-error = { path = "lib/error", version = "1.8.0" }
 dynamo-frontend-protocols = { path = "lib/frontend-protocols", version = "1.8.0" }
 dynamo-model-card = { path = "lib/model-card", version = "1.8.0" }
+dynamo-model-card-types = { path = "lib/model-card-types", version = "1.8.0" }
 dynamo-telemetry = { path = "lib/telemetry", version = "1.8.0" }
 dynamo-preprocessor = { path = "lib/preprocessor", version = "1.8.0" }
 dynamo-state-sync = { path = "lib/state-sync", version = "1.8.0" }

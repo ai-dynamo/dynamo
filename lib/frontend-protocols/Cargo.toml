@@ -23,7 +23,7 @@ dynamo-admission = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-kv-hints = { workspace = true }
 dynamo-lora = { workspace = true }
-dynamo-model-card = { workspace = true }
+dynamo-model-card-types = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-scheduler = { workspace = true }

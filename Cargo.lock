@@ -2727,7 +2727,7 @@ dependencies = [
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
  "dynamo-lora",
- "dynamo-model-card",
+ "dynamo-model-card-types",
  "dynamo-parsers",
  "dynamo-parsers-v2",
  "dynamo-protocols 10.0.2",
@@ -3430,6 +3430,7 @@ dependencies = [
  "dynamo-kv-indexer",
  "dynamo-kv-router",
  "dynamo-lora",
+ "dynamo-model-card-types",
  "dynamo-parsers",
  "dynamo-parsers-v2",
  "dynamo-renderer",
@@ -3441,7 +3442,6 @@ dependencies = [
  "dynamo-tokenizers",
  "either",
  "futures",
- "half",
  "hf-hub",
  "json-five",
  "libc",
@@ -3463,6 +3463,19 @@ dependencies = [
  "url",
  "utoipa 5.5.0",
  "uuid",
+ "validator",
+]
+
+[[package]]
+name = "dynamo-model-card-types"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "dynamo-parsers",
+ "dynamo-parsers-v2",
+ "half",
+ "serde",
+ "serde_json",
  "validator",
 ]
 

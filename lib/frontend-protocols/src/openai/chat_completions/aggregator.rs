@@ -702,7 +702,7 @@ impl DeltaAggregator {
         let is_mistral = super::unified_parser::selected_batch_family(
             parsing_options.tool_call_parser.as_deref(),
             parsing_options.reasoning_parser.as_deref(),
-        ) == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY);
+        ) == Some(dynamo_model_card_types::parser_family::MISTRAL_UNIFIED_FAMILY);
         for choice in aggregator.choices.values_mut() {
             if choice.tool_call_chunks.is_empty() {
                 continue;
@@ -845,7 +845,8 @@ impl DeltaAggregator {
                         }
                     }
                     Err(error)
-                        if family == dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY =>
+                        if family
+                            == dynamo_model_card_types::parser_family::BEAM_UNIFIED_FAMILY =>
                     {
                         return Err(DynamoError::builder()
                             .class(dynamo_runtime::error::ErrorClass::Internal)
@@ -3092,7 +3093,7 @@ mod tests {
                     None,
                     false,
                     dynamo_parsers_v2::UnifiedParserStartingState::Response,
-                    dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY,
+                    dynamo_model_card_types::parser_family::MISTRAL_UNIFIED_FAMILY,
                 );
 
                 let response = DeltaAggregator::apply_with_tool_terminal_policy(
@@ -3168,7 +3169,7 @@ mod tests {
             None,
             false,
             dynamo_parsers_v2::UnifiedParserStartingState::Response,
-            dynamo_model_card::parser_family::KIMI_K2_UNIFIED_FAMILY,
+            dynamo_model_card_types::parser_family::KIMI_K2_UNIFIED_FAMILY,
         )
         .collect::<Vec<_>>()
         .await;
