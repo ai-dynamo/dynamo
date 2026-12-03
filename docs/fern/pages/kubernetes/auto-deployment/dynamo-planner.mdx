@@ -55,8 +55,8 @@ spec:
 | Throughput-based (`enable_throughput_scaling`) | Forecast traffic and estimate capacity needed for the latency targets | 180 seconds |
 | Load-based (`enable_load_scaling`) | Read current engine load and correct short-term overload | 5 seconds |
 
-Keep the predictive interval longer than the reactive interval. At least one
-method must be enabled. Under `sla`, predictive sizing is on and reactive
+When both methods are enabled, the reactive interval must be shorter than the
+predictive interval. At least one method must be enabled. Under `sla`, predictive sizing is on and reactive
 correction is off by default; the example explicitly enables both.
 
 <Note>
