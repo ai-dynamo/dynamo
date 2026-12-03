@@ -514,6 +514,57 @@ status codes, and active worker checks.
 </Step>
 </Steps>
 
+### Hold a Worker Pod Until the Frontends Admit It
+
+**Experimental.** To keep a new worker Pod unready until the frontends of its graph can route to
+it, set `experimental.frontendReadinessGate` on the worker component:
+
+```yaml
+spec:
+  components:
+  - name: worker
+    type: worker
+    experimental:
+      frontendReadinessGate: {}
+```
+
+The operator adds the readiness gate `nvidia.com/dynamo-frontend-admitted` to the worker Pods. For
+each new Pod, the operator asks every running frontend Pod of the same DynamoGraphDeployment
+whether it has admitted the worker, and sets the Pod condition to `True` when all of them have. A
+rollout therefore replaces the next worker only after the frontends have admitted the previous
+one. The condition stays `True` for the life of the Pod, including across container restarts.
+
+To see why a Pod is still held, read the condition:
+
+```bash
+kubectl get pod <worker-pod> \
+  -o jsonpath='{.status.conditions[?(@.type=="nvidia.com/dynamo-frontend-admitted")]}'
+```
+
+| Reason | Meaning |
+| --- | --- |
+| `FrontendsAdmitted` | Every running frontend Pod of the graph has admitted the worker |
+| `NoFrontends` | No frontend Pod of the graph was running, so the operator opened the gate without asking |
+| `WorkerNotRegistered` | The worker has not registered with Kubernetes discovery yet |
+| `WaitingForFrontends` | At least one frontend has not admitted the worker yet |
+| `FrontendUnsupported` | A frontend answered `404`: it runs a Dynamo version without the admission route |
+| `FrontendUnreachable` | A frontend did not answer the operator. A frontend that serves TLS causes this |
+
+While a Pod is held, the operator asks again after a delay that grows from 1 second to 30 seconds.
+After 5 minutes it emits a `FrontendAdmissionStalled` warning event on the Pod. It never opens the
+gate without the answers.
+
+The gate has these limits:
+
+- The operator asks only the frontend Pods of the same DynamoGraphDeployment. A frontend of
+  another graph that also routes to the worker is not asked.
+- A frontend that starts after a Pod was admitted is not asked about that Pod.
+- A frontend that serves TLS cannot be asked yet.
+- For the component types, discovery mode, and features that the gate supports, see
+  [`frontendReadinessGate`](../../reference/kubernetes-api/dynamo-component-deployment.mdx#experimentalspec).
+- For what a frontend checks before it admits a worker, see
+  [Worker Admission](../../reference/observability/health-checks.mdx#worker-admission).
+
 ## Troubleshoot Collection
 
 ### Metrics Do Not Appear in Prometheus

@@ -7,10 +7,12 @@ package controller
 
 import (
 	"fmt"
+	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	lpxcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/lpx"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/frontendadmission"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gpu"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/modelendpoint"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/secret"
@@ -211,6 +213,21 @@ func SetupGMSPodReplacement(mgr ctrl.Manager, opts SetupOptions) error {
 		runtimeConfig: opts.RuntimeConfig,
 	}).setupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create GMS Pod replacement controller: %w", err)
+	}
+	return nil
+}
+
+// SetupFrontendAdmission registers the controller that opens the frontend readiness gate of worker Pods.
+func SetupFrontendAdmission(mgr ctrl.Manager, opts SetupOptions) error {
+	if err := (&FrontendAdmissionReconciler{
+		Client:        mgr.GetClient(),
+		Config:        opts.Config,
+		RuntimeConfig: opts.RuntimeConfig,
+		Recorder:      mgr.GetEventRecorder(frontendAdmissionControllerName),
+		Prober:        frontendadmission.NewHTTPProber(),
+		Now:           time.Now,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("unable to create FrontendAdmission controller: %w", err)
 	}
 	return nil
 }

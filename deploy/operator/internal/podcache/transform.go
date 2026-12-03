@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gms"
 )
 
@@ -92,6 +93,8 @@ func projectSpec(in corev1.PodSpec) corev1.PodSpec {
 		InitContainers: projectInitContainers(in.InitContainers),
 		// Topology label discovery inspects DownwardAPI label field paths.
 		Volumes: projectTopologyVolumes(in.Volumes),
+		// Frontend admission acts on Pods that declare its readiness gate.
+		ReadinessGates: in.ReadinessGates,
 	}
 }
 
@@ -105,9 +108,25 @@ func projectContainers(in []corev1.Container) []corev1.Container {
 			Name:    in[i].Name,
 			Command: in[i].Command,
 			Args:    in[i].Args,
+			// Frontend admission probes a frontend on its HTTP port.
+			Ports: projectHTTPPorts(in[i].Ports),
 		}
 	}
 	return out
+}
+
+// projectHTTPPorts keeps the number of the container port that serves HTTP.
+func projectHTTPPorts(in []corev1.ContainerPort) []corev1.ContainerPort {
+	for i := range in {
+		if in[i].Name != consts.DynamoContainerPortName {
+			continue
+		}
+		return []corev1.ContainerPort{{
+			Name:          in[i].Name,
+			ContainerPort: in[i].ContainerPort,
+		}}
+	}
+	return nil
 }
 
 func projectInitContainers(in []corev1.Container) []corev1.Container {
@@ -167,8 +186,11 @@ func projectStatus(in corev1.PodStatus) corev1.PodStatus {
 		// lifecycle phase.
 		Phase: in.Phase,
 		// Model endpoint classification requires Ready; Snapshot-aware GMS
-		// replacement requires the public restore outcome.
+		// replacement requires the public restore outcome; frontend admission
+		// requires the state of its readiness gate.
 		Conditions: projectConditions(in.Conditions),
+		// Frontend admission probes a frontend on its Pod IP.
+		PodIP: in.PodIP,
 		// DGDR diagnostics inspect container failures; GMS Pod replacement and
 		// DCD crash-loop detection inspect restarts.
 		ContainerStatuses:     projectContainerStatuses(in.ContainerStatuses),
@@ -180,7 +202,8 @@ func projectConditions(in []corev1.PodCondition) []corev1.PodCondition {
 	out := make([]corev1.PodCondition, 0, len(in))
 	for i := range in {
 		if in[i].Type != corev1.PodReady &&
-			in[i].Type != corev1.PodConditionType(podcontract.RestoredCondition) {
+			in[i].Type != corev1.PodConditionType(podcontract.RestoredCondition) &&
+			in[i].Type != corev1.PodConditionType(consts.KubePodConditionDynamoFrontendAdmitted) {
 			continue
 		}
 		condition := corev1.PodCondition{
@@ -189,6 +212,13 @@ func projectConditions(in []corev1.PodCondition) []corev1.PodCondition {
 		}
 		if in[i].Type == corev1.PodConditionType(podcontract.RestoredCondition) {
 			condition.Reason = in[i].Reason
+		}
+
+		// Frontend admission rewrites its condition only when the stored one differs.
+		if in[i].Type == corev1.PodConditionType(consts.KubePodConditionDynamoFrontendAdmitted) {
+			condition.Reason = in[i].Reason
+			condition.Message = in[i].Message
+			condition.LastTransitionTime = in[i].LastTransitionTime
 		}
 		out = append(out, condition)
 	}

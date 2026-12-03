@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gms"
 )
 
@@ -56,7 +57,12 @@ func TestProjectConsumerContract(t *testing.T) {
 					Limits: corev1.ResourceList{corev1.ResourceMemory: resourceQuantity("1Gi")},
 				},
 				ReadinessProbe: &corev1.Probe{InitialDelaySeconds: 10},
+				Ports: []corev1.ContainerPort{
+					{Name: "metrics", ContainerPort: 9090},
+					{Name: consts.DynamoContainerPortName, ContainerPort: 8000, Protocol: corev1.ProtocolTCP},
+				},
 			}},
+			ReadinessGates: []corev1.PodReadinessGate{{ConditionType: consts.KubePodConditionDynamoFrontendAdmitted}},
 			InitContainers: []corev1.Container{
 				{
 					Name:          "unrelated-init",
@@ -108,6 +114,13 @@ func TestProjectConsumerContract(t *testing.T) {
 					Message: "discard-me",
 				},
 				{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "EvictionByEvictionAPI", Message: "discard-me"},
+				{
+					Type:               consts.KubePodConditionDynamoFrontendAdmitted,
+					Status:             corev1.ConditionFalse,
+					Reason:             "WaitingForFrontends",
+					Message:            "Waiting for 1 of 1 running frontend Pods.",
+					LastTransitionTime: now,
+				},
 			},
 			ContainerStatuses: []corev1.ContainerStatus{
 				{
@@ -164,7 +177,10 @@ func TestProjectConsumerContract(t *testing.T) {
 	})
 	t.Run("model retains Ready identity command and arguments", func(t *testing.T) {
 		require.Len(t, got.Spec.Containers, 1)
-		assert.Equal(t, corev1.Container{Name: "main", Command: []string{"python"}, Args: []string{"-m", "dynamo"}}, got.Spec.Containers[0])
+		assert.Equal(t, corev1.Container{
+			Name: "main", Command: []string{"python"}, Args: []string{"-m", "dynamo"},
+			Ports: []corev1.ContainerPort{{Name: consts.DynamoContainerPortName, ContainerPort: 8000}},
+		}, got.Spec.Containers[0])
 	})
 	t.Run("snapshot retains restore state", func(t *testing.T) {
 		assert.Empty(t, got.Spec.SchedulerName)
@@ -175,7 +191,18 @@ func TestProjectConsumerContract(t *testing.T) {
 				Status: corev1.ConditionFalse,
 				Reason: podcontract.RestoreReasonFailed,
 			},
+			{
+				Type:               consts.KubePodConditionDynamoFrontendAdmitted,
+				Status:             corev1.ConditionFalse,
+				Reason:             "WaitingForFrontends",
+				Message:            "Waiting for 1 of 1 running frontend Pods.",
+				LastTransitionTime: now,
+			},
 		}, got.Status.Conditions)
+	})
+	t.Run("frontend admission retains the gate the HTTP port the Pod IP and its condition", func(t *testing.T) {
+		assert.Equal(t, []corev1.PodReadinessGate{{ConditionType: consts.KubePodConditionDynamoFrontendAdmitted}}, got.Spec.ReadinessGates)
+		assert.Equal(t, "10.0.0.1", got.Status.PodIP)
 	})
 	t.Run("failover DGDR GMS replacement and Recreate retain status state", func(t *testing.T) {
 		assert.Equal(t, corev1.PodRunning, got.Status.Phase)
@@ -215,7 +242,6 @@ func TestProjectConsumerContract(t *testing.T) {
 		assert.Empty(t, got.Spec.Containers[0].Image)
 		assert.Empty(t, got.Spec.Containers[0].Env)
 		assert.Empty(t, got.Spec.Containers[0].Resources)
-		assert.Empty(t, got.Status.PodIP)
 		assert.Empty(t, got.Status.ContainerStatuses[0].Image)
 		assert.Zero(t, got.Status.ContainerStatuses[1].State.Terminated.Signal)
 		assert.Empty(t, got.Status.ContainerStatuses[1].State.Terminated.ContainerID)
