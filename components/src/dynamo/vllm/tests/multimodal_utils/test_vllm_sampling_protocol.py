@@ -6,8 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
+from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 
+from dynamo.vllm.engine_generate import adapt_engine_generate_request
 from dynamo.vllm.multimodal_utils.protocol import vLLMMultimodalRequest
 
 pytestmark = [
@@ -63,8 +65,6 @@ def test_dynamo_multimodal_sampling_params_json_roundtrip(input_form):
 
 def test_tito_adapter_accepts_logit_bias_after_dynamo_import():
     """Accept JSON string token IDs at the Dynamo TITO engine boundary."""
-    from dynamo.vllm.engine_generate import adapt_engine_generate_request
-
     request = {
         "token_ids": [1, 2, 3],
         "extra_args": {
@@ -125,8 +125,6 @@ def test_multimodal_rejects_unknown_sampling_option():
 
 
 def test_multimodal_rejects_conflicting_structured_constraints():
-    from vllm.exceptions import VLLMValidationError
-
     with pytest.raises(
         (ValidationError, VLLMValidationError),
         match="one kind of structured outputs constraint",
