@@ -1,16 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise the frontend worker admission probe in a CPU-only Kubernetes namespace.
+"""Exercise the frontend readiness gate of a DynamoGraphDeployment on CPU only.
 
-Install the DynamoWorkerMetadata CRD and load a frontend image containing the
-change under test into Kind, then run:
+Install the Dynamo operator built from the change under test, and load an image
+that contains the frontend under test into the cluster. Then run:
 
     python3 -m pytest -n 0 tests/deploy/test_frontend_readiness_probe.py \
         --namespace default --frontend-image <image>
 
-The test creates its own namespaced resources. The Pod status patch stands in
-for the readiness controller so the test can run on the frontend stack alone.
+The test deploys one DynamoGraphDeployment and one ConfigMap, and deletes both.
+The frontend and the workers run the same image.
 """
 
 import json
@@ -22,6 +22,7 @@ from uuid import uuid4
 import pytest
 import requests
 
+from tests.deploy.efa_utils import runtime_version_override
 from tests.utils.managed_process import ManagedProcess
 
 pytestmark = [
@@ -30,21 +31,20 @@ pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.deploy,
     pytest.mark.k8s,
-    pytest.mark.timeout(300),
+    pytest.mark.timeout(600),
 ]
 
 GATE = "nvidia.com/dynamo-frontend-admitted"
 TEST_LABEL = "nvidia.com/dynamo-readiness-test"
-# These ports are per Pod. The host port-forward uses a fixture-allocated port.
+GRAPH_LABEL = "nvidia.com/dynamo-graph-deployment-name"
+COMPONENT_TYPE_LABEL = "nvidia.com/dynamo-component-type"
+# The port is per Pod. The host port-forward uses a fixture-allocated port.
 FRONTEND_PORT = 8000
-RPC_PORT = 9091
 FIXTURES = "/readiness-test"
 CACHE_DIR = "/home/dynamo/.cache"
 COUNT_FILE = f"{CACHE_DIR}/readiness-request-count"
-DISCOVERY_LABELS = {
-    "nvidia.com/dynamo-discovery-backend": "kubernetes",
-    "nvidia.com/dynamo-discovery-enabled": "true",
-}
+# The default probes of the operator run every 10 s, so a Pod takes a while to be Ready.
+POD_TIMEOUT = 180
 
 
 def _kubectl(namespace, *args, input_text=None, timeout=15, check=True):
@@ -62,61 +62,103 @@ def _kubectl(namespace, *args, input_text=None, timeout=15, check=True):
     return result.stdout
 
 
-def _resource(kind, name, run, api_version="v1", **fields):
+def _config_map(run, files):
     return {
-        "apiVersion": api_version,
-        "kind": kind,
-        "metadata": {"name": name, "labels": {TEST_LABEL: run}},
-        **fields,
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": run, "labels": {TEST_LABEL: run}},
+        "data": files,
     }
 
 
-def _pod(name, run, image, args, env, *, worker=False, held=False):
-    field_env = {
-        "POD_NAME": "metadata.name",
-        "POD_NAMESPACE": "metadata.namespace",
-        "POD_UID": "metadata.uid",
-        "DYN_TCP_RPC_HOST": "status.podIP",
-    }
-    container = {
-        "name": "main",
-        "image": image,
-        "imagePullPolicy": "IfNotPresent",
-        "command": ["python3", *args],
-        "env": [
-            {"name": name, "valueFrom": {"fieldRef": {"fieldPath": path}}}
-            for name, path in field_env.items()
-        ]
-        + [{"name": name, "value": value} for name, value in env.items()],
-        "volumeMounts": [
-            {"name": "fixtures", "mountPath": FIXTURES, "readOnly": True},
-            {"name": "scratch", "mountPath": CACHE_DIR},
-        ],
-        "readinessProbe": {
-            **(
-                {"tcpSocket": {"port": RPC_PORT}}
-                if worker
-                else {"httpGet": {"path": "/health", "port": FRONTEND_PORT}}
-            ),
-            "periodSeconds": 1,
+def _graph(run, image, workers):
+    """Return a graph of one frontend and `workers` gated counter workers."""
+    # Neither component needs NATS or etcd with these planes.
+    env = [
+        {"name": "DYN_REQUEST_PLANE", "value": "tcp"},
+        {"name": "DYN_EVENT_PLANE", "value": "zmq"},
+    ]
+    # The shell expands the Dynamo namespace that the operator assigns to the graph.
+    worker = (
+        f"exec python3 {FIXTURES}/counter_worker.py {COUNT_FILE} cpu "
+        f'"${{DYN_NAMESPACE}}.workers.generate" '
+        f"--model-path {FIXTURES} --completions"
+    )
+    # The operator needs the runtime version of an image whose tag does not carry one.
+    version = runtime_version_override(image)
+    runtime = {"runtimeVersionOverride": version} if version else {}
+    return {
+        "apiVersion": "nvidia.com/v1beta1",
+        "kind": "DynamoGraphDeployment",
+        "metadata": {
+            "name": run,
+            "labels": {TEST_LABEL: run},
+            # The gate needs Kubernetes discovery, whatever the operator defaults to.
+            "annotations": {"nvidia.com/dynamo-discovery-backend": "kubernetes"},
+        },
+        "spec": {
+            "components": [
+                {
+                    "name": "frontend",
+                    "type": "frontend",
+                    "replicas": 1,
+                    **runtime,
+                    "podTemplate": {
+                        "spec": {
+                            "containers": [
+                                {
+                                    "name": "main",
+                                    "image": image,
+                                    "imagePullPolicy": "IfNotPresent",
+                                    "env": env,
+                                }
+                            ]
+                        }
+                    },
+                },
+                {
+                    "name": "worker",
+                    "type": "worker",
+                    "replicas": workers,
+                    **runtime,
+                    "experimental": {"frontendReadinessGate": {}},
+                    "podTemplate": {
+                        "spec": {
+                            "terminationGracePeriodSeconds": 5,
+                            "containers": [
+                                {
+                                    "name": "main",
+                                    "image": image,
+                                    "imagePullPolicy": "IfNotPresent",
+                                    "command": ["/bin/sh", "-c"],
+                                    "args": [worker],
+                                    "env": env,
+                                    "volumeMounts": [
+                                        {
+                                            "name": "fixtures",
+                                            "mountPath": FIXTURES,
+                                            "readOnly": True,
+                                        },
+                                        {"name": "scratch", "mountPath": CACHE_DIR},
+                                    ],
+                                }
+                            ],
+                            "volumes": [
+                                {"name": "fixtures", "configMap": {"name": run}},
+                                {
+                                    "name": "scratch",
+                                    "emptyDir": {
+                                        "medium": "Memory",
+                                        "sizeLimit": "32Mi",
+                                    },
+                                },
+                            ],
+                        }
+                    },
+                },
+            ]
         },
     }
-    spec = {
-        "restartPolicy": "Never",
-        "terminationGracePeriodSeconds": 5,
-        "serviceAccountName": run,
-        "containers": [container],
-        "volumes": [
-            {"name": "fixtures", "configMap": {"name": run}},
-            {"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "32Mi"}},
-        ],
-    }
-    if held:
-        spec["readinessGates"] = [{"conditionType": GATE}]
-    pod = _resource("Pod", name, run, spec=spec)
-    if worker:
-        pod["metadata"]["labels"].update(DISCOVERY_LABELS)
-    return pod
 
 
 def _apply(namespace, *items):
@@ -129,23 +171,56 @@ def _apply(namespace, *items):
     )
 
 
-def _wait_for(namespace, pod, condition):
+def _pods(namespace, run, component_type):
+    """Return the Pods of one component type that are not being deleted, by name."""
+    result = _kubectl(
+        namespace,
+        "get",
+        "pods",
+        "-l",
+        f"{GRAPH_LABEL}={run},{COMPONENT_TYPE_LABEL}={component_type}",
+        "-o",
+        "json",
+    )
+    return {
+        pod["metadata"]["name"]: pod
+        for pod in json.loads(result)["items"]
+        if "deletionTimestamp" not in pod["metadata"]
+    }
+
+
+def _new_pod(namespace, run, component_type, known=()):
+    """Wait for one Pod of the component type that is not in `known`, and return its name."""
+    deadline = time.monotonic() + POD_TIMEOUT
+    while True:
+        new = sorted(set(_pods(namespace, run, component_type)) - set(known))
+        if new:
+            assert len(new) == 1, f"Expected one new {component_type} Pod, got {new}"
+            return new[0]
+        assert time.monotonic() < deadline, f"No new {component_type} Pod of {run}"
+        time.sleep(0.5)
+
+
+def _wait_for_ready(namespace, pod):
     _kubectl(
         namespace,
         "wait",
         f"pod/{pod}",
-        f"--for=condition={condition}",
-        "--timeout=45s",
-        timeout=50,
+        "--for=condition=Ready",
+        f"--timeout={POD_TIMEOUT}s",
+        timeout=POD_TIMEOUT + 5,
     )
 
 
-def _conditions(namespace, pod):
-    result = json.loads(_kubectl(namespace, "get", f"pod/{pod}", "-o", "json"))
-    return {
-        condition["type"]: condition["status"]
-        for condition in result["status"]["conditions"]
-    }
+def _pod(namespace, pod):
+    return json.loads(_kubectl(namespace, "get", f"pod/{pod}", "-o", "json"))
+
+
+def _condition(pod, condition_type):
+    for condition in pod["status"].get("conditions", []):
+        if condition["type"] == condition_type:
+            return condition
+    return {}
 
 
 def _instance_id(namespace, pod):
@@ -174,6 +249,8 @@ def _count(namespace, pod):
             namespace,
             "exec",
             pod,
+            "-c",
+            "main",
             "--",
             "python3",
             "-c",
@@ -198,50 +275,38 @@ def _eventually_status(request, status, *, transient=(503,)):
         time.sleep(0.2)
 
 
-def test_held_candidate_admission_probe(
+def _diagnostics(namespace, run):
+    selector = f"{GRAPH_LABEL}={run}"
+    print(_kubectl(namespace, "get", "pods", "-l", selector, "-o", "wide", check=False))
+    pods = _kubectl(
+        namespace, "get", "pods", "-l", selector, "-o", "name", check=False
+    ).split()
+    for pod in pods:
+        conditions = _kubectl(
+            namespace,
+            "get",
+            pod,
+            "-o",
+            "jsonpath={.spec.readinessGates}{'\\n'}{.status.conditions}",
+            check=False,
+        )
+        logs = _kubectl(namespace, "logs", pod, "-c", "main", "--tail=100", check=False)
+        print(f"{pod}:\n{conditions}\n{logs}")
+
+
+def test_frontend_readiness_gate_releases_an_admitted_worker(
     request, namespace, dynamo_dynamic_ports, tmp_path
 ):
     image = request.config.getoption("--frontend-image")
     assert (
         image and namespace
     ), "Pass --frontend-image and --namespace for this Kubernetes test"
-    run = f"readiness-probe-{uuid4().hex[:8]}"
-    frontend, old, candidate = (f"{run}-{role}" for role in ("frontend", "old", "new"))
+    run = f"readiness-gate-{uuid4().hex[:8]}"
     root = Path(__file__).resolve().parents[2]
     model = root / "lib/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
     files = {path.name: path.read_text() for path in sorted(model.glob("*.json"))}
     files["counter_worker.py"] = (root / "tests/router/counter_worker.py").read_text()
 
-    rbac = "rbac.authorization.k8s.io/v1"
-    service = _resource(
-        "Service",
-        run,
-        run,
-        spec={
-            "clusterIP": "None",
-            "selector": {TEST_LABEL: run, **DISCOVERY_LABELS},
-            "ports": [{"name": "rpc", "port": RPC_PORT, "targetPort": RPC_PORT}],
-        },
-    )
-    service["metadata"]["labels"].update(DISCOVERY_LABELS)
-    env = {
-        "DYN_NAMESPACE": run,
-        "DYN_DISCOVERY_BACKEND": "kubernetes",
-        "DYN_KUBE_DISCOVERY_MODE": "pod",
-        "DYN_REQUEST_PLANE": "tcp",
-        "DYN_EVENT_PLANE": "zmq",
-        "DYN_HEALTH_CHECK_ENABLED": "false",
-    }
-    worker_env = {**env, "DYN_TCP_RPC_PORT": str(RPC_PORT)}
-    worker_args = [
-        f"{FIXTURES}/counter_worker.py",
-        COUNT_FILE,
-        "cpu",
-        f"{run}.workers.generate",
-        "--model-path",
-        FIXTURES,
-        "--completions",
-    ]
     port = dynamo_dynamic_ports.frontend_port
     base = f"http://127.0.0.1:{port}"
 
@@ -253,70 +318,20 @@ def test_held_candidate_admission_probe(
         return requests.get(f"{base}/v1/workers/{worker_id}/admitted", timeout=5)
 
     try:
-        _apply(
-            namespace,
-            _resource("ConfigMap", run, run, data=files),
-            _resource("ServiceAccount", run, run),
-            _resource(
-                "Role",
-                run,
-                run,
-                rbac,
-                rules=[
-                    {
-                        "apiGroups": [""],
-                        "resources": ["pods"],
-                        "verbs": ["get", "list", "watch"],
-                    },
-                    {
-                        "apiGroups": ["discovery.k8s.io"],
-                        "resources": ["endpointslices"],
-                        "verbs": ["get", "list", "watch"],
-                    },
-                    {
-                        "apiGroups": ["nvidia.com"],
-                        "resources": ["dynamoworkermetadatas"],
-                        "verbs": [
-                            "get",
-                            "list",
-                            "watch",
-                            "create",
-                            "patch",
-                            "update",
-                            "delete",
-                        ],
-                    },
-                ],
-            ),
-            _resource(
-                "RoleBinding",
-                run,
-                run,
-                rbac,
-                subjects=[
-                    {"kind": "ServiceAccount", "name": run, "namespace": namespace}
-                ],
-                roleRef={
-                    "apiGroup": "rbac.authorization.k8s.io",
-                    "kind": "Role",
-                    "name": run,
-                },
-            ),
-            service,
-            _pod(old, run, image, worker_args, worker_env, worker=True),
-            _pod(
-                frontend,
-                run,
-                image,
-                ["-m", "dynamo.frontend", "--router-mode", "round-robin"],
-                {
-                    **env,
-                    "DYN_HTTP_HOST": "0.0.0.0",
-                    "DYN_HTTP_PORT": str(FRONTEND_PORT),
-                },
-            ),
-        )
-        _wait_for(namespace, frontend, "Ready")
+        _apply(namespace, _config_map(run, files), _graph(run, image, workers=1))
+        frontend = _new_pod(namespace, run, "frontend")
+        first = _new_pod(namespace, run, "worker")
+
+        # Only the operator opens the gate, so a Ready worker proves that it did.
+        _wait_for_ready(namespace, first)
+        first_pod = _pod(namespace, first)
+        assert {"conditionType": GATE} in first_pod["spec"].get("readinessGates", [])
+        admission = _condition(first_pod, GATE)
+        assert admission.get("status") == "True", admission
+        # The first worker can register before the frontend Pod runs.
+        assert admission["reason"] in ("FrontendsAdmitted", "NoFrontends"), admission
+
+        _wait_for_ready(namespace, frontend)
         with ManagedProcess(
             command=[
                 "kubectl",
@@ -332,84 +347,56 @@ def test_held_candidate_admission_probe(
             terminate_all_matching_process_names=False,
         ):
             _eventually_status(completion, 200, transient=(404, 503))
-            assert _count(namespace, old) > 0
+            first_count = _count(namespace, first)
+            assert first_count > 0
 
-            _apply(
-                namespace,
-                _pod(
-                    candidate,
-                    run,
-                    image,
-                    worker_args,
-                    worker_env,
-                    worker=True,
-                    held=True,
-                ),
-            )
-            _wait_for(namespace, candidate, "ContainersReady")
-            assert _conditions(namespace, candidate)["Ready"] == "False"
-            worker_id = _instance_id(namespace, candidate)
-            old_worker_id = _instance_id(namespace, old)
-            old_count = _count(namespace, old)
+            _apply(namespace, _graph(run, image, workers=2))
+            second = _new_pod(namespace, run, "worker", known=[first])
 
-            _eventually_status(lambda: admitted(worker_id), 204)
-            # The test namespace has exactly two worker IDs.
-            unknown_id = next(
-                i for i in (0, 1, 2) if i not in (worker_id, old_worker_id)
-            )
-            _expect_status(admitted(unknown_id), 503)
-            assert _count(namespace, old) == old_count
-            assert _count(namespace, candidate) == 0
-            assert _conditions(namespace, candidate)["Ready"] == "False"
-
-            for _ in range(4):
+            # Every request succeeds during the scale-up, and the first worker
+            # serves all of them for as long as the second Pod is not Ready.
+            sent = 0
+            deadline = time.monotonic() + POD_TIMEOUT
+            while True:
+                served = _count(namespace, first) - first_count
+                second_pod = _pod(namespace, second)
+                if _condition(second_pod, "Ready").get("status") == "True":
+                    break
+                assert served == sent, "A worker that is not Ready received requests"
+                assert time.monotonic() < deadline, f"{second} did not become Ready"
                 _expect_status(completion(), 200)
-            assert _count(namespace, old) == old_count + 4
-            assert _count(namespace, candidate) == 0
+                sent += 1
+                time.sleep(0.5)
 
-            # Simulate the controller's status write only after the probe passes.
-            patch = {"status": {"conditions": [{"type": GATE, "status": "True"}]}}
-            _kubectl(
-                namespace,
-                "patch",
-                f"pod/{candidate}",
-                "--subresource=status",
-                "--type=strategic",
-                "-p",
-                json.dumps(patch),
-            )
-            _wait_for(namespace, candidate, "Ready")
-            # The old worker keeps serving while the frontend observes the change.
-            deadline = time.monotonic() + 30
-            while _count(namespace, candidate) == 0:
+            # The frontend Pod was running, so the operator had to ask it.
+            assert {"conditionType": GATE} in second_pod["spec"]["readinessGates"]
+            admission = _condition(second_pod, GATE)
+            assert admission.get("status") == "True", admission
+            assert admission["reason"] == "FrontendsAdmitted", admission
+
+            first_id = _instance_id(namespace, first)
+            second_id = _instance_id(namespace, second)
+            _eventually_status(lambda: admitted(second_id), 204)
+            # The graph has exactly two worker IDs.
+            unknown_id = next(i for i in (0, 1, 2) if i not in (first_id, second_id))
+            _expect_status(admitted(unknown_id), 503)
+
+            # The first worker keeps serving while the frontend observes the change.
+            deadline = time.monotonic() + 60
+            while _count(namespace, second) == 0:
                 assert (
                     time.monotonic() < deadline
                 ), "Released worker received no requests"
                 _expect_status(completion(), 200)
                 time.sleep(0.2)
     except Exception:
-        print(
-            _kubectl(
-                namespace,
-                "get",
-                "pods",
-                "-l",
-                f"{TEST_LABEL}={run}",
-                "-o",
-                "wide",
-                check=False,
-            )
-        )
-        for pod in (frontend, old, candidate):
-            print(
-                f"{pod}:\n{_kubectl(namespace, 'logs', pod, '--tail=100', check=False)}"
-            )
+        _diagnostics(namespace, run)
         raise
     finally:
         _kubectl(
             namespace,
             "delete",
-            "pod,service,configmap,serviceaccount,role,rolebinding",
+            "dynamographdeployment,configmap",
             "-l",
             f"{TEST_LABEL}={run}",
             "--ignore-not-found",
