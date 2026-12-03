@@ -159,6 +159,14 @@ pub fn chat_selection(
     name: &str,
     capability: Option<&str>,
 ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
+    chat_selection_for_capabilities(catalog, name, capability.as_slice())
+}
+
+pub fn chat_selection_for_capabilities(
+    catalog: &CommittedCatalog,
+    name: &str,
+    capabilities: &[&str],
+) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
     let canonical = catalog.canonical_name(name);
     let model = catalog
         .get_model(name)
@@ -166,9 +174,11 @@ pub fn chat_selection(
     let matches_request = |set: &WorkerSet| {
         is_base_surface(set)
             && has_chat_surface(set)
-            && capability.is_none_or(|key| set.supports_runtime_capability(key))
+            && capabilities
+                .iter()
+                .all(|key| set.supports_runtime_capability(key))
     };
-    if capability.is_some() && !model.worker_sets().iter().any(|set| matches_request(set)) {
+    if !capabilities.is_empty() && !model.worker_sets().iter().any(matches_request) {
         return if model.has_chat_engine() {
             Ok(None)
         } else {
@@ -192,7 +202,7 @@ pub fn chat_selection(
             },
         )
         .map(|selection| Some((canonical.to_string(), selection)))
-        .ok_or_else(|| model.engine_error(capability.is_some() || model.has_chat_engine()))
+        .ok_or_else(|| model.engine_error(!capabilities.is_empty() || model.has_chat_engine()))
 }
 
 pub fn completions_selection(
@@ -214,6 +224,41 @@ pub fn completions_selection(
             |selection, _| selection,
         )
         .ok_or_else(|| model.engine_error(model.has_completions_engine()))
+}
+
+pub fn completions_selection_for_capability(
+    catalog: &CommittedCatalog,
+    name: &str,
+    capability: &str,
+) -> Result<Option<(OpenAICompletionsStreamingEngine, ParsingOptions)>, ModelManagerError> {
+    let model = catalog
+        .get_model(name)
+        .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_string()))?;
+    let matches_request = |set: &WorkerSet| {
+        set.has_completions_engine() && set.supports_runtime_capability(capability)
+    };
+    if !model.worker_sets().iter().any(matches_request) {
+        return if model.has_completions_engine() {
+            Ok(None)
+        } else {
+            Err(model.engine_error(false))
+        };
+    }
+    model
+        .select_worker_set_with_projection(
+            |set| {
+                if !matches_request(set) {
+                    return None;
+                }
+                set.completions_engine
+                    .clone()
+                    .map(|engine| (engine, set.parsing_options()))
+            },
+            capable_workers,
+            |selection, _| selection,
+        )
+        .map(Some)
+        .ok_or_else(|| model.engine_error(true))
 }
 
 #[cfg(test)]

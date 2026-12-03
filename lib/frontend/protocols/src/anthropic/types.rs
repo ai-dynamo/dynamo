@@ -1578,6 +1578,7 @@ mod tests {
     #[test]
     fn test_chat_completion_to_anthropic_response() {
         let chat_resp = NvCreateChatCompletionResponse {
+            weight_versions: Default::default(),
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
@@ -1638,6 +1639,7 @@ mod tests {
         // cached tokens (11). Anthropic input_tokens must report only the
         // uncached portion (12 - 11 = 1), with cache_read reported separately.
         let chat_resp = NvCreateChatCompletionResponse {
+            weight_versions: Default::default(),
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-cache".into(),
@@ -1740,6 +1742,7 @@ mod tests {
             ),
         ] {
             let chat_resp = NvCreateChatCompletionResponse {
+                weight_versions: Default::default(),
                 response_events: Vec::new(),
                 inner: dynamo_protocols::types::CreateChatCompletionResponse {
                     id: "chatcmpl-cache-write".into(),
@@ -1834,6 +1837,7 @@ mod tests {
     #[test]
     fn test_anthropic_response_emits_zero_cache_creation_when_backend_reports_no_usage() {
         let chat_resp = NvCreateChatCompletionResponse {
+            weight_versions: Default::default(),
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-no-usage".into(),
@@ -1875,6 +1879,7 @@ mod tests {
     #[test]
     fn test_anthropic_response_does_not_emit_nvext() {
         let chat_resp = NvCreateChatCompletionResponse {
+            weight_versions: Default::default(),
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-xyz".into(),
@@ -2972,6 +2977,7 @@ mod anthropic_types_tests {
     #[allow(deprecated)]
     fn non_streaming_response_orders_thinking_text_then_tool_use() {
         let chat_resp = NvCreateChatCompletionResponse {
+            weight_versions: Default::default(),
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-order".into(),
@@ -3106,6 +3112,7 @@ mod anthropic_types_tests {
             )
             .collect();
         let chat_resp = NvCreateChatCompletionResponse {
+            weight_versions: Default::default(),
             response_events: Vec::new(),
             inner: dynamo_protocols::types::CreateChatCompletionResponse {
                 id: "chatcmpl-wiring".into(),
