@@ -21,7 +21,6 @@ use super::*;
 ///
 /// | Check | The caller read | The actor requires | Otherwise it |
 /// |---|---|---|---|
-/// | `TurnPrepared::drop_judged_load` | reject limits | no await since | builds load |
 /// | `TurnPrepared::take_for` | | same turn, no refreshed overlap | builds rows and load |
 /// | `adopt_prepared_load` | limits, overlap, writes, table version | see there | builds load |
 /// | `adopt_prepared_rows` | generation, availability, overload, exclusive target | those and the configuration unchanged; no full rank that needs fresh rows | builds rows |
@@ -90,8 +89,8 @@ const PREPARED_LOAD_MAX_STALE: usize = 16;
 
 /// The rows a caller prepared for the request the actor received in its current turn.
 ///
-/// A turn is one command or wakeup, including one handled during an overlap refresh. A
-/// request admitted in the turn that received it may select from its caller's rows. The
+/// A turn is one command or wakeup, and it never awaits. A request admitted in the turn
+/// that received it may select from its caller's rows. The
 /// next turn drops them: a request still queued rebuilds its rows when it is admitted, so
 /// parked requests hold none. A request admitted on arrival without entering the queue
 /// takes its rows straight to admission and never passes through here.
@@ -116,14 +115,6 @@ impl TurnPrepared {
     /// Holds the rows of the request that enters the queue this turn.
     pub(super) fn stash(&mut self, prepared: Option<Box<PreparedAdmission>>) {
         self.prepared = prepared;
-    }
-
-    /// After an await inside a turn: the held rows' request is not admitted yet, and the
-    /// fullness its caller judged before the await is stale, so the actor judges again.
-    pub(super) fn drop_judged_load(&mut self) {
-        if let Some(prepared) = &mut self.prepared {
-            prepared.load.take_if(|load| load.limits.is_some());
-        }
     }
 
     /// The rows for a request leaving the queue, unless it arrived in an earlier turn or a
@@ -220,8 +211,7 @@ impl<
     P: SequencePublisher + 'static,
     C: WorkerConfigLike + Send + Sync + 'static,
     Sel: WorkerSelector<C> + Send + 'static,
-    RF: OverlapScoresRefresh + Send + Sync + 'static,
-> SchedulerQueueActor<P, C, Sel, RF>
+> SchedulerQueueActor<P, C, Sel>
 {
     /// Whether a load projection counts each rank's overlap with the request's active prompts.
     /// Finding it walks the prompt trie, and only `LOAD` rows read it; without them, only the
