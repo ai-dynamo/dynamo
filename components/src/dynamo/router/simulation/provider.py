@@ -418,9 +418,9 @@ class DynamoRouterSweepConfigProvider:
         if public.use_kv_events is not None:
             pinned_state["use_kv_events"] = public.use_kv_events
         if public.conversation_affinity is not None:
-            pinned_state["conversation_affinity"] = (
-                public.conversation_affinity.model_dump(mode="json")
-            )
+            pinned_state[
+                "conversation_affinity"
+            ] = public.conversation_affinity.model_dump(mode="json")
 
         if set(policies) == {"round_robin", "kv_router"}:
             conditional = ConditionalSearchSpace(
@@ -478,17 +478,13 @@ class DynamoRouterSweepConfigProvider:
         search_spec: Mapping[str, JSONValue],
         context: SweepContext,
     ) -> AdapterSearchPlan:
-        if "policy" not in search_spec and any(
-            key in search_spec
-            for key in (
-                "prefill_load_model",
-                "policy_config",
-                "conversation_affinity",
-                "use_kv_events",
-            )
+        startup_fields = ("policy_config", "conversation_affinity", "use_kv_events")
+        if any(key in search_spec for key in startup_fields) or (
+            "policy" not in search_spec and "prefill_load_model" in search_spec
         ):
-            # Without policy this is a recommendation spec: both policies, with
-            # the load model and knobs searched only under kv_router.
+            # RouterSearchSpace does not model the router startup fields. Without
+            # policy this is a recommendation spec: both policies, with the load
+            # model and knobs searched only under kv_router.
             return self._compile_public_search(
                 RouterRecommendationConfig.model_validate(search_spec), context
             )

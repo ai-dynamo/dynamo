@@ -1016,3 +1016,55 @@ def test_public_router_search_without_policy_supports_policy_config_and_affinity
         "mode": "session",
         "ttl_seconds": 120.0,
     }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("policy_config", "two-tier.yaml"),
+        ("use_kv_events", False),
+        ("conversation_affinity", {"mode": "session", "ttl_seconds": 120.0}),
+    ],
+)
+def test_public_router_search_with_kv_router_policy_supports_startup_field(
+    field: str, value: object
+) -> None:
+    adapter = create_provider()
+    plan = adapter.generate_search_space(
+        {"policy": "kv_router", field: value}, _sweep_context()
+    )
+
+    assert plan.state["public_schema"] is True
+    choices = plan.fragment.choices_by_branch["agg"]
+    assert choices["mode"] == ["kv_router"]
+    selection = {name: values[0] for name, values in choices.items()}
+    replay_spec = adapter.materialize_candidate(plan, selection, _candidate_context())
+    assert replay_spec.config["policy"] == "kv_router"
+    assert replay_spec.config[field] == value
+
+
+def test_public_router_search_with_mixed_policy_supports_policy_config_choices() -> (
+    None
+):
+    plan = create_provider().generate_search_space(
+        {
+            "policy": {"choices": ["round_robin", "kv_router"]},
+            "policy_config": {"choices": [None, "two-tier.yaml"]},
+        },
+        _sweep_context(),
+    )
+
+    assert plan.state["public_schema"] is True
+    assert plan.fragment.choices_by_branch["agg"]["mode"] == [
+        "round_robin",
+        "kv_router",
+    ]
+    (conditional,) = plan.fragment.conditional_by_branch["agg"]
+    assert conditional.choices["policy_config"] == [None, "two-tier.yaml"]
+
+
+def test_public_router_search_round_robin_rejects_startup_fields() -> None:
+    with pytest.raises(ValueError, match="use_kv_events"):
+        create_provider().generate_search_space(
+            {"policy": "round_robin", "use_kv_events": False}, _sweep_context()
+        )
