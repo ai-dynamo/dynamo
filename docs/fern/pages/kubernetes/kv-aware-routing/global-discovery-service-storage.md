@@ -172,7 +172,7 @@ Start from [`container/global-discovery-service.yaml`](https://github.com/ai-dyn
 which grants the access this mode needs. With `--pool-discovery mcs`, only that flag changes. Each
 replica reads the same imports, so run as many as you need, without a table.
 
-At startup, the service checks that the table exists (`DescribeTable`), that it can read the table (a
+With `--registration-storage dynamodb`, at startup the service checks that the table exists (`DescribeTable`), that it can read the table (a
 `Query` of one item), and that it can write it (an `UpdateItem` whose condition never holds, so nothing
 is written). While a check fails, for example during a DynamoDB outage, before the table is created, or
 while the role lacks one of the three actions, the service logs why, names the table, and tries again
