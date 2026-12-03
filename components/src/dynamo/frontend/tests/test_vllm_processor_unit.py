@@ -4671,8 +4671,9 @@ class TestControlMarkerStrip:
         [
             ['{"note":"<|im_end|>"}'],
             ['{"a":"\\', '"<|im_end|>"}'],
+            ['{"note":"', '<|im_end|>"}'],
         ],
-        ids=["one-chunk", "split-escape"],
+        ids=["one-chunk", "split-escape", "split-string"],
     )
     def test_structured_json_keeps_literal_markers(self, tokenizer, chunks):
         """A marker inside the leading JSON document's strings is data (#19345)."""
