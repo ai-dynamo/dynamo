@@ -136,10 +136,14 @@ impl PrefillLoadEstimator for RustAisCallback {
     }
 }
 
+/// Resolves the replay draft depth. `none`, `ngram` and `mtp` resolve natively;
+/// other kinds go to `registry_depth`, the AISimulate SDK registry, which needs
+/// the Python interpreter.
 #[cfg(feature = "ais-forward-pass")]
 fn resolve_nextn(
     speculation: Option<&ForwardPassSpeculationConfig>,
     nextn: u32,
+    registry_depth: impl FnOnce(&ForwardPassSpeculationConfig) -> Result<u32, String>,
 ) -> Result<u32, String> {
     match speculation {
         None => Ok(nextn),
@@ -157,9 +161,7 @@ fn resolve_nextn(
             .and_then(|depth| u32::try_from(depth).ok())
             .filter(|&depth| depth >= 1)
             .ok_or_else(|| "mtp depth must be a positive u32".to_string()),
-        Some(spec) => spec
-            .replay_depth()
-            .map_err(|e| format!("invalid speculation config: {e}")),
+        Some(spec) => registry_depth(spec),
     }
 }
 
@@ -169,8 +171,11 @@ fn build_model(config: &serde_json::Value) -> PyResult<RustAisCallback> {
         serde_json::from_value(config.clone()).map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("invalid AIS perf config: {e}"))
         })?;
-    let nextn = resolve_nextn(config.speculation.as_ref(), config.nextn)
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let nextn = resolve_nextn(config.speculation.as_ref(), config.nextn, |spec| {
+        spec.replay_depth()
+            .map_err(|e| format!("invalid speculation config: {e}"))
+    })
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
     let model = ForwardPassPerfModel::best_available(config).map_err(|e| {
         pyo3::exceptions::PyRuntimeError::new_err(format!("AIS model construction failed: {e}"))
     })?;
@@ -233,30 +238,48 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    fn native(
+        speculation: Option<&ForwardPassSpeculationConfig>,
+        nextn: u32,
+    ) -> Result<u32, String> {
+        resolve_nextn(speculation, nextn, |spec| {
+            panic!("{} must resolve without the SDK registry", spec.kind)
+        })
+    }
+
     #[test]
     fn resolve_nextn_handles_legacy_none_ngram_and_mtp() {
-        assert_eq!(resolve_nextn(None, 0).unwrap(), 0);
-        assert_eq!(resolve_nextn(None, 3).unwrap(), 3);
+        assert_eq!(native(None, 0).unwrap(), 0);
+        assert_eq!(native(None, 3).unwrap(), 3);
         let none = spec(serde_json::json!({"kind": "none"}));
-        assert_eq!(resolve_nextn(Some(&none), 0).unwrap(), 0);
+        assert_eq!(native(Some(&none), 0).unwrap(), 0);
         let ngram = spec(serde_json::json!({
             "kind": "ngram",
             "params": {"num_speculative_tokens": 2}
         }));
-        assert_eq!(resolve_nextn(Some(&ngram), 0).unwrap(), 2);
+        assert_eq!(native(Some(&ngram), 0).unwrap(), 2);
         let mtp = spec(serde_json::json!({
             "kind": "mtp",
             "params": {"depth": 3}
         }));
-        assert_eq!(resolve_nextn(Some(&mtp), 0).unwrap(), 3);
+        assert_eq!(native(Some(&mtp), 0).unwrap(), 3);
     }
 
     #[test]
     fn resolve_nextn_rejects_invalid_mtp_depth() {
         let zero = spec(serde_json::json!({"kind": "mtp", "params": {"depth": 0}}));
-        assert!(resolve_nextn(Some(&zero), 0).is_err());
+        assert!(native(Some(&zero), 0).is_err());
         let missing = spec(serde_json::json!({"kind": "mtp"}));
-        assert!(resolve_nextn(Some(&missing), 0).is_err());
+        assert!(native(Some(&missing), 0).is_err());
+    }
+
+    #[test]
+    fn resolve_nextn_sends_other_kinds_to_the_registry() {
+        let eagle =
+            spec(serde_json::json!({"kind": "eagle", "params": {"num_speculative_tokens": 4}}));
+        assert_eq!(resolve_nextn(Some(&eagle), 0, |_| Ok(4)).unwrap(), 4);
+        let err = resolve_nextn(Some(&eagle), 0, |_| Err("unsupported".to_string()));
+        assert_eq!(err.unwrap_err(), "unsupported");
     }
 
     #[test]
