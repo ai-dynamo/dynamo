@@ -102,13 +102,6 @@ def test_worker_declares_disaggregation_mode_explicitly(worker: str) -> None:
     assert _flag_value(tokens, DISAGGREGATION_MODE_FLAG) == expected_mode
 
 
-def test_decode_worker_regression_nvbug_6939247() -> None:
-    """The exact flag that was missing from the decode worker."""
-    tokens = _launch_tokens(_services()["decode"])
-    assert _flag_value(tokens, DISAGGREGATION_MODE_FLAG) == "decode"
-    assert _flag_value(tokens, DISAGGREGATION_MODE_FLAG) not in (None, "agg", "pd")
-
-
 @pytest.mark.parametrize("worker", sorted(EXPECTED_WORKER_ROLES))
 def test_disaggregation_mode_matches_nixl_kv_role(worker: str) -> None:
     """Prefill must be the KV producer and decode the KV consumer."""
@@ -127,16 +120,6 @@ def test_disaggregation_mode_matches_nixl_kv_role(worker: str) -> None:
     assert parsed["kv_connector"] == "NixlConnector"
     assert parsed["kv_role"] == expected_kv_role
     assert _flag_value(tokens, DISAGGREGATION_MODE_FLAG) == expected_mode
-
-
-def test_prefill_and_decode_modes_are_distinct() -> None:
-    services = _services()
-    modes = {
-        worker: _flag_value(_launch_tokens(services[worker]), DISAGGREGATION_MODE_FLAG)
-        for worker in EXPECTED_WORKER_ROLES
-    }
-    assert modes == {"prefill": "prefill", "decode": "decode"}
-    assert len(set(modes.values())) == len(modes)
 
 
 def test_frontend_is_not_a_vllm_worker() -> None:
