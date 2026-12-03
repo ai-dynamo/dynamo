@@ -222,7 +222,8 @@ class TestBackendInvalidArgumentToHttpError:  # FRONTEND.8 — backend 4xx must 
         ("length", "length", "length"),
         # A worker's cancellation is not a stop the processor matched.
         ("stop", "cancelled", "cancelled"),
-        ("stop", "abort", "abort"),
+        ("stop", "abort", "cancelled"),
+        ("tool_calls", "abort:cancelled", "cancelled"),
         # The processor matched a stop itself, whatever the engine said.
         ("stop", None, "stop"),
         ("stop", "length", "stop"),

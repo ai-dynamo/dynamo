@@ -267,16 +267,19 @@ def parsed_finish_reason(choice_finish: str | None, engine_finish: Any) -> Any:
 
     Dynamo maps the engine's reason to the OpenAI one. A choice the processor
     ended at a stop it matched itself reports ``stop``, whatever the engine
-    said in the same step.
+    said in the same step. An aborted choice reports ``cancelled``, which Dynamo
+    does not turn into ``tool_calls``.
     """
     if choice_finish is None:
         return None
+    if isinstance(engine_finish, str) and engine_finish.startswith("abort"):
+        # ``abort`` and its prefixed forms, such as ``abort:cancelled``.
+        return "cancelled"
     if choice_finish in ("stop", "tool_calls") and engine_finish not in (
         "eos",
         "stop",
         "content_filter",
         "cancelled",
-        "abort",
     ):
         return "stop"
     return engine_finish if engine_finish is not None else choice_finish
