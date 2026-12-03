@@ -46,7 +46,7 @@ pub(crate) fn multimodal_model_info() -> pb::ModelInfo {
 
 pub(crate) fn server_info() -> pb::ServerInfo {
     pb::ServerInfo {
-        engine_version: "test-vllm".to_string(),
+        engine_version: "0.34.1rc0".to_string(),
         api_version: "vllm".to_string(),
         instance_id: "test-instance".to_string(),
         parallelism: Some(pb::ParallelismInfo {

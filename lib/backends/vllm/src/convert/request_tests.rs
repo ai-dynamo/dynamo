@@ -1389,38 +1389,6 @@ fn frontend_router_metadata_rejects_non_array_fields() {
 }
 
 #[test]
-fn media_io_kwargs_reach_the_grpc_request_without_changing_values() {
-    let options = json!({"video": {"fps": 2, "num_frames": 256}});
-    let mut request = epd_request(vec![(
-        "video_url",
-        vec![MultimodalData::RawUrl(
-            "https://example.com/clip.mp4".into(),
-        )],
-    )]);
-    request.media_io_kwargs = Some(options.clone());
-    let wire = build_generate_request(
-        request,
-        "video-options".into(),
-        DisaggregationMode::Aggregated,
-    )
-    .unwrap();
-    assert_eq!(
-        struct_to_json_v14(wire.media_io_kwargs.unwrap(), PEER, "media_io_kwargs").unwrap(),
-        options
-    );
-    assert!(
-        build_generate_request(
-            minimal_request(),
-            "default".into(),
-            DisaggregationMode::Aggregated
-        )
-        .unwrap()
-        .media_io_kwargs
-        .is_none()
-    );
-}
-
-#[test]
 fn media_io_kwargs_must_be_a_json_object() {
     let mut request = epd_image_request();
     request.media_io_kwargs = Some(json!([1, 2]));
@@ -1432,6 +1400,42 @@ fn media_io_kwargs_must_be_a_json_object() {
         )
         .unwrap_err(),
     );
+}
+
+#[test]
+fn media_io_kwargs_drop_only_defaults_for_absent_modalities() {
+    let audio = epd_request(vec![(
+        "audio_url",
+        vec![MultimodalData::RawUrl(
+            "https://example.com/clip.wav".into(),
+        )],
+    )]);
+    for (mut request, expected) in [
+        (epd_video_request(), json!({"video":{"fps":2},"unknown":{}})),
+        (
+            epd_image_request(),
+            json!({"image":{"unknown":true},"unknown":{}}),
+        ),
+        (
+            epd_image_video_request(),
+            json!({"image":{"unknown":true},"video":{"fps":2},"unknown":{}}),
+        ),
+        (audio, json!({"audio":{"unknown":true},"unknown":{}})),
+    ] {
+        request.media_io_kwargs = Some(json!({
+            "image":{"unknown":true}, "video":{"fps":2}, "audio":{"unknown":true}, "unknown":{}
+        }));
+        let wire = build_generate_request(
+            request,
+            "modality-options".into(),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap();
+        assert_eq!(
+            struct_to_json_v14(wire.media_io_kwargs.unwrap(), PEER, "media_io_kwargs").unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]

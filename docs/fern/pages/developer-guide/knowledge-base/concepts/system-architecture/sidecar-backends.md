@@ -55,18 +55,38 @@ For engine-version requirements and launch examples, see [vLLM](../../modular-co
 
 ## vLLM Media Settings
 
-When the vLLM sidecar owns media decoding, Dynamo forwards request
-`media_io_kwargs` through the native gRPC request. This requires a server
-reporting `vllm-proto` 0.7.0 or later; Dynamo rejects raw-media requests containing the
-field when an older server would silently discard it. Text-only requests
-omit the field, so shared client defaults do not change text-only compatibility.
-Image-only raw-media requests carrying client-level video defaults still require
-the field-aware schema, even when the newer server would ignore those defaults.
+When a request sends raw media, such as image or video URLs or data, for vLLM
+to decode, Dynamo forwards its `media_io_kwargs` through the native gRPC request.
+Set the options at the top level of the request body, for example:
 
-The server validates the supported options. The schema version alone does
-not establish support for every video option or decoder backend. In an
-encode/prefill/decode deployment, the encode worker consumes these settings;
-requests carrying preprocessed features do not apply them again.
+```json
+{
+  "model": "your-model",
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "text", "text": "Describe this video."},
+      {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}}
+    ]
+  }],
+  "media_io_kwargs": {"video": {"fps": 2, "num_frames": 256}}
+}
+```
+
+Forwarding requires a server reporting vLLM `0.34.1rc0` or later and
+`vllm-proto` `0.7.0` or later. vLLM `0.34.0` reports the same proto version
+but cannot read this field. Dynamo rejects applicable options on older or
+unrecognized server versions rather than silently losing them.
+
+Dynamo omits empty `{}` options and settings for image, video, or audio when
+that modality is absent. For example, image-only requests carrying video
+defaults still work with older servers. Text-only requests omit all media options.
+
+vLLM validates the forwarded options and can reject options or decoder backends
+that its build does not support. Check the options against your vLLM version;
+the version requirement above does not guarantee support for every option in
+the example. In an encode/prefill/decode deployment, the encode worker consumes
+these settings; requests carrying preprocessed features do not apply them again.
 
 ## Design Goals
 
