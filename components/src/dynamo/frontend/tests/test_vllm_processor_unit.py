@@ -4555,6 +4555,7 @@ class TestControlMarkerStrip:
     ):
         request = json.loads(json.dumps(TOOL_REQUEST))
         request.pop("tools", None)
+        request["tool_choice"] = "none"
         if response_format is not None:
             request["response_format"] = response_format
         request, _, _, _, _ = _prepare_request(
