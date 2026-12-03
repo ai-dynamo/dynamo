@@ -99,6 +99,7 @@ areas:
   - lib/global/view-broadcaster/
   - components/src/dynamo/pool_relay/
   - container/global-discovery-service.yaml
+  - deploy/global-discovery-mcs/
   - lib/global/view-receiver/
   - docs/fern/pages/developer-guide/knowledge-base/modular-components/router/multi-dc-kv-routing.md
   - lib/global/
@@ -236,7 +237,6 @@ areas:
   - lib/sidecar/common/
   - lib/sidecar/testkit/
   - lib/bindings/
-  - lib/bindings/c/
   - lib/bindings/python/
   - lib/error/
   - lib/frontend/llm/
@@ -266,6 +266,7 @@ areas:
   - lib/runtime/src/component/
   - lib/runtime/src/compute/
   - lib/runtime/src/config/
+  - lib/env-names/
   - lib/runtime/src/discovery/
   - lib/runtime/src/pipeline/
   - lib/runtime/src/protocols/
@@ -380,6 +381,7 @@ areas:
   - CODE_OF_CONDUCT.md
   - CONTRIBUTING.md
   - CONTRIBUTORS.md
+  - contributors.yaml
   - DCO.md
   - LICENSE
   - SECURITY.md
@@ -1410,6 +1412,10 @@ shared:
   - operator
   - backend-vllm
 - glob: container/Dockerfile.global-discovery-service
+  owners:
+  - global-router
+  - ops
+- glob: deploy/global-discovery-mcs/Dockerfile
   owners:
   - global-router
   - ops

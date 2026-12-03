@@ -118,6 +118,7 @@
 /lib/global/                                                                                            @ai-dynamo/dynamo-global-router-codeowners
 /lib/global/pool-relay/                                                                                 @ai-dynamo/dynamo-global-router-codeowners
 /lib/global/view-receiver/                                                                              @ai-dynamo/dynamo-global-router-codeowners
+/deploy/global-discovery-mcs/                                                                           @ai-dynamo/dynamo-global-router-codeowners
 /lib/global/view-broadcaster/                                                                           @ai-dynamo/dynamo-global-router-codeowners
 /components/src/dynamo/pool_relay/                                                                      @ai-dynamo/dynamo-global-router-codeowners
 /container/global-discovery-service.yaml                                                                @ai-dynamo/dynamo-global-router-codeowners
@@ -205,8 +206,8 @@
 /tests/utils/                                                                                           @ai-dynamo/dynamo-runtime-codeowners
 /lib/bindings/                                                                                          @ai-dynamo/dynamo-runtime-codeowners
 /tests/parity/                                                                                          @ai-dynamo/dynamo-runtime-codeowners
+/lib/env-names/                                                                                         @ai-dynamo/dynamo-runtime-codeowners
 /lib/telemetry/                                                                                         @ai-dynamo/dynamo-runtime-codeowners
-/lib/bindings/c/                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /lib/model-card/                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /tests/CLAUDE.md                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /tests/README.md                                                                                        @ai-dynamo/dynamo-runtime-codeowners
@@ -332,6 +333,7 @@
 /SECURITY.md                                                                                            @ai-dynamo/dynamo-process-codeowners
 /CONTRIBUTING.md                                                                                        @ai-dynamo/dynamo-process-codeowners
 /CONTRIBUTORS.md                                                                                        @ai-dynamo/dynamo-process-codeowners
+/contributors.yaml                                                                                      @ai-dynamo/dynamo-process-codeowners
 /CODE_OF_CONDUCT.md                                                                                     @ai-dynamo/dynamo-process-codeowners
 
 # === operator  (@ai-dynamo/dynamo-operator-codeowners) ===
@@ -716,6 +718,7 @@ requirements.txt                                                                
 /container/deps/requirements.sglang.txt                                                                 @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-backend-sglang-codeowners
 /container/deps/requirements.trtllm.txt                                                                 @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-backend-trtllm-codeowners
 /container/templates/planner.Dockerfile                                                                 @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-planner-codeowners
+/deploy/global-discovery-mcs/Dockerfile                                                                 @ai-dynamo/dynamo-global-router-codeowners @ai-dynamo/dynamo-ops-codeowners
 /lib/router/session-affinity/src/lib.rs                                                                 @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-epp-codeowners
 /tests/fault_tolerance/etcd_ha/utils.py                                                                 @ai-dynamo/dynamo-fault-tolerance-codeowners @ai-dynamo/dynamo-runtime-codeowners
 /components/src/dynamo/common/protocols/                                                                @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-multimodal-codeowners
