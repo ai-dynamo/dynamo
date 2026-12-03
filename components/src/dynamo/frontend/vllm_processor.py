@@ -374,7 +374,7 @@ class _ReasoningUsageAnnotator:
     """Report reasoning-token usage on the PYTHON chat-processor path.
 
     NVBug 6678449b. dynamo #12181 added this, but only to the RUST OpenAIPreprocessor
-    (lib/llm/src/preprocessor.rs). `--dyn-chat-processor vllm` selects this Python path,
+    (lib/preprocessor/src/lib.rs). `--dyn-chat-processor vllm` selects this Python path,
     which bypasses that code entirely -- and the worker's _build_completion_usage()
     emits no `completion_tokens_details` key at all, so `reasoning_tokens` is ABSENT
     (not null) from usage.

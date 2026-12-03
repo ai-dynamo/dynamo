@@ -13,7 +13,7 @@
 //!
 //! What is *not* modelled here: KV-event publishing, forward-pass
 //! metrics, disaggregated-serving bootstrap. Those live in
-//! `lib/llm/src/mocker.rs` and need a `Component` handle that
+//! `lib/mocker/engine/src/lib.rs` (`dynamo-mocker-engine`) and need a `Component` handle that
 //! `LLMEngine::start()` does not expose today; they will land with a
 //! future trait extension. Use the planner/router-facing mocker if
 //! you need the event plane.
@@ -23,10 +23,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
+use dynamo_backend_common::CommonArgs;
 use dynamo_backend_common::error::{engine_shutdown, invalid_argument};
 use dynamo_backend_common::{
-    AsyncEngineContext, CommonArgs, ComponentSnapshot, DisaggregationMode, DynamoError,
-    EngineConfig, GenerateContext, HEALTH_CHECK_KEY, KvEventSource, LLMEngine, LLMEngineOutput,
+    AsyncEngineContext, ComponentSnapshot, DisaggregationMode, DynamoError, EngineConfig,
+    GenerateContext, HEALTH_CHECK_KEY, KvEventSource, LLMEngine, LLMEngineOutput,
     LLMEngineOutputExt, LlmRegistration, MetricsBindings, MetricsCtx, PreprocessedRequest,
     SnapshotPublisher, TopLogprob, WorkerConfig, chunk, usage,
 };

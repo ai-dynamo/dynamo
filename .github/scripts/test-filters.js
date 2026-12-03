@@ -212,6 +212,11 @@ const testCases = [
     desc: 'the SGLang engine crate serves both the sidecar and the frontend'
   },
   {
+    file: 'lib/backend-common/src/transport/pool.rs',
+    expect: { sidecar: true, rust: true, core: true, frontend: true },
+    desc: 'the engine connection runs the sidecar suites as well as the frontend checks'
+  },
+  {
     file: 'lib/backends/vllm/src/engine.rs',
     expect: { sidecar: true, rust: true, core: true, frontend: true },
     desc: 'the vLLM engine crate serves both the sidecar and the frontend'
