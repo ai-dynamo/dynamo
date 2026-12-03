@@ -17,7 +17,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
 TEMPLATE = (
     Path(__file__).resolve().parents[5]
-    / "lib/frontend-protocols/tests/data/muse_spark_open_deferred_tools.jinja"
+    / "lib/frontend/protocols/tests/data/muse_spark_open_deferred_tools.jinja"
 ).read_text()
 
 

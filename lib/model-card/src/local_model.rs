@@ -195,13 +195,6 @@ impl LocalModelBuilder {
         self
     }
 
-    pub fn enable_anthropic_api(&mut self, enabled: bool) -> &mut Self {
-        self.frontend_api_config
-            .anthropic_mut()
-            .set_enabled(enabled);
-        self
-    }
-
     pub fn strip_anthropic_preamble(&mut self, enabled: bool) -> &mut Self {
         self.frontend_api_config
             .anthropic_mut()
@@ -635,10 +628,6 @@ impl LocalModel {
         &self.frontend_api_config
     }
 
-    pub fn enable_anthropic_api(&self) -> bool {
-        self.frontend_api_config.anthropic().enabled()
-    }
-
     pub fn strip_anthropic_preamble(&self) -> bool {
         self.frontend_api_config.anthropic().strip_preamble()
     }
@@ -995,7 +984,8 @@ mod local_source_tests {
     use super::*;
 
     fn model_dir() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../llm/tests/data/sample-models/TinyLlama_v1.1")
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../frontend/llm/tests/data/sample-models/TinyLlama_v1.1")
     }
 
     #[tokio::test]
