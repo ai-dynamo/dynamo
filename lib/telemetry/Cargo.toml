@@ -22,6 +22,7 @@ request-trace-bench = []
 [dependencies]
 # repo
 dynamo-frontend-protocols = { workspace = true }
+dynamo-jsonl-gz = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-model-card = { workspace = true }
 dynamo-runtime = { workspace = true }
@@ -36,7 +37,6 @@ anyhow = { workspace = true }
 async-nats = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
-bytes = { workspace = true }
 futures = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }

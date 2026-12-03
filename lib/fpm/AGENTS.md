@@ -1,6 +1,6 @@
 # lib/fpm
 
-`dynamo-fpm` owns the worker-side Forward Pass Metrics (FPM) publishers: `FpmEventRelay` (raw ZMQ relay to the event plane) and `FpmDirectPublisher` (direct `ForwardPassSnapshot` publication for in-process engines).
+`dynamo-fpm` owns the worker-side Forward Pass Metrics (FPM) publishers: `FpmEventRelay` (raw ZMQ relay to the event plane) and `FpmDirectPublisher` (direct `ForwardPassSnapshot` publication for in-process engines). Both tap what they publish into the opt-in forward-pass metrics trace (`trace`, enabled with `DYN_FPM_TRACE`).
 
 ## Rules
 
