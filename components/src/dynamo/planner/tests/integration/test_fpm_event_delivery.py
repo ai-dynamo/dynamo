@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 
 import pytest
 
+from dynamo.common.forward_pass_metrics import decode as decode_fpm
 from dynamo.llm import (
     FpmDirectPublisher,
     ModelInput,
@@ -212,6 +213,7 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         observations = tick_input.fpm_observations
         assert observations.decode is not None
         assert (worker_id, 0) in observations.decode
+        assert observations.decode[(worker_id, 0)].iteration_id is None
 
         scaling = PlannerScalingState(
             config,
@@ -282,6 +284,42 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
                 break
         assert stale.decode is None
         assert stale.unavailable_reasons == {"decode": "stale_fpm"}
+
+        # An engine that reports its own idle state takes over the heartbeat.
+        # Rank 0 gets none: past the 1 s heartbeat interval its latest frame is
+        # still the forward pass. Rank 1, which gets no frame while rank 0
+        # does, keeps the publisher's heartbeat.
+        complete.disable_idle_heartbeat()
+        complete.publish(
+            dp_rank=0,
+            scheduled_num_prefill_requests=0,
+            scheduled_sum_prefill_tokens=0,
+            scheduled_sum_prefill_kv_tokens=0,
+            scheduled_num_decode_requests=1,
+            scheduled_sum_decode_kv_tokens=200,
+            queued_num_prefill_requests=0,
+            queued_sum_prefill_tokens=0,
+            queued_num_decode_requests=0,
+            queued_sum_decode_kv_tokens=0,
+            wall_time_secs=0.01,
+            iteration_id=7,
+        )
+
+        def latest_frame(rank):
+            snapshot = provider._decode_fpm_sub.get_recent_stats_with_health().snapshot
+            return decode_fpm(snapshot[(missing_worker_id, rank)])
+
+        for _ in range(300):
+            await asyncio.sleep(0.01)
+            if latest_frame(0).iteration_id == 7:
+                break
+        assert latest_frame(0).iteration_id == 7
+        rank1_frames = latest_frame(1).counter_id
+        await asyncio.sleep(1.2)
+        assert latest_frame(0).iteration_id == 7
+        assert not latest_frame(0).is_idle()
+        assert latest_frame(1).is_idle()
+        assert latest_frame(1).counter_id > rank1_frames
 
 
 def _publish_idle_fpm(publisher, rank):
