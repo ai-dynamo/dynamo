@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The selection service under test, built as the frontend builds its embedded
-//! selection (`lib/router-host/src/embedded.rs`), with a host-fed index in place
+//! selection (`lib/router/host/src/embedded.rs`), with a host-fed index in place
 //! of the event plane. Frontend glue (Prometheus gauges, the request lease
 //! manager, replica publishing) is reduced to no-ops; the routing code is not.
 
@@ -34,7 +34,7 @@ use tokio::sync::mpsc;
 
 use super::corpus::WorkloadParams;
 
-/// `lib/state-sync/src/sequence.rs` sizes both replica channels this way.
+/// `lib/router/state-sync/src/sequence.rs` sizes both replica channels this way.
 const REPLICA_EVENT_CHANNEL_CAPACITY: usize = 100_000;
 /// The bench's router identity on the replica channels; distinct from every worker ID.
 const BENCH_ROUTER_ID: u64 = u64::MAX;
@@ -133,7 +133,7 @@ impl BenchHost {
         let workers = workers(params);
         let threads = router.router_event_threads as usize;
 
-        // As `lib/state-sync/src/indexer/mod.rs` builds the concurrent index.
+        // As `lib/router/state-sync/src/indexer/mod.rs` builds the concurrent index.
         let metrics = Arc::new(KvIndexerMetrics::new_unregistered());
         let indexer = Indexer::Concurrent {
             primary: Arc::new(ThreadPoolIndexer::new_with_metrics(
