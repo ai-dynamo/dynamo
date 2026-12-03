@@ -7,7 +7,7 @@
 //! either successful data or error states. It integrates with the `DynamoError`
 //! system to provide structured error handling.
 
-use crate::error::DynamoError;
+use crate::DynamoError;
 
 /// A trait for types that may contain error information.
 ///
@@ -17,8 +17,7 @@ use crate::error::DynamoError;
 /// # Example
 ///
 /// ```rust,ignore
-/// use dynamo_runtime::protocols::maybe_error::MaybeError;
-/// use dynamo_runtime::error::DynamoError;
+/// use dynamo_error::{DynamoError, MaybeError};
 ///
 /// struct MyResponse {
 ///     data: Option<String>,

@@ -586,7 +586,7 @@ mod embedding_base64_transport_tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use dynamo_frontend_protocols::openai::embeddings::NvCreateEmbeddingRequest;
     use dynamo_frontend_protocols::worker::llm_backend::EmbeddingsEngineOutput;
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_runtime::protocols::annotated::{Annotated, AnnotatedExt};
     use futures::StreamExt;
     use futures::stream;
 
