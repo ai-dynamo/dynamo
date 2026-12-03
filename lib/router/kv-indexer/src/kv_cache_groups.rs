@@ -41,11 +41,20 @@ type TierOwners = FxHashSet<ResidencyOwner>;
 
 /// An independently owned set with the same equal-set shortcut as CRTC's
 /// `WorkerSet`: compare length and a 64-bit XOR fingerprint. Unequal sets can
-/// collide (about 2^-64 per comparison). The evaluator uses the comparison
-/// only to skip a record whose set it has already checked, so a collision can
-/// lower a worker's resume point and never raise it. This deliberately adopts
-/// CRTC's probabilistic equality contract; the members themselves are never
-/// shared between hashes.
+/// collide (about 2^-64 per comparison). This deliberately adopts CRTC's
+/// probabilistic equality contract; the members themselves are never shared
+/// between hashes.
+///
+/// The evaluators compare signatures in two places:
+///
+/// - To skip a record whose set they have already checked. A collision there
+///   can lower a worker's resume point and never raise it.
+/// - To settle a walk's surviving workers against the record at their shared
+///   bound: the fingerprint is the one CRTC keeps for its `WorkerSet`, so a
+///   record with the survivors' signature holds exactly them. A collision
+///   there credits a survivor at a checkpoint it does not hold, as a
+///   collision in the tree's equal-set skip credits a worker with blocks it
+///   does not hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CheckpointWorkerSet {
     workers: FxHashSet<WorkerWithDpRank>,
@@ -84,19 +93,11 @@ impl Deref for CheckpointWorkerSet {
     }
 }
 
-// Keep the same worker-id/DP-rank mixing as
-// concurrent_radix_tree_compressed::worker_set::mix_worker, without exposing or
-// changing that tree's private worker-set implementation.
+// The tree's own mixing, not a copy of it: a record's signature is compared
+// with the signature of a walk's surviving set.
 #[inline]
 fn checkpoint_worker_fingerprint(worker: WorkerWithDpRank) -> u64 {
-    #[inline]
-    fn mix(value: u64) -> u64 {
-        let mut value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    }
-    mix(mix(worker.worker_id) ^ u64::from(worker.dp_rank))
+    crate::concurrent_radix_tree_compressed::mix_worker(worker)
 }
 
 /// One current checkpoint record. Group completeness is resolved on the write
@@ -961,6 +962,18 @@ impl KnownWorkerRead {
             )
         })
     }
+
+    /// The worker's Device filter bit; `None` for a worker that is not
+    /// registered now. It reads the registry entry and nothing else:
+    /// [`Self::device_summary`] also loads the worker's checkpoint count,
+    /// from a cache line that each of the worker's Device checkpoint events
+    /// writes.
+    pub(crate) fn filter_bit(&self, worker: WorkerWithDpRank) -> Option<u64> {
+        self.registry
+            .workers
+            .get(&worker)
+            .map(|summary| summary.filter_bit)
+    }
 }
 
 /// What a lookup reads about one registered worker, from one probe of the
@@ -1265,6 +1278,13 @@ impl KvCacheGroupResidency {
 
     pub(crate) fn device_records(&self) -> DeviceRecords<'_> {
         DeviceRecords::new(&self.checkpoints)
+    }
+
+    /// Whether any worker has ever held a Device checkpoint here. False is
+    /// exact: the Device filter is built by the first one. One load, so a
+    /// lookup asks it under a tree guard.
+    pub(crate) fn has_held_device_checkpoints(&self) -> bool {
+        self.checkpoints.filter.get().is_some()
     }
 
     pub fn read_view(&self) -> CheckpointReadView {

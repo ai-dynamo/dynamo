@@ -189,10 +189,11 @@ impl ConcurrentRadixTreeCompressed {
         walk_result: MatchWalkResult,
         observer: Option<&mut dyn MatchObserver>,
     ) {
-        let mut active = walk_result.active.into_workers();
+        let (mut active, fingerprint) = walk_result.active.into_workers();
         if let Some(observer) = observer {
             match observer.emit_match_details(
                 active,
+                fingerprint,
                 walk_result.matched_depth,
                 walk_result.prev_edge_last_hash,
                 details,

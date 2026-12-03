@@ -148,6 +148,12 @@ impl<'a> ForwardDeviceEvaluator<'a> {
             .and_then(|view| view.device_summary(worker))
     }
 
+    /// Filter bit, without the checkpoint count; `None` for a worker that
+    /// is not registered as hybrid now.
+    fn filter_bit(&self, worker: WorkerWithDpRank) -> Option<u64> {
+        self.view.as_ref().and_then(|view| view.filter_bit(worker))
+    }
+
     fn record_block(&mut self, position: usize, hash: ExternalSequenceBlockHash) {
         if !self.needs_checkpoints || position > self.max_blocks {
             return;
@@ -271,9 +277,25 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         }
     }
 
+    /// Emit the credit of the walk's surviving workers, `active`, and cap
+    /// the credit already in `details` for the workers it dropped.
+    /// `active_fingerprint` is the fingerprint the tree keeps for `active`.
+    ///
+    /// The work per candidate is kept to what its outcome needs:
+    ///
+    /// - A dropped worker costs one registry lookup, for whether it is
+    ///   hybrid and for its filter bit.
+    /// - A survivor that holds a checkpoint at the survivors' shared bound
+    ///   costs no registry lookup. The record there is read once, before
+    ///   any survivor is looked up, and a worker it holds is hybrid. When
+    ///   the record holds exactly the survivors, one comparison of the two
+    ///   sets' signatures settles all of them.
+    /// - Only a survivor that record does not hold is looked up, with its
+    ///   checkpoint count.
     fn emit_supported(
         &mut self,
-        mut active: FxHashSet<WorkerWithDpRank>,
+        active: FxHashSet<WorkerWithDpRank>,
+        active_fingerprint: u64,
         raw_end: u32,
         raw_hash: Option<ExternalSequenceBlockHash>,
         details: &mut MatchDetails,
@@ -282,15 +304,20 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         let limit = u32::try_from(self.max_blocks).unwrap_or(u32::MAX);
         // Candidates that need the general downward search.
         let mut pending: Vec<Pending> = Vec::new();
-        // Known workers that cannot have a resume point: no Device checkpoint
-        // anywhere, or no attention coverage within the limit.
+        // Known workers that were scored and cannot have a resume point: no
+        // attention coverage within the limit, or no checkpoint within it.
         let mut uncredited = Vec::new();
+        // With nothing recorded there is nothing to search.
+        let recorded = !self.chain.is_empty();
         // Workers whose coverage ended before the final depth are already
-        // scored; the known ones are resolved within their own bound.
+        // scored; the known ones are resolved within their own bound. Their
+        // checkpoint counts are not loaded: a count sits on a cache line
+        // that its worker's checkpoint events write, and the search leaves
+        // a worker without a checkpoint unresolved just the same.
         for (&worker, &blocks) in &details.overlap_scores.scores {
-            if let Some((count, bit)) = self.device_summary(worker) {
+            if let Some(bit) = self.filter_bit(worker) {
                 let bound = blocks.min(limit);
-                if count == 0 || bound == 0 {
+                if bound == 0 || !recorded {
                     uncredited.push(worker);
                 } else {
                     pending.push(Pending {
@@ -304,107 +331,92 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         }
         let last_hashes = &mut details.last_matched_hashes;
         let scores = &mut details.overlap_scores.scores;
-        // Known workers that survived the whole walk share one bound.
+        // Workers that survived the whole walk share one bound. The deepest
+        // recorded position within it is where a hybrid one resumes if it
+        // holds a checkpoint there.
         let bound = raw_end.min(limit);
-        let mut survivors: Vec<(WorkerWithDpRank, u64)> = Vec::with_capacity(active.len());
-        let mut survivor_bits = 0u64;
-        active.retain(|worker| {
-            let Some((count, bit)) = self.device_summary(*worker) else {
-                scores.insert(*worker, raw_end);
-                if let Some(hash) = raw_hash {
-                    last_hashes.insert(*worker, hash);
-                }
-                return false;
-            };
-            if count == 0 || bound == 0 {
-                uncredited.push(*worker);
-            } else {
-                survivors.push((*worker, bit));
-                survivor_bits |= bit;
-            }
-            true
-        });
-
-        // Read the record at the survivors' shared bound once. In the common
-        // case it settles all of them and no further bookkeeping is needed.
-        // The read is skipped when the filter rules every survivor out.
         let top = self
             .chain
             .partition_point(|&(position, _)| position <= bound as usize)
             .checked_sub(1)
-            .filter(|_| !survivors.is_empty());
-        // Survivor slots the top record does not hold. Sized before the read
-        // so the visitor never allocates under the shard guard.
-        let mut missed = SlotBitmap::new(survivors.len());
+            .filter(|_| !active.is_empty())
+            .map(|index| self.chain[index]);
+        // Survivor slots, in the set's iteration order, that the top record
+        // does not hold. Sized before the read so the visitor never
+        // allocates under the shard guard.
+        let mut missed = SlotBitmap::new(active.len());
         let mut top_read = false;
+        let mut all_held = false;
         // One load of the filter table serves every record read below.
         let records = self.residency.device_records();
-        if let Some(index) = top {
-            records.visit(self.chain[index].1, survivor_bits, |workers| {
+        if let Some((_, hash)) = top {
+            let survivors = (active.len(), active_fingerprint);
+            // The survivors' filter bits are not known before they are
+            // looked up, so every bit is asked for: the read is skipped only
+            // when no Device set can be at this hash.
+            records.visit(hash, u64::MAX, |workers| {
                 top_read = true;
-                for (slot, (worker, _)) in survivors.iter().enumerate() {
+                if workers.signature() == survivors {
+                    all_held = true;
+                    return;
+                }
+                for (slot, worker) in active.iter().enumerate() {
                     if !workers.contains(worker) {
                         missed.mark(slot);
                     }
                 }
             });
         }
-        let settled_at_top = if top_read {
-            survivors.len() - missed.marked()
-        } else {
-            0
-        };
-        match top {
-            // Everything at or above the top position is ruled out for the
-            // survivors it did not settle.
-            Some(index) => {
-                let below = (self.chain[index].0 - 1) as u32;
-                let unsettled = |slot: usize| {
-                    let (worker, bit) = survivors[slot];
-                    Pending {
-                        worker,
-                        bit,
-                        bound: below,
-                        resolved: None,
+        // Everything at or above the top position is ruled out for a
+        // survivor the top record did not settle.
+        let below = top
+            .map(|(position, _)| (position - 1) as u32)
+            .filter(|&below| below > 0);
+        if !all_held && below.is_some() {
+            pending.reserve(if top_read {
+                missed.marked()
+            } else {
+                active.len()
+            });
+        }
+        // `active` is not changed after the read, so its slots are the ones
+        // the visitor marked.
+        for (slot, &worker) in active.iter().enumerate() {
+            if let Some((position, hash)) = top
+                && (all_held || (top_read && !missed.is_marked(slot)))
+            {
+                scores.insert(worker, position as u32);
+                last_hashes.insert(worker, hash);
+                continue;
+            }
+            match self.device_summary(worker) {
+                // Not hybrid: the worker keeps what the tree gave it.
+                None => {
+                    scores.insert(worker, raw_end);
+                    if let Some(hash) = raw_hash {
+                        last_hashes.insert(worker, hash);
                     }
-                };
-                if !top_read {
-                    pending.extend((0..survivors.len()).map(unsettled));
-                } else if missed.marked() > 0 {
-                    pending.reserve(missed.marked());
-                    pending.extend(
-                        (0..survivors.len())
-                            .filter(|&slot| missed.is_marked(slot))
-                            .map(unsettled),
-                    );
+                }
+                Some((count, bit)) => {
+                    if count > 0
+                        && let Some(below) = below
+                    {
+                        pending.push(Pending {
+                            worker,
+                            bit,
+                            bound: below,
+                            resolved: None,
+                        });
+                    }
+                    // Otherwise the worker has no checkpoint, or none below
+                    // the top position. A survivor was never scored, so
+                    // there is no credit to take back.
                 }
             }
-            // No recorded position lies within the bound.
-            None => uncredited.extend(survivors.iter().map(|&(worker, _)| worker)),
         }
-        pending.retain(|entry| {
-            if entry.bound == 0 {
-                uncredited.push(entry.worker);
-            }
-            entry.bound > 0
-        });
 
         Self::resolve(&records, self.chain.as_slice(), &mut pending);
 
-        let top_cap = top.map_or(0, |index| self.chain[index].0 as u32);
-        if settled_at_top > 0
-            && let Some(index) = top
-        {
-            let hash = self.chain[index].1;
-            let any_missed = missed.marked() > 0;
-            for (slot, &(worker, _)) in survivors.iter().enumerate() {
-                if any_missed && missed.is_marked(slot) {
-                    continue;
-                }
-                scores.insert(worker, top_cap);
-                last_hashes.insert(worker, hash);
-            }
-        }
         for entry in &pending {
             match entry.resolved {
                 Some(index) => {
@@ -424,7 +436,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
 
     pub(crate) fn finish(&mut self, details: &mut MatchDetails) {
         if !self.emitted {
-            self.emit_supported(FxHashSet::default(), 0, None, details);
+            self.emit_supported(FxHashSet::default(), 0, 0, None, details);
         }
     }
 }
@@ -434,16 +446,11 @@ impl MatchObserver for ForwardDeviceEvaluator<'_> {
         if edge.first_node {
             self.start();
             self.chain.clear();
-            // Nothing to record unless some candidate can hold a checkpoint.
-            self.needs_checkpoints = self.max_blocks > 0
-                && edge
-                    .full_workers
-                    .iter()
-                    .chain(edge.worker_cutoffs.keys())
-                    .any(|&worker| {
-                        self.device_summary(worker)
-                            .is_some_and(|(count, _)| count > 0)
-                    });
+            // Nothing to record on a table that never held a Device
+            // checkpoint. One load answers that, so the candidates are not
+            // looked up one by one under the node's read guard.
+            self.needs_checkpoints =
+                self.max_blocks > 0 && self.residency.has_held_device_checkpoints();
         }
         if !self.needs_checkpoints {
             return;
@@ -462,11 +469,12 @@ impl MatchObserver for ForwardDeviceEvaluator<'_> {
     fn emit_match_details(
         &mut self,
         active: FxHashSet<WorkerWithDpRank>,
+        active_fingerprint: u64,
         raw_end: u32,
         raw_hash: Option<ExternalSequenceBlockHash>,
         details: &mut MatchDetails,
     ) -> Option<FxHashSet<WorkerWithDpRank>> {
-        self.emit_supported(active, raw_end, raw_hash, details);
+        self.emit_supported(active, active_fingerprint, raw_end, raw_hash, details);
         None
     }
 }
@@ -712,6 +720,13 @@ mod tests {
         });
     }
 
+    /// The fingerprint the tree keeps for a surviving set.
+    fn survivor_fingerprint(workers: &FxHashSet<WorkerWithDpRank>) -> u64 {
+        workers.iter().fold(0, |fingerprint, &worker| {
+            fingerprint ^ crate::concurrent_radix_tree_compressed::mix_worker(worker)
+        })
+    }
+
     fn raw_device(workers: impl Iterator<Item = (WorkerWithDpRank, u32)>) -> MatchDetails {
         let mut raw = MatchDetails::default();
         for (worker, blocks) in workers {
@@ -845,9 +860,16 @@ mod tests {
             evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
         }
         let mut details = MatchDetails::default();
+        let fingerprint = survivor_fingerprint(&workers);
         assert!(
             evaluator
-                .emit_match_details(workers, 8, Some(ExternalSequenceBlockHash(8)), &mut details)
+                .emit_match_details(
+                    workers,
+                    fingerprint,
+                    8,
+                    Some(ExternalSequenceBlockHash(8)),
+                    &mut details,
+                )
                 .is_none()
         );
         evaluator.finish(&mut details);
@@ -912,10 +934,13 @@ mod tests {
                 details.overlap_scores.scores.remove(&worker);
                 details.last_matched_hashes.remove(&worker);
             }
+            let survivors = FxHashSet::from_iter([full, unknown_full]);
+            let fingerprint = survivor_fingerprint(&survivors);
             assert!(
                 evaluator
                     .emit_match_details(
-                        FxHashSet::from_iter([full, unknown_full]),
+                        survivors,
+                        fingerprint,
                         8,
                         Some(ExternalSequenceBlockHash(8)),
                         &mut details,
@@ -936,6 +961,166 @@ mod tests {
             // Workers that are not hybrid keep what the tree gave them.
             assert_eq!(scores.get(&unknown_partial), Some(&5), "{limit:?}");
             assert_eq!(scores.get(&unknown_full), Some(&8), "{limit:?}");
+        }
+    }
+
+    /// A top record with the survivors' signature settles them by that
+    /// comparison alone. The second set handed in differs from the record's
+    /// members and carries their fingerprint, as a collision would: the
+    /// worker the record does not hold is credited with the others.
+    #[test]
+    fn forward_device_equal_signature_settles_survivors_without_reading_members() {
+        let residency = KvCacheGroupResidency::new();
+        let first = WorkerWithDpRank::new(1, 0);
+        let second = WorkerWithDpRank::new(2, 0);
+        let other = WorkerWithDpRank::new(3, 0);
+        for worker in [first, second] {
+            store_device_checkpoint(&residency, worker, 8);
+        }
+        store_device_checkpoint(&residency, other, 999);
+        let held = FxHashSet::from_iter([first, second]);
+        let survivors = FxHashSet::from_iter([first, other]);
+        for (fingerprint, credit) in [
+            // The survivors' own fingerprint: the members are read, and
+            // `other` holds no checkpoint on the chain.
+            (survivor_fingerprint(&survivors), None),
+            (survivor_fingerprint(&held), Some(8)),
+        ] {
+            let mut evaluator = ForwardDeviceEvaluator::new(&residency, None);
+            evaluator.observe_edge(MatchEdge {
+                full_workers: &survivors,
+                worker_cutoffs: &FxHashMap::default(),
+                first_node: true,
+                first_position: 1,
+                blocks: &[],
+            });
+            for position in 1..=8 {
+                evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
+            }
+            let mut details = MatchDetails::default();
+            assert!(
+                evaluator
+                    .emit_match_details(
+                        survivors.clone(),
+                        fingerprint,
+                        8,
+                        Some(ExternalSequenceBlockHash(8)),
+                        &mut details,
+                    )
+                    .is_none()
+            );
+            assert_eq!(details.overlap_scores.scores.get(&first), Some(&8));
+            assert_eq!(details.overlap_scores.scores.get(&other).copied(), credit);
+        }
+    }
+
+    /// Survivors resume at the checkpoint they hold at the end of the match,
+    /// through the tree and its own fingerprint: when the record there holds
+    /// exactly the survivors, when it also holds a worker the walk never
+    /// saw, and when one survivor no longer holds it.
+    #[tokio::test]
+    async fn forward_device_top_record_settles_the_survivors_it_holds() {
+        use crate::prelude::{LocalBlockHash, compute_seq_hash_for_block};
+        use crate::{ConcurrentRadixTreeCompressed, ThreadPoolIndexer};
+
+        // More than the 256 slots the missed-survivor bitmap keeps inline.
+        const SURVIVORS: u64 = 300;
+        let query: Vec<u64> = (1..=6).collect();
+        let hashes: Vec<LocalBlockHash> = query.iter().copied().map(LocalBlockHash).collect();
+        let chain = compute_seq_hash_for_block(&hashes);
+        let residency = KvCacheGroupResidency::new();
+        let primary = ThreadPoolIndexer::new(ConcurrentRadixTreeCompressed::new(), 2, 4);
+        let survivors: Vec<WorkerWithDpRank> = (1..=SURVIVORS)
+            .map(|id| WorkerWithDpRank::new(id, (id % 2) as u32))
+            .collect();
+        for &worker in &survivors {
+            primary
+                .apply_event_and_wait(crate::testing::make_store_event_with_dp_rank(
+                    worker.worker_id,
+                    &query,
+                    worker.dp_rank,
+                ))
+                .await
+                .unwrap();
+            for position in [4, 6] {
+                store_device_checkpoint(&residency, worker, chain[position - 1]);
+            }
+        }
+        let lookup = || {
+            let mut forward = ForwardDeviceEvaluator::new(&residency, None);
+            let mut details = primary.backend().find_match_details_impl_with_observer(
+                &hashes,
+                false,
+                false,
+                &mut forward,
+            );
+            forward.finish(&mut details);
+            details
+        };
+        let assert_credit = |details: &MatchDetails, worker: WorkerWithDpRank, position: usize| {
+            assert_eq!(
+                details.overlap_scores.scores.get(&worker),
+                Some(&(position as u32)),
+                "{worker:?}"
+            );
+            assert_eq!(
+                details.last_matched_hashes.get(&worker),
+                Some(&ExternalSequenceBlockHash(chain[position - 1])),
+                "{worker:?}"
+            );
+        };
+
+        // The record at the end holds exactly the survivors.
+        let details = lookup();
+        assert_eq!(details.overlap_scores.scores.len(), survivors.len());
+        for &worker in &survivors {
+            assert_credit(&details, worker, 6);
+        }
+
+        // It also holds a worker that is not a candidate, which gets nothing.
+        let outsider = WorkerWithDpRank::new(SURVIVORS + 1, 0);
+        store_device_checkpoint(&residency, outsider, chain[5]);
+        let details = lookup();
+        assert_eq!(details.overlap_scores.scores.len(), survivors.len());
+        for &worker in &survivors {
+            assert_credit(&details, worker, 6);
+        }
+
+        // One survivor keeps only its earlier checkpoint. With the outsider
+        // the record is as large as the surviving set and holds other
+        // members.
+        let lapsed = survivors[0];
+        residency.clear_worker(lapsed);
+        store_device_checkpoint(&residency, lapsed, chain[3]);
+        let details = lookup();
+        assert_eq!(details.overlap_scores.scores.len(), survivors.len());
+        assert_credit(&details, lapsed, 4);
+        for &worker in &survivors[1..] {
+            assert_credit(&details, worker, 6);
+        }
+    }
+
+    /// The matched blocks are recorded only on a table that has held a
+    /// Device checkpoint. Either way a hybrid worker with none has no credit.
+    #[test]
+    fn forward_device_records_the_chain_only_once_a_device_checkpoint_exists() {
+        let residency = KvCacheGroupResidency::new();
+        let worker = WorkerWithDpRank::new(1, 0);
+        residency.declare_layout(ResidencyOwner::worker(worker));
+        let raw = raw_device([(worker, 2)].into_iter());
+        for recorded in [0, 2] {
+            let mut evaluator = ForwardDeviceEvaluator::new(&residency, None);
+            begin_forward(&mut evaluator, &raw, 2);
+            for position in 1..=2 {
+                evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
+            }
+            assert_eq!(evaluator.chain.len(), recorded);
+            let mut details = raw.clone();
+            evaluator.finish(&mut details);
+            assert!(details.overlap_scores.scores.is_empty());
+            assert!(details.last_matched_hashes.is_empty());
+            // Another worker's checkpoint, off this request.
+            store_device_checkpoint(&residency, WorkerWithDpRank::new(2, 0), 999);
         }
     }
 

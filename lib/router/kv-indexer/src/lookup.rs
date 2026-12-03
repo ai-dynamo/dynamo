@@ -267,7 +267,7 @@ impl<'a> LookupPipeline<'a> {
                 merge_overlap_scores(primary, side_scores, |worker| {
                     hybrid
                         .as_ref()
-                        .is_some_and(|known| known.device_summary(worker).is_some())
+                        .is_some_and(|known| known.filter_bit(worker).is_some())
                 })
             }
             Err(error) => {

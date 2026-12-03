@@ -67,9 +67,16 @@ pub trait MatchObserver: Send {
     /// cutoff results are already in `details`; implementations must handle
     /// those too. Returning the set hands it back for the tree's ordinary
     /// emission; `None` means this observer emitted the credit.
+    ///
+    /// `active_fingerprint` is the XOR of
+    /// [`mix_worker`](crate::concurrent_radix_tree_compressed::mix_worker)
+    /// over `active`, as the tree keeps it for the set. With the set's size
+    /// it tells an observer that another worker set has the same members, up
+    /// to a fingerprint collision, without a pass over them.
     fn emit_match_details(
         &mut self,
         active: FxHashSet<WorkerWithDpRank>,
+        _active_fingerprint: u64,
         _raw_end: u32,
         _raw_hash: Option<ExternalSequenceBlockHash>,
         _details: &mut MatchDetails,
