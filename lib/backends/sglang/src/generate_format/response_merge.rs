@@ -460,40 +460,35 @@ fn slot<'a>(object: &'a mut Map<String, Value>, key: &str) -> &'a mut Value {
 }
 
 /// Make `target` encode `prefix`'s bytes followed by `target`'s bytes past
-/// that length, in place, keeping `target`'s length. Whole 4-character groups are copied as text; only
-/// the group where `prefix`'s bytes end is decoded. Returns false, leaving
-/// `target` unchanged, when either value is not padded standard base64.
+/// that length, in place, keeping `target`'s length: a longer `prefix` is
+/// cut to it. Whole 4-character groups are copied as text; only the group
+/// where the copied bytes end is decoded. Returns false, leaving `target`
+/// unchanged, when either value is not padded standard base64.
 pub(crate) fn overlay_base64_prefix(prefix: &str, target: &mut String) -> bool {
     let decoded_len = |text: &str| text.trim_end_matches('=').len() * 3 / 4;
-    let len = decoded_len(prefix);
-    let whole = len / 3 * 4;
     if !is_padded_base64(prefix) || !is_padded_base64(target) {
         return false;
     }
     let target_len = decoded_len(target);
-    if target_len == len {
+    if target_len == decoded_len(prefix) {
         target.replace_range(.., prefix);
         return true;
     }
     // A longer prefix covers a token the target's sequence does not have.
-    if target_len < len {
-        let Ok(mut bytes) = STANDARD.decode(prefix) else {
-            return false;
-        };
-        bytes.truncate(target_len);
-        *target = STANDARD.encode(bytes);
-        return true;
-    }
+    let len = decoded_len(prefix).min(target_len);
+    let whole = len / 3 * 4;
     // The 4-character group holding prefix's last bytes and target's next ones.
     let mut group = [0u8; 4];
     let mut group_len = 0;
     if !len.is_multiple_of(3) {
         let (mut head, mut tail) = ([0u8; 3], [0u8; 3]);
-        let Some(target_group) = target.get(whole..whole + 4) else {
+        let (Some(prefix_group), Some(target_group)) =
+            (prefix.get(whole..whole + 4), target.get(whole..whole + 4))
+        else {
             return false;
         };
         let (Ok(_), Ok(tail_len)) = (
-            STANDARD.decode_slice(&prefix[whole..], &mut head),
+            STANDARD.decode_slice(prefix_group, &mut head),
             STANDARD.decode_slice(target_group, &mut tail),
         ) else {
             return false;
@@ -615,6 +610,11 @@ impl<C: ClientCodec> Assembler<C> {
             self.rules.adopt_prompt(&mut old, &mut prefill);
         }
         self.prefill = Some(prefill);
+    }
+
+    /// Which prefill output `request` needs.
+    pub fn prefill_need(&self, request: &Map<String, Value>) -> PrefillNeed {
+        self.rules.prefill_need(request)
     }
 
     /// Whether the client has prompt-side values a retry need not recompute.
@@ -829,11 +829,13 @@ mod tests {
             let mut assembler = Assembler::new(Arc::new(rules), true);
             assembler.migrate(0);
             assembler.render(json!({"meta": {"count": 7, "prompt": values}, "output_ids": [1]}), |_| {});
-            let second = json!({"meta": {"count": 7, "prompt": []}, "output_ids": [2]});
-            assembler.render(second.clone(), |_| {});
+            let second = json!({"meta": {"count": 8, "prompt": []}, "output_ids": [2]});
+            // The snapshot attempt is not a retry, so its values pass through.
+            prop_assert_eq!(&assembler.render(second.clone(), Clone::clone)["meta"], &second["meta"]);
             assembler.migrate(2);
+            // The retry's first chunk carries the first chunk's values.
             let retry = json!({"meta": {"count": 99, "prompt": []}, "output_ids": [3]});
-            prop_assert_eq!(&assembler.render(retry, Clone::clone)["meta"], &second["meta"]);
+            prop_assert_eq!(&assembler.render(retry, Clone::clone)["meta"], &json!({"count": 7, "prompt": []}));
         }
 
         /// Unary: a later empty prompt value keeps the earlier one, whatever
@@ -916,6 +918,27 @@ mod tests {
                 prop_assert_eq!(result, target);
             }
         }
+    }
+
+    /// A retry without its own prefill output drops the sequence values of
+    /// the previous attempt's prefill.
+    #[test]
+    fn migration_drops_the_previous_prefill_sequence_values() {
+        let rules = RuleSet::new(
+            [("/meta/experts".into(), FieldClass::SequenceFinal)],
+            PrefillFlags::default(),
+        );
+        let mut assembler = Assembler::new(Arc::new(rules), true);
+        assembler.set_prefill(json!({"meta": {"experts": "AQID"}}));
+        let first = json!({"meta": {"experts": "AAAA"}, "output_ids": [1]});
+        assert_eq!(
+            assembler.render(first, Clone::clone)["meta"]["experts"],
+            "AQID"
+        );
+        assembler.migrate(1);
+        let last = json!({"meta": {"experts": "AAAA"}, "output_ids": [2]});
+        let joined = assembler.render(last, Clone::clone);
+        assert_eq!(joined["meta"].get("experts"), None);
     }
 
     #[test]

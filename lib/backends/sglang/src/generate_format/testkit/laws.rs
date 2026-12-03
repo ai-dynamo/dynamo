@@ -51,17 +51,25 @@ pub fn blocking_fields() -> Vec<(bool, String, Value)> {
     fields
 }
 
-fn budget(n: usize, stop: bool) -> BoxedStrategy<(Option<u32>, Value)> {
-    let n = n as u32;
-    let preferred = move |max: u32| {
+/// A budget for `n` outputs after `p` prompt tokens. The context window fits
+/// the request exactly or with one token to spare.
+fn budget(p: usize, n: usize, stop: bool) -> BoxedStrategy<(Option<u32>, Value)> {
+    let (p, n) = (p as u64, n as u32);
+    let window = move |max: u32, spare: u64| {
         let mut info = super::engine_info();
+        info["combined_token_limit"] = json!(p + u64::from(max) + spare);
+        info
+    };
+    let preferred = move |max: u32, spare: u64| {
+        let mut info = window(max, spare);
         info["preferred_sampling_params"] = json!({"max_new_tokens": max});
         info
     };
     if stop {
         prop_oneof![
-            (0u32..4).prop_map(move |extra| (Some(n + extra), super::engine_info())),
-            (0u32..4).prop_map(move |extra| (None, preferred(n + extra))),
+            (0u32..4, 0u64..2)
+                .prop_map(move |(extra, spare)| (Some(n + extra), window(n + extra, spare))),
+            (0u32..4, 0u64..2).prop_map(move |(extra, spare)| (None, preferred(n + extra, spare))),
             // Migration is blocked: only the engine knows its default.
             Just((None, super::engine_info())),
             // Migration is blocked: the worker advertises no engine settings.
@@ -72,8 +80,8 @@ fn budget(n: usize, stop: bool) -> BoxedStrategy<(Option<u32>, Value)> {
         // A length finish means the budget is exactly the output.
         prop_oneof![
             Just((Some(n), Value::Null)),
-            Just((Some(n), super::engine_info())),
-            Just((None, preferred(n))),
+            (0u64..2).prop_map(move |spare| (Some(n), window(n, spare))),
+            (0u64..2).prop_map(move |spare| (None, preferred(n, spare))),
         ]
         .boxed()
     }
@@ -93,7 +101,7 @@ pub fn scenarios() -> impl Strategy<Value = Scenario> {
                     0u32..4,
                 ),
                 (
-                    budget(n, stop),
+                    budget(p, n, stop),
                     proptest::option::of(0..=n as u32),
                     any::<bool>(),
                     any::<bool>(),

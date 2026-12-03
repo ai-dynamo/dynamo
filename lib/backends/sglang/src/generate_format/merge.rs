@@ -30,6 +30,10 @@
 //! - `batch_result_processor._maybe_update_reasoning_tokens`: after a
 //!   migration inside a reasoning span, `reasoning_tokens` is a lower bound,
 //!   because a retry's think-start tag is in its prompt.
+//! - `tokenizer_manager._validate_one_request` and
+//!   `rust/sglang-server/src/api_server/core/to_scheduler_validation.rs`:
+//!   an input that fills the context window, or a stated budget that
+//!   overruns it, is rejected. A preferred budget is clamped. See `migrate.rs`.
 //! - `rust/sglang-server/src/api_server/core/frame.rs`: `weight_versions`
 //!   spans count from the attempt's first output token. After a migration
 //!   they describe only the last attempt.
@@ -89,8 +93,11 @@ pub trait ClientCodec: Send + Sync + 'static {
         rules()
     }
 
-    /// Join a sequence value at the P/D seam. Aggregated values pass through.
-    /// Return false to omit an unusable field rather than expose stale rows.
+    /// Join a sequence value at the P/D seam: `prefix` is prefill's value and
+    /// `target` decode's. The result keeps `target`'s length, even when
+    /// `prefix` is longer, as on a zero-budget retry. Aggregated values pass
+    /// through. Return false to omit an unusable field rather than expose
+    /// stale rows.
     fn overlay_sequence(&self, _path: &str, prefix: &Value, target: &mut Value) -> bool {
         match (prefix, target) {
             (Value::String(prefix), Value::String(target)) => {
@@ -276,7 +283,6 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
                 Ok(Bound {
                     request,
                     exchange: Box::new(Exchange {
-                        rules: rules.clone(),
                         assembler: Assembler::with_codec(
                             rules,
                             continuation.is_ok(),
@@ -320,7 +326,6 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
 
 struct Exchange<C: ClientCodec> {
     codec: Arc<C>,
-    rules: Arc<RuleSet>,
     assembler: Assembler<C>,
     continuation: Result<Continuation, String>,
     /// Generated tokens seen across attempts.
@@ -410,7 +415,7 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
             body,
         )?;
         // A retry that asks for fewer prompt outputs waits less for prefill.
-        let need = self.rules.prefill_need(body);
+        let need = self.assembler.prefill_need(body);
         request
             .annotations
             .retain(|a| a != PREFILL_OUTPUT_ANNOTATION && a != PREFILL_OUTPUT_FIRST_ANNOTATION);

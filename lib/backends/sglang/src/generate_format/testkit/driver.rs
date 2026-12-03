@@ -140,6 +140,24 @@ fn drive(
             .ok_or("the routed request carries no engine body")?
             .clone();
         let info = &scenario.engine_info;
+        // SGLang rejects an input that fills the context window and a stated
+        // budget that overruns it.
+        if let Some(limit) = info.get("combined_token_limit").and_then(Value::as_u64) {
+            let input = request.token_ids.len() as u64;
+            let stated = body
+                .get("sampling_params")
+                .and_then(|s| s.get("max_new_tokens"))
+                .and_then(Value::as_u64);
+            if input >= limit || stated.is_some_and(|budget| input + budget > limit) {
+                let error = format!(
+                    "{input} input tokens and max_new_tokens {stated:?} do not fit a context of {limit}"
+                );
+                if attempt == 0 {
+                    return Ok(Outcome::Rejected(error));
+                }
+                return Err(format!("SGLang rejects the retry: {error}"));
+            }
+        }
         // A retry may ask for prefill's output differently.
         let annotated = |name| request.annotations.iter().any(|a| a == name);
         let (wants_prefill, prefill_first) = (

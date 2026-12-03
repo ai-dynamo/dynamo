@@ -175,7 +175,11 @@ impl Continuation {
             sampling: body.get("sampling_params"),
             preferred,
         };
-        let max_new_tokens = match effective.sampling_field("max_new_tokens") {
+        let explicit = effective
+            .sampling
+            .and_then(|sampling| sampling.get("max_new_tokens"));
+        let budget = explicit.or_else(|| effective.preferred?.get("max_new_tokens"));
+        let max_new_tokens = match budget {
             Some(value) => value
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
@@ -183,20 +187,16 @@ impl Continuation {
             // The default is a launch setting that only the engine knows.
             None => return Err("max_new_tokens is omitted and the engine owns its default".into()),
         };
-        // SGLang checks a client's budget against the context window, but
-        // clamps a preferred one. A retry sends the budget explicitly, so it
-        // must fit.
-        let explicit = effective
-            .sampling
-            .is_some_and(|sampling| sampling.get("max_new_tokens").is_some());
-        if !explicit {
-            let limit = info
-                .get("combined_token_limit")
-                .and_then(Value::as_u64)
-                .ok_or("the worker does not report its context window")?;
-            if input_tokens as u64 + u64::from(max_new_tokens) > limit {
-                return Err("the preferred max_new_tokens does not fit the context window".into());
-            }
+        // SGLang rejects an input that fills the context window and a stated
+        // budget that overruns it, but clamps a preferred one. A retry states
+        // the budget, and after a lost terminal its input is the prompt plus
+        // the whole budget, so that sum must leave a token free.
+        let limit = info.get("combined_token_limit").and_then(Value::as_u64);
+        if explicit.is_none() && limit.is_none() {
+            return Err("the worker does not report its context window".into());
+        }
+        if limit.is_some_and(|limit| input_tokens as u64 + u64::from(max_new_tokens) >= limit) {
+            return Err("max_new_tokens leaves no room in the context window".into());
         }
         let min_new_tokens = match effective.sampling_field("min_new_tokens") {
             None | Some(Value::Null) => 0,
@@ -296,7 +296,13 @@ mod tests {
 
     fn continuation(body: Value, engine_info: Value) -> Result<Continuation, String> {
         let body = body.as_object().unwrap();
-        Continuation::new(&REQUEST_RULES, &crate::generate_format::rules(), body, 8, &engine_info)
+        Continuation::new(
+            &REQUEST_RULES,
+            &crate::generate_format::rules(),
+            body,
+            8,
+            &engine_info,
+        )
     }
 
     /// A value `default` does not count as.
@@ -310,21 +316,24 @@ mod tests {
         }
     }
 
-    /// A retry states the budget, and SGLang checks a stated budget against
-    /// the context window, so a preferred budget must fit it.
+    /// A retry states the budget, and its input after a lost terminal is the
+    /// prompt plus the budget. SGLang rejects an input that fills the context
+    /// window, so a budget must leave a token free.
     #[test]
-    fn preferred_budgets_migrate_only_when_they_fit_the_context() {
+    fn budgets_migrate_only_when_they_leave_room_in_the_context() {
+        // 8 prompt tokens and a limit of 64: a budget of 56 fills the window.
         let preferred = |max: u64| info(json!({"max_new_tokens": max}));
-        assert!(continuation(json!({}), preferred(56)).is_ok());
-        assert!(continuation(json!({}), preferred(57)).is_err());
-        let mut unknown = preferred(4);
-        unknown
-            .as_object_mut()
-            .unwrap()
-            .remove("combined_token_limit");
-        assert!(continuation(json!({}), unknown).is_err());
-        let body = json!({"sampling_params": {"max_new_tokens": 57}});
-        assert!(continuation(body, preferred(4)).is_ok());
+        assert!(continuation(json!({}), preferred(55)).is_ok());
+        assert!(continuation(json!({}), preferred(56)).is_err());
+        let unknown = |mut info: Value| {
+            info.as_object_mut().unwrap().remove("combined_token_limit");
+            info
+        };
+        assert!(continuation(json!({}), unknown(preferred(4))).is_err());
+        let stated = |max: u64| json!({"sampling_params": {"max_new_tokens": max}});
+        assert!(continuation(stated(55), preferred(4)).is_ok());
+        assert!(continuation(stated(56), preferred(4)).is_err());
+        assert!(continuation(stated(56), unknown(preferred(4))).is_ok());
     }
 
     #[test]
@@ -417,8 +426,14 @@ mod tests {
             .with_request_flags(["return_codec_field".to_owned()]);
         assert!(Continuation::new(&REQUEST_RULES, &rules, body, 8, &info(Value::Null)).is_ok());
         assert!(
-            Continuation::new(&REQUEST_RULES, &crate::generate_format::rules(), body, 8, &info(Value::Null))
-                .is_err()
+            Continuation::new(
+                &REQUEST_RULES,
+                &crate::generate_format::rules(),
+                body,
+                8,
+                &info(Value::Null)
+            )
+            .is_err()
         );
     }
 
