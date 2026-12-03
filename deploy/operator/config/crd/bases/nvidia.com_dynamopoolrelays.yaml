@@ -59,18 +59,23 @@ spec:
               description: DynamoPoolRelaySpec configures Relay Pods for the DGD with the same name and namespace.
               properties:
                 clusterId:
-                  description: ClusterID is the Relay's stable logical cluster ID across restarts.
+                  description: |-
+                    ClusterID is the Relay's logical cluster ID. Omitted, it is the operator's
+                    multiCluster.clusterId, or else, with mcsImplementation mcs, the cluster's ID in
+                    its ClusterSet from the About API's ClusterProperty cluster.clusterset.k8s.io.
+                    Set it when the main container sets DYN_RELAY_ROUTING_POOL itself. A changed ID
+                    restarts the Relay's Pods.
                   maxLength: 128
                   minLength: 1
-                  pattern: ^[^[:space:]\p{Z}\x85\x1c-\x1f](.*[^[:space:]\p{Z}\x85\x1c-\x1f])?$
+                  pattern: ^[^\p{Cc}\p{Z}/]([^\p{Cc}/]*[^\p{Cc}\p{Z}/])?$
                   type: string
                 globalDiscovery:
                   description: |-
-                    GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with the
-                    operator's Global Discovery Service, so that Global Routers send it requests.
-                    Unset, the operator sets no registration env. Set, it reserves the env names that
-                    the "Deploy the Pool Relay" guide lists; until the operator has a Global Discovery
-                    URL and region, the Relay is left as it is and reported unready.
+                    GlobalDiscovery connects the pool, as `<cluster ID>/<namespace>/<name>`, to the
+                    operator's Global Discovery Service and its Global Routers, so that the routers send
+                    it requests. Unset, the operator sets no registration env. Set, it reserves the env
+                    names that the "Deploy the Pool Relay" guide lists; until the operator has a Global
+                    Discovery URL, the Relay is left as it is and reported unready.
                   properties:
                     frontends:
                       description: |-
@@ -8542,7 +8547,6 @@ spec:
                   minimum: 1
                   type: integer
               required:
-                - clusterId
                 - podTemplate
               type: object
             status:
@@ -8556,8 +8560,8 @@ spec:
                   description: |-
                     Conditions includes Ready, whose reason is ListenerAvailable, DeploymentProgressing,
                     DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
-                    InvalidConfiguration, GlobalDiscoveryNotConfigured, ReconcileFailed, or
-                    ResourceOwnershipConflict. With multi-cluster export configured, it also includes
+                    InvalidConfiguration, ClusterIDUnavailable, GlobalDiscoveryNotConfigured, ReconcileFailed,
+                    or ResourceOwnershipConflict. With multi-cluster export configured, it also includes
                     Exported, whose reasons the "Deploy the Pool Relay" guide lists.
                   items:
                     description: Condition contains details for one aspect of the current state of this API Resource.

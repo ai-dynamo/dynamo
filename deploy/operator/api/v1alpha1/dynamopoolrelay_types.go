@@ -12,12 +12,16 @@ import (
 
 // DynamoPoolRelaySpec configures Relay Pods for the DGD with the same name and namespace.
 type DynamoPoolRelaySpec struct {
-	// ClusterID is the Relay's stable logical cluster ID across restarts.
-	// +required
+	// ClusterID is the Relay's logical cluster ID. Omitted, it is the operator's
+	// multiCluster.clusterId, or else, with mcsImplementation mcs, the cluster's ID in
+	// its ClusterSet from the About API's ClusterProperty cluster.clusterset.k8s.io.
+	// Set it when the main container sets DYN_RELAY_ROUTING_POOL itself. A changed ID
+	// restarts the Relay's Pods.
+	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[^[:space:]\p{Z}\x85\x1c-\x1f](.*[^[:space:]\p{Z}\x85\x1c-\x1f])?$`
-	ClusterID string `json:"clusterId"`
+	// +kubebuilder:validation:Pattern=`^[^\p{Cc}\p{Z}/]([^\p{Cc}/]*[^\p{Cc}\p{Z}/])?$`
+	ClusterID string `json:"clusterId,omitempty"`
 
 	// PodTemplate configures Relay Pods. Its main container needs an image with
 	// dynamo.pool_relay and --sources-file support from the operator's revision. The
@@ -33,16 +37,16 @@ type DynamoPoolRelaySpec struct {
 	// +kubebuilder:validation:Minimum=1
 	Replicas *int32 `json:"replicas,omitempty"`
 
-	// GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with the
-	// operator's Global Discovery Service, so that Global Routers send it requests.
-	// Unset, the operator sets no registration env. Set, it reserves the env names that
-	// the "Deploy the Pool Relay" guide lists; until the operator has a Global Discovery
-	// URL and region, the Relay is left as it is and reported unready.
+	// GlobalDiscovery connects the pool, as `<cluster ID>/<namespace>/<name>`, to the
+	// operator's Global Discovery Service and its Global Routers, so that the routers send
+	// it requests. Unset, the operator sets no registration env. Set, it reserves the env
+	// names that the "Deploy the Pool Relay" guide lists; until the operator has a Global
+	// Discovery URL, the Relay is left as it is and reported unready.
 	// +optional
 	GlobalDiscovery *DynamoPoolRelayGlobalDiscovery `json:"globalDiscovery,omitempty"`
 }
 
-// DynamoPoolRelayGlobalDiscovery turns on the pool's registration. The Global
+// DynamoPoolRelayGlobalDiscovery connects the pool to Global Discovery. The Global
 // Discovery Service's URL and the region are the operator's settings.
 type DynamoPoolRelayGlobalDiscovery struct {
 	// Frontends are the HTTP(S) URLs that Global Routers send the pool's
@@ -70,8 +74,8 @@ type DynamoPoolRelayStatus struct {
 	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
 	// Conditions includes Ready, whose reason is ListenerAvailable, DeploymentProgressing,
 	// DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
-	// InvalidConfiguration, GlobalDiscoveryNotConfigured, ReconcileFailed, or
-	// ResourceOwnershipConflict. With multi-cluster export configured, it also includes
+	// InvalidConfiguration, ClusterIDUnavailable, GlobalDiscoveryNotConfigured, ReconcileFailed,
+	// or ResourceOwnershipConflict. With multi-cluster export configured, it also includes
 	// Exported, whose reasons the "Deploy the Pool Relay" guide lists.
 	// +optional
 	// +listType=map
