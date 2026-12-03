@@ -1382,8 +1382,8 @@ class HandlerBase(BaseGenerativeHandler):
             nvtx_stages.end_prepare()
             try:
                 if self._request_has_images(processed_input):
-                    # generate_async would preprocess images or video here, which
-                    # blocks the event loop, so preprocess them on a thread first.
+                    # Preprocessing images, video or audio in generate_async blocks
+                    # the event loop, so preprocess them on a thread first.
                     generate_kwargs["inputs"] = await self.engine.preprocess(
                         processed_input, sampling_params, disaggregated_params
                     )
