@@ -10,21 +10,22 @@ SGLang, TensorRT-LLM or LPX) and translates between Dynamo and the engine's
 native API. Anything that must be specialized to an engine belongs in its
 sidecar, so the frontend and router can stay engine-agnostic.
 
-For SGLang and vLLM, the code that translates is the engine in `lib/backends/<engine>` (`dynamo-sglang`, `dynamo-vllm`). Their sidecar crates here hold the command line and the launcher, and host that engine in a Dynamo worker. This guide applies to those backend crates too; see [`lib/backends/AGENTS.md`](../backends/AGENTS.md).
+For SGLang, vLLM, TensorRT-LLM, LPX and Triton, the code that translates is the engine in `lib/backends/<engine>` (`dynamo-sglang`, `dynamo-vllm`, `dynamo-trtllm`, `dynamo-lpx`, `dynamo-triton`). Their sidecar crates here hold the command line and the launcher, and host that engine in a Dynamo worker. This guide applies to those backend crates too; see [`lib/backends/AGENTS.md`](../backends/AGENTS.md).
 
 ## Layout
 
 | Path | Contents |
 |------|----------|
-| `common/` | Code shared by all sidecars |
-| `vllm/`, `sglang/`, `trtllm/`, `lpx/` | One crate per engine |
-| `../backends/vllm/`, `../backends/sglang/` | The vLLM and SGLang engines that their sidecar crates host |
+| `common/` | Code shared by all sidecar binaries: the command line, the runner and jemalloc. The engine connection is `dynamo_backend_common::transport` |
+| `vllm/`, `sglang/`, `trtllm/`, `lpx/`, `triton/` | One crate per engine |
+| `../backends/vllm/`, `../backends/sglang/`, `../backends/trtllm/`, `../backends/lpx/`, `../backends/triton/` | The vLLM, SGLang, TensorRT-LLM, LPX and Triton engines that their sidecar crates host |
 | `testkit/` | Shared CPU integration tests: real sidecars against fake engines |
 | `SUPPORT_NOTES.md` | User-visible limits; update it when you add or remove one |
 
 Each engine crate uses the same folders: `src/` for code, `deploy/` for
-Kubernetes manifests, `launch/` for launch scripts, and `proto/` where the
-crate vendors protobuf files. Do not add new folders.
+Kubernetes manifests, and `launch/` for launch scripts. Do not add new folders.
+Vendored protobuf files go in the backend crate's `proto/` folder, as in
+`lib/backends/trtllm/proto/`.
 
 ## Writing sidecar code
 
@@ -32,8 +33,8 @@ crate vendors protobuf files. Do not add new folders.
   as block size, context limit, parsers and model aliases. Do not add new
   calculations in the sidecar, where the copy goes stale when the engine
   changes. If the engine does not expose a value, add it to the engine's API.
-- **Shared behavior goes in `common/`; engine behavior stays in its crate.**
-  For SGLang and vLLM that crate is `lib/backends/<engine>`, not the sidecar crate.
+- **Shared sidecar behavior goes in `common/`; engine behavior stays in its crate.**
+  For SGLang, vLLM, TensorRT-LLM, LPX and Triton that crate is `lib/backends/<engine>`, not the sidecar crate. Code that several engines share goes in `dynamo-backend-common` (the engine connection is `dynamo_backend_common::transport`), not in `common/`: a backend crate cannot depend on `dynamo-sidecar-common`.
 
 ## Testing
 
