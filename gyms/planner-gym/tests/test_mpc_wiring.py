@@ -502,10 +502,9 @@ def test_build_sim_factory_mpc_builds_fresh_capacity_models(
     }
     assert first.kwargs["capacity_model"] is created["ais"][0]
     assert first.kwargs["feasible_targets"] == targets
-    assert (
-        first.kwargs["mode"] == "disagg"
-        and first.kwargs["capabilities"] is capabilities
-    )
+    assert first.kwargs["mode"] == "disagg"
+    # The engine limits reach the controller through its capacity model only.
+    assert "capabilities" not in first.kwargs
     assert first.kwargs["max_replicas"] == 8 and first.kwargs["gpus_per_worker"] == 1
     assert "forward_model" not in first.kwargs
     # The resolved Match Config is reporting metadata and must stay intact.

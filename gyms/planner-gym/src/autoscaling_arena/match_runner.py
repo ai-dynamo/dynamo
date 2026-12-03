@@ -1640,7 +1640,6 @@ def _build_sim_factory(
             return mpc_module.MPCAutoscaler(
                 capacity_model=capacity_model,
                 mode=topology,
-                capabilities=capabilities,
                 feasible_targets=feasible_targets,
                 short_output_itl=short_output_itl,
                 **parameters,

@@ -203,10 +203,10 @@ def test_aggregate_downsize_checks_itl_even_with_low_utilization_and_ttft():
             return 60.0 if load_per_worker > 0.75 else 30.0
 
     mpc = _mpc(DecodeSensitive(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=0)
-    mpc._ready = mpc._expected = mpc._current_replicas = 2
+    mpc._book_d.ready = mpc._book_d.expected = mpc._current_replicas = 2
     mpc._isl_now, mpc._osl_ema = 100.0, 2.0
     assert 1.0 < 0.75 * mpc._mu(1.0, 1)
-    assert mpc._predict_ttft_ms(1.0, 0, 1) < mpc._slo_ttft * 0.5
+    assert max(step[1] for step in mpc._queue_plan([1.0], 0, 1)) < mpc._slo_ttft * 0.5
     assert mpc._downsize_feasible([1.0], 0, 2)
     assert not mpc._downsize_feasible([1.0], 0, 1)
 
@@ -217,7 +217,7 @@ def test_aggregate_downsize_checks_the_wait_of_requests_already_queued():
             return 30.0
 
     mpc = _mpc(FlatItl(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=0)
-    mpc._ready = mpc._expected = mpc._current_replicas = 2
+    mpc._book_d.ready = mpc._book_d.expected = mpc._current_replicas = 2
     mpc._isl_now, mpc._osl_ema = 500.0, 40.0
     mu = mpc._mu(1.0, 1)  # one worker serves about 50 requests/s
     assert 1.0 < 0.75 * mu
@@ -278,14 +278,6 @@ def test_match_factory_passes_the_scorers_short_output_policy():
     assert engine._feedback.short_output_itl == "fail"
     assert engine._latency_calibration.short_output_itl == "fail"
     assert engine._fleet_targets == ((0, 2),)
-
-
-def test_min_stable_fleet_follows_the_capacity_model():
-    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS))
-    mpc._isl_now, mpc._osl_ema = 8000.0, 40.0
-    assert mpc._mu(5.4, 1) < 5.4  # one worker cannot sustain the load ...
-    assert mpc._min_stable_fleet(5.4) >= 2  # ... so the stable fleet is larger
-    assert mpc._min_stable_fleet(0.2) == 1
 
 
 def test_mpc_does_not_collapse_to_one_replica_under_sustained_load():
@@ -403,55 +395,55 @@ def test_ais_capacity_matches_observed_saturated_rates(
 
 def test_order_book_delays_new_capacity_and_cancels_pending_first():
     mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=30.0)
-    mpc._t_s, mpc._ready, mpc._expected = 100.0, 1, 1
+    book = mpc._book_d  # aggregated serving keeps its one pool in the decode book
+    book.reconcile(100.0, ready=1, expected=1)
     assert mpc._plan_steps == 6 + 5  # ceil(30/5) + horizon
     # Ordering 3 more now: active stays 1 for the six lag steps, then 4.
-    schedule = mpc._active_schedule(4)
+    schedule = mpc._book_d.schedule(4)
     assert schedule[:6] == [1] * 6 and schedule[6:] == [4] * 5
-    mpc._book_decision(100.0, 4)
-    assert mpc.pending_orders == 3
+    mpc._book_d.book(100.0, 4)
+    assert mpc._book_d.pending == 3
     # Next tick the harness reports 3 starting workers: the book agrees.
-    mpc._t_s = 105.0
-    mpc._reconcile_orders(105.0, ready=1, expected=4)
-    assert mpc.pending_orders == 3
+    mpc._book_d.reconcile(105.0, ready=1, expected=4)
+    assert mpc._book_d.pending == 3
     # A scale-down to 2 cancels two pending orders, keeps the ready worker.
-    schedule = mpc._active_schedule(2)
+    schedule = mpc._book_d.schedule(2)
     assert (
         schedule[:5] == [1] * 5 and schedule[5:] == [2] * 6
     )  # the kept order lands at t=130
-    mpc._book_decision(105.0, 2)
-    assert mpc.pending_orders == 1
+    mpc._book_d.book(105.0, 2)
+    assert mpc._book_d.pending == 1
     # When the harness reports them ready, the book empties.
-    mpc._reconcile_orders(135.0, ready=2, expected=2)
-    assert mpc.pending_orders == 0
+    mpc._book_d.reconcile(135.0, ready=2, expected=2)
+    assert mpc._book_d.pending == 0
 
 
 def test_reconcile_books_unknown_starting_workers_and_retires_ready_ones():
     mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=30.0)
-    mpc._reconcile_orders(10.0, ready=1, expected=3)  # started by someone else
-    assert mpc.pending_orders == 2 and mpc._orders[0][0] == pytest.approx(40.0)
-    mpc._reconcile_orders(45.0, ready=2, expected=3)  # one came up
-    assert mpc.pending_orders == 1
+    mpc._book_d.reconcile(10.0, ready=1, expected=3)  # started by someone else
+    assert mpc._book_d.pending == 2 and mpc._book_d.orders[0][0] == pytest.approx(40.0)
+    mpc._book_d.reconcile(45.0, ready=2, expected=3)  # one came up
+    assert mpc._book_d.pending == 1
 
 
 def test_late_worker_is_not_counted_as_serving_until_reported_ready():
     mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=30.0)
-    mpc._reconcile_orders(100.0, ready=1, expected=1)
-    mpc._book_decision(100.0, 2)  # booked for t=130
+    mpc._book_d.reconcile(100.0, ready=1, expected=1)
+    mpc._book_d.book(100.0, 2)  # booked for t=130
     # Due at this tick: it serves from the first step.
-    mpc._reconcile_orders(130.0, ready=1, expected=2)
-    assert mpc._active_schedule(2)[:2] == [2, 2]
+    mpc._book_d.reconcile(130.0, ready=1, expected=2)
+    assert mpc._book_d.schedule(2)[:2] == [2, 2]
     # Five seconds late and still starting: only the ready worker serves now.
-    mpc._reconcile_orders(135.0, ready=1, expected=2)
-    assert mpc.pending_orders == 1
-    assert mpc._active_schedule(2)[:3] == [1, 2, 2]
+    mpc._book_d.reconcile(135.0, ready=1, expected=2)
+    assert mpc._book_d.pending == 1
+    assert mpc._book_d.schedule(2)[:3] == [1, 2, 2]
     # Still starting a tick later: the current step again has one worker.
-    mpc._reconcile_orders(140.0, ready=1, expected=2)
-    assert mpc._active_schedule(2)[:3] == [1, 2, 2]
+    mpc._book_d.reconcile(140.0, ready=1, expected=2)
+    assert mpc._book_d.schedule(2)[:3] == [1, 2, 2]
     # Reported ready: the order retires and both workers serve.
-    mpc._reconcile_orders(145.0, ready=2, expected=2)
-    assert mpc.pending_orders == 0
-    assert mpc._active_schedule(2)[0] == 2
+    mpc._book_d.reconcile(145.0, ready=2, expected=2)
+    assert mpc._book_d.pending == 0
+    assert mpc._book_d.schedule(2)[0] == 2
 
 
 def test_late_worker_rule_applies_to_each_disaggregated_pool():
@@ -477,9 +469,9 @@ def test_late_worker_rule_applies_to_each_disaggregated_pool():
 def test_plan_serves_nothing_while_no_worker_is_ready():
     mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=30.0)
     mpc._isl_now, mpc._osl_ema = 500.0, 40.0
-    mpc._reconcile_orders(0.0, ready=0, expected=1)  # the only worker is starting
-    assert mpc.pending_orders == 1
-    schedule = mpc._active_schedule(1)
+    mpc._book_d.reconcile(0.0, ready=0, expected=1)  # the only worker is starting
+    assert mpc._book_d.pending == 1
+    schedule = mpc._book_d.schedule(1)
     assert schedule[:6] == [0] * 6 and schedule[6:] == [1] * 5
     plan = mpc._queue_plan([2.0] * mpc._plan_steps, 0, 1)
     # Nothing completes before the worker is due; arrivals accumulate.
@@ -552,7 +544,7 @@ def test_queue_spike_floor_holds_in_flight_orders_that_clear_the_backlog():
     )
     second = asyncio.run(mpc.tick(tick, tick_input)).scale_to.num_decode
     assert second >= first, (first, second)
-    assert mpc.pending_orders >= first - 1
+    assert mpc._book_d.pending >= first - 1
 
 
 # --------------------------------------------------------------------------- #
@@ -577,13 +569,13 @@ def test_scale_down_waits_one_cold_start_and_needs_no_pending_orders():
 
 def test_scale_down_is_blocked_while_orders_are_pending():
     mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=30.0)
-    mpc._downsize_ticks = 100  # would otherwise be eligible
+    mpc._book_d.downsize_ticks = 100  # would otherwise be eligible
     tick, tick_input = _tick(
         0.0, rps=0.2, isl=500, osl=40, queue=0, ready=2, expected=4
     )  # two starting
     decision = asyncio.run(mpc.tick(tick, tick_input)).scale_to.num_decode
     assert decision == 4
-    assert mpc._downsize_ticks == 0
+    assert mpc._book_d.downsize_ticks == 0
 
 
 def test_upper_forecast_exceeds_mean_forecast():
@@ -637,7 +629,8 @@ def test_ratio_objective_prefers_one_saturated_replica_over_two_idle_ones():
         scale_up_penalty=0.0,
         scale_down_penalty=0.0,
     )
-    mpc._t_s, mpc._ready, mpc._expected, mpc._current_replicas = 0.0, 1, 1, 1
+    mpc._book_d.reconcile(0.0, ready=1, expected=1)
+    mpc._current_replicas = 1
     mpc._isl_now, mpc._osl_ema, mpc._rho = 500.0, 40.0, 1.0
     forecast = [2.0] * mpc._plan_steps
     assert mpc._evaluate_candidate(1, forecast, 0) < mpc._evaluate_candidate(

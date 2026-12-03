@@ -34,7 +34,6 @@ from typing import Any
 
 from autoscaling_arena.adapters._regression_bootstrap import _NoopRegressionBootstrap
 from autoscaling_arena.adapters.aggregation import (
-    aggregate_kv_util,
     aggregate_queue_depth,
     current_replica_target,
 )
@@ -52,7 +51,6 @@ from dynamo.planner.core.types import (
     ScalingDecision,
     ScheduledTick,
     TickInput,
-    WorkerCapabilities,
 )
 
 _MAX_CONCURRENCY = 256.0
@@ -463,16 +461,24 @@ class _PoolBook:
     """Order book of one worker pool: pending replicas and their ready times."""
 
     def __init__(
-        self, *, cold_start_s: float, dt: float, plan_steps: int, lag_steps: int
+        self,
+        replicas: int,
+        *,
+        cold_start_s: float,
+        dt: float,
+        plan_steps: int,
+        lag_steps: int,
     ) -> None:
         self._cold_start_s = cold_start_s
         self._dt = dt
         self._plan_steps = plan_steps
         self._lag_steps = lag_steps
+        # Pending orders are [ready_at_s, count].
         self.orders: list[list] = []
         self.t_s = 0.0
-        self.ready = 1
-        self.expected = 1
+        self.ready = replicas
+        self.expected = replicas
+        # Consecutive ticks at which one replica fewer stayed feasible.
         self.downsize_ticks = 0
 
     @property
@@ -480,12 +486,20 @@ class _PoolBook:
         return sum(int(c) for _, c in self.orders)
 
     def reconcile(self, t_s: float, ready: int, expected: int) -> None:
+        """Align the order book with the harness's starting-worker count.
+
+        Orders that the harness reports as ready are retired oldest-first;
+        orders it no longer reports (cancelled by a scale-down we did not
+        book, or ready early) are dropped newest-first; starting workers we
+        never ordered get a full cold start from now.
+        """
         self.t_s, self.ready, self.expected = t_s, ready, expected
         starting = max(0, expected - ready)
         self.orders.sort(key=lambda o: o[0])
         pending = self.pending
         if pending > starting:
             surplus = pending - starting
+            # Retire expired orders first (they became ready) ...
             for order in self.orders:
                 if surplus <= 0:
                     break
@@ -493,6 +507,7 @@ class _PoolBook:
                     take = min(order[1], surplus)
                     order[1] -= take
                     surplus -= take
+            # ... then the newest ones (cancelled).
             for order in reversed(self.orders):
                 if surplus <= 0:
                     break
@@ -504,6 +519,7 @@ class _PoolBook:
             self.orders.append([t_s + self._cold_start_s, starting - pending])
 
     def book(self, t_s: float, target: int) -> None:
+        """Record new orders for a scale-up; cancel pending orders for a scale-down."""
         if target > self.expected:
             self.orders.append([t_s + self._cold_start_s, target - self.expected])
         elif target < self.expected:
@@ -518,6 +534,15 @@ class _PoolBook:
             self.orders = [o for o in self.orders if o[1] > 0]
 
     def schedule(self, candidate: int) -> list[int]:
+        """Active workers in each plan step if the pool's target becomes ``candidate``.
+
+        Pending orders arrive at their booked time; new orders (candidate
+        above the provisioned pool) arrive after the cold start; a smaller
+        target cancels pending orders newest-first and removes active
+        workers at once. An order due at this tick counts from the first
+        step; one still starting after its booked time is late and is
+        expected at the next step.
+        """
         orders = sorted(([o[0], o[1]] for o in self.orders), key=lambda o: o[0])
         base = self.ready
         new = 0
@@ -575,7 +600,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         prefill_gpus_per_worker: int | None = None,
         kv_transfer_gbps: float | None = None,
         kv_bytes_per_token: int | None = None,
-        capabilities: WorkerCapabilities | None = None,
         feasible_targets: tuple[tuple[int, int], ...] | None = None,
         short_output_itl: str = "skip",
     ) -> None:
@@ -597,7 +621,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._poll_interval_s = poll_interval_s
         self._min_replicas = min_replicas
         self._max_replicas = max_replicas
-        self._capabilities = capabilities
         if feasible_targets is None:
             prefills = (
                 range(min_replicas, max_replicas + 1) if mode == "disagg" else (0,)
@@ -626,11 +649,9 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._shape_tau_s = 60.0
 
         self._current_replicas: int = self._min_replicas
-        self._history: deque[dict] = deque(maxlen=100)
 
-        # Scale-down rule state and constants.
+        # Scale-down rule: utilisation bound of the reduced fleet.
         self._downsize_utilisation = 0.75
-        self._downsize_ticks = 0
 
         # Dinkelbach weight = trailing goodput per GPU-second.
         self._rho_min = max(1e-6, rho_min)
@@ -652,14 +673,10 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._prev_ready: int = 0
         self._traffic_observed = False
 
-        # Pending orders are [ready_at_s, count]; the horizon includes startup lag.
+        # The planning horizon includes the startup lag.
         self._cold_start_s = max(0.0, cold_start_s)
         self._lag_steps = math.ceil(self._cold_start_s / max(1e-6, poll_interval_s))
         self._plan_steps = self._lag_steps + horizon
-        self._orders: list[list] = []
-        self._t_s: float = 0.0
-        self._ready: int = self._min_replicas
-        self._expected: int = self._min_replicas
         # Match the forecast's smoothing time to startup lag, with a 30 s
         # smoothing window when startup is instantaneous.
         self._forecaster = _ArrivalForecaster(
@@ -669,7 +686,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             plan_s=self._plan_steps * poll_interval_s,
         )
 
-        # one order book per pool, per-pool GPU cost and KV transfer.
+        # Per-pool GPU cost and KV transfer.
         self._prefill_gpus = prefill_gpus_per_worker or gpus_per_worker
         self._kv_transfer_gbps = kv_transfer_gbps
         self._kv_bytes_per_token = kv_bytes_per_token
@@ -679,10 +696,10 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             "plan_steps": self._plan_steps,
             "lag_steps": self._lag_steps,
         }
-        self._book_p = _PoolBook(**book_kwargs)
-        self._book_d = _PoolBook(**book_kwargs)
-        self._book_p.ready = self._book_p.expected = min_replicas
-        self._book_d.ready = self._book_d.expected = min_replicas
+        # One order book per pool. Aggregated serving has one pool, kept in
+        # the decode book.
+        self._book_p = _PoolBook(min_replicas, **book_kwargs)
+        self._book_d = _PoolBook(self._min_replicas, **book_kwargs)
 
     # ---- scheduling ------------------------------------------------------- #
 
@@ -706,117 +723,11 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             traffic_metrics_duration_s=self._poll_interval_s,
         )
 
-    def _make_effects(self, t_s: float, action: int) -> PlannerEffects:
-        target_decode = action
-        target_prefill = action if self._mode == "disagg" else None
+    def _effects(self, t_s: float, prefill: int | None, decode: int) -> PlannerEffects:
         return PlannerEffects(
-            scale_to=ScalingDecision(
-                num_prefill=target_prefill, num_decode=target_decode
-            ),
-            next_tick=ScheduledTick(
-                at_s=t_s + self._poll_interval_s,
-                need_worker_states=True,
-                need_worker_fpm=True,
-                need_traffic_metrics=True,
-                use_full_traffic_metrics=True,
-                traffic_metrics_duration_s=self._poll_interval_s,
-            ),
+            scale_to=ScalingDecision(num_prefill=prefill, num_decode=decode),
+            next_tick=self.initial_tick(t_s + self._poll_interval_s),
         )
-
-    # ---- order book --------------------------------------------- #
-
-    @property
-    def pending_orders(self) -> int:
-        return sum(int(c) for _, c in self._orders)
-
-    def _reconcile_orders(self, t_s: float, ready: int, expected: int) -> None:
-        """Align the order book with the harness's starting-worker count.
-
-        Orders that the harness reports as ready are retired oldest-first;
-        orders it no longer reports (cancelled by a scale-down we did not
-        book, or ready early) are dropped newest-first; starting workers we
-        never ordered get a full cold start from now.
-        """
-        self._t_s = t_s
-        self._ready = ready
-        self._expected = expected
-        starting = max(0, expected - ready)
-        self._orders.sort(key=lambda o: o[0])
-        pending = self.pending_orders
-        if pending > starting:
-            surplus = pending - starting
-            # Retire expired orders first (they became ready) ...
-            for order in self._orders:
-                if surplus <= 0:
-                    break
-                if order[0] <= t_s:
-                    take = min(order[1], surplus)
-                    order[1] -= take
-                    surplus -= take
-            # ... then the newest ones (cancelled).
-            for order in reversed(self._orders):
-                if surplus <= 0:
-                    break
-                take = min(order[1], surplus)
-                order[1] -= take
-                surplus -= take
-            self._orders = [o for o in self._orders if o[1] > 0]
-        elif pending < starting:
-            self._orders.append([t_s + self._cold_start_s, starting - pending])
-
-    def _book_decision(self, t_s: float, target: int) -> None:
-        """Record new orders for a scale-up; cancel pending orders for a scale-down."""
-        if target > self._expected:
-            self._orders.append([t_s + self._cold_start_s, target - self._expected])
-        elif target < self._expected:
-            to_cancel = self._expected - target
-            self._orders.sort(key=lambda o: o[0])
-            for order in reversed(self._orders):
-                if to_cancel <= 0:
-                    break
-                take = min(order[1], to_cancel)
-                order[1] -= take
-                to_cancel -= take
-            self._orders = [o for o in self._orders if o[1] > 0]
-
-    def _active_schedule(self, candidate: int) -> list[int]:
-        """Active workers in each plan step if the fleet target becomes ``candidate``.
-
-        Pending orders arrive at their booked time; new orders (candidate
-        above the provisioned fleet) arrive after the cold start; a smaller
-        target cancels pending orders newest-first and removes active
-        workers at once. An order due at this tick counts from the first
-        step; one still starting after its booked time is late and is
-        expected at the next step.
-        """
-        dt = self._poll_interval_s
-        orders = sorted(([o[0], o[1]] for o in self._orders), key=lambda o: o[0])
-        base = self._ready
-        new = 0
-        if candidate >= self._expected:
-            new = candidate - self._expected
-        else:
-            to_cancel = self._expected - candidate
-            for order in reversed(orders):
-                if to_cancel <= 0:
-                    break
-                take = min(order[1], to_cancel)
-                order[1] -= take
-                to_cancel -= take
-            orders = [o for o in orders if o[1] > 0]
-            base = max(0, base - to_cancel)
-        # A starter still reported after its booked time is late: expect it at
-        # the next step, and let the observed ready count stand for this one.
-        late_at = self._t_s + dt
-        orders = [[r if r >= self._t_s - 1e-6 else late_at, c] for r, c in orders]
-        schedule = []
-        for k in range(self._plan_steps):
-            t_k = self._t_s + k * dt
-            n = base + sum(c for r, c in orders if r <= t_k)
-            if new and k >= self._lag_steps:
-                n += new
-            schedule.append(max(0, n))  # zero while no worker is ready
-        return schedule
 
     # ---- plant model helpers --------------------------------------------- #
 
@@ -831,13 +742,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             max(1.0, self._isl_now * (1.0 - self._kv_hit_ema))
         )
 
-    def _min_stable_fleet(self, rps: float) -> int:
-        """Smallest fleet whose service rate covers ``rps``."""
-        for n in range(self._min_replicas, self._max_replicas + 1):
-            if rps <= n * self._mu(rps, n):
-                return n
-        return self._max_replicas
-
     def _queue_plan(
         self, forecast_rps: list[float], queue_depth: float, candidate: int
     ) -> list[tuple]:
@@ -851,7 +755,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         """
         dt = self._poll_interval_s
         t_p = self._prefill_ms()
-        schedule = self._active_schedule(candidate)
+        schedule = self._book_d.schedule(candidate)
         queue = float(queue_depth)
         plan = []
         for k in range(self._plan_steps):
@@ -874,13 +778,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             )
         return plan
 
-    def _predict_ttft_ms(self, rps: float, queue_depth: float, n: int) -> float:
-        """Worst TTFT over the plan if the fleet target becomes ``n`` now."""
-        plan = self._queue_plan([rps], queue_depth, n)
-        mu0 = self._active_schedule(n)[0] * self._mu(rps, self._active_schedule(n)[0])
-        now = float(queue_depth) / max(1e-6, mu0) * 1000.0 + self._prefill_ms()
-        return max([now] + [step[1] for step in plan])
-
     def _backlog_clears(
         self, forecast_rps: list[float], queue_depth: float, candidate: int
     ) -> bool:
@@ -891,7 +788,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self, forecast_hi: list[float], queue_depth: float, candidate: int
     ) -> bool:
         """Reduced fleet keeps utilisation, TTFT and ITL in bounds at every step."""
-        schedule = self._active_schedule(candidate)
+        schedule = self._book_d.schedule(candidate)
         for k, step in enumerate(self._queue_plan(forecast_hi, queue_depth, candidate)):
             # Requests already waiting see the wait at the start of the step;
             # new arrivals see the one at its end. Both must be in bounds.
@@ -969,12 +866,17 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
     def _update_rho(self, observed_rps: float, queue_depth: int) -> None:
         """Measured goodput/GPU-second; use the model until completions arrive."""
         dt = self._poll_interval_s
-        ready = self._ready  # zero ready workers complete nothing
+        ready = self._book_d.ready  # zero ready workers complete nothing
         mu = ready * self._mu(observed_rps, ready)
         saturated = queue_depth > 0 or observed_rps >= mu
         ttft = queue_depth / max(1e-6, mu) * 1000.0 + self._prefill_ms()
         itl = self._step_itl_ms(observed_rps, ready, saturated)
-        self._latency_prediction = ((0, self._expected), ttft, itl, self._t_s)
+        self._latency_prediction = (
+            (0, self._book_d.expected),
+            ttft,
+            itl,
+            self._book_d.t_s,
+        )
         if (
             self._observed_outcomes
             and self._observed_outcomes["terminal_requests"] > 0
@@ -984,7 +886,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             return
         served = min(queue_depth + observed_rps * dt, mu * dt)
         good = served * self._good_fraction(ttft, itl)
-        gpu = max(1, self._expected) * self._gpus_per_worker * dt
+        gpu = max(1, self._book_d.expected) * self._gpus_per_worker * dt
         alpha = dt / self._rho_window_s
         if self._good_ema is None or self._gpu_ema is None:
             self._good_ema, self._gpu_ema = good, gpu
@@ -1054,21 +956,19 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         expected = self._current_replicas
         ready = wc.ready_num_decode if wc is not None else None
         ready = min(expected, ready) if ready is not None else expected
-        self._reconcile_orders(t_s, ready, expected)
+        book = self._book_d
+        book.reconcile(t_s, ready, expected)
         self._observe_outcomes(t_s, (0, expected))
 
-        observed_rps, observed_isl = self._observe_traffic(traffic)
+        observed_rps = self._observe_traffic(traffic)
         if not self._traffic_observed:
-            return self._make_effects(t_s, expected)
+            return self._effects(t_s, None, expected)
 
         # No rank reported (None) means no observed backlog, as before the
         # helper distinguished "unreported" from an idle zero.
         queue_depth = aggregate_queue_depth(fpm, pool="all") or 0
-        kv_util = (
-            aggregate_kv_util(fpm, self._capabilities, pool="decode") if fpm else None
-        )
 
-        self._update_bias(fpm, self._ready, observed_rps, queue_depth)
+        self._update_bias(fpm, book.ready, observed_rps, queue_depth)
         self._update_rho(observed_rps, queue_depth)
 
         self._forecaster.update(
@@ -1084,7 +984,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         # orders are pending, so a marginal plan cannot cancel them.
         reactive_floor = self._min_replicas
         if queue_depth > self._reactive_queue_threshold:
-            start = self._expected if self.pending_orders > 0 else self._min_replicas
+            start = book.expected if book.pending > 0 else self._min_replicas
             floor = self._max_replicas
             for n in range(start, self._max_replicas + 1):
                 if self._backlog_clears(forecast_rps, queue_depth, n):
@@ -1093,21 +993,18 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             reactive_floor = max(reactive_floor, floor)
         reactive_floor = min(reactive_floor, self._max_replicas)
 
-        peak_rps = max(forecast_rps) if forecast_rps else observed_rps
-        min_needed = self._min_stable_fleet(peak_rps)
-
         # Scale-down rule: eligibility accrues only while no orders
         # are pending and one replica fewer stays feasible under the upper
         # forecast; it takes one cold start of consecutive ticks to unlock.
         if (
-            self.pending_orders == 0
+            book.pending == 0
             and expected > self._min_replicas
             and self._downsize_feasible(forecast_hi, queue_depth, expected - 1)
         ):
-            self._downsize_ticks += 1
+            book.downsize_ticks += 1
         else:
-            self._downsize_ticks = 0
-        can_downsize = self._downsize_ticks >= max(1, self._lag_steps)
+            book.downsize_ticks = 0
+        can_downsize = book.downsize_ticks >= max(1, self._lag_steps)
 
         best_cost = float("inf")
         best_action = expected
@@ -1141,28 +1038,15 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         best_action = min(best_action, self._max_replicas)
 
         if best_action != expected:
-            self._downsize_ticks = 0
-        self._book_decision(t_s, best_action)
+            book.downsize_ticks = 0
+        book.book(t_s, best_action)
         self._current_replicas = best_action
-        self._record(
-            t_s,
-            observed_rps,
-            observed_isl,
-            queue_depth,
-            kv_util,
-            reactive_floor,
-            best_action,
-            forecast_rps,
-            forecast_hi,
-            min_needed,
-            can_downsize=can_downsize,
-        )
-        return self._make_effects(t_s, best_action)
+        return self._effects(t_s, None, best_action)
 
     # ---- disaggregated pools ------------------------------------ #
 
-    def _observe_traffic(self, traffic) -> tuple[float, float]:
-        """Update the shape EWMAs; return (observed rps, observed isl)."""
+    def _observe_traffic(self, traffic) -> float:
+        """Update the shape EWMAs; return the observed request rate."""
         observed_rps = 0.0
         observed_isl = 512.0
         if traffic is not None:
@@ -1190,7 +1074,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                         traffic.kv_hit_rate
                     )
         self._isl_now = self._isl_ema if self._isl_ema is not None else observed_isl
-        return observed_rps, observed_isl
+        return observed_rps
 
     def _kv_transfer_ms(self) -> float:
         if not self._kv_transfer_gbps or not self._kv_bytes_per_token:
@@ -1421,12 +1305,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         new_good = sum(s * self._good_fraction(t, i) for _, t, s, i in after)
         return after[-1][0] < before[-1][0] - 0.5 or new_good > old_good * 1.05 + 1e-6
 
-    def _disagg_effects(self, t_s: float, p: int, d: int) -> PlannerEffects:
-        return PlannerEffects(
-            scale_to=ScalingDecision(num_prefill=p, num_decode=d),
-            next_tick=self.initial_tick(t_s + self._poll_interval_s),
-        )
-
     async def _tick_disagg(
         self, scheduled_tick: ScheduledTick, tick_input: TickInput
     ) -> PlannerEffects:
@@ -1445,17 +1323,14 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._book_d.reconcile(t_s, ready_d, exp_d)
         self._observe_outcomes(t_s, (exp_p, exp_d))
 
-        observed_rps, observed_isl = self._observe_traffic(tick_input.traffic)
+        observed_rps = self._observe_traffic(tick_input.traffic)
         if not self._traffic_observed:
-            return self._disagg_effects(t_s, exp_p, exp_d)
+            return self._effects(t_s, exp_p, exp_d)
         # None (no rank reported) counts as no observed backlog.
         q_p = aggregate_queue_depth(fpm, pool="prefill") or 0
         q_d = aggregate_queue_depth(fpm, pool="decode") or 0
         queues = (q_p, q_d)
         queue_depth = q_p + q_d
-        kv_util = (
-            aggregate_kv_util(fpm, self._capabilities, pool="decode") if fpm else None
-        )
 
         self._update_rho_disagg(observed_rps, queues)
         self._forecaster.update(
@@ -1518,7 +1393,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
 
         # Choose a whole feasible pair. Independent per-pool floors can create
         # an impossible allocation that the external limiter would distort.
-        recovery = None
         if queue_depth > self._reactive_queue_threshold:
             clearing = [pair for pair, plan in plans.items() if plan[-1][0] <= 0.5]
             if clearing:
@@ -1535,7 +1409,6 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                         costs[pair],
                     ),
                 )
-            recovery = best
         n_p, n_d = best
         if n_p != exp_p:
             self._book_p.downsize_ticks = 0
@@ -1544,80 +1417,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._book_p.book(t_s, n_p)
         self._book_d.book(t_s, n_d)
         self._current_replicas = n_d
-        self._history.append(
-            {
-                "t_s": t_s,
-                "rps": observed_rps,
-                "isl": observed_isl,
-                "isl_ema": self._isl_now,
-                "osl": self._osl_ema,
-                "queue_prefill": q_p,
-                "queue_decode": q_d,
-                "kv_util": kv_util,
-                "ready_p": ready_p,
-                "observed_outcomes": self._observed_outcomes,
-                "latency_calibration_samples": len(self._latency_calibration.residuals),
-                "expected_p": exp_p,
-                "pending_p": self._book_p.pending,
-                "ready_d": ready_d,
-                "expected_d": exp_d,
-                "pending_d": self._book_d.pending,
-                "mu_prefill": self._mu_prefill(),
-                "mu_decode": self._mu_decode(),
-                "rho": self._rho,
-                "recovery_target": recovery,
-                "can_downsize": (can_down_p, can_down_d),
-                "decision": (n_p, n_d),
-                "forecast_rps": forecast_rps[0] if forecast_rps else 0,
-            }
-        )
-        return self._disagg_effects(t_s, n_p, n_d)
-
-    def _record(
-        self,
-        t_s,
-        rps,
-        isl,
-        queue,
-        kv_util,
-        reactive_floor,
-        decision,
-        forecast_rps,
-        forecast_hi,
-        min_needed,
-        *,
-        can_downsize: bool,
-    ) -> None:
-        self._history.append(
-            {
-                "t_s": t_s,
-                "rps": rps,
-                "isl": isl,
-                "osl": self._osl_ema,
-                "queue": queue,
-                "kv_util": kv_util,
-                "ready": self._ready,
-                "observed_outcomes": self._observed_outcomes,
-                "latency_calibration_samples": len(self._latency_calibration.residuals),
-                "expected": self._expected,
-                "pending_orders": self.pending_orders,
-                "reactive_floor": reactive_floor,
-                "min_needed": min_needed,
-                "mu_per_worker": self._mu(rps, max(1, decision)),
-                "bias": self._capacity.bias,
-                "rho": self._rho,
-                "can_downsize": can_downsize,
-                "downsize_ticks": self._downsize_ticks,
-                "decision": decision,
-                "forecast_rps": forecast_rps[0] if forecast_rps else 0,
-                "forecast_hi": forecast_hi[0] if forecast_hi else 0,
-                "isl_ema": self._isl_now,
-            }
-        )
+        return self._effects(t_s, n_p, n_d)
 
     async def shutdown(self) -> None:
         return None
-
-    @property
-    def decision_history(self) -> list[dict]:
-        return list(self._history)
