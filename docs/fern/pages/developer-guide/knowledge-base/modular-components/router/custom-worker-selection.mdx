@@ -28,7 +28,7 @@ For multiple compile-checked policies, see the [custom policy examples](https://
 
 ## Use a Built-In Policy First
 
-The Dynamo frontend ships built-in worker-selection policies, in [`lib/router-plugins`](https://github.com/ai-dynamo/dynamo/tree/main/lib/router-plugins). Selecting one needs router-policy YAML only — no policy crate, no rebuild, no private image. See [Worker-Selection Policies](configuration-and-tuning.md#worker-selection-policies) for the available types and how to select one.
+The Dynamo frontend ships built-in worker-selection policies, in [`lib/router/plugins`](https://github.com/ai-dynamo/dynamo/tree/main/lib/router/plugins). Selecting one needs router-policy YAML only — no policy crate, no rebuild, no private image. See [Worker-Selection Policies](configuration-and-tuning.md#worker-selection-policies) for the available types and how to select one.
 
 Write your own policy when no shipped policy expresses the rule you need. The rest of this page covers that case; a custom policy is added alongside the shipped ones, so you keep both.
 
