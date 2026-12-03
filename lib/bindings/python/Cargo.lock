@@ -2987,6 +2987,7 @@ dependencies = [
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-scheduler",
+ "dynamo-sglang",
  "dynamo-sglang-sidecar",
  "dynamo-sidecar-common",
  "dynamo-state-sync",
