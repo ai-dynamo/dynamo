@@ -2409,6 +2409,7 @@ dependencies = [
 name = "dynamo-kv-events"
 version = "1.8.0"
 dependencies = [
+ "base64 0.22.1",
  "dynamo-kv-hashing",
  "dynamo-router-protocol",
  "rmp-serde",

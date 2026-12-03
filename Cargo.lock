@@ -2990,6 +2990,7 @@ dependencies = [
 name = "dynamo-kv-events"
 version = "1.8.0"
 dependencies = [
+ "base64 0.22.1",
  "dynamo-kv-hashing",
  "dynamo-router-protocol",
  "rmp-serde",
@@ -3093,6 +3094,7 @@ dependencies = [
  "rstest_reuse",
  "rustc-hash 2.1.2",
  "serde",
+ "serde_bytes",
  "serde_json",
  "serde_yaml",
  "tempfile",

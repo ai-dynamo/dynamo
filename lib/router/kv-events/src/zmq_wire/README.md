@@ -148,3 +148,85 @@ include them in normalized recovery dumps. Fetch hints resolve the selected
 source's live aliases; an incomplete translated chain produces no hint.
 Raw-ZMQ peer dumps also carry listener normalization state and cursor so that
 native removals and continuation parents remain interpretable after recovery.
+
+## Recovery Snapshot Wire Encoding
+
+Peer recovery dumps (`GET /dump`) attach per-listener `normalization_state`
+entries carrying two opaque named-MessagePack buffers:
+
+- `ZmqNormalizerSnapshot.state` (`version: 2`, serialized `ZmqEventNormalizer`)
+- `ListenerSnapshot.dedup` (serialized `EventDedupFilter`)
+
+Both buffers share `dynamo_kv_events::zmq_wire::compact_bytes` without changing
+the decoded normalizer/dedup state or the snapshot consistency barrier:
+
+- **Human-readable formats (JSON `/dump`)**:
+  - **Default (`GET /dump` or `GET /dump?snapshot_encoding=bytes`)**: Writes
+    legacy JSON integer arrays (`[u8]`) so pre-compact peers recover stored KV
+    events and listener normalization/dedup state cleanly during rolling
+    upgrades.
+  - **Opt-in compact (`GET /dump?snapshot_encoding=base64`)**: Writes a single
+    standard RFC 4648 base64 string (`+`, `/`, canonical `=` padding, no
+    whitespace; never dual-serialized).
+  - **Invalid values**: Any other `snapshot_encoding` value returns
+    `400 Bad Request`.
+  - **Readers**: Accept both standard base64 strings and JSON integer-array
+    encoding (`[u8]`).
+- **Binary formats (`rmp_serde`)**: Always emit compact MessagePack `bin`
+  bytes (`serialize_bytes`) with no base64 expansion regardless of
+  `SnapshotByteEncoding`. For `ListenerSnapshot.dedup`, this replaces the prior
+  MessagePack integer array with `bin`. Readers decode via `deserialize_byte_buf`
+  (accepting raw `bin` bytes and integer sequences while rejecting UTF-8
+  strings).
+
+### Mixed-Version Rolling Upgrades
+
+Opt-in negotiation makes rolling upgrades bidirectional with zero cold-start
+regression in either direction:
+
+1. **Upgraded peer ← upgraded peer**: Recovery clients request
+   `GET /dump?snapshot_encoding=base64` and receive compact base64 JSON end to
+   end.
+2. **Upgraded peer ← integer-array peer**: Recovery clients request
+   `GET /dump?snapshot_encoding=base64`; older peers without a `Query`
+   extractor ignore the query parameter and serve `[u8]` integer arrays, which
+   the upgraded reader decodes identically.
+3. **Integer-array peer ← upgraded peer**: Older peers issue plain `GET /dump`
+   (no query parameter); upgraded servers default to `[u8]` integer arrays, so
+   older peers recover both stored KV events and listener normalization/dedup
+   state without failing or starting empty.
+4. **Index-only peer without `normalization_state` support ← upgraded peer**:
+   Plain `GET /dump` keeps `block_size` and `events` unchanged; older index-only
+   readers ignore `normalization_state` and replay `events` normally.
+
+### Validation & Failure Atomicity Scope
+
+- **All recovery paths (`recover_from_peers` and `recover_raw_from_peers`)**:
+  Outer JSON parsing (`compact_bytes`) and partition-key validation
+  (`model_name:routing_group`) execute before `apply_dump` acquires the
+  lifecycle lock, and all partition block sizes are checked against existing
+  local partitions before creating indexers or importing peer state.
+- **Raw-listener recovery path (`recover_raw_from_peers` / `Some(listeners)`)**:
+  Inner `ListenerSnapshot` validation (version check, normalizer and dedup
+  MessagePack decoding, derived invariant validation, partition `block_size`
+  match, and duplicate `(worker_id, dp_rank)` detection) also executes before
+  acquiring the lifecycle lock or mutating any indexer, staged recovery map,
+  listener ingest state, or watermark.
+- **Index-only recovery path (`recover_from_peers` / `None`)**: Outer JSON and
+  base64 decoding plus partition-key and block-size validation still run, while
+  inner `ListenerSnapshot` validation is skipped because no `WorkerRegistry`
+  listeners are restored.
+- **Staged listener restore**: `restore_listener` checks source compatibility
+  on the borrowed `Arc<ListenerSnapshot>` without copying payload buffers,
+  clones only the `Arc` on match, and removes staged recovery entries only
+  after `snapshot.decode()?` and live ingest/watermark updates succeed.
+- **Changed-source discard (distinct from malformed snapshots)**: When a valid
+  recovered snapshot's source configuration (`endpoint`, `block_size`,
+  `engine_owned_mm_identity`, `mm_request_cache_scope`, or `idempotent_stores`)
+  differs from the registered listener, `restore_listener` removes the staged
+  entry without copying its payload and intentionally purges that rank's
+  recovered peer entries (`remove_worker_dp_rank`) rather than treating it as
+  a malformed snapshot.
+- **MessagePack trailing bytes**: `rmp_serde::from_slice` decodes one complete
+  MessagePack value; truncated or corrupt payloads fail closed, while trailing
+  bytes after a complete value are not inspected.

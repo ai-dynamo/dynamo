@@ -481,7 +481,8 @@ pub struct WorkerRegistry {
     root_cancel_token: CancellationToken,
     /// The per-partition indexers these listeners feed; shared with whoever reads them.
     pub(super) index: Arc<IndexRegistry>,
-    pub(super) recovered: Mutex<HashMap<(RoutingPartitionId, WorkerWithDpRank), ListenerSnapshot>>,
+    pub(super) recovered:
+        Mutex<HashMap<(RoutingPartitionId, WorkerWithDpRank), Arc<ListenerSnapshot>>>,
     pub(super) legacy_recovered: Mutex<HashSet<(RoutingPartitionId, WorkerWithDpRank)>>,
 }
 
