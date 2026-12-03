@@ -82,7 +82,7 @@ fn advertise_media(fixture: &Fixture, modalities: &[&str]) {
         supports_text_input: Some(true),
         supports_token_ids_input: Some(true),
         extra: Some(
-            dynamo_sidecar_common::json_to_struct(
+            dynamo_backend_common::transport::json_to_struct(
                 serde_json::json!({"trtllm_supported_modalities": modalities}),
                 "test capabilities",
             )
@@ -154,7 +154,7 @@ async fn formatter_regrouped_tool_media_reaches_openengine_in_rendered_order() {
     use dynamo_preprocessor::OpenAIPreprocessor;
 
     let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        .join("../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
     let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("config.json");
@@ -301,7 +301,7 @@ async fn malformed_advertisement_keeps_explicitly_supported_images() {
         .as_mut()
         .unwrap()
         .extra = Some(
-        dynamo_sidecar_common::json_to_struct(
+        dynamo_backend_common::transport::json_to_struct(
             serde_json::json!({"trtllm_supported_modalities": ["image", 7]}),
             "test capabilities",
         )
