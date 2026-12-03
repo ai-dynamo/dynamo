@@ -20,7 +20,8 @@ CODE = Path(__file__).resolve().parent
 GYM = CODE.parents[1]
 CAMPAIGN = "efficiency-plus3-20261106"
 sys.path[:0] = [str(CODE), str(GYM / "src")]
-from build_leaderboards import make_report  # noqa: E402
+from build_leaderboards import make_report, stale_pages  # noqa: E402
+from extract_engines import write_engines  # noqa: E402
 from import_results import experiment_setup, portable  # noqa: E402
 from publish_latest import publish, refresh  # noqa: E402
 
@@ -118,6 +119,7 @@ def build(collection, output, *, campaign=CAMPAIGN, source_sha256=SOURCE_SHA256)
         inputs = stage / "inputs"
         inputs.mkdir()
         shutil.copyfile(cpu / "catalog.json", inputs / "catalog.json")
+        write_engines(inputs)
         save(
             inputs / "plan.json",
             portable({"schema_version": 2, "policy": policy, "jobs": jobs}),
@@ -173,7 +175,7 @@ def build(collection, output, *, campaign=CAMPAIGN, source_sha256=SOURCE_SHA256)
         for name in ("arrivals.json", "timelines.json"):
             if (output / "inputs" / name).is_file():
                 shutil.copyfile(output / "inputs" / name, inputs / name)
-        publish(report, stage, inputs)
+        trace_view = publish(report, stage, inputs)
         shutil.rmtree(timelines)
         shutil.copyfile(CODE / "check_browser.mjs", stage / "check_browser.mjs")
         receipt = {
@@ -208,6 +210,9 @@ def build(collection, output, *, campaign=CAMPAIGN, source_sha256=SOURCE_SHA256)
                 destination = output / path.relative_to(stage)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(path, destination)
+        # A page left in the output by an earlier publication is not of this one.
+        for path in stale_pages(report, output, trace_view):
+            path.unlink()
         print(json.dumps(receipt, indent=2), flush=True)
         print("Open: " + str(output / "index.html"), flush=True)
     return report

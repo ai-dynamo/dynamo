@@ -94,7 +94,13 @@ def bundles(completed_campaign, tmp_path):
 
 def test_complete_bundle_publishes_360_current_results(bundles, tmp_path):
     output = tmp_path / "leaderboards" / publisher.CAMPAIGN
+    # Pages of an earlier publication that this one does not write.
+    stale = ("slo-rankings.html", "knowline-vs-jev.csv", "datasets.html", "traces.html")
+    output.mkdir(parents=True)
+    for name in stale:
+        (output / name).write_text("stale")
     report = publisher.build(bundles, output)
+    assert not any((output / name).exists() for name in stale)
     assert report["counts"] == {"completed": 360}
     assert report["resource_policy"] == {"gpu_budget_extra_workers": 3}
     assert report["static_baselines"] == report["knowline_completed"] == 60
@@ -106,7 +112,11 @@ def test_complete_bundle_publishes_360_current_results(bundles, tmp_path):
         "static",
         "knowline31b",
     }
-    assert len(list(output.glob("*.html"))) == 5
+    assert len(list(output.glob("*.html"))) == 4
+    assert len(report["engines"]["rows"]) == 60
+    assert set(publisher.read(output / "inputs/engines.json")["cases"]) == set(
+        report["engines"]["rows"]
+    )
     assert publisher.read(output / "missing-results.json") == []
     assert len(publisher.read(output / "inputs/static-latency.json")["records"]) == 60
     assert all(

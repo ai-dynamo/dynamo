@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Capture the figures of the Planner Gym README from the saved pages, through Chrome DevTools.
 //
+//   google-chrome --headless=new --remote-debugging-port=9222 --use-angle=swiftshader --enable-unsafe-swiftshader &
 //   CHROME_ENDPOINT=http://127.0.0.1:9222 node capture_figures.mjs
+//
+// Start Chrome with software GL as above and without --disable-gpu: otherwise the backdrop of the
+// dialog in diagnosis.png is not blurred, and the script does not notice.
 //
 // Each figure is one region of one page. Numbered marks are drawn on the page before the capture;
 // the README explains every number. Run it again after publishing results, so the figures show
@@ -15,8 +19,9 @@ import path from 'node:path';
 const root=path.dirname(fileURLToPath(import.meta.url));
 const out=path.join(root,'../../docs/images/leaderboard');
 const endpoint=process.env.CHROME_ENDPOINT || 'http://127.0.0.1:9247';
-// The trace the README follows through the tabs, and the period its charts show.
-const trace='A-HT-S03',period=[8*3600,14*3600],hover={panel:'ready_decode',share:.62};
+// The trace the README follows through the tabs, the search that leaves it and its dataset's other S03 traces on
+// the Datasets tab, and the period its charts show.
+const trace='A-HT-S03',search='S03',period=[8*3600,14*3600],hover={panel:'ready_decode',share:.62};
 
 // page: the saved page. prepare: script run first. from, to: the region runs from the top of one
 // element to the bottom of the other. frame: the element giving the width (the page content by
@@ -30,6 +35,11 @@ const figures=[
   {on:'.segmented',x:1,dx:20,box:true},{on:'#view-summary .stat:nth-child(2) .stat-value',x:1,dx:18},
   {on:'#core-ranking th:nth-child(3)',x:1,dx:16},{on:'#core-ranking th:nth-child(4)',x:1,dx:16},
   {on:'#core-ranking th:nth-child(5)',x:1,dx:16}]},
+ {name:'pareto',page:'aggregated.html',from:'[data-pareto="agg"]',to:'[data-pareto="agg"]',marks:[
+  {on:'#pareto-trace',x:1,dx:20,box:true},{on:'.pareto-legend button:last-child',x:1,dx:20,box:true},
+  {on:'.pareto-axis',x:1,dx:16},{on:'.pareto-axis.x',x:0,dx:-16},
+  {on:'.pareto-label[data-planner="keda"]',x:1,dx:16},{on:'.pareto-front',x:1,dx:16,box:true},
+  {on:'.pareto-table th:first-child',x:1,dx:16}]},
  {name:'topology-cases',page:'aggregated.html',from:'section:has(#case-rows)',to:'#case-rows tr:nth-child(3)',marks:[
   {on:'#search',x:1,dx:20,box:true},{on:'#case-rows tr:nth-child(1) .experiment-case',x:1,dx:16},
   {on:`#case-rows [data-case="${trace}"]`,x:1,dx:16},{on:'#case-rows tr:nth-child(3) .best',x:1,dx:16}]},
@@ -40,9 +50,12 @@ const figures=[
   {on:`#latency-agg td[data-case="${trace}"][data-planner="keda"] .diagnose-button`,x:1,dx:16}]},
  {name:'diagnosis',page:'latency.html',prepare:`document.querySelector('[data-diagnose-case="${trace}"][data-diagnose-planner="keda"]').click()`,
   from:'#case-dialog',to:'#case-dialog',frame:'#case-dialog',marks:[]},
- {name:'slo-rankings',page:'slo-rankings.html',from:'.hero',to:'.overview-note',marks:[
-  {on:'.hero .tag',x:0,dx:-18},{on:'.overview-card th:nth-child(2)',x:1,dx:16},
-  {on:'.overview-card .table-scroll + p',x:1,dx:16}]},
+ {name:'datasets',page:'datasets.html',
+  prepare:`(()=>{const box=document.getElementById('dataset-search');box.value='${search}';box.dispatchEvent(new Event('input',{bubbles:true}));})()`,
+  from:'.dataset-bar',to:`[data-trace="${trace}"]`,marks:[
+  {on:'.dataset-filters',x:1,dx:20,box:true},{on:`[data-trace="${trace}"] h3 .badge:last-child`,x:1,dx:20,box:true},
+  {on:`[data-trace="${trace}"] .load-title`,x:1,dx:16},{on:`[data-trace="${trace}"] [data-sla]`,x:1,dx:16},
+  {on:`[data-trace="${trace}"] [data-engine] span:last-child`,x:1,dx:16},{on:`[data-trace="${trace}"] [data-gpus] div:nth-child(2)`,x:1,dx:16}]},
  {name:'trace-table',page:'traces.html#'+trace,from:'.trace-controls',to:'#trace-leaderboard',marks:[
   {on:'#trace-next',x:1,dx:20,box:true},{on:'#trace-specs div:nth-child(8)',x:1,dx:20},
   {on:'#trace-leaderboard th:nth-child(3)',x:.5,y:0,dy:-2,box:true},{on:'#trace-leaderboard th:nth-child(8)',x:.5,y:0,dy:-2,box:true},
@@ -94,9 +107,12 @@ async function evaluate(expression){
  assert(!value.exceptionDetails,JSON.stringify(value.exceptionDetails));return value.result.value;
 }
 const settle=()=>evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(resolve,150))))`);
-// Twice the pixels of the layout, so text stays sharp at the width of a README.
+// The pages are as wide as the window, so this width sets the layout of every figure. Twice the pixels of the
+// layout, so text stays sharp at the width of a README.
 const view=height=>call('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:2,mobile:false});
 await call('Runtime.enable');await call('Page.enable');
+// No scrollbar takes width from the page: every figure is laid out 1,280 px wide.
+await call('Emulation.setScrollbarsHidden',{hidden:true});
 await mkdir(out,{recursive:true});
 try{
  for(const figure of figures){

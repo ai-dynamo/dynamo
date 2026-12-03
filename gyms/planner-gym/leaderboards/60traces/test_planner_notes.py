@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from build_leaderboards import PAGES, PLANNER_NOTES, TRACE_PAGE
+from build_leaderboards import DATASET_PAGE, PAGES, PLANNER_NOTES, TRACE_PAGE
 
 ROOT = Path(__file__).parent
 NOTE = PLANNER_NOTES["planner"]
@@ -25,7 +25,7 @@ def test_the_dynamo_note_states_per_trace_selection_and_one_configuration_for_th
 def test_saved_report_and_pages_carry_the_note():
     report = json.loads((ROOT / "leaderboards.json").read_text())
     assert report["planner_notes"] == {"planner": NOTE}
-    for filename, _ in [*PAGES, TRACE_PAGE]:
+    for filename, _ in [*PAGES, DATASET_PAGE, TRACE_PAGE]:
         page = (ROOT / filename).read_text()
         data = page.split('<script id="report-data" type="application/json">', 1)[1]
         assert json.dumps(NOTE)[1:-1] in data.split("</script>", 1)[0], filename
@@ -38,8 +38,39 @@ def test_saved_report_and_pages_carry_the_note():
             assert code in page, (filename, code)
 
 
-@pytest.mark.parametrize("selected", ["overview", "agg", "slo-ranking"])
-def test_the_folded_notes_and_the_footnote_render_the_note(selected):
+@pytest.mark.parametrize(
+    "selected,datasets,policy,limits",
+    [
+        # The Overview shows no GPU policy, folded or not: it says where the limits are.
+        (
+            None,
+            True,
+            False,
+            'the <a href="datasets.html">Datasets tab</a> lists every trace’s fleet and GPU limits',
+        ),
+        (
+            None,
+            False,
+            False,
+            "the Aggregated and Disaggregated tabs list every trace’s fleet and GPU limits",
+        ),
+        (
+            "agg",
+            True,
+            True,
+            "see the GPU policy panel above and each trace’s allocation",
+        ),
+        (
+            "trace",
+            True,
+            True,
+            "see the GPU allowance at the top of this page and each trace’s allocation",
+        ),
+    ],
+)
+def test_the_folded_notes_and_the_footnote_render_the_note(
+    selected, datasets, policy, limits
+):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node is required to execute the HTML's JavaScript helpers")
@@ -57,6 +88,7 @@ def test_the_folded_notes_and_the_footnote_render_the_note(selected):
     payload = {
         "source": notes + helpers,
         "selected": selected,
+        "dataset_page": datasets,
         "report": {
             "resource_policy": {"gpu_budget_extra_workers": 3},
             "planner_notes": {"planner": NOTE, "keda": "<b>escaped</b>"},
@@ -67,7 +99,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const data = JSON.parse(fs.readFileSync(0, 'utf8'));
 const esc = v => String(v).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-const result = vm.runInNewContext(data.source + '\\nJSON.stringify({methods:methods(),text:noteText(),mark:noteMark("planner"),none:noteMark("static")})', {report:data.report,selected:data.selected,esc});
+const result = vm.runInNewContext(data.source + '\\nJSON.stringify({methods:methods(),text:noteText(),mark:noteMark("planner"),none:noteMark("static")})', {report:data.report,selected:data.selected,dataset_page:data.dataset_page,esc});
 process.stdout.write(result);
 """
     completed = subprocess.run(
@@ -80,6 +112,10 @@ process.stdout.write(result);
     )
     result = json.loads(completed.stdout)
     assert f"<li>{NOTE}</li>" in result["methods"]
+    assert limits in result["methods"]
+    for words in ("GPU allowance", "GPU ceiling", "largest per-worker GPU cost"):
+        assert (words in result["methods"]) == policy, words
+    assert "Experiment setup" not in result["methods"]
     assert f'<span class="planner-note">† {NOTE}</span>' in result["text"]
     assert "&lt;b&gt;escaped&lt;/b&gt;" in result["text"]
     assert 'class="note-mark"' in result["mark"] and "†" in result["mark"]

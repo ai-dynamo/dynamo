@@ -16,7 +16,110 @@ than running the report. The downloaded report works offline without a server.
 
 Run `python build_leaderboards.py` to regenerate the six standalone pages:
 `index.html`, `aggregated.html`, `disaggregated.html`, `latency.html`,
-`slo-rankings.html` and `traces.html`. They work offline.
+`datasets.html` and `traces.html`. They work offline. Every page is as wide as
+its window.
+
+`datasets.html` is written when `inputs/engines.json` and the arrival series
+of the Traces tab are present. Without them the other pages are complete and
+none links a Datasets tab. A build removes from its output the pages it does
+not write: `datasets.html` without those
+inputs, and the files of earlier report versions (`slo-rankings.html`,
+`knowline-vs-jev.html`, `knowline-vs-jev.csv`). `--check` fails while one of
+them is there.
+
+## Goodput per GPU against goodput
+
+`index.html` has this chart for each topology over all its traces.
+`aggregated.html` and `disaggregated.html` have it for the traces of the
+regime view, or for one trace picked from them. It reads the saved results and
+nothing else.
+
+- **Horizontal axis:** `good_rate` × 100, the share of the trace's requests
+  served within both objectives. That is the goodput in requests per second
+  over the rate at which the trace's requests arrive.
+- **Vertical axis:** `goodput_per_gpu` over the highest `goodput_per_gpu` among
+  the planners that completed the trace, × 100. The best planner counts whether
+  the legend shows or hides it.
+- **Small dots:** one per planner and trace.
+- **Large dots:** each planner's mean of both values over the traces shown.
+  Only the traces that every planner completed are shown, as in the ranks. A
+  trace on which no planner has a goodput per GPU above zero is left out, and
+  the panel says how many traces it left out. Of two large dots closer than a
+  dot, the one on top is drawn smaller, still well larger than a small dot,
+  and the one below is enlarged where needed so that it shows around it.
+- **One trace:** the large dots are the planners that completed it, with no
+  means and no small dots. A regime view that has the picked trace keeps it;
+  one that does not shows all of its own traces.
+- **Pareto front:** a large dot is on the front when no other large dot shown
+  is at least as good on both axes and better on one. The line starts at the
+  vertical axis and steps down at each dot of the front to the level of the
+  next, ending on the horizontal axis. A planner hidden in the legend is not
+  part of the front.
+
+A table gives the large dots in numbers and marks those on the front; for one
+trace it adds goodput in req/s and goodput per GPU. On a topology tab it is
+beside the chart from a window about 1,160 px wide; in a narrower window and on
+the Overview it is below the chart. Pointing at a dot, or moving the keyboard
+focus to a large one, shows its values; a click on a dot opens nothing. Where
+small dots are close, the one whose center is nearest to the pointer answers.
+Each large dot has a label beside it; a label more than 6 px from its dot, or
+nearer to another large dot, is tied to its own by a line. The
+chart is drawn at the width of its place on the page and again when that width
+changes; a printed page gets it 660 px wide.
+
+## Datasets tab
+
+`datasets.html` shows what every planner is given: one panel per dataset and
+one card per trace. A card has the trace's load over time, its target SLA, the
+engine of each worker pool and the GPU limits. The trace ID links to the trace
+in `traces.html`. No result of any planner is on this page.
+
+The load is the arrival series of `inputs/arrivals.json`, the one the Traces
+tab draws: requests per second in each time bucket. The mean rate is all
+requests over the length of the trace. The peak rate is the highest full
+bucket. The last bucket of a trace can be shorter than the others; it is drawn
+and not counted, which matters for the four Mooncake Synthetic traces
+(`*-L04`), whose last bucket is their highest. A length is given in two units
+at most and rounded to the smaller one, so the three Qwen-Bailian datasets, a few seconds
+short of two hours, show 2 h.
+
+The guide at the top explains the trace IDs and the load chart and states the
+GPU policy. A setting with one value on every trace and worker pool (today the
+model, the router, the system, the backend, the engine arguments and the
+runtime settings) is stated once in the guide; a card lists the others: GPUs
+per worker, TP, Attention DP and MoE TP / EP.
+
+The filters (topology, regime, and a search by trace ID or dataset) are kept
+with the browser's history entry, so going back from a trace in `traces.html`
+returns to the traces that were shown.
+
+`inputs/engines.json` holds, per trace, the model, the router and the engine
+of each worker pool, together with the Static fleet, its GPUs, the latency
+objectives and the SHA-256 of the base config they were read from. It is
+extracted from `../../configs/60traces/<trace>.yaml`, the Static base config
+of the trace, and reads no trace or result. Reading the base configs needs
+PyYAML; the build does not:
+
+```bash
+python extract_engines.py          # write inputs/engines.json
+python extract_engines.py --check  # compare the saved file with the base configs
+```
+
+The build accepts the file only if its schema version is the builder's, it
+covers the 60 traces exactly, and for every trace:
+
+- the source is `configs/60traces/<trace>.yaml`, and its SHA-256 is that of
+  the file wherever the base configs are checked out;
+- topology and latency objectives are those of `catalog.json`;
+- the worker pools, the Static fleet and its GPUs are those of
+  `experiment-setup.json`, and TP × Attention DP of each engine is the GPUs
+  per worker recorded there;
+- model, router, engines, fleet and objectives equal the configuration that
+  the saved Static replay of `static-latency.json` ran with.
+
+`validation.json` records the number of traces bound this way and the
+fingerprint of the file. Of the pages, only `datasets.html` embeds the engine
+settings; `leaderboards.json` carries them under `engines`.
 
 ## Traces tab
 
@@ -46,7 +149,9 @@ python extract_timelines.py arrivals --traces ../../data/60traces/reproduction/g
 
 `inputs/timelines.json` holds, per run, the bucketed queue length, TTFT, ITL,
 KV cache utilization, prefix cache reuse, ready workers and provisioned GPUs
-from the telemetry that run saved. A run without an entry has no curve: the page
+from the telemetry that run saved. Prefix cache reuse is empty in every run
+of the current results, so the page draws no chart of it. A run without an
+entry has no curve: the page
 names the planners it has no series for, and draws Static's fixed fleet as
 constants. A series is accepted only for the selected result: its source must
 be the result file with the selected SHA-256, or the telemetry file with the
@@ -121,9 +226,9 @@ receive average ranks and fractional win credit.
 Latency cells combine good rate, mean TTFT/SLO and mean ITL/SLO. Red means good
 rate below 20% or either latency ratio at least 5. Otherwise yellow means good
 rate at most 50% or either ratio above 1. Missing values never become zero.
-SLO rankings assign every red result rank 6 and rank the remaining planners by
-the main goodput scores. `experiment-setup.json` supplies verified worker and
-simulated GPU allocations.
+`experiment-setup.json` supplies verified worker and simulated GPU allocations.
+`engines.json` supplies the engine settings of the
+[Datasets tab](#datasets-tab).
 
 `diagnostic-evidence.json` contains reduced queue/fleet histories where available.
 `red-diagnoses.json` contains explanations tied to the current result hashes and
@@ -147,7 +252,9 @@ audit and preserves the full-trace metrics and hashes.
 
 `publish_collection.py <collection-directory>` verifies every file against the
 CPU and KnowLine transfer manifests, validates all 360 results, reconstructs
-portable inputs, refreshes diagnoses, and writes the pages. Its defaults
+portable inputs, extracts `engines.json` from the base configs, refreshes
+diagnoses, and writes the pages. Like a build, it removes from its output the
+pages it does not write. Its defaults
 identify the source snapshot of the first `efficiency-plus3-20261106` campaign;
 the saved results are later replays of it, published with `publish_latest.py`.
 Dynamo's 60 results are runs with a planner configuration per case
@@ -174,19 +281,50 @@ The current exporter and campaign scheduler call `scripts/audit_gpu_usage.py`.
 It checks resident GPUs from native telemetry, including active, starting and
 draining worker IDs, and publication requires its audit receipt.
 
-Run `python -m pytest -q test_leaderboards.py` for evidence and ranking checks.
-`CHROME_ENDPOINT=http://127.0.0.1:9222 node check_browser.mjs` checks all tabs,
-filters, dialogs, rank calculations, latency colors, the per-trace tables and
-charts with their zoom and move controls (wheel, drag, touch, keys and buttons),
-and mobile layouts.
+Run `python -m pytest -q test_leaderboards.py` for evidence and ranking checks,
+and `python -m pytest -q test_engines.py` for the engine settings and the pages
+a build writes and removes.
+`CHROME_ENDPOINT=http://127.0.0.1:9222 node check_browser.mjs` checks the six
+tabs in Chrome and writes `browser-validation.json`. It covers:
+
+- every tab: the navigation, the planner notes, where the GPU allowance is
+  stated, no sideways scroll at 360, 390 and 650 px, and content that fills a
+  2,560 px window with its charts drawn again at that width;
+- Aggregated and Disaggregated: the rank calculations, the filters and the
+  dialogs;
+- Overview, Aggregated and Disaggregated: the chart of goodput per GPU against
+  goodput. The script works out the dots, the means, the front and the table
+  again from the saved metrics and measures what is drawn against them: for
+  each regime view, for each of the 30 traces of a topology at 390 and
+  1,280 px, with planners hidden, and at 390, 1,024, 1,280 and 2,560 px, where
+  it also checks whether the table is beside or below the chart. In each of
+  these states every large dot has a white outline, a part that no other
+  covers and at least 1.5 times the radius of a small dot; no label lies on a
+  large dot or on another label or more than 100 px from its own dot; and no line from a
+  label passes through another label. It also checks that the small dot
+  nearest to the pointer answers, and that a planner level with another on
+  one axis and behind it on the other is off the front;
+- Latency & SLO: that both matrices are there with 360 cells in all, and
+  that a Diagnose button opens its dialog;
+- Datasets: every trace card against the report (load, targets, engines and
+  GPUs), the filters, their return from the Traces tab, and that a setting or
+  a latency target stays on one line from 320 px up;
+- Traces: the per-trace tables and charts with their zoom and move controls
+  (wheel, drag, touch, keys and buttons).
+
+A run takes about 15 seconds. Both scripts hide the scrollbars through
+DevTools, so the content is as wide as the window in any Chrome.
 
 `CHROME_ENDPOINT=http://127.0.0.1:9222 node capture_figures.mjs` captures the
 figures of the Planner Gym README from the saved pages, into
 `../../docs/images/leaderboard/`. Each figure is a region of one page with
-numbered marks that the README explains. Run it after publishing results.
+numbered marks that the README explains. The pages follow the window width,
+so the script fixes it: 1,280 px, captured at twice that resolution. Run it
+after publishing results.
 
 On Linux, start the headless Chrome for `capture_figures.mjs` with software GL
-(`--use-angle=swiftshader` and `--enable-unsafe-swiftshader`). Without it the
-dialog backdrop of `diagnosis.png` is not blurred. Run `check_browser.mjs` on a
-Chrome started without these flags: with them its per-trace chart check can
-exceed the 15 s limit of the script.
+(`--use-angle=swiftshader` and `--enable-unsafe-swiftshader`) and without
+`--disable-gpu`. Otherwise the dialog backdrop of `diagnosis.png` is not
+blurred. Run `check_browser.mjs` on a Chrome started without the software GL
+flags: with them its per-trace chart check can exceed the 15 s limit of the
+script.
