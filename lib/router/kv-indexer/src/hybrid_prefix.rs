@@ -279,8 +279,9 @@ impl HybridPrefixEvaluator {
     /// The trims ask [`Self::latest_checkpoint`] one source at a time.
     /// Settled here first, the sources share the record reads: a record is
     /// read at most once, only while a source is waiting at its block, and
-    /// reading stops when none is. The cost follows the visited blocks, not
-    /// the blocks times the owners that hold checkpoints on them.
+    /// reading stops when none is. A read costs about the smaller of the
+    /// record's owners and the sources still waiting, so a source that holds
+    /// no checkpoint in its range keeps the pass going down to its floor.
     fn settle_hint_sources(&mut self, tier: StorageTier, details: &LowerTierMatchDetails) {
         // With no checkpoint on the tier, every answer is "none" and
         // `latest_checkpoint` gives it without a read.
