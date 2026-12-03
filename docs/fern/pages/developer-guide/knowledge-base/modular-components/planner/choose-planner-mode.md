@@ -5,6 +5,10 @@ title: Choose a Planner Mode
 subtitle: Select a deployment topology, optimization target, scaling method, and runtime environment for the Planner.
 ---
 
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
 The Planner has several settings that describe different decisions. Choose them in this order so that topology, scaling policy, and runtime behavior stay aligned.
 
 | Decision | Configuration | Question |

@@ -5,6 +5,10 @@ title: Planner Operations
 subtitle: Inspect replica decisions, diagnose missing inputs, and adjust runtime capacity limits.
 ---
 
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
 Compare Planner recommendations with ready workers, request latency, and errors.
 When the observed behavior calls for a policy change, use
 [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx).

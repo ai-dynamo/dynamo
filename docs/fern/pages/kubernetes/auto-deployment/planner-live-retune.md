@@ -5,6 +5,10 @@ title: Planner Live Retune
 subtitle: Re-evaluate router and scaling settings against recent traffic on a development deployment.
 ---
 
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
 > [!CAUTION]
 > **Experimental, development clusters only.** Live retune builds on DGDR v1beta2, which is
 > available without an API feature gate. Retune remains disabled by default and writes

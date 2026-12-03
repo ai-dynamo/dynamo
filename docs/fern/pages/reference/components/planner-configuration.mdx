@@ -5,6 +5,10 @@ title: Planner Configuration (PlannerConfig)
 subtitle: Field reference for the PlannerConfig JSON/YAML object consumed by the Planner service.
 ---
 
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
 `PlannerConfig` is the configuration object for the Planner. The Planner service parses it with [Pydantic](https://docs.pydantic.dev/), so every field, type, default, and constraint on this page comes from the [`PlannerConfig` model](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/config/planner_config.py). For where each setting fits in the deployment workflow, see [Configure Planner](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md); for the autoscaler overview, see the [Planner overview](../../developer-guide/knowledge-base/modular-components/planner/overview.md).
 
 ## How the config is loaded

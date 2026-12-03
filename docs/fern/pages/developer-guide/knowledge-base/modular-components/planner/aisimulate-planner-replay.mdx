@@ -6,6 +6,10 @@ sidebar-title: Simulate Planner Decisions (AISimulate)
 subtitle: Replay a trace through the Planner offline to compare topologies, scaling settings, startup delays, and experimental retune
 ---
 
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
 `aisimulate predict --stack dynamo` replays a request trace through simulated engines with the
 Planner in the loop. Use it to compare aggregated and disaggregated topologies, service-level
 objective (SLO) targets, scaling settings, worker startup delays, and

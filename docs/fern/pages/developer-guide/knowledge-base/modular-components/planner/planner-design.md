@@ -4,6 +4,10 @@
 title: Planner Design
 ---
 
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
 This page explains Planner internals for contributors and integration authors.
 For the operator benefit and first deployment, start with the [Planner overview](overview.md).
 

@@ -5,6 +5,10 @@ title: Global Planner Deployment Guide
 subtitle: Deploys GlobalPlanner as the centralized scaling layer for multi-DGD policy enforcement and single-endpoint multi-pool deployments.
 ---
 
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+
 Use GlobalPlanner when independently scaled deployments need shared control over
 capacity, such as a common GPU budget. Start with
 [single-deployment autoscaling](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
