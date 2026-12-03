@@ -22,7 +22,7 @@ First deploy a profile using the [recipe](../README.md). In `perf.yaml`, set:
 - `CONCURRENCY`: the number of concurrent requests (default `32`). The Job sends
   one warmup request and 20 measured requests per concurrency slot.
 
-The Job uses `nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0`, as in the other model recipes.
+The Job uses `nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0`, as in the other model recipes.
 
 Run from `recipes/beam-1.0-501b` with `NAMESPACE` set:
 

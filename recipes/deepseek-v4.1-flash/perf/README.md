@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # DeepSeek-V4.1-Flash vLLM benchmark
 
-Use the [AIPerf 0.14.0 Job](perf.yaml) to replay the agentic trace against a
+Use the [AIPerf 0.10.0 Job](perf.yaml) to replay the agentic trace against a
 running deployment. Results are saved to the `shared-model-cache` volume.
 
 ## Select a Target
@@ -41,7 +41,7 @@ The benchmark targets are:
 
 The benchmark replays a
 [Mooncake-format](https://github.com/kvcache-ai/Mooncake) trace through
-the AIPerf 0.14.0 `mooncake_trace` dataset format with sequential sampling. Each JSONL line describes one request
+the AIPerf 0.10.0 `mooncake_trace` dataset format with sequential sampling. Each JSONL line describes one request
 with `input_length`, `output_length`, and `hash_ids`.
 
 The [trace](traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl)

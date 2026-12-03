@@ -73,7 +73,7 @@ spec:
           # the Mooncake prompts from input_length and hash_ids, so a different tokenizer
           # generates a different workload. Verified that this pin resolves with aiperf
           # 0.12.0 and yields tokenizers 0.22.2, matching the server.
-          pip install "aiperf==0.14.0" "protobuf==7.35.0" "transformers==5.15.1" "tiktoken==0.13.0"
+          pip install "aiperf==0.12.0" "protobuf==7.35.0" "transformers==5.15.1" "tiktoken==0.13.0"
           sysctl -w net.ipv4.ip_local_port_range="1024 65000" 2>/dev/null || true
           export COLUMNS=200
           EPOCH=$(date +%s)

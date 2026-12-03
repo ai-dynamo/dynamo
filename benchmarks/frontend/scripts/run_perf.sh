@@ -268,7 +268,7 @@ fi
 echo "  jq:         available"
 
 if ! command -v aiperf &>/dev/null && ! python3 -c "import aiperf" 2>/dev/null; then
-    echo "ERROR: aiperf not found. Install: pip install aiperf==0.14.0"
+    echo "ERROR: aiperf not found. Install: pip install git+https://github.com/ai-dynamo/aiperf.git"
     exit 1
 fi
 echo "  aiperf:     available"

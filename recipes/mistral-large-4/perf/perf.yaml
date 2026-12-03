@@ -93,7 +93,7 @@ spec:
                 - mistral-large-4-vllm-vr-agg-agentic
       containers:
       - name: aiperf
-        image: nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0
+        image: nvcr.io/nvidia/ai-dynamo/aiperf:0.13.0
         imagePullPolicy: IfNotPresent
         command: ["bash", "/etc/aiperf/run.sh"]
         env:

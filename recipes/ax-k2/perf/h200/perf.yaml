@@ -29,7 +29,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
       containers:
       - name: aiperf
-        image: nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0@sha256:60151e87c74fb456156ee33b5cdf8fdaaa9ecfc7f2aa9384f5f915a2bf895596
+        image: nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0@sha256:d22eb02bccadcd2acbbd905a1742f1e642f2bdd7bc3a0377cebda685a233902d
         imagePullPolicy: IfNotPresent
         securityContext:
           runAsNonRoot: true

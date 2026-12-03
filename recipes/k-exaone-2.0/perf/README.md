@@ -95,7 +95,7 @@ kubectl wait --for=condition=Complete job/k-exaone-2-bench \
   -n ${NAMESPACE} --timeout=10800s
 ```
 
-The Job runs `python:3.12-slim` and installs `aiperf==0.14.0` at start, together
+The Job runs `python:3.12-slim` and installs `aiperf==0.12.0` at start, together
 with `transformers==5.15.1` -- 5.x is required, because this model's tokenizer_config
 declares `tokenizer_class: TokenizersBackend`, which does not exist in the transformers
 4.x line and makes aiperf fail before it issues a request. The exact version matches the

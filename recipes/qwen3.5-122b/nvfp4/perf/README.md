@@ -87,7 +87,7 @@ kubectl wait --for=condition=Complete job/qwen35-122b-bench \
   -n ${NAMESPACE} --timeout=10800s
 ```
 
-The Job uses `nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0` directly and does
+The Job uses `nvcr.io/nvidia/ai-dynamo/aiperf:0.11.0` directly and does
 not install or patch AIPerf at runtime.
 
 ### 4. Fetch artifacts

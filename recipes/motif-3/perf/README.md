@@ -33,7 +33,7 @@ kubectl logs -f job/motif3-aiperf-job -n "${NAMESPACE}"
 
 ## Disaggregated 3P1D
 
-Use AIPerf 0.14.0 with Transformers 5.19.0, Tokenizers 0.23.2, and
+Use AIPerf 0.13.0 with Transformers 5.19.0, Tokenizers 0.23.2, and
 huggingface-hub 1.33.0. The benchmark client needs the model cache mounted at
 `/shared-model-cache` and network access to the frontend. Prepare a separate
 tokenizer-only cache with the [client helper](prepare_disagg_client.py):

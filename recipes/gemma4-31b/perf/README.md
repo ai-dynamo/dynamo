@@ -100,7 +100,7 @@ kubectl wait --for=condition=Complete job/gemma4-31b-bench \
   -n ${NAMESPACE} --timeout=10800s
 ```
 
-The Job uses `nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0` directly. It does not
+The Job uses `nvcr.io/nvidia/ai-dynamo/aiperf:0.11.0` directly. It does not
 install or patch AIPerf at runtime.
 
 ### 4. Fetch the artifacts
