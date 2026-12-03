@@ -63,6 +63,7 @@
 
 use std::collections::HashMap;
 
+pub use dynamo_admission::RequestProgressUpdater;
 use dynamo_admission::host::ClassifyRequestHostExt;
 use dynamo_admission::{
     ClassifyRequest, DispatchHead, RequestClassifier, RequestClassifierContext,
@@ -495,6 +496,12 @@ pub fn classify_request(
 /// for a request the router has not updated.
 pub fn request_progress(context_tokens: usize) -> RequestProgress {
     dynamo_admission::host::request_progress(context_tokens).0
+}
+
+/// A progress reading paired with its host-side updater, for tests that advance a request's
+/// observed context tokens while it is in flight.
+pub fn request_progress_pair(context_tokens: usize) -> (RequestProgress, RequestProgressUpdater) {
+    dynamo_admission::host::request_progress(context_tokens)
 }
 
 /// Run `classifier` on `request` with no worker rows, as the router does for a classifier that

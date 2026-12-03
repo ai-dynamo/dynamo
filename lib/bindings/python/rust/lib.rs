@@ -772,11 +772,12 @@ fn lora_name_to_id(lora_name: &str) -> i32 {
 }
 
 /// Resolve the routing-side image-placeholder token id for a model using the
-/// frontend's static per-family logic. Returns `chat_placeholder_token_id` —
-/// the exact id `OpenAIPreprocessor` substitutes `pad_value` over.
+/// frontend's static per-family logic. Returns the exact id
+/// `OpenAIPreprocessor` substitutes `pad_value` over.
 ///
-/// `model_id` is the HF id (used for registry matching); `model_dir` is the
-/// local directory holding the model configs. Returns `None` when the
+/// `model_id` is the HF id (used only in logs; `config.json`'s `model_type`
+/// selects the family); `model_dir` is the local directory holding the model
+/// configs. Returns `None` when the
 /// placeholder, prompt layout, or image-token counter cannot be resolved, so
 /// the worker never enables image-key normalization while the frontend is
 /// limited to text-prefix routing. Request-time frontend gates are preserved
