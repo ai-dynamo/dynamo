@@ -4842,7 +4842,13 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
         .take()
         .unwrap();
     assert!(captured.to_string().contains("[image omitted]"));
-    assert!(disabled_nvext.engine.take_nvext().is_none());
+    assert_eq!(
+        disabled_nvext.engine.take_nvext(),
+        Some(NvExt {
+            extra_fields: Some(vec!["stop_reason".to_string()]),
+            ..Default::default()
+        })
+    );
     let record = timeout(std::time::Duration::from_secs(5), traces.recv())
         .await
         .expect("disabled NvExt discarded the image payload")
