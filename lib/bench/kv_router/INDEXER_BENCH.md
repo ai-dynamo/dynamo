@@ -287,10 +287,15 @@ deepest checkpoint. The flag implies `--router-lookup`.
   worker publishes it: one tagged `Stored`, the engine's recurrent groups
   already joined. A removal takes its blocks' checkpoints with it, one tagged
   `Removed`. KVCR cache owners publish none.
-- The router's checkpoint table applies a tagged event on the thread that
-  admits it, so the issuer threads apply them here, as the event subscriber does
-  in the router. They have no per-event completions and count toward
-  `update_issue_lag`.
+- A checkpoint event goes through the router's ingest call
+  (`Indexer::try_apply_event`), as the event subscriber sends it: the issuer
+  thread queues it, and one of the checkpoint table's lanes applies it.
+  Checkpoint events have no per-event completions. They count toward
+  `update_issue_lag`, and the run's end waits for the lanes to drain, so lanes
+  that fall behind fail `kept_up`.
+- A corpus with a `Cleared` event is refused: the router waits for a clear's
+  checkpoint part before it clears its attention index, and the observed path
+  the attention events take here has no such step.
 
 | Policy | Checkpoints | What it shows |
 |---|---|---|

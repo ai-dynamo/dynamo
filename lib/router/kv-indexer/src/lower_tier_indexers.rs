@@ -63,6 +63,13 @@ impl LowerTierIndexers {
         &self.checkpoint_lanes
     }
 
+    /// Wait until the checkpoint lanes have applied every change queued
+    /// before this call. Checkpoint events have no per-event completion, so
+    /// this is how a replay knows the table has caught up.
+    pub async fn flush_checkpoints(&self) -> Result<(), KvRouterError> {
+        self.checkpoint_lanes.flush().await
+    }
+
     /// Metrics-less constructor for call sites without a `KvIndexerMetrics` handle.
     /// Router production assembly should use [`new_with_metrics`](Self::new_with_metrics)
     /// so lower-tier traffic is included in `kv_cache_events_applied`.

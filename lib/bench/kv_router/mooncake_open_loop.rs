@@ -740,8 +740,8 @@ struct QueryIssuerContext<'a> {
 struct EventIssuerContext<'a, T: SyncIndexer> {
     indexer: &'a ThreadPoolIndexer<T>,
     lower_tier: Option<&'a LowerTierIndexers>,
-    /// The lower tier of a hybrid run's router, which holds its checkpoint table.
-    checkpoints: Option<&'a LowerTierIndexers>,
+    /// A hybrid run's router, which takes the run's checkpoint events.
+    router: Option<&'a Indexer>,
     deadline_ready: &'a [AtomicBool],
     peer_failed: &'a AtomicBool,
     clock: &'a BenchmarkClock,
@@ -913,22 +913,17 @@ fn issue_events<T: SyncIndexer>(
 }
 
 /// Device events take the observed path; host events go to the lower tier as the router sends
-/// them (`Indexer::try_apply_event`), which routes a cache owner's events by its digest. In a
-/// hybrid run the checkpoint table takes its events first and applies them on this thread, as
-/// the router's event subscriber does.
+/// them (`Indexer::try_apply_event`), which routes a cache owner's events by its digest. A
+/// hybrid run's checkpoint event goes through the router's `Indexer::try_apply_event`, the call
+/// its event subscriber makes.
 fn enqueue_event<T: SyncIndexer>(
     context: &EventIssuerContext<'_, T>,
     event: RouterEvent,
     id: u32,
 ) -> Result<(usize, u64, OperationKind), ()> {
-    if let Some(table) = context.checkpoints.map(LowerTierIndexers::group_residency) {
-        if table.apply(&event) {
-            return Ok((0, context.clock.now_ns(), OperationKind::LowerTierEvent));
-        }
-        // An untagged clear resets the worker's checkpoints as well as its blocks.
-        if matches!(event.event.data, KvCacheEventData::Cleared) {
-            table.clear_event(&event);
-        }
+    if event.kv_cache_group.is_some() {
+        admit_checkpoint_event(context.router.ok_or(())?, event)?;
+        return Ok((0, context.clock.now_ns(), OperationKind::LowerTierEvent));
     }
     if !event.storage_tier.is_gpu() {
         let lower_tier = context.lower_tier.ok_or(())?;
@@ -949,6 +944,19 @@ fn enqueue_event<T: SyncIndexer>(
             )
         })
         .map_err(|_| ())
+}
+
+/// Send one checkpoint event through the router's ingest call. The call queues a tagged store
+/// or removal for the checkpoint table and waits for nothing, so it completes on its first
+/// poll and the issuer thread needs no executor.
+fn admit_checkpoint_event(router: &Indexer, event: RouterEvent) -> Result<(), ()> {
+    let mut admitted = std::pin::pin!(router.try_apply_event(event));
+    let mut polled = std::task::Context::from_waker(std::task::Waker::noop());
+    match admitted.as_mut().poll(&mut polled) {
+        std::task::Poll::Ready(admitted) => admitted.map_err(|_| ()),
+        // Only a clear waits, and the corpus has no tagged clear.
+        std::task::Poll::Pending => Err(()),
+    }
 }
 
 fn wait_for_deadline_queries(
@@ -1219,10 +1227,19 @@ pub async fn run_open_loop<T: SyncIndexer>(
         anyhow::bail!("the corpus has checkpoint events but the run has no hybrid router");
     }
     if let Some(router) = hybrid {
+        // The router waits for a clear's checkpoint part before it clears its attention index.
+        // The attention events here take the observed path, which has no such step.
+        if trial.totals.cleared_events > 0 {
+            anyhow::bail!("a hybrid run does not model a clear, and the corpus has one");
+        }
         for &(worker, _) in &trial.expected_events_by_worker {
             router
                 .indexer
                 .declare_recurrent_layout(WorkerWithDpRank::new(worker, 0));
+        }
+        // Every worker is hybrid before the first lookup.
+        if let Some(table) = router.checkpoint_table() {
+            table.flush_checkpoints().await?;
         }
     }
     if let Some(lower) = &lower_tier
@@ -1303,7 +1320,10 @@ pub async fn run_open_loop<T: SyncIndexer>(
         .await?;
     let peer_failed = AtomicBool::new(false);
     let lower_indexers = lower_tier.as_deref().map(|lower| &lower.indexers);
-    let checkpoints = router.as_deref().and_then(RouterRun::checkpoint_table);
+    let hybrid_router = router
+        .as_deref()
+        .filter(|router| router.hybrid)
+        .map(|router| &router.indexer);
     let start_signal = AtomicU64::new(0);
     let ready_barrier = Barrier::new(issuer_count + 2);
     let start_barrier = Barrier::new(issuer_count + 2);
@@ -1371,7 +1391,7 @@ pub async fn run_open_loop<T: SyncIndexer>(
                     EventIssuerContext {
                         indexer: issuer_indexer,
                         lower_tier: lower_indexers,
-                        checkpoints,
+                        router: hybrid_router,
                         deadline_ready: issuer_deadline_ready,
                         peer_failed: issuer_peer_failed,
                         clock: issuer_clock,
@@ -1421,18 +1441,29 @@ pub async fn run_open_loop<T: SyncIndexer>(
         tier.flush_and_wait().await?;
         Ok::<_, anyhow::Error>(Some(clock.now_ns()))
     };
-    let (sealed, query_results, lower_done_ns) =
-        tokio::join!(seal_future, query_future, lower_flush);
+    // Nor have checkpoint events: their lanes have drained once a flush returns.
+    let checkpoint_flush = async {
+        let Some(table) = router.as_deref().and_then(RouterRun::checkpoint_table) else {
+            return Ok(None);
+        };
+        table.flush_checkpoints().await?;
+        Ok::<_, anyhow::Error>(Some(clock.now_ns()))
+    };
+    let (sealed, query_results, lower_done_ns, checkpoints_done_ns) =
+        tokio::join!(seal_future, query_future, lower_flush, checkpoint_flush);
     let sealed = sealed?;
     let query_results = query_results?;
     let lower_done_ns = lower_done_ns?;
+    let checkpoints_done_ns = checkpoints_done_ns?;
     let snapshot = sealed.harvest().await?;
     KvIndexerInterface::flush(indexer.as_ref()).await;
-    // Timing ends at the last completed operation, or when the lower tier drained. Closing
-    // lanes, sealing and harvesting completion buffers, and aggregating issue records are
-    // bookkeeping. A run with no completions (a failed issuer) ends at producer stop.
+    // Timing ends at the last completed operation, or when the lower tier or the checkpoint
+    // lanes drained. Closing lanes, sealing and harvesting completion buffers, and aggregating
+    // issue records are bookkeeping. A run with no completions (a failed issuer) ends at
+    // producer stop.
     let end_ns = last_completion_ns(&query_results, &snapshot)
         .max(lower_done_ns)
+        .max(checkpoints_done_ns)
         .unwrap_or(producer_stop_ns);
     let issuer_analysis =
         aggregate_issuer_outputs(issuer_outputs, operation_count, producer_stop_ns);
