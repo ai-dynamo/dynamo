@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Cosmos3 Nano Reasoner Video Benchmark
 
-This benchmark uses AIPerf 0.12.0 to measure streaming video inference against
+This benchmark uses AIPerf 0.14.0 to measure streaming video inference against
 the Cosmos3 Nano Reasoner Dynamo frontend. It runs 4,000 single-turn requests
 at concurrency levels 1, 2, 4, 8, and 16: 20 questions for each of 200
 30-second videos. Every request uses a fixed 128-token output length and puts

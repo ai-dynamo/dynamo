@@ -65,8 +65,8 @@ data:
     PY
 
     AIPERF_VERSION="$(python3 -c 'import importlib.metadata; print(importlib.metadata.version("aiperf"))')"
-    if [[ "${AIPERF_VERSION}" != "0.12.0" ]]; then
-      echo "AIPERF_VERSION_MISMATCH expected=0.12.0 actual=${AIPERF_VERSION}" >&2
+    if [[ "${AIPERF_VERSION}" != "0.14.0" ]]; then
+      echo "AIPERF_VERSION_MISMATCH expected=0.14.0 actual=${AIPERF_VERSION}" >&2
       exit 40
     fi
     export AIPERF_VERSION

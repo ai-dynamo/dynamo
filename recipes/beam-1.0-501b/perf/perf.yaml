@@ -27,7 +27,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: benchmark
-          image: nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0
+          image: nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0
           imagePullPolicy: IfNotPresent
           command:
             - bash
@@ -48,6 +48,7 @@ spec:
                 --warmup-request-count "$CONCURRENCY" --num-dataset-entries 4096 --random-seed 42 \
                 --extra-inputs '{"max_tokens":1024,"min_tokens":1024,"ignore_eos":true,"temperature":0}' \
                 --output-artifact-dir "$RUN_DIR/c${CONCURRENCY}" --export-level raw \
+                --no-export-outputs-json \
                 2>&1 | tee "$RUN_DIR/benchmark.log"
           env:
             - name: BASE_URL

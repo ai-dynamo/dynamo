@@ -90,7 +90,7 @@ kubectl exec -n ${NAMESPACE} pvc-helper -- chown 1000:1000 /model-cache/perf
 
 Keep `pvc-helper` for fetching artifacts, or delete it after staging.
 
-UID 1000 is the `aiperf:0.11.0` runtime user. If your storage backend ignores
+UID 1000 is the `aiperf:0.14.0` runtime user. If your storage backend ignores
 POSIX ownership, make the directory writable by that user another way; the Job
 exits at `mkdir` with `Permission denied` if it cannot write there.
 
@@ -103,7 +103,7 @@ kubectl wait --for=condition=Complete job/inkling-bench \
   -n ${NAMESPACE} --timeout=10800s
 ```
 
-The Job uses `nvcr.io/nvidia/ai-dynamo/aiperf:0.11.0` directly and does not
+The Job uses `nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0` directly and does not
 install or patch AIPerf at runtime.
 
 ### 4. Fetch artifacts

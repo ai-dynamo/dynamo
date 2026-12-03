@@ -35,7 +35,7 @@ benchmark tokenizer are pinned to revision
 `--revision`; AIPerf sets `benchmark.tokenizer.revision` through
 `TOKENIZER_REVISION`. AIPerf sends the served model name to the endpoint;
 the deployment controls which checkpoint is loaded.
-The benchmark uses AIPerf 0.13.0, bootstraps pip with the bundled `ensurepip`,
+The benchmark uses AIPerf 0.14.0, bootstraps pip with the bundled `ensurepip`,
 and installs Transformers 5.19.0 with Tokenizers 0.23.2 to read this checkpoint's `TokenizersBackend` tokenizer.
 Package installation requires network access. Model assets must already be on
 the shared cache as described in the [SGLang deployment guide](../README.md#sglang).

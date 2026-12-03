@@ -115,8 +115,8 @@ def main() -> None:
     if args.artifact_dir is None:
         parser.error("Set AIPERF_ARTIFACT_DIR or --artifact-dir to a new directory")
     root = args.artifact_dir.resolve()
-    if not args.prepare_only and importlib.metadata.version("aiperf") != "0.13.0":
-        raise RuntimeError("This benchmark requires AIPerf 0.13.0")
+    if not args.prepare_only and importlib.metadata.version("aiperf") != "0.14.0":
+        raise RuntimeError("This benchmark requires AIPerf 0.14.0")
     warmup, measured = prepare_configs(args.trace_file, root)
     if args.prepare_only:
         print(f"Prepared {warmup} and {measured}; no requests sent")

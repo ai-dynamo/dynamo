@@ -99,7 +99,7 @@ spec:
         args:
         - |
           set -euo pipefail
-          pip install --no-cache-dir --pre "aiperf==0.13.*"
+          pip install --no-cache-dir "aiperf==0.14.0"
           exec bash /etc/aiperf/run.sh
         env:
         - name: HF_HOME

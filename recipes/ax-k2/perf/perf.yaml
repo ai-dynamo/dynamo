@@ -46,7 +46,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       containers:
         - name: perf
-          image: nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0
+          image: nvcr.io/nvidia/ai-dynamo/aiperf:0.14.0
           imagePullPolicy: IfNotPresent
           command:
             - /bin/bash

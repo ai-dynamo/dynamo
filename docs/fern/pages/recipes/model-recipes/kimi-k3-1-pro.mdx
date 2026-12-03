@@ -306,7 +306,7 @@ curl http://localhost:8000/v1/chat/completions \
 
 ## Benchmark
 
-Use [perf.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/kimi-k3.1-pro/perf/perf.yaml) to run AIPerf 0.13.0 against the deployment. It runs `aiperf profile` with the chat endpoint type and streaming on the AgentX agentic trace (`semianalysis_cc_traces_weka_062126`), scenario `inferencex-agentx-mvp`, with an agentic warmup and a 1200 s profiling phase. The tokenizer is resolved by Hugging Face ID with `HF_HOME=/shared-model-cache`.
+Use [perf.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/kimi-k3.1-pro/perf/perf.yaml) to run AIPerf 0.14.0 against the deployment. It runs `aiperf profile` with the chat endpoint type and streaming on the AgentX agentic trace (`semianalysis_cc_traces_weka_062126`), scenario `inferencex-agentx-mvp`, with an agentic warmup and a 1200 s profiling phase. The tokenizer is resolved by Hugging Face ID with `HF_HOME=/shared-model-cache`.
 
 The performance results use text-only AgentX traffic. For B200 and VR200 benchmarking, edit the selected target's `kustomize/base/deploy.yaml`: uncomment both lines of the synthetic `SPECULATIVE_CONFIG` alternative and comment out both lines of the active natural-acceptance entry. Keep exactly one active entry per worker; update both prefill and decode for disaggregated VR200. Regenerate and apply the selected manifest before running AIPerf:
 

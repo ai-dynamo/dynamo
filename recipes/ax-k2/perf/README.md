@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # A.X-K2-NVFP4 KV-router benchmark
 
-This benchmark uses AIPerf 0.12.0 to replay the 8K-input / 1K-output,
+This benchmark uses AIPerf 0.14.0 to replay the 8K-input / 1K-output,
 70%-KV-reuse Mooncake no-schedule chat trace against the two-worker TP4
 aggregate recipe at concurrency 32.
 
@@ -112,7 +112,7 @@ the same pinned model revision. It places them in an isolated, tokenizer-only
 Hugging Face snapshot under `/tmp/axk2-tokenizer-hf` and points AIPerf at the
 revision-pinned repo ID through that offline snapshot.
 
-The synthetic snapshot layout is necessary for AIPerf 0.12.0 Mooncake traces:
+The synthetic snapshot layout supports offline Mooncake trace processing:
 parallel prompt synthesis forces offline mode and resolves tokenizers through
 the Hugging Face cache API, so an arbitrary absolute tokenizer path fails in
 the child processes. Keeping `config.json` out of this isolated snapshot also

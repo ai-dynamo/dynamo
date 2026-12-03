@@ -107,6 +107,7 @@ for c in ${CONCURRENCIES}; do
       --tokenizer-revision 1cfa9a7208912126459214e8b04321603b3df60c \
       --random-seed 42 \
       --export-level raw \
+      --no-export-outputs-json \
       --artifact-dir "${OUT}/worker-${worker}" \
       >"${OUT}/worker-${worker}.log" 2>&1 &
     pids+=("$!")

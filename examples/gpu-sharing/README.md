@@ -44,7 +44,7 @@ load generator runs in a pod on another node.
 |---|---|
 | [`common/download-model.sh`](common/download-model.sh) | Downloads Qwen3-4B at the pinned revision into a hostPath cache (`HF_CACHE_DIR`, default `/opt/hf-cache`) with a Kubernetes Job |
 | [`common/install-dynamo-platform.sh`](common/install-dynamo-platform.sh) | Installs `dynamo-platform` 1.4.2 with `global.etcd.install=true` and `global.nats.install=true` |
-| [`common/setup-aiperf.sh`](common/setup-aiperf.sh) | Creates a venv with AIPerf 0.11.0 |
+| [`common/setup-aiperf.sh`](common/setup-aiperf.sh) | Creates a venv with AIPerf 0.14.0 |
 | [`common/run-sweep.sh`](common/run-sweep.sh) | Runs the concurrency sweep against `NUM_MODELS` DGD frontends at once |
 | [`common/aiperf-client-pod.yaml`](common/aiperf-client-pod.yaml) | In-cluster load-generator pod that runs `run-sweep.sh` with `ENDPOINT_MODE=dns` |
 | [`baseline/gen-dgds.sh`](baseline/gen-dgds.sh), [`baseline/dgds-8x.yaml`](baseline/dgds-8x.yaml) | Generator and rendered manifests for the 8-DGD baseline |

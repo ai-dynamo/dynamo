@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # SWE-bench Pro Trace Benchmarking
 
-Replay recorded SWE-bench Pro agent trajectories with AIPerf 0.13 to measure
+Replay recorded SWE-bench Pro agent trajectories with AIPerf 0.14.0 to measure
 serving throughput and latency. This benchmark does not run repository tasks or
 measure task-resolution accuracy.
 
