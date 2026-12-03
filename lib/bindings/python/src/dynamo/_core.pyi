@@ -33,6 +33,40 @@ def log_message(level: str, message: str, module: str, file: str, line: int) -> 
     """
     ...
 
+def nvtx_enabled() -> bool:
+    """True iff built with the `nvtx` feature and DYN_NVTX is on (after runtime init)."""
+    ...
+
+def nvtx_request_mark(
+    stage: str, request_id: str, attrs: Optional[Dict[str, str]] = None
+) -> None:
+    """Record a request-scoped NVTX marker: message `<stage>`, payload `rid_key(request_id)`.
+
+    The payload is FNV-1a-64 of the UTF-8 id with the top bit cleared. A non-empty
+    `attrs` first emits an identity mark `dynamo.request rid=<request_id> [attrs]` (keys
+    in the fixed order trace, xrid, engine_rid, then the rest sorted) with the same
+    payload. No formatting or FFI when NVTX is disabled.
+    """
+    ...
+
+def nvtx_request_range(
+    stage: str, request_id: str, attrs: Optional[Dict[str, str]] = None
+) -> NvtxRange:
+    """Open a request-scoped NVTX start/end range (message `<stage>`, payload
+    `rid_key(request_id)`); non-empty `attrs` also emit the identity mark. Inert when
+    NVTX is disabled."""
+    ...
+
+class NvtxRange:
+    """Handle for a request-scoped NVTX range. Ends on `end()`, `with` exit or drop."""
+
+    def end(self) -> None:
+        """End the range. Idempotent."""
+        ...
+
+    def __enter__(self) -> "NvtxRange": ...
+    def __exit__(self, *exc: Any) -> None: ...
+
 def get_tool_parser_names() -> list[str]:
     """Get list of available tool parser names."""
     ...
@@ -921,7 +955,17 @@ class SelectionService:
     def loads(
         self, *, model_name: Optional[str] = None, routing_group: Optional[str] = None
     ) -> JsonLike:
-        """Current per-model active load (pending counts + per-worker potential loads)."""
+        """Current per-model active load (pending counts + per-worker potential loads).
+
+        Each model entry also has `expired_requests`, the requests removed by expiry
+        since the service started. A worker row with an active request also has
+        `oldest_request_age_secs`. Treat that key as optional: the age is read after
+        the counts, so a request that finishes in between leaves it out.
+
+        Each call reads every active request, so its cost grows with their number:
+        poll it, do not call it once per request. The call blocks its thread for that
+        read; from an event loop, run it with `asyncio.to_thread`.
+        """
         ...
 
     async def potential_loads(self, request: JsonLike) -> JsonLike:
@@ -2295,6 +2339,8 @@ async def update_model_taints(
     """
     ...
 
+def _is_kimi_k3_prompt_hint(hint: str) -> bool: ...
+
 def lora_name_to_id(lora_name: str) -> int:
     """Generate a deterministic integer ID from a LoRA name using blake3 hash."""
     ...
@@ -3129,6 +3175,8 @@ class EntrypointArgs:
         reject_media: Optional[bool] = None,
         reject_media_status_code: Optional[int] = None,
         default_chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+        direct_backend: Optional[str] = None,
+        engine_urls: Optional[List[str]] = None,
     ) -> None:
         """
         Create EntrypointArgs.
@@ -3172,6 +3220,11 @@ class EntrypointArgs:
             reject_media_status_code: Optional 4xx/5xx status for a request refused by reject_media (default 415)
             default_chat_template_kwargs: Chat template kwargs that the frontend applies
                 under each request's own kwargs, for every discovered model
+            direct_backend: Engine family the frontend dials directly ("sglang"); set
+                only in --direct mode, where the dynamic engine serves the external
+                engines listed in engine_urls instead of discovered workers
+            engine_urls: Engine gRPC endpoints in --direct mode; each engine
+                reports its own role
         """
         ...
 
