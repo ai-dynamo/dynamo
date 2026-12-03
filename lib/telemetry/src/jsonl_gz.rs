@@ -27,8 +27,9 @@ pub struct JsonlGzipSinkOptions {
     pub roll_lines: Option<u64>,
     /// Close a segment once this long has passed since its first record.
     /// Checked on each flush tick, so a segment closes within one
-    /// `flush_interval` of its deadline. Empty segments never roll. The next
-    /// segment file is created by the next record, not by the roll.
+    /// `flush_interval` of its deadline. Empty segments never roll. An idle
+    /// roll opens the next segment with an empty gzip member so readers can
+    /// identify the closed segment by its lower index.
     pub roll_interval: Option<Duration>,
     /// Maximum number of segments to retain for this exact output prefix.
     /// `None` preserves all segments.
@@ -248,7 +249,7 @@ impl<T: Serialize> GzipBatchWriter<T> {
         }
         self.flush_batch().await?;
         self.roll_segment();
-        Ok(())
+        self.write_batch(Vec::new()).await
     }
 
     fn roll_segment(&mut self) {
@@ -266,6 +267,10 @@ impl<T: Serialize> GzipBatchWriter<T> {
         }
 
         let batch = std::mem::take(&mut self.batch);
+        self.write_batch(batch).await
+    }
+
+    async fn write_batch(&mut self, batch: Vec<u8>) -> anyhow::Result<()> {
         let base_path = self.base_path.clone();
         let current_index = self.current_index;
         let max_segments = self.options.max_segments;
@@ -699,7 +704,6 @@ mod tests {
         assert!(second_content.contains("\"name\":\"second\""));
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn rolls_idle_segment_after_interval() {
         let dir = tempdir().unwrap();
@@ -725,26 +729,18 @@ mod tests {
             .await
             .unwrap();
 
-        // With no further records, the flush tick must write segment 0 and
-        // close its descriptor. The push-path age check alone cannot do that.
+        // The higher-numbered file makes the closed segment visible to
+        // readers in other containers, even without another record.
         let first = segment_path(&path, 0);
-        let held_open = |target: &Path| {
-            let target = std::fs::canonicalize(target).unwrap();
-            std::fs::read_dir("/proc/self/fd")
-                .unwrap()
-                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-                .any(|link| link == target)
-        };
+        let second = segment_path(&path, 1);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !(first.exists()
-                && !held_open(&first)
-                && read_gzip_jsonl(&first).contains("\"name\":\"first\""))
-            {
+            while !second.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("idle segment was not flushed and closed");
+        .expect("idle roll did not create the next segment");
+        assert!(read_gzip_jsonl(&first).contains("\"name\":\"first\""));
 
         writer
             .send(TestRecord {
@@ -756,10 +752,58 @@ mod tests {
         writer.close().await.expect("writer should close cleanly");
 
         let first_content = read_gzip_jsonl(&first);
-        let second_content = read_gzip_jsonl(&segment_path(&path, 1));
+        let second_content = read_gzip_jsonl(&second);
         assert!(first_content.contains("\"name\":\"first\""));
         assert!(!first_content.contains("\"name\":\"second\""));
         assert!(second_content.contains("\"name\":\"second\""));
+    }
+
+    #[tokio::test]
+    async fn age_roll_opens_one_empty_segment_and_reuses_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test_trace");
+        let mut writer = GzipBatchWriter::<TestRecord>::new(
+            path.display().to_string(),
+            JsonlGzipSinkOptions {
+                roll_interval: Some(Duration::from_secs(10)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        writer
+            .push(&TestRecord {
+                id: 1,
+                name: "first".into(),
+            })
+            .await
+            .unwrap();
+        let expired = writer.segment_started.unwrap() + Duration::from_secs(10);
+        writer.roll_if_expired(expired).await.unwrap();
+
+        let second = segment_path(&path, 1);
+        assert!(std::fs::metadata(&second).unwrap().len() > 0);
+        assert_eq!(read_gzip_jsonl(&second), "");
+        assert_eq!(writer.segment_lines, 0);
+        assert_eq!(writer.segment_started, None);
+        writer
+            .roll_if_expired(expired + Duration::from_secs(100))
+            .await
+            .unwrap();
+        assert!(!segment_path(&path, 2).exists());
+
+        writer
+            .push(&TestRecord {
+                id: 2,
+                name: "second".into(),
+            })
+            .await
+            .unwrap();
+        writer.flush_batch().await.unwrap();
+        assert_eq!(writer.current_index, 1);
+        assert!(writer.segment_started.is_some());
+        let content = read_gzip_jsonl(&second);
+        assert_eq!(content.lines().count(), 1);
+        assert!(content.contains("\"name\":\"second\""));
     }
 
     #[tokio::test]

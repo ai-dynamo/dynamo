@@ -55,10 +55,12 @@ and checked once per `DYN_REQUEST_TRACE_FILE_FLUSH_INTERVAL_MS`, so a segment cl
 flush interval of its deadline even when no more records arrive. A segment with no records never
 rolls. Unset or `0` disables the age roll.
 
-The next segment file is created only when the next record arrives. Until then, a segment closed
-by age is still the highest-numbered file. To tell that a segment is closed, check that a
-higher-numbered segment exists or that the frontend no longer holds the file open, not only its
-position in the listing.
+After an idle age roll, the writer immediately opens the next numbered segment and writes an
+empty gzip member to it. Readers can identify the closed segment by checking that a
+higher-numbered segment exists, including from another container sharing the spool volume.
+The new segment decodes to zero JSONL lines until another record arrives. It never rolls while
+empty, so each idle period creates only one extra file. Size and line rolls create the next
+segment when the next record is flushed.
 
 ## Sink Behavior
 
