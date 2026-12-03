@@ -2253,6 +2253,7 @@ mod tests {
                         metrics_config: MetricsConfig::new(None),
                         runtime_lora_config: RuntimeLoraConfig { enabled: true },
                         frontend_api_config: FrontendApiConfig::default(),
+                        anthropic_api_enabled: false,
                         responses_api_enabled: false,
                         generate_api_enabled: false,
                         nvext_enabled: true,
