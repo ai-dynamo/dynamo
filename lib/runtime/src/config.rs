@@ -14,7 +14,8 @@ use validator::Validate;
 
 #[doc(hidden)]
 pub mod env_config;
-pub mod environment_names;
+/// The environment variable name registry, which lives in `dynamo-env-names`.
+pub use dynamo_env_names as environment_names;
 
 /// Parser generation shared by startup validation and frontend routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -622,9 +623,31 @@ pub fn span_events_enabled() -> bool {
     env_is_truthy(environment_names::logging::DYN_LOGGING_SPAN_EVENTS)
 }
 
+/// How long the HTTP service lets the requests it has admitted finish once
+/// shutdown starts: `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`, default 5 s.
+/// Whatever those requests' responses come through must stay up as long, so
+/// the HTTP service and everything that waits for its drain read it here.
+pub fn http_graceful_shutdown_timeout() -> std::time::Duration {
+    let seconds = std::env::var(environment_names::llm::DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS)
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or(5);
+    std::time::Duration::from_secs(seconds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `dynamo-error` reads this variable but depends on neither this crate nor the
+    /// registry, so it carries its own copy of the name.
+    #[test]
+    fn overload_status_variable_matches_dynamo_error() {
+        assert_eq!(
+            environment_names::llm::DYN_HTTP_OVERLOAD_STATUS_CODE,
+            dynamo_error::DYN_HTTP_OVERLOAD_STATUS_CODE
+        );
+    }
 
     #[test]
     fn test_runtime_config_builder_overrides_related_fields() -> Result<()> {

@@ -325,6 +325,7 @@ _Appears in:_
 | `labels` _object (keys:string, values:string)_ | Labels to add to generated Kubernetes resources for this component. |  | Optional: \{\} <br /> |
 | `serviceName` _string_ | The name of the component |  | Optional: \{\} <br /> |
 | `componentType` _string_ | ComponentType indicates the role of this component (for example, "main").<br />The DGD-only "lpx" type is experimental, requires the operator's<br />lpx.enabled setting, and may change incompatibly. |  | Optional: \{\} <br /> |
+| `retune` _[RetuneSpec](#retunespec)_ | Retune requests operator-owned trace storage and frontend admin wiring for<br />a Planner component. It is a native field with the same semantics as beta:<br />only componentType planner accepts it, and enabled Retune requires exactly<br />one frontend selected by type in the DGD and a traceStorage PVC reference.<br />Absent or disabled Retune does not change ordinary rendering or autoscaling. |  | Optional: \{\} <br /> |
 | `subComponentType` _string_ | SubComponentType indicates the sub-role of this component (for example, "prefill"). |  | Optional: \{\} <br /> |
 | `runtimeVersionOverride` _string_ | RuntimeVersionOverride declares the Dynamo runtime version in this component's<br />runtime image. Paths below are relative to the component spec.<br />Use extraPodSpec.initContainers[name=runtime].image when the Dynamo runtime sidecar<br />is present, otherwise extraPodSpec.mainContainer.image, or the main image in each<br />selected role PodTemplate. For frontend, worker, prefill, decode, planner, and epp components,<br />DGD admission requires it when any selected runtime image has no parseable semantic-version tag;<br />controller-generated DCDs may omit it. Untyped components and custom component types do not require it.<br />Set it also when the parsed tag is not the Dynamo runtime version. Use the canonical MAJOR.MINOR.PATCH value, for example "1.4.0".<br />It does not change the image. Setting or changing an override that resolves to version 1.5.0 or<br />later may trigger a rollout. Keep it consistent with every selected template's runtime version. |  | Pattern: `^(0\|[1-9][0-9]\{0,3\})\.(0\|[1-9][0-9]\{0,3\})\.(0\|[1-9][0-9]\{0,3\})$` <br />Optional: \{\} <br /> |
 | `globalDynamoNamespace` _boolean_ | GlobalDynamoNamespace indicates that the Component will be placed in the global Dynamo namespace |  | Optional: \{\} <br /> |
@@ -368,10 +369,12 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `backendFramework` _string_ | BackendFramework specifies the backend framework (e.g., "sglang", "vllm", "trtllm") |  | Enum: [sglang vllm trtllm] <br />Optional: \{\} <br /> |
+| `env` _[EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core) array_ | Env supplies general environment defaults, distinct from component Envs<br />and extraPodSpec.mainContainer.env. It maps directly to v1beta1 spec.env.<br />Container-specific definitions take precedence. Semantic ordering is<br />selected by the immutable operator origin; older origins retain legacy<br />composition. No default is applied.<br />For origins >= 1.8.0, admission requires unique names within this list,<br />even when the list is unchanged on update. Component overrides remain allowed. |  | Optional: \{\} <br /> |
 | `annotations` _object (keys:string, values:string)_ | Annotations to add to generated Kubernetes resources for this component<br />(such as Pod, Service, and Ingress when applicable). |  | Optional: \{\} <br /> |
 | `labels` _object (keys:string, values:string)_ | Labels to add to generated Kubernetes resources for this component. |  | Optional: \{\} <br /> |
 | `serviceName` _string_ | The name of the component |  | Optional: \{\} <br /> |
 | `componentType` _string_ | ComponentType indicates the role of this component (for example, "main").<br />The DGD-only "lpx" type is experimental, requires the operator's<br />lpx.enabled setting, and may change incompatibly. |  | Optional: \{\} <br /> |
+| `retune` _[RetuneSpec](#retunespec)_ | Retune requests operator-owned trace storage and frontend admin wiring for<br />a Planner component. It is a native field with the same semantics as beta:<br />only componentType planner accepts it, and enabled Retune requires exactly<br />one frontend selected by type in the DGD and a traceStorage PVC reference.<br />Absent or disabled Retune does not change ordinary rendering or autoscaling. |  | Optional: \{\} <br /> |
 | `subComponentType` _string_ | SubComponentType indicates the sub-role of this component (for example, "prefill"). |  | Optional: \{\} <br /> |
 | `runtimeVersionOverride` _string_ | RuntimeVersionOverride declares the Dynamo runtime version in this component's<br />runtime image. Paths below are relative to the component spec.<br />Use extraPodSpec.initContainers[name=runtime].image when the Dynamo runtime sidecar<br />is present, otherwise extraPodSpec.mainContainer.image, or the main image in each<br />selected role PodTemplate. For frontend, worker, prefill, decode, planner, and epp components,<br />DGD admission requires it when any selected runtime image has no parseable semantic-version tag;<br />controller-generated DCDs may omit it. Untyped components and custom component types do not require it.<br />Set it also when the parsed tag is not the Dynamo runtime version. Use the canonical MAJOR.MINOR.PATCH value, for example "1.4.0".<br />It does not change the image. Setting or changing an override that resolves to version 1.5.0 or<br />later may trigger a rollout. Keep it consistent with every selected template's runtime version. |  | Pattern: `^(0\|[1-9][0-9]\{0,3\})\.(0\|[1-9][0-9]\{0,3\})\.(0\|[1-9][0-9]\{0,3\})$` <br />Optional: \{\} <br /> |
 | `globalDynamoNamespace` _boolean_ | GlobalDynamoNamespace indicates that the Component will be placed in the global Dynamo namespace |  | Optional: \{\} <br /> |
@@ -665,7 +668,7 @@ _Appears in:_
 | `priorityClassName` _string_ | PriorityClassName is the name of the PriorityClass to use for Grove PodCliqueSets.<br />Requires the Grove pathway. |  | Optional: \{\} <br /> |
 | `pvcs` _[PVC](#pvc) array_ | PVCs defines a list of persistent volume claims that can be referenced by components.<br />Each PVC must have a unique name that can be referenced in component specifications. |  | MaxItems: 100 <br />Optional: \{\} <br /> |
 | `services` _object (keys:string, values:[DynamoComponentDeploymentSharedSpec](#dynamocomponentdeploymentsharedspec))_ | Services are the services to deploy as part of this deployment. |  | MaxProperties: 25 <br />Optional: \{\} <br /> |
-| `envs` _[EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core) array_ | Envs are environment variables applied to all services in the deployment unless<br />overridden by service-specific configuration. |  | Optional: \{\} <br /> |
+| `envs` _[EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core) array_ | Envs are environment variables applied to all services in the deployment unless<br />overridden by service-specific configuration.<br />Names must be unique within this list. For origins >= 1.8.0, admission<br />rejects duplicates even on unchanged updates. Earlier or missing origins<br />permit only a completely unchanged pre-existing duplicate list; changing<br />the list requires unique names. Same-named service overrides remain allowed. |  | Optional: \{\} <br /> |
 | `backendFramework` _string_ | BackendFramework specifies the backend framework (e.g., "sglang", "vllm", "trtllm"). |  | Enum: [sglang vllm trtllm] <br />Optional: \{\} <br /> |
 | `restart` _[Restart](#restart)_ | Restart specifies the restart policy for the graph deployment. |  | Optional: \{\} <br /> |
 | `topologyConstraint` _[SpecTopologyConstraint](#spectopologyconstraint)_ | TopologyConstraint is the deployment-level topology constraint.<br />When set, topologyProfile is required and names the ClusterTopology CR to use.<br />packDomain is optional here — it can be omitted when only services carry constraints.<br />Services without their own topologyConstraint inherit from this value. |  | Optional: \{\} <br /> |
@@ -811,7 +814,7 @@ _Appears in:_
 | `observedGeneration` _integer_ | ObservedGeneration is the Relay resource generation last reconciled by the operator. |  | Optional: \{\} <br /> |
 | `endpoint` _string_ | Endpoint is the cluster-local `<dgd>-pool-relay.<namespace>.svc:5561` address.<br />It is empty after withdrawal or a failed reconciliation. |  | Optional: \{\} <br /> |
 | `availableReplicas` _integer_ | AvailableReplicas is the number of Relay Pods the Deployment reports available. |  | Optional: \{\} <br /> |
-| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta) array_ | Conditions includes Ready for listener availability, not model or KV readiness.<br />Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound,<br />DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,<br />InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict. |  | Optional: \{\} <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta) array_ | Conditions includes Ready for listener availability, not model or KV readiness.<br />Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound,<br />DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,<br />InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict.<br />With multi-cluster export configured, Conditions also includes Exported: True<br />with reason Exported once the pool's Services are exported, or False with<br />reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong,<br />NoFrontend, ClusterIDMismatch, or ExportFailed. |  | Optional: \{\} <br /> |
 
 
 #### EPPConfig
@@ -1507,6 +1510,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `retune` _[RetuneStatus](#retunestatus)_ | Retune acknowledges the semantic target binding for a Planner.<br />This native field shares the beta schema and belongs to the resource's<br />status.observedGeneration. Omission means current wiring is unavailable. |  | Optional: \{\} <br /> |
 | `componentKind` _[ComponentKind](#componentkind)_ | ComponentKind is the underlying resource kind (e.g., "PodClique", "PodCliqueScalingGroup", "Deployment", "LeaderWorkerSet"). |  | Enum: [PodClique PodCliqueScalingGroup Deployment LeaderWorkerSet] <br />Required: \{\} <br /> |
 | `componentName` _string_ | ComponentName is the name of the primary underlying resource.<br />DEPRECATED: Use ComponentNames instead. This field will be removed in a future release.<br />During rolling updates, this reflects the new (target) component name. |  | Required: \{\} <br /> |
 | `componentNames` _string array_ | ComponentNames is the list of underlying resource names for this service.<br />During normal operation, this contains a single name.<br />During rolling updates, this contains both old and new component names. |  | Optional: \{\} <br /> |
@@ -1616,8 +1620,8 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `name` _string_ | Name references a PVC name defined in the top-level PVCs map |  | Required: \{\} <br /> |
-| `mountPoint` _string_ | MountPoint specifies where to mount the volume.<br />If useAsCompilationCache is true and mountPoint is not specified,<br />a backend-specific default will be used. |  | Optional: \{\} <br /> |
-| `useAsCompilationCache` _boolean_ | UseAsCompilationCache indicates this volume should be used as a compilation cache.<br />When true, backend-specific environment variables will be set and default mount points may be used. | false | Optional: \{\} <br /> |
+| `mountPoint` _string_ | MountPoint specifies where to mount the volume.<br />If useAsCompilationCache is true and mountPoint is not specified,<br />only vLLM has a backend-specific default; other engines require<br />mountPoint. |  | Optional: \{\} <br /> |
+| `useAsCompilationCache` _boolean_ | UseAsCompilationCache indicates this volume should be used as a compilation cache.<br />Only vLLM gets cache environment variables and a default mount point;<br />other engines require mountPoint and only get the PVC mounted. | false | Optional: \{\} <br /> |
 
 
 
@@ -1716,8 +1720,9 @@ _Appears in:_
 
 
 CompilationCacheConfig configures a PVC-backed compilation cache for a component.
-The operator handles backend-specific mount paths and environment variables so
-users do not need to hand-wire them into the pod template.
+Only vLLM has a default mount path and operator-managed cache environment
+variables. Other engines require an explicit mountPath, and the operator only
+mounts the PVC for them.
 
 
 
@@ -1728,7 +1733,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `pvcName` _string_ | pvcName references a user-created PVC by name. The PVC must exist in<br />the same namespace as the DynamoGraphDeployment. |  | MinLength: 1 <br />Required: \{\} <br /> |
-| `mountPath` _string_ | mountPath overrides the backend-specific default mount path. When<br />empty, the operator selects a default appropriate for the backend<br />framework. |  | Optional: \{\} <br /> |
+| `mountPath` _string_ | mountPath overrides the backend-specific default mount path. Only vLLM<br />has a default; for other engines mountPath is required. |  | Optional: \{\} <br /> |
 
 
 #### ComponentCheckpointConfig
@@ -1823,6 +1828,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `retune` _[RetuneStatus](#retunestatus)_ | retune acknowledges the operator-generated semantic target binding for a<br />Planner under status.observedGeneration, not a running process revision.<br />Omission means that current target wiring has not been acknowledged. |  | Optional: \{\} <br /> |
 | `componentKind` _[ComponentKind](#componentkind)_ | componentKind is the underlying resource kind (e.g. `PodClique`,<br />`Deployment`, `LeaderWorkerSet`). |  | Enum: [PodClique PodCliqueScalingGroup Deployment LeaderWorkerSet] <br />Required: \{\} <br /> |
 | `componentNames` _string array_ | componentNames is the list of underlying Kubernetes resource names for<br />this Dynamo component. During normal operation this contains a single<br />name; during rolling updates it contains both old and new resource names. |  | Optional: \{\} <br /> |
 | `runtimeNamespace` _string_ | runtimeNamespace is the effective Dynamo runtime namespace for this<br />component. Worker components may include a generation suffix; non-workers<br />use the base namespace. During rolling updates, worker status keeps the old<br />active revision namespace until cutover completes. |  | Optional: \{\} <br /> |
@@ -2022,6 +2028,7 @@ _Appears in:_
 | `providerOverride` _[ProviderOverride](#provideroverride)_ | providerOverride configures the primary Grove unit representing this DGD<br />component. With apiVersion `grove.io/v1alpha1`, target is<br />`PodCliqueTemplateSpec` for a single-node component or<br />`PodCliqueScalingGroupConfig` for a PCSG-backed component; value may set<br />`topologyConstraint` and `rollingUpdate.maxUnavailable`. Standalone DCD<br />OpenAPI omits this field. |  | Optional: \{\} <br /> |
 | `name` _string_ | name is the stable logical identifier for this component within its<br />DynamoGraphDeployment. It must be unique within the parent's<br />`spec.components` list.<br />For standalone DynamoComponentDeployment objects, the defaulting webhook<br />populates `name` from `metadata.name` on admission, so users<br />typically do not need to set it explicitly.<br />`name` is decoupled from the underlying Kubernetes resource name so that<br />the operator can rename child workloads (e.g. suffixing worker DCDs with<br />a hash during rolling updates) without losing the stable identity that<br />downstream consumers (labels, status maps, DGDSA references, planner<br />RBAC, EPP filters) depend on. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?$` <br />Required: \{\} <br /> |
 | `type` _[ComponentType](#componenttype)_ | type indicates the role of this component within a Dynamo graph. Drives<br />port mapping, frontend detection, planner RBAC, and the pod label<br />`nvidia.com/dynamo-component-type`. Because `prefill` and `decode` are<br />first-class values, users can set them directly.<br />The DGD-only "lpx" type is experimental, requires the operator's<br />lpx.enabled setting, and may change incompatibly. |  | Enum: [frontend worker prefill decode planner epp lpx] <br />Optional: \{\} <br /> |
+| `retune` _[RetuneSpec](#retunespec)_ | retune requests operator-owned live Retune wiring. It is valid only for a<br />planner component; enabled Retune requires exactly one frontend component<br />selected by type in the same graph, one enabled Planner owner, and traceStorage.<br />The operator configures request-end trace recording, shared PVC mounts, and<br />a reachable frontend admin listener, KV routing with replica synchronization,<br />and typed router startup values. The Planner receives a semantic launch<br />contract whose hash is acknowledged in status.components[name].retune.<br />Generated environment bindings are operator-owned while enabled; explicit<br />frontend CLI and router-policy settings retain their normal precedence.<br />The current admin API has no authentication; restrict network access to it.<br />This setting does not enable the Planner loop, alter search parameters, or<br />enable replica scaling. Absent or disabled Retune leaves workloads unchanged. |  | Optional: \{\} <br /> |
 | `runtimeVersionOverride` _string_ | RuntimeVersionOverride overrides the Dynamo runtime compatibility version<br />inferred from podTemplate.spec.containers[name=main].image.<br />In sidecar mode, it instead overrides the version inferred from<br />podTemplate.spec.initContainers[name=runtime].image.<br />The same rules apply to roles[].podTemplate. For non-LPX components in<br />sidecar mode, main container images are not used to infer Dynamo versions,<br />including for roles without a runtime init container.<br />This field does not change container images.<br />For frontend, worker, prefill, decode, planner, and epp components, DGD<br />admission requires this field when any runtime image tag lacks a parseable<br />semantic version. Components without a type and controller-generated DCDs<br />may omit it. An override is also needed when the parsed tag differs from<br />the Dynamo runtime version.<br />The value must use canonical MAJOR.MINOR.PATCH format, for example "1.4.0",<br />and match the Dynamo version in every affected runtime container.<br />Setting or changing an override of 1.5.0 or later may trigger a rollout. |  | Pattern: `^(0\|[1-9][0-9]\{0,3\})\.(0\|[1-9][0-9]\{0,3\})\.(0\|[1-9][0-9]\{0,3\})$` <br />Optional: \{\} <br /> |
 | `globalDynamoNamespace` _boolean_ | globalDynamoNamespace places the component in the global Dynamo<br />namespace rather than the per-deployment namespace derived from the<br />DGD name. |  | Optional: \{\} <br /> |
 | `podTemplate` _[PodTemplateSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podtemplatespec-v1-core)_ | PodTemplate supplies the Pod configuration shared by this component's roles.<br />It is mutually exclusive with roles[].podTemplate. New components using this<br />template must include podTemplate.spec.containers[name=main] with a non-empty<br />image. Existing components without a podTemplate may retain that omission<br />on update.<br />By default, the operator merges Dynamo defaults into<br />podTemplate.spec.containers[name=main]. Declaring<br />podTemplate.spec.initContainers[name=runtime] enables Dynamo sidecar mode.<br />The main container runs the inference engine, and the runtime init container<br />receives Dynamo environment, identity, system port, and probe defaults.<br />The operator does not create the runtime init container. Its declaration must<br />include a non-empty image and restartPolicy: Always.<br />Sidecar mode supports worker, prefill, and decode components.<br />Multinode sidecars support backendFramework: sglang, vllm, and trtllm.<br />Multinode sidecars require complete leader and worker roles[].podTemplate<br />definitions instead of this shared template.<br />The leader must declare a runtime init container. The worker may omit it.<br />Each role's template supplies the engine command and topology arguments.<br />Declared runtime init containers still receive Dynamo defaults.<br />Checkpoint, GPU memory service, and failover cannot be enabled in sidecar mode.<br />Graph-level env applies to podTemplate.spec.containers[name=main] and any<br />declared podTemplate.spec.initContainers[name=runtime]. Compilation cache<br />and shared memory apply to the main container. Other containers require<br />their own configuration, including an image.<br />See runtimeVersionOverride for runtime image version requirements. |  | Optional: \{\} <br /> |
@@ -2035,7 +2042,7 @@ _Appears in:_
 | `eppConfig` _[EPPConfig](#eppconfig)_ | eppConfig holds legacy Go-EPP configuration for Endpoint Picker Plugin<br />components. Only meaningful when `type` is `epp`.<br />Deprecated: omit this field for the native Rust EPP. Presence of<br />`eppConfig` selects the legacy Go EPP Pod contract (CLI flags + config<br />mount) so existing DGDs keep running across operator upgrades until<br />migration is started by clearing this field. |  | Optional: \{\} <br /> |
 | `lpx` _[LPXConfig](#lpxconfig)_ | lpx holds LPX integration configuration. Only meaningful when<br />`type` is `lpx`.<br />Experimental: requires the operator's lpx.enabled setting and may change incompatibly. |  | Optional: \{\} <br /> |
 | `frontendSidecar` _string_ | frontendSidecar optionally designates a container in each selected PodTemplate<br />as the frontend sidecar. The value must match the `name` of a container in the<br />component-level podTemplate, or in every role podTemplate when those are used.<br />The operator merges its<br />frontend-sidecar defaults (auto-generated Dynamo env vars, ports,<br />health probes) into that container the same way it merges into<br />`podTemplate.spec.containers[name=main]`.<br />The full container definition (image, args, envFrom, env) lives in<br />`podTemplate` -- this eliminates the redundant `image`, `args`,<br />`envFromSecret`, and `envs` fields from v1alpha1's `FrontendSidecarSpec`.<br />The validation webhook rejects values that do not match the selected templates. |  | Optional: \{\} <br /> |
-| `compilationCache` _[CompilationCacheConfig](#compilationcacheconfig)_ | compilationCache configures a PVC-backed compilation cache. The operator<br />handles backend-specific mount paths and environment variables, so<br />users do not need to hand-wire them into `podTemplate`. Extracted from<br />v1alpha1's `volumeMount.useAsCompilationCache` flag. |  | Optional: \{\} <br /> |
+| `compilationCache` _[CompilationCacheConfig](#compilationcacheconfig)_ | compilationCache configures a PVC-backed compilation cache. Only vLLM<br />has a default mount path and operator-managed cache environment<br />variables; other engines require an explicit mountPath and only get<br />the PVC mounted. Extracted from v1alpha1's<br />`volumeMount.useAsCompilationCache` flag. |  | Optional: \{\} <br /> |
 | `topologyConstraint` _[TopologyConstraint](#topologyconstraint)_ | topologyConstraint applies to this component.<br />`topologyConstraint.packDomain` is required. When both this and<br />`spec.topologyConstraint.packDomain` are set, this field's `packDomain`<br />must be narrower than or equal to the spec-level value. |  | Optional: \{\} <br /> |
 | `experimental` _[ExperimentalSpec](#experimentalspec)_ | experimental groups opt-in preview features whose API shape and<br />behavior may change in breaking ways between v1beta1 releases,<br />including disappearing without a name-preserving graduation path.<br />In v1beta1 this block holds `gpuMemoryService` and `failover` (which remain<br />tightly coupled -- failover requires GMS -- and<br />are expected to evolve together as the DRA-based GPU sharing story<br />matures); and `checkpoint` (whose API shape is still settling). Fields here are<br />explicitly NOT covered by the normal v1beta1 deprecation policy; do not<br />depend on them for production workloads. |  | Optional: \{\} <br /> |
 
@@ -2054,8 +2061,10 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `backendFramework` _string_ | backendFramework specifies the backend framework. |  | Enum: [sglang vllm trtllm] <br />Optional: \{\} <br /> |
+| `env` _[EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core) array_ | env supplies general environment defaults for main and declared runtime<br />containers. Container-specific env overrides entries with the same name.<br />For origins using semantic environment composition, source-list order is<br />preserved and cross-layer references are topologically ordered; cycles<br />fail rendering. Graph-generated DCDs carry the DGD spec.env here so the<br />original layers remain separate until operator defaults are available.<br />Older origins retain legacy sorted composition. No default is applied.<br />For origins >= 1.8.0, admission requires unique names within this list,<br />even when the list is unchanged on update. Container overrides remain allowed. |  | Optional: \{\} <br /> |
 | `name` _string_ | name is the stable logical identifier for this component within its<br />DynamoGraphDeployment. It must be unique within the parent's<br />`spec.components` list.<br />For standalone DynamoComponentDeployment objects, the defaulting webhook<br />populates `name` from `metadata.name` on admission, so users<br />typically do not need to set it explicitly.<br />`name` is decoupled from the underlying Kubernetes resource name so that<br />the operator can rename child workloads (e.g. suffixing worker DCDs with<br />a hash during rolling updates) without losing the stable identity that<br />downstream consumers (labels, status maps, DGDSA references, planner<br />RBAC, EPP filters) depend on. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?$` <br />Required: \{\} <br /> |
 | `type` _[ComponentType](#componenttype)_ | type indicates the role of this component within a Dynamo graph. Drives<br />port mapping, frontend detection, planner RBAC, and the pod label<br />`nvidia.com/dynamo-component-type`. Because `prefill` and `decode` are<br />first-class values, users can set them directly.<br />The DGD-only "lpx" type is experimental, requires the operator's<br />lpx.enabled setting, and may change incompatibly. |  | Enum: [frontend worker prefill decode planner epp lpx] <br />Optional: \{\} <br /> |
+| `retune` _[RetuneSpec](#retunespec)_ | retune requests operator-owned live Retune wiring. It is valid only for a<br />planner component; enabled Retune requires exactly one frontend component<br />selected by type in the same graph, one enabled Planner owner, and traceStorage.<br />The operator configures request-end trace recording, shared PVC mounts, and<br />a reachable frontend admin listener, KV routing with replica synchronization,<br />and typed router startup values. The Planner receives a semantic launch<br />contract whose hash is acknowledged in status.components[name].retune.<br />Generated environment bindings are operator-owned while enabled; explicit<br />frontend CLI and router-policy settings retain their normal precedence.<br />The current admin API has no authentication; restrict network access to it.<br />This setting does not enable the Planner loop, alter search parameters, or<br />enable replica scaling. Absent or disabled Retune leaves workloads unchanged. |  | Optional: \{\} <br /> |
 | `runtimeVersionOverride` _string_ | RuntimeVersionOverride overrides the Dynamo runtime compatibility version<br />inferred from podTemplate.spec.containers[name=main].image.<br />In sidecar mode, it instead overrides the version inferred from<br />podTemplate.spec.initContainers[name=runtime].image.<br />The same rules apply to roles[].podTemplate. For non-LPX components in<br />sidecar mode, main container images are not used to infer Dynamo versions,<br />including for roles without a runtime init container.<br />This field does not change container images.<br />For frontend, worker, prefill, decode, planner, and epp components, DGD<br />admission requires this field when any runtime image tag lacks a parseable<br />semantic version. Components without a type and controller-generated DCDs<br />may omit it. An override is also needed when the parsed tag differs from<br />the Dynamo runtime version.<br />The value must use canonical MAJOR.MINOR.PATCH format, for example "1.4.0",<br />and match the Dynamo version in every affected runtime container.<br />Setting or changing an override of 1.5.0 or later may trigger a rollout. |  | Pattern: `^(0\|[1-9][0-9]\{0,3\})\.(0\|[1-9][0-9]\{0,3\})\.(0\|[1-9][0-9]\{0,3\})$` <br />Optional: \{\} <br /> |
 | `globalDynamoNamespace` _boolean_ | globalDynamoNamespace places the component in the global Dynamo<br />namespace rather than the per-deployment namespace derived from the<br />DGD name. |  | Optional: \{\} <br /> |
 | `podTemplate` _[PodTemplateSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podtemplatespec-v1-core)_ | PodTemplate supplies the Pod configuration shared by this component's roles.<br />It is mutually exclusive with roles[].podTemplate. New components using this<br />template must include podTemplate.spec.containers[name=main] with a non-empty<br />image. Existing components without a podTemplate may retain that omission<br />on update.<br />By default, the operator merges Dynamo defaults into<br />podTemplate.spec.containers[name=main]. Declaring<br />podTemplate.spec.initContainers[name=runtime] enables Dynamo sidecar mode.<br />The main container runs the inference engine, and the runtime init container<br />receives Dynamo environment, identity, system port, and probe defaults.<br />The operator does not create the runtime init container. Its declaration must<br />include a non-empty image and restartPolicy: Always.<br />Sidecar mode supports worker, prefill, and decode components.<br />Multinode sidecars support backendFramework: sglang, vllm, and trtllm.<br />Multinode sidecars require complete leader and worker roles[].podTemplate<br />definitions instead of this shared template.<br />The leader must declare a runtime init container. The worker may omit it.<br />Each role's template supplies the engine command and topology arguments.<br />Declared runtime init containers still receive Dynamo defaults.<br />Checkpoint, GPU memory service, and failover cannot be enabled in sidecar mode.<br />Graph-level env applies to podTemplate.spec.containers[name=main] and any<br />declared podTemplate.spec.initContainers[name=runtime]. Compilation cache<br />and shared memory apply to the main container. Other containers require<br />their own configuration, including an image.<br />See runtimeVersionOverride for runtime image version requirements. |  | Optional: \{\} <br /> |
@@ -2068,7 +2077,7 @@ _Appears in:_
 | `scalingAdapter` _[ScalingAdapter](#scalingadapter)_ | scalingAdapter opts this component into the DynamoGraphDeploymentScalingAdapter.<br />Setting it (even as an empty object, `scalingAdapter: \{\}`) creates a DGDSA that owns the<br />`replicas` field so that external autoscalers (HPA/KEDA/Planner) can drive scaling via the<br />Scale subresource; omit the field to opt out. |  | Optional: \{\} <br /> |
 | `eppConfig` _[EPPConfig](#eppconfig)_ | eppConfig holds legacy Go-EPP configuration for Endpoint Picker Plugin<br />components. Only meaningful when `type` is `epp`.<br />Deprecated: omit this field for the native Rust EPP. Presence of<br />`eppConfig` selects the legacy Go EPP Pod contract (CLI flags + config<br />mount) so existing DGDs keep running across operator upgrades until<br />migration is started by clearing this field. |  | Optional: \{\} <br /> |
 | `frontendSidecar` _string_ | frontendSidecar optionally designates a container in each selected PodTemplate<br />as the frontend sidecar. The value must match the `name` of a container in the<br />component-level podTemplate, or in every role podTemplate when those are used.<br />The operator merges its<br />frontend-sidecar defaults (auto-generated Dynamo env vars, ports,<br />health probes) into that container the same way it merges into<br />`podTemplate.spec.containers[name=main]`.<br />The full container definition (image, args, envFrom, env) lives in<br />`podTemplate` -- this eliminates the redundant `image`, `args`,<br />`envFromSecret`, and `envs` fields from v1alpha1's `FrontendSidecarSpec`.<br />The validation webhook rejects values that do not match the selected templates. |  | Optional: \{\} <br /> |
-| `compilationCache` _[CompilationCacheConfig](#compilationcacheconfig)_ | compilationCache configures a PVC-backed compilation cache. The operator<br />handles backend-specific mount paths and environment variables, so<br />users do not need to hand-wire them into `podTemplate`. Extracted from<br />v1alpha1's `volumeMount.useAsCompilationCache` flag. |  | Optional: \{\} <br /> |
+| `compilationCache` _[CompilationCacheConfig](#compilationcacheconfig)_ | compilationCache configures a PVC-backed compilation cache. Only vLLM<br />has a default mount path and operator-managed cache environment<br />variables; other engines require an explicit mountPath and only get<br />the PVC mounted. Extracted from v1alpha1's<br />`volumeMount.useAsCompilationCache` flag. |  | Optional: \{\} <br /> |
 | `topologyConstraint` _[TopologyConstraint](#topologyconstraint)_ | topologyConstraint applies to this component.<br />`topologyConstraint.packDomain` is required. When both this and<br />`spec.topologyConstraint.packDomain` are set, this field's `packDomain`<br />must be narrower than or equal to the spec-level value. |  | Optional: \{\} <br /> |
 | `experimental` _[ExperimentalSpec](#experimentalspec)_ | experimental groups opt-in preview features whose API shape and<br />behavior may change in breaking ways between v1beta1 releases,<br />including disappearing without a name-preserving graduation path.<br />In v1beta1 this block holds `gpuMemoryService` and `failover` (which remain<br />tightly coupled -- failover requires GMS -- and<br />are expected to evolve together as the DRA-based GPU sharing story<br />matures); and `checkpoint` (whose API shape is still settling). Fields here are<br />explicitly NOT covered by the normal v1beta1 deprecation policy; do not<br />depend on them for production workloads. |  | Optional: \{\} <br /> |
 
@@ -2352,7 +2361,7 @@ _Appears in:_
 | `labels` _object (keys:string, values:string)_ | labels to propagate to all child resources. Same precedence rules as `annotations`. |  | Optional: \{\} <br /> |
 | `priorityClassName` _string_ | priorityClassName is the name of the PriorityClass to use for Grove PodCliqueSets.<br />Requires the Grove pathway. |  | Optional: \{\} <br /> |
 | `components` _[DynamoComponentDeploymentSharedSpec](#v1beta1-dynamocomponentdeploymentsharedspec) array_ | components are the components deployed as part of this graph. Each entry<br />carries its own stable logical `name`, and names must be unique within<br />the list. Component types are generally repeatable, except `type: epp`<br />which may appear at most once. |  | MaxItems: 25 <br />Optional: \{\} <br /> |
-| `env` _[EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core) array_ | env is prepended to every component's environment. Component-specific<br />env entries with the same name take precedence and may reference values<br />from this list. |  | Optional: \{\} <br /> |
+| `env` _[EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core) array_ | env supplies general environment defaults for main and declared runtime<br />containers. Container-specific definitions with the same name take<br />precedence. For operator origins >= 1.8.0, relative order is preserved<br />within each source list and cross-layer references are topologically<br />ordered; cycles fail rendering. Earlier or missing origins retain legacy<br />sorted composition. Generated DCDs preserve this list as spec.env.<br />Names must be unique within this list. For origins >= 1.8.0, admission<br />rejects duplicates even on unchanged updates. Earlier or missing origins<br />permit only a completely unchanged pre-existing duplicate list; changing<br />the list requires unique names. Same-named container overrides remain allowed. |  | Optional: \{\} <br /> |
 | `backendFramework` _string_ | backendFramework specifies the backend framework (e.g. "sglang", "vllm", "trtllm"). |  | Enum: [sglang vllm trtllm] <br />Optional: \{\} <br /> |
 | `restart` _[Restart](#restart)_ | restart specifies the restart policy for the graph deployment. |  | Optional: \{\} <br /> |
 | `topologyConstraint` _[SpecTopologyConstraint](#spectopologyconstraint)_ | topologyConstraint is the deployment-level topology constraint. When<br />set, `spec.topologyConstraint.clusterTopologyName` names the ClusterTopology<br />CR to use. `spec.topologyConstraint.packDomain` is optional at this<br />level and can be omitted when only components carry constraints.<br />Components without their own `topologyConstraint` inherit from this value. |  | Optional: \{\} <br /> |
@@ -3081,6 +3090,81 @@ _Appears in:_
 | `Parallel` |  |
 
 
+#### RetuneRouterSpec
+
+
+
+RetuneRouterSpec supplies the supported startup settings for Retune.
+
+
+
+_Appears in:_
+- [RetuneSpec](#retunespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `overlapScoreCredit` _float_ | overlapScoreCredit is the initial KV overlap credit. Defaults to 1. | 1 | Minimum: 0 <br />Optional: \{\} <br /> |
+| `prefillLoadScale` _float_ | prefillLoadScale is the initial prefill-load weight. Defaults to 1. | 1 | Minimum: 0 <br />Optional: \{\} <br /> |
+| `temperature` _float_ | temperature is the initial router sampling temperature. Defaults to 0. | 0 | Minimum: 0 <br />Optional: \{\} <br /> |
+
+
+#### RetuneSpec
+
+
+
+RetuneSpec requests operator-owned semantic startup configuration for one Planner.
+Search domains, intervals, scoring, and replica scaling remain Planner configuration.
+
+
+
+_Appears in:_
+- [DynamoComponentDeploymentSharedSpec](#dynamocomponentdeploymentsharedspec)
+- [DynamoComponentDeploymentSharedSpec](#v1beta1-dynamocomponentdeploymentsharedspec)
+- [DynamoComponentDeploymentSpec](#dynamocomponentdeploymentspec)
+- [DynamoComponentDeploymentSpec](#dynamocomponentdeploymentspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `enabled` _boolean_ | enabled configures the frontend selected by type in the same DGD and the<br />Planner with shared trace storage, a reachable frontend admin listener, and<br />KV routing with replica synchronization and the supplied startup values.<br />An enabled DGD must contain exactly one frontend and one Planner component.<br />It does not enable replica scaling or choose an optimization strategy.<br />Omission or false leaves ordinary component rendering unchanged. Enabling,<br />disabling, or changing semantic settings changes the affected Pod templates. |  | Optional: \{\} <br /> |
+| `traceStorage` _[RetuneTraceStorageSpec](#retunetracestoragespec)_ | traceStorage references the user-provided trace PVC. Required when enabled.<br />The operator owns the mounts, trace layout, and associated environment<br />bindings. Component status acknowledges the semantic target contract's hash. |  | Optional: \{\} <br /> |
+| `router` _[RetuneRouterSpec](#retunerouterspec)_ | router supplies initial serving values, not Planner search domains. The<br />operator injects these through existing frontend environment variables.<br />Explicit CLI arguments and router-policy configuration retain their normal<br />precedence; effective runtime validation is not provided by this setting.<br />Omission uses overlapScoreCredit 1, prefillLoadScale 1, and temperature 0. |  | Optional: \{\} <br /> |
+
+
+#### RetuneStatus
+
+
+
+RetuneStatus acknowledges synchronized semantic target configuration for a Planner.
+It is associated with the resource's status.observedGeneration and does not
+assert runtime readiness or the effective configuration of running processes.
+
+
+
+_Appears in:_
+- [ComponentReplicaStatus](#componentreplicastatus)
+- [ServiceReplicaStatus](#servicereplicastatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `configHash` _string_ | configHash is the opaque binding of the operator-generated launch contract.<br />Publication acknowledges that the frontend and Planner target lowerings<br />have been applied, independently of readiness or optional role projections.<br />The Planner also matches its immutable launch binding before starting<br />tuning windows; this hash does not acknowledge effective runtime settings. |  | MinLength: 1 <br />Required: \{\} <br /> |
+
+
+#### RetuneTraceStorageSpec
+
+
+
+RetuneTraceStorageSpec references storage shared by the frontend and Planner.
+
+
+
+_Appears in:_
+- [RetuneSpec](#retunespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `claimName` _string_ | claimName is an existing writable ReadWriteMany PVC in the DGD namespace.<br />The operator does not create the claim or wait for it during admission. |  | MinLength: 1 <br />Required: \{\} <br /> |
+
+
 #### RollingUpdatePhase
 
 _Underlying type:_ _string_
@@ -3315,7 +3399,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `inputOverrides` _[RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#rawextension-runtime-pkg)_ | InputOverrides is an RFC 7386 JSON Merge Patch over the input lowered from<br />the typed fields. It uses the upstream AISimulate JSON contract, including<br />snake_case names. Values here take precedence, and null deletes a lowered<br />field. The dgdr_run member must remain an object, and its operator-owned<br />transport, identity, and runtime fields name, max_candidates, snapshot_dir,<br />runtime_image, runtime_version_override, derive_runtime_images,<br />num_gpus_per_node, and namespace are operator-owned. Request and Run admission<br />rejects them, and the Run controller enforces its values while lowering the<br />immutable snapshot. A typed spec.workload.trace is an underlay like the other<br />typed fields: it supplies the default traffic.source (type trace, format<br />dynamo and the mounted trace file in paths) and the recorded-arrival<br />traffic.load. Overrides can replace those values, including<br />traffic.source.type, format, and paths, and null deletes the named field or<br />parent object; the Run controller does not restore it. The typed<br />PersistentVolumeClaim source alone decides the Run Job's trace mount and its<br />claim dependency, so overriding a native path adds no volume mount.<br />The operator runs the AISimulate version from its configured planner image;<br />Requests and Runs cannot select a different image or version.<br />Request and Run creation validate the merged input against the bundled AISimulate input<br />schema. Request spec changes require the same validation; Run specs are immutable.<br />Unchanged specs remain metadata-updatable after a bundled schema change. |  | Type: object <br />Optional: \{\} <br /> |
+| `inputOverrides` _[RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#rawextension-runtime-pkg)_ | InputOverrides is an RFC 7386 JSON Merge Patch over the input lowered from<br />the typed fields. It uses the upstream AISimulate JSON contract, including<br />snake_case names. Values here take precedence, and null deletes a lowered<br />field. The exact `{"$null":true}` alias is valid only as an object-field value<br />outside arrays; all other uses of $null are rejected on every write.<br />Use the alias with client-side kubectl apply, which removes native nulls;<br />kubectl create and server-side apply preserve them. A null document supplies<br />no overrides. The dgdr_run member must remain an object, and its operator-owned<br />transport, identity, and runtime fields name, max_candidates, snapshot_dir,<br />runtime_image, runtime_version_override, derive_runtime_images,<br />num_gpus_per_node, and namespace are operator-owned. Request and Run admission<br />rejects them, and the Run controller enforces its values while lowering the<br />immutable snapshot. A typed spec.workload.trace is an underlay like the other<br />typed fields: it supplies the default traffic.source (type trace, format<br />dynamo and the mounted trace file in paths) and the recorded-arrival<br />traffic.load. Overrides can replace those values, including<br />traffic.source.type, format, and paths, and null deletes the named field or<br />parent object; the Run controller does not restore it. The typed<br />PersistentVolumeClaim source alone decides the Run Job's trace mount and its<br />claim dependency, so overriding a native path adds no volume mount.<br />The operator runs the AISimulate version from its configured planner image;<br />Requests and Runs cannot select a different image or version.<br />Request and Run creation validate the merged input against the bundled AISimulate input<br />schema. Request spec changes require the same validation; Run specs are immutable.<br />Unchanged specs remain metadata-updatable after a bundled schema change. |  | Type: object <br />Optional: \{\} <br /> |
 
 
 #### Backend
@@ -3690,6 +3774,23 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `gpu` _[GPUHardwareSpec](#gpuhardwarespec)_ | GPU describes accelerator identity and the maximum allocation per candidate.<br />In a nonempty hardware object, admission resolves an omitted SKU or budget from the cluster. |  | Optional: \{\} <br /> |
 | `numGpusPerNode` _integer_ | NumGPUsPerNode is the number of GPUs available to one candidate on each node. It lowers<br />to AISimulate's num_gpus_per_node input.<br />An explicit value is authoritative. In a nonempty hardware object, admission discovers<br />an omitted value from the selected cluster node shape. The Run controller never discovers<br />this value. An exactly empty hardware object opts out of all operator hardware discovery<br />and typed hardware defaults, leaving AISimulate input and defaults authoritative. |  | Minimum: 1 <br />Optional: \{\} <br /> |
+| `interconnect` _[InterconnectSpec](#interconnectspec)_ | Interconnect describes the links between candidate workers. Like gpu, it makes the<br />hardware object nonempty, so admission still discovers omitted GPU fields. |  | Optional: \{\} <br /> |
+
+
+#### InterconnectSpec
+
+
+
+InterconnectSpec describes the links that move data between candidate workers.
+
+
+
+_Appears in:_
+- [HardwareSpec](#v1beta2-hardwarespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `kvTransferBandwidthGBps` _float_ | KVTransferBandwidthGBps is the sustained bandwidth, in decimal gigabytes per second, that<br />one GPU has for moving KV cache from a prefill worker to a decode worker. It is a per-GPU<br />value, not the aggregate of a node or of a parallel group. It lowers to AISimulate's<br />engine.kv_transfer.bandwidth_gb_per_second; AISimulate's KV-transfer documentation<br />(https://github.com/ai-dynamo/aisimulate/blob/main/docs/replay/engine/kv-transfer.md)<br />describes how candidates use it, including link sharing. When omitted, no bandwidth is<br />lowered and AISimulate's default applies, which models the transfer as instantaneous. |  | ExclusiveMinimum: true <br />Minimum: 0 <br />Optional: \{\} <br /> |
 
 
 #### KVCapacityFractionRange
@@ -4393,6 +4494,24 @@ _Appears in:_
 | `format` _string_ | Format is the log format (e.g., "json", "text") | json | Optional: \{\} <br /> |
 
 
+#### MCSImplementation
+
+_Underlying type:_ _string_
+
+MCSImplementation identifies an implementation of the Multi-Cluster Services API.
+
+
+
+_Appears in:_
+- [MultiClusterConfiguration](#multiclusterconfiguration)
+
+| Field | Description |
+| --- | --- |
+| `` | MCSImplementationNone exports nothing.<br /> |
+| `mcs` | MCSImplementationStandard is an implementation of the SIG Multicluster API that<br />imports Services into ServiceImports and EndpointSlices with the standard labels.<br /> |
+| `karmada` | MCSImplementationKarmada is Karmada, which reads the same ServiceExport in<br />member clusters but names imported EndpointSlices after the source cluster.<br /> |
+
+
 #### MPIConfiguration
 
 
@@ -4426,6 +4545,25 @@ _Appears in:_
 | `bindAddress` _string_ | BindAddress is the address the server binds to |  | Required: \{\} <br /> |
 | `port` _integer_ | Port is the port the server listens on |  | Required: \{\} <br /> |
 | `secure` _boolean_ | Secure enables secure serving for the metrics endpoint.<br />nil = default to true (secure by default). |  | Optional: \{\} <br /> |
+
+
+#### MultiClusterConfiguration
+
+
+
+MultiClusterConfiguration configures how the operator exports Global Router
+pools through the Kubernetes Multi-Cluster Services (MCS) API, for the Global
+Discovery Service's Kubernetes stores. The operator exports a pool only when
+MCSImplementation is set and a DynamoPoolRelay with its DGD's name exists.
+
+
+
+_Appears in:_
+- [OperatorConfiguration](#operatorconfiguration)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `mcsImplementation` _[MCSImplementation](#mcsimplementation)_ | MCSImplementation is the MCS implementation that imports the exports. Empty,<br />the default, exports nothing: Global Router pools are then discovered without<br />Kubernetes. Clearing it leaves earlier exports in place until their<br />DynamoPoolRelays are deleted. |  | Optional: \{\} <br /> |
 
 
 #### NamespaceConfiguration
@@ -4488,6 +4626,7 @@ OperatorConfiguration is the Schema for the operator configuration.
 | `mpi` _[MPIConfiguration](#mpiconfiguration)_ | MPI SSH secret configuration |  | Required: \{\} <br /> |
 | `checkpoint` _[CheckpointConfiguration](#checkpointconfiguration)_ | Checkpoint/restore configuration |  | Required: \{\} <br /> |
 | `discovery` _[DiscoveryConfiguration](#discoveryconfiguration)_ | Discovery backend configuration |  | Required: \{\} <br /> |
+| `multiCluster` _[MultiClusterConfiguration](#multiclusterconfiguration)_ | MultiCluster configures exporting Global Router pools to other clusters. |  | Optional: \{\} <br /> |
 | `gpu` _[GPUConfiguration](#gpuconfiguration)_ | GPU discovery configuration |  | Required: \{\} <br /> |
 | `logging` _[LoggingConfiguration](#loggingconfiguration)_ | Logging configuration |  | Required: \{\} <br /> |
 | `security` _[SecurityConfiguration](#securityconfiguration)_ | HTTP/2 and TLS settings |  | Required: \{\} <br /> |
