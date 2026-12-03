@@ -173,11 +173,6 @@ tracing-subscriber = { version = "0.3", features = ["registry"] }
 [target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dev-dependencies]
 tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 
-# At opt-level 2+, LLVM does not finish compiling the fast_image_resize code in this crate
-# when SVE is on (for example target-cpu=native on Grace).
-[profile.release.package.llm-multimodal]
-opt-level = 1
-
 [profile.profiling]
 inherits = "release"
 debug = true
