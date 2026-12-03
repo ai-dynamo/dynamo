@@ -4393,17 +4393,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_glm47_quoted_marker_prose_is_preserved_on_length_finish() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::test_glm47_quoted_marker_prose_is_preserved_on_length_finish"
-            ),
-            super::super::unified_parser::tests::QUOTE_AWARE_PARSING_COMPAT,
-        ) {
-            return;
-        }
+    async fn test_glm47_quoted_marker_prose_follows_quote_policy_on_length_finish() {
         let text = r#"The literal "<tool_call>" marker is part of the explanation."#;
+        // By default the quoted marker opens a call that the length finish leaves unfinished.
+        let expected = if super::super::unified_parser::quote_aware_parsing() {
+            text
+        } else {
+            r#"The literal ""#
+        };
         let delta = create_test_delta(
             0,
             text,
@@ -4422,9 +4419,49 @@ mod tests {
         let choice = &result.inner.choices[0];
         assert_eq!(
             choice.message.content,
-            Some(ChatCompletionMessageContent::Text(text.to_string()))
+            Some(ChatCompletionMessageContent::Text(expected.to_string()))
         );
         assert!(choice.message.tool_calls.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_glm47_quoted_marker_prose_on_stop_reports_unfinished_call() {
+        let text = r#"The literal "<tool_call>" marker is part of the explanation."#;
+        let delta = create_test_delta(
+            0,
+            text,
+            Some(dynamo_protocols::types::Role::Assistant),
+            Some(dynamo_protocols::types::FinishReason::Stop),
+            None,
+            None,
+        );
+        let result = DeltaAggregator::apply(
+            Box::pin(stream::iter(vec![delta])),
+            ParsingOptions::new(Some("glm47".to_string()), None),
+        )
+        .await
+        .unwrap();
+
+        // By default the quoted marker opens a call the output never finishes, so the
+        // truncated content must not be reported as a clean stop.
+        let (expected_text, expected_finish) =
+            if super::super::unified_parser::quote_aware_parsing() {
+                (text, dynamo_protocols::types::FinishReason::Stop)
+            } else {
+                (
+                    r#"The literal ""#,
+                    dynamo_protocols::types::FinishReason::Length,
+                )
+            };
+        let choice = &result.inner.choices[0];
+        assert_eq!(
+            choice.message.content,
+            Some(ChatCompletionMessageContent::Text(
+                expected_text.to_string()
+            ))
+        );
+        assert!(choice.message.tool_calls.is_none());
+        assert_eq!(choice.finish_reason, Some(expected_finish));
     }
 
     #[tokio::test]
