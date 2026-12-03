@@ -16,7 +16,6 @@ use serde::Serialize;
 use super::ModelManagerError;
 use super::worker_set::WorkerSet;
 use crate::chat_input::ChatInputPolicy;
-use crate::preprocessor::OpenAIPreprocessor;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_model_card::local_model::runtime_config::{
     VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY, VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
@@ -375,7 +374,7 @@ impl Model {
     /// Snapshot all WorkerSets. Used by cross-role lifecycle coordination
     /// where storage keys include role/surface suffixes but deployment
     /// matching is based on `WorkerSet::namespace()`.
-    pub(crate) fn worker_sets(&self) -> Vec<Arc<WorkerSet>> {
+    pub fn worker_sets(&self) -> Vec<Arc<WorkerSet>> {
         self.worker_sets.load().values().cloned().collect()
     }
 

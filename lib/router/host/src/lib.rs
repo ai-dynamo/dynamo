@@ -1084,7 +1084,9 @@ impl KvRouter {
         &self.client
     }
 
-    pub(crate) fn has_registered_worker(&self, worker_id: WorkerId) -> bool {
+    /// Whether the scheduler of this router has registered `worker_id` and still holds its
+    /// runtime config.
+    pub fn has_registered_worker(&self, worker_id: WorkerId) -> bool {
         let has_runtime_config = self.workers_with_configs.borrow().contains_key(&worker_id);
         has_runtime_config && self.selection.scheduler().has_registered_worker(worker_id)
     }

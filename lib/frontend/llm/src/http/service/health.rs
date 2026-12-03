@@ -161,18 +161,17 @@ async fn health_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        discovery::{
-            CommittedWorkerSetTarget, ModelManager, WorkerSet,
-            worker_inventory::{WorkerGroupObservation, WorkerGroupState},
-        },
-        engines::{StreamingEngineAdapter, make_echo_engine},
-        worker_type::WorkerType,
-    };
     use axum::{body::Body, http::Request};
+    use dynamo_discovery::{
+        ModelManager, WorkerSet,
+        engines::{StreamingEngineAdapter, make_echo_engine},
+        worker_inventory::{WorkerGroupObservation, WorkerGroupState},
+    };
     use dynamo_model_card::{
         endpoint_type::EndpointType, model_card::ModelDeploymentCard, model_type::ModelType,
     };
+    use dynamo_router_host::worker_set_target::CommittedWorkerSetTarget;
+    use dynamo_router_protocol::worker_type::WorkerType;
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
         component::{DispatchableInstances, Endpoint},
@@ -250,8 +249,7 @@ mod tests {
             card.clone(),
         );
         if card.model_type.supports_completions() {
-            set.completions_engine =
-                Some(Arc::new(StreamingEngineAdapter::new(make_echo_engine())));
+            set.set_completions_engine(Arc::new(StreamingEngineAdapter::new(make_echo_engine())));
         }
         let (admitted, admitted_ids) = watch::channel(vec![id]);
         let (dispatchable, dispatch_rx) =

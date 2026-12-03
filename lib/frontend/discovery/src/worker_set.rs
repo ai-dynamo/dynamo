@@ -17,12 +17,7 @@ use dynamo_runtime::{component::DispatchableInstances, protocols::EndpointId};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    chat_input::ChatInputPolicy,
-    discovery::allocator::AllocatorTrimOnDrop,
-    kv_router::{EncoderRouter, KvRouter, prefill_router::PrefillRouterLifecycle},
-    preprocessor::OpenAIPreprocessor,
-};
+use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
 use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -39,7 +34,7 @@ use dynamo_frontend_protocols::types::{
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_router_host::{
-    EncoderRouter,
+    EncoderRouter, KvRouter,
     prefill_router::PrefillRouterLifecycle,
     worker_set_target::{CommittedWorkerSetTarget, RouterTargetState, WorkerSetTarget},
 };
@@ -328,7 +323,7 @@ impl WorkerSet {
         self.endpoint_id.as_ref()
     }
 
-    pub(crate) fn set_topology_target(&mut self, target: CommittedWorkerSetTarget) {
+    pub fn set_topology_target(&mut self, target: CommittedWorkerSetTarget) {
         self.endpoint_id = Some(target.endpoint.id());
         self.topology_target = Some(target);
     }
@@ -566,6 +561,12 @@ impl WorkerSet {
         self.chat_engine = Some(engine);
     }
 
+    /// Install the completions pipeline directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_completions_engine(&mut self, engine: OpenAICompletionsStreamingEngine) {
+        self.completions_engine = Some(engine);
+    }
+
     /// Install the System One generate pipeline directly, for frontend tests that skip discovery.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_generate_engine(&mut self, engine: GenerateStreamingEngine) {
@@ -711,7 +712,7 @@ impl WorkerSet {
         self.lifecycle_cancellation.clone()
     }
 
-    pub(crate) fn set_lifecycle_cancellation(&mut self, cancellation: CancellationToken) {
+    pub fn set_lifecycle_cancellation(&mut self, cancellation: CancellationToken) {
         self.lifecycle_cancellation = Some(cancellation);
     }
 

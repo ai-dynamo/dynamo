@@ -601,7 +601,7 @@ impl State {
     /// without a public engine, such as a dedicated Encode or Prefill set.
     fn worker_set_http_routes(
         &self,
-        set: &crate::discovery::WorkerSet,
+        set: &dynamo_discovery::WorkerSet,
     ) -> [(bool, EndpointType); 14] {
         [
             (set.has_chat_engine(), EndpointType::Chat),
@@ -636,7 +636,7 @@ impl State {
 
     /// Whether every HTTP route that serves an engine of `set` is enabled. A set with no HTTP
     /// engine passes.
-    pub(crate) fn worker_set_http_routes_enabled(&self, set: &crate::discovery::WorkerSet) -> bool {
+    pub(crate) fn worker_set_http_routes_enabled(&self, set: &dynamo_discovery::WorkerSet) -> bool {
         self.worker_set_http_routes(set)
             .iter()
             .all(|(has_engine, endpoint)| !*has_engine || self.flags.get(endpoint))
@@ -645,7 +645,7 @@ impl State {
     /// Check the model's local HTTP routes independently of process readiness.
     /// Tensor-only models have no HTTP inference route. Every HTTP engine
     /// registered for this model must have its corresponding route enabled.
-    pub(crate) fn model_http_routes_ready(&self, model: &crate::discovery::Model) -> bool {
+    pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
         let sets = model.worker_sets();
         sets.iter().any(|set| {
             self.worker_set_http_routes(set)

@@ -25,8 +25,9 @@ use dynamo_worker_selection::host::ConditionalDisaggPolicy;
 use futures::{StreamExt, stream};
 
 use crate::{
-    discovery::{ModelManager, RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
-    kv_router::{RoutingHost, SelectionPolicySource, routing_host::PrefillDispatch},
+    RoutingHost, SelectionPolicySource,
+    encoder_router::EncoderResultReleaseSupported,
+    routing_host::{PrefillDispatch, cancelled_error},
     session_affinity::{AffinityTarget, SessionAffinityMode},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
 };
