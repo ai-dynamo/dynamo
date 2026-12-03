@@ -3,9 +3,11 @@
 
 //! Environment variable name constants for centralized management across the codebase
 //!
-//! This module provides centralized environment variable name constants to ensure
+//! This crate provides centralized environment variable name constants to ensure
 //! consistency and avoid duplication across the codebase, similar to how
-//! `prometheus_names.rs` manages metric names.
+//! `prometheus_names.rs` manages metric names. It has no dependencies, so any crate
+//! can name a variable without linking `dynamo-runtime`, which re-exports the crate as
+//! `dynamo_runtime::config::environment_names`.
 //!
 //! ## Organization
 //!
@@ -319,7 +321,7 @@ pub mod llm {
     /// through 999 are accepted; an informational value from 100 through 199,
     /// an unparseable value, or an out-of-range value falls back to 529. The
     /// value is read and cached on first use.
-    pub const DYN_HTTP_OVERLOAD_STATUS_CODE: &str = dynamo_error::DYN_HTTP_OVERLOAD_STATUS_CODE;
+    pub const DYN_HTTP_OVERLOAD_STATUS_CODE: &str = "DYN_HTTP_OVERLOAD_STATUS_CODE";
 
     /// Emit an SSE comment at this interval while a streaming response has no
     /// data. Unset, `0`, invalid, or unrepresentable values keep SSE comments
@@ -570,30 +572,25 @@ pub mod llm {
     /// Metrics configuration
     pub mod metrics {
         /// Custom metrics prefix (overrides default "dynamo_frontend")
-        pub const DYN_METRICS_PREFIX: &str = dynamo_metrics::environment_names::DYN_METRICS_PREFIX;
+        pub const DYN_METRICS_PREFIX: &str = "DYN_METRICS_PREFIX";
 
         /// Histogram bucket configuration prefixes. Each is suffixed with `_MIN`,
         /// `_MAX`, or `_COUNT` to form the variable that tunes one frontend
         /// histogram's log-spaced buckets, for example `DYN_METRICS_ITL_MAX`.
         /// Values are read once, when the frontend builds its metrics.
-        pub const DYN_METRICS_REQUEST_DURATION: &str =
-            dynamo_metrics::environment_names::DYN_METRICS_REQUEST_DURATION;
+        pub const DYN_METRICS_REQUEST_DURATION: &str = "DYN_METRICS_REQUEST_DURATION";
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_INPUT_SEQUENCE: &str =
-            dynamo_metrics::environment_names::DYN_METRICS_INPUT_SEQUENCE;
+        pub const DYN_METRICS_INPUT_SEQUENCE: &str = "DYN_METRICS_INPUT_SEQUENCE";
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_OUTPUT_SEQUENCE: &str =
-            dynamo_metrics::environment_names::DYN_METRICS_OUTPUT_SEQUENCE;
+        pub const DYN_METRICS_OUTPUT_SEQUENCE: &str = "DYN_METRICS_OUTPUT_SEQUENCE";
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_TTFT: &str = dynamo_metrics::environment_names::DYN_METRICS_TTFT;
+        pub const DYN_METRICS_TTFT: &str = "DYN_METRICS_TTFT";
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_ITL: &str = dynamo_metrics::environment_names::DYN_METRICS_ITL;
+        pub const DYN_METRICS_ITL: &str = "DYN_METRICS_ITL";
         /// Comma-separated inter-token latency histogram bucket boundaries.
-        pub const DYN_METRICS_ITL_BUCKETS: &str =
-            dynamo_metrics::environment_names::DYN_METRICS_ITL_BUCKETS;
+        pub const DYN_METRICS_ITL_BUCKETS: &str = "DYN_METRICS_ITL_BUCKETS";
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_EMBEDDING_LATENCY: &str =
-            dynamo_metrics::environment_names::DYN_METRICS_EMBEDDING_LATENCY;
+        pub const DYN_METRICS_EMBEDDING_LATENCY: &str = "DYN_METRICS_EMBEDDING_LATENCY";
 
         /// Deprecated prefix for the histogram bucket variables above.
         ///
@@ -601,8 +598,7 @@ pub mod llm {
         /// `DYN_METRICS_`, so the variables were read under doubled names such as
         /// `DYN_HISTOGRAM_DYN_METRICS_ITL_MAX`. The doubled form is still accepted
         /// as a fallback, with a warning, and will be removed in a future release.
-        pub const DEPRECATED_HISTOGRAM_PREFIX: &str =
-            dynamo_metrics::environment_names::DEPRECATED_HISTOGRAM_PREFIX;
+        pub const DEPRECATED_HISTOGRAM_PREFIX: &str = "DYN_HISTOGRAM_";
 
         /// Former name of [`DEPRECATED_HISTOGRAM_PREFIX`], kept so that code outside
         /// this workspace importing it keeps compiling. Remove together with the
