@@ -1338,10 +1338,7 @@ mod tests {
     async fn v2_batch_parser_uses_request_tool_schema() {
         if crate::test_utils::run_isolated(
             concat!(module_path!(), "::v2_batch_parser_uses_request_tool_schema"),
-            &[(
-                dynamo_env_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -3008,10 +3005,7 @@ mod tests {
                 module_path!(),
                 "::mistral_parser_confirmed_call_with_invalid_json_survives_aggregation"
             ),
-            &[(
-                dynamo_env_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -3137,10 +3131,7 @@ mod tests {
                 module_path!(),
                 "::mistral_completed_call_exemption_does_not_apply_to_kimi_k2"
             ),
-            &[(
-                dynamo_env_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }

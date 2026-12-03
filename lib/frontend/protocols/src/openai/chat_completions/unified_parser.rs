@@ -14202,10 +14202,7 @@ pub(crate) mod tests {
                 module_path!(),
                 "::invalid_parser_version_cannot_enable_unified_routing"
             ),
-            &[(
-                dynamo_env_names::llm::DYN_PARSER_VERSION,
-                "v3",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "v3")],
         ) {
             return;
         }
@@ -14219,10 +14216,7 @@ pub(crate) mod tests {
                 module_path!(),
                 "::explicit_v1_rolls_back_unified_routes_in_an_isolated_process"
             ),
-            &[(
-                dynamo_env_names::llm::DYN_PARSER_VERSION,
-                "1",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "1")],
         ) {
             return;
         }
@@ -14473,9 +14467,7 @@ pub(crate) mod tests {
 
     #[test]
     fn default_v2_routing_in_isolated_processes() {
-        use dynamo_env_names::llm::{
-            DYN_ENABLE_EXPERIMENTAL_PARSERS_V2, DYN_PARSER_VERSION,
-        };
+        use dynamo_env_names::llm::{DYN_ENABLE_EXPERIMENTAL_PARSERS_V2, DYN_PARSER_VERSION};
         const CHILD: &str = "DYNAMO_DEFAULT_V2_ROUTING_CHILD";
         let Ok(selection) = std::env::var(CHILD) else {
             for selection in ["unset", "auto", "1", "2", "deprecated_false"] {

@@ -595,10 +595,7 @@ mod tests {
                 module_path!(),
                 "::chat_custom_stream_cut_off_keeps_only_mistral_confirmed_invalid_input"
             ),
-            &[(
-                dynamo_env_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
