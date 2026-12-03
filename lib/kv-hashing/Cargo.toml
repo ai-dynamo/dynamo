@@ -22,7 +22,7 @@ xxhash-rust = { workspace = true }
 [dev-dependencies]
 rmp-serde = "1.3"
 rstest = "0.18.2"
-criterion = "0.5"
+criterion = { workspace = true }
 
 [[bench]]
 name = "request_hash"

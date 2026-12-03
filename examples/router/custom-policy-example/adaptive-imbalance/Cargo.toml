@@ -14,7 +14,7 @@ description = "Adaptive imbalance worker-selection policy example for Dynamo"
 [dependencies]
 dynamo-kv-router = { workspace = true }
 serde.workspace = true
-arc-swap = "1.9.1"
+arc-swap = { workspace = true }
 parking_lot.workspace = true
 tokio.workspace = true
 tracing.workspace = true

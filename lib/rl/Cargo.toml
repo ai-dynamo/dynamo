@@ -23,5 +23,5 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-serial_test = "3"
-temp-env = { version = "0.3", features = ["async_closure"] }
+serial_test = { workspace = true }
+temp-env = { workspace = true, features = ["async_closure"] }

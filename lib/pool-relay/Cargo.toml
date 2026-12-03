@@ -33,7 +33,7 @@ dynamo-state-sync = { workspace = true }
 
 # workspace
 anyhow = { workspace = true }
-arc-swap = "1.9.1"
+arc-swap = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }

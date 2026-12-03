@@ -34,7 +34,7 @@ anyhow = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
-base64 = "0.22"
+base64 = { workspace = true }
 futures = { workspace = true }
 pep440_rs = "0.7"
 serde = { workspace = true }

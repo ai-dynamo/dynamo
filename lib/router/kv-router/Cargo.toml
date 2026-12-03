@@ -45,7 +45,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 dashmap = { workspace = true }
-fastrand = "2"
+fastrand = { workspace = true }
 prometheus = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -62,7 +62,7 @@ zeroize = { workspace = true }
 parking_lot = { workspace = true }
 rmp-serde = { workspace = true }
 
-rustc-hash = "2.1.1"
+rustc-hash = { workspace = true }
 
 # adapters (optional)
 http = { workspace = true }
@@ -86,7 +86,7 @@ dynamo-worker-selection = { workspace = true, features = ["testing"] }
 dynamo-admission = { workspace = true, features = ["testing"] }
 dynamo-scheduler = { workspace = true, features = ["testing"] }
 dynamo-router-protocol = { workspace = true, features = ["testing"] }
-criterion = "0.5"
+criterion = { workspace = true }
 rstest = "0.18.2"
 rstest_reuse = "0.7.0"
 tempfile = { workspace = true }

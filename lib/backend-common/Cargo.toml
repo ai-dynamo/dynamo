@@ -39,11 +39,11 @@ dynamo-rl = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 
 anyhow = { workspace = true }
-arc-swap = "1.9.1"
+arc-swap = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { workspace = true, features = ["derive", "env"] }
 futures = { workspace = true }
 opentelemetry = { workspace = true }
 parking_lot = { workspace = true }
@@ -65,7 +65,7 @@ dynamo-runtime = { workspace = true, features = ["testing"] }
 reqwest = { workspace = true }
 rstest = "0.18.2"
 serde_json = { workspace = true }
-serial_test = "3"
+serial_test = { workspace = true }
 tempfile = { workspace = true }
-temp-env = { version = "0.3.6", features = ["async_closure"] }
+temp-env = { workspace = true, features = ["async_closure"] }
 tracing-subscriber = { workspace = true }

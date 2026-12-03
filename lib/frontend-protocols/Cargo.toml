@@ -55,14 +55,14 @@ uuid = { workspace = true }
 validator = { workspace = true }
 xxhash-rust = { workspace = true }
 
-base64 = { version = "0.22" }
+base64 = { workspace = true }
 half = { version = "2", features = ["serde", "num-traits"] }
 # "preserve_order" keeps JSON object keys in client order through template rendering;
 # see the note on the same dependency in dynamo-llm.
 minijinja = { version = "2.21.0", features = ["loader", "loop_controls", "preserve_order"] }
 percent-encoding = "2.3.2"
 rmp-serde = "1.3"
-sha2 = "0.10"
+sha2 = { workspace = true }
 utoipa = { version = "5.3", features = ["axum_extras", "rc_schema", "preserve_order"] }
 
 [dev-dependencies]

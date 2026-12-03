@@ -98,9 +98,9 @@ galil-seiferas = { version = "0.1" }
 minijinja = { version = "2.21.0", features = ["loader", "loop_controls", "preserve_order"] }
 
 # media loading in the preprocessor
-base64 = { version = "0.22" }
+base64 = { workspace = true }
 # zlib compression for NIXL metadata
-flate2 = { version = "1" }
+flate2 = { workspace = true }
 image = { version = "0.25", features = ["serde"] }
 libloading = "0.8"
 # Track the in-tree FFmpeg major (container/context.yaml ffmpeg_version): these
@@ -122,7 +122,7 @@ dynamo-error = { workspace = true, features = ["http"] }
 dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
 dynamo-runtime = { workspace = true, features = ["testing"] }
 axum = { workspace = true }
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { workspace = true, features = ["html_reports"] }
 hf-hub = { workspace = true, features = ["tokio", "rustls-tls", "ureq"] }
 insta = { version = "1.41", features = [
   "glob",
@@ -130,12 +130,12 @@ insta = { version = "1.41", features = [
   "redactions",
   "filters",
 ] }
-mockito = "1.7.0"
+mockito = { workspace = true }
 rayon = "1"
 rmp-serde = { workspace = true }
 rstest = "0.18.2"
-serial_test = "3"
-temp-env = { version = "0.3.6", features = ["async_closure"] }
+serial_test = { workspace = true }
+temp-env = { workspace = true, features = ["async_closure"] }
 tempfile = { workspace = true }
 tokenizers = { version = "0.23.2", default-features = false, features = [
   "onig",

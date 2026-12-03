@@ -36,7 +36,7 @@ prost = { workspace = true }
 thiserror = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 axum = { workspace = true }
-clap = { version = "4.5.49", features = ["derive", "env"] }
+clap = { workspace = true, features = ["derive", "env"] }
 futures = { workspace = true }
 hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"] }
 prometheus = { workspace = true }

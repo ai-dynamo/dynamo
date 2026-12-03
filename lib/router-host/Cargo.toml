@@ -40,7 +40,7 @@ dynamo-worker-selection = { workspace = true }
 
 # workspace
 anyhow = { workspace = true }
-arc-swap = "1.9.1"
+arc-swap = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 dynamo-protocols = { workspace = true }
@@ -64,8 +64,8 @@ dynamo-runtime = { workspace = true, features = ["testing"] }
 dynamo-state-sync = { workspace = true, features = ["testing"] }
 dynamo-tokenizers = { workspace = true }
 rstest = "0.18.2"
-serial_test = "3"
-temp-env = { version = "0.3.6", features = ["async_closure"] }
+serial_test = { workspace = true }
+temp-env = { workspace = true, features = ["async_closure"] }
 tempfile = { workspace = true }
 tokenizers = { version = "0.23.2", default-features = false, features = [
   "onig",

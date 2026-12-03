@@ -22,7 +22,7 @@ dynamo-sidecar-common = { workspace = true }
 dynamo-triton = { workspace = true }
 
 anyhow = { workspace = true }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { workspace = true, features = ["derive", "env"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

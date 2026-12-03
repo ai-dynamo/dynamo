@@ -163,6 +163,7 @@ velo = { version = "=0.22.1", default-features = false }
 
 # External dependencies
 anyhow = { version = "1" }
+arc-swap = { version = "1.9.1" }
 lru = { version = "0.16" }
 async-nats = { version = "0.49.1", features = ["service"] }
 async-stream = { version = "0.3" }
@@ -174,6 +175,7 @@ aws-sdk-dynamodb = { version = "1.105.0", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
 ] }
+base64 = { version = "0.22" }
 blake3 = { version = "1.8.7" }
 bytes = { version = "1.9" }
 chrono = { version = "0.4", default-features = false, features = [
@@ -183,12 +185,16 @@ chrono = { version = "0.4", default-features = false, features = [
     "now",
     "serde",
 ] }
+clap = { version = "4.5.49" }
+criterion = { version = "0.5" }
 dashmap = { version = "6.1" }
 moka = { version = "0.12", features = ["future"] }
 derive_builder = { version = "0.20" }
 derive-getters = { version = "0.5" }
 either = { version = "1.13", features = ["serde"] }
 etcd-client = { version = "0.17.0", features = ["tls"] }
+fastrand = { version = "2" }
+flate2 = { version = "1.1.9" }
 futures = { version = "0.3" }
 futures-util = { version = "0.3.32" }
 fs4 = { version = "0.13.1" }
@@ -202,6 +208,7 @@ humantime = { version = "2.2.0" }
 indexmap = { version = "2" }
 ipnet = { version = "2" }
 libc = { version = "0.2" }
+mockito = { version = "1.7.0" }
 oneshot = { version = "0.1.13", features = ["std", "async"] }
 ordered-float = "4"
 parking_lot = "0.12.5"
@@ -214,15 +221,18 @@ reqwest = { version = "0.12.24", default-features = false, features = [
     "rustls-tls",
 ] }
 rmp-serde = { version = "1" }
+rustc-hash = { version = "2.1.1" }
 serde_bytes = { version = "0.11" }
 seqlock = { version = "0.2.0" }
 # "rc" is for async-openai. Allows serializing Rc and Arc. Generally avoid doing that.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1" }
 serde_path_to_error = "0.1"
+serial_test = { version = "3.3" }
 smallvec = "1"
 strum = { version = "0.27", features = ["derive"] }
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+temp-env = { version = "0.3.6" }
 tempfile = "3"
 thiserror = { version = "2.0.17" }
 tmq = { version = "0.5.0" }

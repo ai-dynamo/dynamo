@@ -26,7 +26,7 @@ aws-config = { workspace = true }
 aws-sdk-dynamodb = { workspace = true }
 axum = { workspace = true }
 blake3 = { workspace = true }
-clap = { version = "4.5.49", features = ["derive"] }
+clap = { workspace = true, features = ["derive"] }
 futures = { workspace = true }
 k8s-openapi = { workspace = true }
 kube = { workspace = true }

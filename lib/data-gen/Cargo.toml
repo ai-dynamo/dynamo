@@ -15,8 +15,8 @@ repository.workspace = true
 anyhow = { workspace = true }
 blake3 = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
-flate2 = "1"
-rustc-hash = "2"
+flate2 = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
