@@ -3,6 +3,8 @@
 
 //! Dynamo backend for TensorRT-LLM's OpenEngine (`openengine.v1`) gRPC server.
 
+use prost_types_v14 as prost_types;
+
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -351,7 +353,7 @@ impl TrtllmEngine {
                     "encoder routing requires a nonempty OpenEngine instance_id",
                 ));
             }
-            if server.schema_release != include_str!("../proto/SCHEMA_RELEASE").trim() {
+            if !crate::is_tested_schema_release(&server.schema_release) {
                 return Err(client::invalid_argument(
                     "encoder routing requires the pinned OpenEngine schema release",
                 ));

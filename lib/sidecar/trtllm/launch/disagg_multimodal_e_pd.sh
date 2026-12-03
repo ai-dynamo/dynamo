@@ -87,16 +87,22 @@ if [[ "$EPD_MODE" == e_p_d ]]; then
     DECODE_SYSTEM_PORT=$(dyn_port DYN_SYSTEM_PORT 3 8083)
 fi
 TRTLLM_PYTHON="${TRTLLM_PYTHON:-python3}"
-TRTLLM_EPD_SCHEMA_RELEASE_FILE="$SCRIPT_DIR/../../../backends/trtllm/proto/SCHEMA_RELEASE" "$TRTLLM_PYTHON" -c '
-from pathlib import Path
-import os
+# The preflight repeats TESTED_SCHEMA_RELEASES from lib/backends/trtllm/src/lib.rs,
+# because the launchers ship without lib/backends. A sidecar testkit test fails
+# when a release listed there is missing here.
+"$TRTLLM_PYTHON" -c '
 from tensorrt_llm.grpc.openengine.bindings import (
     SCHEMA_RELEASE, encoding_pb2, openengine_pb2
 )
-expected = Path(os.environ["TRTLLM_EPD_SCHEMA_RELEASE_FILE"]).read_text().strip()
+tested = (
+    # OpenEngine v0.2.0, as a legacy Buf module commit.
+    "b7001e32713d4b8abc70d49dd1be6113",
+    # The openengine 0.2.2 crate, as an OpenEngine Git commit.
+    "0166d57b0601eba4e6a8b20c5012e2ce9f916ddd",
+)
 service = openengine_pb2.DESCRIPTOR.services_by_name.get("Encoder")
 if (
-    SCHEMA_RELEASE != expected
+    SCHEMA_RELEASE not in tested
     or service is None
     or "Encode" not in service.methods_by_name
     or service.methods_by_name["Encode"].server_streaming

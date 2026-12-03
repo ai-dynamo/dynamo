@@ -69,7 +69,7 @@ pub(crate) async fn relay(
         );
         if is_encoder || options.worker.route_to_encoder {
             ensure!(
-                info.schema_release == include_str!("../proto/SCHEMA_RELEASE").trim(),
+                crate::is_tested_schema_release(&info.schema_release),
                 "encoder routing requires the pinned OpenEngine schema release"
             );
         }
