@@ -187,9 +187,11 @@ back. A worker advertising the legacy JSON codec receives a list of integers for
 the same field.
 
 For larger payloads, allow room for the **encoded frame** on both TCP peers.
-The default frame limit is 32 MiB. For example, to send a 50 MiB field, set
-`DYN_TCP_MAX_MESSAGE_SIZE=67108864` (64 MiB) in both processes before starting
-them. See [Runtime Configuration](../../../reference/components/runtime-configuration.mdx)
+The default frame limit is 32 MiB. To send a 50 MiB `bytes` field with
+MessagePack, for example, set `DYN_TCP_MAX_MESSAGE_SIZE=67108864` (64 MiB) in
+both processes before starting them. With JSON, even 50 MiB of zero bytes takes
+over 100 MiB as an array of integers. Size the limit for the encoded values
+and the rest of the message. See [Runtime Configuration](../../../reference/components/runtime-configuration.mdx)
 for frame limits and codec negotiation.
 
 ## Migrate Ongoing Requests
