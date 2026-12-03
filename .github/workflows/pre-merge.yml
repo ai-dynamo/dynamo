@@ -536,6 +536,15 @@ jobs:
       run: |
         cargo-hack --version || cargo install cargo-hack@0.6.45 --locked
         cargo hack check --locked -p dynamo-kv-router --each-feature --all-targets
+    - name: Run frontend video decoder tests
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends libavdevice-dev
+        # Ubuntu's FFmpeg supports H.264. The codec-allowlist test uses the
+        # VP8/VP9-only FFmpeg built for Dynamo's runtime images.
+        cargo test --locked -p dynamo-preprocessor --features media-ffmpeg --lib \
+          media::decoders::video::tests:: -- \
+          --skip media::decoders::video::tests::test_unsupported_codec_error_is_actionable
     - name: Run kv-router adapter feature tests
       # No workspace member enables the http adapter, so these tests run only here.
       run: cargo test --locked -p dynamo-kv-router --features http,ingest-zmq,replica-sync-zmq,peer-recovery,metrics --lib --tests
