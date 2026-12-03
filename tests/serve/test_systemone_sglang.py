@@ -140,6 +140,11 @@ def native_sglang_server(request, dynamo_dynamic_ports, predownload_models):
                 "2048",
                 "--mem-fraction-static",
                 "0.2",
+                # Match the Dynamo worker's page size so both servers reuse the
+                # same prefix tokens. FlashInfer 0.7.4 (SGLang 1.0.0) scores a
+                # cold prefill and a prefix-cached extend >5e-4 apart.
+                "--page-size",
+                "16",
                 *_native_prefill_graph_args(),
                 "--disable-overlap-schedule",
                 "--max-running-requests",
