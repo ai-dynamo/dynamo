@@ -50,19 +50,20 @@ fn scheduler_with_threshold(
     kv_blocks: u64,
     busy_threshold: Option<f64>,
 ) -> (Arc<Scheduler>, CancellationToken) {
-    scheduler_with(
+    scheduler_with_policy(
         kv_blocks,
         PolicyProfile::synthetic(busy_threshold, RouterQueuePolicy::Fcfs),
-        "",
+        r#"
+    buffer_per_program: 100
+    resume_timeout_seconds: 600"#,
     )
 }
 
-/// As [`scheduler`], with the policy `profile` and `parameters`, ThunderAgent parameter lines
-/// added to the policy YAML.
-fn scheduler_with(
+/// As [`scheduler`], with the policy `profile` and the full ThunderAgent parameter YAML.
+fn scheduler_with_policy(
     kv_blocks: u64,
     profile: PolicyProfile,
-    parameters: &str,
+    parameters_yaml: &str,
 ) -> (Arc<Scheduler>, CancellationToken) {
     let config = SimpleWorkerConfig {
         max_num_batched_tokens: Some(10_000),
@@ -86,10 +87,8 @@ fn scheduler_with(
             r#"
 request_classifier:
   type: thunderagent
-  parameters:
-    buffer_per_program: 100
-    resume_timeout_seconds: 600
-{parameters}worker_selection:
+  parameters:{parameters_yaml}
+worker_selection:
   aggregated: thunderagent
   instances:
     - name: thunderagent
@@ -172,6 +171,23 @@ impl Harness {
         let lifecycle = self.lifecycles.get_mut(request_id).unwrap();
         lifecycle.sent(worker());
         lifecycle.complete();
+    }
+
+    /// As [`Self::finish`], after live output tokens grew the request's observed context.
+    fn finish_with_context(&mut self, request_id: &str, context_tokens: usize) {
+        let lifecycle = self.lifecycles.get_mut(request_id).unwrap();
+        lifecycle.sent(worker());
+        lifecycle.observe_context_tokens(context_tokens);
+        lifecycle.complete();
+    }
+
+    /// Lets the classifier's event-delivery task drain pending lifecycle events before the
+    /// next submission.
+    async fn settle_events(&self) {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        self.scheduler.admission_barrier().await.unwrap();
     }
 
     /// Polls `admission` across actor turns until it resolves, or fails after `rounds`.
@@ -301,10 +317,15 @@ fn priority_profile() -> PolicyProfile {
 async fn class_aware_gate_lets_a_priority_turn_take_an_idle_standard_seat() {
     for class_aware in [false, true] {
         // 8 blocks of 64 tokens: one 300-token program and its buffer leave 112 free.
-        let (scheduler, cancel) = scheduler_with(
+        let (scheduler, cancel) = scheduler_with_policy(
             8,
             priority_profile(),
-            &format!("    class_aware: {class_aware}\n"),
+            &format!(
+                r#"
+    buffer_per_program: 100
+    resume_timeout_seconds: 600
+    class_aware: {class_aware}"#
+            ),
         );
         let mut harness = Harness {
             scheduler,
@@ -337,4 +358,49 @@ async fn class_aware_gate_lets_a_priority_turn_take_an_idle_standard_seat() {
         }
         cancel.cancel();
     }
+}
+
+#[tokio::test]
+async fn output_token_growth_pauses_smaller_program_until_final_turn() {
+    // 32 blocks * 64 = 2048 tokens -> pause threshold 1228 (0.6), pause target & resume
+    // ceiling 1024 (0.5), buffer 0.
+    let (scheduler, cancel) = scheduler_with_policy(
+        32,
+        PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+        r#"
+    pause_threshold: 0.6
+    pause_target: 0.5
+    resume_hysteresis: 0.1
+    buffer_per_program: 0
+    resume_timeout_seconds: 600"#,
+    );
+    let mut harness = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+
+    let mut a1 = harness.submit(turn("a1", "a", 598, false)).await;
+    assert_eq!(harness.admitted(&mut a1, 1).await, worker());
+    harness.finish_with_context("a1", 600);
+    harness.settle_events().await;
+
+    // Combined context 1500 > 1228 must pause the smaller program A rather than losing A's 600.
+    let mut b1 = harness.submit(turn("b1", "b", 100, false)).await;
+    assert_eq!(harness.admitted(&mut b1, 1).await, worker());
+    harness.finish_with_context("b1", 900);
+    harness.settle_events().await;
+
+    let mut a2 = harness.submit(turn("a2", "a", 600, false)).await;
+    assert!(harness.still_held(&mut a2).await);
+    assert_eq!(harness.scheduler.pending_count(), 1);
+
+    let mut b2 = harness.submit(turn("b2", "b", 1, true)).await;
+    assert_eq!(harness.admitted(&mut b2, 4).await, worker());
+    harness.finish("b2");
+
+    assert_eq!(harness.admitted(&mut a2, 64).await, worker());
+    assert_eq!(harness.scheduler.pending_count(), 0);
+
+    harness.finish("a2");
+    cancel.cancel();
 }
