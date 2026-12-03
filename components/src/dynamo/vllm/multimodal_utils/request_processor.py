@@ -142,9 +142,9 @@ def _media_io_kwargs(request: dict, modality: str) -> dict:
     if not isinstance(media_io_kwargs, dict):
         raise InvalidArgument("media_io_kwargs must be an object")
 
-    modality_kwargs = media_io_kwargs.get(modality)
-    if modality_kwargs is None:
+    if modality not in media_io_kwargs:
         return {}
+    modality_kwargs = media_io_kwargs[modality]
     if not isinstance(modality_kwargs, dict):
         raise InvalidArgument(f"media_io_kwargs['{modality}'] must be an object")
     return modality_kwargs

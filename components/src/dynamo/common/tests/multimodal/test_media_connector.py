@@ -283,9 +283,15 @@ def test_connector_sync_load_rejects_remote_urls_when_disabled(monkeypatch):
 
 
 @pytest.mark.vllm
+@pytest.mark.multimodal
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "background", [None, (255, 0, 0)], ids=["default", "red_background"]
+)
 @pytest.mark.parametrize("exif_orientation", [None, 6])
-async def test_connector_image_matches_vllm_connector(exif_orientation, monkeypatch):
+async def test_connector_image_matches_vllm_connector(
+    exif_orientation, background, monkeypatch
+):
     connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
     if connector_class is None:
         pytest.skip("vLLM is not installed")
@@ -300,35 +306,9 @@ async def test_connector_image_matches_vllm_connector(exif_orientation, monkeypa
     buf = BytesIO()
     image.save(buf, format="PNG", exif=exif)
     url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-
-    loaded = await connector_class().fetch_image_async(url)
-
-    vllm_connector_class = connector_class.__mro__[1]
-    expected = await vllm_connector_class().fetch_image_async(url)
-    assert (loaded.size, loaded.mode, loaded.tobytes()) == (
-        expected.size,
-        expected.mode,
-        expected.tobytes(),
-    )
-
-
-@pytest.mark.vllm
-@pytest.mark.multimodal
-@pytest.mark.asyncio
-async def test_connector_applies_rgba_background_color_like_vllm_connector(
-    monkeypatch,
-):
-    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
-    if connector_class is None:
-        pytest.skip("vLLM is not installed")
-
-    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
-    image = Image.new("RGBA", (4, 2))
-    image.putpixel((0, 0), (0, 0, 0, 255))
-    buf = BytesIO()
-    image.save(buf, format="PNG")
-    url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-    media_io_kwargs = {"image": {"rgba_background_color": [255, 0, 0]}}
+    media_io_kwargs = None
+    if background is not None:
+        media_io_kwargs = {"image": {"rgba_background_color": list(background)}}
 
     loaded = await connector_class(media_io_kwargs=media_io_kwargs).fetch_image_async(
         url

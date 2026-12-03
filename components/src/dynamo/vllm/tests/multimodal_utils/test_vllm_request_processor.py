@@ -16,6 +16,7 @@ from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.media.image import ImageMediaIO
 from vllm.multimodal.parse import (
     MultiModalDataItems,
+    MultiModalDataParser,
     VisionChunkProcessorItems,
     parse_mm_uuids,
 )
@@ -375,31 +376,21 @@ _TRANSPARENT_IMAGES = (
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build_options", [None, _red_background], ids=["default", "red_background"]
+)
 @pytest.mark.parametrize("build_image", _TRANSPARENT_IMAGES)
-async def test_worker_image_matches_vllm_loader(build_image):
+async def test_worker_image_matches_vllm_loader(build_image, build_options):
     content = build_image()
     processor = _processor(real_image_loader=True)
-
-    result = await processor.extract_multimodal_data(
-        _image_request(content), "request-1", None
-    )
-
-    assert _pixels(result["image"]) == _vllm_pixels(content)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("build_image", _TRANSPARENT_IMAGES)
-async def test_worker_applies_request_rgba_background_color(build_image):
-    content = build_image()
-    processor = _processor(real_image_loader=True)
-    request = {
-        **_image_request(content),
-        "media_io_kwargs": {"image": _red_background()},
-    }
+    request = _image_request(content)
+    if build_options is not None:
+        request["media_io_kwargs"] = {"image": build_options()}
 
     result = await processor.extract_multimodal_data(request, "request-1", None)
 
-    assert _pixels(result["image"]) == _vllm_pixels(content, _red_background())
+    options = None if build_options is None else build_options()
+    assert _pixels(result["image"]) == _vllm_pixels(content, options)
 
 
 @pytest.mark.asyncio
@@ -407,6 +398,7 @@ async def test_worker_applies_request_rgba_background_color(build_image):
     "image_kwargs",
     [
         pytest.param("white", id="not_an_object"),
+        pytest.param(None, id="null"),
         pytest.param({"rgba_background_color": [256, 0, 0]}, id="out_of_range"),
         pytest.param({"rgba_background_color": [255, 0]}, id="two_values"),
         pytest.param({"image_mode": "L"}, id="grey_mode"),
@@ -427,9 +419,6 @@ async def test_worker_rejects_malformed_image_media_io_kwargs(image_kwargs):
 
 def test_worker_prompt_keys_vllm_cache_on_background():
     """With frontend hashes, vLLM's cache key must still change with the background."""
-    from vllm.multimodal.parse import MultiModalDataParser
-    from vllm.multimodal.processing.inputs import ProcessorInputs
-
     processor = _processor()
 
     def vllm_hash(media_io_kwargs: dict | None) -> list[str]:
@@ -631,6 +620,18 @@ async def test_worker_video_media_io_kwargs_control_nvdec_decode(
     )
 
     assert requested == {"num_frames": expected_num_frames, "fps": expected_fps}
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_null_video_media_io_kwargs():
+    processor = _processor()
+    request = {
+        "multi_modal_data": {"video_url": [{"Url": "https://example.com/video.mp4"}]},
+        "media_io_kwargs": {"video": None},
+    }
+
+    with pytest.raises(mod.InvalidArgument, match="media_io_kwargs"):
+        await processor.extract_multimodal_data(request, "request-1", None)
 
 
 @pytest.mark.asyncio
