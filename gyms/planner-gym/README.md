@@ -440,7 +440,7 @@ On Linux, install Dynamo's replay runtime and this package:
 ```bash
 bash scripts/setup_simulation_env.sh
 source .venv/bin/activate
-python -m pip install -e '.[sim,jev,analysis,test]' numpy
+python -m pip install -e '.[sim,jev,analysis,test]'
 ```
 
 The runtime is Dynamo's own build with the simulator release it pins; the Gym

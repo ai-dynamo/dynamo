@@ -27,17 +27,12 @@ SOURCES = {
     **{f"{i}_{name}.jsonl": LENGTH_DIR / f"ragpulse-{i}.jsonl" for i, name in
        [(2, "passages"), (3, "history"), (4, "user_input"), (5, "web_search")]},
 }
-# Prefer the preserved upstream bytes bundled next to this script. The second
-# candidate also makes the scratch copy reproducible after /tmp is cleared.
+# Prefer the preserved upstream bytes bundled next to this script.
 # --raw-dir remains an explicit override, and the legacy downloaded paths are
 # retained as the last fallback for existing callers.
-for _candidate in (
-    Path(__file__).resolve().parent / "source",
-    Path("/home/hongkuanz/Projects/nvopt-ragpulse-baselines-20260928/traffic/source"),
-):
-    if all((_candidate / name).is_file() for name in SOURCES):
-        SOURCES = {name: _candidate / name for name in SOURCES}
-        break
+_candidate = Path(__file__).resolve().parent / "source"
+if all((_candidate / name).is_file() for name in SOURCES):
+    SOURCES = {name: _candidate / name for name in SOURCES}
 
 
 def records(path):
