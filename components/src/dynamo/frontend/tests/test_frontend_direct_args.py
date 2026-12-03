@@ -37,6 +37,14 @@ def test_direct_mode_uses_in_process_discovery() -> None:
     assert config.discovery_backend == "mem"
 
 
+@pytest.mark.parametrize("backend", ["sglang", "vllm"])
+def test_direct_mode_accepts_supported_backends(backend: str) -> None:
+    config = parse_frontend_config(
+        ["--direct", "--direct-backend", backend, "--engine-url", "http://a:30001"]
+    )
+    assert config.direct_backend == backend
+
+
 def test_engine_urls_on_the_command_line_replace_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

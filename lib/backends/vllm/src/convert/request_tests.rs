@@ -412,8 +412,11 @@ fn vllm_extensions_preserve_native_fields() {
     assert_eq!(sampling.seed, Some(123));
     let decoding = sent.decoding.as_ref().unwrap();
     assert!(matches!(
-        decoding.structured_output,
-        Some(pb::decoding_parameters::StructuredOutput::Json(_))
+        decoding
+            .structured_output
+            .as_ref()
+            .and_then(|output| output.kind.as_ref()),
+        Some(pb::structured_output::Kind::Json(_))
     ));
     let kv = sent.kv.as_ref().unwrap();
     assert!(kv.bypass_prefix_cache);
@@ -592,7 +595,7 @@ fn sampling_passthrough_reaches_decoding_parameters() {
 
 #[test]
 fn guide_variants_preserve_type_and_payload() {
-    use pb::decoding_parameters::StructuredOutput;
+    use pb::structured_output::Kind;
     for (guide, expected) in [
         (
             GuidedDecodingOptions {
@@ -601,7 +604,7 @@ fn guide_variants_preserve_type_and_payload() {
                 ),
                 ..Default::default()
             },
-            StructuredOutput::Json(
+            Kind::Json(
                 r#"{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}"#
                     .into(),
             ),
@@ -611,21 +614,21 @@ fn guide_variants_preserve_type_and_payload() {
                 regex: Some("[a-z]+".into()),
                 ..Default::default()
             },
-            StructuredOutput::Regex("[a-z]+".into()),
+            Kind::Regex("[a-z]+".into()),
         ),
         (
             GuidedDecodingOptions {
                 grammar: Some("root ::= 'yes'".into()),
                 ..Default::default()
             },
-            StructuredOutput::Grammar("root ::= 'yes'".into()),
+            Kind::Grammar("root ::= 'yes'".into()),
         ),
         (
             GuidedDecodingOptions {
                 choice: Some(vec!["yes".into(), "no".into()]),
                 ..Default::default()
             },
-            StructuredOutput::Choice(pb::decoding_parameters::StringChoices {
+            Kind::Choice(pb::structured_output::StringChoices {
                 choices: vec!["yes".into(), "no".into()],
             }),
         ),
@@ -634,21 +637,26 @@ fn guide_variants_preserve_type_and_payload() {
                 structural_tag: Some(json!("<answer>")),
                 ..Default::default()
             },
-            StructuredOutput::StructuralTag("<answer>".into()),
+            Kind::StructuralTag("<answer>".into()),
         ),
         (
             GuidedDecodingOptions {
                 structural_tag: Some(json!({"tag": "answer"})),
                 ..Default::default()
             },
-            StructuredOutput::StructuralTag(r#"{"tag":"answer"}"#.into()),
+            Kind::StructuralTag(r#"{"tag":"answer"}"#.into()),
         ),
     ] {
         let mut request = minimal_request();
         request.sampling_options.guided_decoding = Some(guide);
         let wire = build_generate_request(request, "guide".into(), DisaggregationMode::Aggregated)
             .unwrap();
-        assert_eq!(wire.decoding.unwrap().structured_output, Some(expected));
+        assert_eq!(
+            wire.decoding.unwrap().structured_output,
+            Some(pb::StructuredOutput {
+                kind: Some(expected)
+            })
+        );
     }
 }
 

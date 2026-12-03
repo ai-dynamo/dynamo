@@ -889,10 +889,11 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 </ParamField>
 
 <ParamField path="--direct-backend" type="string" default="sglang">
-  Engine family behind `--engine-url`. The only value is `sglang`: SGLang's Rust server
-  (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
-  `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
-  serve an engine that reports it.
+  Engine family behind `--engine-url`. Supported values are `sglang` and `vllm`.
+
+  For `sglang`, start SGLang's Rust server (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) with
+  `--grpc-port` and `--incremental-streaming-output`. SGLang defaults to cumulative output, and the
+  frontend does not serve an engine that reports it.
 
   ```bash
   SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
@@ -900,14 +901,25 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
   ```
 
+  For `vllm`, use a Rust frontend that reports `vllm-proto` 0.8.0 or later. The frontend derives
+  the engine role from vLLM's KV-transfer configuration. Direct mode supports `kv_producer` and
+  `kv_consumer` on separate engines, but rejects `kv_both`.
+
+  ```bash
+  VLLM_USE_RUST_FRONTEND=1 vllm serve Qwen/Qwen3-0.6B --grpc-port 50051
+  python -m dynamo.frontend --direct --direct-backend vllm \
+    --engine-url grpc://127.0.0.1:50051
+  ```
+
   Environment variable: `DYN_DIRECT_BACKEND`
 </ParamField>
 
 <ParamField path="--engine-url" type="string" default="[]">
   gRPC endpoint of one engine, as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
-  option to list several engines. List one URL per SGLang node: each of a data-parallel node's
-  gRPC listeners reports the whole node, so listing two of them serves the node twice. Each engine reports its own role (aggregated, prefill, or decode), model, and
-  parsers, so aggregated and disaggregated deployments are listed the same way. Requires `--direct`.
+  option to list several engines. List one URL per engine. For SGLang, each of a data-parallel
+  node's gRPC listeners reports the whole node, so listing two of them serves the node twice. Each
+  engine reports its own role (aggregated, prefill, or decode), model, and parsers, so aggregated
+  and disaggregated deployments are listed the same way. Requires `--direct`.
 
   Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
   command line replaces them.

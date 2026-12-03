@@ -2999,6 +2999,7 @@ dependencies = [
  "dynamo-sidecar-common",
  "dynamo-state-sync",
  "dynamo-trtllm-sidecar",
+ "dynamo-vllm",
  "dynamo-vllm-sidecar",
  "dynamo-worker-selection",
  "dynamo-worker-selection-policy-catalog",
@@ -10442,9 +10443,7 @@ dependencies = [
 
 [[package]]
 name = "vllm-proto"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "556c39cab83e7b52b85503df323ea8bcc8a65a217be9bd4219d8d831ae20d31b"
+version = "0.8.0"
 dependencies = [
  "prost 0.14.4",
  "prost-types 0.14.4",

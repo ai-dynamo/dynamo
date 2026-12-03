@@ -266,6 +266,7 @@ pub(crate) fn build_generate_request(
             repetition_penalty: sampling.repetition_penalty.unwrap_or(0.0),
             logit_bias: sampling.logit_bias.unwrap_or_default(),
             allowed_token_ids,
+            legacy_structured_output: None,
             structured_output: structured_output(sampling.guided_decoding)?,
             bad_words_token_ids,
         }),
@@ -304,6 +305,8 @@ pub(crate) fn build_generate_request(
         watermarking: None,
         engine_reasoning_gate,
         kv_hints,
+        media_io_kwargs: None,
+        stream_interval: None,
     })
 }
 
@@ -1137,7 +1140,7 @@ fn stop_token_ids(
 
 fn structured_output(
     guided: Option<GuidedDecodingOptions>,
-) -> Result<Option<pb::decoding_parameters::StructuredOutput>, DynamoError> {
+) -> Result<Option<pb::StructuredOutput>, DynamoError> {
     let Some(guided) = guided else {
         return Ok(None);
     };
@@ -1147,24 +1150,24 @@ fn structured_output(
         ));
     }
 
-    use pb::decoding_parameters::StructuredOutput;
+    use pb::structured_output::Kind;
     let mut values = Vec::new();
     if let Some(json) = guided.json {
-        values.push(StructuredOutput::Json(json.to_string()));
+        values.push(Kind::Json(json.to_string()));
     }
     if let Some(regex) = guided.regex {
-        values.push(StructuredOutput::Regex(regex));
+        values.push(Kind::Regex(regex));
     }
     if let Some(choice) = guided.choice {
-        values.push(StructuredOutput::Choice(
-            pb::decoding_parameters::StringChoices { choices: choice },
-        ));
+        values.push(Kind::Choice(pb::structured_output::StringChoices {
+            choices: choice,
+        }));
     }
     if let Some(grammar) = guided.grammar {
-        values.push(StructuredOutput::Grammar(grammar));
+        values.push(Kind::Grammar(grammar));
     }
     if let Some(tag) = guided.structural_tag {
-        values.push(StructuredOutput::StructuralTag(match tag {
+        values.push(Kind::StructuralTag(match tag {
             serde_json::Value::String(tag) => tag,
             tag => tag.to_string(),
         }));
@@ -1174,7 +1177,9 @@ fn structured_output(
             "only one structured output constraint may be set",
         ));
     }
-    Ok(values.pop())
+    Ok(values
+        .pop()
+        .map(|kind| pb::StructuredOutput { kind: Some(kind) }))
 }
 
 fn build_kv_parameters(

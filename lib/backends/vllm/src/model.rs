@@ -20,6 +20,7 @@ const SUPPORTED_API_VERSION: &str = "vllm";
 /// generation controls: the reasoning gate, thinking budgets, forbidden token
 /// sequences, and explicit sampling zeros.
 const PROTO_0_6: (u64, u64, u64) = (0, 6, 0);
+const PROTO_0_8: (u64, u64, u64) = (0, 8, 0);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ModelIdentity {
@@ -113,6 +114,13 @@ impl DiscoveredModel {
                 self.server.rl_capabilities, observed.server.rl_capabilities
             )));
         }
+        if self.server.kv_transfer_role != observed.server.kv_transfer_role {
+            return Err(client::protocol_error(format!(
+                "KV-transfer role changed between bootstrap and startup: expected {:?}, observed {:?}",
+                pb::KvTransferRole::try_from(self.server.kv_transfer_role),
+                pb::KvTransferRole::try_from(observed.server.kv_transfer_role)
+            )));
+        }
         if self.reports_proto_0_6() != observed.reports_proto_0_6() {
             return Err(client::protocol_error(format!(
                 "vllm-proto 0.6 support changed between bootstrap and startup: `{}` became `{}`",
@@ -134,6 +142,32 @@ impl DiscoveredModel {
     /// Whether vLLM confirms it reads the vllm-proto 0.5 generation controls.
     pub(crate) fn reports_proto_0_6(&self) -> bool {
         parse_proto_version(&self.server.proto_version).is_some_and(|version| version >= PROTO_0_6)
+    }
+
+    pub(crate) fn disaggregation_mode(
+        &self,
+    ) -> Result<dynamo_backend_common::DisaggregationMode, DynamoError> {
+        use dynamo_backend_common::DisaggregationMode;
+
+        if !parse_proto_version(&self.server.proto_version)
+            .is_some_and(|version| version >= PROTO_0_8)
+        {
+            return Err(client::protocol_error(format!(
+                "vLLM direct mode requires vllm-proto 0.8.0 or later to discover the engine's KV-transfer role; the server reports `{}`",
+                self.proto_version()
+            )));
+        }
+        match pb::KvTransferRole::try_from(self.server.kv_transfer_role) {
+            Ok(pb::KvTransferRole::None) => Ok(DisaggregationMode::Aggregated),
+            Ok(pb::KvTransferRole::Producer) => Ok(DisaggregationMode::Prefill),
+            Ok(pb::KvTransferRole::Consumer) => Ok(DisaggregationMode::Decode),
+            Ok(pb::KvTransferRole::Both) => Err(client::invalid_argument(
+                "vLLM direct mode does not support `kv_both`; configure separate `kv_producer` prefill and `kv_consumer` decode instances",
+            )),
+            Err(role) => Err(client::protocol_error(format!(
+                "vLLM reports unknown KV-transfer role {role}"
+            ))),
+        }
     }
 
     /// Whether vLLM reports version 0.33 or later, including its pre-releases and

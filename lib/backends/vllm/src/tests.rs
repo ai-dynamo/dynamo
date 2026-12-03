@@ -910,6 +910,70 @@ async fn encode_startup_rejects_non_multimodal_engine() {
 }
 
 #[tokio::test]
+async fn direct_mode_uses_reported_kv_transfer_role() {
+    let service = FakeVllm::default();
+    let server = FakeServer::start(service.clone()).await;
+    for (role, expected_mode, expected_component) in [
+        (
+            pb::KvTransferRole::None,
+            DisaggregationMode::Aggregated,
+            "backend",
+        ),
+        (
+            pb::KvTransferRole::Producer,
+            DisaggregationMode::Prefill,
+            "prefill",
+        ),
+        (
+            pb::KvTransferRole::Consumer,
+            DisaggregationMode::Decode,
+            "backend",
+        ),
+    ] {
+        let mut info = server_info();
+        info.kv_transfer_role = role.into();
+        *service.server_info_override.lock().await = Some(info);
+        let mut options = options(&server.endpoint);
+        options.discover_disaggregation_mode = true;
+
+        let (_, worker) = VllmEngine::connect(options).await.expect("connect");
+        assert_eq!(worker.disaggregation_mode, expected_mode);
+        assert_eq!(worker.component, expected_component);
+    }
+}
+
+#[tokio::test]
+async fn direct_mode_rejects_unreported_and_both_roles() {
+    for (proto_version, role, expected) in [
+        (
+            "0.7.0",
+            pb::KvTransferRole::None,
+            "requires vllm-proto 0.8.0 or later",
+        ),
+        (
+            pb::VERSION,
+            pb::KvTransferRole::Both,
+            "does not support `kv_both`",
+        ),
+    ] {
+        let service = FakeVllm::default();
+        let mut info = server_info();
+        info.proto_version = proto_version.to_string();
+        info.kv_transfer_role = role.into();
+        *service.server_info_override.lock().await = Some(info);
+        let server = FakeServer::start(service).await;
+        let mut options = options(&server.endpoint);
+        options.discover_disaggregation_mode = true;
+
+        let error = VllmEngine::connect(options)
+            .await
+            .err()
+            .expect("unsupported role must fail");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn aggregated_generation_converts_request_stream_and_usage() {
     let server = FakeServer::start(FakeVllm::default()).await;
     let (engine, worker) = engine_from_options(&server.endpoint).await;

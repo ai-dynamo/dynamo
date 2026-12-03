@@ -72,8 +72,11 @@ pub struct VllmEngineOptions {
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
-    /// The caller's worker settings, including its disaggregation role, which
-    /// vLLM does not report. [`VllmEngine::connect`] replaces `model_name`
+    /// Discover the disaggregation role from vLLM instead of using `worker`.
+    /// Direct mode enables this because it has no sidecar configuration.
+    pub discover_disaggregation_mode: bool,
+    /// The caller's worker settings, including its sidecar disaggregation role.
+    /// [`VllmEngine::connect`] replaces `model_name`
     /// and `served_model_name` with what vLLM reports, sets `model_input` to
     /// `Tokens`, and replaces a disaggregated role's `component` with that
     /// role's and `rl_metadata` with vLLM's (unset unless `enable_rl`). An
@@ -92,6 +95,7 @@ impl VllmEngineOptions {
             http_endpoint: None,
             rl_world_size: None,
             structural_tag: None,
+            discover_disaggregation_mode: false,
             worker: WorkerConfig::default(),
         }
     }
@@ -170,6 +174,7 @@ impl VllmEngine {
             http_endpoint: _,
             rl_world_size,
             structural_tag,
+            discover_disaggregation_mode,
             worker,
         } = options;
         let dynamo_reasoning_parser = worker.reasoning_parser.is_some();
@@ -210,8 +215,11 @@ impl VllmEngine {
             _ => {}
         }
         let rl_world_size = rl_world_size.map(|world_size| world_size.get());
-        // vLLM does not report its role, so the caller's is used.
-        let mode = worker.disaggregation_mode;
+        let mode = if discover_disaggregation_mode {
+            model.disaggregation_mode()?
+        } else {
+            worker.disaggregation_mode
+        };
         if mode.is_encode() && !model.supports_multimodal {
             return Err(client::invalid_argument(format!(
                 "encode mode requires a multimodal engine; `{}` does not advertise multimodal support",
@@ -230,6 +238,7 @@ impl VllmEngine {
             resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
         let config = WorkerConfig {
             component: mode.registration_component(&worker.component).to_string(),
+            disaggregation_mode: mode,
             model_name: model.source.clone(),
             served_model_name: Some(model.served_name.clone()),
             model_input: ModelInput::Tokens,
@@ -1093,6 +1102,7 @@ impl LLMEngine for VllmEngine {
                 grpc.sleep(crate::proto::SleepRequest {
                     level,
                     mode: mode as i32,
+                    reset_connector: None,
                 })
                 .await
                 .map_err(|status| client::status_to_dynamo("Sleep", status))?;
