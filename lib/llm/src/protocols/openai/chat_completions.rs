@@ -503,43 +503,46 @@ pub(crate) fn scrub_synthetic_chunk_metadata(
 /// keeps metrics and annotations; the last keeps usage and nvext beside the finish reason.
 pub(crate) fn split_stream_choices(
     mut response: Annotated<NvCreateChatCompletionStreamResponse>,
-) -> Vec<Annotated<NvCreateChatCompletionStreamResponse>> {
+) -> impl Iterator<Item = Annotated<NvCreateChatCompletionStreamResponse>> {
     let splittable = response.error.is_none()
         && response.event.is_none()
         && response
             .data
             .as_ref()
             .is_some_and(|data| data.inner.choices.len() > 1);
-    if !splittable {
-        return vec![response];
-    }
-    let data = response.data.as_mut().expect("checked above");
-    let choices = std::mem::take(&mut data.inner.choices);
-    let usage = data.inner.usage.take();
-    let nvext = data.nvext.take();
-    let mut tail = response.clone();
-    scrub_synthetic_chunk_metadata(&mut tail);
-
-    let mut parts: Vec<_> = choices
-        .into_iter()
-        .enumerate()
-        .map(|(position, choice)| {
-            let mut part = if position == 0 {
-                response.clone()
-            } else {
-                tail.clone()
-            };
-            part.data.as_mut().expect("data is kept").inner.choices = vec![choice];
+    let (mut choices, mut usage, mut nvext) = if splittable {
+        let data = response.data.as_mut().expect("checked above");
+        (
+            std::mem::take(&mut data.inner.choices).into_iter(),
+            data.inner.usage.take(),
+            data.nvext.take(),
+        )
+    } else {
+        (Vec::new().into_iter(), None, None)
+    };
+    let mut response = Some(response);
+    std::iter::from_fn(move || {
+        if !splittable {
+            return response.take();
+        }
+        let choice = choices.next()?;
+        let last = choices.len() == 0;
+        let mut part = if last {
+            response.take().expect("final envelope is kept")
+        } else {
+            let part = response.as_ref().expect("envelope is kept").clone();
+            // Only the first part carries the original accounting and annotations.
+            scrub_synthetic_chunk_metadata(response.as_mut().expect("envelope is kept"));
             part
-        })
-        .collect();
-    let last = parts
-        .last_mut()
-        .and_then(|part| part.data.as_mut())
-        .expect("at least two parts");
-    last.inner.usage = usage;
-    last.nvext = nvext;
-    parts
+        };
+        let data = part.data.as_mut().expect("data is kept");
+        data.inner.choices = vec![choice];
+        if last {
+            data.inner.usage = usage.take();
+            data.nvext = nvext.take();
+        }
+        Some(part)
+    })
 }
 
 /// Synthetic terminal choices must not repeat accounting from the template's usage chunk.
@@ -947,6 +950,44 @@ mod tests {
     };
     use dynamo_protocols::types::{ChatCompletionTool, ChatCompletionToolType, FunctionObject};
     use serde_json::json;
+
+    #[test]
+    fn split_stream_choices_passthrough_preserves_envelope() {
+        for (count, event, error) in [
+            (0, None, false),
+            (1, None, false),
+            (2, Some("trace"), false),
+            (2, None, true),
+        ] {
+            let mut response = Annotated::from_data(
+                serde_json::from_value::<NvCreateChatCompletionStreamResponse>(json!({
+                    "id":"chatcmpl-test", "object":"chat.completion.chunk",
+                    "created":1, "model":"test-model",
+                    "choices":(0..count).map(|index| json!({
+                        "index":index, "delta":{"content":"text"}
+                    })).collect::<Vec<_>>(),
+                    "usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3},
+                    "nvext":{"marker":true}
+                }))
+                .unwrap(),
+            );
+            response.comment = Some(vec!["once".into()]);
+            response.event = event.map(str::to_owned);
+            response.error = error.then(|| dynamo_runtime::error::DynamoError::msg("test"));
+            response.data.as_mut().unwrap().llm_metrics = Some(Default::default());
+            let expected = response.clone();
+            let mut parts = split_stream_choices(response);
+            let part = parts.next().expect("passthrough frame");
+            assert_eq!(part.data, expected.data);
+            assert_eq!(part.comment, expected.comment);
+            assert_eq!(part.event, expected.event);
+            assert_eq!(
+                part.error.as_ref().map(ToString::to_string),
+                expected.error.as_ref().map(ToString::to_string)
+            );
+            assert!(parts.next().is_none());
+        }
+    }
 
     #[test]
     fn test_validate_custom_tools_respects_supported_locations() {

@@ -602,9 +602,11 @@ mod tests {
                 .unwrap(),
             );
             with_usage.nvext = Some(serde_json::json!({"marker": true}));
+            with_usage.llm_metrics = Some(Default::default());
             let parts = super::super::split_stream_choices(
                 dynamo_runtime::protocols::annotated::Annotated::from_data(with_usage),
-            );
+            )
+            .collect::<Vec<_>>();
             assert_eq!(parts.len(), 4);
             let split: Vec<_> = parts
                 .iter()
@@ -616,6 +618,8 @@ mod tests {
             }
             assert!(split[..3].iter().all(|data| data.inner.usage.is_none()));
             assert!(split[..3].iter().all(|data| data.nvext.is_none()));
+            assert!(split[0].llm_metrics.is_some());
+            assert!(split[1..].iter().all(|data| data.llm_metrics.is_none()));
             assert!(
                 split[1..]
                     .iter()
