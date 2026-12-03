@@ -108,7 +108,7 @@ def _make_planner(prometheus_enabled: bool = True) -> NativePlannerBase:
 @pytest.mark.parametrize(
     ("options", "prefill_label", "decode_label"),
     [
-        pytest.param({"worker_ids_are_discovery_ids": True}, "7b", "10", id="runtime"),
+        pytest.param({"has_discovery_worker_ids": True}, "7b", "10", id="runtime"),
         pytest.param({}, "123", "16", id="custom"),
     ],
 )

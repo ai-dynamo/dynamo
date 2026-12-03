@@ -28,7 +28,6 @@ use dynamo_metrics::format_instance_id_label;
 use dynamo_runtime::component::Component;
 use dynamo_runtime::metrics::MetricsHierarchy;
 use dynamo_runtime::metrics::prometheus_names::{frontend_service, labels, name_prefix, router};
-use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_slot_tracker::host::LocalWorkerLoad;
 use prometheus::{IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts};
 
@@ -412,16 +411,17 @@ impl WorkerLoadMetrics {
     pub fn remove(&self, worker_id: u64, dp_rank: u32, worker_type: &str) {
         let worker_id = format_instance_id_label(worker_id);
         let dp_rank = dp_rank.to_string();
-        let labels = [worker_id.as_str(), dp_rank.as_str(), worker_type];
-        let _ = self.active_decode_blocks.remove_label_values(&labels);
-        let _ = self.active_prefill_tokens.remove_label_values(&labels);
+        self.remove_by_labels(&[&worker_id, &dp_rank, worker_type]);
+    }
+
+    pub(crate) fn remove_by_labels(&self, labels: &[&str; 3]) {
+        let _ = self.active_decode_blocks.remove_label_values(labels);
+        let _ = self.active_prefill_tokens.remove_label_values(labels);
+        let [worker_id, dp_rank, worker_type] = *labels;
         for phase in [REQUEST_PHASE_PREFILL, REQUEST_PHASE_DECODE] {
-            let _ = self.active_requests.remove_label_values(&[
-                worker_id.as_str(),
-                dp_rank.as_str(),
-                worker_type,
-                phase,
-            ]);
+            let _ =
+                self.active_requests
+                    .remove_label_values(&[worker_id, dp_rank, worker_type, phase]);
         }
     }
 }
@@ -443,9 +443,9 @@ impl RemoteIndexerMetrics {
     pub fn from_component(component: &Component) -> Arc<Self> {
         REMOTE_INDEXER_METRICS
             .get_or_init(|| {
-                let instance_id = component.drt().discovery().instance_id();
-                let router_id = format_instance_id_label(instance_id);
-                let extra_labels: &[(&str, &str)] = &[(labels::ROUTER_ID, &router_id)];
+                let router_id = component.connection_id().map(format_instance_id_label);
+                let router_label = router_id.as_deref().map(|id| (labels::ROUTER_ID, id));
+                let extra_labels = router_label.as_slice();
 
                 let metrics = component.metrics();
                 let query_failures_total = metrics

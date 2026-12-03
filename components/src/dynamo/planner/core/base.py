@@ -935,7 +935,7 @@ class NativePlannerBase:
 
     def _emit_per_engine_fpm(self, observations: FpmObservations) -> None:
         def labels_for(worker_id: str, dp_rank: int) -> dict[str, str]:
-            if observations.worker_ids_are_discovery_ids:
+            if observations.has_discovery_worker_ids:
                 worker_id = format(int(worker_id), "x")
             return {"worker_id": worker_id, "dp_rank": str(dp_rank)}
 

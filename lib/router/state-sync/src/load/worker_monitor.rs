@@ -34,9 +34,9 @@ use crate::runtime_configs::runtime_config_watch;
 fn cleanup_worker_metrics(worker_id: u64, dp_ranks: &[u32], worker_type: &str) {
     let worker_id_str = format_instance_id_label(worker_id);
     for dp_rank in dp_ranks {
-        WORKER_LOAD_METRICS.remove(worker_id, *dp_rank, worker_type);
         let dp_rank_str = dp_rank.to_string();
         let labels = &[worker_id_str.as_str(), dp_rank_str.as_str(), worker_type];
+        WORKER_LOAD_METRICS.remove_by_labels(labels);
         let _ = WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE.remove_label_values(labels);
         let _ = WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE.remove_label_values(labels);
         let _ = WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.remove_label_values(labels);
