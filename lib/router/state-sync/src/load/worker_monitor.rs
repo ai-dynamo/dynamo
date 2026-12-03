@@ -1930,18 +1930,24 @@ mod tests {
         )
         .await
         .unwrap();
-        // Let the monitor task record both workers before either changes.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         client.set_overloaded_instances(&[UNREADY, INHIBITED]);
 
-        client.override_discovered_instances_with_unready(vec![UNREADY, INHIBITED], vec![UNREADY]);
         // The monitor compares each instance snapshot with the last one it saw, so once it
-        // has dropped the inhibited worker it has also seen the worker turn unready.
-        client.report_instance_down(INHIBITED);
+        // has dropped the inhibited worker it has also seen the worker turn unready. It drops
+        // a worker only after a snapshot that had it, and its first snapshot is the one it
+        // finds when its task first runs. Each round therefore shows it both workers again
+        // before it inhibits one, whenever that first snapshot was taken.
         let expected = Some(Arc::new(HashSet::from([UNREADY])));
+        let step = std::time::Duration::from_millis(10);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while client.overloaded_instance_ids() != expected {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                client.override_discovered_instances_with_unready(
+                    vec![UNREADY, INHIBITED],
+                    vec![UNREADY],
+                );
+                tokio::time::sleep(step).await;
+                client.report_instance_down(INHIBITED);
+                tokio::time::sleep(step).await;
             }
         })
         .await

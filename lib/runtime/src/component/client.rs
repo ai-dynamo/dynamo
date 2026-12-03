@@ -1030,12 +1030,14 @@ impl Client {
         loop {
             // Discovery and routing publish on separate tasks. Returning only
             // after their views overlap prevents a subsequent route seeing no workers.
+            // Discovery can already report an instance as unready while the routable IDs
+            // still list it, so the record has to be ready as well.
             let instances: Vec<Instance> = {
                 let available = available.borrow_and_update();
                 discovered
                     .borrow_and_update()
                     .iter()
-                    .filter(|instance| available.contains(&instance.id()))
+                    .filter(|instance| instance.ready && available.contains(&instance.id()))
                     .cloned()
                     .collect()
             };
@@ -1575,8 +1577,19 @@ mod tests {
         client
             .routing_instances
             .reconcile_discovered(vec![1], vec![]);
-        assert_eq!(ready.await.unwrap(), vec![instance]);
+        assert_eq!(ready.await.unwrap(), vec![instance.clone()]);
         assert_eq!(client.instance_ids_avail(), vec![1]);
+
+        // Discovery reports the instance as unready; the routing monitor still lists it.
+        let mut unready = instance.clone();
+        unready.ready = false;
+        source_tx.send(vec![unready]).unwrap();
+        assert_eq!(client.instance_ids_avail(), vec![1]);
+        let ready = client.wait_for_routable_instances();
+        tokio::pin!(ready);
+        assert!(futures::poll!(ready.as_mut()).is_pending());
+        source_tx.send(vec![instance.clone()]).unwrap();
+        assert_eq!(ready.await.unwrap(), vec![instance]);
 
         client
             .routing_instances

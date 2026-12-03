@@ -2263,6 +2263,15 @@ mod tests {
         .expect("modality cohort lifecycle timed out");
     }
 
+    /// The next build start. The host keeps the sender, so without a deadline a build that
+    /// never starts blocks the test instead of failing it.
+    async fn next_start(starts: &mut mpsc::UnboundedReceiver<GroupSpec>) -> GroupSpec {
+        tokio::time::timeout(Duration::from_secs(5), starts.recv())
+            .await
+            .expect("no build started within five seconds")
+            .expect("the host dropped its start sender")
+    }
+
     /// A group that still waits for its initial workers takes no build slot, so it cannot
     /// keep a group that is ready from building.
     #[tokio::test]
@@ -2287,7 +2296,7 @@ mod tests {
         controller.apply_added(in_group(SLOTS, 2));
         controller.start_queued_builds();
 
-        assert_eq!(starts.recv().await.unwrap().key, ready.group_key);
+        assert_eq!(next_start(&mut starts).await.key, ready.group_key);
         assert_eq!(controller.active_builds, 1);
         assert!(starts.try_recv().is_err());
 
@@ -2295,7 +2304,7 @@ mod tests {
         let late = in_group(0, 2);
         controller.apply_added(late.clone());
         controller.start_queued_builds();
-        assert_eq!(starts.recv().await.unwrap().key, late.group_key);
+        assert_eq!(next_start(&mut starts).await.key, late.group_key);
         assert_eq!(controller.active_builds, 2);
     }
 
@@ -2321,7 +2330,7 @@ mod tests {
         }
         controller.start_queued_builds();
         for _ in 0..SLOTS {
-            starts.recv().await.unwrap();
+            next_start(&mut starts).await;
         }
         assert_eq!(controller.active_builds, SLOTS as usize);
 
@@ -2345,7 +2354,7 @@ mod tests {
 
         // The ninth group builds, and the undersized groups stay queued without a slot.
         controller.start_queued_builds();
-        assert_eq!(starts.recv().await.unwrap().key, ready.group_key);
+        assert_eq!(next_start(&mut starts).await.key, ready.group_key);
         assert_eq!(controller.active_builds, 1);
         assert!(starts.try_recv().is_err());
 
@@ -2353,7 +2362,7 @@ mod tests {
         let back = in_group(0, 2);
         controller.apply_added(back.clone());
         controller.start_queued_builds();
-        assert_eq!(starts.recv().await.unwrap().key, back.group_key);
+        assert_eq!(next_start(&mut starts).await.key, back.group_key);
         assert_eq!(controller.active_builds, 2);
     }
 
