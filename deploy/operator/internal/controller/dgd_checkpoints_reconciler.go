@@ -170,7 +170,6 @@ func (r *dgdCheckpointsReconciler) Reconcile(
 				checkpoint.ExplicitPodSnapshotUse(),
 			)
 		}
-		// Surface an explicit reference mismatch with a recovery action in DGD status.
 		if hasCheckpointRef && errors.Is(err, checkpoint.ErrSnapshotCompatibilityMismatch) {
 			return dgdCheckpointsResult{}, failWorkloadProgram(reasonSnapshotIncompatible, fmt.Errorf(
 				"component %q cannot restore from checkpointRef %q: %w. Revert the component to a compatible configuration or set checkpointRef to a PodSnapshot captured with the new configuration",
