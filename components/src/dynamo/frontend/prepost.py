@@ -1457,7 +1457,7 @@ class StreamingPostProcessor:
         # Same policy as the Rust unified parser's `owns_structured_json`: any
         # `response_format` but `text`, answer state from the first token, and
         # native tool mode.
-        response_format = getattr(request_for_sampling, "response_format", None)
+        response_format = request_for_sampling.response_format
         self._structured_json: _StructuredJsonDocument | None = (
             _StructuredJsonDocument()
             if self._marker_strip_re is not None
@@ -1840,14 +1840,15 @@ class StreamingPostProcessor:
         # the producers as well only re-scans text that is about to be scanned.
         if isinstance(delta.get("content"), str):
             content = delta["content"]
-            owned = 0
-            if self._structured_json is not None and content:
+            if self._structured_json is None or not content:
+                stripped = self._strip_control_markers(content)
+            else:
                 owned, ended = self._structured_json.scan(content)
                 if ended:
                     self._structured_json = None
-            stripped = content[:owned] + (
-                self._strip_control_markers(content[owned:]) or ""
-            )
+                stripped = content[:owned] + (
+                    self._strip_control_markers(content[owned:]) or ""
+                )
             if stripped:
                 delta["content"] = stripped
             else:

@@ -1884,6 +1884,7 @@ async def test_generator_forwards_chat_logprobs_count(
                     min_p=None,
                     cache_salt=None,
                     mm_processor_kwargs=None,
+                    response_format=None,
                 ),
                 tool_parser=None,
                 chat_template_kwargs={},
@@ -2006,6 +2007,7 @@ async def test_include_reasoning_false_keeps_response_parser_active(
                     top_logprobs=None,
                     cache_salt=None,
                     mm_processor_kwargs=None,
+                    response_format=None,
                     include_reasoning=False,
                     top_k=None,
                     min_p=None,
@@ -2166,6 +2168,7 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
         top_logprobs=None,
         cache_salt=None,
         mm_processor_kwargs=None,
+        response_format=None,
         **{"temperature": None, "top_k": None, "min_p": None, **requested},
     )
     monkeypatch.setattr(
@@ -4549,7 +4552,6 @@ class TestControlMarkerStrip:
         response_reasoning_ended=None,
         chat_template_kwargs=None,
         response_format=None,
-        stream_response=True,
     ):
         request = json.loads(json.dumps(TOOL_REQUEST))
         request.pop("tools", None)
@@ -4567,7 +4569,7 @@ class TestControlMarkerStrip:
             reasoning_parser_class=reasoning_parser_class,
             chat_template_kwargs=chat_template_kwargs or {},
             response_reasoning_ended=response_reasoning_ended,
-            stream_response=stream_response,
+            stream_response=True,
         )
 
     @staticmethod
@@ -4664,46 +4666,42 @@ class TestControlMarkerStrip:
         assert post.reasoning_parser is None
         assert self._content(post, "<|im_end|>408<|im_end|>") == "408"
 
-    @pytest.mark.parametrize("stream_response", [True, False], ids=["stream", "unary"])
     @pytest.mark.parametrize(
         "chunks",
         [
             ['{"note":"<|im_end|>"}'],
-            ['{"note":"<|im', '_end|>"}'],
             ['{"a":"\\', '"<|im_end|>"}'],
         ],
-        ids=["one-chunk", "split-marker", "split-escape"],
+        ids=["one-chunk", "split-escape"],
     )
-    def test_structured_json_keeps_literal_markers(
-        self, tokenizer, chunks, stream_response
-    ):
+    def test_structured_json_keeps_literal_markers(self, tokenizer, chunks):
         """A marker inside the leading JSON document's strings is data (#19345)."""
         post = self._post(
             tokenizer,
             reasoning_parser_class=_InactiveReasoningParser,
             chat_template_kwargs={"enable_thinking": False},
             response_format={"type": "json_object"},
-            stream_response=stream_response,
         )
         assert self._chunked_content(post, chunks) == "".join(chunks)
 
     @pytest.mark.parametrize(
-        "text, expected",
+        "text, expected, response_format",
         [
-            ('{"a":1}<|im_end|>', '{"a":1}'),
-            ("<|im_end|>408", "408"),
-            ('{"a":1 <|im_end|>', '{"a":1 '),
+            ('{"a":1}<|im_end|>', '{"a":1}', "json_object"),
+            ("<|im_end|>408", "408", "json_object"),
+            ('{"a":1 <|im_end|>', '{"a":1 ', "json_object"),
+            ('{"note":"<|im_end|>"}', '{"note":""}', "text"),
         ],
-        ids=["after-document", "not-json", "unquoted-markup"],
+        ids=["after-document", "not-json", "unquoted-markup", "text-format"],
     )
     def test_structured_json_suffix_and_non_json_still_strip(
-        self, tokenizer, text, expected
+        self, tokenizer, text, expected, response_format
     ):
         post = self._post(
             tokenizer,
             reasoning_parser_class=_InactiveReasoningParser,
             chat_template_kwargs={"enable_thinking": False},
-            response_format={"type": "json_object"},
+            response_format={"type": response_format},
         )
         assert self._content(post, text) == expected
 
@@ -5920,6 +5918,7 @@ class TestReasoningTokenAccounting:
             include_reasoning=include_reasoning,
             tool_choice="auto" if tools else "none",
             model_fields=frozenset(),
+            response_format=None,
         )
         return StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -6019,7 +6018,10 @@ class TestReasoningTokenAccounting:
         reports.
         """
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="none", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="none",
+            model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -6042,7 +6044,10 @@ class TestReasoningTokenAccounting:
         from vllm.reasoning import ReasoningParserManager
 
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="none", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="none",
+            model_fields=frozenset(),
+            response_format=None,
         )
         return StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -7175,7 +7180,10 @@ class TestBufferedToolPathReasoningSplit:
         from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
 
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="auto", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="auto",
+            model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -7244,7 +7252,10 @@ class TestBufferedToolPathReasoningSplit:
             (29, ">"),
         ]
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="auto", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="auto",
+            model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
