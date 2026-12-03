@@ -90,13 +90,9 @@ pub fn hash_vllm_blocks(
         return Some(Vec::new());
     }
 
+    // The engine core decodes the salt from msgpack, so pickle writes it out in full even
+    // when it equals the "cache_salt" tag (memoization is by object identity).
     let cache_salt = cache_salt.filter(|salt| !salt.is_empty());
-    // CPython's pickle memoizes by object identity (`id()`), so literal `"cache_salt"`
-    // emits `BINGET` while a deserialized JSON/msgpack string emits two `SHORT_BINUNICODE`
-    // opcodes with a different SHA-256 digest; fail closed instead of guessing.
-    if algo == VllmHashAlgo::Sha256 && cache_salt == Some("cache_salt") {
-        return None;
-    }
 
     let seed = none_hash_seed.unwrap_or(DEFAULT_NONE_HASH_SEED);
     let mut parent = init_none_hash(algo, seed)?;
@@ -403,7 +399,6 @@ mod tests {
             ]
         );
 
-        // Partial tail block is excluded (10 tokens with block_size=3 -> 3 full blocks).
         let block_3: Vec<String> =
             hash_vllm_blocks(&EDGE_TOKENS, 3, VllmHashAlgo::Sha256, None, None, 0)
                 .unwrap()
@@ -554,6 +549,56 @@ mod tests {
         );
     }
 
+    /// Expected values come from CPython 3.11 hashing the salt as vLLM 0.34's engine core
+    /// receives it: decoded from a msgpack `EngineCoreRequest` by msgspec.
+    #[test]
+    fn test_cache_salt_matches_engine_core_pickle_bytes() {
+        let none_hash = init_none_hash(VllmHashAlgo::Sha256, DEFAULT_NONE_HASH_SEED).unwrap();
+        let tokens = [1, 2, 3, 4, 5, 6, 7, 8];
+        let cases = [
+            (
+                "cache_salt",
+                "8005954f000000000000004320066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d7119894284b014b024b034b0474948c0a63616368655f73616c74948c0a63616368655f73616c74948694859487942e",
+                [
+                    "9909138b74a223a7e365df0bfad52fb7ece9156c441f3edd474f69a23c90bc7b",
+                    "dd09450261bd2fd7cfabff444852b80cd79056eacf1d77ef85891a8fc697774e",
+                ],
+                [
+                    "485f3d16259e1953c9867702307999fae6a198769c9aa12c92d0581f6446bd4f",
+                    "67eb97aa8b74b1d4bb2d16b8b0b896417def5942dff06bebd97d3a59f054992c",
+                ],
+            ),
+            (
+                "dynamo-cache-salt:cache_salt",
+                "80059561000000000000004320066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d7119894284b014b024b034b0474948c0a63616368655f73616c74948c1c64796e616d6f2d63616368652d73616c743a63616368655f73616c74948694859487942e",
+                [
+                    "2e5d142e578caeabda3007eb7c15d65b81cd6f2eaf1bce3bfdc9308c321cf790",
+                    "842128f5fa3549b7b917ef6967ae2da321436f2723f28eb42e9135ccd8d979a8",
+                ],
+                [
+                    "469c1fe841924fffcc3652ae95207d62a0faf5e15f888827ce5648e4cc8d6568",
+                    "c5d4ada5658deee07ac75b7e15a2fa4890f76aa62e8488182e97d7c50278b49c",
+                ],
+            ),
+        ];
+        for (salt, pickle_block0, sha256, sha256_cbor) in cases {
+            let mut block0 = Vec::new();
+            encode_pickle_block(&mut block0, &none_hash, &tokens[..4], Some(salt), &[]).unwrap();
+            assert_eq!(hex_encode(&block0), pickle_block0, "salt {salt:?}");
+            for (algo, expected) in [
+                (VllmHashAlgo::Sha256, sha256),
+                (VllmHashAlgo::Sha256Cbor, sha256_cbor),
+            ] {
+                let hashes: Vec<String> = hash_vllm_blocks(&tokens, 4, algo, None, Some(salt), 0)
+                    .unwrap()
+                    .iter()
+                    .map(|h| hex_encode(h))
+                    .collect();
+                assert_eq!(hashes, expected, "salt {salt:?}, {algo:?}");
+            }
+        }
+    }
+
     #[test]
     fn test_block_hash_external_u64_uses_low_64_bits_big_endian() {
         let hash =
@@ -585,30 +630,6 @@ mod tests {
             hash_vllm_blocks(&[1, 2, 3, 4], 4, VllmHashAlgo::Sha256, None, Some(""), 0),
             hash_vllm_blocks(&[1, 2, 3, 4], 4, VllmHashAlgo::Sha256, None, None, 0)
         );
-        // Literal-colliding salt fails closed on pickle, succeeds on CBOR.
-        assert_eq!(
-            hash_vllm_blocks(
-                &[1, 2, 3, 4],
-                4,
-                VllmHashAlgo::Sha256,
-                None,
-                Some("cache_salt"),
-                0
-            ),
-            None
-        );
-        assert!(
-            hash_vllm_blocks(
-                &[1, 2, 3, 4],
-                4,
-                VllmHashAlgo::Sha256Cbor,
-                None,
-                Some("cache_salt"),
-                0
-            )
-            .is_some()
-        );
-        // Oversized pickle frame fails closed; CBOR succeeds.
         let huge = vec![70_000; 16 * 1024];
         assert_eq!(
             hash_vllm_blocks(&huge, 16 * 1024, VllmHashAlgo::Sha256, None, None, 0),

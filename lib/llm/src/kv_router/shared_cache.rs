@@ -37,7 +37,7 @@ use crate::{
     },
     utils::zmq::{connect_sub_socket, multipart_message},
 };
-use dynamo_kv_events::residency::StorageTier;
+use dynamo_kv_events::{residency::StorageTier, zmq_wire::DYNAMO_CACHE_SALT_PREFIX};
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_indexer::host::{
     KvRouterError, SessionPrefixIndexer, SessionResidencyOwner, SharedCacheBackend,
@@ -1143,12 +1143,16 @@ impl HicacheSharedKvCache {
             return SharedCacheHits::default();
         };
 
+        // Dynamo's vLLM workers pass the namespace to vLLM with this tag.
+        let cache_salt = cache_namespace
+            .filter(|namespace| !namespace.is_empty())
+            .map(|namespace| format!("{DYNAMO_CACHE_SALT_PREFIX}{namespace}"));
         let Some(block_hashes) = hash_vllm_blocks(
             tokens,
             config.block_size,
             algo,
             config.none_hash_seed.as_deref(),
-            cache_namespace,
+            cache_salt.as_deref(),
             config.num_hash_lookahead_tokens,
         ) else {
             tracing::debug!("Failed to hash tokens for vLLM MooncakeStore lookup");
@@ -3079,7 +3083,7 @@ mod tests {
             ..vllm_mooncake_config()
         };
         let tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let hashes = vllm_block_hexes(&tokens, &eagle_cfg, Some("salt-1"));
+        let hashes = vllm_block_hexes(&tokens, &eagle_cfg, Some("dynamo-cache-salt:salt-1"));
         let prefix = vllm_lookup_key_prefixes(&eagle_cfg).pop().unwrap();
         let cache = HicacheSharedKvCache::new(runtime_watch_with_vllm_config(eagle_cfg));
         cache.apply_batch(
@@ -3140,6 +3144,48 @@ mod tests {
         );
         let la_hits = la_cache.check_blocks(&la_tokens, 4, None).await.unwrap();
         assert_eq!(la_hits.ranges(), vec![Range { start: 0, end: 2 }]);
+    }
+
+    /// Digests from CPython hashing tokens 1..=8 as vLLM 0.34's engine core does for a
+    /// request whose cache namespace is "cache_salt".
+    #[tokio::test]
+    async fn test_vllm_salted_lookup_matches_engine_core_digests() {
+        let digests = [
+            "2e5d142e578caeabda3007eb7c15d65b81cd6f2eaf1bce3bfdc9308c321cf790",
+            "842128f5fa3549b7b917ef6967ae2da321436f2723f28eb42e9135ccd8d979a8",
+        ];
+        let config = vllm_mooncake_config();
+        let prefix = vllm_lookup_key_prefixes(&config).pop().unwrap();
+        let cache = HicacheSharedKvCache::new(runtime_watch_with_vllm_config(config));
+        cache.apply_batch(
+            &"default".into(),
+            MooncakeKeyLayout::Hicache,
+            1,
+            digests
+                .iter()
+                .map(|digest| MooncakeObjectEvent {
+                    event_type: "stored".to_string(),
+                    object_key: Some(format!("{prefix}@{digest}")),
+                    tenant_id: "default".to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+
+        let tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let hits = cache
+            .check_blocks(&tokens, 4, Some("cache_salt"))
+            .await
+            .unwrap();
+        assert_eq!(hits.ranges(), vec![Range { start: 0, end: 2 }]);
+        assert_eq!(
+            cache
+                .check_blocks(&tokens, 4, None)
+                .await
+                .unwrap()
+                .total_hits(),
+            0
+        );
     }
 
     #[test]
