@@ -4,13 +4,13 @@
 //! Parser-generation validation and legacy guided-JSON conversion.
 //! Compatible families use `unified_parser` for streaming and batch.
 
+use dynamo_frontend_env::environment_names as env_llm;
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 #[cfg(test)]
 use async_stream::stream;
-use dynamo_frontend_env::environment_names as env_llm;
 #[cfg(test)]
 use dynamo_protocols::types::{
     ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk, FinishReason,
