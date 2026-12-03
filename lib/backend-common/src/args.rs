@@ -1,22 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Common CLI flags every Rust backend needs.
-//!
-//! Flag names match the Python runtime's `WorkerConfig` knobs so operators see
-//! the same CLI surface across Rust and Python backends. Engines extend this
-//! with their own `clap` `Args` using `#[command(flatten)]`.
+//! [`CommonArgs`], the worker command-line flags a Rust backend's binary
+//! flattens. Flag names match the Python runtime's `WorkerConfig` knobs so
+//! operators see the same CLI surface across Rust and Python backends. A
+//! binary extends these with its own `clap` `Args` using `#[command(flatten)]`;
+//! a gRPC sidecar takes them through `dynamo_sidecar_common::SidecarArgs`.
 
 use std::path::PathBuf;
 
 use clap::Args;
-use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
-use dynamo_runtime::config::parse_bool_opt;
+use dynamo_model_card::local_model::runtime_config::StructuralTagConfig;
 
-use crate::disagg::DisaggregationMode;
+use crate::structural_tag::{StructuralTagFlag, parse_structural_tag, resolve_structural_tag};
+use crate::{DisaggregationMode, RuntimeConfig, WorkerConfig};
 
-/// CLI flags that every Rust backend needs. Flatten these into your engine's
-/// `Args` struct:
+/// The worker CLI flags. Flatten these into your engine's `Args` struct:
 ///
 /// ```ignore
 /// #[derive(clap::Parser)]
@@ -31,7 +30,7 @@ use crate::disagg::DisaggregationMode;
 #[derive(Args, Clone, Debug)]
 pub struct CommonArgs {
     #[command(flatten)]
-    pub runtime: crate::RuntimeConfig,
+    pub runtime: RuntimeConfig,
 
     /// Dynamo namespace for discovery routing. `DYN_NAMESPACE_WORKER_SUFFIX`
     /// is appended as `-{suffix}` unless it is empty or already present.
@@ -117,24 +116,34 @@ pub struct CommonArgs {
     pub enable_rl: bool,
 }
 
-/// An explicit `--dyn-structural-tag` value; `StructuralTagFlag(None)` is `false`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StructuralTagFlag(pub Option<StructuralTagConfig>);
-
 impl CommonArgs {
-    /// The flag's value, or the always-on policy when unset and `on_by_default`.
-    pub fn structural_tag(&self, on_by_default: bool) -> Option<StructuralTagConfig> {
-        match &self.dyn_structural_tag {
-            Some(StructuralTagFlag(config)) => config.clone(),
-            None => on_by_default.then(always_on),
+    /// The worker settings these arguments carry. A backend adds what its
+    /// engine reports (model, served name, role-specific settings) on top.
+    ///
+    /// `structural_tag` is not set. Its default depends on the backend, so
+    /// the caller takes `dyn_structural_tag`, or resolves it with
+    /// [`Self::structural_tag`], before this call consumes the arguments.
+    pub fn worker_config(self) -> WorkerConfig {
+        WorkerConfig {
+            runtime: self.runtime,
+            namespace: self.namespace,
+            component: self.component,
+            endpoint: self.endpoint,
+            endpoint_types: self.endpoint_types,
+            custom_jinja_template: self.custom_jinja_template,
+            reasoning_parser: self.dyn_reasoning_parser,
+            tool_call_parser: self.dyn_tool_call_parser,
+            exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
+            disaggregation_mode: self.disaggregation_mode,
+            route_to_encoder: self.route_to_encoder,
+            enable_rl: self.enable_rl,
+            ..Default::default()
         }
     }
-}
 
-fn always_on() -> StructuralTagConfig {
-    StructuralTagConfig {
-        scope: StructuralTagScope::Always,
-        ..Default::default()
+    /// The flag's value, or the always-on policy when unset and `on_by_default`.
+    pub fn structural_tag(&self, on_by_default: bool) -> Option<StructuralTagConfig> {
+        resolve_structural_tag(self.dyn_structural_tag.as_ref(), on_by_default)
     }
 }
 
@@ -152,22 +161,6 @@ fn parse_worker_namespace(namespace: &str) -> Result<String, std::convert::Infal
     Ok(format!("{namespace}{suffix}"))
 }
 
-fn parse_structural_tag(value: &str) -> Result<StructuralTagFlag, String> {
-    if let Some(enabled) = parse_bool_opt(value) {
-        return Ok(StructuralTagFlag(enabled.then(always_on)));
-    }
-    let mut config: serde_json::Value =
-        serde_json::from_str(value).map_err(|error| error.to_string())?;
-    let Some(fields) = config.as_object_mut() else {
-        return Err("expected true, false, or a JSON object".to_string());
-    };
-    // Unlike the wire type, the flag defaults scope to `always`.
-    fields.entry("scope").or_insert_with(|| "always".into());
-    StructuralTagConfig::from_value_strict(config)
-        .map(|config| StructuralTagFlag(Some(config)))
-        .map_err(|error| error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -175,7 +168,7 @@ mod tests {
     use super::CommonArgs;
 
     #[derive(Parser)]
-    struct TestArgs {
+    struct CommonTestArgs {
         #[command(flatten)]
         common: CommonArgs,
     }
@@ -191,7 +184,7 @@ mod tests {
                 ("DYN_EVENT_PLANE", Some("")),
             ],
             || {
-                let args = TestArgs::try_parse_from(["test"]).unwrap();
+                let args = CommonTestArgs::try_parse_from(["test"]).unwrap();
                 let config = args.common.runtime.to_distributed_config().unwrap();
                 assert_eq!(
                     config.request_plane,
@@ -203,6 +196,64 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn worker_config_carries_the_common_settings() {
+        // Every flag that `worker_config` maps, at a value that is not its default.
+        // The suffix would append to the namespace while the flags are parsed.
+        let args = temp_env::with_vars([("DYN_NAMESPACE_WORKER_SUFFIX", None::<&str>)], || {
+            CommonTestArgs::try_parse_from([
+                "test",
+                "--request-plane",
+                "tcp",
+                "--namespace",
+                "ns",
+                "--component",
+                "custom",
+                "--endpoint",
+                "tokens",
+                "--endpoint-types",
+                "completions",
+                "--custom-jinja-template",
+                "template.jinja",
+                "--dyn-tool-call-parser",
+                "hermes",
+                "--dyn-reasoning-parser",
+                "qwen3",
+                "--exclude-tools-when-tool-choice-none",
+                "false",
+                "--disaggregation-mode",
+                "decode",
+                "--route-to-encoder",
+                "--enable-rl",
+                // Not mapped: the backend resolves it.
+                "--dyn-structural-tag",
+            ])
+            .unwrap()
+        });
+        assert!(args.common.structural_tag(false).is_some());
+        let config = args.common.worker_config();
+        assert!(config.structural_tag.is_none());
+        assert_eq!(config.runtime.request_plane.as_deref(), Some("tcp"));
+        assert_eq!(config.namespace, "ns");
+        assert_eq!(config.component, "custom");
+        assert_eq!(config.endpoint, "tokens");
+        assert_eq!(config.endpoint_types, "completions");
+        assert_eq!(
+            config.custom_jinja_template.as_deref(),
+            Some(std::path::Path::new("template.jinja"))
+        );
+        assert_eq!(config.tool_call_parser.as_deref(), Some("hermes"));
+        assert_eq!(config.reasoning_parser.as_deref(), Some("qwen3"));
+        assert!(!config.exclude_tools_when_tool_choice_none);
+        assert!(config.disaggregation_mode.is_decode());
+        assert!(config.route_to_encoder);
+        assert!(config.enable_rl);
+        // Engine-reported settings are the backend's to fill in.
+        assert!(config.model_name.is_empty());
+        assert!(config.served_model_name.is_none());
     }
 
     #[test]
@@ -227,7 +278,7 @@ mod tests {
                     ("DYN_NAMESPACE_WORKER_SUFFIX", suffix),
                 ],
                 || {
-                    let args = TestArgs::try_parse_from(argv).unwrap();
+                    let args = CommonTestArgs::try_parse_from(argv).unwrap();
                     assert_eq!(args.common.namespace, expected);
                 },
             );
