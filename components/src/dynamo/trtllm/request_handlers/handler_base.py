@@ -1534,6 +1534,12 @@ class HandlerBase(BaseGenerativeHandler):
                             if params_dict is not None:
                                 out["disaggregated_params"] = params_dict
 
+                        if isinstance(processed_input, dict):
+                            # Multimodal placeholders expand in the engine.
+                            num_input_tokens = max(
+                                num_input_tokens, len(res.prompt_token_ids or [])
+                            )
+
                         # Publish prompt details once they are safe to show.
                         # The Rust frontend may stop_generating() before the
                         # finishing chunk, which used to drop the only
@@ -1854,8 +1860,6 @@ def _kv_cache_hit_engine_data(res, num_input_tokens: int) -> dict:
 
 def _prompt_tokens_details(res, num_input_tokens: int, generation_only: bool) -> dict:
     engine_reported = int(res.cached_tokens or 0)
-    # Clamp to prompt size: image token_ids are unexpanded placeholders, so the
-    # engine count (measured over the expanded prompt) can exceed it.
     details: dict = {"cached_tokens": min(num_input_tokens, engine_reported)}
     if not generation_only:
         # On context paths the engine value is the KV manager's prepopulated
