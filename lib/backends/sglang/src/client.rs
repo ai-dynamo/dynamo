@@ -17,10 +17,12 @@ pub(crate) use dynamo_backend_common::error::{
     backend_error, cannot_connect, connection_timeout, engine_shutdown, invalid_argument,
     stream_incomplete,
 };
+pub(crate) use dynamo_backend_common::transport::startup_deadline;
+use dynamo_backend_common::transport::v14::GrpcChannelPool;
+use dynamo_backend_common::transport::{
+    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
+};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
-pub(crate) use dynamo_sidecar_common::startup_deadline;
-use dynamo_sidecar_common::v14::GrpcChannelPool;
-use dynamo_sidecar_common::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig};
 use tokio::time::error::Elapsed;
 use tokio::time::{Instant, timeout_at};
 use tonic::transport::Channel;
@@ -613,7 +615,7 @@ pub(crate) fn invalid_request(message: &'static str) -> DynamoError {
         .build()
 }
 
-// The three helpers below differ from their `dynamo_sidecar_common`
+// The three helpers below differ from their `dynamo_backend_common::transport`
 // counterparts, which the other backends use; they stay SGLang-specific until
 // the behavior is aligned on purpose:
 // - `cancelled` is `Backend(Cancelled)`; the shared one is the top-level
@@ -647,11 +649,11 @@ pub fn status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
 }
 
 /// For a generate stream: a broken stream maps as in
-/// [`dynamo_sidecar_common::v14::stream_status_to_dynamo`]; a status SGLang
+/// [`dynamo_backend_common::transport::v14::stream_status_to_dynamo`]; a status SGLang
 /// sent keeps this module's mapping.
 pub fn stream_status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
-    if dynamo_sidecar_common::v14::is_broken_stream(&status) {
-        return dynamo_sidecar_common::v14::stream_status_to_dynamo(rpc, status);
+    if dynamo_backend_common::transport::v14::is_broken_stream(&status) {
+        return dynamo_backend_common::transport::v14::stream_status_to_dynamo(rpc, status);
     }
     status_to_dynamo(rpc, status)
 }
