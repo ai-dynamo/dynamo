@@ -2332,7 +2332,6 @@ dependencies = [
  "dynamo-error",
  "dynamo-frontend-protocols",
  "dynamo-metrics",
- "dynamo-runtime",
  "mime",
  "serde",
  "serde_json",
