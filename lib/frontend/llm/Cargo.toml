@@ -126,6 +126,8 @@ base64 = { version = "0.22" }
 image = { version = "0.25", features = ["serde"] }
 
 [dev-dependencies]
+# For the benches. Path-only, so publishing strips it.
+dynamo-allocator = { path = "../../allocator" }
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-generate-format = { workspace = true, features = ["testing"] }
 dynamo-discovery = { workspace = true, features = ["testing"] }

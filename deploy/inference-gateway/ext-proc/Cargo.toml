@@ -16,6 +16,7 @@ name = "dynamo-ext-proc"
 path = "src/bin/dynamo-ext-proc.rs"
 
 [dependencies]
+dynamo-allocator = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-discovery = { workspace = true }
 dynamo-router-host = { workspace = true }

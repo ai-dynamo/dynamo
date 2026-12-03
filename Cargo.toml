@@ -19,6 +19,7 @@ members = [
     "lib/truthy",
     "lib/env-names",
     "lib/error",
+    "lib/allocator",
     "lib/metrics",
     "lib/data-gen",
     "lib/router/kv-hashing",
@@ -117,6 +118,7 @@ dynamo-tokens = { path = "lib/tokens", version = "1.8.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.8.0" }
 dynamo-env-names = { path = "lib/env-names", version = "1.8.0" }
 dynamo-error = { path = "lib/error", version = "1.8.0" }
+dynamo-allocator = { path = "lib/allocator", version = "1.8.0" }
 dynamo-frontend-protocols = { path = "lib/frontend/protocols", version = "1.8.0" }
 dynamo-model-card = { path = "lib/model-card", version = "1.8.0" }
 dynamo-telemetry = { path = "lib/telemetry", version = "1.8.0" }

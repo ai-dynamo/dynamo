@@ -77,6 +77,8 @@ use dynamo_worker_selection::WorkerCandidates;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+dynamo_allocator::jemalloc_global_allocator!();
+
 const BLOCK_SIZE: u32 = 64;
 /// A request's prompt, and a worker's whole batched-token budget: one booking fills a worker.
 const REQUEST_TOKENS: usize = 64;

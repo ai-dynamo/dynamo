@@ -26,6 +26,8 @@ tracing.workspace = true
 libc = { workspace = true }
 
 [dev-dependencies]
+# For the benches. Path-only, so publishing strips it.
+dynamo-allocator = { path = "../../../allocator" }
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 tokio-util = { workspace = true }
 dynamo-kv-hints = { workspace = true }

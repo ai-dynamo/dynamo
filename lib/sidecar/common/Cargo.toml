@@ -12,6 +12,7 @@ repository.workspace = true
 description = "Command line and runner shared by Dynamo sidecars"
 
 [dependencies]
+dynamo-allocator = { workspace = true, optional = true }
 dynamo-backend-common = { workspace = true }
 dynamo-runtime = { workspace = true }
 
@@ -22,11 +23,6 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
-[target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dependencies]
-tikv-jemallocator = { version = "0.6", default-features = false, optional = true, features = [
-  "background_threads_runtime_support",
-] }
-
 [dev-dependencies]
 async-trait = { workspace = true }
 futures = { workspace = true }
@@ -34,5 +30,5 @@ serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 
 [features]
-# `jemalloc_global_allocator!` for the sidecar binaries (src/allocator.rs).
-jemalloc = ["dep:tikv-jemallocator"]
+# Re-exports `dynamo_allocator::jemalloc_global_allocator!` for the sidecar binaries.
+jemalloc = ["dep:dynamo-allocator"]

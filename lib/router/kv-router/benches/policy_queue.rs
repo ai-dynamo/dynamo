@@ -29,6 +29,8 @@ use dynamo_admission::{
 use dynamo_kv_router::scheduling::policy_config::RouterPolicyConfig;
 use tokio::time::Instant;
 
+dynamo_allocator::jemalloc_global_allocator!();
+
 fn lane_key(lane: usize) -> LaneKey {
     LaneKey::new(&format!("session-{lane}"))
 }

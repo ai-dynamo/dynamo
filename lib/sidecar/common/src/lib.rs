@@ -3,14 +3,13 @@
 
 //! Shared infrastructure for Rust sidecars.
 
-#[cfg(feature = "jemalloc")]
-#[doc(hidden)]
-pub mod allocator;
 mod args;
 mod error;
 mod run;
 
 pub use args::{GrpcTransportArgs, SidecarArgs};
+#[cfg(feature = "jemalloc")]
+pub use dynamo_allocator::jemalloc_global_allocator;
 pub use error::SidecarStartupError;
 
 pub use run::{EngineBootstrapResult, run, run_task, run_with_drt};
