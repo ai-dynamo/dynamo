@@ -96,15 +96,19 @@ A rising `max_seq_len_exceeded` counter means your limit may be too low for the 
 
 ## Continuation After Migration
 
-The retry sends the original prompt plus every token already delivered, so the replacement worker recomputes the delivered tokens in one prefill pass. The tokens generated after the failure, and their logprobs, are identical to an uninterrupted generation only when all of these hold:
+The retry sends the original prompt plus every token already delivered, so the replacement worker rebuilds their KV cache with a prefill instead of the decode steps that first produced them (prefix-cache hits on the replacement worker skip part of it). The tokens generated after the failure, and their logprobs, are identical to an uninterrupted generation only when all of these hold:
 
 - **The engine's prefill reproduces its decode bit for bit.** vLLM does when every worker sets `VLLM_BATCH_INVARIANT=1`, and SGLang does when every worker runs with `--enable-deterministic-inference`. Each engine's docs list the GPUs, models and attention backends these modes support, and both modes slow generation. Without these modes, the recomputed tokens can get slightly different logits, and a greedy or sampled choice can then flip later in the sequence.
 - **Sampling is greedy or seeded.** In those modes, vLLM and SGLang derive a seeded request's random draw from the seed and the token's position in the sequence, so the replacement worker draws the same value. vLLM gives a request without `seed` a new random seed on the replacement worker.
 - **The request sets no `frequency_penalty` or `presence_penalty`, and on SGLang no `repetition_penalty`.** These count only generated tokens, and the retry moves the delivered tokens into the prompt. vLLM's `repetition_penalty` also counts prompt tokens, so it carries over.
 
+The retry does not adjust a thinking-token budget (`thinking_token_budget` or `nvext.max_thinking_tokens`): it sends the original budget, with no count of the thinking tokens already generated. Whether the replacement worker ends thinking at the same token depends on how its engine counts thinking tokens that are already in the prompt.
+
 TensorRT-LLM continuations can differ even with greedy decoding, because its prefill of the delivered tokens does not reproduce its decode bit for bit. Its sampler also numbers a seeded request's random draws from the start of each request, so a retry restarts that sequence.
 
-In every case the delivered tokens, the remaining `max_tokens` and `min_tokens` budgets, and the stop-sequence state carry over to the retry. Only the tokens generated after the failure can differ.
+A request that sends `prompt_embeds` restarts instead of continuing. The retry appends the delivered tokens to the request's token IDs, but the vLLM worker builds a `prompt_embeds` prompt from the embeddings alone, so the replacement worker generates from the original prompt again. The client receives the delivered tokens followed by a new generation from the start, cut at the remaining `max_tokens`.
+
+For every other request, the delivered tokens, the remaining `max_tokens` and `min_tokens` budgets, and the stop-sequence state carry over to the retry. Only the tokens generated after the failure can differ.
 
 ## Known Limitations
 
