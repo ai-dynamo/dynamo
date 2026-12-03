@@ -10,7 +10,7 @@
 
 use crate::lifecycle::ServiceObserver;
 use anyhow::{Context, Result};
-use dynamo_runtime::config::environment_names::llm as env_llm;
+use dynamo_env_names::llm as env_llm;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
