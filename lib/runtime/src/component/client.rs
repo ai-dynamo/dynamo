@@ -253,14 +253,7 @@ impl RoutingInstances {
             Self::effective_overloaded_ids(&monitor_overloaded_ids, &request_overload_deadlines);
         let next_request_overload_expiry = request_overload_deadlines.values().min().copied();
         let free_ids = Self::derive_free_ids(&routable_ids, &overloaded_ids);
-        let routable_id_set: Arc<HashSet<u64>> = Arc::new(routable_ids.iter().copied().collect());
-        // With nothing unready the two sets are equal, and sharing one allocation lets a reader
-        // that alternates between them keep telling snapshots apart by pointer.
-        let dispatchable_id_set = if unready_ids.is_empty() {
-            Arc::clone(&routable_id_set)
-        } else {
-            Arc::new(dispatchable_ids.iter().copied().collect())
-        };
+        let routable_id_set = Arc::new(routable_ids.iter().copied().collect());
         Self {
             discovered_ids: discovered_ids.into(),
             unready_ids: unready_ids.into(),
@@ -409,16 +402,6 @@ impl RoutingInstances {
         }
         if self.routable_ids == previous.routable_ids {
             self.routable_id_set = Arc::clone(&previous.routable_id_set);
-        }
-        if self.dispatchable_ids == previous.dispatchable_ids {
-            self.dispatchable_id_set = Arc::clone(&previous.dispatchable_id_set);
-            // When the last unready instance turns ready, the routable IDs become the dispatchable ones,
-            // which did not change: both views keep the set readers already hold.
-            if self.unready_ids.is_empty() {
-                self.routable_id_set = Arc::clone(&self.dispatchable_id_set);
-            }
-        } else if self.unready_ids.is_empty() {
-            self.dispatchable_id_set = Arc::clone(&self.routable_id_set);
         }
         self
     }
@@ -1222,14 +1205,6 @@ impl Client {
             }
             _ => Some(available),
         }
-    }
-
-    /// Workers a request that names its worker may be dispatched to: discovered and not
-    /// locally inhibited, unready ones included.
-    ///
-    /// `None` and `Some(empty)` mean the same as for [`Self::available_instance_ids`].
-    pub fn dispatchable_instance_ids(&self) -> Option<Arc<HashSet<u64>>> {
-        self.routing_instances.snapshot().dispatchable_id_set()
     }
 
     /// Monitor the key-value instance source and update instance_avail.
@@ -2760,55 +2735,6 @@ mod tests {
         assert_eq!(now_ready.routable_ids(), &[1, 2, 3]);
         assert_eq!(now_ready.free_ids(), &[1, 2, 3]);
         assert!(!now_ready.is_unready(2));
-    }
-
-    /// A reader that alternates between the routable and the dispatchable set tells snapshots
-    /// apart by pointer, so the two must be one allocation whenever they are equal.
-    #[test]
-    fn routable_and_dispatchable_sets_are_shared_while_nothing_is_unready() {
-        let ready = RoutingInstances::new(vec![1, 2], vec![]);
-        assert!(Arc::ptr_eq(
-            &ready.available_ids().unwrap(),
-            &ready.dispatchable_id_set().unwrap()
-        ));
-
-        let unready = ready
-            .reconcile_discovered(vec![1, 2], vec![2])
-            .sharing_unchanged_sets(&ready);
-        assert_eq!(*unready.available_ids().unwrap(), HashSet::from([1]));
-        assert_eq!(
-            *unready.dispatchable_id_set().unwrap(),
-            HashSet::from([1, 2])
-        );
-        // Turning unready or ready does not change the dispatchable IDs, so their set is
-        // one allocation throughout.
-        assert!(Arc::ptr_eq(
-            &unready.dispatchable_id_set().unwrap(),
-            &ready.dispatchable_id_set().unwrap()
-        ));
-
-        let now_ready = unready
-            .reconcile_discovered(vec![1, 2], vec![])
-            .sharing_unchanged_sets(&unready);
-        assert!(Arc::ptr_eq(
-            &now_ready.available_ids().unwrap(),
-            &now_ready.dispatchable_id_set().unwrap()
-        ));
-        assert!(Arc::ptr_eq(
-            &now_ready.dispatchable_id_set().unwrap(),
-            &unready.dispatchable_id_set().unwrap()
-        ));
-        let rebuilt = now_ready
-            .reconcile_discovered(vec![1, 2], vec![])
-            .sharing_unchanged_sets(&now_ready);
-        assert!(Arc::ptr_eq(
-            &rebuilt.available_ids().unwrap(),
-            &now_ready.available_ids().unwrap()
-        ));
-        assert!(Arc::ptr_eq(
-            &rebuilt.dispatchable_id_set().unwrap(),
-            &now_ready.dispatchable_id_set().unwrap()
-        ));
     }
 
     #[test]
