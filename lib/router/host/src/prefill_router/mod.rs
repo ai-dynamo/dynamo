@@ -28,7 +28,7 @@ use crate::{
     RoutingHost, SelectionPolicySource,
     encoder_router::EncoderResultReleaseSupported,
     routing_host::{PrefillDispatch, cancelled_error},
-    session_affinity::{AffinityTarget, SessionAffinityMode},
+    session_affinity::{AffinityTarget, SessionAffinityMode, explicit_target_of},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
 };
 use dynamo_frontend_protocols::response_merge::{
