@@ -12,8 +12,11 @@ to choose a traffic predictor or provide runtime latency targets.
 
 ## Prerequisites
 
-- Complete the [Kubernetes Quickstart](../getting-started/quickstart.mdx), including
+- Complete the [Kubernetes Quickstart](../getting-started/quickstart.mdx) using the
+  **Stable** channel, including
   installing the Dynamo platform and verifying that a model serves requests.
+  DGDR currently derives incorrect worker and Planner image repositories from
+  nightly images.
 - Have four schedulable GPUs on hardware supported by the profiler's
   [rapid search](../../developer-guide/knowledge-base/modular-components/profiler/profiler-guide.md#support-matrix).
   Keep the version-selector exports from that quickstart: `DYNAMO_IMAGE`,
