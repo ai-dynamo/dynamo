@@ -899,6 +899,7 @@ class FrontendArgGroup(ArgGroup):
                 "Enable the Anthropic Messages API endpoint (/v1/messages). "
                 "Use --no-enable-anthropic-api to disable it."
             ),
+            env_value_type=parse_bool,
             env=self.env,
         )
         add_negatable_bool_argument(
