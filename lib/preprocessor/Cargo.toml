@@ -22,7 +22,7 @@ media-ffmpeg = [
 ]
 # Per-image token counts for multimodal-aware KV routing. dynamo-llm forwards its own
 # mm-routing feature here.
-mm-routing = ["dep:dynamo-multimodal", "dep:llm-multimodal", "dep:llm-tokenizer"]
+mm-routing = ["dep:dynamo-multimodal"]
 # Exports the `test_fixtures` module that dynamo-llm's HTTP tests reuse.
 testing = []
 # Compiles the media tests that need a NIXL installation.
@@ -111,20 +111,10 @@ memfile = { version = "0.3.2", optional = true }
 tokio-rayon = { version = "2" }
 ndarray = { version = "0.16" }
 
-# Pure-Rust per-VLM-family image preprocessor token-count, used by the
-# `mm-routing` feature for MM-aware KV routing. Pinned to an exact
-# version because per-image token-count math (`calculate_num_tokens`)
-# can change between minor releases as new models are added or
-# smart-resize parameters are tuned. Bumping should be a deliberate,
-# reviewed step paired with re-running our golden cross-check against
-# `transformers`.
-llm-multimodal = { version = "=1.9.0", optional = true }
-# GLM's metadata-only planner; no parallel pixel processing is needed for routing.
-dynamo-multimodal = { version = "=0.2.2", default-features = false, optional = true }
-# Companion to llm-multimodal: provides `HuggingFaceTokenizer` so the
-# model_dir's `tokenizer.json` can be passed to the
-# `ModelRegistry::lookup` for image-placeholder token-id resolution.
-llm-tokenizer = { version = "=1.6.0", optional = true }
+# Metadata-only image planners for the families in mm_routing/dmm.rs; routing
+# needs no parallel pixel processing. Pinned exactly: image token counts can
+# change between releases, so re-check a bump against transformers.
+dynamo-multimodal = { version = "=0.2.28", default-features = false, optional = true }
 
 [dev-dependencies]
 dynamo-admission = { workspace = true }
