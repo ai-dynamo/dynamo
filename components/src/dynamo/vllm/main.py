@@ -97,7 +97,7 @@ from .engine_generate import (
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
 )
-from .handlers import apply_data_parallel_runtime_config
+from .handlers import apply_data_parallel_runtime_config, supports_weight_version_spans
 from .headless import run_dynamo_headless
 from .instrumented_scheduler import ENV_FPM_BENCHMARK_OUTPUT_PATH, ENV_FPM_WORKER_ID
 from .kv_connector_protocols import (
@@ -957,6 +957,13 @@ async def register_vllm_model(
             (list of alternative AND-sets).
     """
     runtime_config = ModelRuntimeConfig()
+    if (
+        model_input == ModelInput.Tokens
+        and worker_type == WorkerType.Aggregated
+        and (model_type.supports_chat() or model_type == ModelType.Completions)
+        and supports_weight_version_spans(engine_client)
+    ):
+        runtime_config.set_engine_specific("weight_version_spans", "true")
     publish_json_multimodal_capability(
         runtime_config, model_input, worker_type, config.enable_multimodal
     )
