@@ -5,6 +5,7 @@
 
 import asyncio
 import importlib
+import json
 
 import pytest
 
@@ -180,3 +181,170 @@ def test_dp4_cache_saturation_scales_up_instead_of_down(factory):
         ready=4,
     )
     assert effects.scale_to.num_decode == 5
+
+
+class _SetupCaptured(Exception):
+    """Stops a replay once its controller and replay adapter are built."""
+
+
+def _engine_args(dp_size):
+    # 100 blocks of 16 tokens: one rank holds 1600 KV tokens.
+    return json.dumps(
+        {
+            "dp_size": dp_size,
+            "engine": {
+                "num_gpu_blocks": 100,
+                "block_size": 16,
+                "timing_model": {"type": "fixed", "prefill_ms": 10.0, "decode_ms": 5.0},
+            },
+        }
+    )
+
+
+def _replay_setup(monkeypatch, factory, *, mode="agg", dp_size=8, prefill_dp_size=2):
+    """The engine a replay builds and the capabilities of its replay adapter."""
+    pytest.importorskip(
+        "dynamo._core", reason="requires the optional native replay runtime"
+    )
+    sims = pytest.importorskip("autoscaling_arena.runners.sims")
+    seen = {}
+
+    def capture(**kwargs):
+        seen.update(engine=kwargs["engine"], capabilities=kwargs["capabilities"])
+        raise _SetupCaptured
+
+    monkeypatch.setattr(sims, "ReplayPlannerAdapter", capture)
+    engine_args = (
+        {"extra_engine_args": _engine_args(dp_size)}
+        if mode == "agg"
+        else {
+            "prefill_engine_args": _engine_args(prefill_dp_size),
+            "decode_engine_args": _engine_args(dp_size),
+        }
+    )
+    with pytest.raises(_SetupCaptured):
+        sims.run_arena_replay(
+            trace_file="unused.jsonl",
+            autoscaler=factory,
+            substrate_config={"mode": mode},
+            **engine_args,
+        )
+    return seen
+
+
+def _sim_factory(autoscaler_type, *, topology="agg", config=None):
+    match_config = importlib.import_module("autoscaling_arena.match_config")
+    match_runner = importlib.import_module("autoscaling_arena.match_runner")
+    autoscaler = match_config.SimAutoscalerConfig(
+        name=autoscaler_type,
+        type=autoscaler_type,
+        start=match_config.ReplicaCounts(prefill=1, decode=1),
+        config=config or {},
+    )
+    return match_runner._build_sim_factory(autoscaler, topology=topology), autoscaler
+
+
+def _record_planner_capabilities(monkeypatch):
+    """Capture what the builtin Planner factory hands its engine."""
+    planner_adapter = importlib.import_module("autoscaling_arena.adapters.planner")
+    built = []
+
+    def engine(config, capabilities, **kwargs):
+        built.append(capabilities)
+        return object()
+
+    monkeypatch.setattr(planner_adapter, "OrchestratorEngineAdapter", engine)
+    return built
+
+
+@pytest.mark.parametrize("autoscaler_type", ["keda", "reactive"])
+@pytest.mark.parametrize("dp_size", [1, 8])
+def test_rival_controllers_get_the_kv_capacity_of_a_whole_worker(
+    monkeypatch, autoscaler_type, dp_size
+):
+    factory, _ = _sim_factory(autoscaler_type)
+    seen = _replay_setup(monkeypatch, factory, dp_size=dp_size)
+
+    rival_caps = seen["engine"]._capabilities
+    assert rival_caps is seen["capabilities"]
+    assert rival_caps.decode.max_kv_tokens == 1600 * dp_size
+    # Every rank of every worker is full: the rival reads a saturated fleet.
+    fpm = planner_types.FpmObservations(decode=_fleet(dp_size))
+    assert aggregation.aggregate_kv_util(fpm, rival_caps) == pytest.approx(1.0)
+
+
+def test_mpc_capacity_model_gets_the_kv_capacity_of_a_whole_worker(monkeypatch):
+    factory, _ = _sim_factory("mpc", config={"forward_model": {"type": "roofline"}})
+    seen = _replay_setup(monkeypatch, factory)
+
+    assert seen["capabilities"].decode.max_kv_tokens == 1600 * 8
+    assert seen["engine"]._capacity._max_kv_tokens == 1600 * 8
+
+
+def test_rival_controllers_get_each_pools_own_rank_count(monkeypatch):
+    factory, _ = _sim_factory("keda", topology="disagg")
+    caps = _replay_setup(monkeypatch, factory, mode="disagg")["capabilities"]
+
+    assert caps.prefill.max_kv_tokens == 1600 * 2
+    assert caps.decode.max_kv_tokens == 1600 * 8
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("limited", [False, True])
+def test_builtin_planner_gets_the_kv_capacity_of_one_rank(
+    monkeypatch, tmp_path, mode, limited
+):
+    match_runner = importlib.import_module("autoscaling_arena.match_runner")
+    built = _record_planner_capabilities(monkeypatch)
+    factory, autoscaler = _sim_factory("planner", topology=mode)
+    if limited:
+        monkeypatch.setattr(
+            match_runner, "feasible_worker_targets", lambda *args: ((1, 1),)
+        )
+        factory = match_runner._limit_sim_factory(
+            factory, None, autoscaler, tmp_path / "limits.jsonl"
+        )
+    seen = _replay_setup(monkeypatch, factory, mode=mode)
+
+    (planner_caps,) = built
+    assert planner_caps is seen["capabilities"]
+    assert planner_caps.decode.max_kv_tokens == 1600
+    if mode == "disagg":
+        assert planner_caps.prefill.max_kv_tokens == 1600
+
+
+def test_worker_limits_keep_a_rivals_whole_worker_capacity(monkeypatch, tmp_path):
+    match_runner = importlib.import_module("autoscaling_arena.match_runner")
+    factory, autoscaler = _sim_factory("keda")
+    monkeypatch.setattr(
+        match_runner, "feasible_worker_targets", lambda *args: ((1, 1),)
+    )
+    limited = match_runner._limit_sim_factory(
+        factory, None, autoscaler, tmp_path / "limits.jsonl"
+    )
+    caps = _replay_setup(monkeypatch, limited)["capabilities"]
+
+    assert caps.decode.max_kv_tokens == 1600 * 8
+
+
+@pytest.mark.parametrize(
+    "wrappers", [0, 1, 2], ids=["bare", "limited", "limited_twice"]
+)
+def test_unmarked_factory_of_the_builtin_planner_is_rejected(
+    monkeypatch, tmp_path, wrappers
+):
+    match_runner = importlib.import_module("autoscaling_arena.match_runner")
+    marked, autoscaler = _sim_factory("planner")
+
+    def factory(config, capabilities):
+        return marked(config, capabilities)
+
+    monkeypatch.setattr(
+        match_runner, "feasible_worker_targets", lambda *args: ((1, 1),)
+    )
+    for index in range(wrappers):
+        factory = match_runner._limit_sim_factory(
+            factory, None, autoscaler, tmp_path / f"limits-{index}.jsonl"
+        )
+    with pytest.raises(ValueError, match="per_rank_capabilities = True"):
+        _replay_setup(monkeypatch, factory)

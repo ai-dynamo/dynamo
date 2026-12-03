@@ -10,7 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from autoscaling_arena.match_config import feasible_worker_targets, parse_match_config
+from autoscaling_arena.match_config import (
+    MatchConfigError,
+    feasible_worker_targets,
+    parse_match_config,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -50,7 +54,8 @@ def campaign():
     policy["parallel"]["thread_environment"].update(
         RAYON_NUM_THREADS="2", TOKIO_WORKER_THREADS="2"
     )
-    return prepare.build_jobs(catalog, references, policy), policy
+    planner_configs = prepare.load_planner_configs(policy, ROOT / "configs/60traces")
+    return prepare.build_jobs(catalog, references, policy, planner_configs), policy
 
 
 def test_selection_covers_all_six_planners_without_paid_jev(campaign):
@@ -487,3 +492,407 @@ def test_native_smoke_prepares_every_cpu_planner_on_every_layout(tmp_path, monke
         "reactive",
         "static",
     }
+
+
+TINY_CASES = ("A-HT-S01", "A-LC-S05", "D-HT-S05", "D-LC-L01")
+# How a config error names the job and the per-case file.
+JOB_IN_FILE = r"^D-LC-L01-planner \(planner_config of D-LC-L01 in \S*by-case\.json\): "
+TINY_TRACE = '{"timestamp":0,"input_length":16,"output_length":8,"hash_ids":[1]}\n'
+RUNNER_KEYS = {"report_interval_hours": None, "live_dashboard_port": 0}
+
+
+def prepare_tiny_campaign(tmp_path, monkeypatch, name, planner_configs=None):
+    """Run the preparation entry point on four cases with one-request traces."""
+    source = tmp_path / "source"
+    if not source.exists():
+        source.mkdir()
+        (source / "tiny.jsonl").write_text(TINY_TRACE)
+        catalog = json.loads((ROOT / "configs/60traces/catalog.json").read_text())
+        catalog["cases"] = [c for c in catalog["cases"] if c["case_id"] in TINY_CASES]
+        (source / "catalog.json").write_text(json.dumps(catalog))
+        for case in TINY_CASES:
+            config = yaml.safe_load(
+                (ROOT / f"configs/60traces/{case}.yaml").read_text()
+            )
+            trace = config["evaluations"]["traces"][0]
+            if "path" in trace:
+                trace["path"] = "tiny.jsonl"
+            else:
+                trace["paths"] = ["tiny.jsonl"]
+            (source / f"{case}.yaml").write_text(yaml.safe_dump(config))
+    # The policy lives outside the case directory: the per-case file is
+    # resolved against the policy file.
+    policy = yaml.safe_load((ROOT / "configs/60traces/comparison.yaml").read_text())
+    policy.pop("dynamo_planner_config", None)
+    directory = tmp_path / f"policy-{name}"
+    directory.mkdir()
+    if planner_configs is not None:
+        policy["dynamo_planner_config"] = "by-case.json"
+        (directory / "by-case.json").write_text(
+            json.dumps({"schema_version": 1, "cases": planner_configs})
+        )
+    (directory / "policy.yaml").write_text(yaml.safe_dump(policy))
+    references = [
+        {
+            "benchmark_id": c["case_id"],
+            "trace_sha256": c["trace_sha256"],
+            "peak_rss_gib": 3,
+            "simulation_wall_s": 60,
+        }
+        for c in json.loads((source / "catalog.json").read_text())["cases"]
+    ]
+    output = tmp_path / name
+    monkeypatch.setattr(prepare, "SOURCE", source)
+    monkeypatch.setattr(prepare, "load_references", lambda: references)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "prepare_comparison.py",
+            "--policy",
+            str(directory / "policy.yaml"),
+            "--output",
+            str(output),
+        ],
+    )
+    prepare.main()
+    return output
+
+
+def test_policy_without_a_per_case_file_prepares_the_same_plan_as_before(
+    tmp_path, monkeypatch
+):
+    output = prepare_tiny_campaign(tmp_path, monkeypatch, "plain")
+    plan = json.loads((output / "plan.json").read_text())
+    assert "dynamo_planner_config" not in plan["policy"]
+    assert len(plan["jobs"]) == 24
+    for job in plan["jobs"]:
+        assert list(job) == [
+            "id",
+            "case_id",
+            "group",
+            "planner",
+            "resources",
+            "duration_s",
+            "trace_sha256",
+            "reference_peak_rss_gib",
+            "memory_gib",
+            "cores",
+            "exclusive",
+            "timeout_s",
+            "max_calls",
+            "config",
+            "config_sha256",
+            "session",
+        ]
+        text = (output / job["config"]).read_text()
+        planner_config = yaml.safe_load(text)["backend"]["planner_config"]
+        if job["planner"] != "planner":
+            assert planner_config == RUNNER_KEYS
+            continue
+        minimum = min(job["resources"]["min_workers"].values())
+        assert (
+            "  planner_config:\n"
+            f"    min_endpoint: {minimum}\n"
+            "    report_interval_hours: null\n"
+            "    live_dashboard_port: 0\n"
+        ) in text
+        assert planner_config == {"min_endpoint": minimum, **RUNNER_KEYS}
+
+
+def test_per_case_file_changes_only_the_dynamo_jobs(tmp_path, monkeypatch):
+    by_case = {
+        "A-HT-S01": {},
+        "A-LC-S05": {"load_scaling_down_sensitivity": 80},
+        "D-HT-S05": {"load_predictor": "constant"},
+        "D-LC-L01": {
+            "enable_throughput_scaling": True,
+            "throughput_target_utilization": 0.6,
+        },
+    }
+    plain = prepare_tiny_campaign(tmp_path, monkeypatch, "plain")
+    tuned = prepare_tiny_campaign(tmp_path, monkeypatch, "tuned", by_case)
+    before = {j["id"]: j for j in json.loads((plain / "plan.json").read_text())["jobs"]}
+    plan = json.loads((tuned / "plan.json").read_text())
+    assert plan["policy"]["dynamo_planner_config"] == "by-case.json"
+    assert sorted(j["id"] for j in plan["jobs"]) == sorted(before)
+    for job in plan["jobs"]:
+        data = (tuned / job["config"]).read_bytes()
+        assert job["config_sha256"] == hashlib.sha256(data).hexdigest()
+        if job["planner"] != "planner":
+            assert job == before[job["id"]]
+            assert data == (plain / job["config"]).read_bytes()
+            continue
+        case = by_case[job["case_id"]]
+        assert job.pop("planner_config") == case
+        assert (job == before[job["id"]]) == (not case)
+        assert (data == (plain / job["config"]).read_bytes()) == (not case)
+        planner_config = yaml.safe_load(data)["backend"]["planner_config"]
+        assert list(planner_config.items()) == list(
+            {
+                "min_endpoint": min(job["resources"]["min_workers"].values()),
+                **case,
+                **RUNNER_KEYS,
+            }.items()
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "error", "message"),
+    [
+        pytest.param(
+            {"D-LC-L01": None},
+            ValueError,
+            "no planner_config for D-LC-L01",
+            id="case_missing",
+        ),
+        pytest.param(
+            {"not-in-the-catalog": {}},
+            ValueError,
+            "by-case.json: case ids not in the catalog: .'not-in-the-catalog'.",
+            id="case_not_in_catalog",
+        ),
+        pytest.param(
+            {"D-LC-L01": ["load_predictor"]},
+            ValueError,
+            "D-LC-L01: .*a mapping",
+            id="not_a_mapping",
+        ),
+        pytest.param(
+            {"D-LC-L01": {"live_dashboard_port": 8080}},
+            ValueError,
+            "by-case.json: D-LC-L01: keys set by the runner or the resource "
+            "policy: .'live_dashboard_port'.",
+            id="runner_key",
+        ),
+        pytest.param(
+            {
+                "D-LC-L01": {
+                    "min_endpoint": 2,
+                    "prefill_min_endpoint": 2,
+                    "decode_min_endpoint": 2,
+                }
+            },
+            ValueError,
+            "D-LC-L01: keys set by the runner or the resource policy: "
+            ".'decode_min_endpoint', 'min_endpoint', 'prefill_min_endpoint'.",
+            id="resource_policy_keys",
+        ),
+        pytest.param(
+            {"D-LC-L01": {"max_gpu_budget": 8}},
+            MatchConfigError,
+            JOB_IN_FILE + ".*runner-owned fields .*max_gpu_budget",
+            id="match_config_runner_field",
+        ),
+        pytest.param(
+            {"D-LC-L01": {"mode": "agg"}},
+            MatchConfigError,
+            JOB_IN_FILE + ".*runner-owned fields .*mode",
+            id="match_config_mode",
+        ),
+        pytest.param(
+            {"D-LC-L01": {"itl_ms": 1}},
+            MatchConfigError,
+            JOB_IN_FILE + ".*planner_config.itl_ms conflicts with SLO profile",
+            id="slo_conflict",
+        ),
+        pytest.param(
+            {"D-LC-L01": {"ttft_ms": 1}},
+            MatchConfigError,
+            JOB_IN_FILE + ".*planner_config.ttft_ms conflicts with SLO profile",
+            id="slo_conflict_ttft",
+        ),
+        pytest.param(
+            {"D-LC-L01": {"throughput_target_utilization": float("nan")}},
+            MatchConfigError,
+            JOB_IN_FILE + ".*throughput_target_utilization: numeric values must be "
+            "finite",
+            id="not_finite",
+        ),
+    ],
+)
+def test_per_case_file_errors_stop_the_preparation(
+    tmp_path, monkeypatch, change, error, message
+):
+    # The bad case is the last one: nothing is written for the cases before it.
+    by_case = {case: {} for case in TINY_CASES} | change
+    by_case = {case: value for case, value in by_case.items() if value is not None}
+    with pytest.raises(error, match=message):
+        prepare_tiny_campaign(tmp_path, monkeypatch, "bad", by_case)
+    assert not (tmp_path / "bad").exists()
+
+
+def test_config_error_of_another_planner_names_the_job(tmp_path, monkeypatch):
+    def fail(data, *, source_path):
+        raise MatchConfigError("backend: broken")
+
+    monkeypatch.setattr(prepare, "parse_match_config", fail)
+    with pytest.raises(MatchConfigError, match=r"^A-HT-S01-mpc: backend: broken$"):
+        prepare_tiny_campaign(tmp_path, monkeypatch, "bad", None)
+    assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "backend: broken",
+        "backend.autoscalers[0].config: Planner settings belong in "
+        "backend.planner_config",
+    ],
+    ids=["backend", "autoscaler_config"],
+)
+def test_other_config_error_of_a_dynamo_job_names_the_job_only(
+    tmp_path, monkeypatch, message
+):
+    def fail(data, *, source_path):
+        if data["name"].endswith("-planner"):
+            raise MatchConfigError(message)
+        return SimpleNamespace(expected_runs=1)
+
+    monkeypatch.setattr(prepare, "parse_match_config", fail)
+    by_case = {case: {"load_scaling_down_sensitivity": 50} for case in TINY_CASES}
+    with pytest.raises(MatchConfigError) as caught:
+        prepare_tiny_campaign(tmp_path, monkeypatch, "bad", by_case)
+    assert str(caught.value) == f"A-HT-S01-planner: {message}"
+    assert not (tmp_path / "bad").exists()
+
+
+def test_run_count_error_of_a_dynamo_job_names_the_job_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        prepare,
+        "parse_match_config",
+        lambda data, *, source_path: SimpleNamespace(
+            expected_runs=1 + data["name"].endswith("-planner")
+        ),
+    )
+    by_case = {case: {} for case in TINY_CASES}
+    with pytest.raises(ValueError) as caught:
+        prepare_tiny_campaign(tmp_path, monkeypatch, "bad", by_case)
+    assert str(caught.value) == "A-HT-S01-planner: expected exactly one isolated run"
+    assert not (tmp_path / "bad").exists()
+
+
+def test_policy_with_a_per_case_file_needs_the_planner_configs(campaign):
+    _, policy = campaign
+    catalog = json.loads((ROOT / "configs/60traces/catalog.json").read_text())
+    assert policy["dynamo_planner_config"]
+    with pytest.raises(ValueError, match="names dynamo_planner_config: pass"):
+        prepare.build_jobs(catalog, [], policy)
+    with pytest.raises(ValueError, match="names dynamo_planner_config: pass"):
+        prepare.build_jobs(catalog, [], policy, None)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        pytest.param(b"\xff\xfe{}", "by-case.json: not valid UTF-8", id="not_utf8"),
+        pytest.param(b"{", "by-case.json: not valid JSON", id="not_json"),
+        pytest.param(b"[]", 'by-case.json: expected a mapping "cases"', id="list"),
+        pytest.param(
+            b'{"schema_version": 1, "cases": []}',
+            'expected a mapping "cases"',
+            id="cases_list",
+        ),
+        pytest.param(
+            b'{"cases": {}}', "by-case.json: schema_version must be 1", id="no_version"
+        ),
+        pytest.param(
+            b'{"schema_version": 2, "cases": {}}',
+            "schema_version must be 1",
+            id="version_2",
+        ),
+        pytest.param(
+            b'{"schema_version": true, "cases": {}}',
+            "schema_version must be 1",
+            id="version_true",
+        ),
+        pytest.param(
+            b'{"schema_version": 1.0, "cases": {}}',
+            "schema_version must be 1",
+            id="version_float",
+        ),
+    ],
+)
+def test_malformed_per_case_file_is_named(tmp_path, text, message):
+    (tmp_path / "by-case.json").write_bytes(text)
+    policy = {"dynamo_planner_config": "by-case.json"}
+    with pytest.raises(ValueError, match=message):
+        prepare.load_planner_configs(policy, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", 3, ["by-case.json"], "{absolute}", "../by-case.json", "a/../../by-case.json"],
+    ids=["empty", "number", "list", "absolute", "parent", "parent_inside"],
+)
+def test_per_case_file_name_is_a_path_inside_the_policy_directory(tmp_path, name):
+    (tmp_path / "by-case.json").write_text('{"schema_version": 1, "cases": {}}')
+    if name == "{absolute}":
+        name = str(tmp_path / "by-case.json")
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="must be a file path relative to the policy"):
+        prepare.load_planner_configs({"dynamo_planner_config": name}, directory)
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_per_case_file_must_be_a_regular_file(tmp_path, kind):
+    if kind == "directory":
+        (tmp_path / "by-case.json").mkdir()
+    with pytest.raises(ValueError, match="dynamo_planner_config: not a file: .*by-"):
+        prepare.load_planner_configs(
+            {"dynamo_planner_config": "by-case.json"}, tmp_path
+        )
+
+
+def test_committed_per_case_file_covers_exactly_the_catalog(campaign, tmp_path):
+    jobs, policy = campaign
+    path = ROOT / "configs/60traces" / policy.get("dynamo_planner_config", "")
+    cases = json.loads(path.read_text())["cases"]
+    catalog = json.loads((ROOT / "configs/60traces/catalog.json").read_text())
+    assert len(cases) == 60
+    assert sorted(cases) == sorted(c["case_id"] for c in catalog["cases"])
+    fixture = tmp_path / "tiny.jsonl"
+    fixture.write_text(TINY_TRACE)
+    for job in jobs:
+        if job["planner"] != "planner":
+            assert "planner_config" not in job
+            continue
+        case = cases[job["case_id"]]
+        assert isinstance(case, dict) and job.get("planner_config") == case
+        reserved = prepare.RESOURCE_PLANNER_KEYS | set(prepare.RUNNER_PLANNER_CONFIG)
+        assert not reserved & set(case)
+        base = yaml.safe_load(
+            (ROOT / f"configs/60traces/{job['case_id']}.yaml").read_text()
+        )
+        config_path = tmp_path / f"{job['id']}.yaml"
+        config = prepare.make_config(base, job, policy, config_path, tmp_path)
+        trace = config["evaluations"]["traces"][0]
+        if "path" in trace:
+            trace["path"] = str(fixture)
+        else:
+            trace["paths"] = [str(fixture)]
+        # The parser rejects the fields that a Match Config sets elsewhere.
+        resolved = parse_match_config(config, source_path=config_path)
+        assert resolved.backend.planner_config == {
+            "min_endpoint": min(job["resources"]["min_workers"].values()),
+            **case,
+            **RUNNER_KEYS,
+        }
+
+
+def test_committed_per_case_file_holds_settings_of_the_published_record():
+    # Which published keys the file leaves out: test_planner_config_keys.py.
+    record = json.loads(
+        (
+            ROOT / "leaderboards/60traces/per-case-planner-config"
+            "/per-case-planner-config.json"
+        ).read_text()
+    )
+    published = {
+        row["case_id"]: row.get("planner_config", {}) for row in record["cases"]
+    }
+    path = ROOT / "configs/60traces/dynamo-planner-config.json"
+    cases = json.loads(path.read_text())["cases"]
+    assert sorted(cases) == sorted(published)
+    for case_id, planner_config in cases.items():
+        assert planner_config.items() <= published[case_id].items(), case_id

@@ -1,0 +1,86 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Every page says that Dynamo's configuration was selected per trace, in-sample."""
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from build_leaderboards import PAGES, PLANNER_NOTES, TRACE_PAGE
+
+ROOT = Path(__file__).parent
+NOTE = PLANNER_NOTES["planner"]
+
+
+def test_the_dynamo_note_states_per_trace_selection_and_one_configuration_for_the_others():
+    assert (
+        "selected per trace by its goodput per GPU on that same trace (in-sample)"
+        in NOTE
+    )
+    assert "Every other planner runs one configuration" in NOTE
+
+
+def test_saved_report_and_pages_carry_the_note():
+    report = json.loads((ROOT / "leaderboards.json").read_text())
+    assert report["planner_notes"] == {"planner": NOTE}
+    for filename, _ in [*PAGES, TRACE_PAGE]:
+        page = (ROOT / filename).read_text()
+        data = page.split('<script id="report-data" type="application/json">', 1)[1]
+        assert json.dumps(NOTE)[1:-1] in data.split("</script>", 1)[0], filename
+        # The page code that shows it: the mark, the visible line and the notes list.
+        for code in (
+            "noteMark(r.planner)",
+            "${noteText()}",
+            "Object.values(plannerNotes)",
+        ):
+            assert code in page, (filename, code)
+
+
+@pytest.mark.parametrize("selected", ["overview", "agg", "slo-ranking"])
+def test_the_folded_notes_and_the_footnote_render_the_note(selected):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required to execute the HTML's JavaScript helpers")
+    template = (ROOT / "leaderboard.html").read_text()
+    notes = (
+        "const plannerNotes"
+        + template.split("const plannerNotes", 1)[1].split("const number =", 1)[0]
+    )
+    helpers = (
+        "const resourceMultiplier="
+        + template.split("const resourceMultiplier=", 1)[1].split(
+            "function footer(){", 1
+        )[0]
+    )
+    payload = {
+        "source": notes + helpers,
+        "selected": selected,
+        "report": {
+            "resource_policy": {"gpu_budget_extra_workers": 3},
+            "planner_notes": {"planner": NOTE, "keda": "<b>escaped</b>"},
+        },
+    }
+    program = """
+const fs = require('node:fs');
+const vm = require('node:vm');
+const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+const esc = v => String(v).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const result = vm.runInNewContext(data.source + '\\nJSON.stringify({methods:methods(),text:noteText(),mark:noteMark("planner"),none:noteMark("static")})', {report:data.report,selected:data.selected,esc});
+process.stdout.write(result);
+"""
+    completed = subprocess.run(
+        [node, "-e", program],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+    result = json.loads(completed.stdout)
+    assert f"<li>{NOTE}</li>" in result["methods"]
+    assert f'<span class="planner-note">† {NOTE}</span>' in result["text"]
+    assert "&lt;b&gt;escaped&lt;/b&gt;" in result["text"]
+    assert 'class="note-mark"' in result["mark"] and "†" in result["mark"]
+    assert result["none"] == ""

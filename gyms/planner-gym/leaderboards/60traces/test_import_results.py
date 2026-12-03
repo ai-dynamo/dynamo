@@ -30,7 +30,8 @@ def completed_campaign(tmp_path):
     catalog = json.loads((inputs / "catalog.json").read_text())
     references = prepare.load_references(inputs / "static-latency.json")
     policy = yaml.safe_load((GYM / "configs/60traces/comparison.yaml").read_text())
-    jobs = prepare.build_jobs(catalog, references, policy)
+    planner_configs = prepare.load_planner_configs(policy, GYM / "configs/60traces")
+    jobs = prepare.build_jobs(catalog, references, policy, planner_configs)
     cases = {c["case_id"]: c for c in catalog["cases"]}
     campaign = tmp_path / "campaign"
     campaign.mkdir()

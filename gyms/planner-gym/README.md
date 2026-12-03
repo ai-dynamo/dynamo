@@ -24,10 +24,13 @@ The Overview tab:
 4. **Mean rank** of every planner; lower is better.
 5. **Opens the full leaderboard** of that topology.
 
+† Dynamo's configuration was selected per trace, on that trace (in-sample); see
+[Current standings](#current-standings).
+
 | Planner | What it is |
 | --- | --- |
 | cloudAI-MPC | The Gym's model predictive controller ([details](docs/mpc.md)) |
-| Dynamo | The Dynamo planner |
+| Dynamo | The Dynamo planner, with its own planner configuration for each trace ([details](leaderboards/60traces/per-case-planner-config/README.md)) |
 | KEDA | Port of the KEDA/HPA scaling policy |
 | Reactive | Reactive scaling policy |
 | Static | Keeps the original fleet for the whole trace; the baseline |
@@ -98,8 +101,8 @@ prefill and decode; disaggregated serving has a prefill pool and a decode pool.
 3. **Mean rank** orders the table. The marker shows it between 1 (best) and 6.
 4. **Wins.** Traces on which the planner had the best score; a tie splits the win.
 5. **SLO success.** Mean good rate on the same traces. Read it with the rank:
-   here Dynamo meets the objectives most often and is fourth, as it also uses
-   the most GPU hours.
+   here Static meets the objectives second most often and is fourth, as it
+   uses the most GPU hours.
 
 ![Aggregated tab: goodput per GPU of every planner on every trace](docs/images/leaderboard/topology-cases.png)
 
@@ -153,7 +156,7 @@ on them.
    per GPU as before; yellow results are not penalised.
 3. **Red results** that received rank 6 in this topology.
 
-Compared with the Overview, Static and cloudAI-MPC swap second and third place
+Compared with the Overview, Static and cloudAI-MPC swap third and fourth place
 on aggregated serving, and the leaders stay.
 
 ### Traces
@@ -173,9 +176,9 @@ address names the trace (`traces.html#A-HT-S03`), so a view can be shared.
    oscillations are reversals, a pool scaled one way and then back.
 6. **SLO status.** The flag of the Latency & SLO tab.
 
-On this trace Dynamo serves 98.5% of the requests within the objectives but holds
-40 GPUs, so it is third. The Cognitive Agent serves 81.2% with 21.6 GPUs on
-average and is first. KEDA and Reactive stay at 8 GPUs and are red.
+On this trace the Cognitive Agent serves 81.2% of the requests within the
+objectives with 21.6 GPUs on average and is first. Dynamo serves 86.0% with 23.7
+GPUs and is second. KEDA and Reactive stay at 8 GPUs and are red.
 
 ![Traces tab: arrivals, queue, latency, cache use, workers and GPUs of every planner over the time of the trace](docs/images/leaderboard/trace-behavior.png)
 
@@ -196,38 +199,48 @@ KV cache utilization, prefix cache reuse, ready workers (prefill and decode
 separately on disaggregated serving) and provisioned GPUs. Each point is a mean
 over a time bucket, and a trace has at most 600 points: 5 seconds to 20 minutes
 each, by trace length. The six hours shown explain the table above: Dynamo holds
-5 workers, the Cognitive Agent moves between about 2 and 4, and KEDA and
+3 workers, the Cognitive Agent moves between about 2 and 4, and KEDA and
 Reactive stay at 1 while their ITL runs far above the 50 ms objective.
 
 ## Current standings
 
-All 360 runs were replayed on 2026-11-23 and 2026-11-24 on the plan of the
-`efficiency-plus3-20261106` campaign ([how they reproduce](docs/reproducibility.md)).
+The runs of cloudAI-MPC, KEDA, Reactive, Static and the Cognitive Agent were
+replayed on 2026-11-23 and 2026-11-24 on the plan of the
+`efficiency-plus3-20261106` campaign. Dynamo's 60 runs were replayed on
+2026-12-01 and 2026-12-02 (UTC) on the same plan, each trace with its own
+planner configuration ([how they reproduce](docs/reproducibility.md)).
 These tables are the `all` rows of
 [leaderboard-summary.csv](leaderboards/60traces/leaderboard-summary.csv).
 Every planner completed all 30 traces of each topology.
+
+Dynamo's configuration for a trace was selected on that trace, by the score
+that ranks it, so Dynamo's ranks are in-sample. The other five planners run one
+configuration on all 60 traces. The
+[per-case record](leaderboards/60traces/per-case-planner-config/README.md)
+lists every configuration, how it was selected, and Dynamo's ranks with one
+configuration per topology and with no knob set.
 
 ### Aggregated serving, 30 traces
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Cognitive Agent | 2.467 | 5.00 | 58.26% | 20,011.3 |
-| 2 | cloudAI-MPC | 2.700 | 7.50 | 57.43% | 18,821.9 |
-| 3 | Static | 2.767 | 10.50 | 63.93% | 27,718.9 |
-| 4 | Dynamo | 3.700 | 5.00 | 81.23% | 30,301.1 |
-| 5 | KEDA | 4.500 | 0.00 | 28.46% | 13,084.4 |
-| 6 | Reactive | 4.867 | 2.00 | 21.26% | 10,952.0 |
+| 1 | Dynamo | 1.483 | 19.50 | 66.49% | 18,487.6 |
+| 2 | Cognitive Agent | 3.000 | 2.00 | 58.26% | 20,011.3 |
+| 3 | cloudAI-MPC | 3.200 | 3.50 | 57.43% | 18,821.9 |
+| 4 | Static | 3.383 | 3.00 | 63.93% | 27,718.9 |
+| 5 | KEDA | 4.833 | 0.00 | 28.46% | 13,084.4 |
+| 6 | Reactive | 5.100 | 2.00 | 21.26% | 10,952.0 |
 
 ### Disaggregated serving, 30 traces
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | cloudAI-MPC | 2.517 | 12.00 | 76.93% | 18,787.5 |
-| 2 | Dynamo | 3.017 | 6.50 | 62.33% | 15,501.6 |
-| 3 | Cognitive Agent | 3.333 | 2.00 | 79.78% | 23,525.8 |
-| 4 | Static | 3.433 | 5.83 | 65.53% | 23,897.4 |
-| 5 | Reactive | 3.967 | 2.33 | 61.60% | 19,162.5 |
-| 6 | KEDA | 4.733 | 1.33 | 64.09% | 21,337.6 |
+| 1 | Dynamo | 1.367 | 19.00 | 77.86% | 18,141.6 |
+| 2 | cloudAI-MPC | 2.817 | 7.00 | 76.93% | 18,787.5 |
+| 3 | Static | 3.717 | 3.00 | 65.53% | 23,897.4 |
+| 4 | Cognitive Agent | 3.867 | 1.00 | 79.78% | 23,525.8 |
+| 5 | Reactive | 4.300 | 0.00 | 61.60% | 19,162.5 |
+| 6 | KEDA | 4.933 | 0.00 | 64.09% | 21,337.6 |
 
 The same data without a browser:
 
@@ -346,8 +359,8 @@ The curves of the Traces tab come from each run's telemetry; see
 The local `runs/efficiency-plus3-20261106/` retains the first campaign's 360
 compact exports, transfer manifests and source/runtime identity receipts. It is
 the default `--collection`, so `publish` without one puts that campaign's
-results back in place of the saved replays. Large input traces and these local
-bundles are ignored by Git.
+results back in place of the saved replays, Dynamo's per-case runs included.
+Large input traces and these local bundles are ignored by Git.
 
 The versioned compact `inputs/` remain sufficient to rebuild HTML after a fresh
 checkout. The expanded traces can be regenerated from `reproduction/` when a new

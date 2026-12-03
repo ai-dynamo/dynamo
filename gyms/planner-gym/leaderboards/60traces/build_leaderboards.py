@@ -32,6 +32,11 @@ PLANNERS = {
     "knowline31b": "Cognitive Agent",
 }
 CORE = ("mpc", "planner", "keda", "reactive", "static", "knowline31b")
+# What a reader must know about a planner's results. Every page shows the text,
+# and a mark next to the planner's name points to it.
+PLANNER_NOTES = {
+    "planner": "Dynamo runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample). Every other planner runs one configuration for all traces.",
+}
 # The label recorded in saved runs. The leaderboard shows PLANNERS instead.
 KNOWLINE_RUN_LABEL = "KnowLine-31B"
 KNOWLINE_MODEL = "PelaAI/KnowLine-31B-Gen1"
@@ -915,6 +920,7 @@ def make_report(inputs, *, include_diagnostics=True):
         "case_count": len(cases),
         "planners": {p: PLANNERS[p] for p in CORE},
         "core": list(CORE),
+        "planner_notes": {p: PLANNER_NOTES[p] for p in CORE if p in PLANNER_NOTES},
         "pages": pages,
         "input_manifest": input_manifest,
         "methodology": [
@@ -923,6 +929,7 @@ def make_report(inputs, *, include_diagnostics=True):
             "Only traces completed and validated for every compared controller enter a ranking. Failure and missing metrics stay null, never zero.",
             f"Every case allows up to {resource_policy_description(plan['policy']['resources'])}. All planners start with that original fleet; Static holds it fixed. The per-case setup lists the exact worker bounds. Active, starting and draining workers share the GPU ceiling.",
             "The main comparison covers cloudAI-MPC, Dynamo, KEDA, Reactive, Static and Cognitive Agent on 60 traces. Pending results have no score and do not enter ranks.",
+            "Dynamo runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so Dynamo's ranks are in-sample. The other planners run one configuration on all 60 traces.",
             "Cognitive Agent is a scaling agent built around the open decision model PelaAI/KnowLine-31B-Gen1, whose weights are unchanged and served locally. The agent supplies the measured observations, generates the feasible fleet options, states the efficiency objective and validates every answer before acting. Each completed cell represents one independent full-trace result.",
             "Cognitive Agent decides worker scaling; throughput, request latency and simulated GPU hours describe the serving workload, not KnowLine inference performance. Decision-call latency is recorded separately and is excluded from simulated time and GPU-hour rankings.",
             "Static uses the current validated fixed-allocation replay in every tab, including ranks, winner highlighting and latency.",

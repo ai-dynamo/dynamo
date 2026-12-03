@@ -660,6 +660,19 @@ class OrchestratorEngineAdapter:
                 self._clock.advance(delta)
 
         self._scaling_state.begin_tick()
+        self._scaling_state.observe_clock(tick_input.now_s)
+        flow = tick_input.request_flow
+        if flow is not None:
+            self._scaling_state.observe_request_flow(
+                tick_input.now_s if flow.end_s is None else flow.end_s,
+                flow.duration_s,
+                flow.arrivals,
+                flow.completions,
+            )
+            if flow.mean_request_duration_s is not None:
+                self._scaling_state.observe_request_duration(
+                    flow.mean_request_duration_s, flow.completions
+                )
         if tick_input.worker_counts is not None:
             self._scaling_state.observe_worker_counts(tick_input.worker_counts)
 

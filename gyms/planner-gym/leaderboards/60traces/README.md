@@ -78,7 +78,12 @@ requests that produced it.
 
 `inputs/results.json` contains one current record for each of 300 dynamic jobs.
 Unfinished replacements contain no previous result or score. `plan.json` defines
-the expected case/controller pairs.
+the expected case/controller pairs and the resource policy.
+`publish_latest.py` does not rewrite it: its configuration hashes are not those
+of the saved replays, and it has no planner configuration. A record's
+`configuration` holds the hash of the configuration it ran with, and a Dynamo
+record holds its planner configuration in `runtime.planner_config` of its
+result.
 The 60 Static records are in `static-latency.json`. During a rerun, unfinished
 Static records remain pending without previous metrics. Every tab uses only
 completed, validated runs for rankings, good rates and latency measurements.
@@ -145,6 +150,10 @@ CPU and KnowLine transfer manifests, validates all 360 results, reconstructs
 portable inputs, refreshes diagnoses, and writes the pages. Its defaults
 identify the source snapshot of the first `efficiency-plus3-20261106` campaign;
 the saved results are later replays of it, published with `publish_latest.py`.
+Dynamo's 60 results are runs with a planner configuration per case
+([Dynamo's row](../../docs/reproducibility.md#dynamos-row)), published the same
+way. Publishing the first campaign's collection again replaces all 360 results
+with that campaign's, Dynamo's included.
 The bundled evidence is optional for HTML regeneration: `inputs/` is
 self-contained.
 
@@ -175,3 +184,9 @@ and mobile layouts.
 figures of the Planner Gym README from the saved pages, into
 `../../docs/images/leaderboard/`. Each figure is a region of one page with
 numbered marks that the README explains. Run it after publishing results.
+
+On Linux, start the headless Chrome for `capture_figures.mjs` with software GL
+(`--use-angle=swiftshader` and `--enable-unsafe-swiftshader`). Without it the
+dialog backdrop of `diagnosis.png` is not blurred. Run `check_browser.mjs` on a
+Chrome started without these flags: with them its per-trace chart check can
+exceed the 15 s limit of the script.

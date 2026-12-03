@@ -42,6 +42,18 @@ try{
  for(const filename of ['index.html','aggregated.html','disaggregated.html','latency.html','slo-rankings.html','traces.html']){
   await navigate(filename);
   assert(await evaluate(`document.querySelectorAll('.nav a:not([hidden])').length===6`));
+  // A planner's note (Dynamo: a configuration selected per trace, in-sample) is shown on every page outside the
+  // folded notes, the folded notes repeat it, and every ranking row of that planner carries the mark that points to it.
+  const noted=await evaluate(`(()=>{
+   const notes=report.planner_notes||{},texts=Object.values(notes),shown=e=>!e.closest('details')&&e.getClientRects().length>0;
+   const rows=[...document.querySelectorAll('table.ranking tbody tr[data-planner],.latency-table tbody tr[data-planner]')].filter(r=>notes[r.dataset.planner]);
+   return {dynamo:(notes.planner||'').includes('selected per trace by its goodput per GPU on that same trace (in-sample)'),
+    visible:texts.every(t=>[...document.querySelectorAll('.planner-note')].some(e=>shown(e)&&e.textContent.includes(t))),
+    folded:[...document.querySelectorAll('details.methodology')].every(d=>texts.every(t=>d.textContent.includes(t))),
+    rows:rows.length,marked:rows.filter(r=>r.querySelector('.note-mark')).length};
+  })()`);
+  const noteRows={'index.html':2,'aggregated.html':1,'disaggregated.html':1,'latency.html':2,'slo-rankings.html':2,'traces.html':1}[filename];
+  assert.deepEqual(noted,{dynamo:true,visible:true,folded:true,rows:noteRows,marked:noteRows},filename+' planner note');
   assert(await evaluate(`Object.keys(report.experiment_setup.budget_mismatches).length===0`));
   assert(await evaluate(`(()=>{const p=report.resource_policy;const key=Number.isInteger(p.gpu_budget_extra_workers)?'baseline-plus-'+p.gpu_budget_extra_workers+'-max-workers':p.gpu_budget_multiplier+'x';return document.querySelector('[data-resource-policy="'+key+'"]')!==null;})()`));
   assert(await evaluate(`Object.values(report.experiment_setup.rows).every(s=>{const p=report.resource_policy;const expected=Number.isInteger(p.gpu_budget_extra_workers)?s.initial_gpus+p.gpu_budget_extra_workers*Math.max(...Object.values(s.gpus_per_worker)):p.gpu_budget_multiplier*s.initial_gpus;return s.gpu_budget===expected&&s.feasible_fleet_count>=1;})`));
