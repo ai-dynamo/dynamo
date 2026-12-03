@@ -1369,8 +1369,8 @@ async fn direct_request_for_a_vanished_worker_is_not_answered_by_another() {
 
 /// Direct mode sends a request to the worker it names while local fault detection inhibits that
 /// worker, ready or not. The caller selected the worker and cannot see this router's inhibition,
-/// so a refusal would repeat for as long as the inhibition lasts (#11993). Every other mode
-/// refuses the request as one the caller can retry.
+/// so a refusal would repeat for as long as the inhibition lasts (#11993). Every other non-KV
+/// mode refuses the request as one the caller can retry.
 #[tokio::test]
 #[serial_test::serial]
 async fn only_direct_mode_sends_a_request_to_the_inhibited_worker_it_names() {
@@ -1389,7 +1389,13 @@ async fn only_direct_mode_sends_a_request_to_the_inhibited_worker_it_names() {
         Context::new(content)
     };
 
-    for mode in [RouterMode::Direct, RouterMode::RoundRobin] {
+    for mode in [
+        RouterMode::Direct,
+        RouterMode::RoundRobin,
+        RouterMode::Random,
+        RouterMode::LeastLoaded,
+        RouterMode::DeviceAwareWeighted,
+    ] {
         let endpoint = component.endpoint(format!("{mode:?}").to_lowercase());
         let (client, _source_tx) = client_with_an_unready_and_a_ready_worker(&endpoint).await;
         let load_context = test_load_context(&client).await;
@@ -1434,6 +1440,7 @@ async fn only_direct_mode_sends_a_request_to_the_inhibited_worker_it_names() {
 /// Direct mode selects no worker, so a session bound to an unready worker has no other worker
 /// to move to. A request of that session that names no worker fails as one the caller can
 /// retry, the binding stays, and the session reaches its worker again once that worker is ready.
+/// The binding also stays when a request that names the worker is sent and its dispatch fails.
 #[tokio::test]
 #[serial_test::serial]
 async fn direct_session_bound_to_an_unready_worker_keeps_its_binding() {
@@ -1489,6 +1496,23 @@ async fn direct_session_bound_to_an_unready_worker_keeps_its_binding() {
         }
         assert!(dispatch.worker_ids.lock().unwrap().is_empty());
 
+        // A request of the session that names the unready worker is sent. Its dispatch fails,
+        // and the session is still bound to the worker.
+        dispatch.fails.store(true, Ordering::SeqCst);
+        let named = affinity_request("direct-bound-to-unready", Some(UNREADY_WORKER));
+        assert!(host.generate(named).await.is_err());
+        dispatch.fails.store(false, Ordering::SeqCst);
+        assert_eq!(
+            dispatch.worker_ids.lock().unwrap().as_slice(),
+            &[UNREADY_WORKER],
+            "{affinity_mode:?} affinity"
+        );
+        assert_eq!(
+            affinity.query_target(&session_id, None).unwrap(),
+            Some(bound),
+            "{affinity_mode:?} affinity, after a failed dispatch"
+        );
+
         client
             .override_discovered_instances_with_unready(vec![UNREADY_WORKER, READY_WORKER], vec![]);
         let mut stream = host
@@ -1498,7 +1522,7 @@ async fn direct_session_bound_to_an_unready_worker_keeps_its_binding() {
         while stream.next().await.is_some() {}
         assert_eq!(
             dispatch.worker_ids.lock().unwrap().as_slice(),
-            &[UNREADY_WORKER],
+            &[UNREADY_WORKER, UNREADY_WORKER],
             "{affinity_mode:?} affinity"
         );
         drop(host);

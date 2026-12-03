@@ -561,8 +561,14 @@ impl RoutingHost {
     }
 
     fn affinity_target_is_valid(&self, target: AffinityTarget) -> bool {
-        if !self.inner.client.is_instance_discovered(target.worker_id)
-            || self.inner.client.is_instance_unready(target.worker_id)
+        if !self.inner.client.is_instance_discovered(target.worker_id) {
+            return false;
+        }
+        // A binding to an unready worker is stale, except in Direct mode. Direct mode selects no
+        // worker, so it has no other worker to move the session to, and the binding stays until
+        // the worker is ready.
+        if !matches!(&self.policy, RoutingPolicy::Direct)
+            && self.inner.client.is_instance_unready(target.worker_id)
         {
             return false;
         }

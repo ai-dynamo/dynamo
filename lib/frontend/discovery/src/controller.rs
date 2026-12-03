@@ -282,8 +282,8 @@ struct DesiredGroup {
     cohorts: HashMap<String, BTreeSet<String>>,
     cohort_order: VecDeque<String>,
     reported_rejections: HashSet<String>,
-    /// The worker count last logged as below the host's minimum for a first build, so each
-    /// count is logged once while the group waits.
+    /// The worker count last logged as below the host's minimum for a build, so each count is
+    /// logged once while the group waits.
     reported_initial_worker_shortfall: Option<usize>,
     admission_tx: watch::Sender<Vec<u64>>,
     retained: Option<RetainedPipeline>,
@@ -1033,7 +1033,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                         worker_set = %key.worker_set_key,
                         workers,
                         min_initial_workers,
-                        "Worker set is not built until it has its initial workers"
+                        "Worker set build waits for its minimum of workers"
                     );
                 }
                 continue;
@@ -1388,8 +1388,8 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
     }
 }
 
-/// The cohort's worker count and the host's minimum for a first build, when the cohort is
-/// below that minimum.
+/// The cohort's worker count and the host's minimum for a build, when the cohort is below that
+/// minimum. A group that rebuilds while its committed pipeline serves is held to it as well.
 ///
 /// It reads the members in place. A cohort that waits for workers is checked on every
 /// controller turn, and a member holds its model card.
@@ -1403,13 +1403,15 @@ fn initial_worker_shortfall<H: ControllerHost>(
     if min_initial_workers == 0 {
         return None;
     }
-    // Several members can belong to one worker.
-    let mut worker_ids = members()
-        .map(|member| member.mcid.instance_id)
-        .collect::<Vec<_>>();
-    worker_ids.sort_unstable();
-    worker_ids.dedup();
-    (worker_ids.len() < min_initial_workers).then_some((worker_ids.len(), min_initial_workers))
+    // Several members can belong to one worker, so this counts distinct workers. It stops at
+    // the minimum: a cohort with enough workers can be the whole fleet.
+    let mut worker_ids = HashSet::new();
+    for member in members() {
+        if worker_ids.insert(member.mcid.instance_id) && worker_ids.len() >= min_initial_workers {
+            return None;
+        }
+    }
+    Some((worker_ids.len(), min_initial_workers))
 }
 
 fn admitted_ids(members: &[DesiredInstance]) -> Vec<u64> {
