@@ -31,7 +31,7 @@ for the deployment prerequisites and workflow.
 ## Compare Autoscaling Policies with Planner Gym
 
 **Experimental.** [Planner Gym](https://github.com/ai-dynamo/dynamo/tree/main/gyms/planner-gym)
-compares Dynamo Planner, a KEDA/HPA policy port, reactive scaling, and fixed
+compares Planner, a KEDA/HPA policy port, reactive scaling, and fixed
 capacity on the same CPU replay substrate. Its
 [getting started guide](https://github.com/ai-dynamo/dynamo/blob/main/gyms/planner-gym/docs/getting-started.md)
 runs a two-policy comparison using the public Mooncake trace bundled with
