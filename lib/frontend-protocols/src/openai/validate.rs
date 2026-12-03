@@ -23,12 +23,10 @@ pub use dynamo_protocols::validation::vllm::{
     validate_completion_logprobs as validate_logprobs, validate_min_p, validate_top_p,
 };
 
-use dynamo_runtime::config::{
-    env_is_truthy,
-    environment_names::llm::{
-        DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
-    },
+use dynamo_frontend_env::environment_names::{
+    DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
 };
+use dynamo_truthy::env_is_truthy;
 use serde_json::Value;
 
 /// Process-wide strict-schema policy, initialized before the HTTP service accepts requests.

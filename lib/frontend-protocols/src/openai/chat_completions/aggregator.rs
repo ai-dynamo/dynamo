@@ -93,7 +93,7 @@ async fn parse_complete_tool_output(
     {
         anyhow::bail!(
             "{}=2 was requested, but parser {parser:?} has no compatible v2 implementation",
-            dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION
+            dynamo_frontend_env::environment_names::DYN_PARSER_VERSION
         );
     }
     if constraint.installs_guided_json() {
@@ -1339,7 +1339,7 @@ mod tests {
         if crate::test_utils::run_isolated(
             concat!(module_path!(), "::v2_batch_parser_uses_request_tool_schema"),
             &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                dynamo_frontend_env::environment_names::DYN_PARSER_VERSION,
                 "2",
             )],
         ) {
@@ -2625,7 +2625,7 @@ mod tests {
             )
             .env(CHILD, "1")
             .env(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                dynamo_frontend_env::environment_names::DYN_PARSER_VERSION,
                 "2",
             )
             .output()
@@ -3009,7 +3009,7 @@ mod tests {
                 "::mistral_parser_confirmed_call_with_invalid_json_survives_aggregation"
             ),
             &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                dynamo_frontend_env::environment_names::DYN_PARSER_VERSION,
                 "2",
             )],
         ) {
@@ -3138,7 +3138,7 @@ mod tests {
                 "::mistral_completed_call_exemption_does_not_apply_to_kimi_k2"
             ),
             &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                dynamo_frontend_env::environment_names::DYN_PARSER_VERSION,
                 "2",
             )],
         ) {
@@ -3974,7 +3974,7 @@ mod tests {
                 )
                 .env(CHILD, version)
                 .env(
-                    dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                    dynamo_frontend_env::environment_names::DYN_PARSER_VERSION,
                     version,
                 )
                 .output()

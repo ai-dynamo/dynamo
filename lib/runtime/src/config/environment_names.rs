@@ -399,13 +399,13 @@ pub mod llm {
     /// Ignore unknown OpenAI frontend request fields. Unknown fields are dropped,
     /// not handled; known pass-through fields remain type-validated.
     pub const DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS: &str =
-        "DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS";
+        dynamo_frontend_env::environment_names::DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS;
 
     /// Skip OpenAI strict function-tool schema preflight for legacy clients.
     /// Request schemas and strictness are preserved; basic tool validation and
     /// downstream processor/backend constraints remain active.
     pub const DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: &str =
-        "DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION";
+        dynamo_frontend_env::environment_names::DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
 
     /// Render recognized control-token spellings in Jinja chat request text as
     /// ordinary text by default. Set `0`, `false`, `off`, or `no` to opt out for
@@ -467,12 +467,13 @@ pub mod llm {
     /// Accepted values are `auto`, `1`, and `2`. Explicit
     /// generations fail during preprocessor construction when the configured family has
     /// no compatible parser.
-    pub const DYN_PARSER_VERSION: &str = "DYN_PARSER_VERSION";
+    pub const DYN_PARSER_VERSION: &str = dynamo_frontend_env::environment_names::DYN_PARSER_VERSION;
 
     /// Compatibility alias for `DYN_PARSER_VERSION=2` when enabled. Uses the shared
     /// boolean parser: `1`/`true`/`on`/`yes` select V2; `0`/`false`/`off`/`no`/empty
     /// retain auto selection. True conflicts with `DYN_PARSER_VERSION=1`; false conflicts with `2`.
-    pub const DYN_ENABLE_EXPERIMENTAL_PARSERS_V2: &str = "DYN_ENABLE_EXPERIMENTAL_PARSERS_V2";
+    pub const DYN_ENABLE_EXPERIMENTAL_PARSERS_V2: &str =
+        dynamo_frontend_env::environment_names::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2;
 
     /// Rollback lever for incremental guided-tool-call streaming.
     ///
@@ -865,7 +866,8 @@ pub mod request_plane {
     /// Serialize `PreprocessedRequest.token_ids` as one packed little-endian int32 blob on
     /// binary codecs instead of a sequence. Opt-in; every msgpack worker must run a release
     /// whose readers accept the packed form.
-    pub const DYN_TOKEN_IDS_AS_BYTES: &str = "DYN_TOKEN_IDS_AS_BYTES";
+    pub const DYN_TOKEN_IDS_AS_BYTES: &str =
+        dynamo_frontend_env::environment_names::DYN_TOKEN_IDS_AS_BYTES;
 
     /// Maximum TCP request-plane message size, in bytes.
     pub const DYN_TCP_MAX_MESSAGE_SIZE: &str = "DYN_TCP_MAX_MESSAGE_SIZE";

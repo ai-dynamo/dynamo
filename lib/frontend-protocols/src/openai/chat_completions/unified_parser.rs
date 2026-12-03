@@ -135,12 +135,12 @@ pub fn selected_family(
 pub(crate) fn selected_family_for_selection(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
-    selection: dynamo_runtime::config::ParserVersion,
+    selection: dynamo_frontend_env::ParserVersion,
 ) -> Option<&'static str> {
     // Qwen3 thinking models can use Hermes syntax; reasoning-only Nemotron cards
     // do not identify their tool grammar. Auto keeps both on the legacy path.
-    if selection == dynamo_runtime::config::ParserVersion::V1
-        || (selection == dynamo_runtime::config::ParserVersion::Auto
+    if selection == dynamo_frontend_env::ParserVersion::V1
+        || (selection == dynamo_frontend_env::ParserVersion::Auto
             && tool_call_parser.is_none()
             && matches!(
                 reasoning_parser,
@@ -249,7 +249,7 @@ fn missing_family_token(
     required: &RequiredToken,
 ) -> anyhow::Result<()> {
     // DYN_PARSER_VERSION=1 selects no unified family, so the v1 parsers serve this model.
-    if super::tool_parser_v2::selected_version()? == dynamo_runtime::config::ParserVersion::V1 {
+    if super::tool_parser_v2::selected_version()? == dynamo_frontend_env::ParserVersion::V1 {
         return Ok(());
     }
     let RequiredToken {
@@ -5003,7 +5003,7 @@ pub(crate) mod tests {
         assert_eq!(
             selected_family(pair.0, pair.1),
             (super::super::tool_parser_v2::selected_version().unwrap()
-                != dynamo_runtime::config::ParserVersion::V1)
+                != dynamo_frontend_env::ParserVersion::V1)
                 .then_some("deepseek_v41")
         );
         assert_eq!(selected_batch_family(pair.0, pair.1), Some("deepseek_v41"));
@@ -5406,7 +5406,7 @@ pub(crate) mod tests {
 
     #[test]
     fn gpt_oss_aliases_select_the_unified_route_unless_v1() {
-        use dynamo_runtime::config::ParserVersion;
+        use dynamo_frontend_env::ParserVersion;
 
         for (tool, reasoning) in [
             (Some("harmony"), Some("gpt_oss")),
@@ -12254,7 +12254,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(configured_family(Some(tool), Some(reason)), Some(family));
             let selected = (super::super::tool_parser_v2::selected_version().unwrap()
-                != dynamo_runtime::config::ParserVersion::V1)
+                != dynamo_frontend_env::ParserVersion::V1)
                 .then_some(family);
             assert_eq!(
                 selected_request_family(
@@ -14121,7 +14121,7 @@ pub(crate) mod tests {
                 "::invalid_parser_version_cannot_enable_unified_routing"
             ),
             &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                dynamo_frontend_env::environment_names::DYN_PARSER_VERSION,
                 "v3",
             )],
         ) {
@@ -14138,7 +14138,7 @@ pub(crate) mod tests {
                 "::explicit_v1_rolls_back_unified_routes_in_an_isolated_process"
             ),
             &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                dynamo_frontend_env::environment_names::DYN_PARSER_VERSION,
                 "1",
             )],
         ) {
@@ -14391,7 +14391,7 @@ pub(crate) mod tests {
 
     #[test]
     fn default_v2_routing_in_isolated_processes() {
-        use dynamo_runtime::config::environment_names::llm::{
+        use dynamo_frontend_env::environment_names::{
             DYN_ENABLE_EXPERIMENTAL_PARSERS_V2, DYN_PARSER_VERSION,
         };
         const CHILD: &str = "DYNAMO_DEFAULT_V2_ROUTING_CHILD";
@@ -15810,7 +15810,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod beam_routing_tests {
     use super::*;
-    use dynamo_runtime::config::ParserVersion;
+    use dynamo_frontend_env::ParserVersion;
 
     #[tokio::test]
     async fn beam_finalization_respects_grammar_and_confirmed_eos() {

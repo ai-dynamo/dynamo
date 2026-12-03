@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-frontend-env"
+description = "Environment settings the Dynamo frontend's protocol crates read, below dynamo-runtime"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dynamo-truthy = { workspace = true }
+
+anyhow = { workspace = true }
+tracing = { workspace = true }

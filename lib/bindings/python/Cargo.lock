@@ -2270,6 +2270,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-frontend-env"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "dynamo-truthy",
+ "tracing",
+]
+
+[[package]]
 name = "dynamo-frontend-protocols"
 version = "1.8.0"
 dependencies = [
@@ -2281,6 +2290,7 @@ dependencies = [
  "chrono",
  "derive_builder",
  "dynamo-admission",
+ "dynamo-frontend-env",
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
  "dynamo-lora",
@@ -2293,6 +2303,7 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-tokenizers",
+ "dynamo-truthy",
  "futures",
  "half",
  "minijinja",
@@ -3156,6 +3167,7 @@ dependencies = [
  "derive-getters",
  "derive_builder",
  "dynamo-error",
+ "dynamo-frontend-env",
  "dynamo-metrics",
  "dynamo-truthy",
  "educe",

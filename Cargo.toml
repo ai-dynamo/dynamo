@@ -17,6 +17,7 @@ members = [
     "lib/runtime",
     "lib/tokens",
     "lib/truthy",
+    "lib/frontend-env",
     "lib/error",
     "lib/metrics",
     "lib/data-gen",
@@ -114,6 +115,7 @@ dynamo-tokenizers = { version = "=4.3.1" }
 dynamo-renderer = { version = "=10.4.3" }
 dynamo-tokens = { path = "lib/tokens", version = "1.8.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.8.0" }
+dynamo-frontend-env = { path = "lib/frontend-env", version = "1.8.0" }
 dynamo-error = { path = "lib/error", version = "1.8.0" }
 dynamo-frontend-protocols = { path = "lib/frontend-protocols", version = "1.8.0" }
 dynamo-model-card = { path = "lib/model-card", version = "1.8.0" }

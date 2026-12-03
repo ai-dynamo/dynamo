@@ -610,9 +610,7 @@ pub struct PreprocessedRequest {
 /// worker decodes the blob through rmp-serde's `deserialize_seq`, one token per
 /// byte, with no error.
 static TOKEN_IDS_AS_BYTES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    dynamo_runtime::config::env_is_truthy(
-        dynamo_runtime::config::environment_names::request_plane::DYN_TOKEN_IDS_AS_BYTES,
-    )
+    dynamo_truthy::env_is_truthy(dynamo_frontend_env::environment_names::DYN_TOKEN_IDS_AS_BYTES)
 });
 
 /// Readers decode the packed form as signed int32 (the engines' token type), so

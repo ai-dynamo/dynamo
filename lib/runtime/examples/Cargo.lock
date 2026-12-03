@@ -801,6 +801,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-frontend-env"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "dynamo-truthy",
+ "tracing",
+]
+
+[[package]]
 name = "dynamo-metrics"
 version = "1.8.0"
 dependencies = [
@@ -836,6 +845,7 @@ dependencies = [
  "derive-getters",
  "derive_builder",
  "dynamo-error",
+ "dynamo-frontend-env",
  "dynamo-metrics",
  "dynamo-truthy",
  "educe",

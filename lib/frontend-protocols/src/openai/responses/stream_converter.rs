@@ -3020,7 +3020,7 @@ mod tests {
                 "::mistral_custom_stream_keeps_confirmed_raw_input_on_interrupted_finish"
             ),
             &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                dynamo_frontend_env::environment_names::DYN_PARSER_VERSION,
                 "2",
             )],
         ) {
