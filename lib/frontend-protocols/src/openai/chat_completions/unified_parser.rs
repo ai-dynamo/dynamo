@@ -35,6 +35,7 @@
 //! to preserve, so every [`UnifiedParserEvent`] becomes its own chunk.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 use async_stream::stream;
 use dynamo_parsers::tool_calling::ToolDefinition;
@@ -360,15 +361,97 @@ impl UnifiedRequestPolicy {
         family: &str,
         content: &str,
     ) -> anyhow::Result<UnifiedParserStartingState> {
-        let inferred = if self.structured_response
-            && structured_json_response_prefill(family, content, true)?
-                == Some(UnifiedParserStartingState::Response)
+        let inferred = if !self.structured_response {
+            detect_prefill_with(family, content, quote_aware_parsing())?
+        } else if structured_json_response_prefill(family, content, true)?
+            == Some(UnifiedParserStartingState::Response)
         {
             UnifiedParserStartingState::Response
         } else {
             detect_prefill(family, content)?
         };
         Ok(self.starting_state(family, inferred))
+    }
+
+    /// Whether a structured response's leading JSON document bypasses the parser.
+    fn owns_structured_json(
+        self,
+        starting_state: UnifiedParserStartingState,
+        mode: &UnifiedToolOutputMode,
+    ) -> bool {
+        self.structured_response
+            && starting_state == UnifiedParserStartingState::Response
+            && matches!(mode, UnifiedToolOutputMode::Native)
+    }
+}
+
+/// Protect literal markers inside the leading JSON document. Parse any suffix normally.
+#[derive(Default)]
+struct StructuredJsonDocument {
+    /// Ambiguous prefixes held until JSON can be distinguished from native markup.
+    held: String,
+    opener: Option<char>,
+    started: bool,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+enum JsonDocumentScan {
+    Pending,
+    Open,
+    Closed(usize),
+    Native(usize),
+    NotJson,
+}
+
+impl StructuredJsonDocument {
+    fn scan(&mut self, text: &str) -> JsonDocumentScan {
+        for (at, character) in text.char_indices() {
+            if !self.started {
+                match (self.opener, character) {
+                    (_, ' ' | '\r' | '\n' | '\t') => continue,
+                    (None, '{' | '[') => {
+                        self.opener = Some(character);
+                        continue;
+                    }
+                    (None, '"') => {}
+                    // Rejects non-JSON openers such as Mistral's `[THINK]`.
+                    (Some('{'), '"' | '}')
+                    | (Some('['), ']' | '{' | '[' | '"' | '-' | '0'..='9' | 't' | 'f' | 'n') => {
+                        self.depth = 1;
+                    }
+                    _ => return JsonDocumentScan::NotJson,
+                }
+                self.started = true;
+            }
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if character == '\\' {
+                    self.escaped = true;
+                } else if character == '"' {
+                    self.in_string = false;
+                }
+            } else {
+                match character {
+                    // Unquoted markup cannot be JSON and must reach native recovery.
+                    '<' => return JsonDocumentScan::Native(at),
+                    '"' => self.in_string = true,
+                    '{' | '[' => self.depth += 1,
+                    '}' | ']' => self.depth -= 1,
+                    _ => {}
+                }
+            }
+            if self.depth == 0 && !self.in_string {
+                return JsonDocumentScan::Closed(at + 1);
+            }
+        }
+        if self.started {
+            JsonDocumentScan::Open
+        } else {
+            JsonDocumentScan::Pending
+        }
     }
 }
 
@@ -927,21 +1010,53 @@ fn bare_json_starting_state(family: &str) -> UnifiedParserStartingState {
 /// itself; a bare `</think>` with no opener means the prompt had already opened it; and
 /// neither marker means reasoning never ran for this turn.
 fn detect_prefill(family: &str, content: &str) -> anyhow::Result<UnifiedParserStartingState> {
+    detect_prefill_with(family, content, true)
+}
+
+/// [`detect_prefill`] under an explicit quote policy for plain batch output.
+///
+/// `quote_aware` affects only the `<think>`-marker families: with every marker quoted
+/// they would classify as `Response`, so the parser never sees markers that the
+/// streaming parser treats as controls. The other detectors classify a quoted
+/// opener-closer pair as `None`, which leaves it to the parser; they still read a lone
+/// quoted closer as `None` rather than a prompt-opened thought.
+fn detect_prefill_with(
+    family: &str,
+    content: &str,
+    quote_aware: bool,
+) -> anyhow::Result<UnifiedParserStartingState> {
     match family {
         "qwen3" | "deepseek_v4" | "deepseek_v41" | "glm47" | "kimi_k2" | "minimax_m3"
         | "nemotron_v3" | "hermes" => {
             let (opener_marker, closer_marker) = reasoning_marker_pair(family)
                 .expect("think-marker families have a configured reasoning pair");
+            let marker_position = |marker: &str| {
+                if quote_aware {
+                    first_unquoted_marker_position(content, marker)
+                } else {
+                    content.find(marker)
+                }
+            };
             // Compare FIRST-occurrence positions, not mere presence: a prompt that
             // pre-opened reasoning produces a leading `</think>` with no opener before
             // it, but a later `<think>...</think>` pair from the model can still follow
             // in the same output (e.g. after a tool-call gap). Testing "does an opener
             // exist anywhere" before "does a closer exist anywhere" would misclassify
             // that case as `None` instead of `Reasoning`.
-            let opener = first_unquoted_marker_position(content, opener_marker);
-            let closer = first_unquoted_marker_position(content, closer_marker);
+            let opener = marker_position(opener_marker);
+            let closer = marker_position(closer_marker);
+            let tool_marker = if quote_aware {
+                first_unquoted_native_tool_call_marker(content, family)
+            } else {
+                native_tool_call_start_tokens(family).and_then(|markers| {
+                    markers
+                        .iter()
+                        .filter_map(|marker| content.find(marker))
+                        .min()
+                })
+            };
             if family == "minimax_m3"
-                && first_unquoted_native_tool_call_marker(content, family).is_some_and(|tool_at| {
+                && tool_marker.is_some_and(|tool_at| {
                     opener
                         .into_iter()
                         .chain(closer)
@@ -1075,6 +1190,30 @@ fn infer_marker_prefill(content: &str, opener: &str, closer: &str) -> UnifiedPar
         (Some(open), Some(close)) if close < open => UnifiedParserStartingState::Reasoning,
         _ => UnifiedParserStartingState::None,
     }
+}
+
+const DISABLE_QUOTE_AWARE_PARSING_ENV: &str = "DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING";
+
+/// Whether quoted prose can make a control marker literal text.
+///
+/// Mirrors `dynamo-parsers-v2`, which keeps its reading private: disabled when the
+/// variable is unset or truthy, enabled by an explicit nontruthy value. Batch prose
+/// classification must apply the parser's policy, or a batch response keeps quoted
+/// markers as text while the same output streamed treats them as controls. Markers
+/// inside JSON strings stay data under either policy.
+pub(crate) fn quote_aware_parsing() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        quote_aware_setting(std::env::var_os(DISABLE_QUOTE_AWARE_PARSING_ENV).as_deref())
+    })
+}
+
+fn quote_aware_setting(disable: Option<&std::ffi::OsStr>) -> bool {
+    disable.is_some_and(|value| {
+        !value
+            .to_str()
+            .is_some_and(dynamo_parsers_v2::tool_calling::debug::is_truthy)
+    })
 }
 
 /// Marker-looking text quoted as prose is visible content, not parser control syntax.
@@ -1405,11 +1544,10 @@ fn batch_tool_output_mode(
 }
 
 const GLM_CALL_START: &str = "<tool_call>";
-const GLM_CALL_END: &str = "</tool_call>";
 /// Markers GLM's grammar holds while a prose quote is open.
 const GLM_HELD_MARKERS: [&str; 7] = [
     GLM_CALL_START,
-    GLM_CALL_END,
+    "</tool_call>",
     "<arg_key>",
     "</arg_key>",
     "<arg_value>",
@@ -1504,16 +1642,17 @@ fn glm_owns_call(text: &str) -> bool {
 fn glm_trailing_open_call(content: &str) -> Option<usize> {
     let start = content.rfind(GLM_CALL_START)?;
     let call = &content[start..];
-    (glm_owns_call(call) && !call.contains(GLM_CALL_END)).then_some(start)
+    (glm_owns_call(call) && !call.contains("</tool_call>")).then_some(start)
 }
 
-/// Resolve the input GLM's grammar still holds at EOF, as the end of the response.
+/// Resolve the input a quote-aware GLM grammar still holds at EOF, as the end of
+/// the response.
 ///
 /// A prose quote can hold markers until EOF. Quotes never span a tool call the
 /// grammar owns, so a held marker is literal only if its quote closes before the
 /// next owned call; otherwise the grammar parses from it. Returns the call the
-/// grammar cannot close without EOF, with the events before it. Their calls are
-/// numbered from `calls`, the count already parsed.
+/// grammar leaves open, with the events before it. Their calls are numbered from
+/// `calls`, the count already parsed.
 fn resolve_glm_pending(
     parser: &mut dyn UnifiedParser,
     pending: &str,
@@ -1553,10 +1692,6 @@ fn resolve_glm_pending(
                 continue;
             }
         }
-        let opens_call = marker == GLM_CALL_START;
-        if opens_call && !rest[GLM_CALL_START.len()..].contains(GLM_CALL_END) {
-            return Ok(Some(GlmUnfinishedCall { start, events }));
-        }
         parser.reset();
         parser.initialize_request(UnifiedParserInit {
             starting_state: prose.resume_state(initial),
@@ -1564,14 +1699,27 @@ fn resolve_glm_pending(
         })?;
         let mut output = UnifiedParserOutput::default();
         parser.parse_into(rest, &mut output)?;
+        let open = parser.has_pending_native_tool_call();
         let held = parser.reset();
-        if held.len() == rest.len() {
-            return Ok(opens_call.then_some(GlmUnfinishedCall { start, events }));
+        if !open && held.len() == rest.len() {
+            break;
         }
         prose.control(marker);
+        let completed: HashSet<_> = output
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                UnifiedParserEvent::ToolCall(call) if call.complete => Some(call.tool_index),
+                _ => None,
+            })
+            .collect();
         let offset = calls;
         for mut event in output.events {
             if let UnifiedParserEvent::ToolCall(call) = &mut event {
+                // Argument deltas of the call left open never complete.
+                if !completed.contains(&call.tool_index) {
+                    continue;
+                }
                 call.tool_index += offset;
                 calls = calls.max(call.tool_index + 1);
             }
@@ -1579,11 +1727,14 @@ fn resolve_glm_pending(
             events.push(event);
         }
         start = pending.len() - held.len();
+        if open {
+            return Ok(Some(GlmUnfinishedCall { start, events }));
+        }
     }
     Ok(None)
 }
 
-/// Start of the tool call GLM's grammar leaves unfinished at the end of `input`.
+/// Start of the tool call GLM's grammar leaves open at the end of `input`.
 pub(super) fn glm_unfinished_call(
     input: &str,
     starting_state: UnifiedParserStartingState,
@@ -1595,24 +1746,31 @@ pub(super) fn glm_unfinished_call(
     })?;
     let mut output = UnifiedParserOutput::default();
     parser.parse_into(input, &mut output)?;
+    let open = parser.has_pending_native_tool_call();
     let pending = parser.reset();
-    let call = resolve_glm_pending(
-        parser.as_mut(),
-        &pending,
-        GlmProse::of(&output.events),
-        starting_state,
-        0,
-    )?;
-    Ok(call.map(|call| input.len() - pending.len() + call.start))
+    let held = input.len() - pending.len();
+    if open || !quote_aware_parsing() {
+        return Ok(open.then_some(held));
+    }
+    let prose = GlmProse::of(&output.events);
+    let call = resolve_glm_pending(parser.as_mut(), &pending, prose, starting_state, 0)?;
+    Ok(call.map(|call| held + call.start))
 }
 
 /// Finish a batch GLM parse. Returns whether the output ends inside a tool call.
 fn finish_glm_batch(
     parser: &mut dyn UnifiedParser,
-    content: &str,
+    input: &str,
     init: &UnifiedParserInit,
     output: &mut UnifiedParserOutput,
 ) -> anyhow::Result<bool> {
+    if parser.has_pending_native_tool_call() {
+        return Ok(true);
+    }
+    if !quote_aware_parsing() || !input.contains(GLM_CALL_START) {
+        output.append(&mut parser.finish()?);
+        return Ok(false);
+    }
     let pending = parser.reset();
     if pending.is_empty() {
         return Ok(false);
@@ -1626,7 +1784,7 @@ fn finish_glm_batch(
     parser.reset();
     parser.initialize_request(init.clone())?;
     *output = UnifiedParserOutput::default();
-    parser.parse_into(content, output)?;
+    parser.parse_into(input, output)?;
     output.append(&mut parser.finish()?);
     Ok(false)
 }
@@ -1769,8 +1927,8 @@ enum NativeGrammarState {
     /// Qwen's XML tool-call dialect, also used by Nemotron. Parameter delimiters
     /// and literal-marker rules require dialect-specific handling.
     QwenXml(QwenXmlStreamState),
-    /// GLM's native EOF truncation check uses its grammar to distinguish unfinished
-    /// calls from literal argument text.
+    /// GLM's grammar accepts a last call without its closer at EOF; the adapter
+    /// reports that call as unfinished, after resolving input a prose quote held.
     Glm(GlmNativeStreamState),
 }
 
@@ -1794,7 +1952,8 @@ struct QwenXmlStreamState {
 
 #[derive(Default)]
 struct GlmNativeStreamState {
-    /// Generated text, replayed when EOF holds input but no unfinished call.
+    /// Generated text under quote-aware parsing, replayed when EOF holds input but
+    /// no unfinished call.
     source: String,
     prefix: Option<std::sync::Arc<str>>,
     starting_state: UnifiedParserStartingState,
@@ -1862,7 +2021,8 @@ impl GlmNativeStreamState {
         }
     }
 
-    fn observe(&mut self, events: &[UnifiedParserEvent]) {
+    fn observe(&mut self, text: &str, events: &[UnifiedParserEvent]) {
+        self.source.push_str(text);
         for event in events {
             self.prose.observe(event);
             self.emitted.observe(event);
@@ -2255,6 +2415,8 @@ pub struct ChoiceState {
     /// the request — a parser bug must not turn a served answer into a 500.
     failed: bool,
     parse_error: Option<anyhow::Error>,
+    /// Leading JSON document of a structured response, while open.
+    structured_json: Option<StructuredJsonDocument>,
 }
 
 impl ChoiceState {
@@ -2429,6 +2591,7 @@ impl ChoiceState {
             tool_emitted: false,
             failed: false,
             parse_error: None,
+            structured_json: None,
         })
     }
 
@@ -2460,9 +2623,43 @@ impl ChoiceState {
         self.parser.preserve_message_phases(enabled);
     }
 
+    fn own_structured_json_document(&mut self) {
+        self.structured_json = Some(StructuredJsonDocument::default());
+    }
+
     pub fn push(&mut self, text: &str) -> Vec<UnifiedParserEvent> {
         if self.failed {
             return text_delta(text.to_string());
+        }
+        if let Some(document) = self.structured_json.as_mut() {
+            let (end, closed) = match document.scan(text) {
+                JsonDocumentScan::Pending => {
+                    // Mistral's '[' may begin a native marker rather than a JSON array.
+                    if self.family != MISTRAL_UNIFIED_FAMILY || document.opener != Some('[') {
+                        return text_delta(text.to_string());
+                    }
+                    document.held.push_str(text);
+                    return Vec::new();
+                }
+                JsonDocumentScan::NotJson => {
+                    let mut replay = std::mem::take(&mut document.held);
+                    replay.push_str(text);
+                    self.structured_json = None;
+                    return self.push(&replay);
+                }
+                JsonDocumentScan::Open => (text.len(), false),
+                JsonDocumentScan::Closed(end) | JsonDocumentScan::Native(end) => (end, true),
+            };
+            let mut owned = std::mem::take(&mut document.held);
+            owned.push_str(&text[..end]);
+            let mut events = text_delta(owned);
+            if closed {
+                self.structured_json = None;
+                if end < text.len() {
+                    events.extend(self.push(&text[end..]));
+                }
+            }
+            return events;
         }
         if let NativeGrammarState::QwenXml(qwen) = &mut self.native_grammar_state
             && qwen.lexical_state.mode == QwenNativeLexicalMode::OutsideBlock
@@ -2524,15 +2721,16 @@ impl ChoiceState {
 
     fn parse_segment(&mut self, text: &str) -> Vec<UnifiedParserEvent> {
         match &mut self.native_grammar_state {
-            NativeGrammarState::Glm(glm) => glm.source.push_str(text),
             NativeGrammarState::QwenXml(qwen) => qwen.lexical_state.observe(text),
-            NativeGrammarState::None => {}
+            NativeGrammarState::Glm(_) | NativeGrammarState::None => {}
         }
         let mut output = UnifiedParserOutput::default();
         match self.parser.parse_into(text, &mut output) {
             Ok(()) => {
-                if let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state {
-                    glm.observe(&output.events);
+                if let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state
+                    && quote_aware_parsing()
+                {
+                    glm.observe(text, &output.events);
                 }
                 output.events
             }
@@ -2666,14 +2864,19 @@ impl ChoiceState {
     }
 
     fn finish_with_eos(&mut self, confirmed_eos: bool) -> Vec<UnifiedParserEvent> {
+        // Input that never confirmed a JSON root is parsed normally.
+        if let Some(document) = self.structured_json.take()
+            && !document.held.is_empty()
+        {
+            let mut events = self.push(&document.held);
+            events.extend(self.finish_with_eos(confirmed_eos));
+            return events;
+        }
         if self.failed {
             return Vec::new();
         }
-        if let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state
-            && glm.source.contains(GLM_CALL_START)
-        {
-            let glm = std::mem::take(glm);
-            return self.finish_glm(glm);
+        if let Some(events) = self.finish_glm() {
+            return events;
         }
         let pending_qwen_opener = match &mut self.native_grammar_state {
             NativeGrammarState::QwenXml(qwen) => std::mem::take(&mut qwen.pending_opener),
@@ -2713,10 +2916,22 @@ impl ChoiceState {
 
     /// GLM's grammar accepts a last call without its closer at EOF. Report that
     /// call as truncated and keep what the held input yields before it.
-    fn finish_glm(&mut self, mut glm: GlmNativeStreamState) -> Vec<UnifiedParserEvent> {
+    fn finish_glm(&mut self) -> Option<Vec<UnifiedParserEvent>> {
+        let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state else {
+            return None;
+        };
+        let mut glm = std::mem::take(glm);
+        if self.parser.has_pending_native_tool_call() {
+            let pending = self.parser.reset();
+            self.suppress_unfinished_call(pending.len());
+            return Some(Vec::new());
+        }
+        if !quote_aware_parsing() || !glm.source.contains(GLM_CALL_START) {
+            return None;
+        }
         let pending = self.parser.reset();
         if pending.is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let prose = std::mem::take(&mut glm.prose);
         let calls = glm.emitted.calls;
@@ -2728,19 +2943,13 @@ impl ChoiceState {
             calls,
         ) {
             Ok(Some(call)) => {
-                self.incomplete_native_call = true;
-                tracing::warn!(
-                    family = self.family,
-                    why = "truncated_native_tool_call_suppressed",
-                    suppressed_bytes = pending.len() - call.start,
-                    "suppressing unfinished native tool call"
-                );
+                self.suppress_unfinished_call(pending.len() - call.start);
                 Ok(call.events)
             }
             Ok(None) => glm.replay(self.parser.as_mut()),
             Err(error) => Err(error),
         };
-        resolved.unwrap_or_else(|error| {
+        Some(resolved.unwrap_or_else(|error| {
             tracing::warn!(
                 error = %error,
                 family = self.family,
@@ -2748,7 +2957,17 @@ impl ChoiceState {
             );
             self.failed = true;
             text_delta(pending)
-        })
+        }))
+    }
+
+    fn suppress_unfinished_call(&mut self, suppressed_bytes: usize) {
+        self.incomplete_native_call = true;
+        tracing::warn!(
+            family = self.family,
+            why = "truncated_native_tool_call_suppressed",
+            suppressed_bytes,
+            "suppressing unfinished native tool call"
+        );
     }
 
     /// Stop using the parser and surface whatever it was holding.
@@ -3326,13 +3545,22 @@ fn parse_complete_in_mode(
         }
         _ => None,
     };
-    let glm_native = family == GLM47_UNIFIED_FAMILY
-        && matches!(&effective_mode, UnifiedToolOutputMode::Native)
-        && content.contains(GLM_CALL_START);
+    let glm_native =
+        family == GLM47_UNIFIED_FAMILY && matches!(&effective_mode, UnifiedToolOutputMode::Native);
     let retained = glm_native
         .then(|| glm_trailing_open_call(content))
         .flatten()
         .unwrap_or(content.len());
+    let starting_state = policy.batch_starting_state(family, &content[..retained])?;
+    let structured_json_end = if policy.owns_structured_json(starting_state, &effective_mode) {
+        match StructuredJsonDocument::default().scan(&content[..retained]) {
+            JsonDocumentScan::Open => retained,
+            JsonDocumentScan::Closed(end) | JsonDocumentScan::Native(end) => end,
+            JsonDocumentScan::Pending | JsonDocumentScan::NotJson => 0,
+        }
+    } else {
+        0
+    };
     let init = UnifiedParserInit {
         prompt_token_ids: if family == "gpt_oss"
             && matches!(&effective_mode, UnifiedToolOutputMode::Native)
@@ -3342,7 +3570,7 @@ fn parse_complete_in_mode(
         } else {
             Vec::new()
         },
-        starting_state: policy.batch_starting_state(family, &content[..retained])?,
+        starting_state,
         tool_output_mode: effective_mode,
         ..UnifiedParserInit::default()
     };
@@ -3356,21 +3584,22 @@ fn parse_complete_in_mode(
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
-    let mut output = UnifiedParserOutput::default();
-    parser.parse_into(content, &mut output)?;
+    let (structured_json, parser_input) = content.split_at(structured_json_end);
+    let mut parsed = UnifiedParserOutput::default();
+    parser.parse_into(parser_input, &mut parsed)?;
     let incomplete_native_call = if glm_native {
-        finish_glm_batch(parser.as_mut(), content, &init, &mut output)?
+        finish_glm_batch(parser.as_mut(), parser_input, &init, &mut parsed)?
     } else {
-        output.events.extend(
-            if confirmed_eos {
-                parser.finish_at_eos()?
-            } else {
-                parser.finish()?
-            }
-            .events,
-        );
+        parsed.append(&mut if confirmed_eos {
+            parser.finish_at_eos()?
+        } else {
+            parser.finish()?
+        });
         false
     };
+    let mut output = UnifiedParserOutput::default();
+    output.push_text(structured_json);
+    output.append(&mut parsed);
     let completed_indices: HashSet<_> = output
         .events
         .iter()
@@ -4665,9 +4894,16 @@ where
                             prefix: uses_request_prefill.then(|| prefill_prefix.clone()).flatten(),
                         };
                         let cache = if uses_request_prefill { harmony_prefill_cache.as_mut() } else { None };
+                        // Only a new choice may start a new JSON document.
+                        let owns_structured_json = policy
+                            .owns_structured_json(choice_prefill.starting_state, &mode)
+                            && !records.get(&original.index).is_some_and(|record| record.detoured);
                         match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, cache) {
                             Ok(mut state) => {
                                 state.preserve_message_phases(family == MUSE_SPARK_UNIFIED_FAMILY);
+                                if owns_structured_json {
+                                    state.own_structured_json_document();
+                                }
                                 // Only a successful checkpoint replaces the request seed.
                                 // Detours use a fresh response parser and never this seed.
                                 if harmony_prefill_cache.as_mut().is_some_and(HarmonyPrefill::release_prefix) {
@@ -4993,7 +5229,7 @@ pub mod test_fixtures {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::test_fixtures::*;
     use super::*;
     use dynamo_parsers_v2::{ToolCallDelta, UnifiedParserExt};
@@ -5094,6 +5330,36 @@ mod tests {
             .iter()
             .filter_map(|response| response.data.as_ref())
             .flat_map(|data| data.inner.choices.iter())
+            .collect()
+    }
+
+    /// Calls as a streaming client receives them: the name and the joined argument
+    /// fragments of each index, in first-delta order.
+    fn streamed_calls(choices: &[&ChatChoiceStream]) -> Vec<(String, String)> {
+        let mut calls: Vec<(u32, String, String)> = Vec::new();
+        for call in choices
+            .iter()
+            .filter_map(|choice| choice.delta.tool_calls.as_ref())
+            .flatten()
+        {
+            let function = call.function.as_ref();
+            let arguments = function
+                .and_then(|function| function.arguments.as_deref())
+                .unwrap_or_default();
+            match calls.iter_mut().find(|(index, ..)| *index == call.index) {
+                Some((.., joined)) => joined.push_str(arguments),
+                None => calls.push((
+                    call.index,
+                    function
+                        .and_then(|function| function.name.clone())
+                        .unwrap_or_default(),
+                    arguments.to_string(),
+                )),
+            }
+        }
+        calls
+            .into_iter()
+            .map(|(_, name, arguments)| (name, arguments))
             .collect()
     }
 
@@ -11286,6 +11552,7 @@ mod tests {
             tool_emitted: false,
             failed: false,
             parse_error: None,
+            structured_json: None,
         };
 
         assert_eq!(
@@ -11662,7 +11929,12 @@ mod tests {
         );
     }
 
-    async fn assert_quoted_literal_streams_as_text(family: &'static str, literal: &str) {
+    async fn assert_quoted_literal_streams_as(
+        family: &'static str,
+        literal: &str,
+        expected_text: &str,
+        expected_reasoning: &str,
+    ) {
         for split in literal
             .char_indices()
             .map(|(offset, _)| offset)
@@ -11694,11 +11966,8 @@ mod tests {
                 .iter()
                 .filter_map(|choice| choice.delta.reasoning_content.as_deref())
                 .collect::<String>();
-            assert_eq!(streamed, literal, "{family} split {split}");
-            assert!(
-                reasoning.is_empty(),
-                "{family} split {split}: {reasoning:?}"
-            );
+            assert_eq!(streamed, expected_text, "{family} split {split}");
+            assert_eq!(reasoning, expected_reasoning, "{family} split {split}");
             assert!(
                 choices
                     .iter()
@@ -11708,20 +11977,53 @@ mod tests {
         }
     }
 
-    // TODO: Cover literal native tool-call opener text separately from reasoning controls.
+    /// Quoted controls stay visible text only under quote-aware parsing. By default
+    /// they are controls: the quoted span becomes reasoning in batch and streaming alike.
+    fn expected_quoted_control_output(literal: &str, control: &str) -> (String, String) {
+        if quote_aware_parsing() {
+            (literal.to_string(), String::new())
+        } else {
+            (literal.replacen(control, "", 1), "private".to_string())
+        }
+    }
+
+    #[test]
+    fn quote_aware_setting_matches_the_parser_default() {
+        // Mirrors `dynamo-parsers-v2`: unset or truthy disables quote awareness.
+        for (value, quote_aware) in [
+            (None, false),
+            (Some("1"), false),
+            (Some("TRUE"), false),
+            (Some("on"), false),
+            (Some("yes"), false),
+            (Some("0"), true),
+            (Some("false"), true),
+            (Some(""), true),
+        ] {
+            assert_eq!(
+                quote_aware_setting(value.map(std::ffi::OsStr::new)),
+                quote_aware,
+                "{value:?}"
+            );
+        }
+    }
+
+    // TODO: Cover a quoted native tool-call opener under each quote policy, separately
+    // from reasoning controls.
     #[tokio::test]
-    async fn quoted_control_markers_stay_visible_in_batch_and_streaming() {
+    async fn quoted_control_markers_follow_quote_policy_in_batch_and_streaming() {
         assert_quoted_control_markers(true, true).await;
     }
 
     #[tokio::test]
-    async fn quoted_control_markers_stay_visible_in_batch() {
+    async fn quoted_control_markers_follow_quote_policy_in_batch() {
         assert_quoted_control_markers(false, false).await;
     }
 
-    // TODO: Cover literal native tool-call opener text in native-channel batch responses.
+    // TODO: Cover a quoted native tool-call opener in native-channel batch responses
+    // under each quote policy.
     #[tokio::test]
-    async fn native_channel_quoted_control_markers_stay_visible_in_batch() {
+    async fn native_channel_quoted_control_markers_follow_quote_policy_in_batch() {
         assert_quoted_control_markers(false, true).await;
     }
 
@@ -11745,26 +12047,25 @@ mod tests {
                 _ => reasoning_marker_pair(family).unwrap(),
             };
             for quote in ['"', '\'', '`'] {
-                let literal =
-                    format!("{quote}The literal {opener}private{closer}{quote} stays visible.");
+                let control = format!("{opener}private{closer}");
+                let literal = format!("{quote}The literal {control}{quote} stays visible.");
+                let (text, reasoning) = expected_quoted_control_output(&literal, &control);
                 let parsed =
                     parse_complete(family, &literal, &GuidedToolConstraint::None, &[]).unwrap();
-                assert_eq!(parsed.text, literal, "{family} quote {quote}");
-                assert!(
-                    parsed.reasoning.is_empty(),
-                    "{family} quote {quote}: {:?}",
-                    parsed.reasoning
-                );
+                assert_eq!(parsed.text, text, "{family} quote {quote}");
+                assert_eq!(parsed.reasoning, reasoning, "{family} quote {quote}");
+                assert!(parsed.tool_calls.is_empty(), "{family} quote {quote}");
 
                 if check_streaming {
-                    assert_quoted_literal_streams_as_text(family, &literal).await;
+                    assert_quoted_literal_streams_as(family, &literal, &text, &reasoning).await;
                 }
             }
         }
 
         for quote in ['\'', '`'] {
-            let literal =
-                format!("The literal {quote}<think>private</think>{quote} stays visible.");
+            let control = "<think>private</think>";
+            let literal = format!("The literal {quote}{control}{quote} stays visible.");
+            let (text, reasoning) = expected_quoted_control_output(&literal, control);
             let parsed = parse_complete(
                 QWEN3_UNIFIED_FAMILY,
                 &literal,
@@ -11772,37 +12073,45 @@ mod tests {
                 &[],
             )
             .unwrap();
-            assert_eq!(parsed.text, literal, "quote {quote}");
-            assert!(parsed.reasoning.is_empty(), "quote {quote}");
+            assert_eq!(parsed.text, text, "quote {quote}");
+            assert_eq!(parsed.reasoning, reasoning, "quote {quote}");
             if check_streaming {
-                assert_quoted_literal_streams_as_text(QWEN3_UNIFIED_FAMILY, &literal).await;
+                assert_quoted_literal_streams_as(QWEN3_UNIFIED_FAMILY, &literal, &text, &reasoning)
+                    .await;
             }
         }
     }
 
     #[test]
-    fn marker_looking_visible_text_stays_visible_in_batch() {
-        let literal = "The literal \"</think>\" closes reasoning.";
-        let parsed = parse_complete(
-            QWEN3_UNIFIED_FAMILY,
-            literal,
-            &GuidedToolConstraint::None,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(parsed.text, literal);
-        assert!(parsed.reasoning.is_empty());
-
-        let embedded = "The string \"a </think> token\" stays visible.";
-        let parsed = parse_complete(
-            QWEN3_UNIFIED_FAMILY,
-            embedded,
-            &GuidedToolConstraint::None,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(parsed.text, embedded);
-        assert!(parsed.reasoning.is_empty());
+    fn quoted_closer_follows_quote_policy_in_batch() {
+        // By default a quoted closer still closes a prompt-opened thought.
+        for (input, reasoning, text) in [
+            (
+                "The literal \"</think>\" closes reasoning.",
+                "The literal \"",
+                "\" closes reasoning.",
+            ),
+            (
+                "The string \"a </think> token\" stays visible.",
+                "The string \"a ",
+                " token\" stays visible.",
+            ),
+        ] {
+            let parsed = parse_complete(
+                QWEN3_UNIFIED_FAMILY,
+                input,
+                &GuidedToolConstraint::None,
+                &[],
+            )
+            .unwrap();
+            if quote_aware_parsing() {
+                assert_eq!(parsed.text, input);
+                assert!(parsed.reasoning.is_empty());
+            } else {
+                assert_eq!(parsed.reasoning, reasoning);
+                assert_eq!(parsed.text, text);
+            }
+        }
     }
 
     #[test]
@@ -13736,9 +14045,15 @@ mod tests {
 
     #[test]
     fn muse_prefilled_reasoning_does_not_treat_prose_as_a_header() {
-        for reasoning in [
-            "map x to=y before answering",
-            "literal \"<|message|>\" in a thought",
+        // By default a quoted `<|message|>` is still the control token, not reasoning text.
+        let quoted_reasoning = if quote_aware_parsing() {
+            "literal \"<|message|>\" in a thought"
+        } else {
+            "literal \"\" in a thought"
+        };
+        for (reasoning, expected_reasoning) in [
+            ("map x to=y before answering", "map x to=y before answering"),
+            ("literal \"<|message|>\" in a thought", quoted_reasoning),
         ] {
             let input =
                 format!("{reasoning}<|eom|><|start|>assistant to=user<|message|>answer<|eot|>");
@@ -13749,7 +14064,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-            assert_eq!(result.reasoning, reasoning);
+            assert_eq!(result.reasoning, expected_reasoning);
             assert_eq!(result.text, "answer");
         }
     }
@@ -15357,6 +15672,198 @@ mod tests {
         assert!(streamed_reasoning.is_empty());
     }
 
+    #[test]
+    fn structured_json_document_scan_finds_the_root_end_across_chunks() {
+        fn scan(chunks: &[&str]) -> Vec<String> {
+            let mut document = StructuredJsonDocument::default();
+            chunks
+                .iter()
+                .map(|chunk| match document.scan(chunk) {
+                    JsonDocumentScan::Pending => "pending".to_string(),
+                    JsonDocumentScan::Open => "open".to_string(),
+                    JsonDocumentScan::Closed(end) => format!("closed {end}"),
+                    JsonDocumentScan::Native(end) => format!("native {end}"),
+                    JsonDocumentScan::NotJson => "not json".to_string(),
+                })
+                .collect()
+        }
+        for (chunks, expected) in [
+            (vec![r#"{"a":"}"}x"#], vec!["closed 9"]),
+            (vec![r#"[1,{"b":[2]}] tail"#], vec!["closed 13"]),
+            (vec![r#""a\"b"rest"#], vec!["closed 6"]),
+            (vec!["{}"], vec!["closed 2"]),
+            (vec!["[]"], vec!["closed 2"]),
+            (vec!["[true]"], vec!["closed 6"]),
+            // Offsets are bytes, not characters.
+            (vec![r#"{"é":"猫"}"#], vec!["closed 12"]),
+            (
+                vec![" \n", "{", r#""k":"#, "", r#""v"}"#],
+                vec!["pending", "pending", "open", "open", "closed 4"],
+            ),
+            // An escape split across chunks keeps the string open.
+            (
+                vec![r#"{"a":"\"#, r#""}"#, r#""}"#],
+                vec!["open", "open", "closed 2"],
+            ),
+            (vec![r#"{"open":"#], vec!["open"]),
+            (vec!["[TOOL_CALLS]f{}"], vec!["not json"]),
+            (vec!["[", "THINK]"], vec!["pending", "not json"]),
+            (vec!["{ <tool_call>"], vec!["not json"]),
+            (vec!["42"], vec!["not json"]),
+            (vec!["true"], vec!["not json"]),
+            (vec!["plain text"], vec!["not json"]),
+        ] {
+            assert_eq!(scan(&chunks), expected, "{chunks:?}");
+        }
+    }
+
+    #[test]
+    fn structured_json_document_is_owned_only_for_native_structured_responses() {
+        let structured = UnifiedRequestPolicy {
+            structured_response: true,
+            ..Default::default()
+        };
+        use UnifiedParserStartingState as State;
+        let plain = UnifiedRequestPolicy::default();
+        let native = UnifiedToolOutputMode::Native;
+        let guided = UnifiedToolOutputMode::GuidedJson { named_tool: None };
+        assert!(structured.owns_structured_json(State::Response, &native));
+        assert!(!structured.owns_structured_json(State::Response, &guided));
+        assert!(!structured.owns_structured_json(State::None, &native));
+        assert!(!structured.owns_structured_json(State::Reasoning, &native));
+        assert!(!plain.owns_structured_json(State::Response, &native));
+    }
+
+    #[test]
+    fn structured_json_document_hands_later_output_to_the_parser_at_every_split() {
+        let tools = to_v2_tools(Some(&weather_tools()));
+        let parsed = |text: &str| {
+            let mut parser =
+                create_unified_parser_for_family(QWEN3_UNIFIED_FAMILY, &tools).unwrap();
+            let init = UnifiedParserInit {
+                starting_state: UnifiedParserStartingState::Response,
+                ..Default::default()
+            };
+            parser.initialize_request(init).unwrap();
+            let mut output = UnifiedParserOutput::default();
+            parser.parse_into(text, &mut output).unwrap();
+            output.append(&mut parser.finish().unwrap());
+            output.events
+        };
+        let call = concat!(
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n",
+            "</parameter>\n</function>\n</tool_call>"
+        );
+        let document = r#" {"note":"<think>x</think><tool_call>y</tool_call>"}"#;
+        let string_root = r#""<think>s</think>""#;
+        for (raw, owned) in [
+            // The document stays text; a following call is still parsed.
+            (format!("{document}{call}"), document),
+            (format!("{string_root} {call}"), string_root),
+            // Output without a JSON root is parsed unchanged.
+            (format!("plain {call}"), ""),
+            (" {".to_string(), ""),
+            (format!(r#"{{"n":1,{call}"#), ""),
+            ("[THINK]plan[/THINK]".to_string(), ""),
+        ] {
+            let mut expected = text_delta(owned.to_string());
+            expected.extend(parsed(&raw[owned.len()..]));
+            let expected = dynamo_parsers_v2::assemble(&expected);
+            for split in (0..=raw.len()).filter(|split| raw.is_char_boundary(*split)) {
+                let mut state = ChoiceState::new(
+                    QWEN3_UNIFIED_FAMILY,
+                    &tools,
+                    UnifiedParserStartingState::Response,
+                    UnifiedToolOutputMode::Native,
+                    false,
+                    ArgumentFraming::default(),
+                )
+                .unwrap();
+                state.own_structured_json_document();
+                let mut events = state.push(&raw[..split]);
+                events.extend(state.push(""));
+                events.extend(state.push(&raw[split..]));
+                events.extend(state.finish());
+                let case = format!("{raw:?} split {split}");
+                assert_eq!(dynamo_parsers_v2::assemble(&events), expected, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_response_channel_markers_in_json_strings_match_batch_and_stream() {
+        let policy = UnifiedRequestPolicy {
+            structured_response: true,
+            ..Default::default()
+        };
+        let tools = weather_tools();
+        let prefills = [
+            UnifiedParserStartingState::None,
+            UnifiedParserStartingState::Reasoning,
+        ];
+        for (family, raw) in [
+            (
+                "kimi_k3",
+                r#"{"n":"<|open|>think<|sep|>a<|close|>think<|sep|><|open|>response<|sep|>"}"#,
+            ),
+            (
+                "muse_glimmer",
+                r#"{"n":"<|start|>assistant to=self<|message|>a<|eom|>","m":[1]}"#,
+            ),
+            (
+                "muse_spark",
+                r#"{"n":"<|start|>assistant to=user<|message|>a<|eot|>"}"#,
+            ),
+        ] {
+            let batch = parse_complete_with_policy(
+                family,
+                raw,
+                &GuidedToolConstraint::None,
+                &tools,
+                policy,
+            )
+            .unwrap();
+            assert_eq!(batch.text, raw, "{family} batch");
+            assert!(batch.reasoning.is_empty(), "{family} batch");
+            assert!(batch.tool_calls.is_empty(), "{family} batch");
+            // Muse Spark prompts never prefill reasoning.
+            let prefills = if family == MUSE_SPARK_UNIFIED_FAMILY {
+                &prefills[..1]
+            } else {
+                &prefills[..]
+            };
+            for &prefill in prefills {
+                for split in (0..=raw.len()).filter(|split| raw.is_char_boundary(*split)) {
+                    let outputs = apply_stream_with_policy(
+                        futures::stream::iter(vec![
+                            chunk(&raw[..split], false),
+                            chunk(&raw[split..], true),
+                        ]),
+                        Some(tools.clone()),
+                        GuidedToolConstraint::None,
+                        prefill,
+                        family,
+                        false,
+                        policy,
+                    )
+                    .collect::<Vec<_>>()
+                    .await;
+                    let case = format!("{family} {prefill:?} split {split}");
+                    let mut text = String::new();
+                    for choice in collect_choices(&outputs) {
+                        let content = &choice.delta.content;
+                        if let Some(ChatCompletionMessageContent::Text(delta)) = content {
+                            text.push_str(delta);
+                        }
+                        assert!(choice.delta.reasoning_content.is_none(), "{case}");
+                        assert!(choice.delta.tool_calls.is_none(), "{case}");
+                    }
+                    assert_eq!(text, raw, "{case}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn structured_response_reasoning_prefill_starting_with_container_matches_batch_and_stream()
      {
@@ -15447,17 +15954,28 @@ mod tests {
                     !contains_native_envelope(&quoted, family),
                     "{family} quoted control"
                 );
-                assert!(
-                    parse_complete_with_policy(
-                        family,
-                        &quoted,
-                        &constraint,
-                        &weather_tools(),
-                        UnifiedRequestPolicy::default()
-                    )
-                    .is_err(),
-                    "{family} malformed JSON string must keep its error"
+                let quoted_result = parse_complete_with_policy(
+                    family,
+                    &quoted,
+                    &constraint,
+                    &weather_tools(),
+                    UnifiedRequestPolicy::default(),
                 );
+                if quote_aware_parsing() {
+                    assert!(
+                        quoted_result.is_err(),
+                        "{family} malformed JSON string must keep its error"
+                    );
+                } else {
+                    // By default the parser reads the quoted envelope as controls.
+                    let quoted_batch = quoted_result.unwrap();
+                    assert!(
+                        !quoted_batch.reasoning.is_empty(),
+                        "{family} {constraint:?}"
+                    );
+                    assert_eq!(quoted_batch.text, "\"answer\"", "{family} {constraint:?}");
+                    assert!(quoted_batch.tool_calls.is_empty());
+                }
             }
         }
     }
@@ -15724,6 +16242,15 @@ mod tests {
     fn review_glm_pending_markers_keep_prose_quotes_and_native_payload_ownership() {
         let complete = r#"<tool_call>write_file<arg_key>content</arg_key><arg_value>say "hi</arg_value></tool_call>"#;
         let incomplete = r#"<tool_call>write_file<arg_key>content</arg_key><arg_value>"unfinished"#;
+        // By default a quoted marker in prose after the last completed call opens the
+        // unfinished call itself.
+        let quoted_marker_start = |input: &str| {
+            let after = input.strip_prefix(complete).map_or(0, |_| complete.len());
+            input[after..]
+                .find("\"<tool_call>")
+                .map(|at| after + at + 1)
+                .filter(|_| !quote_aware_parsing())
+        };
         for input in [
             format!("{complete}{incomplete}"),
             format!("{complete} The literal \"<tool_call>\" stays visible. {incomplete}"),
@@ -15731,7 +16258,7 @@ mod tests {
                 .to_string(),
         ] {
             let expected_start = if input.starts_with(complete) {
-                input.rfind(incomplete).unwrap()
+                quoted_marker_start(&input).unwrap_or_else(|| input.rfind(incomplete).unwrap())
             } else {
                 0
             };
@@ -15765,7 +16292,7 @@ mod tests {
         ] {
             assert_eq!(
                 glm_unfinished_call(&input, UnifiedParserStartingState::None).unwrap(),
-                None
+                quoted_marker_start(&input)
             );
         }
     }
@@ -15807,6 +16334,11 @@ mod tests {
                 assert_eq!(batch.text, expected_text, "batch: {input}");
             }
 
+            let streamed = if quote_aware_parsing() {
+                vec![]
+            } else {
+                vec![("write_file".to_string(), r#"{"content":"Bos"#.to_string())]
+            };
             for split in input
                 .char_indices()
                 .map(|(at, _)| at)
@@ -15839,8 +16371,9 @@ mod tests {
                     .collect();
                 assert_eq!(text, expected_text, "split={split} input={input}");
                 assert_eq!(reasoning, expected_reasoning, "split={split} input={input}");
-                assert!(
-                    choices.iter().all(|c| c.delta.tool_calls.is_none()),
+                assert_eq!(
+                    streamed_calls(&choices),
+                    streamed,
                     "split={split} input={input}"
                 );
                 assert_eq!(
@@ -15855,32 +16388,47 @@ mod tests {
     #[tokio::test]
     async fn glm_reasoning_then_unclosed_tool_call_preserves_reasoning_text_and_length() {
         let tools = write_file_tools();
-        for (input, prefill, expected_reasoning, expected_text) in [
+        // The truncated call streams its argument deltas unless an open prose quote
+        // held it until EOF.
+        for (input, prefill, expected_reasoning, expected_text, held, arguments) in [
             (
                 r#"<think>Check "quote</think>hello <tool_call>write_file<arg_key>content</arg_key><arg_value>Bos</arg_value>"#,
                 UnifiedParserStartingState::None,
                 r#"Check "quote"#,
                 "hello ",
+                true,
+                r#"{"content":"Bos""#,
             ),
             (
                 r#"Check "quote</think>hello <tool_call>write_file<arg_key>content</arg_key><arg_value>Bos</arg_value>"#,
                 UnifiedParserStartingState::Reasoning,
                 r#"Check "quote"#,
                 "hello ",
+                true,
+                r#"{"content":"Bos""#,
             ),
             (
                 r#"<think>Check "quote"</think><tool_call>write_file<arg_key>content</arg_key><arg_value>"Bos</arg_value>"#,
                 UnifiedParserStartingState::None,
                 r#"Check "quote""#,
                 "",
+                false,
+                r#"{"content":"\"Bos""#,
             ),
             (
                 r#"Check "quote"</think><tool_call>write_file<arg_key>content</arg_key><arg_value>"Bos</arg_value>"#,
                 UnifiedParserStartingState::Reasoning,
                 r#"Check "quote""#,
                 "",
+                false,
+                r#"{"content":"\"Bos""#,
             ),
         ] {
+            let streamed = if held && quote_aware_parsing() {
+                vec![]
+            } else {
+                vec![("write_file".to_string(), arguments.to_string())]
+            };
             let batch = parse_complete(
                 GLM47_UNIFIED_FAMILY,
                 input,
@@ -15922,8 +16470,9 @@ mod tests {
                     .collect();
                 assert_eq!(reasoning, expected_reasoning, "split={split} input={input}");
                 assert_eq!(text, expected_text, "split={split} input={input}");
-                assert!(
-                    choices.iter().all(|c| c.delta.tool_calls.is_none()),
+                assert_eq!(
+                    streamed_calls(&choices),
+                    streamed,
                     "split={split} input={input}"
                 );
                 assert_eq!(
@@ -15958,38 +16507,38 @@ mod tests {
         let calls = |calls: &[ChatCompletionMessageToolCall]| {
             calls
                 .iter()
-                .map(|call| {
-                    let arguments: serde_json::Value =
-                        serde_json::from_str(&call.function.arguments).unwrap();
-                    (call.function.name.clone(), arguments)
-                })
+                .map(|call| (call.function.name.clone(), call.function.arguments.clone()))
                 .collect::<Vec<_>>()
         };
-        let get_time = ("get_time".to_string(), serde_json::json!({"tz": "\"UTC\""}));
-        let paris = (
-            "get_weather".to_string(),
-            serde_json::json!({"city": "Paris"}),
-        );
-        for (input, prefill, expected_calls) in [
+        let call = |name: &str, arguments: &str| (name.to_string(), arguments.to_string());
+        let get_time = call("get_time", r#"{"tz":"\"UTC\""}"#);
+        let paris = call("get_weather", r#"{"city":"Paris"}"#);
+        // The truncated call's argument deltas, which stream only when no prose
+        // quote holds the call until EOF.
+        for (input, prefill, completed, truncated) in [
             (
                 r#"<think>Check "quote</think>hello <tool_call>get_weather<arg_key>city</arg_key><arg_value>"Bos</arg_value>"#,
                 UnifiedParserStartingState::None,
                 vec![],
+                call("get_weather", r#"{"city":"\"Bos""#),
             ),
             (
                 r#"Check "quote</think>hello <tool_call>get_weather<arg_key>city</arg_key><arg_value>"Bos</arg_value>"#,
                 UnifiedParserStartingState::Reasoning,
                 vec![],
+                call("get_weather", r#"{"city":"\"Bos""#),
             ),
             (
                 r#"<think>Check "quote</think><tool_call>get_time<arg_key>tz</arg_key><arg_value>"UTC"</arg_value></tool_call>hello <tool_call>get_weather<arg_key>city</arg_key><arg_value>Bos</arg_value>"#,
                 UnifiedParserStartingState::None,
                 vec![get_time.clone()],
+                call("get_weather", r#"{"city":"Bos""#),
             ),
             (
                 r#"<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call><think>Check "quote</think><tool_call>get_time<arg_key>tz</arg_key><arg_value>"UTC"</arg_value></tool_call>hello <tool_call>get_weather<arg_key>city</arg_key><arg_value>"Bos</arg_value>"#,
                 UnifiedParserStartingState::None,
                 vec![paris, get_time],
+                call("get_weather", r#"{"city":"\"Bos""#),
             ),
         ] {
             let batch = parse_complete(
@@ -16002,8 +16551,12 @@ mod tests {
             assert!(batch.incomplete_native_call, "batch: {input}");
             assert_eq!(batch.reasoning, r#"Check "quote"#, "batch: {input}");
             assert_eq!(batch.text, "hello ", "batch: {input}");
-            assert_eq!(calls(&batch.tool_calls), expected_calls, "batch: {input}");
+            assert_eq!(calls(&batch.tool_calls), completed, "batch: {input}");
 
+            let mut streamed = completed.clone();
+            if !quote_aware_parsing() {
+                streamed.push(truncated);
+            }
             for split in input
                 .char_indices()
                 .map(|(at, _)| at)
@@ -16019,6 +16572,14 @@ mod tests {
                 )
                 .collect::<Vec<_>>()
                 .await;
+                let context = format!("split={split} input={input}");
+                let choices = collect_choices(&output);
+                assert_eq!(streamed_calls(&choices), streamed, "{context}");
+                assert_eq!(
+                    choices.last().and_then(|choice| choice.finish_reason),
+                    Some(FinishReason::Length),
+                    "{context}"
+                );
                 let aggregated = super::super::aggregator::DeltaAggregator::apply(
                     stream::iter(output),
                     crate::openai::ParsingOptions::default(),
@@ -16026,7 +16587,6 @@ mod tests {
                 .await
                 .unwrap();
                 let choice = &aggregated.inner.choices[0];
-                let context = format!("split={split} input={input}");
                 assert_eq!(
                     choice.finish_reason,
                     Some(FinishReason::Length),
@@ -16044,7 +16604,7 @@ mod tests {
                 );
                 assert_eq!(
                     calls(choice.message.tool_calls.as_deref().unwrap_or_default()),
-                    expected_calls,
+                    completed,
                     "{context}"
                 );
             }
@@ -16052,20 +16612,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn glm_held_input_without_unfinished_call_streams_each_byte_once() {
+    async fn glm_prose_after_a_call_reaches_the_client_once() {
         let tools = weather_tools();
         let call =
             "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
-        for (input, expected_text) in [
+        let literal = r#"The literal "<tool_call>" stays visible."#;
+        // Without quote-aware parsing the quoted opener starts an unfinished call.
+        for (input, quote_aware, plain) in [
             (
                 format!("<think>plan</think>{call}Done in Paris"),
-                "Done in Paris",
+                ("Done in Paris", FinishReason::ToolCalls),
+                ("Done in Paris", FinishReason::ToolCalls),
             ),
             (
-                format!(r#"{call}The literal "<tool_call>" stays visible."#),
-                r#"The literal "<tool_call>" stays visible."#,
+                format!("{call}{literal}"),
+                (literal, FinishReason::ToolCalls),
+                (r#"The literal ""#, FinishReason::Length),
             ),
         ] {
+            let (expected_text, finish) = if quote_aware_parsing() {
+                quote_aware
+            } else {
+                plain
+            };
             let batch = parse_complete(
                 GLM47_UNIFIED_FAMILY,
                 &input,
@@ -16073,7 +16642,11 @@ mod tests {
                 &tools,
             )
             .unwrap();
-            assert!(!batch.incomplete_native_call, "batch: {input}");
+            assert_eq!(
+                batch.incomplete_native_call,
+                finish == FinishReason::Length,
+                "batch: {input}"
+            );
             assert_eq!(batch.text, expected_text, "batch: {input}");
             assert_eq!(batch.tool_calls.len(), 1, "batch: {input}");
 
@@ -16100,11 +16673,7 @@ mod tests {
                 .unwrap();
                 let choice = &aggregated.inner.choices[0];
                 let context = format!("split={split} input={input}");
-                assert_eq!(
-                    choice.finish_reason,
-                    Some(FinishReason::ToolCalls),
-                    "{context}"
-                );
+                assert_eq!(choice.finish_reason, Some(finish), "{context}");
                 assert_eq!(
                     choice.message.content,
                     Some(ChatCompletionMessageContent::Text(
@@ -16159,11 +16728,6 @@ mod tests {
             .collect::<Vec<_>>()
             .await;
             let choices = collect_choices(&output);
-            let tool_names: Vec<_> = choices
-                .iter()
-                .flat_map(|c| c.delta.tool_calls.iter().flatten())
-                .filter_map(|tc| tc.function.as_ref().and_then(|f| f.name.as_deref()))
-                .collect();
             let text: String = choices
                 .iter()
                 .filter_map(|c| match c.delta.content.as_ref() {
@@ -16171,7 +16735,15 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(tool_names, vec!["get_weather"], "terminal={terminal:?}");
+            // The unfinished sibling streamed its argument deltas and never completes.
+            assert_eq!(
+                streamed_calls(&choices),
+                [
+                    ("get_weather".to_string(), r#"{"city":"Paris"}"#.to_string()),
+                    ("get_time".to_string(), r#"{"tz":"UTC""#.to_string()),
+                ],
+                "terminal={terminal:?}"
+            );
             assert!(
                 !text.contains("<tool_call>"),
                 "terminal={terminal:?} leaked markup: {text:?}"
@@ -16205,7 +16777,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(text, quoted);
+        // Without quote-aware parsing the quoted opener starts an unfinished call.
+        let expected = if quote_aware_parsing() {
+            quoted
+        } else {
+            r#"The literal ""#
+        };
+        assert_eq!(text, expected);
         assert!(choices.iter().all(|c| c.delta.tool_calls.is_none()));
         assert_eq!(
             choices.last().and_then(|c| c.finish_reason),

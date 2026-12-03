@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::error::connection_timeout;
-use dynamo_sidecar_common::{
+use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
 };
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
@@ -16,7 +16,7 @@ use tonic::transport::Channel;
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
-pub(crate) use dynamo_sidecar_common::{
+pub(crate) use dynamo_backend_common::transport::{
     is_broken_stream, protocol_error, status_to_dynamo, stream_status_to_dynamo,
 };
 

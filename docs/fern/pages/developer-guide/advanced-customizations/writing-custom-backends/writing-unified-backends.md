@@ -957,10 +957,7 @@ inside `dynamo-runtime`:
 
    Older toolchains fail with `feature edition2024 is required`.
 
-> **Tip — local development**: while iterating against an unreleased
-> change in `dynamo-backend-common`, point the dep at a local clone:
-> `dynamo-backend-common = { path = "/path/to/dynamo/lib/backend-common" }`.
-> Switch back to the git dep before publishing your crate.
+> **Tip — local development**: while iterating against an unreleased change in `dynamo-backend-common`, point every Dynamo dependency at the same local clone, the `[dev-dependencies]` entry included: `dynamo-backend-common = { path = "/path/to/dynamo/lib/backend-common" }`. A git dependency beside a local one builds a second copy of `dynamo-backend-common`, and the two copies' types do not match. Switch back to the git deps before publishing your crate.
 
 If you'd rather develop *inside* the dynamo workspace as a new
 sub-crate, drop your crate under `dynamo/lib/` and use
@@ -1006,8 +1003,8 @@ also works — pick whichever fits your shutdown semantics.
 
 ### Rust Step 3: Wire up CLI arguments
 
-Every backend's CLI shares a common base (`--namespace`, `--component`,
-`--endpoint`, etc.) provided by `CommonArgs`. Flatten that into your
+The shared worker flags (`--namespace`, `--component`, `--endpoint`, etc.)
+are in `dynamo_backend_common::CommonArgs`. Flatten that into your
 engine's `Args` struct and add your engine-specific flags.
 
 ```rust
