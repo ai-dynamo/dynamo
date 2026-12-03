@@ -4,9 +4,9 @@
 use anyhow::Error;
 use async_stream::stream;
 use base64::Engine as _;
+use dynamo_discovery::types::openai::audios::OpenAIAudiosStreamingEngine;
+use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_error::http::HttpError;
-use dynamo_frontend_protocols::types::openai::audios::OpenAIAudiosStreamingEngine;
-use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_frontend_protocols::{
     Annotated,
     codec::SseLineCodec,
@@ -3622,9 +3622,9 @@ async fn test_pooling_family_validation_errors_are_metered() {
 // (back to a hardcoded generic 500) fails the 400 test below.
 // =============================================================================
 
+use dynamo_discovery::types::openai::images::OpenAIImagesStreamingEngine;
 use dynamo_frontend_protocols::openai::images::{NvCreateImageRequest, NvImagesResponse};
 use dynamo_frontend_protocols::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
-use dynamo_frontend_protocols::types::openai::images::OpenAIImagesStreamingEngine;
 
 /// Images engine whose stream carries a single error annotation, emulating a
 /// worker that raised during generation (Annotated::from_err on the wire).

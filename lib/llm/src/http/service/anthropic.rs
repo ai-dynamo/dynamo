@@ -37,6 +37,7 @@ use super::{
     metrics::process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     service_v2::{self, BackendErrorCheck},
 };
+use dynamo_discovery::types::Annotated;
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::input_trigger::classify_anthropic_request;
 use dynamo_frontend_protocols::anthropic::stream_converter::AnthropicStreamConverter;
@@ -54,7 +55,6 @@ use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse, aggregator::ChatCompletionAggregator,
 };
-use dynamo_frontend_protocols::types::Annotated;
 use dynamo_frontend_protocols::unified::UnifiedRequest;
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightGuard};
@@ -1657,7 +1657,7 @@ mod tests {
     async fn anthropic_selection_keeps_canonical_model_after_alias_reassignment() {
         let service = service_v2::HttpService::builder().build().unwrap();
         let state = service.state_clone();
-        let engine: dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
+        let engine: dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
             Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
                 dynamo_discovery::engines::make_echo_engine(),
             ));

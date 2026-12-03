@@ -8,11 +8,11 @@ use super::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse,
 };
+use dynamo_error::annotated::Annotated;
 use dynamo_protocols::types::{
     ChatCompletionMessageToolCallChunk, CustomToolCall, CustomToolCallStream, FinishReason,
     FunctionType,
 };
-use dynamo_runtime::protocols::annotated::Annotated;
 use futures::{Stream, StreamExt};
 use std::collections::{BTreeMap, HashSet};
 

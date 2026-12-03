@@ -20,6 +20,7 @@ testing = []
 [dependencies]
 # repo
 dynamo-admission = { workspace = true }
+dynamo-error = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-kv-hints = { workspace = true }
 dynamo-lora = { workspace = true }

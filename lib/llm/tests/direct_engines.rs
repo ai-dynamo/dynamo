@@ -19,10 +19,10 @@ use dynamo_backend_common::{
     KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration,
     PreprocessedRequest, WorkerConfig, chunk,
 };
-use dynamo_discovery::{ModelManager, ModelWatcher};
-use dynamo_frontend_protocols::types::openai::chat_completions::{
+use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
+use dynamo_discovery::{ModelManager, ModelWatcher};
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::router_config::RouterConfig;
 use dynamo_runtime::discovery::DiscoveryQuery;

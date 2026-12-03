@@ -3461,7 +3461,7 @@ mod tests {
     }
 
     fn make_chat_engine()
-    -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
+    -> dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine {
         Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
             dynamo_discovery::engines::make_echo_engine(),
         ))

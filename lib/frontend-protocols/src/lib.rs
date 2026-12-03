@@ -30,14 +30,13 @@ mod test_utils;
 
 /// The token ID type
 pub type TokenIdType = u32;
-pub use dynamo_runtime::engine::DataStream;
+/// A boxed stream of `T`. It names the same type as `dynamo_runtime::engine::DataStream`,
+/// so values pass between the two unchanged.
+pub type DataStream<T> = std::pin::Pin<Box<dyn futures::Stream<Item = T> + Send>>;
 
-// TODO: This is an awkward dependency that we need to address
-// Originally, all the Annotated/SSE Codec bits where in the LLM protocol module; however, [Annotated]
-// has become the common response envelope for dynamo.
-// We may want to move the original Annotated back here and has a Infallible conversion to the the
-// ResponseEnvelop in dynamo.
-pub use dynamo_runtime::protocols::annotated::Annotated;
+/// The response envelope of every Dynamo stream. It lives in `dynamo-error`, so this
+/// crate carries it without linking the runtime.
+pub use dynamo_error::Annotated;
 
 /// The LLM responses have multiple different fields and nests of objects to get to the actual
 /// text completion returned. This trait can be applied to the `choice` level objects to extract

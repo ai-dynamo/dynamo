@@ -2724,6 +2724,7 @@ dependencies = [
  "chrono",
  "derive_builder",
  "dynamo-admission",
+ "dynamo-error",
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
  "dynamo-lora",

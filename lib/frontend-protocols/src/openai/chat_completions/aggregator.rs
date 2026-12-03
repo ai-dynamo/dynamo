@@ -20,9 +20,9 @@ use crate::{
     openai::ParsingOptions,
 };
 
+use crate::DataStream;
+use dynamo_error::DynamoError;
 use dynamo_protocols::types::ChatCompletionMessageContent;
-use dynamo_runtime::engine::DataStream;
-use dynamo_runtime::error::DynamoError;
 
 fn is_harmony_parser(parser: &str) -> bool {
     parser == "harmony"
@@ -759,7 +759,7 @@ impl DeltaAggregator {
         if reparse_text && selected_unified_family.is_none() {
             let version = super::tool_parser_v2::selected_version().map_err(|error| {
                 DynamoError::builder()
-                    .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
+                    .class(dynamo_error::ErrorClass::InvalidRequest)
                     .diagnostic(error.to_string())
                     .build()
             })?;
@@ -774,7 +774,7 @@ impl DeltaAggregator {
             )
             .map_err(|error| {
                 DynamoError::builder()
-                    .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
+                    .class(dynamo_error::ErrorClass::InvalidRequest)
                     .diagnostic(error.to_string())
                     .build()
             })?;
@@ -848,7 +848,7 @@ impl DeltaAggregator {
                         if family == dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY =>
                     {
                         return Err(DynamoError::builder()
-                            .class(dynamo_runtime::error::ErrorClass::Internal)
+                            .class(dynamo_error::ErrorClass::Internal)
                             .diagnostic(format!("Invalid Beam tool output: {error}"))
                             .build());
                     }
@@ -4459,7 +4459,7 @@ mod tests {
 
     #[tokio::test]
     async fn preserves_typed_error_after_partial_output() {
-        use dynamo_runtime::error::{BackendError, ErrorType};
+        use dynamo_error::{BackendError, ErrorType};
 
         let partial = create_test_delta(
             0,

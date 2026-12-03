@@ -13,12 +13,12 @@ use crate::{
         service_v2::{self, HttpService},
     },
 };
+use dynamo_discovery::types::openai::chat_completions::{
+    NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+};
 use dynamo_discovery::{
     ChatEngineFactoryCallback, ModelManager, ModelUpdate, ModelWatcher,
     engines::StreamingEngineAdapter,
-};
-use dynamo_frontend_protocols::types::openai::chat_completions::{
-    NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
 use dynamo_model_card::{
     endpoint_type::EndpointType, local_model::runtime_config::TokenizerBackend,
@@ -484,7 +484,7 @@ fn update_model_metrics(
 mod tests {
     use super::*;
     use dynamo_discovery::engines::make_echo_engine;
-    use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+    use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
     use dynamo_kv_router::config::KvRouterConfig;
     use dynamo_model_card::model_card::{LoraInfo, ModelDeploymentCard};
 

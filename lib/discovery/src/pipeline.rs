@@ -14,9 +14,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 
-use dynamo_frontend_protocols::types::{
-    Annotated, openai::chat_completions::OpenAIChatCompletionsStreamingEngine,
-};
+use crate::types::{Annotated, openai::chat_completions::OpenAIChatCompletionsStreamingEngine};
 use dynamo_frontend_protocols::worker::llm_backend::{
     BackendOutput, LLMEngineOutput, PreprocessedRequest,
 };
@@ -51,9 +49,7 @@ pub type PrefillRoutedEngine = dynamo_runtime::pipeline::ServiceEngine<
         dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest,
     >,
     dynamo_runtime::pipeline::ManyOut<
-        dynamo_frontend_protocols::types::Annotated<
-            dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
-        >,
+        crate::types::Annotated<dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput>,
     >,
 >;
 
