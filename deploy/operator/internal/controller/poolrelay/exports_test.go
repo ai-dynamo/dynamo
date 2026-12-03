@@ -1228,6 +1228,9 @@ func TestRelayWithoutAClusterIDRunsUnderTheClusterSetID(t *testing.T) {
 		routingPool string
 		// defaultClusterID is the operator's multiCluster.clusterId.
 		defaultClusterID string
+		// globalDiscovery gives the Relay a globalDiscovery block, and the operator a
+		// Global Discovery URL unless noURL.
+		globalDiscovery, noURL bool
 		// wantClusterID is the cluster ID that the Relay runs under, if it runs.
 		wantClusterID string
 		// wantHeld is part of the message with which the Relay is held as it is.
@@ -1257,6 +1260,18 @@ func TestRelayWithoutAClusterIDRunsUnderTheClusterSetID(t *testing.T) {
 			name: "with a clusterId, DYN_RELAY_ROUTING_POOL names the same cluster", clusterID: "west", watched: true,
 			property: "east", routingPool: "west/inference/green", wantClusterID: "west",
 		},
+		{
+			name: "the pool is published under the cluster's ID", watched: true, property: "east",
+			globalDiscovery: true, wantClusterID: "east",
+		},
+		{
+			name: "the pool is published under the operator's multiCluster.clusterId", exportsOff: true,
+			defaultClusterID: "fleet-east", globalDiscovery: true, wantClusterID: "fleet-east",
+		},
+		{
+			name: "a missing cluster ID holds the Relay ahead of a missing Global Discovery URL", watched: true,
+			noProperty: true, globalDiscovery: true, noURL: true, wantHeld: "does not exist",
+		},
 		{name: "with standard MCS but no watch, a Relay needs a cluster ID", property: "east", wantHeld: "restart the operator"},
 		{name: "without the pool's exports a Relay needs a cluster ID", exportsOff: true, property: "east", wantHeld: "set clusterId or multiCluster.clusterId"},
 		{name: "a failed read fails the reconcile instead of holding the Relay", watched: true, property: "east", readFails: true},
@@ -1272,6 +1287,9 @@ func TestRelayWithoutAClusterIDRunsUnderTheClusterSetID(t *testing.T) {
 			relay.Spec.ClusterID = tc.clusterID
 			if tc.routingPool != "" {
 				relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_RELAY_ROUTING_POOL", Value: tc.routingPool}}
+			}
+			if tc.globalDiscovery {
+				relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{}
 			}
 			poolRelayService := multicluster.PoolRelayServiceName(relay.Name)
 			objects := append([]client.Object{dgd, relay}, poolServices(t, scheme, relay, dgd, poolRelayService)...)
@@ -1291,6 +1309,9 @@ func TestRelayWithoutAClusterIDRunsUnderTheClusterSetID(t *testing.T) {
 			r := newExportTestReconciler(fakeClient, events.NewFakeRecorder(20), configv1alpha1.MCSImplementationStandard, exportTestVersion)
 			r.exports.clusterPropertyWatched = tc.watched
 			r.clusterID = tc.defaultClusterID
+			if tc.globalDiscovery && !tc.noURL {
+				r.globalDiscovery = configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/"}
+			}
 			if tc.exportsOff {
 				r.exports = nil
 			}
@@ -1320,6 +1341,12 @@ func TestRelayWithoutAClusterIDRunsUnderTheClusterSetID(t *testing.T) {
 				g.Expect(deploymentErr).NotTo(gomega.HaveOccurred())
 				g.Expect(deployment.Spec.Template.Spec.Containers[0].Args).To(gomega.Equal(
 					[]string{"--cluster-id", tc.wantClusterID, "--sources-file", sourcesFilePath, "--bind", "0.0.0.0:5561"}))
+				if tc.globalDiscovery {
+					t.Log("The pool's name starts with the same cluster ID")
+					g.Expect(deployment.Spec.Template.Spec.Containers[0].Env).To(gomega.ContainElement(corev1.EnvVar{
+						Name: "DYN_RELAY_ROUTING_POOL", Value: tc.wantClusterID + "/" + relay.Namespace + "/" + relay.Name,
+					}))
+				}
 			}
 		})
 	}
