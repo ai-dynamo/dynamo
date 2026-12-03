@@ -156,12 +156,51 @@ def test_preparation_and_capture_modes_reach_scoring(
     expected_rate = 2 if mode == "summary" else 1.5
     assert result["metrics"]["goodput_rps"] == expected_rate
     assert calls[0]["capture_per_request"] is (mode == "memory")
+    # Per-tick planner diagnostics stay on unless a config turns them off.
+    assert calls[0]["capture_planner_details"] is True
     assert calls[0]["substrate_config"]["ttft_ms"] == 100
     assert calls[0]["substrate_config"]["itl_ms"] == 10
     assert result["evaluation"]["trace"]["transformed"]
     assert result["evaluation"]["preparation"]["output"]["request_count"] == 6
     assert result["execution"]["setup_wall_s"] >= 0
     assert result["execution"]["replay_wall_s"] >= 0
+
+
+@pytest.mark.parametrize("limits", [None, {"min_total": 1, "max_total": 2}])
+def test_gpu_budget_is_held_in_transitions_only_with_worker_limits(
+    raw_match, tmp_path, monkeypatch, limits
+):
+    if limits is not None:
+        raw_match["backend"]["worker_limits"] = limits
+    config = _parse(raw_match, tmp_path)
+    calls = []
+
+    def replay(**kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("stop after the replay call")
+
+    fake = types.ModuleType("autoscaling_arena.runners.sims")
+    fake.run_arena_replay = replay
+    monkeypatch.setitem(sys.modules, "autoscaling_arena.runners.sims", fake)
+    monkeypatch.setattr(
+        match_runner, "_build_sim_factory", lambda *args, **kwargs: object()
+    )
+    monkeypatch.setattr(
+        match_runner, "_limit_sim_factory", lambda factory, *args: factory
+    )
+    (result,) = match_runner.execute_match_config(config)["results"]
+    assert result["status"] == "failed"
+    # Without worker limits a match keeps Dynamo's own replay adapter.
+    assert calls[0]["hold_gpu_budget"] is (limits is not None)
+
+
+def test_planner_details_can_be_turned_off_per_match(raw_match, tmp_path):
+    assert _parse(raw_match, tmp_path).backend.replay.planner_details is True
+    raw_match["backend"]["replay"]["planner_details"] = False
+    assert _parse(raw_match, tmp_path).backend.replay.planner_details is False
+    raw_match["backend"]["replay"]["planner_details"] = "no"
+    with pytest.raises(MatchConfigError, match="backend.replay.planner_details"):
+        _parse(raw_match, tmp_path)
 
 
 def test_profile_conflicts_and_summary_policy_fail_before_replay(raw_match, tmp_path):

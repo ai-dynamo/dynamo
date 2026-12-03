@@ -108,6 +108,8 @@ def test_all_generated_configs_preserve_each_cases_gpu_budget(campaign, tmp_path
         assert resolved.expected_runs == 1
         assert resolved.execution.max_parallel_runs == 1
         assert resolved.backend.replay.request_capture == "jsonl"
+        # Full traces keep no per-tick planner charts; other matches keep them.
+        assert resolved.backend.replay.planner_details is False
         assert resolved.backend.planner_config["report_interval_hours"] is None
         if job["planner"] == "static":
             assert scaler.type == "static"

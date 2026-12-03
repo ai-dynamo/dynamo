@@ -356,6 +356,7 @@ class ReplayConfig:
     concurrency: Optional[int] = None
     telemetry_sample_interval_s: Optional[float] = 5.0
     request_capture: str = "memory"
+    planner_details: bool = True
 
 
 @dataclass(frozen=True)
@@ -863,6 +864,7 @@ def _parse_sim_backend(data: Mapping[str, Any], *, base_dir: Path) -> SimBackend
             "model_name",
             "telemetry_sample_interval_s",
             "request_capture",
+            "planner_details",
         },
         "backend.replay",
     )
@@ -877,6 +879,9 @@ def _parse_sim_backend(data: Mapping[str, Any], *, base_dir: Path) -> SimBackend
         raise MatchConfigError(
             "backend.replay.request_capture: expected memory, jsonl, or summary"
         )
+    planner_details = _boolean(
+        replay_data.get("planner_details", True), "backend.replay.planner_details"
+    )
     concurrency = (
         None
         if concurrency_raw is None
@@ -1006,6 +1011,7 @@ def _parse_sim_backend(data: Mapping[str, Any], *, base_dir: Path) -> SimBackend
             concurrency=concurrency,
             request_capture=request_capture,
             telemetry_sample_interval_s=telemetry_sample_interval_s,
+            planner_details=planner_details,
         ),
         autoscalers=autoscalers,
         planner_config_path=planner_config_path,

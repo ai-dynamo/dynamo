@@ -30,14 +30,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 
-from autoscaling_arena.runners.budgeted_replay import (
-    BudgetedReplayPlannerAdapter as ReplayPlannerAdapter,
-)
+from autoscaling_arena.runners.budgeted_replay import BudgetedReplayPlannerAdapter
 
 from dynamo._core import run_mocker_trace_replay as _run_mocker_trace_replay
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.engine_protocol import EngineProtocol
 from dynamo.planner.core.types import TrafficObservation, WorkerCapabilities
+from dynamo.planner.offline.replay_adapter import ReplayPlannerAdapter
 from dynamo.planner.offline.trace_data import extract_traffic_observations_from_trace
 from dynamo.replay import planner as _replay_planner
 from dynamo.replay.config import load_engine_args as _load_engine_args
@@ -1431,7 +1430,8 @@ def run_arena_replay(
     sla_itl_ms: Optional[float] = None,
     sla_e2e_ms: Optional[float] = None,
     capture_per_request: bool = True,
-    capture_planner_details: bool = False,
+    capture_planner_details: bool = True,
+    hold_gpu_budget: bool = False,
     telemetry_sample_interval_s: Optional[float] = 5.0,
     telemetry_jsonl_path: Optional[str] = None,
     ais_bootstrap: bool = True,
@@ -1476,6 +1476,9 @@ def run_arena_replay(
             replay report so the scorecard can evaluate multiple SLO profiles.
         capture_planner_details: retain per-tick planner diagnostics and charts.
             Lifecycle and scaling events are always retained for exact scoring.
+        hold_gpu_budget: count starting and draining workers against the GPU
+            budget, and admit a scale-up only against GPUs that are free.
+            Without it the budget bounds the target fleet only.
         telemetry_sample_interval_s: simulated-time cadence for persisted
             replay telemetry. ``None`` disables telemetry capture.
         telemetry_jsonl_path: optional durable JSONL destination for the replay
@@ -1612,7 +1615,10 @@ def run_arena_replay(
         engine, telemetry_sample_interval_s=telemetry_sample_interval_s
     )
     warmup_observations = _planner_warmup_observations(config, engine)
-    adapter = ReplayPlannerAdapter(
+    adapter_class = (
+        BudgetedReplayPlannerAdapter if hold_gpu_budget else ReplayPlannerAdapter
+    )
+    adapter = adapter_class(
         planner_config=config,
         engine=engine,
         capabilities=capabilities,

@@ -112,6 +112,20 @@ Summary mode omits request capture and uses native aggregates. With an ITL
 constraint it requires `short_output_itl: skip`; explicit windows require
 memory or JSONL. Truncated request capture fails scoring.
 
+`backend.replay.planner_details: false` drops the per-tick planner diagnostics
+and charts of a run, which a long trace does not need in memory. Scaling and
+lifecycle events are kept for scoring either way. The default is `true`.
+
+`backend.worker_limits` (`min_total`, `max_total`) bounds the total number of
+workers across the pools. With it, every autoscaler is held to the
+whole-worker fleets that fit these limits, the pool bounds and
+`backend.gpu_budget`: a request for another fleet is moved to the nearest
+feasible one and recorded in the run's `worker-limit-decisions.jsonl`.
+Starting and draining workers then count against the budget, so a scale-up
+waits for GPUs that are still draining, and a pool's maximum may be larger
+than the budget alone would allow. Without `worker_limits` a match is
+unchanged: the budget bounds the target fleet only.
+
 `fail` preserves the default AIPerf-style treatment of undefined ITL for a
 one-token output; `skip` matches native replay for that case. Failed requests
 still fail, and zero-token outputs cannot satisfy token-latency constraints.

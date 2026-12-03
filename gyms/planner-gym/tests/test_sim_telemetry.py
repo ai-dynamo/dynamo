@@ -714,7 +714,7 @@ def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
             assert config.advisory is False
             assert kwargs["warmup_observations"] is None
             assert kwargs["benchmark_granularity"] == 8
-            assert kwargs["capture_details"] is False
+            assert kwargs["capture_details"] is True
 
         def __enter__(self):
             lifecycle.append("enter")
@@ -757,6 +757,8 @@ def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
         sims_module, "WorkerCapabilities", lambda **kwargs: capabilities
     )
     monkeypatch.setattr(sims_module, "ReplayPlannerAdapter", FakeAdapter)
+    # A replay uses Dynamo's own adapter unless it is asked to hold the budget.
+    monkeypatch.setattr(sims_module, "BudgetedReplayPlannerAdapter", None)
     monkeypatch.setattr(sims_module, "_run_mocker_trace_replay", fake_runtime)
     monkeypatch.setattr(
         sims_module,

@@ -1081,6 +1081,9 @@ def _run_sim_item(
         "sla_itl_ms": profile.itl_ms,
         "sla_e2e_ms": profile.e2e_ms,
         "capture_per_request": backend.replay.request_capture == "memory",
+        "capture_planner_details": backend.replay.planner_details,
+        # Worker limits come with the budget held while workers start and drain.
+        "hold_gpu_budget": backend.worker_limits is not None,
         "telemetry_sample_interval_s": (backend.replay.telemetry_sample_interval_s),
         "telemetry_jsonl_path": (
             str(run_dir / "telemetry.jsonl")

@@ -232,6 +232,35 @@ def _replay_setup(monkeypatch, factory, *, mode="agg", dp_size=8, prefill_dp_siz
     return seen
 
 
+@pytest.mark.parametrize("hold", [False, True])
+def test_replay_holds_the_gpu_budget_in_transitions_only_on_request(monkeypatch, hold):
+    pytest.importorskip(
+        "dynamo._core", reason="requires the optional native replay runtime"
+    )
+    sims = pytest.importorskip("autoscaling_arena.runners.sims")
+    built = []
+
+    def adapter(name):
+        def capture(**kwargs):
+            built.append(name)
+            raise _SetupCaptured
+
+        return capture
+
+    monkeypatch.setattr(sims, "ReplayPlannerAdapter", adapter("dynamo"))
+    monkeypatch.setattr(sims, "BudgetedReplayPlannerAdapter", adapter("budgeted"))
+    factory, _ = _sim_factory("keda")
+    with pytest.raises(_SetupCaptured):
+        sims.run_arena_replay(
+            trace_file="unused.jsonl",
+            autoscaler=factory,
+            substrate_config={"mode": "agg"},
+            extra_engine_args=_engine_args(1),
+            hold_gpu_budget=hold,
+        )
+    assert built == ["budgeted" if hold else "dynamo"]
+
+
 def _sim_factory(autoscaler_type, *, topology="agg", config=None):
     match_config = importlib.import_module("autoscaling_arena.match_config")
     match_runner = importlib.import_module("autoscaling_arena.match_runner")

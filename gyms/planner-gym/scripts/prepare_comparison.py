@@ -317,7 +317,8 @@ def make_config(
     backend["autoscalers"] = [
         {"name": NAMES[identity], "type": planner, "start": start, "config": parameters}
     ]
-    backend["replay"].update(request_capture="jsonl")
+    # Full traces: stream request results and keep no per-tick planner charts.
+    backend["replay"].update(request_capture="jsonl", planner_details=False)
     backend.setdefault("planner_config", {}).update(RUNNER_PLANNER_CONFIG)
     if planner == "static":
         backend["autoscalers"][0].pop("start")
