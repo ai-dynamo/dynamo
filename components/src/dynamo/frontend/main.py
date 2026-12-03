@@ -529,7 +529,6 @@ async def async_main():
         "router_config": router_config,
         "migration_limit": config.migration_limit,
         "metrics_prefix": metrics_prefix,
-        "enable_anthropic_api": config.enable_anthropic_api,
         "enable_systemone_api": config.enable_systemone_api,
         "strip_anthropic_preamble": config.strip_anthropic_preamble,
         "reject_media": config.reject_media,

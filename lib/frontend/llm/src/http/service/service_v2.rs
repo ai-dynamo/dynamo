@@ -192,6 +192,7 @@ pub struct State {
     // Frontend API behavior read by request handlers after the service is built.
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
+    anthropic_api_enabled: bool,
     generate_api_enabled: bool,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
@@ -258,6 +259,7 @@ struct StateConfig {
     metrics_config: MetricsConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
+    anthropic_api_enabled: bool,
     generate_api_enabled: bool,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
@@ -518,6 +520,7 @@ impl State {
             cancel_token,
             frontend_api_config: config.frontend_api_config,
             responses_api_enabled: config.responses_api_enabled,
+            anthropic_api_enabled: config.anthropic_api_enabled,
             generate_api_enabled: config.generate_api_enabled,
             sse_keep_alive: config.sse_keep_alive,
             streaming_backend_error_check: config.streaming_backend_error_check,
@@ -604,7 +607,7 @@ impl State {
                 EndpointType::Responses,
             ),
             (
-                model.has_chat_engine() && self.anthropic_api_enabled(),
+                model.has_chat_engine() && self.anthropic_api_enabled,
                 EndpointType::AnthropicMessages,
             ),
             (model.has_completions_engine(), EndpointType::Completion),
@@ -701,11 +704,6 @@ impl State {
     /// Returns true if Anthropic billing preamble stripping is enabled.
     pub fn strip_anthropic_preamble_enabled(&self) -> bool {
         self.frontend_api_config.anthropic().strip_preamble()
-    }
-
-    /// Returns true if the Anthropic Messages API is enabled by service config.
-    pub fn anthropic_api_enabled(&self) -> bool {
-        self.frontend_api_config.anthropic().enabled()
     }
 
     /// Returns true if streaming tool call dispatch is enabled.
@@ -830,6 +828,9 @@ pub struct HttpServiceConfig {
 
     #[builder(default = "true")]
     enable_responses_endpoints: bool,
+
+    #[builder(default = "true")]
+    enable_anthropic_endpoints: bool,
 
     /// OpenAI-compatible Batch API placeholders. Disabled by default until
     /// batch storage and job lifecycle support are implemented; when enabled,
@@ -963,10 +964,6 @@ impl HttpService {
 
     pub fn model_manager(&self) -> &ModelManager {
         self.state().manager()
-    }
-
-    pub fn anthropic_api_enabled(&self) -> bool {
-        self.state().anthropic_api_enabled()
     }
 
     pub(crate) fn generate_engine_capabilities(&self) -> Vec<&'static str> {
@@ -1307,7 +1304,7 @@ impl HttpServiceConfigBuilder {
         let metrics_config = config.metrics_config.clone();
         let model_ready_metrics_prefix = metrics_config.prefix();
         let frontend_api_config = config.frontend_api_config.clone();
-        let anthropic_endpoints_enabled = frontend_api_config.anthropic().enabled();
+        let anthropic_endpoints_enabled = config.enable_anthropic_endpoints;
         let systemone_enabled = frontend_api_config.systemone_enabled();
         let generate_routes = configured_generate_routes(config.enable_engine_apis)?;
         let generate_engine_capabilities = generate_routes
@@ -1337,6 +1334,7 @@ impl HttpServiceConfigBuilder {
                 metrics_config,
                 frontend_api_config,
                 responses_api_enabled: config.enable_responses_endpoints,
+                anthropic_api_enabled: anthropic_endpoints_enabled,
                 generate_api_enabled: !generate_routes.is_empty(),
                 nvext_enabled,
                 sse_keep_alive: config.sse_keep_alive,
@@ -1642,14 +1640,6 @@ impl HttpServiceConfigBuilder {
         self
     }
 
-    pub fn enable_anthropic_endpoints(mut self, enabled: bool) -> Self {
-        self.frontend_api_config
-            .get_or_insert_with(FrontendApiConfig::default)
-            .anthropic_mut()
-            .set_enabled(enabled);
-        self
-    }
-
     pub fn strip_anthropic_preamble(mut self, enabled: bool) -> Self {
         self.frontend_api_config
             .get_or_insert_with(FrontendApiConfig::default)
@@ -1751,7 +1741,6 @@ impl HttpServiceConfigBuilder {
         }
 
         if enable_anthropic_endpoints {
-            tracing::warn!("Anthropic Messages API (/v1/messages) is experimental.");
             let (anthropic_docs, anthropic_route) = super::anthropic::anthropic_messages_router(
                 state.clone(),
                 request_template.clone(),
@@ -3374,8 +3363,7 @@ mod tests {
     // Serial because other tests set `DYN_HTTP_SVC_ANTHROPIC_PATH`.
     #[serial_test::serial]
     async fn test_unmatched_anthropic_route_returns_anthropic_envelope() {
-        let (port, _state, handle) =
-            spawn_service(|builder| builder.enable_anthropic_endpoints(true)).await;
+        let (port, _state, handle) = spawn_service(|builder| builder).await;
 
         let resp = reqwest::Client::new()
             .get(format!("http://localhost:{port}/v1/messages/missing"))
@@ -4048,10 +4036,7 @@ mod tests {
             temp_env::async_with_vars(
                 [(HTTP_SVC_ANTHROPIC_PATH_ENV, configured_path)],
                 async move {
-                    let service = HttpService::builder()
-                        .enable_anthropic_endpoints(true)
-                        .build()
-                        .unwrap();
+                    let service = HttpService::builder().build().unwrap();
                     service.state().start_draining();
                     let base = configured_path.unwrap_or("/v1/messages");
                     let count_tokens = format!("{base}/count_tokens");

@@ -224,13 +224,6 @@ impl LocalModelBuilder {
         self
     }
 
-    pub fn enable_anthropic_api(&mut self, enabled: bool) -> &mut Self {
-        self.frontend_api_config
-            .anthropic_mut()
-            .set_enabled(enabled);
-        self
-    }
-
     pub fn strip_anthropic_preamble(&mut self, enabled: bool) -> &mut Self {
         self.frontend_api_config
             .anthropic_mut()
@@ -665,10 +658,6 @@ impl LocalModel {
 
     pub fn frontend_api_config(&self) -> &FrontendApiConfig {
         &self.frontend_api_config
-    }
-
-    pub fn enable_anthropic_api(&self) -> bool {
-        self.frontend_api_config.anthropic().enabled()
     }
 
     pub fn strip_anthropic_preamble(&self) -> bool {

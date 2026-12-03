@@ -4144,7 +4144,7 @@ request_classifier:
     fn endpoint_backed_model_types_emit_retraction_cards() {
         let manager = ModelManager::new();
         for unit in ModelType::all().units() {
-            if unit.as_endpoint_types_with_anthropic(true).is_empty() {
+            if unit.as_endpoint_types().is_empty() {
                 continue;
             }
 
