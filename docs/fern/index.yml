@@ -453,6 +453,8 @@ navigation:
                     path: pages/developer-guide/knowledge-base/modular-components/frontend/frontend-guide.md
                   - page: Python Route Extensions
                     path: pages/developer-guide/knowledge-base/modular-components/frontend/python-route-extensions.md
+                  - page: Generate Format Plugins
+                    path: pages/developer-guide/knowledge-base/modular-components/frontend/generate-format-plugins.md
                   - page: Custom Chat Processors
                     path: pages/developer-guide/knowledge-base/modular-components/frontend/custom-chat-processors.md
                   - page: Tokenizer
@@ -538,8 +540,6 @@ navigation:
                         path: pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx
                       - page: Write an Admission Control Plugin
                         path: pages/developer-guide/knowledge-base/modular-components/router/custom-admission-control.md
-                      - page: Write a KV Hint Plugin
-                        path: pages/developer-guide/knowledge-base/modular-components/router/hint-policies.md
                       - page: Router Examples
                         path: pages/developer-guide/knowledge-base/modular-components/router/router-examples.md
                       - page: Router Testing
@@ -1200,6 +1200,9 @@ navigation:
         path: pages/reference/general/releases/release-history.mdx
         collapsed: true
         contents:
+          - page: Dynamo v1.7.0
+            path: pages/reference/general/releases/dynamo-v1-7-0.mdx
+            slug: v1-7-0
           - page: Dynamo v1.6.0
             path: pages/reference/general/releases/dynamo-v1-6-0.mdx
             slug: v1-6-0

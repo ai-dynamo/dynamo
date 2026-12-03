@@ -18,6 +18,7 @@ from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, nullcontext
+from dataclasses import replace
 from typing import (
     Any,
     AsyncIterator,
@@ -37,7 +38,6 @@ import torch
 from vllm import PoolingParams
 from vllm.config import ModelConfig
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
-from vllm.exceptions import VLLMClientError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput
@@ -47,7 +47,7 @@ from vllm.sampling_params import (
     SamplingParams,
     StructuredOutputsParams,
 )
-from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
 from dynamo._core import Context
@@ -78,7 +78,13 @@ from dynamo.common.utils.input_params import (
     InputParamManager,
     resolve_thinking_token_budget,
 )
-from dynamo.common.utils.structural_tag import serialize_structural_tag
+from dynamo.common.utils.structural_tag import (
+    publish_vllm_structural_tag_backend,
+    publish_vllm_structural_tag_reasoning_policy,
+    serialize_structural_tag,
+    structural_tag_backend_compatible,
+    structural_tag_backend_error,
+)
 from dynamo.common.utils.time_section import time_and_log_code_section
 from dynamo.common.utils.token_ids import normalize_request_token_ids
 from dynamo.llm import (
@@ -115,9 +121,9 @@ from .engine_generate import (
     adapt_engine_generate_request,
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
+    response_mm_placeholders,
 )
 from .engine_monitor import VllmEngineMonitor
-from .errors import uuid_image_cache_miss_error, vllm_client_error_to_http_error
 from .lora_state import LoRAState
 from .multimodal_utils.custom_encoder import (
     AsyncVisionEncoder,
@@ -432,7 +438,7 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
     )
 
 
-# Must match DYNAMO_CACHE_SALT_PREFIX in lib/kv-events/src/zmq_wire/extra_keys.rs.
+# Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
 _DYNAMO_CACHE_SALT_PREFIX = "dynamo-cache-salt:"
 
 
@@ -772,7 +778,7 @@ def build_sampling_params(
     # skip_special_tokens is intentionally NOT forwarded to vLLM here: this path
     # forces detokenize=False (below), so vLLM never detokenizes and ignores it.
     # Dynamo detokenizes in the Rust backend, which reads skip_special_tokens
-    # directly from the request output_options (lib/llm/src/backend.rs).
+    # directly from the request output_options (lib/frontend/preprocessor/src/backend.rs).
 
     # Legacy completions use SamplingParams defaults; chat and Responses use
     # the remaining context when the model has no generation limit.
@@ -864,6 +870,15 @@ def _build_vllm_kv_hints(request: Mapping[str, Any]) -> KvHintsEnvelope | None:
     return envelope
 
 
+@functools.lru_cache(maxsize=1)
+def _response_format_type_adapter():
+    # Optional SDK protocol imports must not run during lightweight discovery.
+    from pydantic import TypeAdapter
+    from vllm.entrypoints.generate.base.protocol import AnyResponseFormat
+
+    return TypeAdapter(AnyResponseFormat)
+
+
 def build_sampling_params_openai(
     request: Dict[str, Any],
     default_sampling_params: Dict[str, Any],
@@ -880,6 +895,59 @@ def build_sampling_params_openai(
     """
     sampling_params = SamplingParams(**default_sampling_params)
     sampling_params.detokenize = True
+    if sampling_params.structured_outputs is not None:
+        # Native validation records backend selection on this per-request object.
+        sampling_params.structured_outputs = replace(sampling_params.structured_outputs)
+
+    response_format = request.get("response_format")
+    if response_format is not None:
+        # Text workers bypass the Rust response_format -> guided_decoding mapping.
+        from pydantic import ValidationError
+        from vllm.entrypoints.generate.base.protocol import (
+            structured_outputs_from_response_format,
+        )
+
+        try:
+            typed_format = _response_format_type_adapter().validate_python(
+                response_format
+            )
+        except ValidationError as exc:
+            raise InvalidArgument("Invalid response_format") from exc
+        if typed_format.type == "json_schema" and (
+            typed_format.json_schema is None
+            or typed_format.json_schema.json_schema is None
+        ):
+            raise InvalidArgument("Invalid response_format")
+        sampling_params.structured_outputs = structured_outputs_from_response_format(
+            sampling_params.structured_outputs, typed_format
+        )
+
+    legacy = {
+        key: value
+        for key in ("json", "regex", "grammar", "choice")
+        if (value := request.get(f"guided_{key}")) is not None
+        and not (key == "choice" and value == [])
+    }
+    if "json" in legacy:
+        # Match Rust get_guided_json: an explicit legacy schema wins response_format.
+        legacy["json_object"] = None
+    outputs = sampling_params.structured_outputs
+    if legacy or outputs is not None:
+        if (whitespace := request.get("guided_whitespace_pattern")) is not None:
+            legacy["whitespace_pattern"] = whitespace
+        if legacy:
+            sampling_params.structured_outputs = (
+                replace(outputs, **legacy)
+                if outputs is not None
+                else StructuredOutputsParams(**legacy)
+            )
+    if (
+        sampling_params.structured_outputs is not None
+        and sampling_params.structured_outputs.json is not None
+    ):
+        reject_nonprogressing_guided_json_ref_cycles(
+            sampling_params.structured_outputs.json
+        )
 
     # Map common OpenAI parameters to SamplingParams
     openai_mapping = {
@@ -976,20 +1044,15 @@ RequestT = TypeVar("RequestT")
 ResponseT = TypeVar("ResponseT")
 
 
-async def _translate_vllm_client_errors(
+def _translate_vllm_client_errors(
     generator: AsyncIterator[ResponseT],
-    request: dict[str, Any],
+    request: dict[str, Any] | None = None,
+    request_id: str = "",
 ) -> AsyncIterator[ResponseT]:
-    """Keep request-side vLLM errors client-visible on worker endpoints."""
-    try:
-        async for chunk in generator:
-            yield chunk
-    except VLLMClientError as exc:
-        raise vllm_client_error_to_http_error(exc) from exc
-    except (ValueError, EngineGenerateError) as exc:
-        if error := uuid_image_cache_miss_error(exc, request):
-            raise error from exc
-        raise
+    # Keep exception imports lazy for optional-SDK module discovery.
+    from .errors import _translate_vllm_client_errors as translate
+
+    return translate(generator, request, request_id)
 
 
 def _as_exact_int(value: object) -> Optional[int]:
@@ -1033,6 +1096,19 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
     _ep_capacity_inflight: Optional["asyncio.Future[dict]"] = None
     _ep_capacity_executor: Optional[ThreadPoolExecutor] = None
+
+    def _validate_structural_tag_backend(self, sampling_params: SamplingParams) -> None:
+        structured_outputs = sampling_params.structured_outputs
+        if structured_outputs is None or not structured_outputs.structural_tag:
+            return
+
+        # The selected worker knows the effective backend, even when workers
+        # serving the same model have different structured-output settings.
+        backend = self.engine_client.vllm_config.structured_outputs_config.backend
+        if not structural_tag_backend_compatible(
+            structured_outputs.structural_tag, backend
+        ):
+            raise InvalidArgument(structural_tag_backend_error(backend))
 
     @property
     def loaded_loras(self) -> dict[str, LoRAInfo]:
@@ -2417,6 +2493,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         )
         runtime_config.tool_call_parser = self.config.dyn_tool_call_parser
         runtime_config.reasoning_parser = self.config.dyn_reasoning_parser
+        publish_vllm_structural_tag_backend(
+            runtime_config, self.engine_client.vllm_config
+        )
+        publish_vllm_structural_tag_reasoning_policy(
+            runtime_config, self.engine_client.vllm_config
+        )
 
         if lora_worker_type in (WorkerType.Aggregated, WorkerType.Decode):
             lora_config = self.engine_client.vllm_config.lora_config
@@ -3564,7 +3646,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 # Token-in-token-out mode: internal protocol format
                 generator = self._generate_token_mode(request, context, request_id)
 
-            async for chunk in _translate_vllm_client_errors(generator, request):
+            async for chunk in _translate_vllm_client_errors(
+                generator, request, request_id
+            ):
                 if first_token:
                     decode_timer.stop_interval()
                     first_token = False
@@ -3765,7 +3849,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             multi_modal_data = None
             mm_processor_kwargs = None
             pre_rendered = None
-        elif engine_generate_input is not None:
+        elif engine_generate_input is not None and not has_mm_data:
             multi_modal_data = None
             mm_processor_kwargs = None
             pre_rendered = engine_generate_input.prompt
@@ -3850,6 +3934,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 enable_rl=self.config.enable_rl,
             )
         )
+        self._validate_structural_tag_backend(sampling_params)
 
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
@@ -3984,6 +4069,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     raise InvalidArgument(str(exc)) from None
                 raise
 
+        return_token_ids = (
+            engine_generate_input is not None and engine_generate_input.return_token_ids
+        )
+        if return_token_ids and prompt.get("multi_modal_data"):
+            # Expand the images to return their token positions in the prompt.
+            # This caches the images, so only do it once all checks passed.
+            (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+
         with (
             closing(artifact_session) if artifact_session is not None else nullcontext()
         ):
@@ -4003,6 +4096,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     if want_engine_data
                     else None
                 )
+                response_placeholders = (
+                    response_mm_placeholders(prompt) if return_token_ids else None
+                )
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
@@ -4020,7 +4116,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         # Transferred prefill KV counts as cached in vLLM, so a
                         # decode attempt's count would not be local reuse.
                         report_kv_cache_hit=kv_params is None,
-                        want_engine_data=want_engine_data,
+                        want_engine_data=want_engine_data or return_token_ids,
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
                         emit_routed_experts=(
@@ -4053,6 +4149,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                                 accumulated_token_ids,
                                 accumulated_log_probs,
                             )
+                        if response_placeholders is not None:
+                            tok.setdefault("engine_data", {})[
+                                "mm_placeholders"
+                            ] = response_placeholders
+                            response_placeholders = None
                         yield tok
                 except EngineDeadError as e:
                     logger.error(f"vLLM EngineDeadError: {e}")
@@ -4217,7 +4318,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         # Token-in-token-out mode: internal protocol format
         with time_and_log_code_section(f"[PREFILL] request: {request_id} generate"):
             generator = self._generate_token_mode(request, context, request_id)
-            async for chunk in _translate_vllm_client_errors(generator, request):
+            async for chunk in _translate_vllm_client_errors(
+                generator, request, request_id
+            ):
                 yield chunk
 
     def _prefill_kv_protocol(
@@ -4306,6 +4409,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             self.model_max_len,
             enable_rl=self.config.enable_rl,
         )
+        self._validate_structural_tag_backend(sampling_params)
 
         kv_protocol = self._prefill_kv_protocol(is_local_probe, sampling_params)
 
@@ -4799,7 +4903,7 @@ class EmbeddingWorkerHandler:
                 # Input vLLM rejects here (e.g. a conversation that renders
                 # to an empty prompt) is a client error, as with ``vllm serve``.
                 async for out in _translate_vllm_client_errors(
-                    self.engine_client.encode(**encode_kwargs), request
+                    self.engine_client.encode(**encode_kwargs), request, request_id
                 ):
                     final_output = out
             if final_output is None:

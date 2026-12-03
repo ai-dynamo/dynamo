@@ -34,7 +34,14 @@ Request migration can retry a stream that closes early without an error. See the
 
 ## TensorRT-LLM
 
-The standard generation path requires one completion per request (`n=1`). It accepts images and video when the engine reports support for them. It does not accept separate encoder handoffs or audio. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend. The sidecar returns output logprobs (token log probabilities). It does not return prompt logprobs.
+The standard generation path requires one completion per request (`n=1`). It accepts images, video, and audio when the engine reports support for them. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend. The sidecar returns output logprobs (token log probabilities). It does not return prompt logprobs.
+
+Compatible encoder-handoff builds support experimental image E+PD and E+P+D at TP/PP/CP=1.
+Dynamo carries encoder references and KV sessions; the engines transfer tensors through NIXL.
+In E+P+D, the router keeps image encoder handoffs on P; text requests can use conditional prefill bypass.
+These encoder-disaggregated topologies do not support Dynamo image-aware KV routing.
+Native prefix-cache reuse does not establish image-block overlap for Dynamo worker selection.
+See the [encoder-disaggregation launch guide](trtllm/launch/epd.md) for both topologies.
 
 The sidecar publishes routing-load snapshots. These are not the per-iteration Forward Pass Metrics (FPM) that load-based planning needs. Request migration does not retry an output stream that closes early without an error. It also does not retry KV-session or KV-transfer failures.
 
@@ -43,6 +50,19 @@ Configure speculative decoding in the native engine. The sidecar passes generati
 The aggregated launcher does not accept custom configuration files. Add `guided_decoding_backend: xgrammar` to your engine configuration. Then start the native engine directly.
 
 See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
+
+## Direct mode
+
+In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the frontend runs the engine code the sidecar uses (`dynamo-sglang`) itself and dials each engine, so that engine's sidecar limits apply. Direct mode supports SGLang's Rust server only, and adds these limits:
+
+- The frontend subscribes to each engine's ZMQ KV-event publisher itself. When an engine reports a publisher on a loopback address and its `--engine-url` names a host that is neither a loopback nor an unspecified address (`0.0.0.0`, `[::]`), the frontend subscribes at the `--engine-url` host, on the publisher's port. So for an engine on another host, bind the publisher on an address that port is reachable at from the frontend, such as `tcp://*:PORT`. A publisher bound on `tcp://127.0.0.1:PORT` is reached only when its engine is listed by a loopback or unspecified address (`0.0.0.0`, `[::]`) or a Unix socket: an engine on the frontend's own host that is listed by its routable address has the publisher looked for at that address, where it does not listen. A publisher on `ipc://` is reached only when the frontend is on the engine's host.
+- The frontend subscribes to every topic on a publisher's socket, not only the engine's topic.
+- A prefill engine's bootstrap host is a routable host the engine reports (its `host`, then its `dist_init_addr`), and otherwise the host in its `--engine-url`. If the engine reports a routable host, that host is used whatever its `--engine-url` says, so start the engine with a `--host` its decode engines can reach. If it reports only a loopback or wildcard host, list it by an address its decode engines can reach. `SGLANG_DISAGGREGATION_BOOTSTRAP_HOST` in the frontend's environment is not read, because it would name one host for every prefill engine.
+- The sidecar's flags and their environment variables are not read, so the sidecar's `--dyn-tool-call-parser`, `--dyn-reasoning-parser`, `--custom-jinja-template`, `--dyn-structural-tag`, `--grpc-connections` and gRPC timeout (`--grpc-*-secs`) settings cannot be set. Each engine is served with the sidecar's default settings and registered with the parsers the engine reports. The worker topology variables (`DYN_TOPOLOGY_ENABLED`, `DYN_KV_TRANSFER_DOMAIN`, `DYN_KV_TRANSFER_ENFORCEMENT`, `DYN_KV_TRANSFER_PREFERRED_WEIGHT`, `DYN_TOPOLOGY_MOUNT_PATH`) are still read, from the frontend's environment, and applied to every engine, so leave them unset on a direct frontend.
+- The engines are registered in the frontend's own in-process discovery, so other components, such as the planner, do not see them.
+- List one `--engine-url` per SGLang node. Each gRPC listener of a data-parallel node reports the node's whole listener table, so two listeners of one node are registered as two workers with the same capacity and separate load accounting.
+- Shutdown drains only the frontend. When the frontend shuts down, the engines keep serving the requests it admitted until the HTTP drain window ends. An engine restart or Pod deletion is not drained: it ends the streams the engine owns, and those requests continue on another engine only if request migration is on (`--migration-limit` greater than `0`) and the request is eligible.
+- Only the frontend's metrics exist. The frontend does not run the sidecar's worker, so the worker-side `dynamo_component_*` metrics, the lifecycle gauges, and the health-check canary are absent.
 
 ## Operational limits
 
