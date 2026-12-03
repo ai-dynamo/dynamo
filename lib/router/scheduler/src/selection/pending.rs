@@ -87,6 +87,12 @@ impl PendingKvCopy {
             candidates: KvTransferCandidates {
                 block_hashes: candidates.block_hashes[..blocks].to_vec(),
                 routing_snapshot: candidates.routing_snapshot.clone(),
+                local_disk_prefix_blocks: candidates
+                    .local_disk_prefix_blocks
+                    .get(&copy.target())
+                    .map(|&blocks| (copy.target(), blocks))
+                    .into_iter()
+                    .collect(),
                 ..KvTransferCandidates::default()
             },
         }

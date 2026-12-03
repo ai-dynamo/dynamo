@@ -143,7 +143,7 @@ pub fn resolve_transfer_sources<C: WorkerConfigLike>(
     resolved
 }
 
-/// Drop offers backed by a Disk publication that changed since lookup.
+/// Drop stale Disk offers and invalidate local Disk prefixes whose owners changed.
 pub(crate) fn retain_current_disk_offers(
     candidates: &mut KvTransferCandidates,
     live: &Arc<ResidencyRoutingSnapshot>,
@@ -153,6 +153,16 @@ pub(crate) fn retain_current_disk_offers(
         return false;
     }
     let mut dropped = false;
+    if !candidates.local_disk_prefix_blocks.is_empty()
+        && let Some(retained) = retained
+    {
+        for worker in retained.workers_with_changed_disk_owners(live) {
+            dropped |= candidates
+                .local_disk_prefix_blocks
+                .remove(&worker)
+                .is_some();
+        }
+    }
     let mut keep = |source| {
         if let KvTransferCandidateSource::DiskCacheOwner(owner) = source {
             let original = retained.and_then(|snapshot| snapshot.disk_hint_source(owner));
@@ -220,7 +230,7 @@ impl KvCopySource {
         self.choice.prefix_blocks
     }
 
-    /// Blocks the copy adds beyond the target's device and host-pinned prefix; at least one.
+    /// Blocks the copy adds beyond the target's local prefix; at least one.
     pub fn additional_blocks(&self) -> usize {
         self.choice
             .prefix_blocks
@@ -252,7 +262,7 @@ impl<'a> KvCopyLocations<'a> {
         &self.chain
     }
 
-    /// The target's device and host-pinned prefix, in blocks, when the router found the source.
+    /// The target's local prefix used to qualify this source, in blocks.
     pub fn local_prefix_blocks(&self) -> usize {
         self.local_prefix_blocks
     }
@@ -332,6 +342,17 @@ pub(crate) fn disk_copy_locations<'a, C: WorkerConfigLike>(
         candidates.routing_snapshot.as_deref(),
         live_snapshot,
     )?;
+    if candidates
+        .local_disk_prefix_blocks
+        .contains_key(&copy.target)
+        && let Some((retained, live)) = candidates.routing_snapshot.as_deref().zip(live_snapshot)
+        && !std::ptr::eq(retained, live)
+        && retained
+            .workers_with_changed_disk_owners(live)
+            .any(|worker| worker == copy.target)
+    {
+        return Err(Rejection::StaleOwner);
+    }
     copy_locations(candidates, copy, address).ok_or(Rejection::MissingChain)
 }
 
@@ -580,6 +601,7 @@ mod summary_tests {
             block_hashes: (101..=104).map(ExternalSequenceBlockHash).collect(),
             owner_prefix_blocks: sources,
             source_intervals: Vec::new(),
+            local_disk_prefix_blocks: Default::default(),
             routing_snapshot: None,
         }
     }

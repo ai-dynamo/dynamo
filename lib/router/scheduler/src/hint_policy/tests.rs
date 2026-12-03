@@ -703,6 +703,7 @@ fn copy_accessors_follow_each_policys_declarations() {
             3,
         )],
         source_intervals: Vec::new(),
+        local_disk_prefix_blocks: Default::default(),
         routing_snapshot: None,
     };
     let source = copy();

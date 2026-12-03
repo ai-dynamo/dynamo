@@ -158,6 +158,7 @@ impl MatchDetails {
             block_hashes,
             owner_prefix_blocks,
             source_intervals: Vec::new(),
+            local_disk_prefix_blocks: Default::default(),
             routing_snapshot: None,
         });
     }

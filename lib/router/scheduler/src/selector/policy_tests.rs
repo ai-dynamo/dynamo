@@ -335,6 +335,7 @@ fn components_read_fetchable_prefixes_only_when_declared() {
         block_hashes: (101..=104).map(ExternalSequenceBlockHash).collect(),
         owner_prefix_blocks: vec![(warm.into(), 3)],
         source_intervals: Vec::new(),
+        local_disk_prefix_blocks: Default::default(),
         routing_snapshot: None,
     }));
     // The warm worker holds the whole fetchable prefix; the cold one can fetch it.
@@ -568,6 +569,7 @@ fn prepared_candidates_select_like_rows_built_at_selection() {
                     block_hashes: (101..=112).map(ExternalSequenceBlockHash).collect(),
                     owner_prefix_blocks: vec![(WorkerWithDpRank::from_worker_id(3).into(), 12)],
                     source_intervals: Vec::new(),
+                    local_disk_prefix_blocks: Default::default(),
                     routing_snapshot: None,
                 })
             }

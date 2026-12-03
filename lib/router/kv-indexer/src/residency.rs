@@ -319,6 +319,24 @@ impl ResidencyRoutingSnapshot {
         self.disk_device_owners.get(&worker).copied()
     }
 
+    /// Targets whose exact local owners were withdrawn, moved, or republished.
+    pub fn workers_with_changed_disk_owners<'a>(
+        &'a self,
+        live: &'a Self,
+    ) -> impl Iterator<Item = WorkerWithDpRank> + 'a {
+        self.projection
+            .exact_owners
+            .iter()
+            .filter_map(|(&owner, &worker)| {
+                let changed = live.projection.project_key(owner) != Some(worker)
+                    || self.disk_hint_source(owner).is_some_and(|source| {
+                        live.disk_hint_source(owner)
+                            .is_none_or(|live| live.identity != source.identity)
+                    });
+                changed.then_some(worker)
+            })
+    }
+
     pub fn projection(&self) -> &ResidencyProjection {
         &self.projection
     }

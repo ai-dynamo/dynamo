@@ -412,6 +412,9 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
                         target,
                         self.request.transfer_local_prefix_blocks_for(worker),
                     );
+                    scope.extend_disk_prefix(
+                        self.request.disk_transfer_local_prefix_blocks_for(worker),
+                    );
                 }
             });
         scope
@@ -424,6 +427,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
             worker,
             &config.kv_transfer_keys(),
             self.request.transfer_local_prefix_blocks_for(worker),
+            self.request.disk_transfer_local_prefix_blocks_for(worker),
         );
         Some(worker_copy_input(source.map(source_prefix_blocks)))
     }
@@ -436,9 +440,18 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
         let keys = self.workers.get(&worker.worker_id)?.kv_transfer_keys();
         let target = keys.target()?;
         let local_prefix_blocks = self.request.transfer_local_prefix_blocks_for(worker);
-        let scope = || KvTransferScope::of([(target, local_prefix_blocks)]);
-        self.kv_transfer_sources(scope)?
-            .source_for_keys(worker, &keys, local_prefix_blocks)
+        let local_disk_prefix_blocks = self.request.disk_transfer_local_prefix_blocks_for(worker);
+        let scope = || {
+            let mut scope = KvTransferScope::of([(target, local_prefix_blocks)]);
+            scope.extend_disk_prefix(local_disk_prefix_blocks);
+            scope
+        };
+        self.kv_transfer_sources(scope)?.source_for_keys(
+            worker,
+            &keys,
+            local_prefix_blocks,
+            local_disk_prefix_blocks,
+        )
     }
 
     /// Adopt the summary preparation built over the same rows, so the selected

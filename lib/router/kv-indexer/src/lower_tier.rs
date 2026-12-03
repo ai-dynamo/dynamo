@@ -1465,7 +1465,7 @@ impl LowerTierIndexer {
     pub(crate) fn query_disk_transfer_candidates(
         &self,
         sequence: &[LocalBlockHash],
-        continuations: &FxHashMap<WorkerWithDpRank, LowerTierContinuation>,
+        continuations: impl Iterator<Item = LowerTierContinuation>,
         host: Option<&Self>,
         device: Option<&KvTransferCandidates>,
         previous: Option<&KvTransferCandidates>,
@@ -1482,9 +1482,13 @@ impl LowerTierIndexer {
             .map(|owners| OwnerView::new(owners, snapshot.projection()));
         let known_hashes = previous.map_or(&[][..], |known| known.block_hashes.as_slice());
         let local_frontiers: FxHashSet<_> = continuations
-            .values()
             .map(|continuation| (continuation.start_pos, continuation.last_matched_hash))
             .collect();
+        let local_prefix_end = local_frontiers
+            .iter()
+            .map(|&(end, _)| end)
+            .max()
+            .unwrap_or(0);
         let device_prefixes: FxHashMap<_, _> = device
             .into_iter()
             .flat_map(|device| &device.owner_prefix_blocks)
@@ -1566,7 +1570,8 @@ impl LowerTierIndexer {
             }
 
             if known_hash.is_none() {
-                if disk_starts.is_empty() {
+                // A local Disk match can bridge the gap to a later peer offer.
+                if disk_starts.is_empty() && pos >= local_prefix_end {
                     break;
                 }
                 extra_hashes.push(child);

@@ -174,7 +174,7 @@ impl<
                                 workers,
                                 candidates,
                                 selection.worker,
-                                request.transfer_local_prefix_blocks_for(selection.worker),
+                                request.disk_transfer_local_prefix_blocks_for(selection.worker),
                                 request.mode.request_id(),
                             );
                         }

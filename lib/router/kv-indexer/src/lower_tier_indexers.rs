@@ -487,6 +487,7 @@ fn merge_kv_transfer_tier_candidates(
         block_hashes,
         owner_prefix_blocks,
         source_intervals,
+        local_disk_prefix_blocks: Default::default(),
         routing_snapshot: Some(routing_snapshot),
     })
 }
@@ -617,45 +618,6 @@ fn query_lower_tiers_inner<'a>(
         if storage_tier == StorageTier::HostPinned {
             host = Some(indexer);
         }
-        // Disk fetches start at the confirmed Device/HostPinned frontier.
-        // Disk scoring can additionally seed workers with Disk roots below.
-        let disk_candidates = if storage_tier == StorageTier::Disk
-            && options.retain_kv_transfer_chain
-            && options.retain_disk_kv_transfer_chain
-            && snapshot.has_disk_hint_sources()
-        {
-            let device = device_candidates;
-            let previous = lower_tier_matches
-                .get(&StorageTier::HostPinned)
-                .and_then(|details| details.kv_transfer_candidates.as_ref())
-                .or(device);
-            indexer
-                .query_disk_transfer_candidates(
-                    sequence,
-                    &continuations,
-                    host,
-                    device,
-                    previous,
-                    &snapshot,
-                )
-                .map(|(hashes, intervals)| {
-                    let mut candidates = previous.cloned().unwrap_or_default();
-                    candidates.block_hashes.extend(hashes);
-                    for interval in intervals {
-                        if interval.start == 0 {
-                            candidates
-                                .owner_prefix_blocks
-                                .push((interval.source, interval.end));
-                        } else {
-                            candidates.source_intervals.push(interval);
-                        }
-                    }
-                    candidates.routing_snapshot = Some(snapshot.clone());
-                    candidates
-                })
-        } else {
-            None
-        };
 
         if let Some(&first_hash) = sequence.first() {
             let root_workers: Vec<_> = indexer.root_workers(first_hash, projection);
@@ -687,7 +649,64 @@ fn query_lower_tiers_inner<'a>(
                 snapshot.clone(),
             );
         } else {
-            tier_matches.kv_transfer_candidates = disk_candidates;
+            tier_matches.kv_transfer_candidates = if storage_tier == StorageTier::Disk
+                && options.retain_kv_transfer_chain
+                && options.retain_disk_kv_transfer_chain
+                && snapshot.has_disk_hint_sources()
+            {
+                let device = device_candidates;
+                let previous = lower_tier_matches
+                    .get(&StorageTier::HostPinned)
+                    .and_then(|details| details.kv_transfer_candidates.as_ref())
+                    .or(device);
+                indexer
+                    .query_disk_transfer_candidates(
+                        sequence,
+                        continuations
+                            .values()
+                            .chain(tier_matches.next_continuations.values())
+                            .copied(),
+                        host,
+                        device,
+                        previous,
+                        &snapshot,
+                    )
+                    .map(|(hashes, intervals)| {
+                        let mut candidates = previous.cloned().unwrap_or_default();
+                        candidates.block_hashes.extend(hashes);
+                        candidates.local_disk_prefix_blocks.extend(
+                            tier_matches
+                                .next_continuations
+                                .iter()
+                                .filter_map(|(worker, next)| {
+                                    let matched_disk =
+                                        tier_matches.hits.get(worker).copied().unwrap_or(0);
+                                    let chain_hash = next
+                                        .start_pos
+                                        .checked_sub(1)
+                                        .and_then(|pos| candidates.block_hashes.get(pos))
+                                        .copied();
+                                    (matched_disk > 0
+                                        && chain_hash.is_some()
+                                        && chain_hash == next.last_matched_hash)
+                                        .then_some((*worker, next.start_pos))
+                                }),
+                        );
+                        for interval in intervals {
+                            if interval.start == 0 {
+                                candidates
+                                    .owner_prefix_blocks
+                                    .push((interval.source, interval.end));
+                            } else {
+                                candidates.source_intervals.push(interval);
+                            }
+                        }
+                        candidates.routing_snapshot = Some(snapshot.clone());
+                        candidates
+                    })
+            } else {
+                None
+            };
         }
         let matched_workers = tier_matches.hits.values().filter(|&&hits| hits > 0).count();
         tracing::debug!(
@@ -1575,6 +1594,7 @@ mod tests {
                 block_hashes: vec![ExternalSequenceBlockHash(101)],
                 owner_prefix_blocks: vec![(worker.into(), 1)],
                 source_intervals: Vec::new(),
+                local_disk_prefix_blocks: Default::default(),
                 routing_snapshot: None,
             }),
         };
@@ -1631,6 +1651,7 @@ mod tests {
                 block_hashes: vec![ExternalSequenceBlockHash(101)],
                 owner_prefix_blocks: vec![(worker_1.into(), 1), (worker_2.into(), 1)],
                 source_intervals: Vec::new(),
+                local_disk_prefix_blocks: Default::default(),
                 routing_snapshot: None,
             }),
         };

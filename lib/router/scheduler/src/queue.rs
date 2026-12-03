@@ -6824,6 +6824,7 @@ mod tests {
                         (WorkerWithDpRank::new(1, 0).into(), 2),
                     ],
                     source_intervals: Vec::new(),
+                    local_disk_prefix_blocks: Default::default(),
                     routing_snapshot: Some(publication(1)),
                 }),
                 overlap: OverlapSignals {
@@ -6925,6 +6926,7 @@ mod tests {
                     block_hashes: vec![ExternalSequenceBlockHash(101)],
                     owner_prefix_blocks: vec![(worker.into(), 1)],
                     source_intervals: Vec::new(),
+                    local_disk_prefix_blocks: Default::default(),
                     routing_snapshot: None,
                 }),
                 overlap: OverlapSignals {

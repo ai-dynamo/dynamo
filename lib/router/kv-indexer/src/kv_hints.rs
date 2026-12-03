@@ -55,8 +55,10 @@ pub struct KvTransferSourceInterval {
 pub struct KvTransferCandidates {
     pub block_hashes: Vec<ExternalSequenceBlockHash>,
     pub owner_prefix_blocks: Vec<(KvTransferCandidateSource, usize)>,
-    /// Suffix-only coverage that can extend an original device+host prefix.
+    /// Suffix-only coverage that extends a receiver's contiguous local prefix.
     pub source_intervals: Vec<KvTransferSourceInterval>,
+    /// Prefix through local Disk for receivers whose Disk match extends the retained chain.
+    pub local_disk_prefix_blocks: rustc_hash::FxHashMap<WorkerWithDpRank, usize>,
     pub routing_snapshot: Option<Arc<ResidencyRoutingSnapshot>>,
 }
 

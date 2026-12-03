@@ -216,6 +216,11 @@ impl KvTransferScope {
         }
     }
 
+    /// Include the additional local Disk coverage usable by a Disk offer.
+    pub fn extend_disk_prefix(&mut self, local_disk_prefix_blocks: usize) {
+        self.max_local_prefix_blocks = self.max_local_prefix_blocks.max(local_disk_prefix_blocks);
+    }
+
     /// The shortest local prefix of any target in this scope.
     pub fn min_local_prefix_blocks(&self) -> usize {
         self.min_local_prefix_blocks
@@ -495,7 +500,13 @@ impl KvTransferSourceSummary {
         target: KvTransferTarget,
         local_prefix_blocks: usize,
     ) -> Option<KvTransferSourceChoice> {
-        self.source_for_target(worker, target, local_prefix_blocks, None)
+        self.source_for_target(
+            worker,
+            target,
+            local_prefix_blocks,
+            local_prefix_blocks,
+            None,
+        )
     }
 
     /// The best offer usable by the target's exact rank, including compatible Disk offers.
@@ -504,11 +515,18 @@ impl KvTransferSourceSummary {
         worker: WorkerWithDpRank,
         keys: &WorkerKvTransferKeys,
         local_prefix_blocks: usize,
+        local_disk_prefix_blocks: usize,
     ) -> Option<KvTransferSourceChoice> {
         let disk = (!self.disk.is_empty())
             .then(|| keys.remote_fetch_for_rank(worker.dp_rank))
             .flatten();
-        self.source_for_target(worker, keys.target()?, local_prefix_blocks, disk)
+        self.source_for_target(
+            worker,
+            keys.target()?,
+            local_prefix_blocks,
+            local_disk_prefix_blocks,
+            disk,
+        )
     }
 
     fn source_for_target(
@@ -516,10 +534,11 @@ impl KvTransferSourceSummary {
         worker: WorkerWithDpRank,
         target: KvTransferTarget,
         local_prefix_blocks: usize,
+        local_disk_prefix_blocks: usize,
         capabilities: Option<&RemoteFetchCapabilities>,
     ) -> Option<KvTransferSourceChoice> {
         debug_assert!(local_prefix_blocks >= self.scope.min_local_prefix_blocks);
-        let pick = |buckets: &SourceBuckets, within: Option<(u64, u64)>| {
+        let pick = |buckets: &SourceBuckets, within: Option<(u64, u64)>, prefix_blocks| {
             let bucket = match within {
                 Some((domain, island)) => {
                     buckets.by_island.get(&(target.worker_type, domain, island))
@@ -527,17 +546,17 @@ impl KvTransferSourceSummary {
                 None => buckets.by_type.get(&target.worker_type),
             }?;
             bucket
-                .best_for(worker, local_prefix_blocks)
-                .filter(|choice| choice.prefix_blocks > local_prefix_blocks)
+                .best_for(worker, prefix_blocks)
+                .filter(|choice| choice.prefix_blocks > prefix_blocks)
         };
         let best_in = |within| {
-            let mut best = pick(&self.legacy, within);
+            let mut best = pick(&self.legacy, within, local_prefix_blocks);
             if let Some(capabilities) = capabilities {
                 for protocol in &capabilities.disk {
                     let Some(choice) = self
                         .disk
                         .get(protocol)
-                        .and_then(|buckets| pick(buckets, within))
+                        .and_then(|buckets| pick(buckets, within, local_disk_prefix_blocks))
                     else {
                         continue;
                     };
