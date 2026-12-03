@@ -8,8 +8,10 @@ use std::future::Future;
 use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
-use dynamo_sidecar_common::v14::GrpcChannelPool;
-use dynamo_sidecar_common::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig};
+use dynamo_backend_common::transport::v14::GrpcChannelPool;
+use dynamo_backend_common::transport::{
+    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
+};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
@@ -19,8 +21,8 @@ use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
-pub(crate) use dynamo_sidecar_common::startup_deadline;
-pub(crate) use dynamo_sidecar_common::v14::{status_to_dynamo, stream_status_to_dynamo};
+pub(crate) use dynamo_backend_common::transport::startup_deadline;
+pub(crate) use dynamo_backend_common::transport::v14::{status_to_dynamo, stream_status_to_dynamo};
 
 use crate::proto as pb;
 
@@ -254,7 +256,7 @@ impl VllmClient {
 }
 
 pub(crate) fn protocol_error(message: impl Into<String>) -> DynamoError {
-    dynamo_sidecar_common::protocol_error("vLLM", message)
+    dynamo_backend_common::transport::protocol_error("vLLM", message)
 }
 
 /// Follows vLLM's overall gRPC health (`""`) until vLLM stops serving, and

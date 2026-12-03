@@ -15,7 +15,7 @@ does not react to where a request lands.
 ## What runs
 
 The selection service is built as the frontend builds its embedded selection
-(`lib/router-host/src/embedded.rs`): the worker-selection policy the router
+(`lib/router/host/src/embedded.rs`): the worker-selection policy the router
 config names (the builtin default unless it names another policy Dynamo ships),
 host-managed request lifecycle, lazy replica registration, and the concurrent
 indexer. Each

@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
     DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine, OutputOptions,
     PreprocessedRequest, SamplingOptions, StopConditions, StopReason,
 };
 use dynamo_model_card::local_model::runtime_config::TOKEN_BUDGET_RUNTIME_KEY;
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
 use futures::{Stream, StreamExt};
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -304,9 +304,12 @@ impl pb::control_server::Control for FakeTrtllm {
         }
         if let Some(node) = self.node_metadata.lock().await.as_ref() {
             fields.extend(
-                dynamo_sidecar_common::json_to_struct(json!({"trtllm_node": node}), "test")
-                    .unwrap()
-                    .fields,
+                dynamo_backend_common::transport::json_to_struct(
+                    json!({"trtllm_node": node}),
+                    "test",
+                )
+                .unwrap()
+                .fields,
             );
         }
         Ok(Response::new(pb::ServerInfo {

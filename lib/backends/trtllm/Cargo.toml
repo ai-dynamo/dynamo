@@ -23,7 +23,6 @@ mm-routing = ["dep:dynamo-preprocessor", "dynamo-preprocessor/mm-routing"]
 
 [dependencies]
 dynamo-backend-common = { workspace = true }
-dynamo-sidecar-common = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-preprocessor = { workspace = true, optional = true }
 dynamo-state-sync = { workspace = true }
