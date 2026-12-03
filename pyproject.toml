@@ -199,7 +199,7 @@ allow-direct-references = true
 # this also overrides the grpc_generated folder, since it is generated
 
 # Ignore data files and auto-generated files
-skip = "./.git,./.github,./lib/llm/tests/data,*.lock,*.sum"
+skip = "./.git,./.github,./lib/frontend/llm/tests/data,*.lock,*.sum"
 
 # ignore allowed words used in code
 ignore-words-list = "afterall,ser,ende"
