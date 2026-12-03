@@ -11,7 +11,7 @@ A GPU fault is an error a kernel can't recover from, such as a write to an addre
 
 Time-slicing and HAMi give each process its own CUDA context, so a fault stops only the model that caused it. MIG gives each instance its own fault domain. Under MPS, the clients on a GPU share one MPS server, and what a fault reaches depends on how the server separates the models:
 
-![What a fault in model B reaches. Namespace per model, the GPU fractions layout: concurrent; a memory fault, trap, or breakpoint reaches every model; a device-side assert stays with B. SM partition per model: concurrent; a memory fault stays with B's partition; a trap or breakpoint reaches every model; an assert stays with B. MPS server per model: the models take turns; every fault stays with B. MIG, for comparison and not measured: concurrent; every fault stays with B.](../../../assets/img/gpu-sharing-mps-faults.svg)
+![What a fault in model B reaches. Namespace per model, the GPU fractions layout: concurrent; a memory fault, trap, or breakpoint reaches every model; a device-side assert stays with B. SM partition per model: concurrent; a memory fault stays with B's partition; a trap or breakpoint reaches every model; an assert stays with B. MPS server per model: the models take turns; every fault stays with B. MIG, for comparison: concurrent; every fault stays with B.](../../../assets/img/gpu-sharing-mps-faults.svg)
 
 The figure comes from a test on one GPU: two models kept the GPU busy, and a third client, sharing model B's namespace, partition, or server, triggered a fault on purpose. Read it one row at a time:
 

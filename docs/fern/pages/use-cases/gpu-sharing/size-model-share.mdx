@@ -5,7 +5,7 @@ title: Size Model's Share of a GPU
 subtitle: Measure the compute and memory each model needs on one GPU with MPS, then pack the models onto GPUs
 ---
 
-Under GPU fractions, each model asks for two things: a share of the GPU's streaming multiprocessors (SMs) and an amount of memory. This page sizes both on a single machine, before you set up a cluster. You run each model under CUDA Multi-Process Service (MPS) v3 by hand, with the same kind of limits the GPU fractioning agents set on Kubernetes, measure how fast it runs at each share while a neighbor keeps the rest of the GPU busy, and pick the smallest share that meets the model's latency targets. Then you check that the shares pack onto your GPUs.
+Under GPU fractions, each model asks for two things: a share of the GPU's compute, the streaming multiprocessors (SMs), and an amount of memory. This page sizes both on a single machine, before you set up a cluster. You run each model under CUDA Multi-Process Service (MPS) v3 by hand, with the same kind of limits the GPU fractioning agents set on Kubernetes, measure how fast it runs at each share while a neighbor keeps the rest of the GPU busy, and pick the smallest share that meets the model's latency targets. Then you check that the shares pack onto your GPUs.
 
 It assumes you have already checked [when to share a GPU](when-to-share-a-gpu.mdx).
 
@@ -18,6 +18,10 @@ It assumes you have already checked [when to share a GPU](when-to-share-a-gpu.md
 | MIG disabled | `nvidia-smi --query-gpu=mig.mode.current --format=csv,noheader` prints `Disabled` or `[N/A]` |
 | Docker with the NVIDIA Container Toolkit, to run vLLM | `docker run --rm --gpus all ubuntu nvidia-smi -L` |
 | Python with PyTorch, for the limit check in step 2 | `python3 -c "import torch; print(torch.cuda.is_available())"` |
+
+<Note>
+MPS comes with the NVIDIA driver, so there is nothing else to install. If driver r615 or newer is installed, MPS is installed too: the driver includes the `nvidia-cuda-mps-control` daemon and the `nvidia-cuda-mps-server` it starts.
+</Note>
 
 You don't need root. A single-user MPS daemon, its servers, its namespaces, and its clients all run as your own user.
 

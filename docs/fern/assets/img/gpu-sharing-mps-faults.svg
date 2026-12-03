@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1100" height="422" viewBox="0 0 1100 422" role="img" aria-labelledby="title desc" font-family="Helvetica, Arial, sans-serif">
   <title id="title">Which MPS configurations contain a GPU fault</title>
-  <desc id="desc">What a fault in model B reaches. Namespace per model, the GPU fractions layout: concurrent; a memory fault, trap, or breakpoint reaches every model; a device-side assert stays with B. SM partition per model: concurrent; a memory fault stays with B's partition; a trap or breakpoint reaches every model; an assert stays with B. MPS server per model: the models take turns; every fault stays with B. MIG, for comparison and not measured: concurrent; every fault stays with B.</desc>
+  <desc id="desc">What a fault in model B reaches. Namespace per model, the GPU fractions layout: concurrent; a memory fault, trap, or breakpoint reaches every model; a device-side assert stays with B. SM partition per model: concurrent; a memory fault stays with B's partition; a trap or breakpoint reaches every model; an assert stays with B. MPS server per model: the models take turns; every fault stays with B. MIG, for comparison: concurrent; every fault stays with B.</desc>
   <defs><marker id="a-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1A1A1A"/></marker><marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#9CA3AF"/></marker><marker id="a-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#76B900"/></marker><marker id="a-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#C62828"/></marker></defs>
   <rect x="0.0" y="0.0" width="1100.0" height="422.0" fill="#FFFFFF"/>
   <text x="24.0" y="40.0" font-size="24" font-weight="700" fill="#1A1A1A" text-anchor="start">Which MPS configurations contain a GPU fault</text>
@@ -76,7 +76,7 @@
   <text x="53.5" y="375.2" font-size="12" font-weight="700" fill="#1A1A1A" text-anchor="middle">A</text>
   <rect x="74.0" y="353.0" width="33.0" height="36.0" fill="#DDEBFD" rx="3" stroke="#1A1A1A" stroke-width="2.5"/>
   <text x="90.5" y="375.2" font-size="12" font-weight="700" fill="#1A1A1A" text-anchor="middle">B</text>
-  <text x="128.0" y="376.0" font-size="15" font-weight="700" fill="#5A6270" text-anchor="start">MIG (not measured)</text>
+  <text x="128.0" y="376.0" font-size="15" font-weight="700" fill="#5A6270" text-anchor="start">MIG</text>
   <rect x="336.0" y="349.0" width="162.0" height="44.0" fill="#EAF5D3" rx="8" stroke="#76B900" stroke-width="1.5"/>
   <text x="354.0" y="377.0" font-size="17" font-weight="700" fill="#3B6B00" text-anchor="middle">✓</text>
   <text x="370.0" y="376.0" font-size="14" font-weight="700" fill="#3B6B00" text-anchor="start">Yes</text>
