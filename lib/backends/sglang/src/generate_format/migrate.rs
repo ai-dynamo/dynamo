@@ -175,11 +175,7 @@ impl Continuation {
             sampling: body.get("sampling_params"),
             preferred,
         };
-        let explicit = effective
-            .sampling
-            .and_then(|sampling| sampling.get("max_new_tokens"));
-        let budget = explicit.or_else(|| effective.preferred?.get("max_new_tokens"));
-        let max_new_tokens = match budget {
+        let max_new_tokens = match effective.sampling_field("max_new_tokens") {
             Some(value) => value
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())

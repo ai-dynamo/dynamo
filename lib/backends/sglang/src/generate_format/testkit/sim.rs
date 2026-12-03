@@ -122,6 +122,32 @@ impl Worker for NativeWorker {
     }
 }
 
+/// SGLang's request validation: an input that fills the context window, or
+/// a stated budget that overruns it, is rejected with HTTP 400.
+pub fn validate(
+    body: &Map<String, Value>,
+    input: usize,
+    engine_info: &Value,
+) -> Result<(), String> {
+    let Some(limit) = engine_info
+        .get("combined_token_limit")
+        .and_then(Value::as_u64)
+    else {
+        return Ok(());
+    };
+    let input = input as u64;
+    let stated = body
+        .get("sampling_params")
+        .and_then(|s| s.get("max_new_tokens"))
+        .and_then(Value::as_u64);
+    if input >= limit || stated.is_some_and(|budget| input + budget > limit) {
+        return Err(format!(
+            "{input} input tokens and max_new_tokens {stated:?} do not fit a context of {limit}"
+        ));
+    }
+    Ok(())
+}
+
 /// SGLang's response stream for `body` sent with `prompt`.
 pub fn stream(
     truth: &Truth,

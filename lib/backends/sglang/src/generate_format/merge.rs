@@ -31,7 +31,8 @@
 //!   migration inside a reasoning span, `reasoning_tokens` is a lower bound,
 //!   because a retry's think-start tag is in its prompt.
 //! - `tokenizer_manager._validate_one_request` and
-//!   `rust/sglang-server/src/api_server/core/to_scheduler_validation.rs`:
+//!   `rust/sglang-server/src/tokenizer_manager/to_scheduler_validation.rs`
+//!   (`check_total_tokens`):
 //!   an input that fills the context window, or a stated budget that
 //!   overruns it, is rejected. A preferred budget is clamped. See `migrate.rs`.
 //! - `rust/sglang-server/src/api_server/core/frame.rs`: `weight_versions`
