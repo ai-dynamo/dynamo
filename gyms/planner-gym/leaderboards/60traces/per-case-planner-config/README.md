@@ -9,7 +9,10 @@ SPDX-License-Identifier: Apache-2.0
 > This record keeps the planner names of the day it was generated. On the
 > leaderboard, `Dynamo` is now **Dynamo-planner**, `cloudAI-MPC` is
 > **Dynamo-MPC** and `Cognitive Agent` is **Dynamo-Agent**. The results are the
-> same.
+> same. The planner port and the simulator that the record describes are those
+> of commit `451acbce6d`; this tree runs Dynamo's own Planner and pinned
+> simulator instead ([what the saved results were run
+> on](../../../docs/reproducibility.md#what-the-saved-results-were-run-on)).
 
 For each of the 60 leaderboard cases, this directory records the
 `planner_config` overrides of the pick of the case: the best, by goodput per
@@ -112,7 +115,7 @@ state before it.
   random key of the standard hash maps of the replay process, which made
   repeated runs identical on the cases where that was checked: seed 0 for the
   selection, seed 1 as a check. The library is
-  [fixed_hashmap_seed.c](../../../scripts/fixed_hashmap_seed.c) of this branch.
+  `scripts/fixed_hashmap_seed.c` of this branch at commit `451acbce6d`.
   The other planners' results are the saved ones.
 - **Selection.** Three exploration rounds with seed 0, on earlier states of the
   overlay, covered 326 distinct configurations (168 for aggregated, 158 for

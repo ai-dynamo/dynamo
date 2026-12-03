@@ -205,7 +205,7 @@ planner's name:
 | --- | --- | --- | --- |
 | Dynamo-planner † | The Planner built into Dynamo, with its load-based and throughput-based scaling policies; one planner configuration per trace, selected on that trace | `planner` | `Dynamo` |
 | Dynamo-MPC ‡ | The Gym's model predictive controller ([details](../../docs/mpc.md)) | `mpc` | `cloudAI-MPC` |
-| Dynamo-Agent § | The scaling agent in which the open KnowLine-31B decision model makes every scaling decision ([details](../../docs/knowline.md)) | `knowline31b` | `KnowLine-31B` |
+| Dynamo-Agent § | The scaling agent in which the open KnowLine-31B decision model makes every scaling decision ([details](../../docs/dynamo-agent.md)) | `knowline31b` | `KnowLine-31B` |
 
 Planner keys, saved run labels, result sources and identity checks keep the
 names the runs were recorded with; for Dynamo-Agent these are the model's

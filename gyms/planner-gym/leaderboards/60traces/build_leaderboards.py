@@ -1005,6 +1005,7 @@ def make_report(inputs, *, include_diagnostics=True):
             "Every Static replay is checked against the trace fingerprint, full request count, SLOs, measurement window and fixed GPU allocation. The same saved result supplies all Static metrics.",
             "Autoscaling scores preserve the planned trace fingerprint, request count, arrival window, SLOs, worker limits and scorecard contract. Static holds the original 2- or 16-worker starting deployment fixed.",
             "These are saved CPU simulations, not physical GPU-serving measurements. GPU hours are simulated; execution wall time and RAM are diagnostics, not ranking inputs.",
+            "The saved results were run on AISimulate 0.13.0-dev.202610240000000082. The simulator release that Dynamo pins now scores the same replays differently, so a new replay does not repeat a saved score; docs/reproducibility.md has the details.",
         ],
         "issues": [r for r in main_rows if r["status"] != "completed"],
     }

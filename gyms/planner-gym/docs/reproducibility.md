@@ -14,6 +14,35 @@ maximum. The fixed Static fleet does not grow. The planner names are the
 leaderboard's; the saved records keep the labels they ran with (`Dynamo`,
 `cloudAI-MPC`, `KnowLine-31B`).
 
+## What the saved results were run on
+
+The saved results were run before this branch followed Dynamo `main`:
+
+- **Simulator.** AISimulate core `0.13.0-dev.202610240000000082`, with two
+  additions that the branch carried in its tree at the time. One is the
+  completed-request feedback in the replay telemetry, which the simulator has
+  had itself since `0.15.0-dev.202611190000000110`. The other is a faster way
+  to keep the scheduler's queue statistics; ten replays with and without it
+  had the same telemetry.
+- **Planner.** Dynamo's Planner of 2026-10-27 (`45e30e07a4`). For
+  Dynamo-planner it carried a port of the scaling logic of
+  [ai-dynamo/dynamo#19700](https://github.com/ai-dynamo/dynamo/pull/19700),
+  described under [Dynamo-planner's row](#dynamo-planners-row).
+- **Tree.** Commit `451acbce6d` of this branch has both.
+
+This tree has neither. It uses Dynamo's own Planner and the simulator release
+that Dynamo pins, `0.15.0-dev.202611230000000114`. That release models the
+engines differently, so a replay on this tree does not repeat a saved score.
+On the four shortest traces (`A-HT-L04`, `A-LC-L04`, `D-HT-L04`, `D-LC-L04`),
+the goodput per GPU of the five CPU planners on this tree is between 0.70 and
+2.13 times the saved value; 12 of the 20 are within 5%. With the same fixed
+fleet, Static's mean ITL on `A-HT-L04` is 148 ms on this tree and 53 ms in the
+saved result.
+
+A campaign on this tree is therefore a new measurement of all 360 runs, and
+the saved results are to be replaced by one. Until then they reproduce from
+commit `451acbce6d`. The rest of this page describes how they were made.
+
 All 360 outcomes were replayed again on 2026-11-23 and 2026-11-24 with the
 source of this branch at that time. The saved results of Dynamo-MPC, KEDA,
 Reactive, Static and Dynamo-Agent are these replays. They were not replayed
@@ -51,7 +80,7 @@ hash key](#dynamo-planners-random-hash-key).
 ## Dynamo-planner's row
 
 Dynamo-planner's 60 saved results were run on 2026-12-01 and 2026-12-02 (UTC)
-with the planner and replay sources of this branch
+with the planner and replay sources that the branch had at commit `451acbce6d`
 (`components/src/dynamo/planner` and `replay`), one planner configuration per
 case and the fixed hash key of the [next
 section](#dynamo-planners-random-hash-key) with `PLANNER_GYM_HASHMAP_SEED=0`.
@@ -63,18 +92,19 @@ The policy key `dynamo_planner_config` of
 preparation merges a case's mapping into `backend.planner_config` of its
 Dynamo-planner job.
 
-The planner of this branch is a port. It carries the scaling logic of
+The planner of that commit was a port. It carried the scaling logic of
 [ai-dynamo/dynamo#19700](https://github.com/ai-dynamo/dynamo/pull/19700)
 (pull request commit `f8f0caa331`) on the planner of commit `92d38b4ada`, which
-is the planner of Dynamo main at `45e30e07a4` (2026-10-27). Main's planner has
-changed since, so the port does not decide as main does in every case. One
+is the planner of Dynamo main at `45e30e07a4` (2026-10-27). Main's planner had
+changed since, so the port did not decide as main does in every case. One
 example: main's GPU-ceiling clamp no longer grows the decode pool of a
-disaggregated deployment (dynamo#13064); the planner here does not have that
-change. The port also leaves out the parts of the pull request that replay does
-not use or that the planner of `92d38b4ada` has no counterpart for: Global
-Planner managed allocation, the retune guard and the field list of the live
-retune sweep, and the feed of the request flow from Prometheus for a live
-deployment. Only replay reports a request flow here.
+disaggregated deployment (dynamo#13064); the port did not have that change.
+The port also left out the parts of the pull request that replay does not use
+or that the planner of `92d38b4ada` had no counterpart for: Global Planner
+managed allocation, the retune guard and the field list of the live retune
+sweep, and the feed of the request flow from Prometheus for a live deployment.
+This tree has no port. It runs Dynamo's Planner as `main` has it, with the
+pull request merged and the changes made to it afterwards.
 
 Dynamo-planner's records name `ai-dynamo` and `ai-dynamo-runtime` `1.7.0` as the
 installed packages. The saved records of the other five planners name
@@ -94,9 +124,11 @@ results did not change. The [per-case
 record](../leaderboards/60traces/per-case-planner-config/README.md) describes
 the selection and its limits.
 
-To repeat the 60 runs, prepare the plan and launch the Dynamo-planner jobs with
-the key: the first two commands of "To set the key for the Dynamo-planner jobs
-only" in the [next section](#dynamo-planners-random-hash-key). The saved runs
+To repeat the 60 runs, check out commit `451acbce6d` and follow that commit's
+copy of this page: it prepares the plan and launches the Dynamo-planner jobs
+with the key. On this tree, `scripts/run_comparison.py` with `--planners
+planner` runs the same 60 jobs with Dynamo's current Planner and simulator,
+which is a new measurement. The saved runs
 were prepared as four plans of 15 Dynamo-planner jobs each (`--selection`), one
 per topology and regime, and launched with `run_comparison.py --rolling
 --execute --keep-going` and the key. The results were exported with
@@ -109,86 +141,35 @@ To run Dynamo-planner with the gym's defaults, remove the
 same 60 jobs. This is not expected to repeat the row the leaderboard had
 before. That row is in commit `92d38b4ada`: mean rank 3.700 on aggregated and
 3.017 on disaggregated serving. It was made without the fixed hash key, on the
-planner of commit `92d38b4ada`, before the port. The port also changes what the
+planner of commit `92d38b4ada`, before the port. The port also changed what the
 planner reads on the 30 HT cases: the KV capacity of one attention-DP rank (HT
 engines have 8), where it was the whole worker's before. The gym's defaults
-were not run on this branch.
+were not run with the port or on this tree.
 
 ## Dynamo-planner's random hash key
 
-Dynamo-planner fits its performance model during the replay. The fit keeps
-its samples in a Rust `std::collections::HashMap`
-(`vendor/aisimulate-core/src/perfmodel/fpm/samples.rs`). Rust gives the maps
-of each process a random key, so the order in which a map is walked differs
-from one process to the next. When the sample store is full, that order
-decides which of several equally full buckets loses a sample. The fit, its
-latency estimates and the scaling decisions that depend on them then differ
-between two replays of the same job.
+This section is about the simulator of the saved runs. Dynamo-planner fits its
+performance model during the replay. In that simulator the fit kept its
+samples in a Rust `std::collections::HashMap` (`perfmodel/fpm/samples.rs`).
+Rust gives the maps of each process a random key, so the order in which a map
+is walked differed from one process to the next. When the sample store was
+full, that order decided which of several equally full buckets lost a sample.
+The fit, its latency estimates and the scaling decisions that depend on them
+then differed between two replays of the same job.
 
-[fixed_hashmap_seed.c](../scripts/fixed_hashmap_seed.c) is a small preloaded
-library that fixes this key. Rust reads the key with one call,
-`getrandom(buf, 16, GRND_INSECURE)`. The library answers that call from a seed
-when `PLANNER_GYM_HASHMAP_SEED` is set, and passes every other `getrandom`
-call to the kernel. Without the variable it changes nothing. Build it from
-`gyms/planner-gym`:
+The saved runs fixed that key with a small preloaded library,
+`scripts/fixed_hashmap_seed.c` at commit `451acbce6d`, and
+`PLANNER_GYM_HASHMAP_SEED=0`. The library answered Rust's one read of the key,
+`getrandom(buf, 16, GRND_INSECURE)`, from the seed and passed every other
+`getrandom` call to the kernel. With the same key, two replays of a
+Dynamo-planner job had the same telemetry and the same scores. That commit's
+copy of this page has the commands.
 
-```bash
-mkdir -p runs
-gcc -O2 -shared -fPIC -o runs/libfixed_hashmap_seed.so scripts/fixed_hashmap_seed.c
-```
-
-Set the library and the seed on the campaign command. Every job inherits the
-variables of that command:
-
-```bash
-LD_PRELOAD="$PWD/runs/libfixed_hashmap_seed.so" PLANNER_GYM_HASHMAP_SEED=0 \
-  python scripts/run_campaign.py cpu --workspace runs/benchmark
-```
-
-The value is the seed, a number; another number fixes another key. A value that
-is not a number counts as 0; an empty value leaves the key random. Set both
-variables again when you reinvoke the command to resume. The jobs of the other
-four CPU planners get the key too. It does not change them: these planners do
-not fit this model, and their replays repeat without the library (table above).
-
-To set the key for the Dynamo-planner jobs only, prepare the plan and launch it
-in two steps. `run_campaign.py` prepares and launches in one command, so use
-the two scripts it calls. First prepare the plan; this runs nothing:
-
-```bash
-python scripts/prepare_comparison.py --output runs/comparison
-```
-
-These two scripts do not build or check the native runtime. Install it first,
-as under [Run the benchmark](../README.md#run-the-benchmark).
-
-Then launch the Dynamo-planner jobs with the key:
-
-```bash
-LD_PRELOAD="$PWD/runs/libfixed_hashmap_seed.so" PLANNER_GYM_HASHMAP_SEED=0 \
-  python scripts/run_comparison.py runs/comparison/plan.json \
-  --rolling --execute --keep-going --planners planner
-```
-
-`--planners planner` limits the launch to the Dynamo-planner jobs; the other
-jobs stay pending. Then launch the other CPU jobs without the key:
-
-```bash
-python scripts/run_comparison.py runs/comparison/plan.json \
-  --rolling --execute --keep-going --resume-pending \
-  --planners mpc keda reactive static
-```
-
-`--resume-pending` is required on every launch after the first one of a plan.
-The default policy also plans the Dynamo-Agent jobs (`knowline31b`), which
-need the model server; the second command leaves them pending.
-
-With the same key, two replays of a Dynamo-planner job have the same telemetry
-and the same scores. Mean latencies in the simulator's report (TTFT, TPOT,
-end-to-end) still differ in their last digits between runs; of the saved
-metrics, `mean_ttft_ms` shows this. The simulator sums per-request values in
-request-UUID order, and the UUIDs are random. A result does not record whether
-the library was used.
+This tree needs no key and has no such library. The simulator release that
+Dynamo pins keeps the samples in an ordered map (`BTreeMap`), so the order no
+longer depends on the process. Sixteen Dynamo-planner jobs were replayed twice
+each on this tree, twelve of them jobs whose replays had differed on the
+earlier simulator, and every pair had the same telemetry.
 
 ## Rebuild and verify the current results
 
@@ -217,14 +198,17 @@ bundles.
 
 ## Repeat the experiment
 
-Use the source in this branch, including `vendor/aisimulate-core` and its Python
-binding patches. The branch is based on Dynamo
-`45e30e07a4f4cef37ab7bfa739f7bee0c89b3057`; its checked-in Cargo locks and
-`rust-toolchain.toml` pin the native dependency graph and toolchain. The native
-runtime includes incremental queue statistics and completed-request feedback.
-The launcher records source and binary hashes and rebuilds if either changes.
-The model, controller parameters, seeds, observation/decision intervals, SLOs
-and resource policy are defined in the current configs and controller code.
+Use the source in this branch with Dynamo's replay runtime, installed by
+`scripts/setup_simulation_env.sh`: Dynamo's checked-in Cargo locks and
+`rust-toolchain.toml` pin the native dependency graph, the simulator release
+and the toolchain. The cases pin vLLM `0.24.0`. That release still ships the
+performance data of this version but answers for it only on request, so the
+campaign scripts set `AIC_ALLOW_UNLISTED_VERSIONS=1` for their replays; set it
+yourself to run a case's config by hand. The model, controller parameters,
+seeds, observation/decision intervals, SLOs and resource policy are defined in
+the current configs and controller code. Such a run is a new measurement, not
+a repeat of the saved results
+([above](#what-the-saved-results-were-run-on)).
 
 Follow [input preparation](../data/README.md) to reconstruct the 60 traces.
 The content-addressed converters/scalers and `reproduction/cases.json` specify
@@ -238,9 +222,23 @@ isolation and continuation are integrated into its scheduler. Completed cases
 are preserved. KnowLine uses `PelaAI/KnowLine-31B-Gen1` revision
 `8f052a8130e599b53e5324c34f0f5ff90696e1c6` and the documented serving stack.
 
-Dynamo-planner's jobs take their configuration from the policy. Launch them
-with the fixed hash key (`PLANNER_GYM_HASHMAP_SEED=0`), as under
-[Dynamo-planner's row](#dynamo-planners-row).
+Dynamo-planner's jobs take their per-case configuration from the policy
+(`dynamo_planner_config`).
+
+To run only some planners, prepare the plan and launch it in two steps instead
+of `run_campaign.py`, which does both. Install the replay runtime first, as
+under [Run the benchmark](../README.md#run-the-benchmark).
+
+```bash
+python scripts/prepare_comparison.py --output runs/comparison
+python scripts/run_comparison.py runs/comparison/plan.json \
+  --rolling --execute --keep-going --planners planner
+```
+
+`--planners` limits the launch to the named planners; the other jobs stay
+pending. `--resume-pending` is required on every launch after the first one of
+a plan. The default policy also plans the Dynamo-Agent jobs (`knowline31b`),
+which need the model server.
 
 Rebuilding the saved leaderboard is exact. Fresh KnowLine inference is a new
 measurement: the server runs at temperature 1, and GPU kernels and measured wall

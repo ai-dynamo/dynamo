@@ -22,9 +22,7 @@ runtime behind. The setup script checks the scaling-policy and telemetry APIs.
    and capabilities. The built-in Planner factory constructs Dynamo's native
    `OrchestratorEngineAdapter` with a `VirtualClock`; static, reactive, and KEDA
    factories implement the same `EngineProtocol`. The capabilities carry the
-   `max_kv_tokens` of a whole worker; a factory marked
-   `per_rank_capabilities = True`, as the built-in Planner's is, gets the limit
-   of one attention-DP rank.
+   `max_kv_tokens` of one attention-DP rank, as Dynamo reports it.
 3. It passes the resulting engine to `ReplayPlannerAdapter` and enters the
    adapter as a context manager. For the builtin Planner, Arena loads configured
    predictor-warmup observations and mirrors current Dynamo selection of

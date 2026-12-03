@@ -9,33 +9,33 @@ Run these commands from `dynamo/gyms/planner-gym` after following the
 [getting started guide](getting-started.md). For scoring definitions and
 limitations, see the [Planner Gym README](../README.md).
 
-See [the 60-case inventory](traces-60.md) for this branch's inputs and experiment groups.
-
 ## Reproducible suites and bounded execution
 
 A suite references independent Match Configs, so each case can select its own
 topology, engines, policy roster, workload and SLO. Paths resolve from the suite
-file; case IDs must be unique and safe as directory names.
+file; case IDs must be unique and safe as directory names. The Autoscaling
+Gym's 60 cases are one such suite, `configs/60traces/suite.yaml`; see
+[the 60-case inventory](traces-60.md).
 
 ```yaml
 schema_version: 1
 name: controlled-comparison
 cases:
   - id: combined
-    config: A-LC-S08.yaml
+    config: match.controlled.example.yaml
     labels: {layout: aggregated}
   - id: split
-    config: D-LC-S08.yaml
+    config: match.controlled-disagg.example.yaml
     labels: {layout: disaggregated}
 ```
 
 ```bash
-python scripts/run_suite_config.py configs/60traces/suite.yaml --dry-run
-python scripts/run_suite_config.py configs/60traces/suite.yaml --output-dir runs/controlled-suite
-python scripts/run_suite_config.py configs/60traces/suite.yaml --output-dir runs/controlled-suite --resume
+python scripts/run_suite_config.py configs/suite.controlled.example.yaml --dry-run
+python scripts/run_suite_config.py configs/suite.controlled.example.yaml --output-dir runs/controlled-suite
+python scripts/run_suite_config.py configs/suite.controlled.example.yaml --output-dir runs/controlled-suite --resume
 ```
 
-The baseline uses prepared traces and AIS engine timing; no model weights
+The examples use synthetic workloads and fixed engine timing; no model weights
 are loaded. Select cases with repeatable `--case-id` arguments. Within each
 case, optional `run_ids` select exact cells printed by `run_match_config.py
 --print-matrix`. Suites run cases sequentially and delegate cell parallelism to
@@ -72,8 +72,8 @@ but has no isolated per-cell RSS measurement.
 Single-match sessions also support explicit locations and resume:
 
 ```bash
-python scripts/run_match_config.py configs/60traces/A-LC-S08.yaml --session-dir runs/one-session
-python scripts/run_match_config.py configs/60traces/A-LC-S08.yaml --resume runs/one-session --overwrite
+python scripts/run_match_config.py configs/match.controlled.example.yaml --session-dir runs/one-session
+python scripts/run_match_config.py configs/match.controlled.example.yaml --resume runs/one-session --overwrite
 ```
 
 Successful cells have atomic checkpoints. Resume verifies replay settings,
@@ -170,6 +170,94 @@ splitting if cross-window KV reuse is required. The `warmup` field feeds only
 the builtin Planner's load predictor; it does not warm engine KV caches and is
 not applied to rival policies. Warmup paths resolve from the Match Config.
 
+## Build a Golden Set from an external base trace
+
+[`configs/golden-set.example.yaml`](../configs/golden-set.example.yaml) is a
+portable recipe for schedule and request-composition experiments. It defines
+steady load, step/recovery, ramps, repeated cycles, composition shifts, and
+seeded random bursts without naming or locating a source dataset. The source
+path is supplied only when the builder runs, so a private or separately
+licensed collection does not need to be copied into this repository or named
+in a committed config.
+
+Run the builder from `dynamo/gyms/planner-gym` and choose a new output directory:
+
+```bash
+python3 scripts/build_golden_set.py configs/golden-set.example.yaml \
+  --source /absolute/path/to/base-trace \
+  --source-format auto \
+  --reference-rps 1.0 \
+  --seed 7 \
+  --max-source-requests 100000 \
+  --max-source-hashes 5000000 \
+  --out runs/golden-set-rps1-seed7
+```
+
+`--source` accepts a JSONL/JSONL-gzip file or a recursively discovered
+directory and may be repeated. `auto` detects either of the two supported
+input formats:
+
+- `dynamo_request_trace_v1` contains `dynamo.request.trace.v1` event rows. Its
+  replay block size is embedded, so omit `--source-block-size` unless you want
+  an explicit consistency check.
+- `replay_jsonl` contains `timestamp`, `input_length`, `output_length`, and
+  `hash_ids` in each row. Its block size is not encoded, so
+  `--source-block-size` is required.
+
+One invocation must describe a homogeneous collection: every discovered shard
+must use the same format and one block size. Point `--source` at one logically
+coherent model/tokenizer traffic collection; that identity is not inferable
+from the replay fields and therefore cannot be checked by the builder. Mixed
+formats and mixed block sizes are rejected. `--max-source-requests` and
+`--max-source-hashes` are independent request-count and loaded-prefix-reference
+guards, not byte-precise memory limits or sampling limits. Narrow the source or
+raise them deliberately when the collection is larger. Supplying `0` disables
+the corresponding guard.
+
+`--reference-rps` gives meaning to the recipe's `load_factor`: a factor of
+`1.0` has that expected offered rate under the Poisson process (the
+deterministic process targets the corresponding integrated count). Calibrate
+it for the fixed model, engine, hardware, fleet, request mix, and SLO that
+define the comparison—for example, from a steady-load capacity run—and keep
+the value constant across autoscalers. Recalibrate or version the Golden Set
+when that substrate changes. Equal RPS does not imply equal GPU work when a
+phase selects different request-length quantiles.
+
+Selection is deterministic for a seed and occurs without replacement within
+each generated workload. When the input exposes session IDs and the recipe
+uses `session_policy: preserve`, requests from an input-scoped session stay
+together, retain their order, and are not split across schedule phases.
+Original inter-turn gaps are not retained. A partial source directory can only
+preserve the part of a session present there, and rows without a session ID are
+treated as independent requests. This is atomic sampling of request
+composition, not closed-loop conversational replay: the generated files omit
+request and session IDs so every materialized timestamp remains an open-loop
+arrival. A future agentic recipe should model completion dependencies and tool
+delays explicitly rather than infer them from sparse session labels. Prefix
+hashes are compactly remapped while preserving equality relationships within
+each generated workload. If two differently named composition pools select
+exactly the same request groups for a source, construction fails instead of
+silently producing a no-op composition shift. Phase medians in the manifest
+show how strongly the selected request mixes differ.
+
+The fresh output directory contains one timestamp-sorted replay JSONL file per
+workload, a path-redacted `manifest.json`, and
+`match-config.fragment.yaml`. The manifest records the recipe and source
+fingerprints, seed, reference RPS, block size, filtering/session coverage,
+phase schedules and counts, composition summaries, and output checksums. The
+fragment is directly usable only when the complete Match Config is saved beside
+the generated traces. If its `evaluations` mapping is merged into a config
+elsewhere, rewrite each trace path relative to that Match Config (or use an
+absolute path). Generated traces belong under ignored `runs/` or another
+external artifact location, not in source control.
+
+`match-config.fragment.yaml` is not a runnable config by itself. For a complete
+two-policy example, start from
+[`configs/match.golden-set.quickstart.yaml`](../configs/match.golden-set.quickstart.yaml)
+and replace its `evaluations` section with the generated fragment. Save the
+complete config beside the generated traces, or link the traces into the
+config's directory, so the fragment's relative paths continue to resolve.
+
 ## Bring your own recorded trace
 
 Recorded traffic stays outside this repository. Match Configs accept one or
@@ -178,6 +266,7 @@ config file:
 
 ```yaml
 evaluations:
+  workloads: [flat]
   traces:
     - name: my-recorded-traffic
       path: ../../../private/traces/my-traffic.jsonl
@@ -217,6 +306,14 @@ conversion, capping, or rewriting. Exact native traces reject `max_requests`
 and non-1 `arrival_speedup`; they are simulation-only because the real backend
 drives AIPerf with Mooncake JSONL.
 
+For a single simulation, pass the file directly:
+
+```bash
+python scripts/run_match.py \
+  --trace /absolute/path/to/my-traffic.jsonl \
+  --trace-block-size 512
+```
+
 ## User guide: run a Match Config
 
 A Match Config is a versioned YAML description of a complete comparison
@@ -224,9 +321,10 @@ matrix. It selects either the `sim` or `real` backend, the autoscalers or
 endpoint names, model and engine configuration, recorded and synthetic
 workloads, SLO targets, metrics, execution safeguards, and publication
 destinations. Start from
-[`configs/60traces/A-LC-S08.yaml`](../configs/60traces/A-LC-S08.yaml) or
-a user-supplied live Match Config.
-Use the [single-case quickstart](getting-started.md) for a small first run.
+[`configs/match.sim.example.yaml`](../configs/match.sim.example.yaml) or
+[`configs/match.real.example.yaml`](../configs/match.real.example.yaml).
+The simulation example intentionally expands to a broad matrix; use the
+[two-policy quickstart](getting-started.md) for a small first run.
 
 Simulation model and engine settings are first-class and control the replay:
 
@@ -292,7 +390,7 @@ Replace the example bytes/token value with the model and KV-cache dtype being
 simulated. Other low-level engine runtime behavior remains available through
 `extra_args`; the three typed runtime fields cannot be duplicated there.
 
-The preset form `substrate: gpt_oss` remains available and
+The compact legacy-compatible form `substrate: gpt_oss` remains available and
 resolves to the same complete model and role-engine snapshot. A config must
 choose either the preset shorthand or explicit `model` plus `engines`, so
 there is never a hidden override order.
@@ -300,7 +398,7 @@ there is never a hidden override order.
 Validate a config and inspect its fully expanded matrix before starting work:
 
 ```bash
-python scripts/run_match_config.py configs/60traces/A-LC-S08.yaml \
+python scripts/run_match_config.py configs/match.sim.example.yaml \
   --validate-only \
   --print-matrix
 ```
@@ -309,14 +407,14 @@ Run the simulation example from the Dynamo environment built above:
 
 ```bash
 python scripts/run_match_config.py \
-  configs/60traces/A-LC-S08.yaml
+  configs/match.sim.example.yaml
 ```
 
 For a real match, first replace the example endpoint catalog entries with
 already-running deployments, then run:
 
 ```bash
-python scripts/run_match_config.py path/to/live-match.yaml
+python scripts/run_match_config.py configs/match.real.example.yaml
 ```
 
 The nested real deployment metadata is easiest to read in
@@ -332,7 +430,7 @@ benchmarks those deployments but does not create or reconfigure them. Pass
 `--autoscaler NAME` (repeatable) runs only the named roster entries, and
 `--merge` folds those runs into the configured results JSON and HTML report
 in place, replacing earlier runs of the same entries and keeping the rest,
-so a new planner can join a published leaderboard without rerunning it.
+so a new planner can join a published comparison without rerunning it.
 Optional `autoscaler_type` and `declared_config` fields on a real entry are
 recorded as controller provenance only. Each real endpoint's `model` is the
 operational value passed to AIPerf. Its optional `declared_deployment` block
@@ -352,7 +450,7 @@ settings as an inline `planner_config` mapping or a reusable YAML/JSON path,
 and replay controls (`ais_bootstrap` and `concurrency`). See
 [`configs/planner.sim.example.yaml`](../configs/planner.sim.example.yaml) for a
 reusable Planner policy that deliberately omits runner-owned topology, budget,
-engine-cost, and report fields. Preset-based configs may still use
+engine-cost, and report fields. Preset-based legacy configs may still use
 `replay.model_name`; explicit configs must use `model.name`. Real configs can
 set AIPerf's `executable`, `tokenizer`, `streaming`, `timeout_s`, and
 `extra_args`. Optional top-level
@@ -384,6 +482,10 @@ directly. Reactive and KEDA configs include explicit `min_*`/`max_*` replica
 bounds; KEDA also exposes thresholds, tolerance, and stabilization windows.
 Omitted adapter settings are expanded to their effective defaults in the
 resolved config, and maximum fleets are checked against `gpu_budget`.
+Two further entry types are documented separately: `type: mpc` selects the
+[Dynamo-MPC controller](mpc.md), and `type: jev` with `provider: self_hosted`
+selects the [Dynamo-Agent](dynamo-agent.md). Both consume replay
+telemetry, so they require `backend.replay.telemetry_sample_interval_s: 5`.
 `metrics.rank_by` chooses the leaderboard order; `metrics.include` selects the
 reported context columns. Publication supports console, JSON, and standalone
 HTML destinations, with raw diagnostics under `publish.artifact_root`:
@@ -464,10 +566,191 @@ run. It uses the saved timeline and metrics without reopening source shards,
 rereading telemetry JSONL, or invoking Dynamo. The raw JSONL remains in the session artifact tree for audit
 and future projections.
 
+## User guide: run one simulated match
+
+`run_match.py` is the quickest simulation smoke test. Its CLI currently exposes
+the `static` and `reactive` adapters.
+
+```bash
+export TRACE_DIR=../../traces
+
+python scripts/run_match.py \
+  --autoscaler static \
+  --trace "$TRACE_DIR/mooncake/1000.jsonl" \
+  --num-prefill 4 \
+  --num-decode 1 \
+  --ttft-ms 2000 \
+  --itl-ms 50 \
+  --report-json runs/static-4p1d-trace-report.json
+```
+
+The terminal summary reports mean/p99 TTFT, mean ITL, request throughput,
+simulation ticks, and scaling-event count. Compare against the reactive policy
+by changing `--autoscaler static` to `--autoscaler reactive`.
+
+Useful options:
+
+- `--trace`: any replay JSONL trace with the fields described below.
+- `--substrate`: select a bundled model/engine/hardware preset.
+- `--num-prefill`, `--num-decode`: initial worker counts.
+- `--ttft-ms`, `--itl-ms`: populate the substrate `PlannerConfig` and
+  diagnostics. The current static/reactive adapters ignore them, so these flags
+  do not change their decisions or redefine scorecard profiles.
+- `--report-json`: write the AIPerf-style trace report.
+
+## User guide: run the offline leaderboard
+
+The headline command sweeps the default roster—Planner, KEDA port, reactive,
+and fixed `static-4P4D`—over the requested workloads:
+
+```bash
+export DYNAMO_DIR=/absolute/path/to/dynamo
+source .venv/bin/activate
+
+python scripts/run_leaderboard.py \
+  --workloads staircase flash_crowd mooncake \
+  --profile interactive \
+  --substrate gpt_oss \
+  --seed 0 \
+  --out runs/my-leaderboard.json
+```
+
+This example runs 4 policies x 3 workloads = 12 matches. Use
+`--workloads all` for all eight workloads (32 matches).
+
+Dynamic policies start at `1P1D` and must earn additional capacity. The static
+baseline starts and remains at `4P4D`. The supplied leaderboard script uses a
+disaggregated topology, TP=1 engine arguments, one GPU per engine, and a
+round-robin router. Treat those settings as part of the benchmark definition
+when comparing result files.
+
+The table is ranked independently for each workload by SLO-qualified requests
+per second per time-averaged allocated GPU, followed by an overall mean of that
+metric. `GPU-h` remains in the table as cumulative allocation context; `avg_GPU`
+is the efficiency denominator. The full scorecard for every row is written to
+JSON.
+
+## User guide: benchmark live endpoints
+
+### 1. Describe the deployments
+
+Copy the example and replace its values with endpoints that are already
+running:
+
+```bash
+cp configs/endpoints.example.yaml configs/endpoints.local.yaml
+```
+
+Each entry has three required operational fields and optional metadata:
+
+```json
+{
+  "endpoints": [
+    {
+      "name": "planner",
+      "url": "http://planner.example:8000",
+      "model": "Qwen/Qwen3-8B",
+      "endpoint_type": "chat",
+      "description": "Dynamo Planner deployment",
+      "declared_deployment": {
+        "topology": "disagg",
+        "model": {"name": "Qwen/Qwen3-8B"},
+        "engines": {
+          "common": {
+            "backend": "sglang",
+            "backend_version": "0.5.10",
+            "system": "h200_sxm",
+            "tp_size": 1
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+- `name` must identify the result/artifact directory.
+- `url` is the URL AIPerf should target.
+- `model` must match the model served by that deployment.
+- `endpoint_type` defaults to `chat`.
+- `description` is optional metadata.
+- `declared_deployment` is optional, unverified provenance retained by Match
+  Config runs. The legacy endpoint CLI ignores it.
+
+A bare JSON list of endpoint objects is also accepted.
+
+### 2. Run a small matrix first
+
+```bash
+python scripts/run_endpoint_bench.py \
+  --endpoints configs/endpoints.local.yaml \
+  --workloads flat staircase \
+  --profiles interactive relaxed \
+  --tokenizer gpt2 \
+  --timeout-s 900 \
+  --artifact-root runs/online \
+  --out runs/online-leaderboard.json
+```
+
+Replace `gpt2` with the tokenizer appropriate for the served model, or omit
+`--tokenizer` when AIPerf can resolve it.
+
+The runner executes one AIPerf process for every endpoint x workload x profile
+combination, passing each workload's block size to preserve its prefix hashes.
+It is serial, and AIPerf follows each trace's timestamps in real time. A synthetic trace lasts 180 seconds, so the example above is four
+three-minute runs per endpoint, plus startup and completion overhead.
+
+Use exact profile names: `interactive`, `agentic`, or `relaxed`. Use
+`--workloads all` only after a small matrix succeeds.
+
+### 3. Inspect failures and artifacts
+
+The console leaderboard ranks endpoints by AIPerf goodput for each workload.
+The result JSON retains the subprocess return code, the last stderr lines, and
+the raw artifact directory for every run. A failed run is marked `[FAILED
+rc=N]`; inspect those fields before comparing scores. A timeout is recorded as
+return code 124 and a missing AIPerf executable as 127. The sweep continues
+and saves all results before exiting with code 1 if any run failed.
+`--timeout-s` bounds each AIPerf process; omit it to wait without a time limit.
+
+The live leaderboard does **not** calculate goodput/GPU or scaling
+oscillations because the endpoint runner does not collect deployment cost or
+controller telemetry.
+
+## Workload catalog
+
+The seven synthetic workloads are deterministic for a given seed and run for
+180 seconds. Request counts vary with the Poisson draw and are approximately
+1,000 at seed 0. Input/output lengths are sampled rather than fixed.
+
+| Workload | Arrival pattern | Shape/prefix | What it stresses |
+| --- | --- | --- | --- |
+| `mooncake` | Recorded | Real prefill-heavy trace and prefix reuse | Anchor against a real trace shipped with Dynamo |
+| `flat` | Constant 5.6 req/s | Prefill-heavy, no sharing | Steady-state efficiency and unnecessary oscillation |
+| `staircase` | 1 req/s, +1 every 20 s | Prefill-heavy, no sharing | Provisioning lag under sustained growth |
+| `square_wave` | 1 <-> 10 req/s, 40 s period | Prefill-heavy, no sharing | Thrash and stabilization behavior |
+| `flash_crowd` | 3 req/s, then 30 req/s from 80-95 s | Prefill-heavy, no sharing | Burst response and recovery |
+| `diurnal` | Sinusoid, mean 5.6 and amplitude 4 req/s | Prefill-heavy, no sharing | Gradual scale-up and scale-down discipline |
+| `decode_heavy` | Staircase | Median ~200 input / ~600 output tokens, no sharing | Prefill-versus-decode capacity decisions |
+| `shared_prefix` | Constant 5.6 req/s | Median ~1000 input / ~200 output tokens; up to eight shared 512-token blocks, bounded by input length | Prefix-cache reuse |
+
+Every generated record follows the replay JSONL shape:
+
+```json
+{"timestamp": 1250, "input_length": 1024, "output_length": 128, "hash_ids": [0, 1]}
+```
+
+`timestamp` is in milliseconds. `hash_ids` describes block-level prefix
+identity; generated workloads use a 512-token block size.
+
 ## Understand the outputs
 
 | Path | Producer | Contents |
 | --- | --- | --- |
+| `runs/traces/*.jsonl` | Trace generator and leaderboard scripts | Materialized synthetic traces |
+| `runs/leaderboard.json` | Offline leaderboard default | One full scorecard per policy/workload pair |
+| `planner_reports/arena_<policy>.html` and `.log.jsonl.gz` | Single simulated match | Dynamo diagnostics, relative to the shell working directory |
+| `planner_reports/_leaderboard_run.html` and `.log.jsonl.gz` | Offline sweep | Dynamo diagnostics; the fixed filename is overwritten across matches |
 | `runs/online/<endpoint>/<workload>_<profile>/` | Online endpoint runner | Raw nested AIPerf artifacts |
 | `runs/online_leaderboard.json` | Online endpoint runner default | Parsed metrics, return codes, artifact paths, and stderr tails |
 | Configured `publish.artifact_root/<session>/` | Match Config runner | Generated synthetic traces, per-run diagnostics, raw `runs/<run-id>/telemetry.jsonl` streams, and AIPerf artifacts; external traces use ephemeral private staging |
@@ -476,8 +759,38 @@ and future projections.
 
 ## Extend the Arena
 
-See the [KnowLine decision interface](knowline.md) and [Dynamo-MPC controller](mpc.md)
-for the learned decision model and predictive controller used in the benchmark.
+For the experimental TypeSafe Jev decision engine and its five-policy synthetic
+pilot, see [the Jev guide](jev.md). It uses the same Planner engine interface
+and reports hosted-controller overhead separately from simulation metrics.
+
+### Create a custom synthetic workload
+
+Compose an arrival process, request shape, and prefix policy:
+
+```python
+from pathlib import Path
+
+from autoscaling_arena.workloads import Workload, axes
+
+workload = Workload(
+    name="my_burst",
+    description="A 30-second shared-prefix burst",
+    duration_s=30,
+    arrival=axes.square_wave(low=1, high=8, period_s=10),
+    shape=axes.balanced,
+    prefix_factory=lambda: axes.SharedPrefix(shared_blocks=4),
+)
+
+trace = workload.materialize(Path("runs/traces"), seed=7)
+print(trace)
+```
+
+Pass that file to `run_match.py --trace`. To make a name available to
+`run_leaderboard.py` and `run_endpoint_bench.py`, add the `Workload` to
+`WORKLOADS` in `src/autoscaling_arena/workloads/registry.py`.
+
+For a recorded workload, construct `Workload(name=..., description=...,
+static_trace=Path(...))` instead.
 
 ### Add an offline autoscaler
 
@@ -488,10 +801,23 @@ An adapter implements three methods:
    the desired replica counts and next tick.
 3. `async shutdown()` releases policy resources.
 
-Register the adapter in `match_config.py` and its factory in
-`match_runner._build_sim_factory`. The factory receives the shared
-`PlannerConfig` and derived `WorkerCapabilities`. Model and hardware behavior
-belong to the shared substrate.
+Register its factory in an `AutoscalerSpec`:
+
+```python
+from autoscaling_arena.leaderboard import AutoscalerSpec
+
+spec = AutoscalerSpec(
+    name="my-policy",
+    factory=lambda planner_config, capabilities: MyAutoscaler(capabilities),
+    start_prefill=1,
+    start_decode=1,
+)
+```
+
+The factory receives the shared `PlannerConfig` and derived
+`WorkerCapabilities`. Use `run_leaderboard(autoscalers=[spec], ...)` from a
+Python driver, or add the policy to `default_autoscalers()`. Do not encode model
+or hardware behavior in the adapter; that belongs to the shared substrate.
 
 ### Score a custom SLO
 
@@ -512,10 +838,11 @@ the three built-in profiles.
 | --- | --- |
 | `autoscaling_arena.workloads` | Workload registry, axes, and trace materialization |
 | `autoscaling_arena.datasets` | Generic Dynamo request-trace validation and shard discovery |
-| `autoscaling_arena.adapters` | Static, reactive, and KEDA/HPA policy adapters |
+| `autoscaling_arena.adapters` | Static, reactive, KEDA/HPA, Jev/Dynamo-Agent, and Dynamo-MPC policy adapters |
 | `autoscaling_arena.runners.sims` | One DynoSim match via `run_arena_replay()` |
 | `autoscaling_arena.runners.real` | Endpoint loading, AIPerf execution, and result parsing |
 | `autoscaling_arena.scorecard` | SLO goodput, efficiency, and stability metrics |
+| `autoscaling_arena.leaderboard` | Offline sweep orchestration and table formatting |
 | `autoscaling_arena.match_config` | Strict YAML schema, validation, and matrix expansion |
 | `autoscaling_arena.match_runner` | Config-driven sim/real execution and publication |
 | `autoscaling_arena.html_report` | Standalone interactive leaderboard and time-series report rendering |
@@ -560,11 +887,17 @@ provide the telemetry-file contract. Note that the public
 file parameters belong to the low-level `_core.run_mocker_trace_replay()`
 binding.
 
+### `static trace for 'mooncake' missing`
+
+`gen_traces.py` and the registry resolve the anchor from
+`$DYNAMO_DIR/lib/bench/testdata/mooncake_trace_1000.jsonl`. Set `DYNAMO_DIR` to
+the correct absolute path and use `gen_traces.py --include-recorded`.
+
 ### AISimulate cannot resolve the default model/system/backend
 
 Verify that the installed AISimulate performance data supports the selected
 model, system, and backend version. Use the AISimulate version pinned by the
-same Dynamo checkout. For preset-based simulation configs, select a bundled
+same Dynamo checkout. For legacy simulation commands, select a bundled
 combination with `--substrate`. For Match Config runs, set the first-class
 `backend.model` and `backend.engines` fields.
 
@@ -606,3 +939,11 @@ and one profile.
 - Match Config results carry resolved provenance in JSON and can be rendered as
   standalone HTML, but there is no persistent run database or cross-run query
   layer.
+- The legacy offline leaderboard uses fixed diagnostic filenames that are
+  overwritten during a sweep; Match Config runs use isolated session/run paths.
+- The legacy offline and endpoint CLIs accept registry workload names; use a
+  Match Config for a matrix containing user-supplied recorded traces.
+- Golden Set construction currently materializes its coherent source scope in
+  memory. `--max-source-requests` and `--max-source-hashes` abort instead of
+  sampling, so pre-scope very large inputs to one model/tokenizer, block size,
+  and useful time window.

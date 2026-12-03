@@ -5,14 +5,22 @@ SPDX-License-Identifier: Apache-2.0
 
 # Dynamo-MPC
 
-Dynamo-MPC is the Gym's model predictive controller. At every step it forecasts
-the arrival rate, predicts TTFT and ITL of the candidate fleets with a
-performance model of the engines over a horizon that covers the cold-start
-delay, and takes the fleet with the most requests within the latency objectives
-per GPU-second. Select `type: mpc`. The benchmark's jobs name it `cloudAI-MPC`,
-the label the saved runs keep; the leaderboard shows `Dynamo-MPC`. The
-implementation is `adapters/mpc.py`, exported as `MPCAutoscaler`; controller
-tests live in `tests/test_mpc.py`.
+Dynamo-MPC is a model predictive controller for offline Gym matches. Select
+`type: mpc` in a Match Config; [match.mpc.example.yaml](../configs/match.mpc.example.yaml)
+runs it beside Planner and the CPU baselines. The implementation is
+`MPCAutoscaler` in `adapters/mpc.py`; controller tests live in
+`tests/test_mpc.py`. It needs no trained checkpoint. The Autoscaling Gym's
+saved runs carry its earlier label, `cloudAI-MPC`.
+
+```bash
+python scripts/run_match_config.py configs/match.mpc.example.yaml --validate-only --print-matrix
+python scripts/run_match_config.py configs/match.mpc.example.yaml
+```
+
+> [!NOTE]
+> Dynamo-MPC reads measured outcomes from replay telemetry and needs the
+> `completion_feedback` block described under [Runtime requirement](#runtime-requirement).
+> The AISimulate release pinned by Dynamo emits that block.
 
 ## Decision model
 
@@ -20,7 +28,7 @@ The capacity model combines prefill time, decode step time and the KV-cache
 concurrency limit. For aggregate workers, the sustainable request rate is:
 
 ```text
-c_sat = min(0.9 * worker_kv_tokens / attention_dp / (isl + osl), rank_max_num_seqs)
+c_sat = min(0.9 * rank_kv_tokens / (isl + osl), rank_max_num_seqs)
 worker_mu = attention_dp / (prefill_seconds + (osl - 1) * decode_step_seconds(c_sat) / c_sat)
 ```
 
@@ -28,10 +36,11 @@ Prefill produces a request's first token, so it takes `osl - 1` decode steps.
 
 Capacity is evaluated at saturation. Offered load also enters the latency
 estimate, while a bounded correction learns scheduler effects from observed
-completions during saturated intervals. Arrival-rate forecasts use coarse
+completions during saturated intervals. That correction applies to aggregate
+workers only: in disaggregated mode the prefill and decode rates stay at the
+capacity model's prediction. Arrival-rate forecasts use coarse
 bins, an exponentially weighted level, change-point detection and significant
 linear trends. Token lengths and cache-hit rates use smoothed observations.
-No pretrained policy checkpoint is required.
 
 A pending replica costs GPUs immediately but contributes service capacity only
 after its cold-start delay. A replica still starting after that delay is late:
@@ -54,12 +63,14 @@ A deterministic reservoir retains at most 64 paired TTFT/mean-ITL observations
 per telemetry interval. MPC keeps at most 256 latency residual pairs from the
 last 60 seconds, comparing outcomes with the previous interval's prediction.
 It learns only when the predicted and observed fleet agree and the sample has
-no starting or draining workers. Candidate joint success uses these paired
+no starting or draining workers. It reads the newest telemetry sample at each
+decision, so a `poll_interval_s` of 10 or 15 seconds uses the pairs of every
+second or third sample. Candidate joint success uses these paired
 residuals, blending with the model's smooth prior until 32 samples arrive.
 One-token outputs obey the scoring profile's `short_output_itl` rule.
 The correction remains an approximation: completed requests can have started
 under an earlier fleet, and observed residuals need not transfer perfectly to
-an untried fleet. Performance must be checked on validation history.
+an untried fleet.
 
 Scale-up uses the mean forecast. Scale-down requires no pending replicas and a
 smaller fleet that remains below 75% utilization, half the TTFT limit and the
@@ -96,7 +107,7 @@ plan/SLO bounds.
 
 | Setting | Purpose |
 |---|---|
-| `forward_model` | `ais` for the configured performance model; `roofline` for an analytical approximation |
+| `forward_model` | `ais` predicts with AISimulate for the configured engines' model, system, backend and parallelism; `roofline` is an analytical approximation |
 | `slo_ttft_ms`, `slo_itl_ms` | Controller latency targets; they must equal every SLO profile in the Match Config |
 | `poll_interval_s`, `horizon` | Decision cadence (a multiple of the 5-second telemetry interval) and planning horizon beyond cold start |
 | `min_replicas`, `max_replicas` | Candidate bounds; applied to each pool in disaggregated mode |
@@ -138,23 +149,30 @@ analytical roofline for that point.
 
 In disaggregated mode, separate AIS sessions predict prefill and decode using
 each pool's deployed role and engine parallelism. Aggregate workers reuse one
-session for both phases. This preserves the TP4 prefill / TP8 decode identities
-in the low-concurrency cases.
+session for both phases, so prefill and decode pools with different tensor
+parallelism keep their own predictions.
 
-The Match runner supplies feasible allocations from the resolved case settings.
-GPU limits are not a controller-wide constant: new 60-trace comparisons use
-the original Static GPU allocation plus three times the largest worker's GPU
-cost, giving ceilings of 36, 40, 104, 136 or 152 GPUs shared by all controllers.
-The common replay adapter also enforces this budget during transitions. Starting
-and draining workers retain their GPUs. A rebalance reduces one pool first and
-admits growth only as those GPUs become free; a feasible final pair alone does
-not make a simultaneous replacement affordable.
+The Match runner supplies the feasible `(prefill, decode)` fleets from the
+resolved backend: every whole-worker pair inside the replica bounds whose GPU
+cost fits `backend.gpu_budget`, and inside `backend.worker_limits` when set.
+The controller chooses only among them. With `backend.worker_limits`, the
+replay adapter also holds every controller to the budget during transitions:
+starting and draining workers keep their GPUs, so a rebalance reduces one pool
+first and admits growth only as those GPUs become free. The Autoscaling Gym
+sets the budget per case: the original Static GPU allocation plus three times
+the largest worker's GPU cost, which gives ceilings of 36, 40, 104, 136 or 152
+GPUs.
 
-The static suite in `configs/60traces/` remains the baseline. Adding an MPC
-entry creates a separate dynamic experiment; it does not run automatically.
+## Runtime requirement
 
-The updated controller requires five-second native telemetry with
-`completion_feedback.schema_version == 1`. Rebuild the native replay runtime
-from this checkout before a new run; older binaries fail with an explicit
-rebuild message. The Match runner passes the scorer's short-output policy to
-the controller and records the `paired-slo-feedback-v2` policy identity.
+The controller requires five-second native telemetry
+(`backend.replay.telemetry_sample_interval_s: 5`) in which every sample carries
+`completion_feedback` with `schema_version == 1`: cumulative terminal,
+completed and SLO-satisfying request counts, integrated GPU-seconds, and up to
+64 paired TTFT/ITL samples per interval. A replay runtime without that block
+stops at the first sample with an explicit error; MPC never substitutes a
+guess for a missing measurement. The AISimulate release pinned by Dynamo emits
+the block, starting with the pin `0.15.0-dev.202611230000000114`; earlier
+Dynamo builds do not. The Match runner passes the scorer's
+short-output policy to the controller and records the `paired-slo-feedback-v2`
+policy identity in each result.

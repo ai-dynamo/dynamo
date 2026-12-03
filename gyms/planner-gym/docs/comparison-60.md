@@ -27,10 +27,15 @@ a job that exceeds its budget. A larger host does not change trace contents.
 python scripts/run_campaign.py cpu --workspace runs/benchmark
 ```
 
-The entry point prepares the 300 CPU jobs, builds or verifies the current native
-runtime, and runs the rolling queue. Free CPU slots are filled as jobs finish.
+The entry point checks that Dynamo's replay runtime is installed, prepares the
+300 CPU jobs, and runs the rolling queue. Free CPU slots are filled as jobs finish.
 Reinvoking it resumes pending work and preserves completed results. Genuine
 failures stay explicit. A campaign lock prevents overlapping launchers.
+
+The cases pin vLLM `0.24.0`. The simulator release that Dynamo pins still ships
+that version's performance data, but answers for it only on request. The
+campaign scripts set `AIC_ALLOW_UNLISTED_VERSIONS=1` for their replays; set it
+yourself when you run a case's config with `run_match_config.py`.
 
 ### Dynamo-planner's planner_config for each case
 
@@ -78,9 +83,9 @@ field of the installed Dynamo's `PlannerConfig`, and on a value that
 `PlannerConfig` rejects. Use field names; an alias such as `ttft` for `ttft_ms`
 is not accepted.
 
-To make Dynamo-planner's scaling decisions repeat, set the
-[fixed hash key](reproducibility.md#dynamo-planners-random-hash-key) on the
-`run_campaign.py` command.
+Dynamo-planner's replays repeat on the simulator release that Dynamo pins. The
+saved runs, on an earlier simulator, needed a
+[fixed hash key](reproducibility.md#dynamo-planners-random-hash-key).
 
 The saved Dynamo-planner results were made with this file
 ([Dynamo-planner's row](reproducibility.md#dynamo-planners-row)). Remove the key
@@ -111,9 +116,9 @@ python scripts/run_campaign.py knowline --workspace runs/benchmark \
 
 This prepares all 60 cases, divides them into two queues with four model/replay
 lanes per node, and submits the two-node array. The two largest traces go to
-separate nodes. A submission receipt prevents duplicate submission. Native
-runtime verification and any rebuild happen inside the compute allocation. The
-two nodes share a setup lock and reuse the same validated build.
+separate nodes. A submission receipt prevents duplicate submission. Each node
+checks inside its allocation that the replay runtime is installed, before any
+replay.
 
 Each node needs 64 CPU cores, approximately 2 TiB RAM and eight 80 GiB GPUs.
 This schedules at most two nodes (16 GPUs), with up to eight concurrent traces.
