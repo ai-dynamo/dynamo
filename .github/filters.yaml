@@ -6,6 +6,7 @@
 #   snapshot -> standalone Snapshot integration + all-framework checkpoint deploy tests
 #   snapshot_vllm / snapshot_sglang / snapshot_trtllm -> that framework's checkpoint suite
 #   power_agent -> power-agent image build
+#   global_discovery_mcs -> Multi-Cluster Services module checks
 #   deploy   -> deploy tests
 #   dgdr     -> DGDR deploy tests
 #   planner  -> dynamo build-test
@@ -347,6 +348,16 @@ power_agent:
   - '!**/*.md'
   - '!**/*.rst'
 
+# Multi-Cluster Services registry module and its chart. The dotfile pattern
+# covers .dockerignore and .golangci.yml, which '**' skips.
+global_discovery_mcs:
+  - *ci
+  - 'deploy/global-discovery-mcs/**'
+  - 'deploy/global-discovery-mcs/.*'
+  - 'deploy/helm/charts/global-discovery-mcs/**'
+  - '!**/*.md'
+  - '!**/*.rst'
+
 deploy:
   - *ci
   - 'deploy/helm/**'
@@ -408,6 +419,7 @@ sidecar:
   # acceptable CI fan-out is agreed. Keep the remaining scope narrow for now.
   - 'lib/sidecar/**'
   # The engine crates the sidecars host.
+  # Includes lib/backends/common, the worker host and engine connection every sidecar runs on.
   - 'lib/backends/**'
   - '.github/workflows/shared-build-sidecar.yml'
   - 'tests/serve/test_sidecar.py'
@@ -520,7 +532,7 @@ rust:
   - '**/Cargo.lock'
   - 'deny.toml'
   # Compiled into the native OpenAPI serializer/deserializer tests.
-  - 'lib/llm/tests/fixtures/openapi/*.json'
+  - 'lib/frontend/llm/tests/fixtures/openapi/*.json'
   # Backend protobuf contracts are compiled by crate build scripts and need the
   # same workspace checks as the backends' Rust sources.
   - 'lib/backends/**/*.proto'
