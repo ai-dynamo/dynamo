@@ -1764,7 +1764,9 @@ impl KvCacheGroupResidency {
 
     /// One store per owner and tier. An owner's home tier is dumped even when
     /// empty: that an owner is hybrid and holds no checkpoint must survive
-    /// recovery.
+    /// recovery. An owner that a removal has retired and not yet unlisted is
+    /// left out: where the dump is replayed, its empty store would register
+    /// the removed worker again.
     pub fn dump_events(&self) -> Vec<RouterEvent> {
         // The handles are copied out: no registry shard is held while an
         // owner's lock is taken.
@@ -1778,6 +1780,9 @@ impl KvCacheGroupResidency {
         let mut out = Vec::new();
         for (owner, state) in owners {
             let state = state.read();
+            if state.is_retired {
+                continue;
+            }
             let home_tier = match owner {
                 ResidencyOwner::Worker(_) => StorageTier::Device,
                 ResidencyOwner::CacheOwner(_) => StorageTier::HostPinned,
@@ -2128,6 +2133,34 @@ mod tests {
         // The count of listed owners follows only what was unlisted.
         table.remove_worker_rank(worker);
         assert!(!table.is_hybrid(worker) && !table.is_active());
+    }
+
+    /// A dump taken between the two steps of a removal, while the worker is
+    /// retired and still listed, does not name it. Its home-tier store would
+    /// otherwise make the worker hybrid again where the dump is replayed.
+    #[test]
+    fn a_dump_leaves_out_a_worker_that_is_retired_and_still_listed() {
+        let table = KvCacheGroupResidency::new();
+        let leaving = WorkerWithDpRank::new(7, 0);
+        let staying = WorkerWithDpRank::new(8, 0);
+        table.apply(&checkpoint(leaving, StorageTier::Device, 11));
+        table.apply(&checkpoint(staying, StorageTier::Device, 22));
+
+        let retired = table.retire_registered(|known| known == leaving);
+        assert!(table.is_hybrid(leaving), "the worker is still listed");
+        let restored = KvCacheGroupResidency::new();
+        for event in table.dump_events() {
+            assert_ne!(event.worker_id, leaving.worker_id);
+            restored.apply(&event);
+        }
+        assert!(!restored.is_hybrid(leaving));
+        assert!(has_checkpoint(
+            &restored,
+            ResidencyOwner::worker(staying),
+            22,
+            StorageTier::Device
+        ));
+        table.unlist(&retired);
     }
 
     /// One owner through its life: announced without a checkpoint, dumped and

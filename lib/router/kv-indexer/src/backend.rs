@@ -512,12 +512,8 @@ impl Indexer {
     /// or recurrent checkpoint event is enqueued. Unlike
     /// [`Self::apply_event_routed`], the first failure stops the fan-out.
     pub async fn try_apply_event(&self, event: RouterEvent) -> Result<(), KvRouterError> {
-        let (event, checkpoints) = self.queue_checkpoint_change(event);
-        // Only a clear leaves something to wait for.
-        checkpoints_applied(checkpoints).await?;
-        let Some(event) = event else {
-            return Ok(());
-        };
+        // Checked before the checkpoint lanes take a tagged event, so that
+        // one whose domain does not resolve is counted and not dropped there.
         let targets_primary = match event.targets_primary() {
             Ok(targets_primary) => targets_primary,
             Err(_) => {
@@ -531,6 +527,12 @@ impl Indexer {
                 }
                 return Ok(());
             }
+        };
+        let (event, checkpoints) = self.queue_checkpoint_change(event);
+        // Only a clear leaves something to wait for.
+        checkpoints_applied(checkpoints).await?;
+        let Some(event) = event else {
+            return Ok(());
         };
         let session_update = match self {
             Self::Single {
@@ -1271,6 +1273,45 @@ mod tests {
         assert!(has_checkpoint(&target, 77));
         assert!(!has_checkpoint(&target, 88));
         assert!(!has_checkpoint(&target, 99));
+    }
+
+    /// A tagged event whose residency domain does not resolve is counted as
+    /// unsupported on the recovery ingest path. The checkpoint lanes do not
+    /// take it first and drop it uncounted.
+    #[tokio::test]
+    async fn try_apply_event_counts_a_tagged_event_with_an_unresolved_domain() {
+        use crate::prelude::{
+            KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData, WireResidencyDomain,
+        };
+
+        let indexer = create_indexer(4, 1);
+        let mut tagged = RouterEvent::with_storage_tier(
+            9,
+            KvCacheEvent {
+                event_id: 1,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: Vec::new(),
+                }),
+                dp_rank: 0,
+            },
+            StorageTier::Device,
+        )
+        .with_kv_cache_group(KvCacheGroupTag {
+            kind: KvCacheGroupKind::RecurrentCheckpoint,
+        });
+        tagged.residency_domain =
+            WireResidencyDomain::Unknown("future_domain+kv_cache_group".into());
+
+        // Other tests count into the same total, so only its rise is checked.
+        let before = crate::metrics::ignored_residency_events();
+        indexer.try_apply_event(tagged).await.unwrap();
+        assert!(crate::metrics::ignored_residency_events() > before);
+        flush(&indexer).await;
+        if let Indexer::Single { lower_tier, .. } = &indexer {
+            assert!(!lower_tier.group_residency().is_active());
+        }
     }
 
     /// Tagged events on the recovery ingest path go to recurrent presence,
