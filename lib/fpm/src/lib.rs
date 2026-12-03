@@ -38,6 +38,16 @@ const IDLE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// out by the engine when a peer's newest frame is this much later than its own.
 const LEFT_OUT_AFTER: Duration = Duration::from_millis(500);
 
+/// Whether a rank that got no frame for a heartbeat interval was left out by
+/// an engine that reports its own idle state. Such an engine sends no frame
+/// for a rank without work while a peer has some: a peer then reported well
+/// after this rank, and not long ago. During a long pass, or when the engine
+/// stalls, no rank reports, and none counts as left out.
+fn left_out(own_frame: Duration, newest_frame: Duration, now: Duration) -> bool {
+    newest_frame.saturating_sub(own_frame) >= LEFT_OUT_AFTER
+        && now.saturating_sub(newest_frame) <= 2 * IDLE_HEARTBEAT_INTERVAL
+}
+
 fn report_fpm_trace_init(
     result: anyhow::Result<Option<dynamo_telemetry::fpm_trace::FpmTrace>>,
 ) -> Option<dynamo_telemetry::fpm_trace::FpmTrace> {
@@ -515,7 +525,7 @@ impl FpmDirectPublisher {
 
             rt.spawn(async move {
                 let mut counter: i64 = 0;
-                let mut own_frame_ms: u64 = 0;
+                let mut own_frame = Duration::ZERO;
                 let heartbeat_sleep = tokio::time::sleep(IDLE_HEARTBEAT_INTERVAL);
                 tokio::pin!(heartbeat_sleep);
 
@@ -530,8 +540,9 @@ impl FpmDirectPublisher {
                                     heartbeat_sleep
                                         .as_mut()
                                         .reset(tokio::time::Instant::now() + IDLE_HEARTBEAT_INTERVAL);
-                                    own_frame_ms = started.elapsed().as_millis() as u64;
-                                    newest_frame_ms.fetch_max(own_frame_ms, Ordering::Relaxed);
+                                    own_frame = started.elapsed();
+                                    newest_frame_ms
+                                        .fetch_max(own_frame.as_millis() as u64, Ordering::Relaxed);
                                     frame
                                 }
                                 None => break,
@@ -541,17 +552,11 @@ impl FpmDirectPublisher {
                             heartbeat_sleep
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + IDLE_HEARTBEAT_INTERVAL);
-                            // An engine that reports its own idle state sends
-                            // no frame for a rank without work while a peer has
-                            // some. Peers that reported well after this rank
-                            // show that case. During a long pass, or when the
-                            // engine stalls, no rank reports and this one
-                            // stays silent too.
-                            let left_out = newest_frame_ms
-                                .load(Ordering::Relaxed)
-                                .saturating_sub(own_frame_ms)
-                                >= LEFT_OUT_AFTER.as_millis() as u64;
-                            if !idle_heartbeat_enabled.load(Ordering::Relaxed) && !left_out {
+                            let newest_frame =
+                                Duration::from_millis(newest_frame_ms.load(Ordering::Relaxed));
+                            if !idle_heartbeat_enabled.load(Ordering::Relaxed)
+                                && !left_out(own_frame, newest_frame, started.elapsed())
+                            {
                                 continue;
                             }
                             (ForwardPassSnapshot::default(), None)
@@ -585,7 +590,7 @@ impl FpmDirectPublisher {
 
     /// Leave the idle heartbeats to an engine that reports its own idle state.
     /// A rank keeps them while the engine sends frames for its peers and none
-    /// for it.
+    /// for it (see [`left_out`]).
     pub fn disable_idle_heartbeat(&self) {
         if self.idle_heartbeat_enabled.swap(false, Ordering::Relaxed) {
             tracing::info!("FPM direct publisher: idle heartbeat disabled");
@@ -608,6 +613,19 @@ mod tests {
     use super::*;
     use serde::Deserialize;
     use std::collections::HashMap;
+
+    #[test]
+    fn left_out_needs_a_peer_that_reported_later_and_recently() {
+        let at = Duration::from_millis;
+        // A peer reported 600 ms after this rank, 400 ms ago.
+        assert!(left_out(at(1000), at(1600), at(2000)));
+        // The frames of one iteration reach the ranks within moments.
+        assert!(!left_out(at(1000), at(1001), at(2000)));
+        // The rank's own frame is the newest.
+        assert!(!left_out(at(1600), at(1600), at(2600)));
+        // The peer reported later, but the whole engine has been silent since.
+        assert!(!left_out(at(1000), at(1600), at(3601)));
+    }
 
     #[test]
     fn fpm_trace_initialization_errors_are_soft() {

@@ -15,10 +15,12 @@ repository.workspace = true
 testing = []
 
 [dependencies]
+dynamo-env-names = { workspace = true }
+dynamo-error = { workspace = true }
 dynamo-router-protocol = { workspace = true }
-dynamo-runtime = { workspace = true }
 dynamo-scheduler = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
+dynamo-truthy = { workspace = true }
 dynamo-worker-selection = { workspace = true }
 anyhow = { workspace = true }
 arc-swap = "1.9.1"
