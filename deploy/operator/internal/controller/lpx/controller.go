@@ -144,26 +144,30 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	}
 
 	// DGD identity and input revision are checked before any workload writes.
+	// A cache miss or delayed handoff is not cleanup authority; owner GC handles deletion.
 	dgd, err := getDynamoGraphDeployment(ctx, r.Client, deployment)
-	if err != nil {
+	if client.IgnoreNotFound(err) != nil {
 		return ctrl.Result{}, err
 	}
-
-	// A cache miss or delayed handoff is not cleanup authority; owner GC handles deletion.
-	if dgd == nil {
+	if err != nil || !dgd.DeletionTimestamp.IsZero() || !dgd.HasLPXComponent() {
 		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the matching DynamoGraphDeployment")
 		return ctrl.Result{}, nil
 	}
 
-	// Resolve the owned Grove hierarchy from one cache observation.
-	pcs, err := getPodCliqueSet(ctx, r.Client, deployment)
-	if err != nil {
-		return ctrl.Result{}, err
+	restartToken := dynamo.LPXRestartToken(dgd, deployment.Annotations[dynamo.LPXRestartAnnotation])
+	if revision, err := dynamo.LPXInputRevision(dgd, restartToken); err != nil {
+		return ctrl.Result{}, fmt.Errorf("compute DynamoGraphDeployment input revision: %w", err)
+	} else if deployment.Spec.InputRevision != revision {
+		log.FromContext(ctx).V(4).Info("LPXDynamoGraphDeployment is outdated", "expectedRevision", revision, "inputRevision", deployment.Spec.InputRevision)
+		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the matching DynamoGraphDeployment")
+		return ctrl.Result{}, nil
 	}
 
-	if pcs != nil && !pcs.DeletionTimestamp.IsZero() {
-		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet garbage collection")
-		return ctrl.Result{}, nil
+	// Resolve the owned Grove hierarchy from one cache observation. A PCS that does
+	// not exist stays nil, and the workload step creates it.
+	pcs, err := getPodCliqueSet(ctx, r.Client, deployment)
+	if client.IgnoreNotFound(err) != nil {
+		return ctrl.Result{}, err
 	}
 
 	var (
@@ -173,6 +177,11 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	)
 
 	if pcs != nil {
+		if !pcs.DeletionTimestamp.IsZero() {
+			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet garbage collection")
+			return ctrl.Result{}, nil
+		}
+
 		// Wait for every configured group before reconciling an existing PCS.
 		pcsgs, err = getPodCliqueScalingGroups(ctx, r.Client, pcs)
 		if err != nil {

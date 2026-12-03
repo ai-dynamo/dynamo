@@ -343,7 +343,9 @@ def http_image_server_with_alias() -> Generator[dict[str, str], None, None]:
 def http_video_server_with_alias() -> Generator[dict[str, str], None, None]:
     with reserved_ports(count=1, start_port=18700) as ports:
         port = ports[0]
-        media_dir = Path(__file__).resolve().parents[2] / "lib/llm/tests/data/media"
+        media_dir = (
+            Path(__file__).resolve().parents[2] / "lib/frontend/llm/tests/data/media"
+        )
         video_bytes = (media_dir / "240p_100.mp4").read_bytes()
         secondary_video_bytes = (media_dir / "triangle_240p_10.mp4").read_bytes()
         media_map = {
