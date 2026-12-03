@@ -1070,3 +1070,17 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         batch.encode_to_vec()
     );
 }
+
+#[test]
+fn weight_version_spans_reject_stop_strings_on_the_token_only_transport() {
+    let mut req = request();
+    req.stop_conditions.stop = Some(vec!["stop".to_string()]);
+    build(&req, DisaggregationMode::Aggregated).unwrap();
+
+    req.return_weight_versions = true;
+    let error = build(&req, DisaggregationMode::Aggregated).unwrap_err();
+    assert_invalid(
+        error,
+        "stop strings are unsupported with return_weight_versions",
+    );
+}

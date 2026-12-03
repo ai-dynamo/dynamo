@@ -767,12 +767,11 @@ class BaseWorkerHandler(
         from sglang.srt.managers.io_struct import UpdateWeightVersionReqInput
 
         req = UpdateWeightVersionReqInput(**body)
+        tokenizer_manager = self.engine.tokenizer_manager
         if req.abort_all_requests:
-            self.engine.tokenizer_manager.abort_request(abort_all=True)
+            tokenizer_manager.abort_request(abort_all=True)
 
-        self.engine.tokenizer_manager._update_weight_version_if_provided(
-            req.new_version
-        )
+        await tokenizer_manager.update_weight_version(req)
         return {
             "success": True,
             "message": f"Weight version updated to {req.new_version}",

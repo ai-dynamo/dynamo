@@ -67,7 +67,7 @@ fn stream_error(code: u32, message: &str) -> pb::GenerateStreamError {
 }
 
 fn converter() -> ResponseConverter {
-    ResponseConverter::new(false, false, StopConditions::default(), 4)
+    ResponseConverter::new(false, false, StopConditions::default(), 4, false)
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn reported_prompt_tokens_replace_the_request_count() {
 fn prompt_logprobs_from_the_first_frame_attach_to_the_terminal_only() {
     // Rust incremental streams send input logprobs once, on the first frame,
     // and empty lists afterwards.
-    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 3);
+    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 3, false);
     let first = pb::GenerateMetaInfo {
         prompt_tokens: 3,
         output_token_logprobs: Some(entries(vec![entry(Some(-0.5), 101, None)])),
@@ -413,7 +413,7 @@ fn terminal_engine_data_handles_prompt_logprob_encodings() {
 
 #[test]
 fn prefill_reports_only_its_terminal_without_tokens() {
-    let mut converter = ResponseConverter::new(true, false, StopConditions::default(), 4);
+    let mut converter = ResponseConverter::new(true, false, StopConditions::default(), 4, false);
     assert!(matches!(
         converter
             .frame(frame(&[7], pb::GenerateMetaInfo::default()))
@@ -561,5 +561,100 @@ fn malformed_selected_and_top_logprob_entries_are_rejected() {
             ..Default::default()
         };
         assert_protocol_error(extract_logprobs(&meta, false).unwrap_err());
+    }
+}
+
+#[test]
+fn weight_version_spans_are_returned_only_for_opted_in_terminal_frames() {
+    for requested in [false, true] {
+        let mut converter =
+            ResponseConverter::new(false, false, StopConditions::default(), 4, requested);
+        let spans = vec![
+            pb::WeightVersionSpan {
+                version: "before".into(),
+                start: 0,
+                end: 1,
+            },
+            pb::WeightVersionSpan {
+                version: "after".into(),
+                start: 1,
+                end: 2,
+            },
+        ];
+        let FrameOutput::Delta(delta) = converter
+            .frame(frame(
+                &[12, 13],
+                pb::GenerateMetaInfo {
+                    weight_versions: spans.clone(),
+                    ..Default::default()
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("expected token delta");
+        };
+        assert!(delta.weight_versions.is_none());
+
+        let mut meta = meta_with_finish(length());
+        meta.weight_versions = spans;
+        let FrameOutput::Terminal(terminal) = converter.frame(frame(&[], meta)).unwrap() else {
+            panic!("expected tokenless terminal output");
+        };
+        assert_eq!(
+            terminal.weight_versions.as_deref().map(Vec::as_slice),
+            requested.then_some(
+                [
+                    WeightVersionSpan {
+                        version: "before".into(),
+                        start: 0,
+                        end: 1,
+                    },
+                    WeightVersionSpan {
+                        version: "after".into(),
+                        start: 1,
+                        end: 2,
+                    },
+                ]
+                .as_slice()
+            ),
+        );
+    }
+}
+
+#[test]
+fn weight_version_spans_normalize_zero_token_choices() {
+    let mut converter = ResponseConverter::new(false, false, StopConditions::default(), 4, true);
+    let mut meta = meta_with_finish(length());
+    meta.weight_versions.push(pb::WeightVersionSpan {
+        version: "unused".into(),
+        start: 0,
+        end: 0,
+    });
+
+    let FrameOutput::Terminal(terminal) = converter.frame(frame(&[], meta)).unwrap() else {
+        panic!("expected terminal output");
+    };
+    assert_eq!(
+        terminal.weight_versions.as_deref().map(Vec::as_slice),
+        Some([].as_slice())
+    );
+}
+
+#[test]
+fn only_zero_token_opted_in_cancellations_report_empty_spans() {
+    for requested in [false, true] {
+        let mut converter =
+            ResponseConverter::new(false, false, StopConditions::default(), 4, requested);
+        let output = converter.cancelled();
+        assert_eq!(output.finish_reason, Some(FinishReason::Cancelled));
+        assert_eq!(
+            output.weight_versions.as_deref().map(Vec::as_slice),
+            requested.then_some([].as_slice())
+        );
+
+        converter
+            .frame(frame(&[12], pb::GenerateMetaInfo::default()))
+            .unwrap();
+        assert!(converter.cancelled().weight_versions.is_none());
     }
 }
