@@ -29,8 +29,10 @@ use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
 use futures::StreamExt;
 use tracing::Instrument;
 
+use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_options;
+
 use super::{
-    RouteDoc, apply_request_tool_call_parsing_options,
+    RouteDoc,
     disconnect::{StreamErrorSignal, monitor_for_disconnects_with_activity_and_error_signal},
     metrics::process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     service_v2::{self, BackendErrorCheck},
@@ -60,14 +62,13 @@ use dynamo_model_card::frontend_config::ChatTemplateDefaults;
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 
 // Re-use helpers from the openai module (sibling under service/)
-use super::error::{
-    Protocol, anthropic_context_length_message, invalid_argument, public_message_for,
-};
+use super::error::invalid_argument;
 use super::metadata::{attach_x_request_id, extract_metadata_from_http};
 use super::openai::{get_or_create_request_id, warn_nvext_disabled};
 use dynamo_error::http::{
     ClientErrorAction, SanitizedError, find_canonical_error_in_chain, http_action_for_error,
 };
+use dynamo_error::http::{Protocol, anthropic_context_length_message, public_message_for};
 use dynamo_http_server::request::get_body_limit;
 
 mod validation;
@@ -587,8 +588,8 @@ async fn anthropic_messages(
     mut stream_handle: ConnectionHandle,
     mut inflight_guard: InflightGuard,
     engine_selection: Result<
-        (String, crate::discovery::ChatEngineSelection),
-        crate::discovery::ModelManagerError,
+        (String, dynamo_discovery::ChatEngineSelection),
+        dynamo_discovery::ModelManagerError,
     >,
 ) -> Result<Response, Response> {
     let streaming = request.stream;
@@ -628,7 +629,7 @@ async fn anthropic_messages(
     // Surface selection errors after media refusal to preserve its configured status.
     let (
         _,
-        crate::discovery::ChatEngineSelection {
+        dynamo_discovery::ChatEngineSelection {
             engine,
             parsing_options,
             input_policy,
@@ -639,7 +640,7 @@ async fn anthropic_messages(
         // "overloaded_error" by `anthropic_error`). Reuses the OpenAI path's
         // canonical, customer-facing message so both APIs report the same
         // text. Anything else is a genuine missing model → 404.
-        crate::discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
+        dynamo_discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
             ErrorClass::Unavailable,
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded_error",
@@ -747,35 +748,39 @@ async fn anthropic_messages(
     // Same backstop as the chat handler, so the two aggregation entry points
     // cannot drift. See `wants_reasoning_as_content_when_empty`.
     let move_reasoning_to_content_when_empty =
-        crate::preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
+        dynamo_preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
             request.chat_template_args.as_ref(),
         );
     let parsing_options = parsing_options
         .with_parallel_tool_calls(request.inner.parallel_tool_calls)
         .with_move_reasoning_to_content_when_empty(move_reasoning_to_content_when_empty);
     request.insert(
-        crate::preprocessor::REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
+        dynamo_preprocessor::REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
         parsing_options.clone(),
     );
     // Clients get `tool_use_id`s, not backend IDs; request traces record them.
     request.insert(
-        crate::request_trace::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY,
-        crate::request_trace::ClientToolCallIds(
-            dynamo_frontend_protocols::anthropic::types::tool_use_id,
-        ),
+        dynamo_telemetry::request_trace::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY,
+        dynamo_telemetry::request_trace::ClientToolCallIds(std::sync::Arc::new(
+            |chat_id: &str, backend_id: &str, occurrence: u32, _name: Option<&str>| {
+                dynamo_frontend_protocols::anthropic::types::tool_use_id(
+                    chat_id, backend_id, occurrence,
+                )
+            },
+        )),
     );
 
     // Computed before `request` moves into `generate`. Only a stream that can
     // withhold every data frame needs forced keep-alive frames.
     let stream_can_defer_all_output =
-        crate::preprocessor::OpenAIPreprocessor::stream_can_defer_all_output(
+        dynamo_preprocessor::OpenAIPreprocessor::stream_can_defer_all_output(
             parsing_options.tool_call_parser.as_deref(),
             parsing_options.reasoning_parser.as_deref(),
             request.chat_template_args.as_ref(),
         );
 
     let mut response_collector = inflight_guard.response_collector();
-    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     tracing::trace!("Issuing generate call for Anthropic messages");
 
@@ -784,16 +789,16 @@ async fn anthropic_messages(
         // keeps the deadline outcome, matching the OpenAI surface: HTTP 429
         // (`rate_limit_error`) with a `Cancelled` metric label and no
         // rejection accounting.
-        if let Some(error) = dynamo_metrics::request::queue_deadline_error(e.as_ref()) {
+        if let Some(error) = dynamo_error::queue_deadline_error(e.as_ref()) {
             dynamo_metrics::request::record_failure(error);
             inflight_guard.mark_error(dynamo_metrics::request::ErrorType::Cancelled);
             return anthropic_error_unrecorded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
-                dynamo_metrics::request::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
+                dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
             );
         }
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
@@ -804,7 +809,7 @@ async fn anthropic_messages(
             )
             .into_marked_response(&mut inflight_guard);
         }
-        if dynamo_metrics::request::request_was_cancelled(e.as_ref()) {
+        if dynamo_error::request_was_cancelled(e.as_ref()) {
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Cancelled,
                 format!("{e:#}"),
@@ -818,7 +823,7 @@ async fn anthropic_messages(
             inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
             return response;
         }
-        if dynamo_metrics::request::request_was_unavailable(e.as_ref()) {
+        if dynamo_error::request_was_unavailable(e.as_ref()) {
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Unavailable,
                 format!("{e:#}"),
@@ -1048,7 +1053,7 @@ async fn anthropic_messages(
             NvCreateChatCompletionResponse::from_annotated_stream(stream, aggregation_options)
                 .await
                 .map_err(|error| {
-                    let error_type = if dynamo_metrics::request::request_was_cancelled(&error) {
+                    let error_type = if dynamo_error::request_was_cancelled(&error) {
                         dynamo_metrics::request::ErrorType::Cancelled
                     } else {
                         super::openai::metric_error_type_for_class(error.class())
@@ -1512,7 +1517,7 @@ fn anthropic_stream_error_body(error: &dynamo_runtime::error::DynamoError) -> An
 }
 
 fn anthropic_non_streaming_aggregation_error(error: DynamoError) -> Response {
-    if dynamo_metrics::request::request_was_cancelled(&error) {
+    if dynamo_error::request_was_cancelled(&error) {
         return anthropic_sanitized_error_with_details(SanitizedError::Cancelled, error);
     }
     anthropic_semantic_error(&error)
@@ -1653,8 +1658,8 @@ mod tests {
         let service = service_v2::HttpService::builder().build().unwrap();
         let state = service.state_clone();
         let engine: dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
-            Arc::new(crate::engines::StreamingEngineAdapter::new(
-                crate::engines::make_echo_engine(),
+            Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
+                dynamo_discovery::engines::make_echo_engine(),
             ));
         for model in ["original", "replacement"] {
             state
