@@ -60,9 +60,9 @@ zmq = { workspace = true }
 [dev-dependencies]
 dynamo-kv-hashing = { workspace = true }
 dynamo-runtime = { workspace = true, features = ["testing"] }
-rmp-serde = { workspace = true }
 bytes = { workspace = true }
 reqwest = { workspace = true }
+rmp-serde = { workspace = true }
 rstest = "0.18.2"
 serde_json = { workspace = true }
 serial_test = "3"

@@ -3476,6 +3476,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "dynamo-backend-common",
+ "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-model-card",
  "dynamo-runtime",
