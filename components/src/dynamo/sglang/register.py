@@ -218,6 +218,8 @@ def _build_media_decoder_and_fetcher():
     """
     media_decoder = MediaDecoder()
     media_decoder.enable_image(build_frontend_image_decoder_options())
+    # The supported SGLang software reader returns display-oriented video frames.
+    media_decoder.apply_video_rotation = True
     enable_frontend_video_decoding(media_decoder)
 
     media_fetcher = MediaFetcher()

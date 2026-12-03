@@ -66,6 +66,13 @@ For each request, the frontend:
 The backend reads the decoded pixels through NIXL, then continues with its
 normal multimodal processor and vision encoder.
 
+For VP8 and VP9 video, SGLang and vLLM’s default OpenCV loader use the stream’s
+quarter-turn display rotation. The frontend applies that rotation to sampled
+RGB frames before transfer. A 90° or 270° turn swaps their width and height.
+Deployments using a custom video loader can select this behavior with
+`MediaDecoder.apply_video_rotation`. The flag controls the rotation component
+of the stream display matrix.
+
 ## Enable Frontend Media Decoding
 
 Add `--frontend-decoding` to the backend worker command. Do not add the flag to

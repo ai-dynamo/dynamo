@@ -1071,7 +1071,8 @@ async def register_vllm_model(
 
     # Configure frontend media decoding and transfer via NIXL RDMA.
     media_decoder, media_fetcher = create_frontend_media_config(
-        config.frontend_decoding
+        config.frontend_decoding,
+        media_io_kwargs=getattr(config.engine_args, "media_io_kwargs", None),
     )
 
     maybe_freeze_gc_after_init(config.freeze_gc_after_init)
