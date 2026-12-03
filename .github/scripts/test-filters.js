@@ -91,12 +91,12 @@ const testCases = [
     desc: 'artifact documentation alone avoids runtime builds'
   },
   {
-    file: 'lib/llm/tests/fixtures/openapi/requests.json',
+    file: 'lib/frontend/llm/tests/fixtures/openapi/requests.json',
     expect: { rust: true },
     desc: 'native request schema fixtures trigger Rust checks'
   },
   {
-    file: 'lib/llm/tests/fixtures/openapi/responses.json',
+    file: 'lib/frontend/llm/tests/fixtures/openapi/responses.json',
     expect: { rust: true },
     desc: 'native response schema fixtures trigger Rust checks'
   },
@@ -212,7 +212,7 @@ const testCases = [
     desc: 'the SGLang engine crate serves both the sidecar and the frontend'
   },
   {
-    file: 'lib/backend-common/src/transport/pool.rs',
+    file: 'lib/backends/common/src/transport/pool.rs',
     expect: { sidecar: true, rust: true, core: true, frontend: true },
     desc: 'the engine connection runs the sidecar suites as well as the frontend checks'
   },
@@ -365,6 +365,28 @@ const testCases = [
     file: 'deploy/helm/charts/platform/values.yaml',
     expect: { core: false, deploy: true },
     desc: 'helm file triggers deploy'
+  },
+
+  // Multi-Cluster Services registry module and chart
+  {
+    file: 'deploy/global-discovery-mcs/internal/server/app.go',
+    expect: { core: false, operator: false, global_discovery_mcs: true },
+    desc: 'MCS module source triggers the MCS checks only'
+  },
+  {
+    file: 'deploy/global-discovery-mcs/.golangci.yml',
+    expect: { global_discovery_mcs: true },
+    desc: 'MCS module dotfile triggers the MCS checks'
+  },
+  {
+    file: 'deploy/helm/charts/global-discovery-mcs/files/controller-role.yaml',
+    expect: { operator: false, global_discovery_mcs: true },
+    desc: 'MCS chart triggers the MCS checks'
+  },
+  {
+    file: 'deploy/global-discovery-mcs/docs/api.md',
+    expect: { global_discovery_mcs: false, ignore: true },
+    desc: 'MCS documentation alone skips the MCS checks'
   },
 
   // Framework snapshot lifecycle: backend filter + that framework's checkpoint filter
