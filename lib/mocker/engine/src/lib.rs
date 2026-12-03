@@ -27,8 +27,8 @@ use dynamo_kv_events::event::KvCacheEvent;
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_mocker::common::handoff::HandoffId;
 use dynamo_mocker::common::protocols::{
-    DirectRequest, EngineType, KvCacheEventSink, KvEventPublishers, MockerConfig, RawKvEvent,
-    RawKvEventSink, ReplayRequestContext,
+    DirectRequest, EngineType, ForwardPassSnapshot, FpmPublisher, FpmSink, KvCacheEventSink,
+    KvEventPublishers, MockerConfig, RawKvEvent, RawKvEventSink, ReplayRequestContext,
 };
 use dynamo_mocker::live::{LiveEngine, LiveEngineConfig, RequestOutputBuffering};
 use dynamo_mocker::loadgen::{OUTPUT_REPLAY_ID_ANNOTATION_KEY, effective_replay_key};
@@ -307,6 +307,15 @@ struct MockerExecutionContext {
     _fpm_publisher: OnceCell<dynamo_fpm::FpmDirectPublisher>,
 }
 
+/// Feeds a scheduler's forward-pass snapshots to the worker's [`dynamo_fpm::FpmDirectPublisher`].
+struct DirectFpmSink(dynamo_fpm::FpmSnapshotSender);
+
+impl FpmSink for DirectFpmSink {
+    fn publish(&self, snapshot: ForwardPassSnapshot) -> Result<()> {
+        self.0.publish(snapshot)
+    }
+}
+
 struct PreparedBootstrap {
     server: Arc<BootstrapServer>,
     max_sessions: usize,
@@ -529,13 +538,22 @@ impl MockerExecutionContext {
         )
         .await
         {
-            Ok((publisher, sinks)) => (Some(publisher), sinks),
+            Ok((publisher, senders)) => (
+                Some(publisher),
+                senders
+                    .into_iter()
+                    .map(|sender| {
+                        let sink: Arc<dyn FpmSink> = Arc::new(DirectFpmSink(sender));
+                        FpmPublisher::new(Some(sink))
+                    })
+                    .collect(),
+            ),
             Err(e) => {
                 tracing::error!("Failed to start FPM publisher: {e}");
                 (
                     None,
                     (0..self.engine_args.dp_size)
-                        .map(|_| dynamo_mocker::common::protocols::FpmPublisher::default())
+                        .map(|_| FpmPublisher::default())
                         .collect(),
                 )
             }
@@ -676,7 +694,7 @@ impl MockerExecutionContext {
     async fn start_engines(
         &self,
         endpoint: Option<&dynamo_runtime::component::Endpoint>,
-        fpm_sinks: Vec<dynamo_mocker::common::protocols::FpmPublisher>,
+        fpm_sinks: Vec<FpmPublisher>,
     ) -> Result<(
         Vec<LiveEngine>,
         Vec<Option<KvEventPublisher>>,
@@ -1691,7 +1709,6 @@ mod tests {
     #[tokio::test]
     async fn sequential_decode_starts_from_transferred_prompt_kv() {
         use dynamo_frontend_protocols::worker::preprocessor::PrefillResult;
-        use dynamo_mocker::common::protocols::{ForwardPassSnapshot, FpmPublisher, FpmSink};
         use dynamo_mocker::live::LiveEngineConfig;
 
         #[derive(Default)]

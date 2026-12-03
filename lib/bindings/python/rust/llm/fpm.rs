@@ -14,7 +14,7 @@
 //!     retrieve the latest FPM bytes keyed by `(worker_id, dp_rank)`.
 
 use dashmap::DashMap;
-use dynamo_mocker::common::protocols::{ForwardPassSnapshot, FpmPublisher};
+use dynamo_fpm::{ForwardPassSnapshot, FpmSnapshotSender};
 use futures::StreamExt;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -274,7 +274,7 @@ pub(crate) struct FpmDirectPublisher {
     // by reference only — keep the field non-underscored so a future cleanup
     // pass does not delete it as "dead", which would leak every spawned task.
     inner: dynamo_fpm::FpmDirectPublisher,
-    publishers: Vec<FpmPublisher>,
+    publishers: Vec<FpmSnapshotSender>,
 }
 
 #[pymethods]

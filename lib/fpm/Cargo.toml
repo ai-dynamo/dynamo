@@ -3,7 +3,7 @@
 
 [package]
 name = "dynamo-fpm"
-description = "Forward Pass Metrics (FPM) relay and direct publisher for Dynamo workers and the mocker engine"
+description = "Forward Pass Metrics (FPM) relay and direct publisher for Dynamo workers"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -13,11 +13,11 @@ repository.workspace = true
 
 [dependencies]
 # repo
-dynamo-mocker = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-telemetry = { workspace = true }
 
 # workspace
+aisim-core = { workspace = true }
 anyhow = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }

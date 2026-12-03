@@ -20,13 +20,15 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use dynamo_mocker::common::protocols::{ForwardPassSnapshot, FpmPublisher, FpmSink};
 use dynamo_runtime::SystemHealth;
 use dynamo_runtime::component::{Component, Endpoint};
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::transports::event_plane::EventPublisher;
 
 use dynamo_runtime::transports::zmq::sockets::{connect_sub_socket, multipart_message};
+
+/// One forward pass's scheduled and queued load, as an engine reports it.
+pub use aisim_core::replay::ForwardPassSnapshot;
 
 const FPM_TOPIC: &str = "forward-pass-metrics";
 const FPM_VERSION: i32 = 1;
@@ -373,35 +375,36 @@ struct PendingFpm {
     counter_id: i64,
 }
 
-/// Live FPM sink that forwards snapshots to the `FpmDirectPublisher`'s
-/// internal serialization pipeline via an mpsc channel.
-struct LiveFpmSink {
+/// One dp rank's handle on a [`FpmDirectPublisher`]: forwards snapshots to the
+/// publisher's serialization pipeline via an mpsc channel.
+#[derive(Clone)]
+pub struct FpmSnapshotSender {
     tx: mpsc::UnboundedSender<ForwardPassSnapshot>,
 }
 
-impl FpmSink for LiveFpmSink {
-    fn publish(&self, snapshot: ForwardPassSnapshot) -> Result<()> {
+impl FpmSnapshotSender {
+    /// Queue one snapshot for publication. Fails once the publisher has shut down.
+    pub fn publish(&self, snapshot: ForwardPassSnapshot) -> Result<()> {
         self.tx
             .send(snapshot)
             .map_err(|_| anyhow::anyhow!("FPM publisher channel closed"))
     }
 }
 
-/// Direct FPM publisher for the mocker engine.
+/// Direct FPM publisher for in-process engines (the mocker engine, the TensorRT-LLM adapter).
 ///
 /// Unlike [`FpmEventRelay`] (which bridges raw ZMQ from a forked vLLM child
 /// process), this publishes [`ForwardPassSnapshot`] data directly to the
-/// event plane from in-process mocker schedulers.
+/// event plane from an engine running in this process.
 pub struct FpmDirectPublisher {
     cancel: CancellationToken,
 }
 
 impl FpmDirectPublisher {
-    /// Create and start a new direct publisher, returning per-dp-rank sink handles.
+    /// Create and start a new direct publisher, returning per-dp-rank senders.
     ///
-    /// Each returned [`FpmPublisher`] wraps a sink that feeds the shared
-    /// serialization + event-plane publish pipeline. The scheduler passes
-    /// one to each engine via the deferred-sink model.
+    /// Each returned [`FpmSnapshotSender`] feeds the shared serialization +
+    /// event-plane publish pipeline; the caller hands one to each engine.
     ///
     /// - `endpoint`: Dynamo endpoint that owns the published FPM stream.
     /// - `worker_id`: Unique worker identifier (typically `connection_id().to_string()`).
@@ -410,7 +413,7 @@ impl FpmDirectPublisher {
         endpoint: Endpoint,
         worker_id: String,
         dp_size: u32,
-    ) -> Result<(Self, Vec<FpmPublisher>)> {
+    ) -> Result<(Self, Vec<FpmSnapshotSender>)> {
         let component = endpoint.component();
         let rt = component.drt().runtime().secondary();
         let cancel = CancellationToken::new();
@@ -467,7 +470,7 @@ impl FpmDirectPublisher {
             tracing::info!("FPM direct publisher: shutting down");
         });
 
-        // Per-dp_rank: create internal channels, return sink handles.
+        // Per-dp_rank: create internal channels, return sender handles.
         //
         // Each task forwards active-pass snapshots and emits periodic idle
         // heartbeats (zeroed snapshot, wall_time=0.0) when the scheduler is
@@ -475,8 +478,7 @@ impl FpmDirectPublisher {
         let mut fpm_publishers = Vec::with_capacity(dp_size as usize);
         for dp_rank in 0..dp_size {
             let (fpm_tx, mut fpm_rx) = mpsc::unbounded_channel();
-            let sink = Arc::new(LiveFpmSink { tx: fpm_tx }) as Arc<dyn FpmSink>;
-            fpm_publishers.push(FpmPublisher::new(Some(sink)));
+            fpm_publishers.push(FpmSnapshotSender { tx: fpm_tx });
 
             let pub_tx = pub_tx.clone();
             let cancel_ser = cancel.clone();

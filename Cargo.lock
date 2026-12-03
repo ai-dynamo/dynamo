@@ -2710,9 +2710,9 @@ dependencies = [
 name = "dynamo-fpm"
 version = "1.8.0"
 dependencies = [
+ "aisim-core",
  "anyhow",
  "bytes",
- "dynamo-mocker",
  "dynamo-runtime",
  "dynamo-telemetry",
  "futures",
