@@ -17,16 +17,9 @@ default = []
 # Forward the NVTX feature to dynamo-runtime (build with --features nvtx or dynamo-llm/nvtx)
 nvtx = ["dynamo-runtime/nvtx"]
 integration = ["dynamo-runtime/integration"]
-# Frontend video decoding, which lives in dynamo-preprocessor; that crate turns on the
-# matching feature of the model card.
-media-ffmpeg = ["dynamo-preprocessor/media-ffmpeg"]
 bench = ["dynamo-kv-router/bench"]
 kv-router-stress = ["dep:clap", "dep:indicatif", "dep:minijinja", "bench"]
-# Multimodal-aware KV routing info, which the preprocessor in dynamo-preprocessor builds.
-mm-routing = ["dynamo-preprocessor/mm-routing"]
 request-trace-bench = ["dynamo-telemetry/request-trace-bench"]
-# S3 destination for the request-trace sink, which lives in dynamo-telemetry.
-request-trace-s3 = ["dynamo-telemetry/request-trace-s3"]
 
 [[bench]]
 name = "kv_router_bench"

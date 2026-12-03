@@ -12,16 +12,16 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
-# Frontend video decoding through FFmpeg. dynamo-llm forwards its own media-ffmpeg
-# feature here; the model card gets its matching feature.
+# Frontend video decoding through FFmpeg. The Python bindings turn this on; the
+# model card gets its matching feature.
 media-ffmpeg = [
     "dep:video-rs",
     "dep:ffmpeg-next",
     "dep:memfile",
     "dynamo-model-card/media-ffmpeg",
 ]
-# Per-image token counts for multimodal-aware KV routing. dynamo-llm forwards its own
-# mm-routing feature here.
+# Per-image token counts for multimodal-aware KV routing. The Python bindings and
+# the sidecars turn this on.
 mm-routing = ["dep:dynamo-multimodal"]
 # Exports the `test_fixtures` module that dynamo-llm's HTTP tests reuse.
 testing = []

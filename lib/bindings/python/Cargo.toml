@@ -31,7 +31,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 # router-policy YAML without rebuilding. A private image replaces only the catalog dependency, so
 # its policies are added alongside the shipped ones rather than displacing them.
 custom-policy = ["dep:dynamo-worker-selection-policy-catalog"]
-media-ffmpeg = ["dynamo-llm/media-ffmpeg"]
+media-ffmpeg = ["dynamo-preprocessor/media-ffmpeg"]
 kv-indexer = ["dep:clap", "dep:tracing-subscriber", "dynamo-kv-router/http", "dynamo-kv-router/ingest-zmq", "dynamo-kv-router/peer-recovery"]
 kv-indexer-metrics = ["kv-indexer", "dynamo-kv-router/metrics"]
 # Exposes the optional Relay stats/snapshot methods to Python diagnostic builds.
@@ -51,14 +51,14 @@ velo-ucx = ["dynamo-runtime/velo-ucx"]
 # recipes pass this flag explicitly; the dev container's
 # `.devcontainer/post-create.sh` also enables it for local workflows.
 mm-routing = [
-    "dynamo-llm/mm-routing",
+    "dynamo-preprocessor/mm-routing",
     "dynamo-vllm-sidecar/mm-routing",
     "dynamo-sglang-sidecar/mm-routing",
 ]
 # Enable the native S3 destination for the request-trace sink. Production wheel
 # builds enable this flag in container/templates/wheel_builder.Dockerfile so
 # `DYN_REQUEST_TRACE_SINKS=s3` works on shipped artifacts.
-request-trace-s3 = ["dynamo-llm/request-trace-s3"]
+request-trace-s3 = ["dynamo-telemetry/request-trace-s3"]
 
 [dependencies]
 # AIC perf model: pure-Rust hot-path latency engine. AISimulate owns the

@@ -280,7 +280,7 @@ async fn parse_sinks_from_env() -> anyhow::Result<Vec<Arc<dyn RequestTraceSink>>
                 #[cfg(not(feature = "request-trace-s3"))]
                 {
                     return Err(anyhow!(
-                        "request trace s3 sink requested but dynamo-llm was built without the \"request-trace-s3\" feature",
+                        "request trace s3 sink requested but dynamo-telemetry was built without the \"request-trace-s3\" feature",
                     ));
                 }
             }
