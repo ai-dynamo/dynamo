@@ -111,7 +111,7 @@ def services(
             request,
             frontend_port=frontend_port,
             template_path=Path(__file__).parents[2]
-            / "lib/llm/tests/data/custom_modality_chat_template.jinja",
+            / "lib/frontend/llm/tests/data/custom_modality_chat_template.jinja",
         ):
             yield frontend_port
 

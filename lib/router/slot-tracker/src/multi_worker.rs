@@ -7,7 +7,7 @@
 //!
 //! The two traits [`SequencePublisher`] and [`SequenceSubscriber`] abstract the runtime-specific
 //! transport (e.g., NATS EventPublisher, Prometheus gauges) so that all business logic lives in
-//! this crate while the runtime glue stays in `lib/llm`.
+//! this crate while the runtime glue stays in `lib/frontend/llm`.
 
 use dynamo_tokens::SequenceHash;
 use parking_lot::Mutex;
@@ -96,8 +96,8 @@ fn active_request_expiry_duration_from_lookup(
 
 /// Complete scheduler-owned load for one worker rank.
 ///
-/// This is an in-process snapshot rather than the event-plane `ActiveLoad` message in lib/llm
-/// (`dynamo_llm::kv_router::ActiveLoad`). Scheduler publishers always own both active-load fields,
+/// This is an in-process snapshot rather than the event-plane `ActiveLoad` message
+/// (`dynamo_state_sync::load::ActiveLoad`). Scheduler publishers always own both active-load fields,
 /// while remote wire updates may contain only a subset of fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerLoadSnapshot {
@@ -266,6 +266,10 @@ impl SequencePublisher for NoopSequencePublisher {
 }
 
 /// Abstraction over event subscription for replica sync.
+///
+/// The apply loop does not yield between events. A subscriber that can stay
+/// ready indefinitely must spend tokio's cooperative budget on each receive,
+/// as a tokio channel does.
 pub trait SequenceSubscriber: Send {
     /// Receive the next replica-sync event, or `None` if the stream is closed.
     fn next_event(
@@ -3836,6 +3840,24 @@ mod tests {
         assert!(batches.iter().all(|batch| batch.len() == 1));
         assert_eq!(sequences.prompt_registry.cleanup_attempts(), 2);
         assert_eq!(sequences.remote_state_update_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_sync_keeps_draining_after_a_capped_batch() {
+        let worker = WorkerWithDpRank::new(1, 0);
+        let (sequences, _publisher) =
+            make_recording_sequences(HashMap::from([(1_u64, (0_u32, 1_u32))]));
+        let events = (0..300)
+            .map(|i| Ok(replica_add(format!("req-{i}"), worker, vec![i])))
+            .collect();
+
+        let mut sync = std::pin::pin!(
+            sequences.run_replica_sync(VecSubscriber { events }, CancellationToken::new())
+        );
+        let first_poll = future::poll_fn(|cx| Poll::Ready(sync.as_mut().poll(cx))).await;
+
+        assert!(matches!(first_poll, Poll::Ready(Ok(()))));
+        assert_eq!(sequences.request_index.worker_for("req-299"), Some(worker));
     }
 
     #[tokio::test]
