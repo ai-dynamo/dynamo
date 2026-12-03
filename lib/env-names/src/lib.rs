@@ -732,6 +732,11 @@ pub mod llm {
         pub const DYN_REQUEST_TRACE_JSONL_GZ_ROLL_LINES: &str =
             "DYN_REQUEST_TRACE_JSONL_GZ_ROLL_LINES";
 
+        /// Gzip file sink roll threshold in seconds since a segment's first
+        /// record. Unset or `0` disables age-based rolls.
+        pub const DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS: &str =
+            "DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS";
+
         /// Local ZMQ PULL endpoint Dynamo binds for harness tool events.
         pub const DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT: &str =
             "DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT";
@@ -1271,6 +1276,7 @@ mod tests {
             llm::request_trace::DYN_REQUEST_TRACE_JSONL_GZ_ROLL_BYTES,
             llm::request_trace::DYN_REQUEST_TRACE_FILE_ROLL_LINES,
             llm::request_trace::DYN_REQUEST_TRACE_JSONL_GZ_ROLL_LINES,
+            llm::request_trace::DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS,
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT,
             llm::request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC,
             llm::request_trace::DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST,
