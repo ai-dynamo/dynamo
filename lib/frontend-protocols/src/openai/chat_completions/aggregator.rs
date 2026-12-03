@@ -145,6 +145,7 @@ async fn parse_complete_tool_output(
 /// [`NvCreateChatCompletionResponse`]. This struct accumulates incremental responses
 /// from a streaming OpenAI API call into a complete final response.
 pub struct DeltaAggregator {
+    weight_versions: crate::openai::weight_versions::ChoiceWeightVersions,
     /// Unique identifier for the chat completion.
     response_events: Vec<ResponseOutputEvent>,
     has_message_phases: bool,
@@ -430,6 +431,7 @@ impl DeltaAggregator {
     /// Creates a new, empty [`DeltaAggregator`] instance.
     pub fn new() -> Self {
         Self {
+            weight_versions: Default::default(),
             response_events: Vec::new(),
             has_message_phases: false,
             unclassified_scores: 0,
@@ -508,6 +510,7 @@ impl DeltaAggregator {
                     }
 
                     merge_response_nvext(&mut aggregator.nvext, delta.nvext);
+                    aggregator.weight_versions.extend(delta.weight_versions);
 
                     // A `Start` boundary opens the message before this chunk's events; an
                     // `End` boundary closes it after them, so scores carried on the
@@ -1018,6 +1021,7 @@ impl DeltaAggregator {
 
         // Construct the final response object.
         let response = NvCreateChatCompletionResponse {
+            weight_versions: aggregator.weight_versions,
             // Without message phases only the score bookkeeping is kept, so a
             // Responses projection can still drop reasoning and tool-call scores.
             response_events: if aggregator.has_message_phases {
@@ -1436,6 +1440,7 @@ mod tests {
         };
 
         let data = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
@@ -1488,6 +1493,7 @@ mod tests {
             logprobs: None,
         };
         let data = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
@@ -1613,6 +1619,7 @@ mod tests {
             logprobs: None,
         };
         let data = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
@@ -1675,6 +1682,7 @@ mod tests {
             logprobs: None,
         };
         let data = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),
@@ -2304,6 +2312,7 @@ mod tests {
         // Create a delta with multiple choices
         // ALLOW: function_call is deprecated
         let data = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test_id".to_string(),

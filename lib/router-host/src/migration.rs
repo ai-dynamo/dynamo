@@ -587,7 +587,10 @@ where
             }
             retries_left = 0;
         }
-        if !crate::routing_policy::execution_requirements(&preprocessed_request).allows_replay {
+        // A resumed attempt numbers spans relative to its own generated tokens.
+        if preprocessed_request.return_weight_versions
+            || !crate::routing_policy::execution_requirements(&preprocessed_request).allows_replay
+        {
             retries_left = 0;
             preprocessed_request.migration_state = None;
         }
@@ -1551,6 +1554,7 @@ mod tests {
     // Helper to create mock LLM engine output
     fn create_mock_output(token_id: u32) -> Annotated<BackendOutput> {
         Annotated::from_data(BackendOutput {
+            weight_versions: None,
             token_ids: vec![token_id],
             tokens: vec![],
             text: Some(format!("token_{token_id}")),

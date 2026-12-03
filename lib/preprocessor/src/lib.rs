@@ -79,7 +79,9 @@ use dynamo_model_card::local_model::runtime_config::{
     VLLM_NEMOTRON_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
     VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
 };
-use dynamo_model_card::local_model::runtime_config::{SGLANG_GENERATE_CAPABILITY, TokenBudget};
+use dynamo_model_card::local_model::runtime_config::{
+    SGLANG_GENERATE_CAPABILITY, TokenBudget, WEIGHT_VERSION_SPANS_CAPABILITY,
+};
 use dynamo_model_card::media_config::MediaDecoder;
 #[cfg(feature = "mm-routing")]
 use dynamo_model_card::model_card::ModelInfoType;
@@ -3823,6 +3825,18 @@ impl OpenAIPreprocessor {
         builder.model(request.model());
         self.validate_model_request(request)?;
 
+        let return_weight_versions = request.return_weight_versions();
+        if return_weight_versions
+            && !self
+                .runtime_config
+                .supports_runtime_capability(WEIGHT_VERSION_SPANS_CAPABILITY)
+        {
+            return Err(invalid_argument_error(
+                "return_weight_versions is unsupported by this model's generation transport",
+            ));
+        }
+        builder.return_weight_versions(return_weight_versions);
+
         let mut stop_conditions = request.extract_stop_conditions()?;
         let eos_token_ids = self.model_info.eos_token_ids();
         let hidden_eos_token_ids = eos_token_ids.clone();
@@ -6979,6 +6993,7 @@ impl OpenAIPreprocessor {
         S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
     {
         use dynamo_frontend_protocols::openai::chat_completions::unified_parser::empty_choice;
+        use dynamo_frontend_protocols::openai::weight_versions::ChoiceWeightVersions;
         use dynamo_parsers::tool_calling::jail::{
             Annotated as JailAnnotated, apply_tool_calling_jail,
             apply_tool_calling_jail_with_guided_streaming,
@@ -7015,6 +7030,7 @@ impl OpenAIPreprocessor {
             nvext: Option<serde_json::Value>,
             prompt_logprobs:
                 Option<Arc<dynamo_frontend_protocols::worker::llm_backend::PromptLogprobs>>,
+            weight_versions: ChoiceWeightVersions,
             logprobs: std::collections::BTreeMap<u32, dynamo_protocols::types::ChatChoiceLogprobs>,
             response_template: Option<dynamo_protocols::types::CreateChatCompletionStreamResponse>,
         }
@@ -7072,6 +7088,7 @@ impl OpenAIPreprocessor {
             let has_metadata = a.data.as_ref().is_some_and(|nv| {
                 nv.llm_metrics.is_some()
                     || nv.nvext.is_some()
+                    || !nv.weight_versions.is_empty()
                     || nv.prompt_logprobs.is_some()
                     || nv.inner.choices.iter().any(|choice| choice.logprobs.is_some())
             });
@@ -7102,6 +7119,7 @@ impl OpenAIPreprocessor {
                     if let Some(prompt_logprobs) = nv.prompt_logprobs.take() {
                         p.prompt_logprobs = Some(prompt_logprobs);
                     }
+                    p.weight_versions.extend(std::mem::take(&mut nv.weight_versions));
                     for choice in &nv.inner.choices {
                         let Some(logprobs) = &choice.logprobs else {
                             continue;
@@ -7228,6 +7246,7 @@ impl OpenAIPreprocessor {
             // nvext must wait for a non-payload-usage output with a choice.
             let has_choices = a.data.as_ref().is_some_and(|data| !data.choices.is_empty());
             let is_payload_usage = a.event.as_deref() == Some(ANNOTATION_PAYLOAD_USAGE);
+            let mut weight_versions = ChoiceWeightVersions::default();
             let mut prompt_logprobs = None;
             let (llm_metrics, nvext) = a.data.as_mut().map_or((None, None), |data| {
                 let mut p = pending_out
@@ -7237,6 +7256,11 @@ impl OpenAIPreprocessor {
                 // next, so a queue holds only scores up to this output.
                 for choice in &mut data.choices {
                     choice.logprobs = p.logprobs.remove(&choice.index);
+                    if choice.finish_reason.is_some()
+                        && let Some(spans) = p.weight_versions.remove(choice.index)
+                    {
+                        weight_versions.insert(choice.index, spans);
+                    }
                 }
                 let chunk_tokens = p.chunk_tokens;
                 p.chunk_tokens = 0;
@@ -7254,6 +7278,7 @@ impl OpenAIPreprocessor {
             });
             let mut nv_chunk = Annotated {
                 data: a.data.map(|inner| NvCreateChatCompletionStreamResponse {
+                    weight_versions,
                     message_boundary: None,
                     inner,
                     nvext,
@@ -7407,6 +7432,7 @@ impl OpenAIPreprocessor {
                         inner.choices = choices;
                         Annotated {
                             data: Some(NvCreateChatCompletionStreamResponse {
+                                weight_versions: Default::default(),
                                 message_boundary: None,
                                 inner,
                                 nvext,
@@ -12793,6 +12819,7 @@ mod tests {
             logprobs: None,
         };
         Annotated::from_data(NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
@@ -16908,6 +16935,7 @@ mod tests {
             tracker.set_classifier_progress(dynamo_admission::host::request_progress(0).1);
             let classifier_progress = self.classifier_progress.clone();
             let output = BackendOutput {
+                weight_versions: None,
                 token_ids: vec![],
                 tokens: vec![],
                 text: Some(self.text.to_string()),

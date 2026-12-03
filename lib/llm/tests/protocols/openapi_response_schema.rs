@@ -43,6 +43,30 @@ fn document(field: ReasoningField) -> Value {
     .unwrap()
 }
 
+#[test]
+fn completion_schemas_describe_weight_versions_per_choice() {
+    let spec = document(ReasoningField::DEFAULT);
+    let schemas = &spec["components"]["schemas"];
+    let text = &schemas["NvCreateCompletionResponse"]["properties"]["choices"]["items"];
+    for choice in [
+        &schemas["dynamo_protocols.chat.ChatChoice"],
+        &schemas["dynamo_protocols.chat.ChatChoiceStream"],
+        text,
+    ] {
+        let spans = &choice["properties"]["weight_versions"];
+        assert_eq!(spans["type"], "array");
+        assert_eq!(spans["items"]["properties"]["version"]["type"], "string");
+        assert_eq!(
+            spans["items"]["properties"]["start"]["minimum"].as_f64(),
+            Some(0.0)
+        );
+        assert_eq!(
+            spans["items"]["properties"]["end"]["minimum"].as_f64(),
+            Some(0.0)
+        );
+    }
+}
+
 /// Consumers can distinguish a unary body from parsed SSE events and resolve their payloads.
 #[test]
 fn success_contracts_distinguish_json_bodies_from_sse_events() {
@@ -110,7 +134,12 @@ fn success_contracts_distinguish_json_bodies_from_sse_events() {
     // Worker/frontend transport fields are not part of the client-facing stream.
     // Prompt logprobs belong to the unary response, not streaming JSON chunks.
     let stream = spec["components"]["schemas"]["NvCreateChatCompletionStreamResponse"].to_string();
-    for internal in ["llm_metrics", "tool_call_completion", "prompt_logprobs"] {
+    for internal in [
+        "llm_metrics",
+        "tool_call_completion",
+        "prompt_logprobs",
+        "dynamo_weight_versions",
+    ] {
         assert!(!stream.contains(internal), "internal field {internal}");
     }
     assert!(

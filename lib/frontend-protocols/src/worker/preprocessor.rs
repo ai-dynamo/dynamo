@@ -362,6 +362,11 @@ pub struct PreprocessedRequest {
     #[serde(default)]
     pub model: String,
 
+    /// Request complete weight attribution on each generated choice.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub return_weight_versions: bool,
+
     /// Attempt-local migration state. Frontend-only: it is neither serialized
     /// to workers nor exposed as a caller-controlled routing hint.
     #[builder(default)]
@@ -1181,6 +1186,29 @@ mod tests {
             .output_options(OutputOptions::default())
             .build()
             .expect("valid request")
+    }
+
+    #[test]
+    fn weight_version_opt_in_is_additive_on_the_worker_wire() {
+        #[derive(Deserialize)]
+        struct LegacyRequest {
+            model: String,
+        }
+
+        let mut request = request_with_tokens(vec![42]);
+        let old_wire = serde_json::to_value(&request).unwrap();
+        assert!(old_wire.get("return_weight_versions").is_none());
+        assert!(
+            !serde_json::from_value::<PreprocessedRequest>(old_wire)
+                .unwrap()
+                .return_weight_versions
+        );
+
+        request.return_weight_versions = true;
+        let new_wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(new_wire["return_weight_versions"], true);
+        let old_reader: LegacyRequest = serde_json::from_value(new_wire).unwrap();
+        assert_eq!(old_reader.model, request.model);
     }
 
     #[test]

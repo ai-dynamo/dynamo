@@ -41,6 +41,7 @@ fn drive_moved_jail(
     jail.apply_with_finish_reason(input)
         .filter_map(|a| async move {
             a.data.map(|inner| NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner,
                 nvext: None,
@@ -501,6 +502,7 @@ fn make_text_chunk(
     };
     #[allow(deprecated)]
     dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
+        weight_versions: Default::default(),
         message_boundary: None,
         inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
             id: "test-named-parser".to_string(),
@@ -676,6 +678,7 @@ async fn apply_structural_tag_jail_with_parser_and_choice(
     )
     .filter_map(|a| async move {
         a.data.map(|inner| NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner,
             nvext: None,

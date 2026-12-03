@@ -187,6 +187,7 @@ pub fn generate_openapi_spec_with_options(
     // represent the 3.2 version. HTTP and file export share this final representation.
     let mut document = serde_json::to_value(openapi).map_err(|error| error.to_string())?;
     document["openapi"] = serde_json::json!("3.2.0");
+    describe_weight_version_spans(&mut document)?;
     annotate_decision_errors(&mut document, route_docs)?;
     for route in route_docs {
         let Some((_, chunk, chat)) = completion_response_types(route) else {
@@ -403,6 +404,40 @@ fn annotate_request_aliases(document: &mut utoipa::openapi::OpenApi) -> Result<(
             return Err(format!("expected exactly one {field} at {name}"));
         }
     }
+    Ok(())
+}
+
+fn describe_weight_version_spans(document: &mut serde_json::Value) -> Result<(), String> {
+    use dynamo_frontend_protocols::worker::llm_backend::WeightVersionSpan;
+    use serde_json::json;
+    use utoipa::PartialSchema;
+
+    let schema = json!({
+        "description": "Complete generated-token weight version spans. Present only on the final chunk of an opted-in choice.",
+        "type": "array",
+        "items": WeightVersionSpan::schema(),
+    });
+
+    let schemas = &mut document["components"]["schemas"];
+    for choice in [
+        "dynamo_protocols.chat.ChatChoice",
+        "dynamo_protocols.chat.ChatChoiceStream",
+    ] {
+        let properties = schemas[choice]["properties"]
+            .as_object_mut()
+            .ok_or_else(|| format!("missing choice properties for {choice}"))?;
+        properties.insert("weight_versions".into(), schema.clone());
+    }
+
+    // The base text completion schema is an external import. Describe the additive
+    // field at Dynamo's response wrapper, without editing the imported contract.
+    let completion = schemas[NvCreateCompletionResponse::name().as_ref()]
+        .as_object_mut()
+        .ok_or("missing completion response schema")?;
+    completion.entry("properties").or_insert_with(|| json!({}))["choices"] = json!({
+        "type": "array",
+        "items": { "type": "object", "properties": { "weight_versions": schema } }
+    });
     Ok(())
 }
 

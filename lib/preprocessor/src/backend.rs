@@ -107,6 +107,8 @@ struct DecoderState<S> {
     /// Tokenizer used to decode top-logprob token_ids when the backend omits text
     /// (e.g. SGLang with --skip-tokenizer-init forcibly drops it).
     tokenizer: Tokenizer,
+    weight_version_token_counts: Option<Vec<u32>>,
+    attributed_model_stop_ids: Vec<TokenIdType>,
     skip_special_tokens: bool,
     /// Text flushed from a choice's decoder because the underlying engine stream ended
     /// without ever sending that choice a terminal `finish_reason`, queued here so each
@@ -164,6 +166,8 @@ fn fill_missing_top_logprob_text(
 struct DecoderParams {
     prompt_token_ids: Arc<Vec<TokenIdType>>,
     stop_conditions: StopConditions,
+    return_weight_versions: bool,
+    attributed_model_stop_ids: Vec<TokenIdType>,
     skip_special_tokens: bool,
     include_stop_str_in_output: bool,
     no_stop_trim: bool,
@@ -187,7 +191,20 @@ impl DecoderParams {
     fn from_request(request: &PreprocessedRequest) -> Self {
         Self {
             prompt_token_ids: Arc::clone(&request.token_ids),
-            stop_conditions: request.stop_conditions.clone(),
+            // The engine must reach its terminal frame to report attribution.
+            stop_conditions: if request.return_weight_versions {
+                StopConditions::default()
+            } else {
+                request.stop_conditions.clone()
+            },
+            return_weight_versions: request.return_weight_versions,
+            attributed_model_stop_ids: if request.return_weight_versions
+                && request.output_options.retain_model_stop_token_text == Some(true)
+            {
+                request.eos_token_ids.clone()
+            } else {
+                Vec::new()
+            },
             // Default to true to match upstream framework behavior:
             //   vLLM/sgLang/TRT-LLM: SamplingParams.skip_special_tokens defaults True
             // Without this, models that occasionally emit a special token id
@@ -253,7 +270,9 @@ impl Backend {
             decoders,
             finished_choices: HashSet::new(),
             engine_finished_choices: HashSet::new(),
-            validate_engine_decode: self.validate_engine_decode,
+            validate_engine_decode: self.validate_engine_decode && !params.return_weight_versions,
+            weight_version_token_counts: params.return_weight_versions.then(|| vec![0; n as usize]),
+            attributed_model_stop_ids: params.attributed_model_stop_ids,
             no_stop_trim: params.no_stop_trim,
             retain_model_stop_token_text: params.retain_model_stop_token_text,
             finished: false,
@@ -374,6 +393,35 @@ where
                     return Poll::Ready(Some(output));
                 }
 
+                if let Some(counts) = &mut self.weight_version_token_counts
+                    && let Some(data) = &output.data
+                    && let Err(error) = check_weight_version_output(counts, data)
+                {
+                    self.stream.context().stop_generating();
+                    self.finished = true;
+                    return Poll::Ready(Some(Annotated::from_err(error)));
+                }
+
+                // Keep the model's terminal marker for parsers without ending generation locally.
+                if !self.attributed_model_stop_ids.is_empty()
+                    && let Some(data) = &mut output.data
+                    && data.finish_reason == Some(FinishReason::Stop)
+                    && let Some(&id) = data.token_ids.last()
+                    && self.attributed_model_stop_ids.contains(&id)
+                    && data.stop_reason.as_ref().is_none_or(|reason| {
+                        matches!(reason, StopReason::Int(stop_id) if *stop_id == i64::from(id))
+                    })
+                {
+                    data.finish_reason = Some(FinishReason::EoS);
+                    data.stop_reason = None;
+                    if let Some(text) = &mut data.text
+                        && let Some(marker) = decode_token_text(&self.tokenizer, id, false)
+                        && !text.ends_with(&marker)
+                    {
+                        text.push_str(&marker);
+                    }
+                }
+
                 // Top-logprob text is independent of the selected token text. An engine may
                 // decode the selected token while still omitting candidate text, so repair the
                 // candidates before the decoded-text fast path below.
@@ -405,7 +453,9 @@ where
                 // instead of using the text fast path. Text-only output cannot
                 // honor these options; don't silently return trimmed or empty
                 // content. Empty stop trailers are valid after this choice emitted IDs.
-                if (self.no_stop_trim || self.retain_model_stop_token_text)
+                let require_local_stop_text = self.weight_version_token_counts.is_none()
+                    && (self.no_stop_trim || self.retain_model_stop_token_text);
+                if require_local_stop_text
                     && let Some(data) = &output.data
                     && data.token_ids.is_empty()
                     && (data.text.as_ref().is_some_and(|text| !text.is_empty())
@@ -432,7 +482,7 @@ where
                 if let Some(data) = &mut output.data
                     && data.text.is_some()
                     && !self.validate_engine_decode
-                    && !(self.no_stop_trim || self.retain_model_stop_token_text)
+                    && !require_local_stop_text
                 {
                     if data.log_probs.is_some() && data.tokens.is_none() {
                         data.tokens = Some(
@@ -684,6 +734,14 @@ where
                 // incomplete hidden-stop-sequence match before the decoders are
                 // dropped, and drain the flushed choices one synthetic chunk at a time.
                 self.stream_ended = true;
+                if self.weight_version_token_counts.is_some()
+                    && self.engine_finished_choices.len() != self.decoders.len()
+                    && self.finished_choices.len() != self.decoders.len()
+                {
+                    return Poll::Ready(Some(Annotated::from_err(weight_version_error(
+                        "generation ended before all choices returned weight versions",
+                    ))));
+                }
                 for (idx, decoder) in self.decoders.iter_mut() {
                     // A choice that already finished -- successfully or with an error --
                     // was already given its chance to flush (see the decoder-driven and
@@ -727,6 +785,57 @@ where
     }
 }
 
+fn weight_version_error(message: &'static str) -> DynamoError {
+    DynamoError::builder()
+        .class(ErrorClass::BackendProtocol)
+        .message(message)
+        .build()
+}
+
+fn check_weight_version_output(
+    counts: &mut [u32],
+    output: &LLMEngineOutput,
+) -> Result<(), DynamoError> {
+    let count = counts
+        .get_mut(output.index.unwrap_or_default() as usize)
+        .ok_or_else(|| weight_version_error("invalid choice index for weight versions"))?;
+    *count = u32::try_from(output.token_ids.len())
+        .ok()
+        .and_then(|len| count.checked_add(len))
+        .ok_or_else(|| weight_version_error("too many generated tokens for weight versions"))?;
+
+    match (&output.finish_reason, output.weight_versions.as_deref()) {
+        (Some(FinishReason::Error(_)), _) | (None, None) => return Ok(()),
+        (None, Some(_)) => {
+            return Err(weight_version_error(
+                "weight versions arrived before the terminal output",
+            ));
+        }
+        (Some(_), None) => {
+            return Err(weight_version_error(
+                "the engine omitted requested weight versions",
+            ));
+        }
+        (Some(_), Some(spans)) => {
+            let mut end = 0;
+            for span in spans {
+                if span.start != end || span.end <= span.start {
+                    return Err(weight_version_error(
+                        "the engine returned invalid weight version spans",
+                    ));
+                }
+                end = span.end;
+            }
+            if end != *count {
+                return Err(weight_version_error(
+                    "weight versions do not cover the generated tokens",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `output` as Backend's output: the same annotations, and its data as a [`BackendOutput`].
 fn backend_output(output: Annotated<LLMEngineOutput>) -> Annotated<BackendOutput> {
     let Annotated {
@@ -745,6 +854,7 @@ fn backend_output(output: Annotated<LLMEngineOutput>) -> Annotated<BackendOutput
             log_probs: data.log_probs,
             top_logprobs: data.top_logprobs,
             finish_reason: data.finish_reason,
+            weight_versions: data.weight_versions,
             stop_reason: data.stop_reason,
             index: data.index,
             completion_usage: data.completion_usage,
@@ -1458,6 +1568,58 @@ mod tests {
     use dynamo_tokenizers::traits;
     use futures::StreamExt;
     use std::sync::Arc;
+
+    #[test]
+    fn weight_versions_cover_each_choice_across_chunks() {
+        use dynamo_frontend_protocols::worker::llm_backend::WeightVersionSpan;
+
+        let mut counts = [0, 0];
+        let first = LLMEngineOutput {
+            index: Some(1),
+            token_ids: vec![42, 43],
+            ..Default::default()
+        };
+        check_weight_version_output(&mut counts, &first).unwrap();
+
+        let terminal = LLMEngineOutput {
+            index: Some(1),
+            finish_reason: Some(FinishReason::Length),
+            weight_versions: Some(Arc::new(vec![
+                WeightVersionSpan {
+                    version: "step-1".into(),
+                    start: 0,
+                    end: 1,
+                },
+                WeightVersionSpan {
+                    version: "step-2".into(),
+                    start: 1,
+                    end: 2,
+                },
+            ])),
+            ..Default::default()
+        };
+        check_weight_version_output(&mut counts, &terminal).unwrap();
+        assert!(
+            check_weight_version_output(
+                &mut counts,
+                &LLMEngineOutput {
+                    index: Some(0),
+                    ..terminal.clone()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            check_weight_version_output(
+                &mut counts,
+                &LLMEngineOutput {
+                    weight_versions: None,
+                    ..terminal
+                },
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn decoder_params_share_prompt_and_preserve_request_copy_on_write() {

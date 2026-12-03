@@ -956,9 +956,11 @@ where
             else {
                 continue;
             };
+            let mut weight_versions = std::mem::take(&mut chat_response.weight_versions);
             for (position, choice) in emitted.into_iter().enumerate() {
                 let is_last = position == last;
                 let mut data = chat_response.clone();
+                data.weight_versions = weight_versions.take_terminal_choice(choice.index, choice.finish_reason.is_some());
                 data.inner.choices = vec![choice];
                 data.message_boundary = boundaries.get(position).cloned().flatten();
                 if !is_last {
@@ -1043,6 +1045,7 @@ mod tests {
     fn chunk(text: &str, finish: bool) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let response = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "test".to_string(),

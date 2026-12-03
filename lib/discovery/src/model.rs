@@ -945,8 +945,24 @@ impl Model {
         &self,
         capability: Option<&str>,
     ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
-        if let Some(capability) = capability
-            && !self.has_chat_engine_for_capability(capability)
+        self.get_chat_engine_with_image_policy_for_capabilities(capability.as_slice())
+    }
+
+    pub(crate) fn get_chat_engine_with_image_policy_for_capabilities(
+        &self,
+        capabilities: &[&str],
+    ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
+        let supports_all = |ws: &WorkerSet| {
+            capabilities
+                .iter()
+                .all(|capability| ws.supports_runtime_capability(capability))
+        };
+        if !capabilities.is_empty()
+            && !self
+                .worker_sets
+                .load()
+                .values()
+                .any(|ws| ws.has_chat_engine() && supports_all(ws))
         {
             return if self.has_chat_engine() {
                 Ok(None)
@@ -956,8 +972,7 @@ impl Model {
         }
         self.select_worker_set_with_projection(
             |ws| {
-                if capability.is_some_and(|capability| !ws.supports_runtime_capability(capability))
-                {
+                if !supports_all(ws) {
                     return None;
                 }
                 ws.chat_engine
@@ -973,8 +988,7 @@ impl Model {
             },
         )
         .map(Some)
-        // A capable WorkerSet existed when the filter passed.
-        .ok_or_else(|| self.engine_error(capability.is_some() || self.has_chat_engine()))
+        .ok_or_else(|| self.engine_error(!capabilities.is_empty() || self.has_chat_engine()))
     }
 
     /// Select a chat engine from a WorkerSet that advertises `capability`.
@@ -998,6 +1012,34 @@ impl Model {
                 .map(|e| (e, ws.parsing_options()))
         })
         .ok_or_else(|| self.engine_error(self.has_completions_engine()))
+    }
+
+    pub(crate) fn get_completions_engine_for_capability(
+        &self,
+        capability: &str,
+    ) -> Result<Option<(OpenAICompletionsStreamingEngine, ParsingOptions)>, ModelManagerError> {
+        if !self
+            .worker_sets
+            .load()
+            .values()
+            .any(|ws| ws.has_completions_engine() && ws.supports_runtime_capability(capability))
+        {
+            return if self.has_completions_engine() {
+                Ok(None)
+            } else {
+                Err(self.engine_error(false))
+            };
+        }
+        self.select_worker_set_with(|ws| {
+            if !ws.supports_runtime_capability(capability) {
+                return None;
+            }
+            ws.completions_engine
+                .clone()
+                .map(|engine| (engine, ws.parsing_options()))
+        })
+        .map(Some)
+        .ok_or_else(|| self.engine_error(true))
     }
 
     pub fn get_generate_engine_with_parsing(

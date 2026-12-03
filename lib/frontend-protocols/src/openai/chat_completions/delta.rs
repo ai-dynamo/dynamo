@@ -36,6 +36,7 @@ impl NvCreateChatCompletionRequest {
         let mut generator = DeltaGenerator::new(self.inner.model.clone(), options, request_id);
         generator.suppress_top_logprobs = self.inner.top_logprobs == Some(0);
         generator.should_return_prompt_logprobs = self.common.prompt_logprobs.is_some();
+        generator.return_weight_versions = self.common.return_weight_versions;
         generator
     }
 }
@@ -49,6 +50,7 @@ pub struct DeltaGenerator {
     /// Choice indices for which the assistant role has already been emitted.
     emitted_role_choices: HashSet<u32>,
     suppress_top_logprobs: bool,
+    return_weight_versions: bool,
     tool_call_eos_enabled: bool,
     /// Whether the unary response should include prompt logprobs at its root.
     should_return_prompt_logprobs: bool,
@@ -68,6 +70,7 @@ impl DeltaGenerator {
             service_tier: None,
             emitted_role_choices: HashSet::new(),
             suppress_top_logprobs: false,
+            return_weight_versions: false,
             tool_call_eos_enabled: false,
             should_return_prompt_logprobs: false,
             prompt_logprobs: None,
@@ -185,6 +188,7 @@ impl DeltaGenerator {
         // all intermediate chunks should have usage: null
         // The final usage chunk will be sent separately with empty choices
         NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: self.state.id().to_string(),
@@ -218,6 +222,7 @@ impl DeltaGenerator {
         let usage = self.get_usage();
 
         NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: self.state.id().to_string(),
@@ -306,6 +311,12 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
         // Create the streaming response.
         let index = delta.index.unwrap_or(0);
         let mut stream_response = self.create_choice(index, delta.text, finish_reason, logprobs);
+        if self.return_weight_versions
+            && finish_reason.is_some()
+            && let Some(spans) = delta.weight_versions
+        {
+            stream_response.weight_versions.insert(index, spans);
+        }
         if self.tool_call_eos_enabled && delta.finish_reason == Some(worker::FinishReason::EoS) {
             stream_response.model_eos.push(index);
         }
@@ -516,6 +527,7 @@ mod tests {
 
     fn final_backend_output() -> BackendOutput {
         BackendOutput {
+            weight_versions: None,
             token_ids: vec![1],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
@@ -840,6 +852,7 @@ mod tests {
 
     fn make_backend_output_with_engine_data() -> crate::worker::llm_backend::BackendOutput {
         crate::worker::llm_backend::BackendOutput {
+            weight_versions: None,
             token_ids: vec![42],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
@@ -1289,6 +1302,7 @@ mod tests {
         let mut generator = request.response_generator("req-engine-4".to_string());
 
         let backend_output = crate::worker::llm_backend::BackendOutput {
+            weight_versions: None,
             token_ids: vec![42],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
