@@ -1086,7 +1086,7 @@ for a reference-image-plus-prompt example.
 <ParamField path="--enable-anthropic-api" type="boolean" default="true">
   Serve `/v1/messages` and `/v1/messages/count_tokens` (the Anthropic Messages API). Enabled by
   default; pass `--no-enable-anthropic-api` or set `DYN_ENABLE_ANTHROPIC_API=0` to disable both
-  routes. Startup fails if a custom route already uses either path; disable the API or move it
+  routes. Startup fails if a custom `POST` route already uses either path; disable the API or move it
   with `DYN_HTTP_SVC_ANTHROPIC_PATH`.
 
   With a V2 unified parser that provides per-call completion evidence, streaming responses release
