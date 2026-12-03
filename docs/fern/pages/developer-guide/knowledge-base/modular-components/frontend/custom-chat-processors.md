@@ -64,6 +64,35 @@ The factory receives:
 - `routed_engine`, which sends a preprocessed request to a worker through Dynamo's router:
   `await routed_engine.generate(request, context=context)`.
 
+### What Dynamo fills in
+
+A processor sets what depends on its own rendering: `model`, `token_ids`, and any stop tokens,
+guided decoding, logprobs or multimodal fields it uses. When it passes the request's `context`,
+`routed_engine.generate` completes the preprocessed request from the client's original request
+before routing it. A field the processor sets is kept. A field it leaves out, or sets to `None`,
+is filled.
+
+| Filled when unset | From |
+|---|---|
+| `agent_context`, `image_cache_scope` | The request's session headers |
+| `routing` (worker targets, priority, expected output tokens, routing constraints, LoRA name, cache salt), `router`, `request_timestamp_ms`, `mdc_sum` | `nvext` and the model card |
+| `stop_conditions`: `max_tokens`, `min_tokens`, `ignore_eos`, `max_thinking_tokens` | The request |
+| `sampling_options`: `n`, `temperature`, `top_p`, `seed`, `logit_bias`, and the presence, frequency and repetition penalties | The request |
+| `extra_args.nvext`: `extra_fields`, `metadata_upload`, `cache_salt` | `nvext` |
+| `extra_args.sampling_options`: `allowed_token_ids`, `bad_words_token_ids`, `logprob_token_ids`, `vllm_xargs`, `detokenize` | The request |
+
+Dynamo never fills the fields that only the processor can decide: `token_ids`, stop strings and
+stop token IDs, `sampling_options.guided_decoding`, `top_k` and `min_p` (an engine turns these
+two off itself, for example for greedy sampling), `output_options`, `eos_token_ids`,
+`annotations`, `require_reasoning` and the multimodal fields.
+
+The router and the worker use one cache salt. A salt the processor sets in `routing.cache_salt`
+or in `extra_args.nvext.cache_salt` is written to both. Otherwise both get the client's.
+
+With or without `context`, `routed_engine.generate` checks the engine's token budget against the
+length of `token_ids` and the request's `max_tokens` after completion. A request that does not
+fit raises `RoutedEngineError`, which the Frontend returns as a context-length error.
+
 ## Register and run it
 
 For an installable package, register the provider under the `dynamo.frontend.chat_processors`
@@ -99,12 +128,16 @@ An exception your engine raises becomes the HTTP error response:
 - Raise `dynamo.llm.exceptions.InvalidArgument(message)` to reject a request with HTTP 400 and
   show `message` to the client.
 - Raise `dynamo.llm.HttpError(code, message)` for another status. The client gets that status for
-  a 4xx, 503 or 529, and 500 for any other 5xx, with the status's standard text; `message` is
-  logged, not returned.
+  a 4xx, 503 or 529, and 500 for any other 5xx. Only a fixed set of safe media messages, such as
+  the [image-download advice](../../../../reference/components/frontend-configuration.mdx#streaming-errors),
+  is returned verbatim. Other messages are logged and replaced with generic text for the status.
 - A worker's error reaches your engine from `routed_engine` as `InvalidArgument` for a rejected
   request, and as `dynamo.llm.exceptions.RoutedEngineError`, a `ValueError`, for any other
-  classified error. Re-raise it, or let it escape, and the client gets the status the worker's
-  error maps to.
+  classified error. Re-raise it unchanged, or let it escape, to retain the worker's classification
+  and any message the worker explicitly marks for clients. Without such a message, the client
+  receives generic text. Classified errors include unavailable-worker errors (503), deadlines (504),
+  and overload (529 by default). Before streaming headers are committed, the classification sets
+  the HTTP status; afterward, it is reported as a stream error under the committed HTTP status.
 
 ## Response headers
 
@@ -123,11 +156,12 @@ async def generate(request, context):
 
 The header is on the response, error responses included, when the Frontend reads your engine's
 stream before it commits the response. That is every non-streaming `/v1/chat/completions` request,
-and a streaming one only when `DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS` is set.
+and a streaming one only while a configured pre-commit wait is active. The wait is disabled by
+default; set `DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS` to a positive number of milliseconds to enable it.
 
-Otherwise the call returns `False` and sets nothing. That covers a streaming request without that
-setting, a call made after a streaming response has started, and every `/v1/responses` and
-`/v1/messages` request.
+Otherwise the call returns `False` and sets nothing. That covers a streaming request with the
+wait disabled or already expired, a call made after a streaming response has started, and every
+`/v1/responses` and `/v1/messages` request.
 
 When the response can carry the header, the call raises `ValueError` for a name or value that is
 not a valid header, and for a header that the HTTP layer owns (`content-type`, `content-length`,

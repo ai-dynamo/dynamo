@@ -68,11 +68,11 @@ type DynamoPoolRelayStatus struct {
 	// AvailableReplicas is the number of Relay Pods the Deployment reports available.
 	// +optional
 	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
-	// Conditions includes Ready for listener availability, not model or KV readiness.
-	// Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound,
-	// DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
+	// Conditions includes Ready, whose reason is ListenerAvailable, DeploymentProgressing,
+	// DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
 	// InvalidConfiguration, GlobalDiscoveryNotConfigured, ReconcileFailed, or
-	// ResourceOwnershipConflict.
+	// ResourceOwnershipConflict. With multi-cluster export configured, it also includes
+	// Exported, whose reasons the "Deploy the Pool Relay" guide lists.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

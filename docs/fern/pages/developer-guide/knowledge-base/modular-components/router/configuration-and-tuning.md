@@ -19,7 +19,7 @@ Every replica admitted to a worker set must have the same model deployment card 
 
 When a worker set advertises `--router-mode kv`, restate every non-default setting that it needs. An omitted worker flag selects the shared default, not the Frontend's tuned value. This distinction matters most when the Frontend and workers receive different environment variables, such as separate Kubernetes services.
 
-For example, if the Frontend sets `--router-kv-overlap-score-credit 2.5` but a worker set advertises only `--router-mode kv`, the worker set uses the default overlap credit of `1.0`. If both processes inherit the same environment variable, they resolve to the same value. Check the `Activating prefill router` log line to confirm the resolved configuration for each hop.
+For example, if the Frontend sets `--router-kv-overlap-score-credit 2.5` but a worker set advertises only `--router-mode kv`, the worker set uses the default overlap credit of `1.0`. If both processes inherit the same environment variable, they resolve to the same value. The Frontend logs the resolved configuration of each worker role when it activates the role's router: check the `Activating router` line for an aggregated or decode worker set and the `Activating prefill router` line for the prefill hop.
 
 ### Worker-Set Admission and Succession
 
@@ -114,6 +114,9 @@ link no catalog and reject a configured policy type at startup.
 | Policy type | Behavior |
 |---|---|
 | `default` | Dynamo's built-in selector and cost model. Reserved; always available. |
+| `round-robin` | One shared rotation over the eligible workers. |
+| `random` | A uniform random eligible worker. |
+| `least-loaded` | The eligible worker with the fewest active requests, ties broken at random. |
 | `dynamo-default-cost-fn` | The default cost model with configurable scoring and sampling parameters. |
 | `kvcr` | The default cost model plus credit for the blocks a worker could copy from a peer through a [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints), weighted by `shared_cache_multiplier`. Takes the same parameters as `dynamo-default-cost-fn`. |
 | `thunderagent` | Honors the paired ThunderAgent classifier's worker/rank preference, then falls back to the least-loaded eligible worker. Enable both roles for program-aware admission and repacking; see [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
@@ -143,8 +146,12 @@ default parameters. To tune a policy, write a mapping with `type` and `parameter
 > selected it.
 
 ```bash
-python3 -m dynamo.frontend --router-mode kv --router-policy-config worker-selection.yaml
+python3 -m dynamo.frontend --router-policy-config worker-selection.yaml
 ```
+
+The file selects each role's policy, so the frontend takes no `--router-mode`. The frontend
+rejects a policy file passed with any `--router-mode` other than `kv`; `--router-mode kv` may
+still accompany one.
 
 #### Configure the Default Policy
 
@@ -388,9 +395,9 @@ the router's queue-deadline error, spends none of its class's
 scheduling credit, and is counted in
 `dynamo_frontend_router_admission_rejected_total` with
 `reason="due_time_passed"`. A request whose client has already disconnected
-when the router checks it is dropped uncounted. Each class queue keeps its own
-expiry timer, so a request expires on time even when no request arrives and no
-capacity frees. Without `controlled_delay`, the budget only orders the class.
+when the router checks it is dropped uncounted. The router wakes at the earliest
+due time across the class queues, so a request expires on time even when no
+request arrives and no capacity frees. Without `controlled_delay`, the budget only orders the class.
 `fcfs` and `wspt` classes neither order by the budget nor expire on it. In
 every class, a classifier's explicit deadline expires a waiting request,
 including one waiting behind an `edf` head whose class due time only orders
@@ -779,7 +786,7 @@ Use `--router-track-output-blocks` when your workload is output-heavy and you wa
 
 This threshold delays dispatch. It does not remove workers from the candidate set; for that distinction, see [Router Filtering](worker-filtering.md).
 
-Use `DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS` when queued requests may wait long enough for worker cache state to materially change before dispatch. The default is `10` seconds; set it to `0` to disable dequeue-time overlap refresh. Arriving requests, capacity changes, and other requests' queue deadlines are handled while the refresh runs, and the request then dispatches with the refreshed scores. A refresh that takes longer than 250 ms is abandoned, and the request dispatches with its queued scores. If the request's own due time passes first, the router rejects it, and if its client disconnects, the router drops it, without waiting for the refresh.
+Use `DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS` when queued requests may wait long enough for worker cache state to materially change before dispatch. The default is `10` seconds; set it to `0` to disable the refresh. The request stays in its queue while the refresh runs: arriving requests, capacity changes, and queue deadlines are handled, but no other queued request dispatches until the refresh ends. The request then dispatches with the refreshed scores if a worker it can run on still has room; if not, it waits, and refreshes again once the result is itself older than the threshold. A refresh that takes longer than 250 ms is abandoned, and the request keeps the scores it has. If the request's own due time passes first, the router rejects it without waiting for the refresh. If its client disconnects, the router drops it.
 
 **Note for the SGLang backend.** In Dynamo v1.1.0 and later, the value the SGLang worker publishes for `max_num_batched_tokens` in its Model Deployment Card depends on the server args:
 
