@@ -118,8 +118,11 @@ async def test_aggregate_canary_stays_admitted_during_drain(monkeypatch):
 @pytest.mark.multimodal
 @pytest.mark.profiled_vram_gib(0)
 @pytest.mark.timeout(10)
+@pytest.mark.parametrize("encoder_keeps_server_args", [False, True])
 @pytest.mark.parametrize("failure", [None, "registration", "endpoint"])
-async def test_encoder_health_follows_registration_and_shutdown(monkeypatch, failure):
+async def test_encoder_health_follows_registration_and_shutdown(
+    monkeypatch, failure, encoder_keeps_server_args
+):
     """No engine canary exists: registration owns encoder process health."""
     from dynamo.sglang import init_multimodal
 
@@ -136,6 +139,7 @@ async def test_encoder_health_follows_registration_and_shutdown(monkeypatch, fai
             healthy.set()
 
     async def register(*args, **kwargs):
+        assert args[2] is runtime_server_args
         registration_started.set()
         await allow_registration.wait()
         if failure == "registration":
@@ -150,6 +154,9 @@ async def test_encoder_health_follows_registration_and_shutdown(monkeypatch, fai
             serving_stopped.set()
 
     def serve(*args, **kwargs):
+        assert all(
+            value == "initialized-model" for _, value in kwargs["metrics_labels"]
+        )
         # DistributedRuntime returns a Future rather than a bare coroutine.
         return asyncio.ensure_future(serve_loop())
 
@@ -160,7 +167,25 @@ async def test_encoder_health_follows_registration_and_shutdown(monkeypatch, fai
     runtime = SimpleNamespace(
         endpoint=lambda _: endpoint, set_health_status=set_health_status
     )
-    server_args = SimpleNamespace(served_model_name="test-model")
+    server_args = SimpleNamespace(served_model_name="raw-model")
+    runtime_server_args = (
+        server_args
+        if encoder_keeps_server_args
+        else SimpleNamespace(served_model_name="initialized-model")
+    )
+    handler_created = False
+
+    def resolve_server_args(args):
+        assert handler_created
+        assert args is server_args
+        if encoder_keeps_server_args:
+            # Legacy MMEncoder mutates the same record passed by the handler.
+            assert args.served_model_name == "initialized-model"
+        else:
+            # Current SGLang resolves a projection without changing raw input.
+            assert args.served_model_name == "raw-model"
+        return runtime_server_args
+
     config = SimpleNamespace(
         server_args=server_args,
         dynamo_args=SimpleNamespace(
@@ -169,16 +194,29 @@ async def test_encoder_health_follows_registration_and_shutdown(monkeypatch, fai
             endpoint="generate",
             multimodal_embedding_cache_capacity_gb=0,
         ),
-        use_resolved_server_args=lambda args: args,
+        use_resolved_server_args=Mock(side_effect=resolve_server_args),
     )
     handler = SimpleNamespace(
-        encoder=SimpleNamespace(server_args=server_args),
+        encoder=(
+            SimpleNamespace(server_args=server_args)
+            if encoder_keeps_server_args
+            else SimpleNamespace()
+        ),
         _embedding_cache=None,
         generate=AsyncMock(),
         cleanup=Mock(),
     )
+
+    def create_handler(actual_config, *args):
+        nonlocal handler_created
+        assert actual_config.server_args is server_args
+        if encoder_keeps_server_args:
+            server_args.served_model_name = "initialized-model"
+        handler_created = True
+        return handler
+
     monkeypatch.setattr(
-        init_multimodal, "MultimodalEncodeWorkerHandler", lambda *a: handler
+        init_multimodal, "MultimodalEncodeWorkerHandler", create_handler
     )
     monkeypatch.setattr(init_multimodal, "publish_server_args", Mock())
     monkeypatch.setattr(init_multimodal, "register_model_taint_route", Mock())
@@ -194,6 +232,7 @@ async def test_encoder_health_follows_registration_and_shutdown(monkeypatch, fai
     )
     try:
         await registration_started.wait()
+        config.use_resolved_server_args.assert_called_once_with(server_args)
         assert health == []
         if failure == "endpoint":
             # Endpoint failure must cancel pending registration, preventing a

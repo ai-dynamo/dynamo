@@ -27,6 +27,10 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+  actions: read
+
 env:
   BUILDER_NAME: b-${{ github.run_id }}-${{ github.run_attempt }}
 
@@ -78,7 +82,11 @@ jobs:
       cuda_version: '["13.0"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.init.outputs.builder_name }}
-      build_timeout_minutes: 60
+      build_timeout_minutes: 120
+      # Public Ergo builds collect sources and extract compliance on PR heads
+      # as well as the release target branch.
+      archive_sources: true
+      inline_compliance: true
     secrets: inherit
 
   trtllm-build:
@@ -126,7 +134,7 @@ jobs:
     with:
       target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
       cuda_version: '["13.0"]'
-      copy_timeout_minutes: 20
+      copy_timeout_minutes: 30
     secrets: inherit
 
   trtllm-copy-to-acr:

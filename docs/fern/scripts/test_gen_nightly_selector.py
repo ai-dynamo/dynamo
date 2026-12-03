@@ -255,6 +255,42 @@ class TestContextKeys:
 
         assert gen.backend_version(doc, framework("trtllm")) == "1.4.0rc3"
 
+    def test_reads_a_named_digest_pinned_runtime_as_its_tag_label(self):
+        doc = {
+            "sglang": {
+                "cuda13.0": {"runtime_image_tag": "custom-build@sha256:" + "a" * 64}
+            }
+        }
+
+        assert gen.backend_version(doc, framework("sglang")) == "custom-build"
+
+    def test_strips_digest_without_changing_semantic_version_cleanup(self):
+        doc = {
+            "sglang": {
+                "cuda13.0": {
+                    "runtime_image_tag": "v0.5.23-cu130-runtime@sha256:" + "a" * 64
+                }
+            }
+        }
+
+        assert gen.backend_version(doc, framework("sglang")) == "0.5.23"
+
+    @pytest.mark.parametrize(
+        "tag",
+        ["custom-build", "custom-build@sha256:invalid", "bad/tag@sha256:" + "a" * 64],
+    )
+    def test_rejects_unpinned_or_invalid_named_runtime_tags(self, tag):
+        doc = {"sglang": {"cuda13.0": {"runtime_image_tag": tag}}}
+
+        assert gen.backend_version(doc, framework("sglang")) is None
+
+    def test_does_not_use_a_base_image_tag_as_a_backend_version(self):
+        doc = {
+            "sglang": {"cuda13.0": {"base_image_tag": "custom-base@sha256:" + "a" * 64}}
+        }
+
+        assert gen.backend_version(doc, framework("sglang")) is None
+
 
 class TestMain:
     """The publish-time entry point, with both indexes faked."""

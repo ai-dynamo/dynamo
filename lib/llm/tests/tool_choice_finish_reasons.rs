@@ -61,6 +61,7 @@ fn build_backend_output_with_finish(text: &str, finish: common::FinishReason) ->
         engine_data: None,
         routing_data: None,
         jailed_text: None,
+        token_parser_output: None,
     }
 }
 
@@ -108,6 +109,7 @@ async fn apply_jail_transformation(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Vec::new(),
     }
 }
 

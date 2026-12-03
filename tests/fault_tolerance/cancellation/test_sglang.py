@@ -83,7 +83,15 @@ class DynamoWorkerProcess(ManagedProcess):
             "--trust-remote-code",
         ]
         if serialize_requests:
-            command.extend(["--disable-cuda-graph", "--max-running-requests", "1"])
+            # SGLang controls prefill and decode CUDA graphs separately.
+            command.extend(
+                [
+                    "--disable-prefill-cuda-graph",
+                    "--disable-decode-cuda-graph",
+                    "--max-running-requests",
+                    "1",
+                ]
+            )
 
         # Add mode-specific arguments
         if mode == "agg":

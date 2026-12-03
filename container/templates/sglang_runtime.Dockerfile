@@ -7,7 +7,30 @@
 ########## Runtime Image #########
 ##################################
 
+# Workspace files for CI, staged here so that pre_runtime copies them in one
+# layer instead of eleven.
+FROM scratch AS sglang_workspace
+COPY --chmod=775 tests /workspace/tests
+COPY --chmod=775 examples /workspace/examples
+COPY --chmod=775 deploy /workspace/deploy
+COPY --chmod=775 dev /workspace/dev
+COPY --chmod=775 components/src/dynamo/common /workspace/components/src/dynamo/common
+COPY --chmod=775 components/src/dynamo/frontend /workspace/components/src/dynamo/frontend
+COPY --chmod=775 components/src/dynamo/sglang /workspace/components/src/dynamo/sglang
+COPY --chmod=775 components/src/dynamo/mocker /workspace/components/src/dynamo/mocker
+COPY --chmod=775 recipes/ /workspace/recipes/
+# The vllm and trtllm images already copy lib/; sglang did not, so its tests had
+# no lib/llm/tests/data/media fixtures and any test needing a local media clip
+# could only skip. ~32 MB, negligible here and it keeps the three consistent.
+COPY lib /workspace/lib
+COPY --chmod=664 LICENSE /workspace/
+
+# Each RUN, COPY and WORKDIR in this stage adds a layer. Docker's classic image
+# store refuses an image with more than 125 layers, and the Ergo base alone has
+# 96 on arm64, so merge steps rather than add layers.
 FROM ${RUNTIME_IMAGE}:${RUNTIME_IMAGE_TAG} AS pre_runtime
+
+{% set preserve_sglang_stack = device == "cuda" and context.sglang[device_key].get("preserve_runtime_stack", false) %}
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
@@ -92,11 +115,10 @@ RUN userdel -r ubuntu > /dev/null 2>&1 || true \
     # No chmod needed: umask 002 handles new files, COPY --chmod handles copied content
     # Set umask globally for all subsequent RUN commands (must be done as root before USER dynamo)
     # NOTE: Setting ENV UMASK=002 does NOT work - umask is a shell builtin, not an environment variable
-    && mkdir -p /etc/profile.d && echo 'umask 002' > /etc/profile.d/00-umask.sh
-
-RUN SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')" && \
-    CUBINS_DIR="$SITE_PACKAGES/flashinfer_cubin/cubins" && \
-    if [ -d "$CUBINS_DIR" ]; then \
+    && mkdir -p /etc/profile.d && echo 'umask 002' > /etc/profile.d/00-umask.sh \
+    && SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')" \
+    && CUBINS_DIR="$SITE_PACKAGES/flashinfer_cubin/cubins" \
+    && if [ -d "$CUBINS_DIR" ]; then \
         find "$CUBINS_DIR" -type d -exec chmod g+rwx {} + ; \
     fi
 
@@ -157,21 +179,15 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     pip install --break-system-packages --no-deps \
         /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
         /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
-        /opt/dynamo/wheelhouse/aisim-*.whl
-
-# Install accelerate for diffusion/video worker pipelines (diffusers requires it
-# for enable_model_cpu_offload but the upstream SGLang runtime image omits it)
-RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
-    export PIP_CACHE_DIR=/root/.cache/pip && \
-    pip install --break-system-packages --no-deps "accelerate==1.13.0"
-
-# Install distro: openai>=1.x's _base_client imports it unconditionally, and
-# SGLang server_args eagerly imports sglang.srt.entrypoints.openai.protocol
-# which pulls in openai.types.responses → triggers openai pkg init → import distro.
-# The upstream lmsysorg/sglang runtime installs openai with --no-deps so distro is
-# missing; without this any dynamo.sglang worker fails to import at startup.
-RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
-    export PIP_CACHE_DIR=/root/.cache/pip && \
+        /opt/dynamo/wheelhouse/aisim-*.whl && \
+    # Install accelerate for diffusion/video worker pipelines (diffusers requires it
+    # for enable_model_cpu_offload but the upstream SGLang runtime image omits it)
+    pip install --break-system-packages --no-deps "accelerate==1.13.0" && \
+    # Install distro: openai>=1.x's _base_client imports it unconditionally, and
+    # SGLang server_args eagerly imports sglang.srt.entrypoints.openai.protocol
+    # which pulls in openai.types.responses → triggers openai pkg init → import distro.
+    # The upstream lmsysorg/sglang runtime installs openai with --no-deps so distro is
+    # missing; without this any dynamo.sglang worker fails to import at startup.
     pip install --break-system-packages --no-deps "distro==1.9.0"
 
 # Install gpu_memory_service wheel if enabled (all targets)
@@ -180,7 +196,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
         export PIP_CACHE_DIR=/root/.cache/pip && \
         GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
-        if [ -n "$GMS_WHEEL" ]; then pip install --no-cache-dir --break-system-packages "$GMS_WHEEL"; fi; \
+        if [ -n "$GMS_WHEEL" ]; then pip install --no-cache-dir --break-system-packages{% if preserve_sglang_stack %} --no-deps{% endif %} "$GMS_WHEEL"; fi; \
     fi
 
 {% if context.sglang.enable_modelexpress == "true" %}
@@ -193,7 +209,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     export PIP_CACHE_DIR=/root/.cache/pip; \
     pip install --break-system-packages --no-deps \
         "modelexpress==${MODELEXPRESS_VERSION}"; \
-    pip install --break-system-packages "google-crc32c>=1.5.0"; \
+    pip install --break-system-packages{% if preserve_sglang_stack %} --no-deps{% endif %} "google-crc32c>=1.5.0"; \
     python3 -c "import modelexpress.engines.sglang"
 {% endif %}
 {% endif %}
@@ -208,44 +224,51 @@ RUN --mount=type=bind,source=./container/deps/requirements.common.txt,target=/tm
     export PIP_CACHE_DIR=/root/.cache/pip && \
     pip install --break-system-packages --no-deps $(grep -E '^nvtx==' /tmp/requirements.common.txt)
 
-{% if device == "xpu" %}
-# The upstream SGLang XPU base installs uv to /root/.local/bin, outside any Python
-# distribution, so requirements.sglang.txt cannot refresh it. Replace every uv on
-# PATH with the pinned release.
-{%- else %}
-# The upstream SGLang base copies a uv binary into /usr/local/bin, outside any
-# Python distribution, so requirements.sglang.txt cannot refresh it. Replace it
-# with the release carrying the current fix line where the base ships one.
-{%- endif %}
+# SGLang bases can ship uv in /usr/local/bin, a Python environment, or
+# /root/.local/bin. Refresh every copy on PATH so an inherited copy cannot
+# shadow the pinned release.
 # Nothing on the runtime path runs uv.
+{% if preserve_sglang_stack %}
+# The published base also ships uv's Python metadata and embedded Rust SBOM.
+# Install the complete pinned wheel, then use its own binaries for every PATH
+# copy so the module, executables, metadata and attribution describe one build.
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    python3 -m pip install --break-system-packages --no-deps --force-reinstall --only-binary=:all: "uv=={{ context.dynamo.uv_version }}" && \
+    UV_BIN_DIR="$(python3 -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" && \
+    for u in $(which -a uv uvx); do \
+        UV_SOURCE="${UV_BIN_DIR}/$(basename "$u")"; \
+        if [ "$(readlink -f "$UV_SOURCE")" != "$(readlink -f "$u")" ]; then \
+            install -m 0755 "$UV_SOURCE" "$u" || exit 1; \
+        fi; \
+    done && \
+    for u in $(which -a uv uvx); do \
+        "$u" --version | grep -q '^uvx\{0,1\} {{ context.dynamo.uv_version | replace(".", "\\.") }} ' || { echo "unexpected uv at $u" >&2; exit 1; }; \
+    done && \
+    python3 -m uv --version | grep -q '^uv {{ context.dynamo.uv_version | replace(".", "\\.") }} ' && \
+    python3 -c 'import importlib.metadata as m, json; d = m.distribution("uv"); assert d.version == "{{ context.dynamo.uv_version }}", d.version; f = next(f for f in d.files if str(f).endswith("/sboms/uv.cyclonedx.json")); s = json.loads(d.locate_file(f).read_text()); assert s["metadata"]["component"]["version"] == d.version'
+{% else -%}
 RUN --mount=type=bind,from=ghcr.io/astral-sh/uv:{{ context.dynamo.uv_version }},source=/,target=/tmp/uv-image \
-{%- if device == "xpu" %}
     for u in $(which -a uv uvx); do \
         install -m 0755 "/tmp/uv-image/$(basename "$u")" "$u"; \
     done && \
-{%- else %}
-    if [ -e /usr/local/bin/uv ]; then \
-        install -m 0755 /tmp/uv-image/uv /tmp/uv-image/uvx /usr/local/bin/; \
-    fi && \
-{%- endif %}
     for u in $(which -a uv uvx); do \
         "$u" --version | grep -q '^uvx\{0,1\} {{ context.dynamo.uv_version | replace(".", "\\.") }} ' || { echo "unexpected uv at $u" >&2; exit 1; }; \
     done
+{% endif %}
 
 # Install SGLang-specific runtime dependencies without changing the upstream
 # dependency solution. imageio-ffmpeg is installed from source (no bundled
 # binary) for the VP9 video-encode path; see requirements.sglang.txt.
 {% if device == "cuda" %}
 RUN --mount=type=bind,source=./container/deps/requirements.sglang.txt,target=/tmp/requirements.sglang.txt \
+    --mount=type=bind,source=./container/compliance,target=/tmp/compliance/compliance \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     export PIP_CACHE_DIR=/root/.cache/pip && \
     [ "$CUDA_MAJOR" = "13" ] || { echo "ERROR: requirements.sglang.txt hardcodes the mooncake-transfer-engine-cuda13 distribution; got CUDA_MAJOR=$CUDA_MAJOR" >&2; exit 1; } && \
     pip install --break-system-packages --force-reinstall --no-deps \
-        --requirement /tmp/requirements.sglang.txt
-
-# Assert what the install left. The pin is repeated from the requirements file
-# on purpose; a test asserts the two agree.
-RUN --mount=type=bind,source=./container/compliance,target=/tmp/compliance/compliance \
+        --requirement /tmp/requirements.sglang.txt && \
+    # Assert what the install left. The pin is repeated from the requirements file
+    # on purpose; a test asserts the two agree.
     PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 2.2.4
 {% else %}
 # mooncake and PyNvVideoCodec are CUDA-only. The mooncake floor names the CUDA 13
@@ -413,32 +436,18 @@ ENV LD_LIBRARY_PATH=/opt/dynamo/nixl-ucx-compat:/opt/dynamo/nixl${LD_LIBRARY_PAT
 {% endif %}
 
 # Copy tests, deploy and components for CI with correct ownership
-COPY --chmod=775 --chown=dynamo:0 tests /workspace/tests
-COPY --chmod=775 --chown=dynamo:0 examples /workspace/examples
-COPY --chmod=775 --chown=dynamo:0 deploy /workspace/deploy
-COPY --chmod=775 --chown=dynamo:0 dev /workspace/dev
-COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/common /workspace/components/src/dynamo/common
-COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/frontend /workspace/components/src/dynamo/frontend
-COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/sglang /workspace/components/src/dynamo/sglang
-COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/mocker /workspace/components/src/dynamo/mocker
-COPY --chmod=775 --chown=dynamo:0 recipes/ /workspace/recipes/
-# The vllm and trtllm images already copy lib/; sglang did not, so its tests had
-# no lib/llm/tests/data/media fixtures and any test needing a local media clip
-# could only skip. ~32 MB, negligible here and it keeps the three consistent.
-COPY --chown=dynamo:0 lib /workspace/lib
-COPY --chmod=664 --chown=dynamo:0 LICENSE /workspace/
+COPY --chown=dynamo:0 --from=sglang_workspace /workspace/ /workspace/
 
 # Enable forceful shutdown of inflight requests
 ENV SGLANG_FORCE_SHUTDOWN=1
 
-# Setup launch banner in common directory accessible to all users
-RUN --mount=type=bind,source=./container/launch_message/runtime.txt,target=/opt/dynamo/launch_message.txt \
-    sed '/^#\s/d' /opt/dynamo/launch_message.txt > /opt/dynamo/.launch_screen
-
 {# oneAPI and /opt/venv come through Docker ENV (SETVARS_COMPLETED=1), which every
    process inherits -- do not move this into a bashrc, which only interactive
    shells read. #}
-RUN chmod 755 /opt/dynamo/.launch_screen && \
+# Setup launch banner in common directory accessible to all users
+RUN --mount=type=bind,source=./container/launch_message/runtime.txt,target=/opt/dynamo/launch_message.txt \
+    sed '/^#\s/d' /opt/dynamo/launch_message.txt > /opt/dynamo/.launch_screen && \
+    chmod 755 /opt/dynamo/.launch_screen && \
     echo 'cat /opt/dynamo/.launch_screen' >> /etc/bash.bashrc && \
 {%- if device == "xpu" %}
     ln -sf /workspace /sgl-workspace/dynamo
@@ -489,6 +498,15 @@ RUN set -eux; \
         exit 1; \
     fi; \
     python3 -c 'import soundfile, torchaudio; from PIL import Image'
+{% endif %}
+
+{% if preserve_sglang_stack and context.sglang[device_key].runtime_image_tag.startswith("ergo@sha256:") and target not in ("dev", "local-dev") %}
+# The published Ergo development image includes desktop/debug/build packages
+# rejected by the shipped runtime's license policy. Remove them after every
+# installation, preserving the native/JIT stack and checking APT's actual
+# architecture-specific dependency plan before it can remove anything.
+RUN --mount=type=bind,source=./container/deps/sglang/prune_runtime_packages.sh,target=/tmp/prune_runtime_packages.sh \
+    bash /tmp/prune_runtime_packages.sh
 {% endif %}
 
 USER dynamo

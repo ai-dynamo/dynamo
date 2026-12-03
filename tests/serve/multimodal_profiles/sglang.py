@@ -91,7 +91,13 @@ SGLANG_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                 profiled_vram_gib=22.0,
                 requested_sglang_kv_tokens=8192,
                 delayed_start=10,
-                tests=[MmCase(payload=make_image_payload(["green"]))],
+                tests=[
+                    MmCase(
+                        payload=make_image_payload(["green"]),
+                        # The fixture image server is local to this test process.
+                        extra_script_args=["--allowed-media-domains", "localhost"],
+                    )
+                ],
             ),
         },
     ),

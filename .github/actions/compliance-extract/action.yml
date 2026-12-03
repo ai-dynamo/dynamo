@@ -449,5 +449,7 @@ runs:
       with:
         name: compliance-${{ inputs.git_sha }}-${{ inputs.artifact_name_prefix }}-sources
         overwrite: true
-        path: /tmp/sources/sources.zip
+        # Buildx keeps platform directories for multi-architecture local exports.
+        path: /tmp/sources/
+        if-no-files-found: error
         retention-days: 365   # OSRB submissions retain longer than NOTICES/SBOMs

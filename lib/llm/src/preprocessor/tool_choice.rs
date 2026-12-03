@@ -85,6 +85,44 @@ impl OpenAIPreprocessor {
         let tools = request
             .validated_effective_tools()
             .map_err(|error| invalid_argument(error.to_string(), None))?;
+        // Ergo's CONTROL-token wire format requires the native suffix grammar
+        // even for automatic, non-strict tools. Neither generic eligibility nor
+        // the bare-JSON forced-tool fallback represents that protocol.
+        if self.is_ergo() {
+            validate_openai_tool_choice(request.inner.tool_choice.as_ref(), Some(tools.as_ref()))
+                .map_err(|error| invalid_argument(error.to_string(), None))?;
+            let protocol = super::ergo::protocol(self.tokenizer.as_ref())
+                .map_err(|error| invalid_argument(error.to_string(), None))?;
+            let special_ids = self
+                .tokenizer
+                .special_token_ids()
+                .map_err(|error| invalid_argument(error.to_string(), None))?;
+            let enforce_all_schemas =
+                self.runtime_config
+                    .structural_tag
+                    .as_ref()
+                    .is_some_and(|config| {
+                        config.schema
+                            == crate::local_model::runtime_config::StructuralTagSchemaMode::Strict
+                    });
+            return match super::ergo_grammar::tool_grammar(
+                request,
+                tools.as_ref(),
+                &protocol,
+                &special_ids,
+                enforce_all_schemas,
+            )
+            .map_err(|error| {
+                let message = error.to_string();
+                invalid_argument(&message, Some(&message))
+            })? {
+                Some(tag) => {
+                    install_structural_tag(common_request, tag);
+                    Ok(GuidedToolConstraint::StructuralTag)
+                }
+                None => Ok(GuidedToolConstraint::None),
+            };
+        }
         let constraint = self.try_apply_tool_choice_guided_decoding(
             request,
             common_request,

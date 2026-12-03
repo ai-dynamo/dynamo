@@ -323,6 +323,9 @@ RUN chown -R dynamo:0 /opt/venv && \
 # SGLang CUDA: Create a writable Dynamo venv and seed it from the upstream
 # SGLang venv. The runtime keeps its packages outside the system Python's
 # dist-packages directory to /opt/sglang.
+# Copying site-packages replaces pip's module but not ensurepip's launchers.
+# Recreate those commands against this venv's retained module, without changing
+# its version or reaching back into the upstream SGLang environment.
 COPY --from=ghcr.io/astral-sh/uv:{{ context.dynamo.uv_version }} /uv /tmp/uv-binary
 RUN mkdir -p /opt/dynamo/venv && \
     python3 -m venv --system-site-packages /opt/dynamo/venv && \
@@ -331,7 +334,12 @@ RUN mkdir -p /opt/dynamo/venv && \
     chmod -R g+w /opt/dynamo/venv/lib/python${PYTHON_VERSION}/site-packages/ && \
     cp /tmp/uv-binary /opt/dynamo/venv/bin/uv && \
     chmod +x /opt/dynamo/venv/bin/uv && \
-    pip install --ignore-installed maturin[patchelf]
+    for pip_cmd in pip pip3 pip${PYTHON_VERSION}; do \
+        printf '#!/bin/sh\nexec "%s/bin/python" -m pip "$@"\n' "${VIRTUAL_ENV}" \
+            > "${VIRTUAL_ENV}/bin/${pip_cmd}" && \
+        chmod 0755 "${VIRTUAL_ENV}/bin/${pip_cmd}" || exit 1; \
+    done && \
+    "${VIRTUAL_ENV}/bin/python" -m pip install --ignore-installed "maturin[patchelf]"
 {% endif %}
 {% elif framework == "vllm" or framework == "trtllm" %}
 # vllm/trtllm inherit upstream's system Python solve; keep dev installs in our venv.

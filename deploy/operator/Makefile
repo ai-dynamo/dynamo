@@ -645,9 +645,10 @@ yq: $(YQ) ## Download yq locally if necessary.
 $(YQ):
 	mkdir -p $(LOCALBIN)
 	rm -f $(LOCALBIN)/yq-*
-	curl --retry $(CURL_RETRIES) -fsL \
+	curl --retry $(CURL_RETRIES) --retry-all-errors --retry-delay 2 \
+		--connect-timeout 15 --max-time 120 -fsSL \
 		https://github.com/mikefarah/yq/releases/download/$(YQ_VERSION)/yq_$(GOOS)_$(GOARCH) \
-		-o $(YQ)
+		-o $(YQ) || { rm -f $(YQ); exit 1; }
 	ln -sf $(YQ) $(LOCALBIN)/yq
 	chmod +x $(YQ) $(LOCALBIN)/yq
 

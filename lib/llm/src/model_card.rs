@@ -416,6 +416,8 @@ impl ModelInfoType {
 pub enum TokenizerKind {
     HfTokenizerJson(CheckedFile),
     TikTokenModel(CheckedFile),
+    /// Ergo's native SentencePiece file, selected only from explicit model metadata.
+    ErgoSentencePiece(CheckedFile),
     /// Mistral `tekken.json` (v13/v15), paired with the native Mistral renderer.
     TekkenJson(CheckedFile),
     /// Native tokenizer with the HF artifact retained for Python chat processors: stock
@@ -432,6 +434,7 @@ impl TokenizerKind {
         match self {
             TokenizerKind::HfTokenizerJson(c)
             | TokenizerKind::TikTokenModel(c)
+            | TokenizerKind::ErgoSentencePiece(c)
             | TokenizerKind::TekkenJson(c)
             | TokenizerKind::TekkenJsonWithHfFallback { tekken: c, .. } => c,
         }
@@ -441,6 +444,7 @@ impl TokenizerKind {
         match self {
             TokenizerKind::HfTokenizerJson(c)
             | TokenizerKind::TikTokenModel(c)
+            | TokenizerKind::ErgoSentencePiece(c)
             | TokenizerKind::TekkenJson(c)
             | TokenizerKind::TekkenJsonWithHfFallback { tekken: c, .. } => c,
         }
@@ -1954,6 +1958,23 @@ impl ModelDeploymentCard {
                     raw
                 }
             }
+            Some(TokenizerKind::ErgoSentencePiece(checked_file)) => {
+                let path = checked_file.path().ok_or_else(|| {
+                    anyhow::anyhow!("Ergo tokenizer is URL-backed ({:?})", checked_file.url())
+                })?;
+                let path_str = path.to_str().ok_or_else(|| {
+                    anyhow::anyhow!("Tokenizer path contains invalid UTF-8: {}", path.display())
+                })?;
+                let tokenizer = crate::tokenizers::ErgoTokenizer::from_file(path_str)
+                    .with_context(|| {
+                        format!("Failed to load Ergo tokenizer from {}", path.display())
+                    })?;
+                self.tokenizer_id_bound
+                    .get_or_init(|| crate::tokenizers::traits::Tokenizer::vocab_size(&tokenizer));
+                // Ordinary CONTROL spellings must remain ordinary text. The
+                // shared special-string prefix cache has not qualified this backend.
+                Arc::new(tokenizer)
+            }
             Some(
                 TokenizerKind::TekkenJson(checked_file)
                 | TokenizerKind::TekkenJsonWithHfFallback {
@@ -1980,7 +2001,7 @@ impl ModelDeploymentCard {
             None => {
                 anyhow::bail!(
                     "ModelDeploymentCard for '{}' does not have a tokenizer. \
-                     Provide a supported tokenizer file (tokenizer.json, tiktoken.model, \
+                     Provide a supported tokenizer file (tokenizer.json, an Ergo-declared tokenizer.model, tiktoken.model, \
                      or *.tiktoken), use --use-<framework>-tokenizer to delegate \
                      tokenization to the backend, or use a non-Rust chat processor \
                      (e.g. --dyn-chat-processor vllm).",
@@ -2242,6 +2263,7 @@ impl ModelDeploymentCard {
         // tokenizer.json, tiktoken.model or tekken.json
         change!(self.tokenizer, TokenizerKind::HfTokenizerJson);
         change!(self.tokenizer, TokenizerKind::TikTokenModel);
+        change!(self.tokenizer, TokenizerKind::ErgoSentencePiece);
         change!(self.tokenizer, TokenizerKind::TekkenJson);
         if let Some(TokenizerKind::TekkenJsonWithHfFallback { tekken, hf }) =
             self.tokenizer.as_mut()
@@ -2890,6 +2912,18 @@ impl TokenizerKind {
             Ok(Some(CheckedFile::from_disk(path)?))
         }
 
+        // The .model extension is ambiguous: prefer native SentencePiece only
+        // when the checkpoint explicitly declares Ergo, never by filename alone.
+        if crate::tokenizers::ErgoTokenizer::declared_in(directory)? {
+            let file = probe(directory.join("tokenizer.model"))?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Ergo checkpoint {} has no tokenizer.model",
+                    directory.display()
+                )
+            })?;
+            return Ok(Some(Self::ErgoSentencePiece(file)));
+        }
+
         // 1. Try tokenizer.json (HuggingFace)
         if let Some(f) = probe(directory.join("tokenizer.json"))? {
             return Ok(Some(Self::HfTokenizerJson(f)));
@@ -2964,6 +2998,62 @@ mod tests {
     use super::{CheckedFile, HFConfig, ModelDeploymentCard};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn ergo_artifact_discovery_prefers_native_model_over_hf_conversion() {
+        for (metadata_name, metadata) in [
+            ("config.json", r#"{"model_type":"ergo"}"#),
+            (
+                "tokenizer_config.json",
+                r#"{"tokenizer_class":"ErgoTokenizer"}"#,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join(metadata_name), metadata).unwrap();
+            std::fs::write(
+                directory.path().join("tokenizer.model"),
+                b"metadata-only probe",
+            )
+            .unwrap();
+            std::fs::write(directory.path().join("tokenizer.json"), "{}").unwrap();
+            let kind = super::TokenizerKind::from_disk(directory.path())
+                .unwrap()
+                .unwrap();
+            assert!(matches!(kind, super::TokenizerKind::ErgoSentencePiece(_)));
+            assert_eq!(kind.checked_file().basename(), Some("tokenizer.model"));
+        }
+    }
+
+    #[test]
+    fn declared_ergo_missing_native_artifact_is_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("config.json"),
+            r#"{"model_type":"ergo"}"#,
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("tokenizer.json"), "{}").unwrap();
+        let error = super::TokenizerKind::from_disk(directory.path())
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("has no tokenizer.model"));
+    }
+
+    #[test]
+    fn unrelated_sentencepiece_filename_does_not_select_ergo() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("config.json"),
+            r#"{"model_type":"llama"}"#,
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("tokenizer.model"), b"unrelated").unwrap();
+        std::fs::write(directory.path().join("tokenizer.json"), "{}").unwrap();
+        assert!(matches!(
+            super::TokenizerKind::from_disk(directory.path()).unwrap(),
+            Some(super::TokenizerKind::HfTokenizerJson(_))
+        ));
+    }
 
     #[test]
     fn mistral_tokenizer_version_reads_sparse_legacy_metadata_from_source() {

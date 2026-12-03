@@ -4,7 +4,7 @@
 """
 Compatibility shim for SGLang internal APIs.
 
-SGLang is pre-1.0 and routinely moves, renames, or introduces APIs between
+SGLang routinely moves, renames, or introduces APIs between
 releases. This module is the single place where we handle those differences
 so the rest of the component can import from here without version-specific
 try/except blocks.
@@ -119,6 +119,30 @@ def get_sglang_model_config(server_args: Any) -> Any:
     if sglang_model_config_of is None:
         raise AttributeError("SGLang does not expose a model config accessor")
     return sglang_model_config_of(server_args)
+
+
+def get_sglang_max_request_length(tokenizer_manager: Any) -> int:
+    """Read the initialized request limit used by SGLang's token validation."""
+    max_req_len = getattr(tokenizer_manager, "max_req_len", None)
+    if max_req_len is not None:
+        # SGLang 1.0 publishes the scheduler's effective limit here. It can
+        # differ from the model configuration's advertised context length.
+        return max_req_len
+    # SGLang 0.5.x exposes context_len instead. Remove this fallback when the
+    # minimum supported release initializes max_req_len on its tokenizer manager.
+    return tokenizer_manager.context_len
+
+
+def get_tokenizer_worker_class(server_args: Any) -> Any:
+    """Resolve the gateway worker factory across its SGLang module move."""
+    manager = importlib.import_module("sglang.srt.managers.tokenizer_manager")
+    factory = getattr(manager, "get_tokenizer_worker_class", None)
+    if factory is None:
+        # SGLang 0.5.23 and older builds keep the factory in the mixin.
+        # Remove when the minimum supported release includes the module move.
+        mixin = importlib.import_module("sglang.srt.managers.multi_tokenizer_mixin")
+        factory = mixin.get_tokenizer_worker_class
+    return factory(server_args)
 
 
 def sglang_uses_mla_backend(server_args: Any) -> bool:
@@ -441,6 +465,20 @@ def filter_supported_async_generate_kwargs(
     return {key: value for key, value in kwargs.items() if key in supported_kwarg_names}
 
 
+def _sglang_multimodal_data_item_fields() -> tuple[str, ...]:
+    # Deferred: these modules import torch and other SGLang runtime modules.
+    # SGLang 1.0 moved the data item to req_types and dropped its re-export.
+    # Keep the old location for the separately pinned older CUDA/XPU releases.
+    try:
+        from sglang.srt.managers.req_types import MultimodalDataItem
+    except ImportError:
+        try:
+            from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        except ImportError:
+            return ()
+    return MultimodalDataItem.__struct_fields__
+
+
 def sglang_has_wide_mm_pad_values() -> bool:
     """Detect the wide event-token format introduced by sglang#43043.
 
@@ -448,18 +486,18 @@ def sglang_has_wide_mm_pad_values() -> bool:
     """
     # Compatibility with SGLang <= 0.5.22. Remove the probe once the minimum
     # supported CUDA and XPU SGLang versions are both 0.5.23+.
-    try:
-        # Deferred: schedule_batch imports torch and other SGLang runtime modules.
-        from sglang.srt.managers.schedule_batch import MultimodalDataItem
-    except ImportError:
-        return False
-    return "pad_values" in MultimodalDataItem.__struct_fields__
+    return "pad_values" in _sglang_multimodal_data_item_fields()
 
 
 def sglang_uses_engine_owned_mm_identity(mm_processor: Any = None) -> bool:
     """Whether the active processor rejects caller-supplied image identities."""
-    if not sglang_has_wide_mm_pad_values():
+    fields = _sglang_multimodal_data_item_fields()
+    if "pad_values" not in fields:
         return False
+    # SGLang 1.0 binds every media item to its full encoder-input identity.
+    # It ignores caller hashes regardless of which processor produced the item.
+    if "identity" in fields:
+        return True
     # Unknown processors on wide-pad builds must not receive identity overrides.
     return mm_processor is None or bool(
         getattr(mm_processor, "uses_wide_image_identity", False)
@@ -704,6 +742,7 @@ __all__ = [
     "get_encoder_preprocessor_modules",
     "get_mm_encoder_class",
     "get_sglang_model_config",
+    "get_tokenizer_worker_class",
     "mm_encode",
     "override_server_args",
     "publish_server_args",

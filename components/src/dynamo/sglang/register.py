@@ -43,6 +43,7 @@ from dynamo.llm import (
 )
 from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
+    get_sglang_max_request_length,
     sglang_uses_mla_backend,
     supports_disagg_prefill_cancel_anytime,
 )
@@ -106,12 +107,21 @@ def publish_sglang_structural_tag_reasoning_policy(
         )
     ):
         return
-    # SGLang rejects an unencodable reasoning terminator. Failure to verify it
-    # here must not advertise immediate grammar activation.
+    # Token-native detectors (such as Ergo) use control IDs whose printable
+    # spellings encode as ordinary text. Ask the detector for the actual gate.
     reasoner = ReasoningParser(
         model_type=parser, stream_reasoning=False, tokenizer=tokenizer
     )
-    if tokenizer.encode(reasoner.detector.think_end_token, add_special_tokens=False):
+    think_end_id_getter = getattr(reasoner.detector, "get_think_end_token_ids", None)
+    if think_end_id_getter is not None:
+        think_end_ids = think_end_id_getter(tokenizer)
+    else:
+        # N-2 SGLang detectors predate this API. Remove this branch once the
+        # minimum supported SGLang version includes the token-ID accessor.
+        think_end_ids = tokenizer.encode(
+            reasoner.detector.think_end_token, add_special_tokens=False
+        )
+    if think_end_ids:
         runtime_config.set_engine_specific(
             TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, json.dumps(True)
         )
@@ -607,9 +617,11 @@ def _get_token_budget(engine: sgl.Engine, server_args: ServerArgs) -> TokenBudge
     tokenizer_manager = engine.tokenizer_manager
 
     return TokenBudget(
-        # Speculative decoding reserves draft-token space inside context_len.
+        # Speculative decoding reserves draft-token space inside the request limit.
         combined_limit=max(
-            0, tokenizer_manager.context_len - tokenizer_manager.num_reserved_tokens
+            0,
+            get_sglang_max_request_length(tokenizer_manager)
+            - tokenizer_manager.num_reserved_tokens,
         ),
         reject_prompt_overflow=not server_args.allow_auto_truncate,
         reject_total_overflow=(

@@ -171,9 +171,6 @@ fn token_end(s: &str) -> Option<usize> {
 /// `.items()` on arguments and require a dict; the OpenAI wire format carries
 /// arguments as a JSON string. This matches TRT-LLM's chat_utils.py behaviour.
 ///
-/// Large integer values in arguments are preserved exactly because `dynamo-llm`
-/// enables the `serde_json/arbitrary_precision` feature.
-///
 /// Returns an error if any tool_call's arguments string contains invalid JSON,
 /// so callers can surface a 400-style error instead of fabricating empty args.
 pub(crate) fn normalize_tool_call_arguments(
@@ -281,7 +278,15 @@ impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
     }
 
     fn raw_tools(&self) -> Option<Value> {
-        self.inner.tools.as_ref().map(Value::from_serialize)
+        // Native formatters need the original catalog without Jinja schema
+        // backfill. allowed_tools narrows inner.tools only for call enforcement.
+        if let Some(tools) = self.declared_template_tools() {
+            return Some(Value::from_serialize(tools));
+        }
+        self.chat_template_tools
+            .as_deref()
+            .or(self.inner.tools.as_deref())
+            .map(Value::from_serialize)
     }
 
     fn tool_choice(&self) -> Option<Value> {
@@ -307,6 +312,10 @@ impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
             return false;
         }
         self.common.add_generation_prompt.unwrap_or(true)
+    }
+
+    fn continue_final_message(&self) -> bool {
+        self.common.continue_final_message == Some(true)
     }
 
     fn extract_text(&self) -> Option<TextInput> {
@@ -766,7 +775,7 @@ mod tests {
         use crate::protocols::openai::{
             chat_completions::allowed_tools::AllowedToolsRequest, tools::get_json_schema_from_tools,
         };
-        use dynamo_renderer::{ChatTemplate, ContextMixins, PromptFormatter};
+        use dynamo_renderer::{ChatTemplate, ContextMixins, OAIChatLikeRequest, PromptFormatter};
         use serde_json::json;
 
         let template: ChatTemplate = serde_json::from_value(json!({
@@ -788,6 +797,14 @@ mod tests {
         }))
         .unwrap();
         let (request, _) = wire.normalize().unwrap();
+        assert_eq!(
+            serde_json::to_value(request.raw_tools().unwrap())
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(formatter.render(&request).unwrap().trim(), "lookup delete");
         let schema = get_json_schema_from_tools(
             request.inner.tool_choice.as_ref(),

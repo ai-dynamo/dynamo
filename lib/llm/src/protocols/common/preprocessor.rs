@@ -439,6 +439,13 @@ pub struct PreprocessedRequest {
     #[serde(skip)]
     pub(crate) staged_kv_cleanup: bool,
 
+    /// Frontend-local token parser owns decoding and stops for this request.
+    /// Never accepted from clients or sent to workers. The backend preserves
+    /// generated IDs until that parser has consumed their CONTROL boundaries.
+    #[builder(default)]
+    #[serde(skip)]
+    pub(crate) token_id_parsing: bool,
+
     /// Prompt tokens shared by prefill and decode request clones.
     ///
     /// Disaggregated serving runs those requests concurrently. Keeping the

@@ -36,6 +36,13 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     cd .. && rm -rf aws-efa-installer* && \
     ldconfig
 
+{% if framework == "sglang" and device == "cuda" and target == "runtime" and context.sglang[device_key].get("preserve_runtime_stack", false) and context.sglang[device_key].runtime_image_tag.startswith("ergo@sha256:") %}
+# EFA installs packages after the runtime's cleanup/license stage. Recheck its
+# actual dependency closure too, preserving EFA and the inference/JIT inputs.
+RUN --mount=type=bind,source=./container/deps/sglang/prune_runtime_packages.sh,target=/tmp/prune_runtime_packages.sh \
+    bash /tmp/prune_runtime_packages.sh
+{% endif %}
+
 ENV EFA_VERSION="${EFA_VERSION}"
 
 {% if target == "runtime" %}

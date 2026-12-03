@@ -54,6 +54,25 @@ def _normalize_sglang_parser_name(parser_name: str | None) -> str | None:
     return _SGLANG_PARSER_NAME_ALIASES.get(parser_name, parser_name)
 
 
+def _normalize_sglang_tool_parser_name(parser_name: str | None) -> str | None:
+    """Resolve renamed tool parsers against the installed SGLang registry.
+
+    SGLang 1.0 calls the Qwen and GLM tool parsers ``qwen`` and ``glm``.
+    Keep an explicitly supported name on older releases. Reasoning parser
+    names are separate: the GLM reasoning parser is still ``glm45``.
+    """
+    name = _normalize_sglang_parser_name(parser_name)
+    registry = FunctionCallParser.ToolCallParserEnum
+    if name in registry:
+        return name
+    for names in (("qwen", "qwen25"), ("glm", "glm45")):
+        if name in names:
+            return next(
+                (candidate for candidate in names if candidate in registry), name
+            )
+    return name
+
+
 @lru_cache(maxsize=64)
 def _callable_accepts_kwarg(func: Any, kwarg: str) -> bool:
     try:
@@ -93,7 +112,7 @@ def tool_call_marker_strings(
     whitespace is dropped (``qwen25`` declares ``<tool_call>\\n``); detectors
     with an empty delimiter on either side return ``None``.
     """
-    name = _normalize_sglang_parser_name(tool_call_parser_name)
+    name = _normalize_sglang_tool_parser_name(tool_call_parser_name)
     if not name:
         return None
     detector_cls = FunctionCallParser.ToolCallParserEnum.get(name)

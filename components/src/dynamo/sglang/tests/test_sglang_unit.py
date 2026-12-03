@@ -54,6 +54,8 @@ from dynamo.sglang.args import (
     _diffusion_generator_kwargs,
     _forward_pass_metrics_source,
     _normalize_multimodal_disaggregation_args,
+    _validate_ergo_worker_parsers,
+    _validate_ergo_worker_tokenizer,
     parse_args,
     should_fetch_model,
     use_modelexpress_remote_instance,
@@ -524,14 +526,23 @@ def _cpu_engine_when_no_accelerator(monkeypatch):
     if torch.cuda.is_available():
         yield
         return
-    from sglang.srt.utils import common as _sgl_common
+
+    # Marker-only collection stubs SGLang without backend device modules.
+    # Defer these runtime imports until the CPU fixture actually executes.
+    try:
+        from sglang.srt.utils.device import get_device as _sglang_get_device
+        from sglang.srt.utils.device import is_cpu as _sglang_is_cpu
+    except ImportError:
+        # SGLang releases before the device-utility split expose these in common.
+        from sglang.srt.utils.common import get_device as _sglang_get_device
+        from sglang.srt.utils.common import is_cpu as _sglang_is_cpu
 
     monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "1")
-    _sgl_common.is_cpu.cache_clear()
-    _sgl_common.get_device.cache_clear()
+    _sglang_is_cpu.cache_clear()
+    _sglang_get_device.cache_clear()
     yield
-    _sgl_common.is_cpu.cache_clear()
-    _sgl_common.get_device.cache_clear()
+    _sglang_is_cpu.cache_clear()
+    _sglang_get_device.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -736,6 +747,154 @@ def _dcp_server_args_stub(**overrides):
     for name, value in overrides.items():
         setattr(stub, name, value)
     return stub
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+@pytest.mark.parametrize(
+    "hf_config",
+    [
+        SimpleNamespace(model_type="ergo", architectures=[]),
+        SimpleNamespace(architectures=["ErgoForCausalLM"]),
+    ],
+    ids=["model-type", "architecture"],
+)
+def test_ergo_requires_initialized_worker_tokenizer(mode, hf_config):
+    server_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=True,
+        served_model_name="neutral-served-name",
+        get_model_config=lambda: SimpleNamespace(hf_config=hf_config),
+    )
+
+    with pytest.raises(ValueError, match="--skip-tokenizer-init.*Ergo"):
+        _validate_ergo_worker_tokenizer(server_args)
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+def test_ergo_accepts_initialized_worker_tokenizer_without_loading_config(mode):
+    config_getter = Mock(side_effect=AssertionError("config should not be loaded"))
+    server_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=False,
+        get_model_config=config_getter,
+    )
+
+    _validate_ergo_worker_tokenizer(server_args)
+
+    config_getter.assert_not_called()
+
+
+def test_ergo_worker_tokenizer_requirement_does_not_use_served_model_name():
+    server_args = _dcp_server_args_stub(
+        skip_tokenizer_init=True,
+        served_model_name="ergo",
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="llama", architectures=["LlamaForCausalLM"]
+            )
+        ),
+    )
+
+    _validate_ergo_worker_tokenizer(server_args)
+
+
+@pytest.mark.parametrize("field", ["reasoning_parser", "tool_call_parser"])
+def test_ergo_rejects_incompatible_native_worker_parsers(monkeypatch, field):
+    server_args = _dcp_server_args_stub(
+        **{field: "qwen3"},
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["ErgoForCausalLM"])
+        ),
+    )
+    monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
+
+    with pytest.raises(ValueError, match="Ergo requires the native ergo"):
+        _validate_ergo_worker_parsers(server_args)
+
+
+@pytest.mark.parametrize("parser", [None, "ergo"])
+def test_ergo_accepts_native_worker_defaults_and_explicit_parsers(monkeypatch, parser):
+    config_getter = Mock(side_effect=AssertionError("config should not be loaded"))
+    server_args = _dcp_server_args_stub(
+        reasoning_parser=parser, tool_call_parser=parser, get_model_config=config_getter
+    )
+    monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
+
+    _validate_ergo_worker_parsers(server_args)
+
+    config_getter.assert_not_called()
+
+
+def test_ergo_worker_parser_validation_uses_resolved_auto_selection(monkeypatch):
+    server_args = _dcp_server_args_stub(
+        reasoning_parser="auto", tool_call_parser="auto"
+    )
+    monkeypatch.setattr(
+        sglang_args,
+        "resolved_server_args",
+        lambda _: SimpleNamespace(reasoning_parser="ergo", tool_call_parser="ergo"),
+    )
+
+    _validate_ergo_worker_parsers(server_args)
+
+
+def test_ergo_worker_parser_validation_preserves_other_model_parsers(monkeypatch):
+    server_args = _dcp_server_args_stub(
+        reasoning_parser="qwen3",
+        tool_call_parser="qwen25",
+        served_model_name="ergo",
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="qwen3", architectures=["Qwen3ForCausalLM"]
+            )
+        ),
+    )
+    monkeypatch.setattr(sglang_args, "resolved_server_args", lambda args: args)
+
+    _validate_ergo_worker_parsers(server_args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+async def test_parse_args_rejects_ergo_skipped_worker_tokenizer(
+    monkeypatch, mock_sglang_cli, tmp_path, mode
+):
+    server_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=True,
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="ergo")
+        ),
+    )
+    monkeypatch.setattr(
+        "dynamo.sglang.args.ServerArgs.from_cli_args", lambda _: server_args
+    )
+    mock_sglang_cli(
+        "--model-path",
+        str(tmp_path),
+        "--disaggregation-mode",
+        mode,
+        "--skip-tokenizer-init",
+    )
+
+    with pytest.raises(ValueError, match="--skip-tokenizer-init.*Ergo"):
+        await parse_args(sys.argv[1:])
+
+
+@pytest.mark.parametrize("mode", ["null", "prefill", "decode"])
+def test_resolved_engine_args_reject_ergo_skipped_worker_tokenizer(mode):
+    server_args = _dcp_server_args_stub(disaggregation_mode=mode)
+    config = sglang_args.Config(server_args, _make_sglang_config())
+    engine_args = _dcp_server_args_stub(
+        disaggregation_mode=mode,
+        skip_tokenizer_init=True,
+        get_model_config=lambda: SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["ErgoForCausalLM"])
+        ),
+    )
+
+    with pytest.raises(ValueError, match="--skip-tokenizer-init.*Ergo"):
+        config.validate_engine_server_args(engine_args)
 
 
 @pytest.mark.asyncio
@@ -1081,7 +1240,9 @@ async def test_parse_args_accepts_sparse_mla_dcp_when_engine_supports_it(
         dsa_decode_backend="trtllm",
     )
     monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", lambda _: server_args)
-    mock_sglang_cli(model=str(tmp_path), attention_backend=backend)
+    # Exercise both resolved engine names without requiring the legacy CLI
+    # spelling, which SGLang 1.0 rejects before our validation runs.
+    mock_sglang_cli(model=str(tmp_path))
 
     config = await parse_args(sys.argv[1:])
 
@@ -1392,17 +1553,22 @@ def test_compat_keeps_async_generate_kwargs_for_variadic_engines():
 
 @pytest.mark.asyncio
 async def test_external_mm_hashes_rebuild_padding_after_hash_override(monkeypatch):
-    # Deferred so marker-only collection does not require SGLang runtime modules.
-    from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
-
     # The repair applies to SGLang builds that still derive pad values from
-    # caller hashes.
+    # caller hashes. Model that legacy API explicitly: current SGLang binds
+    # items to encoder-owned identities and no longer accepts pad_value here.
     monkeypatch.setattr(
         sglang_compat,
         "sglang_uses_engine_owned_mm_identity",
         lambda mm_processor=None: False,
     )
-    item = MultimodalDataItem(modality=Modality.IMAGE, pad_value=91, offsets=[(1, 2)])
+    item = SimpleNamespace(pad_value=91, offsets=[(1, 2)])
+    build_padding = Mock(return_value=[1, 91, 91, 4])
+    legacy_api = ModuleType("sglang.srt.managers.schedule_batch")
+    legacy_api.MultimodalProcessorOutput = SimpleNamespace(
+        build_padded_input_ids=build_padding
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", None)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", legacy_api)
     mm_inputs = SimpleNamespace(mm_items=[item], padded_input_ids=[1, 7, 7, 4])
     tokenized = SimpleNamespace(input_ids=[1, 2, 3, 4], mm_inputs=mm_inputs)
 
@@ -1421,6 +1587,7 @@ async def test_external_mm_hashes_rebuild_padding_after_hash_override(monkeypatc
     patched = engine.tokenizer_manager._tokenize_one_request
     result = await patched(SimpleNamespace(mm_hashes=["abc"]))
 
+    build_padding.assert_called_once_with(tokenized.input_ids, mm_inputs.mm_items)
     assert result.mm_inputs.padded_input_ids == [1, 91, 91, 4]
     assert supports_external_mm_hashes(engine)
     assert engine.tokenizer_manager._tokenize_one_request is patched
@@ -1450,16 +1617,27 @@ def test_external_mm_hashes_are_disabled_for_engine_owned_mm_identity(monkeypatc
     assert not supports_external_mm_hashes(MmHashEngine())
 
 
-@pytest.mark.parametrize("wide_schema", [False, True])
-def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema):
+@pytest.mark.parametrize("schema_module", ["req_types", "schedule_batch"])
+@pytest.mark.parametrize(
+    ("wide_schema", "engine_identity"), [(False, False), (True, False), (True, True)]
+)
+def test_mm_identity_and_pad_format_capabilities(
+    monkeypatch, schema_module, wide_schema, engine_identity
+):
     fields = ("hash", "pad_value", "modality")
     if wide_schema:
         fields += ("pad_values",)
-    mod = ModuleType("sglang.srt.managers.schedule_batch")
+    if engine_identity:
+        fields += ("identity",)
+    module_name = f"sglang.srt.managers.{schema_module}"
+    mod = ModuleType(module_name)
     mod.MultimodalDataItem = type(
         "MultimodalDataItem", (), {"__struct_fields__": fields}
     )
-    monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", mod)
+    if schema_module == "schedule_batch":
+        # Exercise the compatibility import even when modern SGLang is installed.
+        monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", None)
+    monkeypatch.setitem(sys.modules, module_name, mod)
 
     class KimiProcessor:
         uses_wide_image_identity = True
@@ -1480,10 +1658,11 @@ def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema):
     assert supports_external_mm_hashes(MmHashEngine(custom)) is not wide_schema
     assert sglang_uses_engine_owned_mm_identity() is wide_schema
 
-    # Qwen accepts caller hashes, but its event tokens still use the wide format.
+    # New schemas make every model's encoder own its multimodal identity.
+    # Older wide schemas only opt in via the processor capability above.
     qwen = SimpleNamespace()
-    assert not sglang_uses_engine_owned_mm_identity(qwen)
-    assert supports_external_mm_hashes(MmHashEngine(qwen))
+    assert sglang_uses_engine_owned_mm_identity(qwen) is engine_identity
+    assert supports_external_mm_hashes(MmHashEngine(qwen)) is not engine_identity
     assert sglang_has_wide_mm_pad_values() is wide_schema
 
 

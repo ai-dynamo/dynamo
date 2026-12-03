@@ -153,10 +153,13 @@ sglang:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: lmsysorg/sglang
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: v0.5.23-cu130-runtime
+    # Public Ergo release: pin both platform images through one immutable index.
+    runtime_image_tag: ergo@sha256:9ee14efcc12302596731874c7a6624efc350ea80a764a87b7aa8ce1df6b4ac28
+    preserve_runtime_stack: true
     # Baseline is the TRUE base of the third-party lmsysorg/sglang image,
     # nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04 (Docker Hub; CUDA_VERSION=13.0.3,
-    # ubuntu24.04), NOT a self-baseline of lmsysorg/sglang.
+    # ubuntu24.04), NOT a self-baseline of lmsysorg/sglang. Its 15 rootfs diff IDs
+    # are an exact ordered prefix of both pinned public Ergo platform images.
     # lmsysorg/sglang is built FROM this nvidia/cuda cudnn-devel base, so this
     # attributes everything sglang adds over the clean NVIDIA CUDA+cuDNN floor
     # (framework, python stack, system libs) rather than hiding it. Per-arch stem;

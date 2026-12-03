@@ -391,15 +391,21 @@ class TestOutputGate:  # FRONTEND.4
         assert _content(choices) == echoed + "\ufffd"
 
     @pytest.mark.parametrize("batch_size", [1, 5, 1000])
-    def test_content_around_a_genuine_call_is_preserved(self, tokenizer, batch_size):
+    @pytest.mark.parametrize(
+        "before,after",
+        [("Let me check. ", " Done."), ("Before.\n\n", "\n\nAfter.")],
+    )
+    def test_content_around_a_genuine_call_is_preserved(
+        self, tokenizer, batch_size, before, after
+    ):
         ids = (
-            tokenizer.encode("Let me check. ", add_special_tokens=False)
+            tokenizer.encode(before, add_special_tokens=False)
             + tokenizer.encode(INJECTED_CALL, add_special_tokens=False)
-            + tokenizer.encode(" Done.", add_special_tokens=False)
+            + tokenizer.encode(after, add_special_tokens=False)
         )
         choices = _run(tokenizer, ids, batch_size)
         assert len(_tool_calls(choices)) == 1
-        assert _content(choices) == "Let me check.  Done."
+        assert _content(choices) == before + after
 
     def test_echo_then_genuine_call_in_one_response(self, tokenizer):
         echoed = f"The file says:\n{INJECTED_CALL}\nNow calling for real: "

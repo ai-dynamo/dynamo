@@ -3929,6 +3929,7 @@ mod zero_top_logprobs {
                         engine_data: None,
                         routing_data: None,
                         jailed_text: None,
+                        token_parser_output: None,
                     })
                     .expect("backend output conversion failed")
             })

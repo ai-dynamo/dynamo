@@ -68,7 +68,10 @@ async def init_multimodal_encode_worker(
         cache_publisher,
         shutdown_event,
     )
-    server_args = config.use_resolved_server_args(handler.encoder.server_args)
+    # MMEncoder receives this record but newer SGLang keeps its effective
+    # configuration in the published context rather than on the encoder.
+    # Resolve after construction so legacy in-place updates are retained too.
+    server_args = config.use_resolved_server_args(config.server_args)
 
     if handler._embedding_cache is not None:
         register_embedding_cache_metrics(

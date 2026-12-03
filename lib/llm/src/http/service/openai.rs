@@ -60,6 +60,9 @@ use crate::preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
     decode_base64_to_floats,
 };
+#[cfg(test)]
+mod request_json;
+
 use crate::protocols::common::extensions::{
     AGENT_CONTEXT_CONTEXT_KEY, AgentContext, InputTrigger, NvExt as CommonNvExt,
     SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY,
@@ -80,7 +83,7 @@ use crate::protocols::openai::{
     audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
     chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
-        NvCreateChatCompletionStreamResponse,
+        NvCreateChatCompletionStreamResponse, split_stream_choices,
     },
     classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
     completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
@@ -2961,7 +2964,8 @@ where
 fn drop_duplicate_reasoning(body: &[u8]) -> Option<Vec<u8>> {
     // A plain `Value` keeps the last copy of a repeated key, so it would accept a second
     // `model` or `messages` that the typed parse rejects.
-    let UniqueJsonValue(mut value) = serde_json::from_slice(body).ok()?;
+    let _: UniqueJsonValue = serde_json::from_slice(body).ok()?;
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let messages = value.get_mut("messages")?.as_array_mut()?;
     for message in messages.iter_mut() {
         if let Some(object) = message.as_object_mut()
@@ -4541,7 +4545,7 @@ async fn chat_completions(
                     set_stream_semantic_error(&response, &producer_error_signal);
                 // Conversion consumes the typed error. Preserve only its cheap,
                 // borrowed classification before it becomes an SSE error string.
-                let response_error_type = response.error.as_ref().map(stream_error_type);
+                let mut response_error_type = response.error.as_ref().map(stream_error_type);
 
                 // When parallel_tool_calls is false, surface only the first tool call
                 // Keep index 0 and drop any higher indexes
@@ -4606,28 +4610,31 @@ async fn chat_completions(
                     );
                 }
 
-                // Convert to SSE event (this consumes the response).
+                // Convert to SSE events (this consumes the response), one choice per chunk.
                 // EventConverter will detect `event: "error"` and convert to SSE error events.
-                let sse_result = process_chat_response_using_event_converter_and_observe_metrics(
-                    EventConverter::from(response),
-                    &mut response_collector,
-                    &mut http_queue_guard,
-                    reasoning_field,
-                );
+                for part in split_stream_choices(response) {
+                    let sse_result =
+                        process_chat_response_using_event_converter_and_observe_metrics(
+                            EventConverter::from(part),
+                            &mut response_collector,
+                            &mut http_queue_guard,
+                            reasoning_field,
+                        );
 
-                if semantic_error && matches!(&sse_result, Ok(Some(_))) {
-                    producer_error_signal.mark_terminal_event_emitted();
-                }
+                    if semantic_error && matches!(&sse_result, Ok(Some(_))) {
+                        producer_error_signal.mark_terminal_event_emitted();
+                    }
 
-                // Side-channel events come first, then the regular data event.
-                match sse_result {
-                    Ok(Some(ev)) => events.push(Ok(ev)),
-                    Ok(None) => {}
-                    Err(e) => {
-                        if let Some(error_type) = response_error_type {
-                            producer_error_signal.set(error_type);
+                    // Side-channel events come first, then the regular data events.
+                    match sse_result {
+                        Ok(Some(ev)) => events.push(Ok(ev)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            if let Some(error_type) = response_error_type.take() {
+                                producer_error_signal.set(error_type);
+                            }
+                            events.push(Err(e));
                         }
-                        events.push(Err(e));
                     }
                 }
 
@@ -10409,6 +10416,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Vec::new(),
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -11067,6 +11075,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Vec::new(),
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -11161,6 +11170,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Vec::new(),
             }),
             id: Some("msg-1".to_string()),
             event: None,
@@ -11576,6 +11586,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         };
         Annotated {
             id: Some("test-id".to_string()),
@@ -12727,6 +12738,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         }
     }
 

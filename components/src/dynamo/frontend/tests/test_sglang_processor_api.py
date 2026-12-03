@@ -13,6 +13,7 @@ import pickle
 import pytest
 
 from dynamo.frontend.sglang_processor import get_tokenizer
+from dynamo.frontend.sglang_tool_call_markers import _normalize_sglang_tool_parser_name
 
 # Needs sglang packages (gpu_1 container), but does not allocate GPU VRAM.
 pytestmark = [
@@ -94,7 +95,7 @@ def test_function_call_parser_init():
 
 
 def test_function_call_parser_enum_keys():
-    """Verify commonly-used parser names are accepted."""
+    """Verify Dynamo's configured names resolve to accepted SGLang parsers."""
     from sglang.srt.entrypoints.openai.protocol import Function, Tool
     from sglang.srt.function_call.function_call_parser import FunctionCallParser
 
@@ -108,9 +109,11 @@ def test_function_call_parser_enum_keys():
             ),
         )
     ]
-    # These parser names must remain available
+    # Dynamo preserves names from older SGLang releases after upstream renames.
     for name in ("hermes", "llama3", "qwen25"):
-        parser = FunctionCallParser(tools=tools, tool_call_parser=name)
+        parser = FunctionCallParser(
+            tools=tools, tool_call_parser=_normalize_sglang_tool_parser_name(name)
+        )
         assert parser is not None
 
 

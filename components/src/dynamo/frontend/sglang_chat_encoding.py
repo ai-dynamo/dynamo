@@ -1,0 +1,539 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Native SGLang chat conversion and token-ID output for Ergo.
+
+Other model families retain Dynamo's existing renderer and parser paths.
+SGLang's serving modules are loaded when the bridge is selected: they are
+optional on older supported SGLang builds and publish process-wide config.
+Configuration is explicit and picklable so the pool and inline paths agree.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import json
+import logging
+import os
+import time
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import msgspec
+
+from .thinking import apply_default_thinking_mode_to_template_kwargs
+
+logger = logging.getLogger(__name__)
+
+# The worker-side key for a native SGLang request (dynamo.sglang.engine_generate).
+NATIVE_PAYLOAD_KEY = "sglang_tito"
+
+# GenerateReqInput fields the worker owns: it replaces the prompt with the routed
+# token ids, the request id with its own, and sets streaming and PD bootstrap.
+_WORKER_OWNED_FIELDS = frozenset(
+    {
+        "input_ids",
+        "text",
+        "rid",
+        "stream",
+        "bootstrap_host",
+        "bootstrap_port",
+        "bootstrap_room",
+        "routed_dp_rank",
+        "disagg_prefill_dp_rank",
+        "received_time",
+    }
+)
+
+
+class ChatEncodingBridgeError(ValueError):
+    """A request the bridge rejects, with a message for the client."""
+
+
+@dataclass(frozen=True)
+class ChatEncodingBridgeConfig:
+    """Everything a process needs to build the bridge; picklable for the pool."""
+
+    spec: str
+    model_path: str
+    served_model_name: str
+    tool_call_parser: str | None
+    reasoning_parser: str | None
+    trust_remote_code: bool
+    context_length: int | None = None
+    default_thinking_mode: str | None = None
+
+
+def _config_namespace(model_path: str) -> SimpleNamespace | None:
+    """The fields spec resolution reads from config.json, without loading the model."""
+    try:
+        with open(os.path.join(model_path, "config.json"), encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.debug("No config.json for chat-encoding resolution: %s", exc)
+        return None
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict) and not config.get("architectures"):
+        config = {**text_config, **config}
+    return SimpleNamespace(
+        architectures=config.get("architectures") or [],
+        model_type=config.get("model_type") or "",
+    )
+
+
+def resolve_bridge_config(
+    model_path: str,
+    tokenizer: Any,
+    *,
+    served_model_name: str,
+    tool_call_parser: str | None,
+    reasoning_parser: str | None,
+    trust_remote_code: bool,
+    chat_template_override: str | None,
+    context_length: int | None = None,
+    default_thinking_mode: str | None = None,
+) -> ChatEncodingBridgeConfig | None:
+    """Select the token-native Ergo adapter without rerouting other models."""
+    if chat_template_override is not None:
+        # A Jinja override asks for the template path explicitly.
+        return None
+    try:
+        chat_encoding = importlib.import_module(
+            "sglang.srt.entrypoints.openai.chat_encoding"
+        )
+        chat_encoding_adapters = importlib.import_module(
+            "sglang.srt.entrypoints.openai.chat_encoding_adapters"
+        )
+    except ModuleNotFoundError as exc:
+        # The older supported SGLang releases have no adapter API. Do not hide
+        # missing dependencies inside an installed adapter implementation.
+        if exc.name in {
+            "sglang.srt.entrypoints.openai.chat_encoding",
+            "sglang.srt.entrypoints.openai.chat_encoding_adapters",
+        }:
+            return None
+        raise
+    hf_config = _config_namespace(model_path)
+    if hf_config is None:
+        return None
+    spec = chat_encoding.resolve_chat_encoding_spec(
+        hf_config=hf_config, tokenizer=tokenizer, tool_call_parser=tool_call_parser
+    )
+    if spec != "ergo" or not chat_encoding_adapters.has_chat_encoding_adapter(spec):
+        return None
+    native_reasoning, native_tools = chat_encoding_adapters.ADAPTER_OUTPUT_PARSERS.get(
+        spec, (None, None)
+    )
+    return ChatEncodingBridgeConfig(
+        spec=spec,
+        model_path=model_path,
+        served_model_name=served_model_name,
+        tool_call_parser=tool_call_parser or native_tools,
+        reasoning_parser=reasoning_parser or native_reasoning,
+        trust_remote_code=trust_remote_code,
+        context_length=context_length,
+        default_thinking_mode=default_thinking_mode,
+    )
+
+
+class _FrontendTokenizerManager:
+    """The parts of SGLang's TokenizerManager its OpenAI chat layer reads.
+
+    The frontend runs no engine: it converts requests and never generates.
+    """
+
+    def __init__(self, server_args: Any, model_config: Any, tokenizer: Any):
+        self.server_args = server_args
+        self.model_config = model_config
+        self.tokenizer = tokenizer
+        self.processor = None
+        self.model_path = model_config.model_path
+        self.served_model_name = server_args.served_model_name
+        self.request_logger = SimpleNamespace(log_requests=False, log_requests_level=0)
+
+    def config_value(self, name: str) -> Any:
+        if name in ("model_path", "served_model_name"):
+            return getattr(self, name)
+        context = importlib.import_module("sglang.srt.runtime_context")
+        return context.get_context().config_leaf(name)
+
+    def generate_request(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the Dynamo frontend converts SGLang requests only")
+
+
+def _server_argv(config: ChatEncodingBridgeConfig) -> list[str]:
+    argv = [
+        "--model-path",
+        "dummy",
+        "--tokenizer-path",
+        config.model_path,
+        "--served-model-name",
+        config.served_model_name,
+    ]
+    if config.tool_call_parser:
+        argv += ["--tool-call-parser", config.tool_call_parser]
+    if config.reasoning_parser:
+        argv += ["--reasoning-parser", config.reasoning_parser]
+    if config.trust_remote_code:
+        argv.append("--trust-remote-code")
+    # Request conversion runs on the frontend CPU, never on a GPU worker.
+    # SGLang's supported dummy profile resolves serving config without engine
+    # hardware checks (the real MXFP4 checkpoint requires a Blackwell GPU).
+    # ModelConfig and the tokenizer are loaded separately from the real path.
+    argv += ["--device", "cpu", "--incremental-streaming-output"]
+    if config.spec == "ergo":
+        # These are the serving defaults in SGLang's Ergo model override; the
+        # request-only profile deliberately does not run its kernel checks.
+        argv += [
+            "--enable-strict-thinking",
+            "--grammar-backend",
+            "xgrammar",
+            "--default-chat-template-kwargs",
+            '{"thinking":true}',
+        ]
+    if config.context_length is not None:
+        argv += ["--context-length", str(config.context_length)]
+    return argv
+
+
+def _json_default(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json", exclude_none=True)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    return msgspec.to_builtins(value)
+
+
+def native_payload_of(adapted: Any) -> dict[str, Any]:
+    """The GenerateReqInput as a JSON body, without defaults or worker-owned fields."""
+    payload: dict[str, Any] = {}
+    for field in dataclasses.fields(adapted):
+        if field.name in _WORKER_OWNED_FIELDS:
+            continue
+        value = getattr(adapted, field.name)
+        if value is None:
+            continue
+        if field.default is not dataclasses.MISSING and value == field.default:
+            continue
+        if field.default_factory is not dataclasses.MISSING:  # type: ignore[misc]
+            if value == field.default_factory():  # type: ignore[misc]
+                continue
+        payload[field.name] = value
+    # The worker reconstructs the request from JSON, so it must round-trip.
+    return json.loads(json.dumps(payload, default=_json_default))
+
+
+@dataclass
+class BridgePreprocessResult:
+    """Picklable output of :meth:`SglangChatEncodingBridge.preprocess`."""
+
+    prompt_token_ids: list[int]
+    native_payload: dict[str, Any]
+    require_reasoning: bool
+    max_new_tokens: int | None
+    # SGLang's request after conversion (server defaults merged), for parsing:
+    # the ChatCompletionRequest itself, or its JSON dump when ``portable``.
+    chat_request: Any
+
+
+class SglangChatEncodingBridge:
+    """SGLang's OpenAI chat layer, run in the frontend for one served model.
+
+    Builds the SGLang config the workers use for chat handling and publishes it
+    process-wide, as SGLang's tokenizer processes do; one bridged model per
+    frontend process.
+    """
+
+    def __init__(self, config: ChatEncodingBridgeConfig, tokenizer: Any = None):
+        # Deferred optional backend initialization: importing serving modules
+        # publishes SGLang configuration and must not affect non-adapter models.
+        ModelConfig = importlib.import_module(
+            "sglang.srt.configs.model_config"
+        ).ModelConfig
+        OpenAIServingChat = importlib.import_module(
+            "sglang.srt.entrypoints.openai.serving_chat"
+        ).OpenAIServingChat
+        prepare_server_args = importlib.import_module(
+            "sglang.srt.server_args"
+        ).prepare_server_args
+        TemplateManager = importlib.import_module(
+            "sglang.srt.parser.template_manager"
+        ).TemplateManager
+
+        self.config = config
+        server_args = prepare_server_args(_server_argv(config))
+        runtime_context = importlib.import_module("sglang.srt.runtime_context")
+        runtime_context.publish(server_args, role="tokenizer")
+        model_config = ModelConfig.from_server_args(
+            server_args, model_path=config.model_path
+        )
+        if tokenizer is None:
+            tokenizer = _sglang_get_tokenizer(server_args)
+        self.tokenizer = tokenizer
+        self._tokenizer_manager = _FrontendTokenizerManager(
+            server_args, model_config, tokenizer
+        )
+        template_manager = TemplateManager()
+        template_manager.initialize_templates(
+            tokenizer_manager=self._tokenizer_manager,
+            model_path=config.model_path,
+            chat_template=server_args.chat_template,
+            completion_template=None,
+        )
+        self.chat = OpenAIServingChat(self._tokenizer_manager, template_manager)
+        if self.chat.chat_encoding_spec != config.spec:
+            raise RuntimeError(
+                f"SGLang resolved chat encoding {self.chat.chat_encoding_spec!r} "
+                f"with the served config, not {config.spec!r}"
+            )
+        adapter = self.chat.encoding_adapter
+        if adapter is None or adapter.output is None:
+            raise RuntimeError(
+                f"SGLang built no output adapter for chat encoding {config.spec!r}"
+            )
+        self.output = adapter.output
+        logger.info(
+            "Serving chat through SGLang's %r chat-encoding adapter "
+            "(tool parser %s, reasoning parser %s)",
+            config.spec,
+            self.chat.tool_call_parser,
+            self.chat.reasoning_parser,
+        )
+
+    def preprocess(
+        self, request: dict[str, Any], *, portable: bool = False
+    ) -> BridgePreprocessResult:
+        """Convert one OpenAI chat request as SGLang's HTTP server would.
+
+        ``portable`` returns the converted request as JSON, for a result that
+        crosses a process boundary.
+        """
+        ChatCompletionRequest = importlib.import_module(
+            "sglang.srt.entrypoints.openai.protocol"
+        ).ChatCompletionRequest
+
+        request = sglang_chat_fields(request)
+        template_kwargs = request.get("chat_template_kwargs") or {}
+        effective_kwargs = apply_default_thinking_mode_to_template_kwargs(
+            template_kwargs,
+            self.config.default_thinking_mode,
+            request_has_root_thinking=request.get("thinking") is not None,
+        )
+        if effective_kwargs is not template_kwargs:
+            request = {**request, "chat_template_kwargs": effective_kwargs}
+        if request.get("logprobs") or request.get("top_logprobs"):
+            raise ChatEncodingBridgeError(
+                "logprobs are not supported for chat-encoding-adapter models"
+            )
+        try:
+            chat_request = ChatCompletionRequest.model_validate(request)
+        except ValueError as exc:
+            raise ChatEncodingBridgeError(str(exc)) from exc
+        error = self.chat._validate_request(chat_request)
+        if error:
+            raise ChatEncodingBridgeError(error)
+        try:
+            adapted, chat_request = self.chat._convert_to_internal_request(chat_request)
+        except ValueError as exc:
+            raise ChatEncodingBridgeError(str(exc)) from exc
+        prompt_ids = adapted.input_ids
+        catalog = request.get("chat_template_tools")
+        if catalog is not None:
+            # Dynamo separates prompt-visible catalog from callable tools.
+            # Native SGLang has no allowed_tools catalog extension, so retain
+            # its subset sampling/grammar while rendering its full catalog.
+            catalog_fields = {**request, "tools": catalog}
+            try:
+                catalog_request = ChatCompletionRequest.model_validate(catalog_fields)
+                catalog_error = self.chat._validate_request(catalog_request)
+                if catalog_error:
+                    raise ChatEncodingBridgeError(catalog_error)
+                catalog_adapted, _ = self.chat._convert_to_internal_request(
+                    catalog_request
+                )
+            except ValueError as exc:
+                raise ChatEncodingBridgeError(str(exc)) from exc
+            prompt_ids = catalog_adapted.input_ids
+        if prompt_ids is None:
+            # Only token-first encoders are bridged; a text prompt would be
+            # tokenized differently here than by the worker's TokenizerManager.
+            raise RuntimeError(
+                f"SGLang chat encoding {self.config.spec!r} returned a text prompt"
+            )
+        sampling_params = adapted.sampling_params or {}
+        return BridgePreprocessResult(
+            prompt_token_ids=list(prompt_ids),
+            native_payload=native_payload_of(adapted),
+            require_reasoning=bool(adapted.require_reasoning),
+            max_new_tokens=sampling_params.get("max_new_tokens"),
+            chat_request=(
+                chat_request.model_dump(mode="json") if portable else chat_request
+            ),
+        )
+
+    def new_postprocessor(self, chat_request: Any) -> "AdapterStreamingPostProcessor":
+        ChatCompletionRequest = importlib.import_module(
+            "sglang.srt.entrypoints.openai.protocol"
+        ).ChatCompletionRequest
+
+        if isinstance(chat_request, dict):
+            chat_request = ChatCompletionRequest.model_validate(chat_request)
+        return AdapterStreamingPostProcessor(self.output, chat_request)
+
+
+def sglang_chat_fields(request: dict[str, Any]) -> dict[str, Any]:
+    """The request with its template arguments where SGLang reads them.
+
+    Dynamo's HTTP layer deserializes ``chat_template_kwargs`` as
+    ``chat_template_args`` and resolves the request's reasoning controls
+    (``thinking``, ``reasoning_effort``) into it, so the Python processor
+    receives them there. SGLang's request model only reads
+    ``chat_template_kwargs``; without this the thinking switch is dropped.
+    """
+    args = request.get("chat_template_args")
+    if args is None:
+        return request
+    request = dict(request)
+    request.pop("chat_template_args")
+    merged = dict(args)
+    merged.update(request.get("chat_template_kwargs") or {})
+    request["chat_template_kwargs"] = merged
+    return request
+
+
+def _sglang_get_tokenizer(server_args: Any) -> Any:
+    get_tokenizer = importlib.import_module("sglang.srt.hf_transformers").get_tokenizer
+    return get_tokenizer(
+        server_args.tokenizer_path,
+        tokenizer_mode=server_args.tokenizer_mode,
+        trust_remote_code=server_args.trust_remote_code,
+    )
+
+
+_FINISH_TYPES = {"stop": "stop", "length": "length", "tool_calls": "stop"}
+
+
+class AdapterStreamingPostProcessor:
+    """Streams one choice through an SGLang adapter's token-level output parser.
+
+    Implements the interface ``SglangProcessor`` reads from
+    ``SglangStreamingPostProcessor``. Stop conditions stay with SGLang's engine
+    and native adapter; decoded text is not reparsed or trimmed here because
+    that would lose CONTROL-token semantics. This retains native limitations
+    when a stop string ends inside a token whose full ID is returned.
+    """
+
+    def __init__(self, output_adapter: Any, chat_request: Any):
+        self._output = output_adapter
+        self._request = chat_request
+        # Bridge configuration explicitly enables incremental output. Dynamo
+        # workers already return disjoint token-ID chunks.
+        self._incremental = True
+        self._output_ids: list[int] = []
+        self._parser_dict: dict[int, Any] = {}
+        self._has_tool_calls: dict[int, bool] = {}
+        self._created = int(time.time())
+        self._has_emitted_role = False
+        self._finished = False
+        self._response_id = f"chatcmpl-{uuid4().hex}"
+
+    @property
+    def locally_finished(self) -> bool:
+        return False
+
+    @property
+    def local_stop_reason(self) -> str | None:
+        return None
+
+    def post_stop_token_count(self) -> int:
+        return 0
+
+    @property
+    def has_pending_stop_text(self) -> bool:
+        return False
+
+    def process_output(self, engine_response: dict[str, Any]) -> dict[str, Any] | None:
+        if self._finished:
+            return None
+        raw_ids = engine_response.get("token_ids")
+        token_ids = raw_ids if isinstance(raw_ids, list) else list(raw_ids or [])
+        finish_reason = engine_response.get("finish_reason")
+        self._output_ids.extend(token_ids)
+        finish_type = None
+        if finish_reason is not None:
+            finish_type = _FINISH_TYPES.get(finish_reason, "abort")
+        content = {
+            "output_ids": token_ids if self._incremental else self._output_ids,
+            "meta_info": {
+                "id": self._response_id,
+                "completion_tokens": len(self._output_ids),
+            },
+        }
+        chunks = self._output.stream_chat_chunks(
+            content=content,
+            index=0,
+            request=self._request,
+            created=self._created,
+            parser_dict=self._parser_dict,
+            has_tool_calls=self._has_tool_calls,
+            choice_logprobs=None,
+            finish_reason_type=finish_type,
+            usage=None,
+        )
+        delta = _merge_sse_deltas(chunks)
+        if finish_reason is not None:
+            self._finished = True
+            if finish_reason in ("stop", "eos") and self._has_tool_calls.get(0):
+                finish_reason = "tool_calls"
+        elif not delta:
+            return None
+        if not self._has_emitted_role:
+            delta = {"role": "assistant", **delta}
+            self._has_emitted_role = True
+        return {
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+            "logprobs": None,
+        }
+
+
+def _merge_sse_deltas(chunks: list[str]) -> dict[str, Any]:
+    """One OpenAI delta from the SSE frames an adapter built for one step."""
+    delta: dict[str, Any] = {}
+    tool_calls: list[dict[str, Any]] = []
+    for chunk in chunks:
+        body = chunk.strip()
+        if body.startswith("data:"):
+            body = body[len("data:") :].strip()
+        if not body or body == "[DONE]":
+            continue
+        frame = json.loads(body)
+        if frame.get("error"):
+            raise ChatEncodingBridgeError(str(frame["error"]))
+        for choice in frame.get("choices") or []:
+            part = choice.get("delta") or {}
+            for key in ("content", "reasoning_content"):
+                text = part.get(key)
+                if text:
+                    delta.setdefault(key, []).append(text)
+            for call in part.get("tool_calls") or []:
+                function = call.get("function") or {}
+                tool_calls.append(
+                    {
+                        "index": call.get("index", len(tool_calls)),
+                        "id": call.get("id"),
+                        "type": call.get("type") or "function",
+                        "function": {
+                            "name": function.get("name"),
+                            "arguments": function.get("arguments") or "",
+                        },
+                    }
+                )
+    delta = {key: "".join(parts) for key, parts in delta.items()}
+    if tool_calls:
+        delta["tool_calls"] = tool_calls
+    return delta

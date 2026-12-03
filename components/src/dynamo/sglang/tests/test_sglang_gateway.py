@@ -268,13 +268,22 @@ def test_build_gateway_engine_prefers_attach_api(monkeypatch):
     monkeypatch.setattr(
         gateway.sgl.Engine, "attach_tokenizer_worker", attach, raising=False
     )
+
+    def unexpected_legacy_factory(_args):
+        raise AssertionError("Modern attach must not load a legacy worker factory")
+
+    monkeypatch.setattr(
+        gateway, "get_tokenizer_worker_class", unexpected_legacy_factory
+    )
     engine = gateway.build_gateway_engine()
     assert seen["pid"] == 4321
     assert engine.port_args.metrics_ipc_name == "ipc:///p"
 
 
-def test_build_gateway_engine_falls_back_to_facade(monkeypatch):
+@pytest.mark.parametrize("moved_factory", [False, True])
+def test_build_gateway_engine_falls_back_to_facade(monkeypatch, moved_factory):
     import sglang.srt.managers.multi_tokenizer_mixin as mixin
+    import sglang.srt.managers.tokenizer_manager as manager
     import sglang.srt.runtime_context as runtime_context
 
     _child_env(monkeypatch)
@@ -298,7 +307,18 @@ def test_build_gateway_engine_falls_back_to_facade(monkeypatch):
     monkeypatch.setattr(
         mixin, "read_from_shared_memory", lambda name: (port_args, server_args, info)
     )
-    monkeypatch.setattr(mixin, "get_tokenizer_worker_class", lambda sa: FakeWorker)
+
+    def old_factory(_args):
+        assert not moved_factory, "New factory location must take precedence"
+        return FakeWorker
+
+    monkeypatch.setattr(mixin, "get_tokenizer_worker_class", old_factory, raising=False)
+    monkeypatch.setattr(
+        manager,
+        "get_tokenizer_worker_class",
+        (lambda _args: FakeWorker) if moved_factory else None,
+        raising=False,
+    )
     monkeypatch.setattr(
         runtime_context, "publish", lambda sa, role: created.setdefault("role", role)
     )

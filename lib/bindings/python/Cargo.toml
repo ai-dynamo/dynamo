@@ -70,7 +70,8 @@ aisim-core = { version = "=0.15.0-dev.202611230000000114", optional = true, feat
 dynamo-runtime = { path = "../../runtime" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
-dynamo-parsers = { version = "=11.0.11" }
+# This separate workspace must use the same parser revision as the root.
+dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "4142d17f9396812683adbf6b3242c7f69ca9da2c", version = "=11.0.15" }
 dynamo-backend-common = { path = "../../backend-common" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
 # default-features = false: sidecar defaults (mm-routing, jemalloc) must not reach the wheel.

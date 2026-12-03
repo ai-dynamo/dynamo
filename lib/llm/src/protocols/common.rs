@@ -498,6 +498,7 @@ pub struct GuidedDecodingOptions {
     pub whitespace_pattern: Option<String>,
 
     /// If specified, xgrammar structural tag constraint for guided decoding.
+    /// Backend workers accept an opaque JSON string as well as an object.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structural_tag: Option<serde_json::Value>,
 }
@@ -870,6 +871,303 @@ impl From<CompletionContext> for PromptType {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn generic_json_request_plane_integers_are_native() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct NativePrefill {
+            disaggregated_params: NativeParams,
+        }
+        #[derive(Deserialize)]
+        struct NativeParams {
+            disagg_request_id: u64,
+            kv_transfer_params: NativeTransfer,
+            literal: std::collections::HashMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        struct NativeTransfer {
+            generation: u64,
+        }
+
+        let payload = preprocessor::PrefillResult {
+            disaggregated_params: serde_json::json!({
+                "disagg_request_id": 1715914865444864_u64,
+                "kv_transfer_params": {"generation": 3},
+                "literal": {"$serde_json::private::Number": "3"}
+            }),
+            prompt_tokens_details: None,
+        };
+        let codec = RequestPlanePayloadCodec::Msgpack;
+        let mut bytes = Vec::new();
+        codec.encode_into(&payload, &mut bytes).unwrap();
+        // A Value receiver repairs Serde's private marker and hides the broken
+        // wire shape. Native workers require actual MessagePack integers.
+        let decoded: NativePrefill = codec.decode(&bytes).unwrap();
+        assert_eq!(
+            decoded.disaggregated_params.disagg_request_id,
+            1715914865444864
+        );
+        assert_eq!(
+            decoded.disaggregated_params.kv_transfer_params.generation,
+            3
+        );
+        assert_eq!(
+            decoded.disaggregated_params.literal["$serde_json::private::Number"],
+            "3"
+        );
+    }
+
+    #[test]
+    fn generic_json_request_plane_decimals_are_native() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct NativePrefill {
+            disaggregated_params: NativeParams,
+        }
+        #[derive(Deserialize)]
+        struct NativeParams {
+            rate: f64,
+            weights: Vec<f64>,
+        }
+
+        let payload = preprocessor::PrefillResult {
+            disaggregated_params: serde_json::from_str(r#"{"rate":0.5,"weights":[0.1,1.25]}"#)
+                .unwrap(),
+            prompt_tokens_details: None,
+        };
+        let codec = RequestPlanePayloadCodec::Msgpack;
+        let decoded: NativePrefill = codec.decode(&codec.encode(&payload).unwrap()).unwrap();
+        assert_eq!(decoded.disaggregated_params.rate, 0.5);
+        assert_eq!(decoded.disaggregated_params.weights, [0.1, 1.25]);
+    }
+
+    #[test]
+    fn generic_json_internally_tagged_float_is_native() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type")]
+        enum WekaEntry {
+            #[serde(rename = "n")]
+            Normal(WekaRequest),
+        }
+        #[derive(Deserialize)]
+        struct WekaRequest {
+            t: f64,
+            #[serde(rename = "in")]
+            input_length: usize,
+        }
+
+        let plain: WekaRequest = serde_json::from_str(r#"{"t":0.5,"in":4}"#).unwrap();
+        assert_eq!(plain.t, 0.5);
+        assert_eq!(plain.input_length, 4);
+        let tagged: WekaEntry = serde_json::from_str(r#"{"type":"n","t":0.5,"in":4}"#).unwrap();
+        let WekaEntry::Normal(request) = tagged;
+        assert_eq!(request.t, 0.5);
+        assert_eq!(request.input_length, 4);
+    }
+
+    #[test]
+    fn guided_json_wire_preserves_native_numbers_for_legacy_workers() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        // Typed numeric receivers expose the private-map bug; a Rust Value
+        // receiver would recognize Serde's marker and hide the wire corruption.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct BackendSchema {
+            minimum: i64,
+            maximum: u64,
+            multiple_of: f64,
+            items: BackendItems,
+            literal: std::collections::HashMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct BackendItems {
+            min_items: u64,
+            #[serde(rename = "enum")]
+            values: Vec<u64>,
+        }
+        #[derive(Deserialize)]
+        struct BackendConstraint {
+            json: BackendSchema,
+        }
+
+        let schema = serde_json::json!({
+            "minimum": -7,
+            "maximum": 9007199254740993_u64,
+            "multipleOf": 0.1,
+            "items": {"minItems": 1, "enum": [1, 2]},
+            "literal": {"$serde_json::private::Number": "10"}
+        });
+        let opts = GuidedDecodingOptions {
+            json: Some(schema.clone()),
+            ..Default::default()
+        };
+        let codec = RequestPlanePayloadCodec::Msgpack;
+        let bytes = codec.encode(&opts).unwrap();
+        let decoded: BackendConstraint = codec.decode(&bytes).unwrap();
+        assert_eq!(decoded.json.minimum, -7);
+        assert_eq!(decoded.json.maximum, 9007199254740993);
+        assert_eq!(decoded.json.multiple_of, 0.1);
+        assert_eq!(decoded.json.items.min_items, 1);
+        assert_eq!(decoded.json.items.values, vec![1, 2]);
+        assert_eq!(decoded.json.literal["$serde_json::private::Number"], "10");
+        let mut into = Vec::new();
+        codec.encode_into(&opts, &mut into).unwrap();
+        assert_eq!(bytes, into);
+
+        // JSON keeps the same object representation, including ordinary
+        // marker-shaped maps.
+        assert_eq!(
+            RequestPlanePayloadCodec::Json.encode(&opts).unwrap(),
+            format!(r#"{{"json":{}}}"#, serde_json::to_string(&schema).unwrap()).as_bytes()
+        );
+        assert_eq!(opts.json.as_ref(), Some(&schema));
+    }
+
+    #[test]
+    fn guided_json_wire_keeps_existing_strings_and_omits_absence() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct BackendConstraint {
+            #[serde(default)]
+            json: Option<String>,
+        }
+
+        let text = r#"{"type":"integer","minimum":1}"#;
+        for value in [None, Some(serde_json::Value::String(text.to_owned()))] {
+            let opts = GuidedDecodingOptions {
+                json: value.clone(),
+                ..Default::default()
+            };
+            for codec in [
+                RequestPlanePayloadCodec::Json,
+                RequestPlanePayloadCodec::Msgpack,
+            ] {
+                let decoded: BackendConstraint =
+                    codec.decode(&codec.encode(&opts).unwrap()).unwrap();
+                assert_eq!(decoded.json.as_deref(), value.as_ref().map(|_| text));
+            }
+        }
+    }
+
+    #[test]
+    fn guided_json_wire_accepts_equivalent_float_spellings() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct BackendConstraint {
+            json: Vec<f64>,
+        }
+
+        let opts = GuidedDecodingOptions {
+            json: Some(serde_json::from_str("[1.00,1e0,0.10,-0.0,1e20,1e-20]").unwrap()),
+            ..Default::default()
+        };
+        let codec = RequestPlanePayloadCodec::Msgpack;
+        let decoded: BackendConstraint = codec.decode(&codec.encode(&opts).unwrap()).unwrap();
+        assert_eq!(decoded.json, vec![1.0, 1.0, 0.1, -0.0, 1e20, 1e-20]);
+    }
+
+    #[test]
+    fn structural_tag_wire_preserves_native_numbers_and_literal_objects() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct BackendConstraint {
+            structural_tag: NativeTag,
+        }
+        #[derive(Deserialize)]
+        struct NativeTag {
+            format: NativeFormat,
+            schema: NativeSchema,
+        }
+        #[derive(Deserialize)]
+        struct NativeFormat {
+            trigger_tokens: Vec<u32>,
+        }
+        #[derive(Deserialize)]
+        struct NativeSchema {
+            minimum: i64,
+            maximum: u64,
+            literal: NativeLiteral,
+        }
+        #[derive(Deserialize)]
+        struct NativeLiteral {
+            r#const: std::collections::HashMap<String, String>,
+        }
+
+        let tag = serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "token_triggered_tags",
+                "trigger_tokens": [10],
+                "tags": [{"begin": {"type": "token", "token": 10},
+                    "end": {"type": "token", "token": 11}}],
+                "exclude_tokens": [7, 8, 9],
+                "at_least_one": true,
+                "max_whitespace_cnt": 4
+            },
+            "schema": {"minimum": -7, "maximum": 9007199254740993_u64,
+                "literal": {"const": {"$serde_json::private::Number": "10"}}}
+        });
+        let opts = GuidedDecodingOptions {
+            structural_tag: Some(tag.clone()),
+            ..Default::default()
+        };
+        for codec in [
+            RequestPlanePayloadCodec::Json,
+            RequestPlanePayloadCodec::Msgpack,
+        ] {
+            let bytes = codec.encode(&opts).unwrap();
+            let decoded: BackendConstraint = codec.decode(&bytes).unwrap();
+            assert_eq!(decoded.structural_tag.format.trigger_tokens, [10]);
+            assert_eq!(decoded.structural_tag.schema.minimum, -7);
+            assert_eq!(decoded.structural_tag.schema.maximum, 9007199254740993);
+            assert_eq!(
+                decoded.structural_tag.schema.literal.r#const["$serde_json::private::Number"],
+                "10"
+            );
+            let mut into = Vec::new();
+            codec.encode_into(&opts, &mut into).unwrap();
+            assert_eq!(bytes, into);
+        }
+        assert_eq!(opts.structural_tag.as_ref(), Some(&tag));
+    }
+
+    #[test]
+    fn structural_tag_wire_keeps_existing_strings_and_omits_absence() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct BackendConstraint {
+            #[serde(default)]
+            structural_tag: Option<String>,
+        }
+
+        let text = r#"{"type":"structural_tag","format":{"trigger_tokens":[10]}}"#;
+        for value in [None, Some(serde_json::Value::String(text.to_owned()))] {
+            let opts = GuidedDecodingOptions {
+                structural_tag: value.clone(),
+                ..Default::default()
+            };
+            for codec in [
+                RequestPlanePayloadCodec::Json,
+                RequestPlanePayloadCodec::Msgpack,
+            ] {
+                let decoded: BackendConstraint =
+                    codec.decode(&codec.encode(&opts).unwrap()).unwrap();
+                assert_eq!(
+                    decoded.structural_tag.as_deref(),
+                    value.as_ref().map(|_| text)
+                );
+            }
+        }
+    }
 
     fn all_finish_reasons() -> Vec<FinishReason> {
         vec![
