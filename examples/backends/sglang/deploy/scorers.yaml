@@ -5,5 +5,9 @@ scorers:
   - score_http: 10.0.0.7:8001
     feature_endpoint: tcp://10.0.0.7:5557
     default: true
-  - score_http: 10.0.0.8:8001
-    feature_endpoint: tcp://10.0.0.8:5557
+  - score_http: 10.0.0.7:8002
+    feature_endpoint: tcp://10.0.0.7:5558
+  - score_http: 10.0.0.7:8003
+    feature_endpoint: tcp://10.0.0.7:5559
+  - score_http: 10.0.0.7:8004
+    feature_endpoint: tcp://10.0.0.7:5560

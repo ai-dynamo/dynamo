@@ -276,65 +276,25 @@ When the client requests response metadata via `extra_fields`, the response incl
 
 ### Activation monitor scores
 
-**Single fixed scorer.** A sidecar-enabled worker sends monitor data to a separate, running scorer.
-For SGLang, start `python -m sglang_activation_monitor_sidecar` with a named probe such as
-`--monitor cyber=/models/probe`. Launch each Dynamo SGLang worker with
-`--activation-monitor-sidecar-probes '[{"name":"cyber","checkpoint":"/models/probe"}]'` and
-`--activation-monitor-sidecar-endpoint tcp://scorer-a:5557`. Add
-`--activation-monitor-sidecar-input-scores` to collect prompt scores.
-See the [upstream SGLang setup instructions](https://github.com/sgl-project/sglang/blob/50b27e929f368245e3bf814d35cdaa562f216bd9/docs/docs/advanced_features/activation_monitors.mdx#L162-L205).
-
-Set `DYN_MONITOR_SCORES_OWNER=a` on workers that export to this scorer. Each owner
-identifies one logical score store. For disaggregated serving, use an engine that supports
-disaggregated scoring and point each eligible prefill/decode pair at the same store.
-SGLang uses the prefill lookup ID for both prompt and generated scores across handoff.
-
-Set the same owner map on every frontend, for example `DYN_MONITOR_SCORES_ENDPOINTS='{"a":"http://scorer-a:8001"}'`.
-Setting this variable enables `GET /v1/monitor_scores`. Each value must be a bare HTTP(S) origin
-without credentials, a path, a query, or a fragment. Dynamo appends `/v1/monitor_scores`.
-
-**SGLang per-request scorer pool.** To let Dynamo choose a scorer for each request, use an SGLang build with per-request scorer routing. List each scorer’s advertised HTTP **IP and port** (bracket IPv6) and its worker-facing feature socket in `scorers.yaml`.
-
-```yaml
-scorers:
-  - score_http: 10.0.0.7:8001
-    feature_endpoint: tcp://10.0.0.7:5557
-    default: true
-  - score_http: 10.0.0.8:8001
-    feature_endpoint: tcp://10.0.0.8:5557
-```
-
-From the Dynamo repository root, render the settings for the worker's `--served-model-name`.
+On a [monitor-enabled SGLang deployment](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/sglang/deploy#activation-monitor-setup), request a score handle on a single-choice, frontend-tokenized chat or text completion. With a scorer pool, send the same [session ID](../../use-cases/agents/session-ids.mdx#native-agent-headers) on each turn. With the same model, cache salt and pool, each frontend selects the same scorer. Without a session ID, Dynamo picks one at random per request.
 
 ```bash
-python3 examples/backends/sglang/deploy/render_scorer_pool.py --model my-model scorers.yaml > scorer-pool.env
+FRONTEND=http://localhost:8000
+HANDLE=$(curl -fsS "$FRONTEND/v1/chat/completions" \
+  -H 'Content-Type: application/json' -H 'X-Dynamo-Session-ID: example-chat-42' \
+  -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"Hello"}],
+       "nvext":{"extra_fields":["monitor_scores_handle"]}}' | jq -ce '.nvext.monitor_scores_handle')
 ```
 
-Source the generated file before starting each frontend and worker. Each frontend reads the model’s scorer addresses from `DYN_SGLANG_SCORER_POOLS` and uses them for both assignment and score reads. The public score handle contains an opaque owner ID. On each aggregate, prefill, or decode worker, pass `--activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS"` and `--activation-monitor-sidecar-default-owner "$SGLANG_SCORER_DEFAULT_OWNER"` along with the single-scorer probe settings. The default handles worker-local traffic such as health checks.
-
-Dynamo selects an owner before prefix lookup and keeps it through prefill and decode. Send the same `X-Dynamo-Session-ID` on each turn to reuse the same scorer across frontends with the same pool, model, and cache salt. Dynamo also recognizes [agent session headers](../../use-cases/agents/session-ids.mdx#native-agent-headers). Without a session ID, each request gets a random scorer. Use frontend-tokenized LLM workers. For native HTTP re-prefill after retraction, both workers need the same `SGLANG_SCORER_ROUTING_KEY` and, if enabled, the same SGLang API key. The prefill ingress must accept the signed retry. A scorer restart can invalidate retained history.
-
-Render after individual addresses have been assigned. Processes can then start together. If addresses or membership change, regenerate the file and roll it out to workers and frontends. Add new owners to eligible workers before frontends can select them. Drain retiring scorers before removing their routes. Removing a read route also makes outstanding handles for that owner unreachable through Dynamo.
-
-**Request and read scores.** For a single-choice, frontend-tokenized chat or text completion,
-include `{"nvext":{"extra_fields":["monitor_scores_handle"]}}` in the request body.
-For example, the response can contain `{"nvext":{"monitor_scores_handle":{"owner":"a","rid":"r1"}}}`.
-
-Requesting a handle disables worker retries because the score history belongs to one generation attempt.
-If that worker fails, the request fails. A worker that finishes without returning the requested handle also produces an error.
-
-Save the non-streaming response as `response.json` and set `FRONTEND` to the base URL of any
-configured frontend. Read the output scores using the handle from that response.
+Read scores through any frontend configured for that owner. Pass the returned `owner` and `rid` unchanged, for example `{"owner":"a","rid":"r1"}`.
 
 ```bash
-OWNER=$(jq -er '.nvext.monitor_scores_handle.owner' response.json)
-RID=$(jq -er '.nvext.monitor_scores_handle.rid' response.json)
-curl -G "$FRONTEND/v1/monitor_scores" --data-urlencode "owner=$OWNER" \
-  --data-urlencode "rid=$RID" -d scope=output -d since=0
+curl -fsSG "$FRONTEND/v1/monitor_scores" \
+  --data-urlencode "owner=$(jq -r .owner <<< "$HANDLE")" \
+  --data-urlencode "rid=$(jq -r .rid <<< "$HANDLE")" -d scope=output -d since=0
 ```
 
-Use `scope=input` for prompt scores, `stream=true` for SSE, and the returned cursor as `since` to resume.
-Authorize score reads at the gateway and protect access logs. A missing handle or expired record makes scores unavailable.
+Use `scope=input` for prompt scores if enabled, or add `-N -d stream=true` for SSE. Resume with the returned `cursor` as `since` for the same scope. If the worker fails, Dynamo cannot migrate that scored attempt. A request that finishes without the requested handle returns an error. Authorize reads at the gateway and keep handles out of public logs.
 
 ### Detailed Finish Reason
 
