@@ -203,6 +203,41 @@ runs:
           echo "No existing vCluster named ${VCLUSTER_NAME} found."
         fi
 
+    # vcluster create refuses a second vCluster in one namespace, and the shared
+    # namespace has no TTL reaper, so one leaked vCluster blocks every later run.
+    # A run holds its vCluster for about 3 hours at most (setup waits plus two
+    # 30-minute EFA test jobs), so 6 hours leaves margin and still clears a
+    # leak before the next nightly.
+    - name: Delete stale vClusters from the shared namespace
+      if: steps.resolve-names.outputs.namespace == 'dynamo-deploy-test'
+      shell: bash
+      env:
+        NAMESPACE: ${{ steps.resolve-names.outputs.namespace }}
+        VCLUSTER_NAME: ${{ steps.resolve-names.outputs.vcluster_name }}
+        STALE_AFTER_SECONDS: "21600"
+      run: |
+        echo "::group::Delete stale vClusters from ${NAMESPACE}"
+        set -euo pipefail
+        STALE=$(kubectl get statefulsets,deployments -n "${NAMESPACE}" -l app=vcluster -o json \
+          | jq -r --arg self "${VCLUSTER_NAME}" --argjson now "$(date +%s)" \
+              --argjson max "${STALE_AFTER_SECONDS}" '
+              .items[]
+              | (.metadata.labels.release // .metadata.name) as $name
+              | select($name != $self)
+              | select($now - (.metadata.creationTimestamp | fromdateiso8601) > $max)
+              | $name' | sort -u)
+        while read -r name; do
+          [ -n "${name}" ] || continue
+          echo "::warning::Deleting stale vCluster ${name} from ${NAMESPACE}"
+          vcluster delete "${name}" --namespace "${NAMESPACE}" 2>&1 \
+            || helm uninstall "${name}" --namespace "${NAMESPACE}" --wait --timeout 5m 2>&1 \
+            || true
+          kubectl delete pvc -n "${NAMESPACE}" -l "release=${name}" --ignore-not-found 2>&1 || true
+          kubectl wait statefulsets,deployments -n "${NAMESPACE}" -l "app=vcluster,release=${name}" \
+            --for=delete --timeout=120s 2>/dev/null || true
+        done <<< "${STALE}"
+        echo "::endgroup::"
+
     - name: Resolve vCluster host priority class
       id: resolve-vcluster-priority
       shell: bash
