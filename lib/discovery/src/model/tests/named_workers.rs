@@ -204,8 +204,8 @@ fn a_named_worker_selects_its_worker_set_within_a_namespace() {
 /// the group it is bound to, which topology reconciliation sets and clears.
 struct PrefillHop(parking_lot::Mutex<Option<String>>);
 
-impl crate::kv_router::prefill_router::PrefillRouterLifecycle for PrefillHop {
-    fn set_target(&self, _: Option<crate::discovery::WorkerSetTarget>) {}
+impl dynamo_router_host::prefill_router::PrefillRouterLifecycle for PrefillHop {
+    fn set_target(&self, _: Option<dynamo_router_host::worker_set_target::WorkerSetTarget>) {}
 
     fn targets_group(&self, group_id: &str, _: &dynamo_runtime::protocols::EndpointId) -> bool {
         self.0.lock().as_deref() == Some(group_id)
@@ -251,7 +251,7 @@ fn bind_prefill_hop(
     let group = endpoint.id().to_string();
     let card = Arc::new(prefill.card().clone());
     Arc::get_mut(prefill).unwrap().set_topology_target(
-        crate::discovery::worker_set::CommittedWorkerSetTarget {
+        dynamo_router_host::worker_set_target::CommittedWorkerSetTarget {
             endpoint,
             group: group.clone(),
             generation: 1,
@@ -676,7 +676,7 @@ fn named_workers_follow_the_routing_header_merge() {
     assert!(NamedWorkers::from_nvext(None).is_empty());
 
     // Headers override the body. The worker header names no prefill worker either.
-    let mut headers = axum::http::HeaderMap::new();
+    let mut headers = http::HeaderMap::new();
     headers.insert(HEADER_WORKER_INSTANCE_ID, "7".parse().unwrap());
     assert_eq!(
         NamedWorkers::from_request(Some(&nvext), &headers, true),
@@ -702,7 +702,7 @@ fn named_workers_follow_the_routing_header_merge() {
     assert!(NamedWorkers::from_request(Some(&nvext), &headers, false).is_empty());
 
     // The workers named before the header merge are the workers named after it.
-    let mut prefill_header = axum::http::HeaderMap::new();
+    let mut prefill_header = http::HeaderMap::new();
     prefill_header.insert(HEADER_PREFILL_INSTANCE_ID, "8".parse().unwrap());
     let bodies = [
         None,
@@ -711,7 +711,7 @@ fn named_workers_follow_the_routing_header_merge() {
         Some(decode_and_backend),
     ];
     for headers in [
-        axum::http::HeaderMap::new(),
+        http::HeaderMap::new(),
         worker_header,
         prefill_header,
         headers,

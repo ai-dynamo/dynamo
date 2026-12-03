@@ -630,7 +630,7 @@ async fn anthropic_messages(
     // Surface selection errors after media refusal to preserve its configured status.
     let (
         _,
-        crate::discovery::ChatEngineSelection {
+        dynamo_discovery::ChatEngineSelection {
             engine,
             parsing_options,
             input_policy,
@@ -641,7 +641,7 @@ async fn anthropic_messages(
         // "overloaded_error" by `anthropic_error`). Reuses the OpenAI path's
         // canonical, customer-facing message so both APIs report the same
         // text. Anything else is a genuine missing model → 404.
-        crate::discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
+        dynamo_discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
             ErrorClass::Unavailable,
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded_error",
@@ -650,7 +650,7 @@ async fn anthropic_messages(
         )
         .into_marked_response(&mut inflight_guard),
         // The request names a worker that the model does not have.
-        error @ crate::discovery::ModelManagerError::UnknownWorker { .. } => {
+        error @ dynamo_discovery::ModelManagerError::UnknownWorker { .. } => {
             AnthropicHandlerError::validation(error.to_string())
                 .into_marked_response(&mut inflight_guard)
         }
@@ -1392,7 +1392,7 @@ fn named_workers(
     request: &AnthropicCreateMessageRequest,
     headers: &HeaderMap,
     nvext_enabled: bool,
-) -> crate::discovery::NamedWorkers {
+) -> dynamo_discovery::NamedWorkers {
     use dynamo_frontend_protocols::nvext::NvExt;
     use serde::Deserialize;
 
@@ -1413,7 +1413,7 @@ fn named_workers(
             prefill_worker_id: ids.prefill_worker_id,
             ..Default::default()
         });
-    crate::discovery::NamedWorkers::from_request(nvext.as_ref(), headers, nvext_enabled)
+    dynamo_discovery::NamedWorkers::from_request(nvext.as_ref(), headers, nvext_enabled)
 }
 
 fn apply_anthropic_nvext_policy(
@@ -1671,7 +1671,7 @@ mod tests {
         assert!(state.manager().register_alias("alias", "original"));
         let selection = state
             .manager()
-            .get_chat_completions_selection("alias", crate::discovery::NamedWorkers::default());
+            .get_chat_completions_selection("alias", dynamo_discovery::NamedWorkers::default());
         state
             .manager()
             .unregister_alias_if_empty("alias", "original");
@@ -1743,7 +1743,7 @@ mod tests {
 
     #[test]
     fn named_workers_reads_the_worker_ids_alone() {
-        use crate::discovery::NamedWorkers;
+        use dynamo_discovery::NamedWorkers;
 
         let headers = HeaderMap::new();
         // No worker is named, whatever else the extension carries.

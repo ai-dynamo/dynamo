@@ -57,11 +57,7 @@ use super::{
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
-use crate::discovery::NamedWorkers;
-use crate::preprocessor::{
-    PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
-    decode_base64_to_floats,
-};
+use dynamo_discovery::NamedWorkers;
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
     agent_context_header_values_for_session,
@@ -648,7 +644,7 @@ impl ErrorMessage {
             }
             // The request names a worker that the model does not have. The routing host
             // answers the same for a discovered worker set.
-            crate::discovery::ModelManagerError::UnknownWorker { .. } => Self::bad_request(e),
+            dynamo_discovery::ModelManagerError::UnknownWorker { .. } => Self::bad_request(e),
             _ => Self::model_not_found(),
         }
     }

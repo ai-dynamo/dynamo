@@ -13,10 +13,7 @@ use std::sync::{
 use async_trait::async_trait;
 use dynamo_runtime::engine::{AsyncEngine, AsyncEngineContextProvider, Data};
 use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
-use dynamo_runtime::{
-    component::{Client, DispatchableInstances, Endpoint},
-    protocols::EndpointId,
-};
+use dynamo_runtime::{component::DispatchableInstances, protocols::EndpointId};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 

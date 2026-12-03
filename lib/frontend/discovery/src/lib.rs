@@ -10,11 +10,11 @@
 pub mod image_edits;
 pub mod lora;
 mod model;
-pub use model::Model;
 pub use model::{
     ChatEngineSelection, GenerateEngineSelection, SystemOneExecutionSelection,
     SystemOneSelectionError,
 };
+pub use model::{Model, NamedWorkers};
 
 mod model_manager;
 pub mod router_policy;

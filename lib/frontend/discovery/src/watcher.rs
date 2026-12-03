@@ -22,14 +22,7 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    backend::Backend,
-    discovery::{NamedWorkers, WorkerSet},
-    entrypoint::{self, ChatEngineFactoryCallback},
-    kv_router::{EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing},
-    preprocessor::OpenAIPreprocessor,
-    worker_type::WorkerType,
-};
+use crate::{NamedWorkers, WorkerSet};
 use dynamo_frontend_protocols::nvext::NvExtProvider;
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::generic::realtime::{
@@ -5024,7 +5017,7 @@ request_classifier:
                 RouterMode::RoundRobin,
                 PushRouterOptions {
                     dispatch: Some(destinations.clone()),
-                    ..crate::kv_router::plugins::push_router_options()
+                    ..dynamo_router_host::plugins::push_router_options()
                 },
             )
             .await
@@ -5117,7 +5110,7 @@ request_classifier:
                 RouterMode::LeastLoaded,
                 PushRouterOptions {
                     dispatch: Some(destinations.clone()),
-                    ..crate::kv_router::plugins::push_router_options()
+                    ..dynamo_router_host::plugins::push_router_options()
                 },
             )
             .await

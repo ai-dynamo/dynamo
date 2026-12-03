@@ -1719,7 +1719,7 @@ impl ModelManager {
         Ok((canonical.to_owned(), selection))
     }
 
-    pub(crate) fn get_chat_completions_selection_for_capability(
+    pub fn get_chat_completions_selection_for_capability(
         &self,
         model: &str,
         capability: &str,
@@ -4834,8 +4834,11 @@ mod tests {
         let mut prefill_router = None;
         let mut watches = Vec::new();
         let mut commit = |key: &str, id: u64, role: WorkerType, unready: bool| {
-            let (mut worker_set, router, _) =
-                topology_worker_set(manager.clone(), role, component.endpoint(key));
+            let (mut worker_set, router, _) = topology_worker_set(
+                manager.clone(),
+                topology_card(role),
+                component.endpoint(key),
+            );
             if router.is_some() {
                 prefill_router = router;
             }
@@ -4859,7 +4862,7 @@ mod tests {
         commit("prefill-1", 8, WorkerType::Prefill, true);
 
         let model = manager.get_committed_model("topology-model").unwrap();
-        let named = crate::discovery::NamedWorkers {
+        let named = crate::NamedWorkers {
             worker: None,
             prefill: Some(8),
         };

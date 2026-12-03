@@ -216,7 +216,7 @@ impl NamedWorkers {
     /// is disabled.
     pub fn from_request(
         nvext: Option<&dynamo_frontend_protocols::nvext::NvExt>,
-        headers: &axum::http::HeaderMap,
+        headers: &http::HeaderMap,
         nvext_enabled: bool,
     ) -> Self {
         if !nvext_enabled {
@@ -260,7 +260,8 @@ impl NamedWorkers {
 }
 
 fn is_prefill_set(worker_set: &WorkerSet) -> bool {
-    worker_set.card().effective_worker_type() == crate::worker_type::WorkerType::Prefill
+    worker_set.card().effective_worker_type()
+        == dynamo_router_protocol::worker_type::WorkerType::Prefill
 }
 
 /// How a request that names workers is served. See [`Model::resolve_named`].
@@ -3279,10 +3280,10 @@ mod tests {
 
     #[tokio::test]
     async fn image_omission_follows_selected_deployment_and_pipeline_peers() {
-        use crate::discovery::{CommittedWorkerSetTarget, WorkerSetTarget};
-        use crate::kv_router::prefill_router::PrefillRouterLifecycle;
-        use crate::kv_router::{EncoderRouter, PrefillRouter};
         use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_router_host::prefill_router::PrefillRouterLifecycle;
+        use dynamo_router_host::worker_set_target::{CommittedWorkerSetTarget, WorkerSetTarget};
+        use dynamo_router_host::{EncoderRouter, PrefillRouter};
         use dynamo_runtime::distributed::DistributedConfig;
         use dynamo_runtime::pipeline::network::Ingress;
         use dynamo_runtime::{DistributedRuntime, Runtime};
@@ -3304,13 +3305,13 @@ mod tests {
         let (_activation_tx, activation_rx) = tokio::sync::oneshot::channel();
         let prefill = PrefillRouter::new(
             activation_rx,
-            Arc::new(crate::discovery::ModelManager::new()),
+            Arc::new(crate::ModelManager::new()),
             dynamo_runtime::pipeline::RouterMode::RoundRobin,
             1,
             None,
             None,
             None,
-            crate::session_affinity::SessionAffinityMode::Hard,
+            dynamo_router_host::session_affinity::SessionAffinityMode::Hard,
             "test".to_string(),
             "text".to_string(),
             dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
@@ -3478,6 +3479,144 @@ mod tests {
             prefill.set_target(None);
             encoder.set_target(None);
         }
+    }
+
+    /// A KV-mode prefill target activates through the real `ModelManager` as the prefill hop's
+    /// `PrefillEndpointProvider`, so the hop's `KvRouter` is the one the model manager builds
+    /// (shared cache, LoRA policy, membership subscription), not the
+    /// router-host test provider's copy.
+    #[tokio::test]
+    async fn kv_prefill_target_activates_through_model_manager() {
+        use dynamo_kv_router::config::KvRouterConfig;
+        use dynamo_model_card::router_config::RouterConfig;
+        use dynamo_router_host::PrefillRouter;
+        use dynamo_router_host::prefill_router::PrefillRouterLifecycle;
+        use dynamo_router_host::worker_set_target::{CommittedWorkerSetTarget, WorkerSetTarget};
+        use dynamo_runtime::distributed::DistributedConfig;
+        use dynamo_runtime::pipeline::RouterMode;
+        use dynamo_runtime::pipeline::network::Ingress;
+        use dynamo_runtime::{DistributedRuntime, Runtime};
+        use dynamo_scheduler::host::RoutingConstraints;
+
+        let runtime = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let namespace = format!("kv-prefill-{}", uuid::Uuid::new_v4());
+        let endpoint = runtime
+            .namespace(namespace.clone())
+            .unwrap()
+            .component("workers".to_string())
+            .unwrap()
+            .endpoint("prefill");
+        let worker = endpoint
+            .endpoint_builder()
+            .handler(Ingress::for_engine(Arc::new(StubGenerateEngine)).unwrap())
+            .start_with_registration()
+            .await
+            .unwrap();
+        let worker_id = worker.instance().id();
+
+        let (_activation_tx, activation_rx) = tokio::sync::oneshot::channel();
+        let prefill = PrefillRouter::new(
+            activation_rx,
+            Arc::new(crate::ModelManager::new()),
+            RouterMode::RoundRobin,
+            16,
+            None,
+            None,
+            None,
+            dynamo_router_host::session_affinity::SessionAffinityMode::Hard,
+            "test".to_string(),
+            "kv-prefill".to_string(),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let mut card = ModelDeploymentCard::with_name_only("test");
+        card.worker_type = Some(WorkerType::Prefill);
+        card.kv_cache_block_size = 64;
+        card.router_config = Some(RouterConfig::new(
+            RouterMode::KV,
+            KvRouterConfig {
+                use_kv_events: false,
+                ..Default::default()
+            },
+        ));
+        // The KV router learns its workers from the runtime configs they publish
+        // with their cards.
+        runtime
+            .discovery()
+            .register(
+                dynamo_runtime::discovery::DiscoverySpec::from_model(
+                    namespace,
+                    "workers".into(),
+                    "prefill".into(),
+                    &card,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (_admitted_tx, admitted_ids) = watch::channel(vec![worker_id]);
+        let endpoint_id = endpoint.id();
+        let group = endpoint_id.to_string();
+        prefill.set_target(Some(WorkerSetTarget::Committed(CommittedWorkerSetTarget {
+            endpoint,
+            group: group.clone(),
+            generation: 1,
+            card: Arc::new(card),
+            admitted_ids,
+            excludes_images: false,
+        })));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !prefill
+                .available_worker_ids_for(&group, &endpoint_id)
+                .is_some_and(|ids| ids.contains(&worker_id))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("committed KV prefill target must become active");
+
+        // Only the KV path books the worker and reports a DP rank; a non-KV
+        // hop returns an untracked reservation with no rank. The KV router
+        // sees the worker once its runtime config arrives.
+        let reservation = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match prefill
+                    .reserve_prefill_worker(
+                        "kv-prefill",
+                        &[1; 128],
+                        None,
+                        None,
+                        None,
+                        0.0,
+                        0,
+                        None,
+                        None,
+                        RoutingConstraints::default(),
+                    )
+                    .await
+                {
+                    Ok(reservation) => break reservation,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the KV router must see the prefill worker");
+        assert_eq!(reservation.worker_id(), worker_id);
+        assert_eq!(
+            reservation.dp_rank(),
+            Some(0),
+            "the selected KV mode must build a KvRouter through the model manager"
+        );
+        reservation.release().await.unwrap();
+        prefill.set_target(None);
     }
 
     #[test]
