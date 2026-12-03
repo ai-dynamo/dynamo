@@ -370,6 +370,87 @@ impl UnifiedRequestPolicy {
         };
         Ok(self.starting_state(family, inferred))
     }
+
+    /// Whether a structured response's leading JSON document bypasses the parser.
+    fn owns_structured_json(
+        self,
+        starting_state: UnifiedParserStartingState,
+        mode: &UnifiedToolOutputMode,
+    ) -> bool {
+        self.structured_response
+            && starting_state == UnifiedParserStartingState::Response
+            && matches!(mode, UnifiedToolOutputMode::Native)
+    }
+}
+
+/// Protect literal markers inside the leading JSON document. Parse any suffix normally.
+#[derive(Default)]
+struct StructuredJsonDocument {
+    /// Ambiguous prefixes held until JSON can be distinguished from native markup.
+    held: String,
+    opener: Option<char>,
+    started: bool,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+enum JsonDocumentScan {
+    Pending,
+    Open,
+    Closed(usize),
+    Native(usize),
+    NotJson,
+}
+
+impl StructuredJsonDocument {
+    fn scan(&mut self, text: &str) -> JsonDocumentScan {
+        for (at, character) in text.char_indices() {
+            if !self.started {
+                match (self.opener, character) {
+                    (_, ' ' | '\r' | '\n' | '\t') => continue,
+                    (None, '{' | '[') => {
+                        self.opener = Some(character);
+                        continue;
+                    }
+                    (None, '"') => {}
+                    // Rejects non-JSON openers such as Mistral's `[THINK]`.
+                    (Some('{'), '"' | '}')
+                    | (Some('['), ']' | '{' | '[' | '"' | '-' | '0'..='9' | 't' | 'f' | 'n') => {
+                        self.depth = 1;
+                    }
+                    _ => return JsonDocumentScan::NotJson,
+                }
+                self.started = true;
+            }
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if character == '\\' {
+                    self.escaped = true;
+                } else if character == '"' {
+                    self.in_string = false;
+                }
+            } else {
+                match character {
+                    // Unquoted markup cannot be JSON and must reach native recovery.
+                    '<' => return JsonDocumentScan::Native(at),
+                    '"' => self.in_string = true,
+                    '{' | '[' => self.depth += 1,
+                    '}' | ']' => self.depth -= 1,
+                    _ => {}
+                }
+            }
+            if self.depth == 0 && !self.in_string {
+                return JsonDocumentScan::Closed(at + 1);
+            }
+        }
+        if self.started {
+            JsonDocumentScan::Open
+        } else {
+            JsonDocumentScan::Pending
+        }
+    }
 }
 
 /// Scalar and container roots can also begin genuine reasoning. Hold only that
@@ -1960,6 +2041,8 @@ pub struct ChoiceState {
     /// the request — a parser bug must not turn a served answer into a 500.
     failed: bool,
     parse_error: Option<anyhow::Error>,
+    /// Leading JSON document of a structured response, while open.
+    structured_json: Option<StructuredJsonDocument>,
 }
 
 impl ChoiceState {
@@ -2127,6 +2210,7 @@ impl ChoiceState {
             tool_emitted: false,
             failed: false,
             parse_error: None,
+            structured_json: None,
         })
     }
 
@@ -2158,9 +2242,43 @@ impl ChoiceState {
         self.parser.preserve_message_phases(enabled);
     }
 
+    fn own_structured_json_document(&mut self) {
+        self.structured_json = Some(StructuredJsonDocument::default());
+    }
+
     pub fn push(&mut self, text: &str) -> Vec<UnifiedParserEvent> {
         if self.failed {
             return text_delta(text.to_string());
+        }
+        if let Some(document) = self.structured_json.as_mut() {
+            let (end, closed) = match document.scan(text) {
+                JsonDocumentScan::Pending => {
+                    // Mistral's '[' may begin a native marker rather than a JSON array.
+                    if self.family != MISTRAL_UNIFIED_FAMILY || document.opener != Some('[') {
+                        return text_delta(text.to_string());
+                    }
+                    document.held.push_str(text);
+                    return Vec::new();
+                }
+                JsonDocumentScan::NotJson => {
+                    let mut replay = std::mem::take(&mut document.held);
+                    replay.push_str(text);
+                    self.structured_json = None;
+                    return self.push(&replay);
+                }
+                JsonDocumentScan::Open => (text.len(), false),
+                JsonDocumentScan::Closed(end) | JsonDocumentScan::Native(end) => (end, true),
+            };
+            let mut owned = std::mem::take(&mut document.held);
+            owned.push_str(&text[..end]);
+            let mut events = text_delta(owned);
+            if closed {
+                self.structured_json = None;
+                if end < text.len() {
+                    events.extend(self.push(&text[end..]));
+                }
+            }
+            return events;
         }
         if let NativeGrammarState::QwenXml(qwen) = &mut self.native_grammar_state
             && qwen.lexical_state.mode == QwenNativeLexicalMode::OutsideBlock
@@ -2362,6 +2480,14 @@ impl ChoiceState {
     }
 
     fn finish_with_eos(&mut self, confirmed_eos: bool) -> Vec<UnifiedParserEvent> {
+        // Input that never confirmed a JSON root is parsed normally.
+        if let Some(document) = self.structured_json.take()
+            && !document.held.is_empty()
+        {
+            let mut events = self.push(&document.held);
+            events.extend(self.finish_with_eos(confirmed_eos));
+            return events;
+        }
         if self.failed {
             return Vec::new();
         }
@@ -3002,6 +3128,16 @@ fn parse_complete_in_mode(
     .transpose()?
     .flatten();
     let content = &content[..incomplete_start.unwrap_or(content.len())];
+    let starting_state = policy.batch_starting_state(family, content)?;
+    let structured_json_end = if policy.owns_structured_json(starting_state, &effective_mode) {
+        match StructuredJsonDocument::default().scan(content) {
+            JsonDocumentScan::Open => content.len(),
+            JsonDocumentScan::Closed(end) | JsonDocumentScan::Native(end) => end,
+            JsonDocumentScan::Pending | JsonDocumentScan::NotJson => 0,
+        }
+    } else {
+        0
+    };
     parser.initialize_request(UnifiedParserInit {
         prompt_token_ids: if family == "gpt_oss"
             && matches!(&effective_mode, UnifiedToolOutputMode::Native)
@@ -3011,7 +3147,7 @@ fn parse_complete_in_mode(
         } else {
             Vec::new()
         },
-        starting_state: policy.batch_starting_state(family, content)?,
+        starting_state,
         tool_output_mode: effective_mode,
         ..UnifiedParserInit::default()
     })?;
@@ -3025,7 +3161,9 @@ fn parse_complete_in_mode(
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     let mut output = UnifiedParserOutput::default();
-    parser.parse_into(content, &mut output)?;
+    let (structured_json, parser_input) = content.split_at(structured_json_end);
+    output.push_text(structured_json);
+    parser.parse_into(parser_input, &mut output)?;
     output.events.extend(
         if confirmed_eos {
             parser.finish_at_eos()?
@@ -4328,9 +4466,16 @@ where
                             prefix: uses_request_prefill.then(|| prefill_prefix.clone()).flatten(),
                         };
                         let cache = if uses_request_prefill { harmony_prefill_cache.as_mut() } else { None };
+                        // Only a new choice may start a new JSON document.
+                        let owns_structured_json = policy
+                            .owns_structured_json(choice_prefill.starting_state, &mode)
+                            && !records.get(&original.index).is_some_and(|record| record.detoured);
                         match ChoiceState::new_with_prefill_cache(family, &tools, choice_prefill, mode, guided_streaming, argument_framing, cache) {
                             Ok(mut state) => {
                                 state.preserve_message_phases(family == MUSE_SPARK_UNIFIED_FAMILY);
+                                if owns_structured_json {
+                                    state.own_structured_json_document();
+                                }
                                 // Only a successful checkpoint replaces the request seed.
                                 // Detours use a fresh response parser and never this seed.
                                 if harmony_prefill_cache.as_mut().is_some_and(HarmonyPrefill::release_prefix) {
@@ -4656,7 +4801,7 @@ pub mod test_fixtures {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::test_fixtures::*;
     use super::*;
     use dynamo_parsers_v2::{ToolCallDelta, UnifiedParserExt};
@@ -4665,6 +4810,11 @@ mod tests {
     };
     use futures::FutureExt;
     use futures::stream;
+
+    /// Opt into the parser's quote-aware compatibility policy. The setting is cached
+    /// per process, so tests that use it run in an isolated child.
+    pub(crate) const QUOTE_AWARE_PARSING_COMPAT: &[(&str, &str)] =
+        &[("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "0")];
 
     struct PartialCommitParser {
         recovered: String,
@@ -6119,10 +6269,65 @@ mod tests {
                 .structured_response
         );
         assert!(
+            !structured
+                .under(&GuidedToolConstraint::StructuralTag)
+                .structured_response
+        );
+        assert!(
             structured
                 .under(&GuidedToolConstraint::None)
                 .structured_response
         );
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_framed_structured_output_streams_reasoning_before_finish_reason() {
+        let policy = UnifiedRequestPolicy {
+            reasoning_disabled: false,
+            structured_response: true,
+            multiple_choices: false,
+        };
+        let chunks = vec![
+            chunk(r#"{"draft":true} thinking step 1"#, false),
+            chunk(r#" step 2<|close|>think<|sep|>{"answer":42}"#, true),
+        ];
+        let out: Vec<_> = apply_stream_with_policy(
+            futures::stream::iter(chunks),
+            None,
+            GuidedToolConstraint::StructuralTag,
+            UnifiedParserStartingState::Reasoning,
+            KIMI_K3_UNIFIED_FAMILY,
+            false,
+            policy,
+        )
+        .collect()
+        .await;
+
+        let first = out[0].data.as_ref().expect("first chunk data");
+        assert!(first.inner.choices[0].finish_reason.is_none());
+        assert_eq!(
+            first.inner.choices[0].delta.reasoning_content.as_deref(),
+            Some(r#"{"draft":true} thinking step 1"#)
+        );
+        assert!(first.inner.choices[0].delta.content.is_none());
+
+        let reasoning: String = out
+            .iter()
+            .filter_map(|item| item.data.as_ref())
+            .flat_map(|data| &data.inner.choices)
+            .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+            .collect();
+        let content: String = out
+            .iter()
+            .filter_map(|item| item.data.as_ref())
+            .flat_map(|data| &data.inner.choices)
+            .filter_map(|choice| match choice.delta.content.as_ref() {
+                Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, r#"{"draft":true} thinking step 1 step 2"#);
+        assert_eq!(content, r#"{"answer":42}"#);
     }
 
     #[test]
@@ -10894,6 +11099,7 @@ mod tests {
             tool_emitted: false,
             failed: false,
             parse_error: None,
+            structured_json: None,
         };
 
         assert_eq!(
@@ -11319,6 +11525,15 @@ mod tests {
     // TODO: Cover literal native tool-call opener text separately from reasoning controls.
     #[tokio::test]
     async fn quoted_control_markers_stay_visible_in_batch_and_streaming() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::quoted_control_markers_stay_visible_in_batch_and_streaming"
+            ),
+            QUOTE_AWARE_PARSING_COMPAT,
+        ) {
+            return;
+        }
         assert_quoted_control_markers(true, true).await;
     }
 
@@ -11330,6 +11545,15 @@ mod tests {
     // TODO: Cover literal native tool-call opener text in native-channel batch responses.
     #[tokio::test]
     async fn native_channel_quoted_control_markers_stay_visible_in_batch() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::native_channel_quoted_control_markers_stay_visible_in_batch"
+            ),
+            QUOTE_AWARE_PARSING_COMPAT,
+        ) {
+            return;
+        }
         assert_quoted_control_markers(false, true).await;
     }
 
@@ -13344,6 +13568,15 @@ mod tests {
 
     #[test]
     fn muse_prefilled_reasoning_does_not_treat_prose_as_a_header() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::muse_prefilled_reasoning_does_not_treat_prose_as_a_header"
+            ),
+            QUOTE_AWARE_PARSING_COMPAT,
+        ) {
+            return;
+        }
         for reasoning in [
             "map x to=y before answering",
             "literal \"<|message|>\" in a thought",
@@ -14965,6 +15198,198 @@ mod tests {
         assert!(streamed_reasoning.is_empty());
     }
 
+    #[test]
+    fn structured_json_document_scan_finds_the_root_end_across_chunks() {
+        fn scan(chunks: &[&str]) -> Vec<String> {
+            let mut document = StructuredJsonDocument::default();
+            chunks
+                .iter()
+                .map(|chunk| match document.scan(chunk) {
+                    JsonDocumentScan::Pending => "pending".to_string(),
+                    JsonDocumentScan::Open => "open".to_string(),
+                    JsonDocumentScan::Closed(end) => format!("closed {end}"),
+                    JsonDocumentScan::Native(end) => format!("native {end}"),
+                    JsonDocumentScan::NotJson => "not json".to_string(),
+                })
+                .collect()
+        }
+        for (chunks, expected) in [
+            (vec![r#"{"a":"}"}x"#], vec!["closed 9"]),
+            (vec![r#"[1,{"b":[2]}] tail"#], vec!["closed 13"]),
+            (vec![r#""a\"b"rest"#], vec!["closed 6"]),
+            (vec!["{}"], vec!["closed 2"]),
+            (vec!["[]"], vec!["closed 2"]),
+            (vec!["[true]"], vec!["closed 6"]),
+            // Offsets are bytes, not characters.
+            (vec![r#"{"é":"猫"}"#], vec!["closed 12"]),
+            (
+                vec![" \n", "{", r#""k":"#, "", r#""v"}"#],
+                vec!["pending", "pending", "open", "open", "closed 4"],
+            ),
+            // An escape split across chunks keeps the string open.
+            (
+                vec![r#"{"a":"\"#, r#""}"#, r#""}"#],
+                vec!["open", "open", "closed 2"],
+            ),
+            (vec![r#"{"open":"#], vec!["open"]),
+            (vec!["[TOOL_CALLS]f{}"], vec!["not json"]),
+            (vec!["[", "THINK]"], vec!["pending", "not json"]),
+            (vec!["{ <tool_call>"], vec!["not json"]),
+            (vec!["42"], vec!["not json"]),
+            (vec!["true"], vec!["not json"]),
+            (vec!["plain text"], vec!["not json"]),
+        ] {
+            assert_eq!(scan(&chunks), expected, "{chunks:?}");
+        }
+    }
+
+    #[test]
+    fn structured_json_document_is_owned_only_for_native_structured_responses() {
+        let structured = UnifiedRequestPolicy {
+            structured_response: true,
+            ..Default::default()
+        };
+        use UnifiedParserStartingState as State;
+        let plain = UnifiedRequestPolicy::default();
+        let native = UnifiedToolOutputMode::Native;
+        let guided = UnifiedToolOutputMode::GuidedJson { named_tool: None };
+        assert!(structured.owns_structured_json(State::Response, &native));
+        assert!(!structured.owns_structured_json(State::Response, &guided));
+        assert!(!structured.owns_structured_json(State::None, &native));
+        assert!(!structured.owns_structured_json(State::Reasoning, &native));
+        assert!(!plain.owns_structured_json(State::Response, &native));
+    }
+
+    #[test]
+    fn structured_json_document_hands_later_output_to_the_parser_at_every_split() {
+        let tools = to_v2_tools(Some(&weather_tools()));
+        let parsed = |text: &str| {
+            let mut parser =
+                create_unified_parser_for_family(QWEN3_UNIFIED_FAMILY, &tools).unwrap();
+            let init = UnifiedParserInit {
+                starting_state: UnifiedParserStartingState::Response,
+                ..Default::default()
+            };
+            parser.initialize_request(init).unwrap();
+            let mut output = UnifiedParserOutput::default();
+            parser.parse_into(text, &mut output).unwrap();
+            output.append(&mut parser.finish().unwrap());
+            output.events
+        };
+        let call = concat!(
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n",
+            "</parameter>\n</function>\n</tool_call>"
+        );
+        let document = r#" {"note":"<think>x</think><tool_call>y</tool_call>"}"#;
+        let string_root = r#""<think>s</think>""#;
+        for (raw, owned) in [
+            // The document stays text; a following call is still parsed.
+            (format!("{document}{call}"), document),
+            (format!("{string_root} {call}"), string_root),
+            // Output without a JSON root is parsed unchanged.
+            (format!("plain {call}"), ""),
+            (" {".to_string(), ""),
+            (format!(r#"{{"n":1,{call}"#), ""),
+            ("[THINK]plan[/THINK]".to_string(), ""),
+        ] {
+            let mut expected = text_delta(owned.to_string());
+            expected.extend(parsed(&raw[owned.len()..]));
+            let expected = dynamo_parsers_v2::assemble(&expected);
+            for split in (0..=raw.len()).filter(|split| raw.is_char_boundary(*split)) {
+                let mut state = ChoiceState::new(
+                    QWEN3_UNIFIED_FAMILY,
+                    &tools,
+                    UnifiedParserStartingState::Response,
+                    UnifiedToolOutputMode::Native,
+                    false,
+                    ArgumentFraming::default(),
+                )
+                .unwrap();
+                state.own_structured_json_document();
+                let mut events = state.push(&raw[..split]);
+                events.extend(state.push(""));
+                events.extend(state.push(&raw[split..]));
+                events.extend(state.finish());
+                let case = format!("{raw:?} split {split}");
+                assert_eq!(dynamo_parsers_v2::assemble(&events), expected, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_response_channel_markers_in_json_strings_match_batch_and_stream() {
+        let policy = UnifiedRequestPolicy {
+            structured_response: true,
+            ..Default::default()
+        };
+        let tools = weather_tools();
+        let prefills = [
+            UnifiedParserStartingState::None,
+            UnifiedParserStartingState::Reasoning,
+        ];
+        for (family, raw) in [
+            (
+                "kimi_k3",
+                r#"{"n":"<|open|>think<|sep|>a<|close|>think<|sep|><|open|>response<|sep|>"}"#,
+            ),
+            (
+                "muse_glimmer",
+                r#"{"n":"<|start|>assistant to=self<|message|>a<|eom|>","m":[1]}"#,
+            ),
+            (
+                "muse_spark",
+                r#"{"n":"<|start|>assistant to=user<|message|>a<|eot|>"}"#,
+            ),
+        ] {
+            let batch = parse_complete_with_policy(
+                family,
+                raw,
+                &GuidedToolConstraint::None,
+                &tools,
+                policy,
+            )
+            .unwrap();
+            assert_eq!(batch.text, raw, "{family} batch");
+            assert!(batch.reasoning.is_empty(), "{family} batch");
+            assert!(batch.tool_calls.is_empty(), "{family} batch");
+            // Muse Spark prompts never prefill reasoning.
+            let prefills = if family == MUSE_SPARK_UNIFIED_FAMILY {
+                &prefills[..1]
+            } else {
+                &prefills[..]
+            };
+            for &prefill in prefills {
+                for split in (0..=raw.len()).filter(|split| raw.is_char_boundary(*split)) {
+                    let outputs = apply_stream_with_policy(
+                        futures::stream::iter(vec![
+                            chunk(&raw[..split], false),
+                            chunk(&raw[split..], true),
+                        ]),
+                        Some(tools.clone()),
+                        GuidedToolConstraint::None,
+                        prefill,
+                        family,
+                        false,
+                        policy,
+                    )
+                    .collect::<Vec<_>>()
+                    .await;
+                    let case = format!("{family} {prefill:?} split {split}");
+                    let mut text = String::new();
+                    for choice in collect_choices(&outputs) {
+                        let content = &choice.delta.content;
+                        if let Some(ChatCompletionMessageContent::Text(delta)) = content {
+                            text.push_str(delta);
+                        }
+                        assert!(choice.delta.reasoning_content.is_none(), "{case}");
+                        assert!(choice.delta.tool_calls.is_none(), "{case}");
+                    }
+                    assert_eq!(text, raw, "{case}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn structured_response_reasoning_prefill_starting_with_container_matches_batch_and_stream()
      {
@@ -15017,6 +15442,15 @@ mod tests {
 
     #[test]
     fn malformed_guided_zero_call_native_channels_recover_for_every_family() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::malformed_guided_zero_call_native_channels_recover_for_every_family"
+            ),
+            QUOTE_AWARE_PARSING_COMPAT,
+        ) {
+            return;
+        }
         for (family, raw) in [
             ("deepseek_v4", "<think>private</think>answer"),
             ("deepseek_v41", "<think>private</think>answer"),
