@@ -160,7 +160,8 @@
     "revision": "f4c33055082ab86a4f49b521c2400c61d0e86f6c",
     "file": "20260405.parquet",
     "full_trace_first_timestamp": 0,
-    "full_trace_requests": 2525215
+    "full_trace_requests": 2525215,
+    "full_trace_requests_basis": "Published entire dataset at this revision, all of its files; the named file holds 409311 rows"
   },
   "ragpulse": {
     "source_uri": "https://github.com/flashserve/RAGPulse/tree/7da286becf0f049b2bcb1e5a11d9ba8eb638eff4",

@@ -218,7 +218,10 @@ a repeat of the saved results
 Follow [input preparation](../data/README.md) to reconstruct the 60 traces.
 The content-addressed converters/scalers and `reproduction/cases.json` specify
 their expected hashes, sizes and request counts; preparation verifies these
-before use. The source-version fields in these frozen recipes describe input
+before use. The frozen scripts state their own input checks as assertions, so
+the two preparation commands run them with assertions enabled even when
+`PYTHONOPTIMIZE` is set, and accept an output only if its SHA-256 matches the
+recipe. The source-version fields in these frozen recipes describe input
 construction, not the runtime for this campaign. Raw inputs stay outside Git.
 
 Follow [campaign execution](comparison-60.md) for CPU replay and the GPU

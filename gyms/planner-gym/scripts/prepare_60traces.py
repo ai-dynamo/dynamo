@@ -23,6 +23,15 @@ ROOT = GYM / "data/60traces/reproduction"
 RECIPES = GYM / "reproduction"
 
 
+def assertions_enabled_environment() -> dict[str, str]:
+    """Environment in which a frozen scaler keeps its assertions.
+
+    The scalers state their input checks as assertions and their bytes are
+    pinned, so the launcher keeps Python from stripping those checks.
+    """
+    return {k: v for k, v in os.environ.items() if k != "PYTHONOPTIMIZE"}
+
+
 @lru_cache(maxsize=32)
 def digest(path: Path) -> str:
     with path.open("rb") as stream:
@@ -88,7 +97,12 @@ def prepare(case: dict) -> Path:
                 "--max-rss-gib",
                 str(8 * (1024 if sys.platform == "darwin" else 1)),
             ]
-            subprocess.run(command, check=True, timeout=3630)
+            subprocess.run(
+                command,
+                check=True,
+                timeout=3630,
+                env=assertions_enabled_environment(),
+            )
             if digest(temporary) != case["expected_output_sha256"]:
                 raise ValueError(
                     f"{case['id']}: generated trace does not match the measured reference"

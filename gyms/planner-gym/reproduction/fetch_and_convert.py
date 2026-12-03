@@ -14,6 +14,27 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+ART_PROJECTION = "artchat-20260405-with-hashes.parquet"
+
+
+def assertions_enabled_environment():
+    """Environment in which a frozen converter keeps its assertions.
+
+    The converters state their input checks as assertions and their bytes are
+    pinned, so the launcher keeps Python from stripping those checks.
+    """
+    return {k: v for k, v in os.environ.items() if k != "PYTHONOPTIMIZE"}
+
+
+def discard_incomplete_art_projection(source_dir):
+    """Remove an ART projection whose download did not finish.
+
+    The frozen converter writes the projection in place and its sidecar last,
+    and afterwards reuses whatever projection it finds.
+    """
+    projection = source_dir / ART_PROJECTION
+    if projection.exists() and not projection.with_suffix(".source.json").exists():
+        projection.unlink()
 
 
 def sha(path):
@@ -101,6 +122,8 @@ def main():
         converter = ROOT / recipe["converter"]
         if sha(converter) != recipe["converter_sha256"]:
             raise ValueError(f"Converter checksum mismatch: {converter}")
+        if ident == "art-chat":
+            discard_incomplete_art_projection(stage / "source")
         subprocess.run(
             [
                 sys.executable,
@@ -113,6 +136,7 @@ def main():
                 str(data),
             ],
             check=True,
+            env=assertions_enabled_environment(),
         )
         if sha(output) != recipe["expected_base_sha256"]:
             raise ValueError(

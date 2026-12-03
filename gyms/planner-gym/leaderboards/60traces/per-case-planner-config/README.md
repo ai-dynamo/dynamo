@@ -18,10 +18,12 @@ For each of the 60 leaderboard cases, this directory records the
 GPU, of the 5 to 15 shortlisted configurations that were run again on that case.
 It also records how that run ranks against the saved results of the other five
 planners. The Dynamo-planner row of the [leaderboard](../README.md) is these picks, run
-again with this branch's planner code from
+again at commit `451acbce6d` with that commit's planner port, simulator and
+fixed hash key, from
 [dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json)
 ([how](../../../docs/reproducibility.md#dynamo-planners-row)). In 60 of the 60 cases
-that run has exactly the goodput per GPU recorded here. The numbers below are
+that run had exactly the goodput per GPU recorded here. The match belongs to
+that commit: a replay on this tree is a new measurement. The numbers below are
 those of the runs that selected the picks.
 
 | File | Contents |
@@ -255,7 +257,10 @@ branch's planner has them through the port. The others existed in it before.
 `provenance` names the sources. `summary` holds the numbers of
 [Summary](#summary); a `single_configs` entry has the run label of the
 configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
-`ht_runs_omit`, the keys in which its HT runs differ. `seed_check` and
+`ht_runs_omit`, the keys in which its HT runs differ. A topology's
+`seed1.picks_with_seed1_run_by_planner_code` groups the picks that have a
+seed-1 run by `planner_code`, the state their seed-0 run was made on, and not
+by `planner_code_seed1`. `seed_check` and
 `holdout_check` hold the numbers quoted under [Limits](#limits). Each record of
 `cases` has these fields:
 
@@ -340,20 +345,25 @@ configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
 - **No cold start.** Every case configuration sets `cold_start_delay_s: 0`. 14
   picks make more than 1,000 scale events (the most: A-LC-S04 with 11,413). The
   picks were not run with a start-up delay.
-- **Replaying on this branch.** The planner of this branch has the eight fields,
-  and a replay stops on a `planner_config` key that `PlannerConfig` does not
-  define.
+- **Replaying.** The planner has the eight fields, and a replay stops on a
+  `planner_config` key that `PlannerConfig` does not define.
   [dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json)
-  holds the picks without the removed key (†); `scripts/prepare_comparison.py`
-  merges a case's mapping into its Dynamo-planner job, and
-  [reproducibility](../../../docs/reproducibility.md#dynamo-planners-row) has the
-  commands. The numbers repeat only with the hash key fixed (seed 0); without
-  the fixed key Dynamo-planner's results vary from run to run. The port sits on the
-  planner of commit `92d38b4ada`, which is the planner of Dynamo main at
-  `45e30e07a4` (2026-10-27); main's planner has changed since, so the port does
-  not decide as main does in every case (example: main's GPU-ceiling clamp no
-  longer grows the decode pool of a disaggregated deployment). Neither the pull
-  request's own tree nor main was run in the gym.
+  holds the picks without the removed key (†), and `scripts/prepare_comparison.py`
+  merges a case's mapping into its Dynamo-planner job. The recorded numbers
+  repeat only at commit `451acbce6d`, with its planner port, its simulator and
+  the hash key fixed (seed 0); without the fixed key that commit's
+  Dynamo-planner results vary from run to run. To repeat them, check out that
+  commit and follow its copy of
+  [reproducibility](../../../docs/reproducibility.md#dynamo-planners-row). On
+  this tree the same 60 jobs run Dynamo's own Planner, which has the pull
+  request merged, on the simulator release that Dynamo pins, and there is no
+  key to fix: that is a new measurement, not a repeat of these numbers. The
+  port sat on the planner of commit `92d38b4ada`, which is the planner of
+  Dynamo main at `45e30e07a4` (2026-10-27); main's planner had changed since,
+  so the port did not decide as main does in every case (example: main's
+  GPU-ceiling clamp no longer grows the decode pool of a disaggregated
+  deployment). When the picks were made, neither the pull request's own tree
+  nor main had been run in the gym.
 - **The untuned row is not the row the leaderboard had before.** With no knob
   set, the overlay decided as the planner of commit `92d38b4ada` in every
   comparison made; the planner source is the same at the commit of the runs and

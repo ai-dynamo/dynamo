@@ -10,8 +10,11 @@ import json
 from collections import Counter
 from pathlib import Path
 
+import pytest
 import yaml
 from autoscaling_arena.suite_config import load_suite_config
+
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 ROOT = Path(__file__).resolve().parents[1]
 
