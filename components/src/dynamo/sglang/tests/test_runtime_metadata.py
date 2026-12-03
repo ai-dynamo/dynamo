@@ -365,7 +365,6 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
     assert (reasoning_gate in runtime_config.runtime_data) is reasoning_gate_expected
     if reasoning_gate in runtime_config.runtime_data:
         assert json.loads(runtime_config.runtime_data[reasoning_gate]) is True
-    # Only a known text-only engine publishes; encoders (no engine) do not.
     modalities = runtime_config.runtime_data.get("supported_input_modalities")
     if engine is not None and not is_multimodal:
         assert json.loads(modalities) == ["text"]

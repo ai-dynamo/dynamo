@@ -4549,6 +4549,10 @@ struct ImageOmissionService {
 
 impl ImageOmissionService {
     async fn start() -> Self {
+        Self::start_with_nvext(true).await
+    }
+
+    async fn start_with_nvext(nvext_enabled: bool) -> Self {
         use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
         let (listener, port) = bind_random_port().await;
         let service = HttpService::builder()
@@ -4557,6 +4561,7 @@ impl ImageOmissionService {
             .enable_chat_endpoints(true)
             .enable_responses_endpoints(true)
             .enable_anthropic_endpoints(true)
+            .enable_nvext(nvext_enabled)
             .build()
             .unwrap();
         let state = service.state_clone();
@@ -4798,6 +4803,57 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
             }
         }
     }
+    let body = serde_json::json!({
+        "model":"text-only", "max_tokens":1, "nvext":42,
+        "messages":[{"role":"user","content":[
+            {"type":"text","text":"before"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},
+            {"type":"text","text":"after"}
+        ]}]
+    });
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(engine.messages.lock().unwrap().is_none());
+
+    let disabled_nvext = ImageOmissionService::start_with_nvext(false).await;
+    let response = disabled_nvext
+        .client
+        .post(format!(
+            "http://127.0.0.1:{}/v1/messages",
+            disabled_nvext.port
+        ))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let response_body = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{response_body}");
+    let captured = disabled_nvext
+        .engine
+        .messages
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap();
+    assert!(captured.to_string().contains("[image omitted]"));
+    assert!(disabled_nvext.engine.take_nvext().is_none());
+    let record = timeout(std::time::Duration::from_secs(5), traces.recv())
+        .await
+        .expect("disabled NvExt discarded the image payload")
+        .unwrap();
+    let snapshot = record.payload.unwrap().request.unwrap();
+    assert!(snapshot["nvext"].is_null());
+    let snapshot = snapshot.to_string();
+    assert!(snapshot.contains("image_url") && snapshot.contains("AAAA"));
+    assert!(!snapshot.contains("[image omitted]"));
+    disabled_nvext.cancel.cancel();
+    disabled_nvext.join.await.unwrap().unwrap();
     cancel.cancel();
     join.await.unwrap().unwrap();
     trace_shutdown.cancel();

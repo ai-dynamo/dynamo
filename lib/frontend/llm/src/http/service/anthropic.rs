@@ -491,24 +491,13 @@ async fn handler_anthropic_messages(
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
-    let payload_handle = if engine_selection
+    let payload_request = if engine_selection
         .as_ref()
         .is_ok_and(|(_, selected)| selected.omit_images)
         && dynamo_telemetry::request_trace::payload::capture_active()
     {
-        // Trace the converted client input before replacing its images.
-        NvCreateChatCompletionRequest::from_anthropic_for_trace(request.clone())
-            .ok()
-            .and_then(|mut snapshot| {
-                snapshot.inner.model = canonical_model.clone();
-                apply_anthropic_nvext_policy(&mut snapshot, &headers, state.nvext_enabled());
-                dynamo_telemetry::request_trace::payload::create_handle(
-                    &snapshot,
-                    &request_id,
-                    dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
-                        .map(Arc::new),
-                )
-            })
+        // Keep the client images until NvExt admission finishes.
+        Some(request.clone())
     } else {
         None
     };
@@ -538,6 +527,21 @@ async fn handler_anthropic_messages(
         AnthropicHandlerError::validation(error.to_string())
             .into_marked_response(&mut inflight_guard)
     })?;
+    let payload_handle = payload_request.and_then(|mut snapshot_request| {
+        snapshot_request.nvext = request.nvext.clone();
+        NvCreateChatCompletionRequest::from_anthropic_for_trace(snapshot_request)
+            .ok()
+            .and_then(|mut snapshot| {
+                snapshot.inner.model = canonical_model.clone();
+                apply_anthropic_nvext_policy(&mut snapshot, &headers, state.nvext_enabled());
+                dynamo_telemetry::request_trace::payload::create_handle(
+                    &snapshot,
+                    &request_id,
+                    dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
+                        .map(Arc::new),
+                )
+            })
+    });
 
     // Create request context
     let cancellation_labels = CancellationLabels {
