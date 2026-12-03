@@ -4,7 +4,7 @@
 title: Planner 设计
 ---
 
-> 面向贡献者和架构设计者的 **Tier 3 设计文档**。面向用户的文档请参阅 [Planner 指南](planner-guide.md)。
+> 面向贡献者和架构设计者的 **Tier 3 设计文档**。面向用户的文档请参阅 [Planner 概览](../../../../../../../pages/developer-guide/knowledge-base/modular-components/planner/overview.md)。
 
 ## 概览
 
