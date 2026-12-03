@@ -10,13 +10,24 @@
 //! Engines work directly with [`PreprocessedRequest`] and [`LLMEngineOutput`]
 //! — the same types the rest of the Rust pipeline uses.
 //!
+//! The crate also owns the services that run in a worker next to its engine:
+//! [`admission_gate`] (one admission gate per backend worker, in front of the engine),
+//! [`first_token`] (the first-token notification), and [`kv_publisher`] (the KV event and
+//! worker metrics publishers, the ZMQ listener and its recovery).
+//! It never depends on `dynamo-llm`, `dynamo-mocker`, or `dynamo-telemetry`;
+//! `dynamo-llm` depends on this crate.
+//!
 //! See `CLAUDE.md` in this crate for the design contract.
 
 mod adapter;
+pub mod admission_gate;
 pub mod args;
+pub mod direct;
 pub mod disagg;
 pub mod engine;
 pub mod error;
+pub mod first_token;
+pub mod kv_publisher;
 pub mod metrics;
 mod publisher;
 mod rl;
@@ -30,16 +41,22 @@ mod topology;
 mod validate;
 pub mod worker;
 
+// Only the tracing guard of the shared test helpers is used here.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../runtime/src/test_utils.rs"]
+mod test_utils;
+
 pub use args::CommonArgs;
 pub use disagg::DisaggregationMode;
-pub use dynamo_llm::model_type::ModelInput;
+pub use dynamo_model_card::model_type::ModelInput;
 pub use engine::{
     AsyncEngineContext, BootstrapInfo, CompletionUsage, ComponentSnapshot, EngineConfig,
     FinishReason, FirstTokenNotifier, GenerateContext, GuidedDecodingOptions, HEALTH_CHECK_KEY,
     KV_HINT_TRANSFER_CAPABILITY_KEY, KvEventPublisher, KvEventSource, KvHint, KvHintAction,
     KvSourceLocationsPayload, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration,
-    LogProbs, Metrics, MetricsBindings, MetricsCtx, MultimodalData, OnPublisherReady,
-    OnSnapshotPublisherReady, OutputOptions, PrefillResult, PreprocessedRequest,
+    LogProbs, Metrics, MetricsBindings, MetricsCtx, MultimodalData, MultimodalItemRef,
+    OnPublisherReady, OnSnapshotPublisherReady, OutputOptions, PrefillResult, PreprocessedRequest,
     PromptTokensDetails, RawEngine, SamplingOptions, StopConditions, StopReason, TopLogprob,
     TopLogprobs, chunk, usage,
 };

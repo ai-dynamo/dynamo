@@ -36,6 +36,21 @@ _DECODE_THROUGHPUT_SCALE_DOWN = 0.6  # util < 60%
 _DECODE_LATENCY_SCALE_UP = 0.4  # util > 40%
 _DECODE_LATENCY_SCALE_DOWN = 0.1  # util < 10%
 
+_GATE_HOLD_REASONS = frozenset(
+    {
+        "scale_cooldown",
+        "scale_down_pending_consecutive",
+        "scale_down_refused_inflight_growing",
+        "scale_down_spacing",
+    }
+)
+# Measured "hold" reasons. With Global Planner managed allocation these are
+# still published as same-count demand, so a hold can cancel older demand.
+# A tick a load gate held is such a hold: the planner wants the current count.
+_HOLD_REASONS = (
+    frozenset({"no_change", "scale_down_refused_consolidation"}) | _GATE_HOLD_REASONS
+)
+
 # -- Fixed parameters of the load gates -------------------------------------
 # Arrivals the request-flow window needs before the in-flight veto applies:
 # a completion ratio over fewer requests is noise.
@@ -78,6 +93,10 @@ class EmittedLoadChange:
     ready_prefill: int
     ready_decode: int
     cooldown_until_s: dict[str, float]
+    # Gate state, kept for a reduction under Global Planner managed
+    # allocation only.
+    down_streak: Optional[dict[str, int]] = None
+    last_scale_down_s: Optional[dict[str, float]] = None
 
 
 class LoadScalingMixin:
@@ -208,7 +227,12 @@ class LoadScalingMixin:
             # cancel replicas that are still starting.
             if budget_reason is not None:
                 self._diag_load_reason = budget_reason
-            return None
+            if not (
+                self._config.global_planner_managed_allocation
+                and self._diag_load_reason in _HOLD_REASONS
+                and not self._pending_startup(component)
+            ):
+                return None
 
         if desired < num_workers + self._pending_startup(component):
             if desired > original_desired:
@@ -217,7 +241,7 @@ class LoadScalingMixin:
                 self._diag_load_reason = "scale_down"
         elif desired > num_workers:
             self._diag_load_reason = "scale_up"
-        else:
+        elif not load_unchanged:
             self._diag_load_reason = "no_change"
         if budget_reason is not None:
             self._diag_load_reason = budget_reason
@@ -462,6 +486,21 @@ class LoadScalingMixin:
                     if candidate is not None and candidate != "no_change":
                         self._diag_load_reason = candidate
                         break
+            if self._config.global_planner_managed_allocation:
+                # Preserve measured ready-equal demand, but never manufacture
+                # demand for a role whose observation/model was unavailable.
+                hold_p = (
+                    final_p
+                    if p_desired is not None or p_reason in _HOLD_REASONS
+                    else None
+                )
+                hold_d = (
+                    final_d
+                    if d_desired is not None or d_reason in _HOLD_REASONS
+                    else None
+                )
+                if hold_p is not None or hold_d is not None:
+                    return ScalingDecision(num_prefill=hold_p, num_decode=hold_d)
             return None
 
         logger.info(
@@ -495,7 +534,7 @@ class LoadScalingMixin:
                 if idle_target is not None
                 else self._agg_easy_decision(fpm_stats, num_workers)
             )
-            idle_gate_reason: Optional[str] = None
+            held_gate_reason: Optional[str] = None
             if self._load_gates_enabled():
                 desired, gate_reason = self._gate_pool_wishes(
                     {
@@ -513,7 +552,7 @@ class LoadScalingMixin:
                     # A gate held the idle scale-down. Hold at the current
                     # count so that min_endpoint and the throughput lower
                     # bound still apply.
-                    idle_gate_reason = gate_reason
+                    held_gate_reason = gate_reason
                     desired = num_workers
             self._record_load_scale_up("decode", num_workers, desired)
             target = self._throughput_scale_down("decode", num_workers, desired)
@@ -522,7 +561,19 @@ class LoadScalingMixin:
             # For agg easy mode, we directly get a single decision
             # _agg_easy_decision already sets _diag_load_reason before returning None
             if desired is None:
-                return None
+                if (
+                    self._config.global_planner_managed_allocation
+                    and (
+                        self._diag_load_reason == "no_change"
+                        or self._diag_load_reason in _GATE_HOLD_REASONS
+                    )
+                    and not self._pending_num_d
+                ):
+                    if self._diag_load_reason in _GATE_HOLD_REASONS:
+                        held_gate_reason = self._diag_load_reason
+                    desired = num_workers
+                else:
+                    return None
 
             if (self._pending_num_p or self._pending_num_d) and desired > num_workers:
                 return None
@@ -534,10 +585,16 @@ class LoadScalingMixin:
                 desired,
                 "decode",
             )
-            if idle_gate_reason is not None and desired == num_workers:
-                # Still held after the floors: keep the gate's reason and do
-                # not emit a ready-equal target (it would cancel startups).
-                self._diag_load_reason = budget_reason or idle_gate_reason
+            if held_gate_reason is not None and desired == num_workers:
+                # Still held after the floors: keep the gate's reason. A
+                # ready-equal target would cancel startups, so it is emitted
+                # only as a Global Planner hold with nothing starting.
+                self._diag_load_reason = budget_reason or held_gate_reason
+                if (
+                    self._config.global_planner_managed_allocation
+                    and not self._pending_num_d
+                ):
+                    return ScalingDecision(num_decode=desired)
                 return None
 
             if desired < num_workers + self._pending_num_d:
@@ -556,6 +613,7 @@ class LoadScalingMixin:
                 idle_target is not None
                 and desired == num_workers
                 and not self._pending_num_d
+                and not self._config.global_planner_managed_allocation
             ):
                 return None
             logger.info("Agg load scaling: %s -> %s", num_workers, desired)
@@ -678,6 +736,11 @@ class LoadScalingMixin:
                 )
             if gate_reason is not None and budget_reason is None and not floor_capped:
                 self._diag_load_reason = gate_reason
+            if (
+                self._config.global_planner_managed_allocation
+                and not self._pending_num_d
+            ):
+                return ScalingDecision(num_decode=desired)
             return None
 
         if desired < num_workers + self._pending_num_d:
@@ -904,6 +967,12 @@ class LoadScalingMixin:
         num_workers: int,
         max_tokens: int,
     ) -> Optional[int]:
+        if not self._agg_regression.has_live_prefill:
+            # Hold the pool while TTFT is unknown; a missing sub-decision
+            # would allow decode alone to authorize shrinking the shared pool.
+            self._diag_load_reason = "scale_down_refused_consolidation"
+            return num_workers
+
         kv_hit_rate = self._last_kv_hit_rate
         sensitivity = self._config.load_scaling_down_sensitivity / 100.0
         consolidation = num_workers / (num_workers - 1) if num_workers > 1 else 1.0
@@ -1428,6 +1497,7 @@ class LoadScalingMixin:
         )
 
     def _pool_gpu_cost(self, component: str) -> int:
+        """GPUs of one replica of the pool; an unknown cost counts as one."""
         caps = (
             self._capabilities.prefill
             if component == "prefill"
@@ -1551,8 +1621,9 @@ class LoadScalingMixin:
     def _warn_request_flow_never_fed(self) -> None:
         """Warn once when a gate that reads the request flow runs without it.
 
-        Only a host that fills ``TickInput.request_flow`` feeds it. Without
-        it the in-flight veto and the scale-down spacing never apply.
+        Only a host that fills ``TickInput.request_flow`` feeds it: a live
+        planner on its throughput ticks, replay on every tick. Without it
+        the in-flight veto and the scale-down spacing never apply.
         """
         cfg = self._config
         if self._request_flow_warned or self._request_flow.fed:
@@ -1574,10 +1645,12 @@ class LoadScalingMixin:
         self._request_flow_warned = True
         logger.warning(
             "load_scale_down_min_completion_ratio or "
-            "load_scale_down_spacing_request_factor is set but the host has "
-            "reported no request flow (TickInput.request_flow) in the first "
-            "%.0f s: the in-flight veto and the scale-down spacing are off "
-            "until it does",
+            "load_scale_down_spacing_request_factor is set but the planner "
+            "has received no request flow in the first %.0f s: the in-flight "
+            "veto and the scale-down spacing are off until it does. A live "
+            "planner reads the flow with the traffic metrics of throughput "
+            "scaling (enable_throughput_scaling) and has none while the "
+            "started or the completed request count returns no data",
             grace_s,
         )
 
@@ -1620,26 +1693,38 @@ class LoadScalingMixin:
                 self._load_down_streak[pool] = 0
         if not moved:
             return
+        # Under Global Planner managed allocation a reduction records the
+        # gate state it starts from: ``_reconcile_dropped_load_change``
+        # restores it when the reduction is not granted by the next load tick.
+        keeps_gates = self._config.global_planner_managed_allocation and any(
+            delta < 0 for delta in moved.values()
+        )
+        streak_before = dict(self._load_down_streak) if keeps_gates else None
+        spacing_before = dict(self._last_scale_down_s) if keeps_gates else None
         self._load_down_streak = {"prefill": 0, "decode": 0}
         if self._clock_now_s is None:
             return
         for pool, delta in moved.items():
             if delta < 0:
                 self._last_scale_down_s[pool] = self._clock_now_s
-        if not by_load or self._config.load_scale_cooldown_seconds <= 0:
-            return
-        # A change emitted while replicas are starting keeps its cooldown:
+        starts_cooldown = bool(by_load) and (
+            self._config.load_scale_cooldown_seconds > 0
+        )
+        # A change emitted while replicas are starting gives nothing back:
         # once they are given up the fleet looks as if nothing was applied.
-        if not starting:
+        if not starting and (starts_cooldown or keeps_gates):
             self._load_emitted_from = EmittedLoadChange(
                 ready_prefill=self._num_p_workers,
                 ready_decode=self._num_d_workers,
                 cooldown_until_s=dict(self._load_cooldown_until_s),
+                down_streak=streak_before,
+                last_scale_down_s=spacing_before,
             )
-        # Per pool: a change of one pool does not hold the other.
-        until_s = self._clock_now_s + self._config.load_scale_cooldown_seconds
-        for pool in by_load:
-            self._load_cooldown_until_s[pool] = until_s
+        if starts_cooldown:
+            # Per pool: a change of one pool does not hold the other.
+            until_s = self._clock_now_s + self._config.load_scale_cooldown_seconds
+            for pool in by_load:
+                self._load_cooldown_until_s[pool] = until_s
 
     # ------------------------------------------------------------------
     # Throughput next to the load loop: lower bound and feedforward

@@ -5,12 +5,13 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use clap::Args;
-use dynamo_backend_common::CommonArgs;
+use dynamo_backend_common::error::invalid_argument;
+use dynamo_backend_common::{CommonArgs, DynamoError};
 
 use crate::GrpcEndpoint;
 
 const DEFAULT_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_GRPC_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+const DEFAULT_GRPC_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const DEFAULT_GRPC_RETRY_INTERVAL_SECS: u64 = 1;
 const DEFAULT_GRPC_STARTUP_DEADLINE_SECS: u64 = 1800;
 
@@ -21,9 +22,10 @@ fn parse_grpc_endpoint(raw: &str) -> Result<GrpcEndpoint, String> {
 /// CLI flags shared by gRPC sidecars.
 #[derive(Args, Clone, Debug)]
 pub struct GrpcTransportArgs {
-    /// Number of parallel sidecar gRPC connections. The default of eight was
-    /// sufficient in sidecar load tests to avoid connection-level throttling
-    /// at high request concurrency.
+    /// Number of parallel sidecar gRPC connections. Each HTTP/2 connection
+    /// serializes all of its streams' per-message work behind one lock, so
+    /// spreading high request concurrency over more connections keeps that
+    /// lock from being contended.
     #[arg(
         long = "grpc-connections",
         env = "DYN_SIDECAR_GRPC_CONNECTIONS",
@@ -97,6 +99,31 @@ pub struct GrpcTransportConfig {
     pub startup_deadline: Duration,
 }
 
+impl GrpcTransportConfig {
+    /// Reject a zero retry interval, connect-attempt timeout or startup
+    /// deadline, which the sidecar's flags cannot produce and a typed caller
+    /// can; and a startup deadline the clock cannot represent. A zero retry
+    /// interval would retry without a pause until the startup deadline. A zero
+    /// connect-attempt timeout leaves each TCP connect a race against an
+    /// immediate timer, and is also the engines' Abort and health-watch
+    /// timeout.
+    pub fn validate(&self) -> Result<(), DynamoError> {
+        for (field, value) in [
+            ("retry_interval", self.retry_interval),
+            ("connect_attempt_timeout", self.connect_attempt_timeout),
+            ("startup_deadline", self.startup_deadline),
+        ] {
+            if value.is_zero() {
+                return Err(invalid_argument(format!(
+                    "`transport.{field}` must be greater than zero"
+                )));
+            }
+        }
+        crate::startup_deadline(self.startup_deadline)?;
+        Ok(())
+    }
+}
+
 impl Default for GrpcTransportConfig {
     fn default() -> Self {
         Self {
@@ -114,7 +141,7 @@ mod tests {
 
     use clap::Parser;
 
-    use super::SidecarArgs;
+    use super::{GrpcTransportConfig, SidecarArgs};
 
     #[derive(Parser)]
     struct TestArgs {
@@ -123,11 +150,44 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_duration_is_rejected() {
+        GrpcTransportConfig::default().validate().unwrap();
+        let zero = Duration::ZERO;
+        let defaults = GrpcTransportConfig::default();
+        for (field, config) in [
+            (
+                "retry_interval",
+                GrpcTransportConfig {
+                    retry_interval: zero,
+                    ..defaults
+                },
+            ),
+            (
+                "connect_attempt_timeout",
+                GrpcTransportConfig {
+                    connect_attempt_timeout: zero,
+                    ..defaults
+                },
+            ),
+            (
+                "startup_deadline",
+                GrpcTransportConfig {
+                    startup_deadline: zero,
+                    ..defaults
+                },
+            ),
+        ] {
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
+    }
+
+    #[test]
     fn parses_defaults_and_overrides() {
         let defaults = TestArgs::try_parse_from(["test", "--grpc-endpoint", "127.0.0.1:50051"])
             .expect("parse defaults");
         let config = defaults.sidecar.grpc.config();
-        assert_eq!(config.connections.get(), 8);
+        assert_eq!(config.connections.get(), 32);
         assert_eq!(config.connect_attempt_timeout, Duration::from_secs(30));
         assert_eq!(config.retry_interval, Duration::from_secs(1));
         assert_eq!(config.startup_deadline, Duration::from_secs(1800));

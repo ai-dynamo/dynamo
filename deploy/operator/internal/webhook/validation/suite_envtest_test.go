@@ -20,8 +20,10 @@ import (
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	nvidiacomv1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gpu"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
+	webhookdefaulting "github.com/ai-dynamo/dynamo/deploy/operator/internal/webhook/defaulting"
 	webhooksetup "github.com/ai-dynamo/dynamo/deploy/operator/internal/webhook/setup"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -30,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
@@ -65,6 +68,9 @@ var (
 	// Fixture barriers observe the same cache used by webhook validation.
 	admissionReader client.Reader
 
+	// Hardware that the v1beta2 defaulter discovers; tests set it before each case.
+	admissionHardware = &fakeHardwareDiscoverer{}
+
 	// Admission cases must remain sequential because they share this gate and a cluster-scoped topology fixture.
 	admissionGate = &mutableFeatureGate{}
 	admissionEnv  = operatorenv.New(operatorenv.Options{
@@ -91,7 +97,37 @@ func setupAdmissionWebhooks(mgr ctrl.Manager, opts operatorenv.WebhookSetupOptio
 		OperatorVersion:   opts.OperatorVersion,
 		OperatorPrincipal: opts.OperatorPrincipal,
 		Gate:              admissionGate,
+		DGDRV1beta2: webhookdefaulting.DGDRV1beta2Options{
+			Hardware: admissionHardware,
+		},
 	})
+}
+
+// fakeHardwareDiscoverer stands in for the cluster's GPU discovery. Cases run sequentially,
+// so a plain mutex-guarded value is enough.
+type fakeHardwareDiscoverer struct {
+	mu    sync.Mutex
+	found gpu.GPUInfo
+	err   error
+}
+
+func (f *fakeHardwareDiscoverer) set(found gpu.GPUInfo, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.found, f.err = found, err
+}
+
+func (f *fakeHardwareDiscoverer) Discover(context.Context, nvidiacomv1beta1.GPUSKUType) (*gpu.GPUInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	found := f.found
+	return &found, f.err
+}
+
+func setAdmissionH100Topology() {
+	admissionHardware.set(gpu.GPUInfo{
+		System: "h100_sxm", GPUsPerNode: 8, NodesWithGPUs: 1, TotalGPUs: 8, SelectedShapeGPUs: 8,
+	}, nil)
 }
 
 type mutableFeatureGate struct {
@@ -119,14 +155,20 @@ type admissionTestCase struct {
 	gates              features.Gate
 	seedGates          *features.Gates
 	seedWithoutWebhook bool
+	statusOnly         bool
 	terminating        bool
 	username           string
+
+	// beforeUpdate runs after the old state is seeded and before the update is submitted. Use
+	// it to change what the webhooks see between the two writes, such as hardware discovery.
+	beforeUpdate func(*testing.T)
 
 	wantSchemaError   string
 	wantCELError      string
 	wantStatusError   string
 	wantAdmissionErrs []string
 	wantWebhookErrors []string
+	wantFieldErrors   field.ErrorList
 	wantWarnings      []string
 	notWantError      string
 }
@@ -166,12 +208,28 @@ func runAdmissionTest(t *testing.T, test admissionTestCase) *unstructured.Unstru
 			old = beginTermination(t, seedClient, old)
 		}
 
+		if test.beforeUpdate != nil {
+			test.beforeUpdate(t)
+		}
+
 		t.Log("Submit the update request through the Kubernetes API server")
 		warnings.clear()
 		oldFixture, _ := admissionObject(t, test.oldObject, env.Namespace(), nil)
 		current = applyAdmissionFixtureChanges(old, oldFixture, current)
 		current.SetResourceVersion(old.GetResourceVersion())
-		result, err = resourceClient.Update(t.Context(), current, metav1.UpdateOptions{})
+		if test.statusOnly {
+			t.Log("Write the status subresource while leaving the immutable spec unchanged")
+			status, found, statusErr := unstructured.NestedMap(mustUnstructured(t, test.object), "status")
+			if statusErr != nil || !found {
+				t.Fatalf("read status update fixture: found=%v, err=%v", found, statusErr)
+			}
+			if statusErr := unstructured.SetNestedMap(current.Object, status, "status"); statusErr != nil {
+				t.Fatalf("set status update fixture: %v", statusErr)
+			}
+			result, err = resourceClient.UpdateStatus(t.Context(), current, metav1.UpdateOptions{})
+		} else {
+			result, err = resourceClient.Update(t.Context(), current, metav1.UpdateOptions{})
+		}
 	}
 
 	t.Log("Compare the API server admission result with the table expectations")
@@ -186,6 +244,9 @@ func runAdmissionTest(t *testing.T, test admissionTestCase) *unstructured.Unstru
 		assertAdmissionStatusError(t, err, wantStatusError)
 	} else {
 		assertAdmissionErrors(t, err, wantErrors, test.notWantError)
+	}
+	if len(test.wantFieldErrors) != 0 {
+		assertAdmissionFieldErrors(t, err, test.wantFieldErrors)
 	}
 	wantWarnings := rewriteExpectedNamespace(test.wantWarnings, originalNamespace, env.Namespace())
 	if got := warnings.list(); !slices.Equal(got, wantWarnings) {
@@ -261,6 +322,10 @@ func admissionResource(t *testing.T, kind string) string {
 		return "dynamographdeployments"
 	case "DynamoGraphDeploymentRequest":
 		return "dynamographdeploymentrequests"
+	case "DynamoGraphDeploymentRun":
+		return "dynamographdeploymentruns"
+	case "DynamoGraphDeploymentCandidate":
+		return "dynamographdeploymentcandidates"
 	default:
 		t.Fatalf("unsupported admission kind %q", kind)
 		return ""
@@ -287,6 +352,10 @@ func admissionGVK(t *testing.T, object runtime.Object) schema.GroupVersionKind {
 		return nvidiacomv1beta1.DynamoGraphDeploymentRequestGVK
 	case *nvidiacomv1beta2.DynamoGraphDeploymentRequest:
 		return nvidiacomv1beta2.DynamoGraphDeploymentRequestGVK
+	case *nvidiacomv1beta2.DynamoGraphDeploymentRun:
+		return nvidiacomv1beta2.DynamoGraphDeploymentRunGVK
+	case *nvidiacomv1beta2.DynamoGraphDeploymentCandidate:
+		return nvidiacomv1beta2.DynamoGraphDeploymentCandidateGVK
 	default:
 		t.Fatalf("unsupported admission object type %T", object)
 		return schema.GroupVersionKind{}
@@ -531,6 +600,9 @@ func expectedAdmissionErrors(t *testing.T, test admissionTestCase) []string {
 	if len(test.wantWebhookErrors) != 0 {
 		categories++
 	}
+	if len(test.wantFieldErrors) != 0 {
+		categories++
+	}
 	if categories > 1 {
 		t.Fatal("one admission stage cannot have multiple error expectations")
 	}
@@ -543,7 +615,33 @@ func expectedAdmissionErrors(t *testing.T, test admissionTestCase) []string {
 	if len(test.wantAdmissionErrs) != 0 {
 		return test.wantAdmissionErrs
 	}
+	if len(test.wantFieldErrors) != 0 {
+		messages := make([]string, len(test.wantFieldErrors))
+		for i, err := range test.wantFieldErrors {
+			messages[i] = err.Error()
+		}
+		return messages
+	}
 	return test.wantWebhookErrors
+}
+
+func assertAdmissionFieldErrors(t *testing.T, err error, want field.ErrorList) {
+	t.Helper()
+	status, ok := err.(apierrors.APIStatus)
+	if !ok || status.Status().Details == nil {
+		t.Fatalf("admission error = %T %v, want typed field causes", err, err)
+	}
+
+	// Compare cause types and paths as well as messages, preserving traversal order.
+	causes := make([]metav1.StatusCause, len(want))
+	for i, expected := range want {
+		causes[i] = metav1.StatusCause{
+			Type: metav1.CauseType(expected.Type), Field: expected.Field, Message: expected.ErrorBody(),
+		}
+	}
+	if got := status.Status().Details.Causes; !reflect.DeepEqual(got, causes) {
+		t.Fatalf("admission field causes = %#v, want %#v", got, causes)
+	}
 }
 
 func assertAdmissionStatusError(t *testing.T, err error, want string) {

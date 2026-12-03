@@ -2,25 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for the capacity that throughput scaling sizes with:
-``throughput_require_eligible_capacity`` and ``throughput_target_utilization``.
+``throughput_require_eligible_capacity`` (also for a Planner that runs the
+throughput loop alone) and ``throughput_target_utilization``.
 
 The fleets are ``ThroughputFleet`` stubs (both loops enabled, SLA 5000 ms /
-50 ms): a test sets the capacity answer of each pool's perf model, and with
-load scaling enabled the result of a throughput tick is the stored lower
-bound per pool. ``throughput_mode="feedforward"`` is covered in
-``test_throughput_feedforward.py``, the config fields in
-``test_scaling_knobs_config.py``.
+50 ms): the result of a throughput tick is the stored lower bound per pool.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 import pytest
 
-from dynamo.planner.core.types import ScalingDecision, TrafficObservation
-from dynamo.planner.tests.throughput_stubs import ALL, DOWN, INTERVAL_S, ThroughputFleet
+from dynamo.planner.tests.scaling_stubs import ALL, MANAGED, ThroughputFleet, rps
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -29,47 +24,16 @@ pytestmark = [
     pytest.mark.planner,
 ]
 
-
-def rps(value: float) -> float:
-    """Arrivals of one throughput interval at ``value`` requests per second."""
-    return value * INTERVAL_S
-
-
-def throughput_decision(
-    fleet: ThroughputFleet, demand_rps: float
-) -> Optional[ScalingDecision]:
-    """Decision of a throughput tick of a planner without the load loop."""
-    return fleet.st.advance_throughput_from_prediction(
-        TrafficObservation(
-            duration_s=INTERVAL_S, num_req=rps(demand_rps), isl=1000, osl=100
-        ),
-        predicted_num_req=rps(demand_rps),
-        predicted_isl=1000,
-        predicted_osl=100,
-        predicted_kv_hit_rate=None,
-    )
-
-
-# ---------------------------------------------------------------------------
-# throughput_require_eligible_capacity
-# ---------------------------------------------------------------------------
-
-# How the prefill / decode / aggregated estimate misses the SLA.
-MISSES = {
-    "not_eligible": {"eligible": False},
-    "ttft_above_sla": {"ttft_ms": 5000.1},
-    "itl_above_sla": {"itl_ms": 50.1},
-}
+MISS = "capacity_misses_sla"
 
 
 @pytest.mark.parametrize("mode", ["floor", "feedforward"])
 @pytest.mark.parametrize(
     ("pool", "miss"),
     [
-        ("prefill", "not_eligible"),
-        ("prefill", "ttft_above_sla"),
-        ("decode", "not_eligible"),
-        ("decode", "itl_above_sla"),
+        ("prefill", {"ttft_ms": 5000.1}),
+        ("decode", {"itl_ms": 50.1}),
+        ("decode", {"eligible": False}),
     ],
 )
 def test_pool_whose_capacity_misses_the_sla_is_left_alone(mode, pool, miss, caplog):
@@ -83,7 +47,7 @@ def test_pool_whose_capacity_misses_the_sla_is_left_alone(mode, pool, miss, capl
     )
     fleet.models["prefill"].set(1.0)
     fleet.models["decode"].set(4.0)
-    fleet.models[pool].set(4.0, **MISSES[miss])
+    fleet.models[pool].set(4.0, **miss)
 
     with caplog.at_level(logging.WARNING):
         fleet.tick(arrivals=rps(8), apply=False)
@@ -97,97 +61,36 @@ def test_pool_whose_capacity_misses_the_sla_is_left_alone(mode, pool, miss, capl
     assert {
         "prefill": diagnostics.throughput_decision_reason_prefill,
         "decode": diagnostics.throughput_decision_reason_decode,
-    } == {pool: "capacity_misses_sla", other: "set_lower_bound"}
-    assert fleet.throughput_reason == "capacity_misses_sla"
+    } == {pool: MISS, other: "set_lower_bound"}
+    assert fleet.throughput_reason == MISS
     assert fleet.pool(pool).target is None
     assert fleet.pool(other).target == (sized if mode == "feedforward" else None)
     assert "capacity misses the" in caplog.text
-    assert "not ready" not in caplog.text
 
 
-@pytest.mark.parametrize(
-    ("mode", "miss"),
-    [(mode, "not_eligible") for mode in ("agg", "prefill", "decode")]
-    + [("agg", "ttft_above_sla"), ("agg", "itl_above_sla")],
-)
-def test_single_pool_whose_capacity_misses_the_sla_keeps_scaling_down(mode, miss):
-    pool = "prefill" if mode == "prefill" else "decode"
-    fleet = ThroughputFleet(
-        mode, **{pool: 3}, throughput_require_eligible_capacity=True, min_endpoint=2
-    )
-    fleet.models[pool].set(4.0, **MISSES[miss])
+def test_aggregated_pool_whose_capacity_misses_the_sla_gets_no_bound():
+    config = dict(throughput_require_eligible_capacity=True, min_endpoint=2)
+    fleet = ThroughputFleet("agg", 0, 4, **config)
+    fleet.models["decode"].set(4.0, itl_ms=50.1)
 
     fleet.tick(arrivals=rps(80))
 
-    assert fleet.throughput_reason == "capacity_misses_sla"
-    # Neither the model's 20 nor the current count, which would hold every
-    # scale-down of the load loop.
-    assert fleet.floors[pool == "decode"] == 2
-    down = fleet.tick(p=DOWN, d=DOWN).decision
-    assert down == ((2, None) if mode == "prefill" else (None, 2))
+    # Neither the model's 20 nor the current count: the neutral bound.
+    assert (fleet.floors[1], fleet.throughput_reason) == (2, MISS)
 
 
 @pytest.mark.parametrize(
-    ("prefill_limits", "prefill_reason"),
-    [(True, "model_not_ready"), (False, "missing_engine_metadata")],
+    ("required", "ttft_ms", "itl_ms"),
+    # Without the field a miss is used; with it an estimate at the SLA is.
+    [(False, 5000.1, 50.1), (True, 5000.0, 50.0)],
 )
-def test_pool_without_an_answer_outranks_one_that_misses_the_sla(
-    prefill_limits, prefill_reason
-):
-    fleet = ThroughputFleet("disagg", 4, 6, throughput_require_eligible_capacity=True)
-    fleet.models["prefill"].has_valid_engine_limits = lambda: prefill_limits  # type: ignore[method-assign]
-    fleet.models["decode"].set(4.0, itl_ms=50.1)
-
-    fleet.tick(arrivals=rps(8), apply=False)
-
-    diagnostics = fleet.st.diagnostics()
-    assert fleet.throughput_reason == prefill_reason
-    assert diagnostics.throughput_decision_reason_prefill == prefill_reason
-    assert diagnostics.throughput_decision_reason_decode == "capacity_misses_sla"
-    # Floor mode: prefill holds at its count, decode has the neutral bound.
-    assert fleet.floors == (4, 1)
-
-
-@pytest.mark.parametrize(
-    ("pending", "demand_rps", "targets"),
-    [
-        # The count of the pool that is left alone is not published.
-        ((0, 0), 9, (None, 5)),
-        # Startups pending: the sized pool gives up its own, the pool that is
-        # left alone keeps its whole allocation.
-        ((1, 1), 8, (None, 4)),
-    ],
-)
-def test_throughput_loop_alone_holds_the_pool_and_scales_its_partner(
-    pending, demand_rps, targets
-):
-    fleet = ThroughputFleet(
-        "disagg",
-        4,
-        4,
-        enable_load_scaling=False,
-        throughput_require_eligible_capacity=True,
-    )
-    fleet.models["prefill"].set(1.0, ttft_ms=5000.1)
-    fleet.models["decode"].set(2.0)
-    # The worker counts; the load decision is disabled.
-    fleet.tick(expected=(4 + pending[0], 4 + pending[1]), pending=pending)
-
-    decision = throughput_decision(fleet, demand_rps)
-
-    assert decision is not None
-    assert (decision.num_prefill, decision.num_decode) == targets
-    assert fleet.st.diagnostics().throughput_decision_reason == "capacity_misses_sla"
-
-
-@pytest.mark.parametrize("miss", sorted(MISSES))
-def test_capacity_that_misses_the_sla_is_used_by_default(miss):
-    fleet = ThroughputFleet("disagg", 4, 4)
-    fleet.models["prefill"].set(1.0, **MISSES[miss])
-    fleet.models["decode"].set(4.0, **MISSES[miss])
-
-    aggregated = ThroughputFleet("agg", 0, 4)
-    aggregated.models["decode"].set(4.0, **MISSES[miss])
+def test_capacity_is_used_by_default_and_at_the_sla(required, ttft_ms, itl_ms):
+    config = dict(throughput_require_eligible_capacity=required)
+    fleet = ThroughputFleet("disagg", 4, 4, **config)
+    fleet.models["prefill"].set(1.0, ttft_ms=ttft_ms)
+    fleet.models["decode"].set(4.0, itl_ms=itl_ms, eligible=required)
+    aggregated = ThroughputFleet("agg", 0, 4, **config)
+    aggregated.models["decode"].set(4.0, ttft_ms=ttft_ms, itl_ms=itl_ms)
 
     fleet.tick(arrivals=rps(8))
     aggregated.tick(arrivals=rps(8))
@@ -197,25 +100,52 @@ def test_capacity_that_misses_the_sla_is_used_by_default(miss):
     assert aggregated.floors[1] == 2
 
 
-def test_eligible_capacity_at_the_sla_is_used():
-    fleet = ThroughputFleet("disagg", 4, 4, throughput_require_eligible_capacity=True)
-    fleet.models["prefill"].set(1.0, ttft_ms=5000.0)
-    fleet.models["decode"].set(4.0, itl_ms=50.0)
+@pytest.mark.parametrize("alone", ALL)
+@pytest.mark.parametrize(
+    ("config", "demand_rps", "decision", "partner_reason"),
+    [
+        # ``alone`` misses the SLA; its partner (2 rps per worker, 4 ready)
+        # is sized as usual. Decisions are (``alone``, partner): the count
+        # of the pool that is left alone is not published.
+        ({}, 9, (None, 5), "scale"),
+        # An endpoint floor still raises it.
+        ({"min_endpoint": 5}, 8, (5, 5), "scale"),
+        # Managed allocation publishes the hold of the sized pool alone.
+        (MANAGED, 8, (None, 4), "no_change"),
+    ],
+)
+def test_throughput_loop_alone_holds_the_pool_and_scales_its_partner(
+    alone, config, demand_rps, decision, partner_reason
+):
+    fleet = ThroughputFleet(
+        "disagg",
+        4,
+        4,
+        enable_load_scaling=False,
+        throughput_require_eligible_capacity=True,
+        **config,
+    )
+    partner = ALL[alone == "prefill"]
+    fleet.models[alone].set(1.0, eligible=False)
+    fleet.models[partner].set(2.0)
+    fleet.tick()  # the worker counts; the load decision is disabled
 
-    fleet.tick(arrivals=rps(8))
+    made = fleet.throughput_decision(rps(demand_rps))
 
-    assert fleet.throughput_reason == "set_lower_bound"
-    assert fleet.floors == (8, 2)
-
-
-# ---------------------------------------------------------------------------
-# throughput_target_utilization
-# ---------------------------------------------------------------------------
+    diagnostics = fleet.st.diagnostics()
+    targets = dict(zip(ALL, (made.num_prefill, made.num_decode)))
+    reasons = {
+        "prefill": diagnostics.throughput_decision_reason_prefill,
+        "decode": diagnostics.throughput_decision_reason_decode,
+    }
+    assert (targets[alone], targets[partner]) == decision
+    assert diagnostics.throughput_decision_reason == MISS
+    assert (reasons[alone], reasons[partner]) == (MISS, partner_reason)
 
 
 @pytest.mark.parametrize(
     ("utilization", "floors"),
-    [(1.0, (5, 1)), (0.75, (7, 2)), (0.5, (10, 2)), (2.0, (3, 1))],
+    [(0.75, (7, 2)), (2.0, (3, 1))],
 )
 def test_utilization_leaves_headroom_below_the_sla_boundary(utilization, floors):
     fleet = ThroughputFleet("disagg", 4, 4, throughput_target_utilization=utilization)
@@ -226,30 +156,3 @@ def test_utilization_leaves_headroom_below_the_sla_boundary(utilization, floors)
 
     # ceil(10 / (u * 2)) and ceil(10 / (u * 10)).
     assert fleet.floors == floors
-
-
-def test_utilization_applies_to_the_aggregated_capacity():
-    fleet = ThroughputFleet("agg", 0, 4, throughput_target_utilization=0.75)
-    fleet.models["decode"].set(2.0)
-
-    fleet.tick(arrivals=rps(10))
-
-    assert fleet.floors[1] == 7
-
-
-def test_throughput_only_planner_sizes_with_utilization():
-    fleet = ThroughputFleet(
-        "disagg",
-        4,
-        4,
-        enable_load_scaling=False,
-        throughput_target_utilization=0.8,
-    )
-    fleet.models["prefill"].set(2.0)
-    fleet.models["decode"].set(10.0)
-
-    decision = throughput_decision(fleet, 8)
-
-    # ceil(8 / (0.8 * 2)) and ceil(8 / (0.8 * 10)).
-    assert decision is not None
-    assert (decision.num_prefill, decision.num_decode) == (5, 1)

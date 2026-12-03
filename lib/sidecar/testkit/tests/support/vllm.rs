@@ -9,19 +9,19 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
-use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_mocker::common::protocols::EngineType;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_common::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
-use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
-use dynamo_vllm_sidecar::VllmSidecarEngine;
-use dynamo_vllm_sidecar::proto::{
+use dynamo_vllm::VllmEngine;
+use dynamo_vllm::proto::{
     self as pb,
     control_server::{Control, ControlServer},
     inference_server::{Inference, InferenceServer},
 };
+use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
 use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -46,9 +46,21 @@ pub struct Fixture {
     reasoning_parser: Arc<Mutex<String>>,
     readiness: watch::Sender<Option<bool>>,
     health_received: watch::Receiver<bool>,
+    health: tonic_health::server::HealthReporter,
 }
 
 impl Fixture {
+    /// Sets what `Watch` reports for overall health (`""`); `Check` follows
+    /// `set_health` instead.
+    pub async fn set_overall_serving(&self, is_serving: bool) {
+        let status = if is_serving {
+            tonic_health::ServingStatus::Serving
+        } else {
+            tonic_health::ServingStatus::NotServing
+        };
+        self.health.set_service_status("", status).await;
+    }
+
     pub fn set_reasoning_parser(&self, parser: &str) {
         *self.reasoning_parser.lock().unwrap() = parser.to_owned();
     }
@@ -65,7 +77,7 @@ impl Fixture {
 }
 
 impl SidecarFixture for Fixture {
-    type Engine = VllmSidecarEngine;
+    type Engine = VllmEngine;
     type Protocol = Adapter;
     const GENERATE_OPENING: GenerateOpening = GenerateOpening::WaitsForHeaders;
 
@@ -107,7 +119,7 @@ impl SidecarFixture for Fixture {
         let (readiness, is_healthy) = watch::channel(Some(true));
         let (health_requested, health_received) = watch::channel(false);
         let health_service = HealthServer::new(ControlledHealth {
-            inner: tonic_health::server::HealthService::from_health_reporter(health),
+            inner: tonic_health::server::HealthService::from_health_reporter(health.clone()),
             is_healthy,
             health_requested,
         });
@@ -137,6 +149,7 @@ impl SidecarFixture for Fixture {
             reasoning_parser,
             readiness,
             health_received,
+            health,
         }
     }
 
@@ -154,13 +167,15 @@ impl SidecarFixture for Fixture {
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
         ];
-        tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)).unwrap().0)
+        let args = <dynamo_vllm_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        VllmEngine::connect(args.unwrap().engine_options())
             .await
             .unwrap()
+            .0
     }
 
     fn eof_error() -> BackendError {
-        BackendError::Unknown
+        BackendError::StreamIncomplete
     }
 
     fn native_model(request: &pb::GenerateRequest) -> Option<&str> {
@@ -283,20 +298,13 @@ impl WireFixture for Fixture {
         for (candidates, (native, index)) in alternatives.iter().zip(native_positions) {
             assert_eq!(
                 candidates.len(),
-                request.output_options.logprobs.unwrap() as usize + 1
+                request.output_options.logprobs.unwrap() as usize
             );
-            let expected = std::iter::once((
-                native.token_ids[index],
-                native.ranks[index],
-                f64::from(native.logprobs[index]),
-            ))
-            .chain(
-                native.candidate_tokens[index]
-                    .tokens
-                    .iter()
-                    .map(|token| (token.id, token.rank, f64::from(token.logprob))),
-            )
-            .collect::<Vec<_>>();
+            let expected = native.candidate_tokens[index]
+                .tokens
+                .iter()
+                .map(|token| (token.id, token.rank, f64::from(token.logprob)))
+                .collect::<Vec<_>>();
             assert_eq!(
                 candidates
                     .iter()

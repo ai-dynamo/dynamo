@@ -53,6 +53,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def normalize_speculative_accept_length(
+    accept_length: Optional[float],
+    capabilities: WorkerCapabilities,
+    config: PlannerConfig,
+) -> float:
+    """Clamp a speculative accept length to ``[1.0, nextn + 1]``.
+
+    The decode capability's ``speculative_nextn`` takes precedence over the
+    config fallback. Returns ``1.0`` when speculation is off or the value is
+    missing or not finite.
+    """
+    d_caps = capabilities.decode
+    if d_caps and d_caps.speculative_nextn and d_caps.speculative_nextn > 0:
+        nextn = d_caps.speculative_nextn
+    else:
+        nextn = max(0, int(config.speculative_nextn))
+    if nextn <= 0:
+        return 1.0
+    if accept_length is None or not math.isfinite(accept_length):
+        return 1.0
+    return min(max(float(accept_length), 1.0), float(nextn + 1))
+
+
 class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
     """Shared in-memory scaling state for all planner modes.
 
@@ -184,7 +207,9 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
     def update_capabilities(self, capabilities: WorkerCapabilities) -> None:
         """Replace the current worker capabilities."""
         self._capabilities = capabilities
-        self._last_accept_length = self._clamp_accept_length(self._last_accept_length)
+        self._last_accept_length = normalize_speculative_accept_length(
+            self._last_accept_length, self._capabilities, self._config
+        )
         if self._is_easy:
             return
         if self._is_agg and hasattr(self, "_agg_regression"):
@@ -226,6 +251,39 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
     def begin_tick(self) -> None:
         """Reset per-tick diagnostics before builtin plugins run."""
         self._reset_diag()
+
+    def reset_throughput_lower_bounds(self) -> None:
+        """Forget what the last throughput ticks left for load scaling.
+
+        For a planner whose throughput scaling turns off at runtime: load
+        scaling would otherwise stay floored at a target nothing updates.
+        The feedforward state goes with the bounds.
+        """
+        self._throughput_lower_bound_p = 1
+        self._throughput_lower_bound_d = 1
+        for pool in self._throughput_pools.values():
+            pool.sizing_rps = None
+            pool.demand_rose = False
+            pool.target = None
+            pool.target_at = None
+            pool.load_up_at = None
+        self._demand_history.clear()
+        self._decode_residence_s = None
+        self._throughput_sized_at = None
+
+    def reset_load_gates(self) -> None:
+        """Forget the state of the load gates, for a planner whose load
+        scaling turns on at runtime: it describes the load ticks before it
+        went off. The grace of the "no request flow" warning counts from here."""
+        self._load_cooldown_until_s = {
+            "prefill": float("-inf"),
+            "decode": float("-inf"),
+        }
+        self._load_down_streak = {"prefill": 0, "decode": 0}
+        self._load_emitted_from = None
+        self._last_scale_down_s = {"prefill": float("-inf"), "decode": float("-inf")}
+        self._request_flow = RequestFlowTracker()
+        self._clock_start_s = self._clock_now_s
 
     def observe_clock(self, now_s: float) -> None:
         """Set the planner clock of the current tick (simulated time in replay)."""
@@ -316,7 +374,10 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
     def _reconcile_dropped_load_change(self) -> None:
         """Give the cooldown back to the pools of the last change when the
         host applied none of it (e.g. a scale-up deferred for draining
-        replicas); a partly applied change keeps it."""
+        replicas); a partly applied change keeps it. Under Global Planner
+        managed allocation the gate state of before a reduction comes back
+        too, so a held tick does not withdraw a reduction that is not
+        granted yet."""
         emitted_from = self._load_emitted_from
         self._load_emitted_from = None
         if emitted_from is None:
@@ -335,6 +396,10 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
             # Still rolling out: the change was accepted.
             return
         self._load_cooldown_until_s = emitted_from.cooldown_until_s
+        if emitted_from.down_streak is not None:
+            self._load_down_streak = emitted_from.down_streak
+        if emitted_from.last_scale_down_s is not None:
+            self._last_scale_down_s = emitted_from.last_scale_down_s
 
     @staticmethod
     def _startup_reduction(
@@ -569,27 +634,19 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
             self._decode_regression.add_observations(obs.decode)
             logger.info(f"FPM load stats: {len(obs.decode)} decode engines observed")
 
-    def _effective_speculative_nextn(self) -> int:
-        d_caps = self._capabilities.decode
-        if d_caps and d_caps.speculative_nextn and d_caps.speculative_nextn > 0:
-            return d_caps.speculative_nextn
-        return max(0, int(self._config.speculative_nextn))
-
-    def _clamp_accept_length(self, accept_length: Optional[float]) -> float:
-        nextn = self._effective_speculative_nextn()
-        if nextn <= 0:
-            return 1.0
-        if accept_length is None or not math.isfinite(accept_length):
-            return 1.0
-        return min(max(float(accept_length), 1.0), float(nextn + 1))
-
     def _observe_accept_length(self, accept_length: Optional[float]) -> None:
+        """Keep the normalized observation, ignoring missing or non-finite values."""
         if accept_length is None or not math.isfinite(accept_length):
             return
-        self._last_accept_length = self._clamp_accept_length(accept_length)
+        self._last_accept_length = normalize_speculative_accept_length(
+            accept_length, self._capabilities, self._config
+        )
 
     def _current_decode_accept_length(self) -> float:
-        return self._clamp_accept_length(self._last_accept_length)
+        """Return the stored accept length within the current speculation bounds."""
+        return normalize_speculative_accept_length(
+            self._last_accept_length, self._capabilities, self._config
+        )
 
     # ------------------------------------------------------------------
     # Budget

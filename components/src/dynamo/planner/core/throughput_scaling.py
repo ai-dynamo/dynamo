@@ -107,7 +107,6 @@ class ThroughputScalingMixin:
             if component == "prefill"
             else self._compute_decode_replicas(demand_rps, isl, osl)
         )
-        self._size_scale_down_target(component, demand_rps, desired is not None)
         current = self._num_p_workers if component == "prefill" else self._num_d_workers
         # ``_compute_*`` returns None when the perf model cannot size this
         # tick; hold at the current count so the endpoint floor still applies.
@@ -157,6 +156,12 @@ class ThroughputScalingMixin:
                 if model_not_ready
                 else _budget_reason or _ceiling_reason or "no_change"
             )
+            if self._config.global_planner_managed_allocation and not model_not_ready:
+                return (
+                    ScalingDecision(num_prefill=desired)
+                    if component == "prefill"
+                    else ScalingDecision(num_decode=desired)
+                )
             return None
         self._diag_throughput_reason = (
             unavailable_reason if model_not_ready else "scale"
@@ -283,6 +288,13 @@ class ThroughputScalingMixin:
             self._diag_throughput_reason = (
                 unavailable_reason if model_not_ready else hold_reason
             )
+            if self._config.global_planner_managed_allocation and not partner_holds:
+                # Publish the measured hold of every pool that was sized,
+                # never demand for a pool the perf model could not size.
+                hold_p = num_p if p_reason is None else None
+                hold_d = num_d if d_reason is None else None
+                if hold_p is not None or hold_d is not None:
+                    return ScalingDecision(num_prefill=hold_p, num_decode=hold_d)
             return None
 
         self._diag_throughput_reason = (
@@ -422,6 +434,11 @@ class ThroughputScalingMixin:
                 if unavailable_reason
                 else _budget_reason or _ceiling_reason or "no_change"
             )
+            if (
+                self._config.global_planner_managed_allocation
+                and not unavailable_reason
+            ):
+                return ScalingDecision(num_decode=desired)
             return None
         self._diag_throughput_reason = unavailable_reason or "scale"
         return ScalingDecision(num_decode=desired)

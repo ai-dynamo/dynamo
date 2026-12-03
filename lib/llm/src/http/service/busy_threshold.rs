@@ -42,7 +42,6 @@
 //! ```
 
 use super::{RouteDoc, service_v2};
-use crate::discovery::{LoadThresholdConfig, ModelManager};
 use axum::{
     Json, Router,
     extract::Request,
@@ -51,6 +50,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use dynamo_discovery::ModelManager;
+use dynamo_model_card::router_config::LoadThresholdConfig;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -174,6 +175,19 @@ async fn busy_threshold_handler(
             Json(serde_json::json!(ErrorResponse {
                 error: format!(
                     "Model '{}' not found. Thresholds can only be set for discovered models.",
+                    request.model
+                ),
+            })),
+        );
+    }
+
+    if is_setting && !manager.accepts_load_thresholds(&request.model) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!(ErrorResponse {
+                error: format!(
+                    "Model '{}' is served in direct routing mode, where the caller picks \
+                     workers and this frontend ignores busy thresholds.",
                     request.model
                 ),
             })),

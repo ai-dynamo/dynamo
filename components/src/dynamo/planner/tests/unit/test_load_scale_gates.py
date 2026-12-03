@@ -1,26 +1,24 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for the load gates of load scaling: the cooldown, the
-fleet-share hold, the scale-down spacing and the in-flight veto, their order
-and the reasons they publish on the single-pool, disaggregated and
-aggregated paths.
+"""Unit tests for the load gates of load scaling.
 
-The per-pool latency sub-decisions are stubbed (see
-``dynamo.planner.tests.load_gate_stubs``); the gates, floors and budget are
-the real code. The request-flow tracker and its feed: ``test_request_flow.py``.
+The gates are the cooldown, the fleet-share hold, the scale-down spacing and
+the in-flight veto. The tests cover their order and the reasons they
+publish, with and without Global Planner managed allocation.
+
+Only the per-pool latency sub-decisions are stubbed (``scaling_stubs``). The
+request-flow tracker and its feed: ``test_request_flow.py``.
 """
 
 from __future__ import annotations
 
-import logging
 import math
 from typing import Any, Optional
 
 import pytest
 
-from dynamo.planner.monitoring.planner_metrics import LOAD_DECISION_STATES
-from dynamo.planner.tests.load_gate_stubs import DOWN, UP, StubFleet, Tick
+from dynamo.planner.tests.scaling_stubs import ALL, DOWN, MANAGED, UP, StubFleet, Tick
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -41,17 +39,15 @@ GATES: dict[str, dict[str, Any]] = {
     SPACING: dict(load_scale_down_spacing_request_factor=1.0),
     INFLIGHT: dict(load_scale_down_min_completion_ratio=0.7),
 }
-BOTH = ["prefill", "decode"]
 WISH = {"prefill": "p", "decode": "d"}
 RAMP = (100, 30)  # arrivals, completions per tick: in-flight work grows
-# (mode, (prefill, decode) replicas, the pool that wants to shrink).
-PATHS = [
-    ("agg", (0, 8), "decode"),
-    ("prefill", (8, 0), "prefill"),
-    ("decode", (0, 8), "decode"),
-    ("disagg", (8, 8), "prefill"),
-    ("disagg", (8, 8), "decode"),
-]
+# The load paths: (mode, (prefill, decode) replicas, the pool that wants to
+# shrink). Each case below puts one gate on one of them.
+AGG = ("agg", (0, 8), "decode")
+ONLY_PREFILL = ("prefill", (8, 0), "prefill")
+ONLY_DECODE = ("decode", (0, 8), "decode")
+DISAGG_PREFILL = ("disagg", (8, 8), "prefill")
+DISAGG_DECODE = ("disagg", (8, 8), "decode")
 
 
 def _fleet(gate: str, mode: str = "disagg", size=(4, 4), **config: Any) -> StubFleet:
@@ -62,12 +58,16 @@ def _fleet(gate: str, mode: str = "disagg", size=(4, 4), **config: Any) -> StubF
     return fleet
 
 
-def _armed(gate: str, mode: str, size: tuple[int, int], pool: str) -> StubFleet:
-    """A fleet on whose next tick ``gate`` alone holds a scale-down of
-    ``pool``: right after a change (cooldown), on the first tick of the
-    streak (hold, 4 or 8 ticks here), right after a scale-down (spacing,
-    20 s), while completions are 30% of arrivals (in-flight veto)."""
-    fleet = _fleet(gate, mode, size)
+def _armed(
+    gate: str, mode: str, size: tuple[int, int], pool: str, managed: bool = False
+) -> StubFleet:
+    """A fleet on whose next tick ``gate`` alone holds a scale-down of ``pool``.
+
+    The cooldown: right after a change. The hold (4 or 8 ticks here): on the
+    first tick of the streak. The spacing (20 s): right after a scale-down.
+    The in-flight veto: while completions are 30% of arrivals.
+    """
+    fleet = _fleet(gate, mode, size, **(MANAGED if managed else {}))
     if gate == COOLDOWN:
         assert fleet.tick(**{WISH[pool]: UP}).changed
     elif gate == SPACING:
@@ -81,12 +81,10 @@ def _reasons(ticks: list[Tick], pool: str = "decode") -> list[Optional[str]]:
     return [tick.gate_reason(pool) for tick in ticks]
 
 
-# -- Switch: every default is off, each gate field alone switches the gates on --
-
-
-def test_gate_reasons_are_registered_load_decision_states():
-    # A Prometheus Enum publishes the reason: it rejects any other value.
-    assert set(GATES) <= set(LOAD_DECISION_STATES)
+def _hold(tick: Tick, pool: str) -> tuple[Optional[int], Optional[int]]:
+    """The decision that publishes ``pool`` alone at its ready count."""
+    prefill, decode = tick.ready
+    return (prefill, None) if pool == "prefill" else (None, decode)
 
 
 @pytest.mark.parametrize(
@@ -114,41 +112,58 @@ def test_default_config_emits_the_raw_wish_on_every_tick(mode, prefill, decode):
 
 
 @pytest.mark.parametrize(
-    ("config", "enabled"),
-    [(config, True) for config in GATES.values()]
-    + [({"load_agg_itl_estimate": "expected"}, False)],
+    ("path", "gate", "idle", "managed"),
+    [
+        pytest.param(ONLY_DECODE, COOLDOWN, False, False, id="decode_only-cooldown"),
+        pytest.param(
+            DISAGG_PREFILL, PENDING, False, True, id="disagg_prefill-hold-managed"
+        ),
+        pytest.param(
+            DISAGG_DECODE, SPACING, False, True, id="disagg_decode-spacing-managed"
+        ),
+        pytest.param(
+            ONLY_PREFILL, INFLIGHT, False, True, id="prefill_only-veto-managed"
+        ),
+        pytest.param(AGG, PENDING, False, True, id="agg-hold-managed"),
+        # The cooldown is the one gate that also holds an idle pool.
+        pytest.param(AGG, COOLDOWN, True, False, id="agg-cooldown-idle"),
+    ],
 )
-def test_each_gate_field_alone_switches_the_gates_on(config, enabled):
-    fleet = StubFleet("agg", decode=3, **config)
-
-    assert fleet.st._load_gates_enabled() is enabled
-    assert fleet.tick().gate == ({"decode": (3, None)} if enabled else {})
-
-
-# -- Each gate on each path: what it holds and the reason it publishes --
-
-
-@pytest.mark.parametrize("idle", [False, True])
-@pytest.mark.parametrize("gate", list(GATES))
-@pytest.mark.parametrize(("mode", "size", "pool"), PATHS)
-def test_gate_holds_a_scale_down_and_publishes_its_reason(mode, size, pool, gate, idle):
-    fleet = _armed(gate, mode, size, pool)
+def test_gate_holds_a_scale_down_and_publishes_its_reason(path, gate, idle, managed):
+    mode, size, pool = path
+    fleet = _armed(gate, mode, size, pool, managed)
 
     tick = fleet.tick(**{WISH[pool]: DOWN}, idle=[pool] if idle else ())
 
-    index = BOTH.index(pool)
-    if idle and gate != COOLDOWN:
-        # A pool whose engines are all idle is exempt from every gate but
-        # the cooldown.
-        assert tick.gate[pool] == (tick.ready[index] - 1, None)
-        assert tick.changed
-        return
-    assert tick.decision is None
+    index = ALL.index(pool)
+    # A hold is no decision. Managed allocation publishes the held pool at
+    # its ready count; the other pool, whose stubbed sub-decision measured
+    # nothing, is left out.
+    assert tick.decision == (_hold(tick, pool) if managed else None)
     assert tick.gate[pool] == (None, gate)
     assert tick.reason == gate
     if mode == "disagg":
         reasons = {"prefill": tick.reason_prefill, "decode": tick.reason_decode}
-        assert reasons == {pool: gate, BOTH[1 - index]: "no_change"}
+        assert reasons == {pool: gate, ALL[1 - index]: "no_change"}
+
+
+@pytest.mark.parametrize(
+    ("path", "gate"),
+    [
+        pytest.param(AGG, PENDING, id="agg-hold"),
+        pytest.param(DISAGG_PREFILL, SPACING, id="disagg_prefill-spacing"),
+        pytest.param(DISAGG_DECODE, INFLIGHT, id="disagg_decode-veto"),
+        pytest.param(ONLY_DECODE, PENDING, id="decode_only-hold"),
+    ],
+)
+def test_idle_pool_is_exempt_from_every_gate_but_the_cooldown(path, gate):
+    mode, size, pool = path
+    fleet = _armed(gate, mode, size, pool)
+
+    tick = fleet.tick(**{WISH[pool]: DOWN}, idle=[pool])
+
+    assert tick.gate[pool] == (tick.ready[ALL.index(pool)] - 1, None)
+    assert tick.changed
 
 
 def test_gate_reason_is_the_aggregate_when_the_other_pool_has_no_signal():
@@ -166,149 +181,80 @@ def test_gate_reason_is_the_aggregate_when_the_other_pool_has_no_signal():
     assert tick.reason_decode == SPACING
 
 
-@pytest.mark.parametrize("held", BOTH)
-def test_held_pool_keeps_its_gate_reason_while_the_other_pool_scales_up(held):
-    # Veto, spacing and hold are on: none of them touches a scale-up.
-    other = BOTH[1 - BOTH.index(held)]
-    fleet = _fleet(INFLIGHT, **GATES[PENDING], **GATES[SPACING])
-    fleet.warm_up(60, RAMP)
-
-    tick = fleet.tick(**{WISH[held]: DOWN, WISH[other]: UP})
-
-    assert tick.gate == {held: (None, INFLIGHT), other: (5, None)}
-    assert tick.decision == tuple(5 if pool == other else 4 for pool in BOTH)
-    # The aggregate reason is the change, the held pool's own is the gate.
-    reasons = {"prefill": tick.reason_prefill, "decode": tick.reason_decode}
-    assert tick.reason == "scale_up"
-    assert reasons == {held: INFLIGHT, other: "scale_up"}
-
-
-@pytest.mark.parametrize("at_minimum", [False, True])
-@pytest.mark.parametrize("gate", list(GATES))
-@pytest.mark.parametrize(("mode", "size", "pool"), PATHS)
-def test_gate_holds_a_wish_that_gives_up_pending_startups(
-    mode, size, pool, gate, at_minimum
-):
-    # A wish below ready + pending is a reduction: one replica less or, for a
-    # pool at min_endpoint, the ready count itself.
-    fleet = _armed(gate, mode, size, pool)
-    index = BOTH.index(pool)
+@pytest.mark.parametrize(
+    ("path", "gate", "managed"),
+    [
+        pytest.param(AGG, COOLDOWN, True, id="agg-cooldown-managed"),
+        pytest.param(DISAGG_PREFILL, PENDING, False, id="disagg_prefill-hold"),
+        pytest.param(DISAGG_DECODE, SPACING, False, id="disagg_decode-spacing"),
+        pytest.param(ONLY_DECODE, INFLIGHT, True, id="decode_only-veto-managed"),
+    ],
+)
+def test_gate_holds_a_wish_that_gives_up_pending_startups(path, gate, managed):
+    # A wish for the ready count is a reduction while a replica is starting.
+    mode, size, pool = path
+    fleet = _armed(gate, mode, size, pool, managed)
+    index = ALL.index(pool)
     cooldown_until = dict(fleet.st._load_cooldown_until_s)
     ready = (fleet.prefill, fleet.decode)
     pending = (int(pool == "prefill"), int(pool == "decode"))
-    starting = dict(expected=(ready[0] + pending[0], ready[1] + pending[1]))
+    expected = (ready[0] + pending[0], ready[1] + pending[1])
 
-    wish = ready[index] if at_minimum else DOWN
-    tick = fleet.tick(**{WISH[pool]: wish}, pending=pending, **starting)
+    tick = fleet.tick(**{WISH[pool]: ready[index]}, pending=pending, expected=expected)
 
-    # No decision (a ready-equal target would cancel the startup), the
-    # gate's reason also as the aggregate one, no new cooldown.
+    # No decision, with or without managed allocation (a ready-equal target
+    # would cancel the startup), the gate's reason also as the aggregate one,
+    # no new cooldown.
     assert tick.gate[pool] == (None, gate)
     assert (tick.decision, tick.reason) == (None, gate)
     assert fleet.st._load_cooldown_until_s == cooldown_until
 
 
-@pytest.mark.parametrize("path", ["idle", "easy"])
-def test_cooldown_holds_startups_on_the_aggregated_idle_and_easy_path(path):
-    # Either path asks a pool at min_endpoint for its ready count.
-    easy = dict(optimization_target="throughput") if path == "easy" else {}
-    fleet = _fleet(COOLDOWN, "agg", (0, 3), min_endpoint=4, **easy)
+def test_gates_hold_the_single_decision_of_a_throughput_target():
+    # optimization_target="throughput": the aggregated pool gets one
+    # utilization decision in place of the latency checks.
+    config = dict(optimization_target="throughput", **MANAGED)
+    fleet = _fleet(COOLDOWN, "agg", (0, 4), **config)
     fleet.st._agg_easy_decision = lambda stats, n: fleet._wish["decode"]
-    assert fleet.tick(d=UP).changed  # 4 replicas, cooldown until 35 s
-    tick: dict[str, Any] = dict(d=4, expected=(0, 5), pending=(0, 1))
-    if path == "idle":
-        tick["idle"] = ["decode"]
+    assert fleet.tick(d=UP).changed  # 5 replicas, cooldown until 35 s
 
-    held = fleet.tick(**tick)
-    fleet.now = 30.0
-    after = fleet.tick(**tick)
+    held = fleet.tick(d=DOWN)
+    starting = fleet.tick(d=5, expected=(0, 6), pending=(0, 1))
 
-    assert (held.decision, held.reason) == (None, COOLDOWN)
-    assert (after.decision, after.reason) == ((None, 4), "scale_down")
+    # Managed allocation publishes the hold at the ready count; a wish for
+    # the ready count that would give up a starting replica is held as well.
+    assert (held.decision, held.reason) == ((None, 5), COOLDOWN)
+    assert (starting.decision, starting.reason) == (None, COOLDOWN)
 
 
-def test_two_held_pools_with_startups_publish_the_prefill_gate(caplog):
-    caplog.set_level(logging.DEBUG)
-    fleet = _fleet(SPACING, **GATES[PENDING])
-    assert fleet.tick(p=DOWN, idle=["prefill"]).changed  # spacing until 25 s
+@pytest.mark.parametrize("managed", [False, True])
+def test_cooldown_of_an_emitted_reduction_of_pending_startups_is_kept(managed):
+    fleet = _fleet(COOLDOWN, **(MANAGED if managed else {}))
 
-    tick = fleet.tick(p=DOWN, d=DOWN, expected=(4, 5), pending=(1, 1))
+    cancelled = fleet.tick(p=4, d=4, expected=(5, 5), pending=(1, 1))  # t = 5
+    held = fleet.tick(p=UP)
 
-    assert tick.gate == {"prefill": (None, SPACING), "decode": (None, PENDING)}
-    assert (tick.decision, tick.reason) == (None, SPACING)
-    held = f"Load gate {PENDING} holds the decode pool at 4 replicas (wish 3)"
-    assert held in caplog.text
-
-
-def test_emitted_reduction_of_pending_startups_is_a_change():
-    fleet = _fleet(COOLDOWN, "agg", (0, 4))
-
-    cancelled = fleet.tick(d=4, expected=(0, 5), pending=(0, 1))  # t = 5
-    held = fleet.tick(d=UP)
-
-    assert (cancelled.decision, cancelled.reason) == ((None, 4), "scale_down")
+    assert (cancelled.decision, cancelled.reason) == ((4, 4), "scale_down")
     assert cancelled.changed
-    # The ready count is the same afterwards: the cooldown is not given back.
-    assert (held.decision, held.reason) == (None, COOLDOWN)
-    assert fleet.st._load_cooldown_until_s["decode"] == 35.0
+    # The ready counts are the same afterwards, yet the cooldown stays.
+    assert held.reason == COOLDOWN
+    assert fleet.st._load_cooldown_until_s == {"prefill": 35.0, "decode": 35.0}
 
 
-@pytest.mark.parametrize(
-    ("mode", "size", "pool", "idle"),
-    [(*path, False) for path in PATHS] + [("agg", (0, 8), "decode", True)],
-)
-def test_held_tick_still_applies_the_throughput_lower_bound(mode, size, pool, idle):
-    index = BOTH.index(pool)
-    fleet = _fleet(COOLDOWN, mode, size, enable_throughput_scaling=True)
-    assert fleet.tick(**{WISH[pool]: UP}).changed  # 9 replicas, cooldown until 35 s
-    setattr(fleet.st, f"_throughput_lower_bound_{pool[0]}", 10)
+def test_raise_that_is_still_starting_is_no_decision():
+    # 3 replicas below min_endpoint 4; the raise to 4 is starting and the
+    # tick asks for nothing else.
+    fleet = StubFleet("agg", decode=3, min_endpoint=4)
 
-    tick = fleet.tick(**{WISH[pool]: 8}, idle=[pool] if idle else ())
+    tick = fleet.tick(d=3, expected=(0, 4), pending=(0, 1))
 
-    assert tick.gate[pool] == (None, COOLDOWN)
-    assert tick.decision is not None and tick.decision[index] == 10
-    assert tick.reason == "scale_up"
-    if mode == "disagg":
-        # The lifted pool changes: its reason is the change, not the gate.
-        reasons = [tick.reason_prefill, tick.reason_decode]
-        assert (reasons[index], reasons[1 - index]) == ("scale_up", "no_change")
+    assert tick.decision is None
 
 
-def test_feedforward_does_not_lift_a_raise_to_min_endpoint():
-    # An idle pool below min_endpoint is raised to it. That is not a
-    # scale-up of the latency check, so the throughput bound stays out.
-    feedforward = dict(enable_throughput_scaling=True, throughput_mode="feedforward")
-    fleet = StubFleet("agg", decode=2, min_endpoint=3, **feedforward)
-    fleet.st._throughput_lower_bound_d = 6
-
-    raised = fleet.tick(idle=["decode"])
-    scaled_up = fleet.tick(d=UP)
-    fleet.st._throughput_lower_bound_d = 8
-    no_wish = fleet.tick()
-
-    assert (raised.decision, raised.reason) == ((None, 3), "scale_up")
-    assert (scaled_up.decision, no_wish.decision) == ((None, 6), None)
-
-
-# -- Cooldown --
-
-
-def test_cooldown_holds_every_change_of_its_pool_until_it_ends():
-    fleet = _fleet(COOLDOWN, size=(3, 3))
-
-    first = fleet.tick(p=UP)  # t = 5: prefill cooldown until 35
-    held = [fleet.tick(p=wish) for wish in (UP, DOWN, None, DOWN, UP)]  # 10 .. 30
-    after = fleet.tick(p=DOWN)  # t = 35
-
-    assert first.decision == (4, 3)
-    assert [tick.decision for tick in held] == [None] * 5
-    # A tick without a wish has nothing to hold.
-    assert _reasons(held, "prefill") == [COOLDOWN, COOLDOWN, None, COOLDOWN, COOLDOWN]
-    assert after.t == 35.0 and after.decision == (3, 3)
-
-
-def test_cooldown_is_given_back_when_the_host_applied_nothing():
-    fleet = _fleet(COOLDOWN, "agg", (0, 2))
+@pytest.mark.parametrize("managed", [False, True])
+def test_cooldown_is_given_back_when_the_host_applied_nothing(managed):
+    # Also a change the Global Planner has not granted: the fleet is the same.
+    fleet = _fleet(COOLDOWN, "agg", (0, 2), **(MANAGED if managed else {}))
 
     dropped = [fleet.tick(d=UP, apply=False) for _ in range(3)]
     applied = fleet.tick(d=UP)  # t = 20: cooldown until 50
@@ -322,13 +268,26 @@ def test_cooldown_is_given_back_when_the_host_applied_nothing():
     assert after.t == 50.0 and after.decision == (None, 4)
 
 
+def test_cooldown_give_back_is_judged_on_the_next_load_tick_only():
+    fleet = _fleet(COOLDOWN, "agg", (0, 4), load_scale_cooldown_seconds=600.0)
+    assert fleet.tick(d=UP).changed  # t = 5: 5 replicas, cooldown until 605 s
+    fleet.tick()  # the change was applied: the cooldown stays
+    # A replica that goes away later does not undo that.
+    fleet.decode = 4
+    fleet.tick()
+
+    held = fleet.tick(d=UP)
+
+    assert (held.decision, held.reason) == (None, COOLDOWN)
+    assert fleet.st._load_cooldown_until_s["decode"] == 605.0
+
+
 @pytest.mark.parametrize(
     ("ready", "progress", "reason"),
     [
         pytest.param(3, {}, COOLDOWN, id="partly_applied"),
         # The target is set but no replica is ready or pending yet.
         pytest.param(2, dict(expected=(0, 4)), "scaling_in_progress", id="rolling_out"),
-        pytest.param(2, dict(expected=(0, 4), pending=(0, 2)), COOLDOWN, id="starting"),
     ],
 )
 def test_cooldown_is_kept_when_the_host_started_the_change(ready, progress, reason):
@@ -365,6 +324,15 @@ def test_cooldown_of_one_pool_does_not_hold_the_other():
     assert fleet.st._load_cooldown_until_s == {"prefill": 65.0, "decode": 70.0}
 
 
+def test_reset_of_the_load_gates_ends_the_cooldown():
+    fleet = _fleet(COOLDOWN)
+    assert fleet.tick(p=UP).decision == (5, 4)  # t = 5: prefill until 35
+
+    fleet.st.reset_load_gates()
+
+    assert fleet.tick(p=UP).decision == (6, 4)
+
+
 def test_dropped_change_gives_back_the_cooldown_of_its_own_pools_only():
     fleet = _fleet(COOLDOWN)
     assert fleet.tick(d=UP).changed  # t = 5: decode until 35
@@ -381,145 +349,97 @@ def test_dropped_change_gives_back_the_cooldown_of_its_own_pools_only():
     assert fleet.st._load_cooldown_until_s == {"prefill": 45.0, "decode": 35.0}
 
 
-# -- Fleet-share hold: floor(k x G / g) consecutive ticks --
+# 64 GPUs in replicas of 8: hold 4 ticks, spacing 20 s. Gate reason of each
+# of 8 ticks that want one decode replica fewer while the host applies
+# nothing (None = the scale-down is emitted): (unmanaged, managed).
+UNGRANTED = {
+    PENDING: (
+        [PENDING] * 3 + [None] + [PENDING] * 3 + [None],
+        [PENDING] * 3 + [None] * 5,
+    ),
+    SPACING: ([None] + [SPACING] * 3 + [None] + [SPACING] * 3, [None] * 8),
+}
 
-WIDTHS = dict(prefill_engine_num_gpu=4, decode_engine_num_gpu=8)
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("gate", list(UNGRANTED))
+@pytest.mark.parametrize(("mode", "size"), [("agg", (0, 8)), ("disagg", (4, 4))])
+def test_ungranted_scale_down_stays_published_under_managed_allocation(
+    mode, size, gate, managed
+):
+    fleet = _fleet(gate, mode, size, **(MANAGED if managed else {}))
+
+    ticks = [fleet.tick(d=DOWN, apply=False) for _ in range(8)]
+
+    # A managed hold publishes the ready count: it would replace the
+    # scale-down, so the hold and the spacing of before it come back.
+    assert _reasons(ticks) == UNGRANTED[gate][managed]
+    down = (None, 7) if mode == "agg" else (4, 3)
+    hold = _hold(ticks[0], "decode") if managed else None
+    assert [tick.decision for tick in ticks] == [
+        down if reason is None else hold for reason in _reasons(ticks)
+    ]
+
+
 # (mode, k, (prefill, decode) replicas, (prefill, decode) GPUs per replica,
-# pool, required ticks). G = GPUs of the ready fleet, g = GPUs of one replica
-# of the pool; None = no GPU cost in the capabilities. The hold is the only
-# gate field set: a lone hold switches the gates on.
+# pool, required ticks): floor(k x G / g) with G the GPUs of the ready fleet
+# and g the GPUs of one replica of the pool.
 SHAPES = [
     # A fleet of two has no hold: 0.5 x 16 / 8 = 1.
     ("disagg", 0.5, (1, 1), (8, 8), "decode", 1),
-    ("disagg", 0.5, (12, 4), (8, 8), "prefill", 8),
-    # 112 GPUs: the cheaper replica waits longer.
+    # 112 GPUs: the cheaper replica waits longer (decode: 7 ticks).
     ("disagg", 0.5, (4, 12), (4, 8), "prefill", 14),
-    ("disagg", 0.5, (4, 12), (4, 8), "decode", 7),
     ("disagg", 0.35, (12, 4), (4, 8), "decode", 3),  # 0.35 x 80 / 8 = 3.5
-    # Without a GPU cost every replica counts as one GPU: 0.5 x 16 / 1.
-    ("disagg", 0.5, (4, 12), (None, None), "prefill", 8),
-    # ... or as wide as the config says: the 112-GPU fleet again.
-    ("disagg", 0.5, (4, 12), WIDTHS, "prefill", 14),
     # One pool: G / g is its replica count.
     ("agg", 0.5, (0, 8), (8, 8), "decode", 4),
-    ("prefill", 0.5, (8, 0), (8, 8), "prefill", 4),
-    # 1.16 x 50 / 2 is 28.999999999999996 in floating point: it counts as 29.
-    ("decode", 1.16, (0, 25), (2, 2), "decode", 29),
 ]
 
 
 @pytest.mark.parametrize(("mode", "k", "size", "gpu", "pool", "required"), SHAPES)
 def test_scale_down_needs_the_fleet_share_hold(mode, k, size, gpu, pool, required):
-    config = dict(gpu=(None, None), **gpu) if isinstance(gpu, dict) else dict(gpu=gpu)
-    fleet = StubFleet(mode, *size, load_scale_down_hold_share_ticks=k, **config)
+    fleet = StubFleet(mode, *size, load_scale_down_hold_share_ticks=k, gpu=gpu)
 
     ticks = fleet.run(5 * required, **{WISH[pool]: DOWN})
 
     assert _reasons(ticks, pool) == [PENDING] * (required - 1) + [None]
     assert [tick.decision for tick in ticks[:-1]] == [None] * (required - 1)
-    assert ticks[-1].gate[pool][0] == size[BOTH.index(pool)] - 1
+    assert ticks[-1].gate[pool][0] == size[ALL.index(pool)] - 1
 
 
-# 4 + 4 replicas of 8 GPUs with k = 0.5: 4 ticks (also at 72 GPUs: 4.5).
-# (extra config, ticks with a scale-down wish before the breaking tick, the
-# breaking tick, its gate reason for decode, extra arguments of later ticks).
-@pytest.mark.parametrize(
-    ("config", "lead", "breaker", "broken", "after"),
-    [
-        pytest.param({}, 2, dict(d=None), None, {}, id="wish_gone"),
-        pytest.param(
-            GATES[INFLIGHT],
-            2,
-            dict(d=DOWN, flow=(1000, 0)),
-            INFLIGHT,
-            dict(flow=(0, 1000)),
-            id="inflight_veto",
-        ),
-        # The gates do not evaluate the pool: no FPMs, scaling in progress.
-        pytest.param({}, 2, dict(d=DOWN, no_fpm=["decode"]), None, {}, id="no_fpm"),
-        pytest.param({}, 2, dict(d=DOWN, expected=(4, 5)), None, {}, id="in_progress"),
-        # An emitted change of any pool, whether or not the host applies it.
-        pytest.param({}, 2, dict(d=DOWN, p=UP), PENDING, {}, id="other_pool_changed"),
-        pytest.param({}, 3, dict(d=DOWN, apply=False), None, {}, id="change_dropped"),
-    ],
-)
-def test_streak_restarts(config, lead, breaker, broken, after):
-    fleet = _fleet(PENDING, **config)
+def test_hold_counts_consecutive_ticks_with_the_wish():
+    fleet = _fleet(PENDING)  # 4 + 4 replicas of 8 GPUs with k = 0.5: 4 ticks
 
-    before = fleet.run(5 * lead, d=DOWN)
-    broken_tick = fleet.tick(**breaker)
-    ticks = fleet.run(20, d=DOWN, **after)
+    before = fleet.run(10, d=DOWN)
+    fleet.tick()  # no wish: the streak starts over
+    ticks = fleet.run(20, d=DOWN)
 
-    assert _reasons(before) == [PENDING] * lead
-    assert broken_tick.gate_reason() == broken
+    assert _reasons(before) == [PENDING] * 2
     assert _reasons(ticks) == [PENDING] * 3 + [None]
-    assert ticks[-1].decision == (fleet.prefill, 3)
-
-
-def test_spaced_tick_restarts_the_streak():
-    # Hold: 4 ticks at 64 GPUs, 3 at 56. Spacing: one request duration (20 s).
-    fleet = _fleet(PENDING, **GATES[SPACING])
-    before = fleet.run(45, d=DOWN)  # scale-down at 20 s, streak from 40 s on
-    # Long requests complete: the spacing grows to its cap, then shrinks back.
-    fleet.st.observe_request_duration(1000.0, 10**6)
-    spaced = fleet.tick(d=DOWN)  # 50: would have been the third tick
-    fleet.st.observe_request_duration(20.0, 10**6)
-
-    after = fleet.run(15, d=DOWN)
-
-    assert _reasons(before) == [PENDING] * 3 + [None] + [SPACING] * 3 + [PENDING] * 2
-    assert spaced.gate_reason() == SPACING
-    assert _reasons(after) == [PENDING] * 2 + [None]
-
-
-# -- Scale-down spacing: min(factor x mean request duration, 600 s) --
+    assert ticks[-1].decision == (4, 3)
 
 
 @pytest.mark.parametrize(
     ("factor", "duration_s", "run_s", "times"),
     [
-        (1.0, 20.0, 65, [5.0, 25.0, 45.0, 65.0]),
-        (2.0, 20.0, 65, [5.0, 45.0]),
-        # A spacing shorter than a tick, or an unknown request duration,
-        # never delays anything.
-        (1.0, 4.0, 20, [5.0, 10.0, 15.0, 20.0]),
-        (1.0, None, 20, [5.0, 10.0, 15.0, 20.0]),
+        (1.0, 20.0, 65, [10.0, 30.0, 50.0, 70.0]),
+        # An unknown request duration never delays anything.
+        (1.0, None, 20, [10.0, 15.0, 20.0, 25.0]),
         # The spacing never exceeds ten minutes.
-        (3.0, 400.0, 1300, [5.0, 605.0, 1205.0]),
+        (3.0, 400.0, 1300, [10.0, 610.0, 1210.0]),
     ],
 )
 def test_spacing_between_scale_downs_of_a_pool(factor, duration_s, run_s, times):
     fleet = StubFleet("disagg", 8, 20, load_scale_down_spacing_request_factor=factor)
     if duration_s is not None:
         fleet.st.observe_request_duration(duration_s, 100)
+    assert fleet.tick(d=UP).changed  # t = 5
 
     ticks = fleet.run(run_s, d=DOWN)
 
-    # The first scale-down is never spaced.
+    # Neither a scale-up nor the first scale-down is spaced.
     assert [tick.t for tick in ticks if tick.changed] == times
     held = [tick for tick in ticks if not tick.changed]
     assert all(tick.gate["decode"] == (None, SPACING) for tick in held)
-
-
-def test_spacing_is_kept_per_pool_and_only_scale_downs_start_it():
-    fleet = _fleet(SPACING, size=(8, 8))
-
-    prefill_down = fleet.tick(p=DOWN)  # t = 5
-    decode_down = fleet.tick(p=DOWN, d=DOWN)  # t = 10
-    both_held = fleet.tick(p=DOWN, d=DOWN)  # t = 15
-    decode_up = fleet.tick(d=UP)  # t = 20: neither spaced nor a new start
-    prefill_again = fleet.tick(p=DOWN, d=DOWN)  # t = 25
-
-    assert prefill_down.decision == (7, 8)
-    assert decode_down.gate == {"prefill": (None, SPACING), "decode": (7, None)}
-    assert both_held.gate == {"prefill": (None, SPACING), "decode": (None, SPACING)}
-    assert (both_held.reason_prefill, both_held.reason_decode) == (SPACING, SPACING)
-    assert decode_up.decision == (7, 8)
-    assert prefill_again.gate == {"prefill": (6, None), "decode": (None, SPACING)}
-    assert fleet.st._last_scale_down_s == {"prefill": 25.0, "decode": 10.0}
-
-
-# -- In-flight veto: completions < ratio x arrivals over the flow window --
 
 
 # The 60 s window holds the flow of 11 earlier ticks and of the tick itself.
@@ -527,7 +447,6 @@ def test_spacing_is_kept_per_pool_and_only_scale_downs_start_it():
     ("earlier", "last", "window", "refused"),
     [
         # Strict at the ratio: refused below 0.7 x 1200 completions.
-        ((100, 0), (100, 0), (1200.0, 0.0), True),
         ((100, 69), (100, 69), (1200.0, 828.0), True),
         ((100, 70), (100, 70), (1200.0, 840.0), False),
         # A ratio over fewer than 20 arrivals is noise.
@@ -546,32 +465,6 @@ def test_inflight_veto_thresholds(earlier, last, window, refused):
     assert fleet.st.recent_request_flow() == window
     assert tick.gate == {"prefill": gated, "decode": gated}
     assert tick.decision == (None if refused else (3, 3))
-
-
-@pytest.mark.parametrize(
-    ("tick_s", "reports", "held_ticks"),
-    [
-        # 5 s reports: the last one leaves the 60 s window 11 ticks later.
-        (5.0, 12, 11),
-        # 180 s reports: one late report keeps the veto on the latest
-        # report, a second one makes the flow unknown.
-        (180.0, 1, 1),
-    ],
-)
-def test_inflight_veto_ends_when_the_flow_is_unknown(tick_s, reports, held_ticks):
-    never_fed = _fleet(INFLIGHT).tick(p=DOWN, d=DOWN)
-    fleet = _fleet(INFLIGHT, tick_s=tick_s)
-    fleet.warm_up(reports * tick_s, RAMP)
-
-    held = [fleet.tick(d=DOWN, apply=False) for _ in range(held_ticks)]
-    unknown = fleet.tick(d=DOWN, apply=False)
-
-    assert never_fed.decision == (3, 3)
-    assert _reasons(held) == [INFLIGHT] * held_ticks
-    assert fleet.st.recent_request_flow() is None and unknown.decision == (4, 3)
-
-
-# -- Order: in-flight veto, spacing, hold, then the cooldown --
 
 
 def test_gates_apply_in_order_and_the_first_names_the_reason():

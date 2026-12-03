@@ -15,7 +15,7 @@ planner 支持四个优化目标，这些目标决定扩缩容决策的方式：
 - **`throughput`**（默认）：基于队列深度和 KV cache 利用率使用静态阈值。不需要 SLA 目标或 profiling。开箱即用。
 - **`latency`**：与 `throughput` 采用相同方法，但使用更激进的阈值，即更早扩容并容忍更少排队。适合对延迟敏感的工作负载。
 - **`load`**：使用用户定义的 prefill 队列 token 阈值和 decode KV 利用率阈值，进行反应式的基于负载扩缩容。
-- **`sla`**：通过 `aisimulate_core.sdk.RustForwardPassPerfModel.best_available(config)` 获取前向计算估算；同时支持在线 FPM 调优和 FPM 回归回退。支持基于吞吐量（预测式）和基于负载（反应式）的扩缩容模式。适合需要精确 SLA 控制的高级用户。
+- **`sla`**：通过 `aisim_core.sdk.RustForwardPassPerfModel.best_available(config)` 获取前向计算估算；同时支持在线 FPM 调优和 FPM 回归回退。支持基于吞吐量（预测式）和基于负载（反应式）的扩缩容模式。适合需要精确 SLA 控制的高级用户。
 
 **何时使用哪种模式：**
 
@@ -60,7 +60,7 @@ spec:
       advisory: true
 ```
 
-advisory 模式仅提供建议。Planner 会计算建议副本数、记录日志、将其导出为诊断信息，并显示在 HTML 报告中。这些建议不会作为扩缩容决策应用：Planner 不会执行扩缩容操作，也不会更改部署。planner-in-the-loop replay 也遵循此设置：模拟部署保持不变，只报告建议，retune 决策（retune 目前仅在离线仿真中运行）也只记录、不应用。
+advisory 模式仅提供建议。Planner 会计算建议副本数、记录日志、将其导出为诊断信息，并显示在 HTML 报告中。这些建议不会作为扩缩容决策应用：Planner 不会执行扩缩容操作，也不会更改部署。planner-in-the-loop replay 也遵循此设置：模拟部署保持不变，只报告建议，retune 决策（`executor: local` 的 retune 仅在离线仿真中运行；线上部署使用 `executor: dgdr`，目前为实验功能）也只记录、不应用。
 
 ### 优化目标
 
@@ -85,13 +85,16 @@ advisory 模式仅提供建议。Planner 会计算建议副本数、记录日志
 |-------|------|---------|-------------|
 | `pre_deployment_sweeping_mode` | string | `rapid` | 如何生成可选的性能模型启动数据：`rapid`（AIC 仿真，约 30 秒）、`thorough`（真实 GPU，2-4 小时）或 `none`（跳过）。 |
 
-SLA 模式通过唯一构造接口 `aisimulate_core.sdk.RustForwardPassPerfModel.best_available(config)` 为每个 worker 角色创建模型。`ais_perf_model.roles` 中，分离式部署配置 `prefill` 和 `decode`，聚合式部署配置 `aggregated`；角色键必须与 `worker_type` 一致。
+SLA 模式通过唯一构造接口 `aisim_core.sdk.RustForwardPassPerfModel.best_available(config)` 为每个 worker 角色创建模型。在 `ais_perf_model` 中为每种已部署的 worker 类型写一份配置：分离式部署写一个包含 `prefill` 和 `decode` 配置的列表，聚合式部署写一份 `aggregated` 配置。列表中的每份配置都要写明 `worker_type`。一份不带 `worker_type` 的配置适用于所有 worker 类型。配置的各个键见 AISimulate 文档中的 [Unified perf-model input](https://github.com/ai-dynamo/aisimulate/blob/main/docs/perf-model/configuration.md#unified-perf-model-input)。
 
 新配置默认使用 `estimation_mode: auto` 和 `fallback_policy: deny`。Auto 依次查找 `op_level`、`fpm_interpolation`、`fpm_regression`；`deny` 只禁止显式指定模式后的回退。没有配置 `ais_perf_model` 时，Planner 创建未训练的 `fpm_regression` 模型，并用自基准测试或在线 FPM 训练。
 
-各角色可传入完整上游配置，包括有序 `systems_paths`、`database_mode`、`transfer_policy`、量化和推测解码参数，以及嵌套 `estimator_config`。显式 estimator 设置覆盖 Planner 的采样默认值；`fpm_sample_bucket_size: 16` 对应 `[4, 4]`，regression 和 correction 可以分别配置网格。未知字段及角色身份冲突会报错。
+每份配置可传入完整上游配置，包括有序 `systems_paths`、`database_mode`、`transfer_policy`、量化和推测解码参数，以及嵌套 `estimator_config`。显式 estimator 设置覆盖 Planner 的采样默认值；`fpm_sample_bucket_size: 16` 对应 `[4, 4]`，regression 和 correction 可以分别配置网格。未知字段会报错，同一 worker 类型出现两次也会报错。
 
-通过 `ais_perf_model.roles` 配置模型身份和 estimator 参数。旧 `aic_perf_model` 字段及 `hf_id` / parallel-pick 格式不再支持，使用时会报错。
+通过 `ais_perf_model` 配置模型身份和 estimator 参数。旧 `aic_perf_model` 字段及 `hf_id` / parallel-pick 格式不再支持，使用时会报错。
+
+> [!WARNING]
+> **已弃用。** 请改用配置列表。将在 v1.9 中移除。`ais_perf_model` 的 `roles` 和 `dataset_profiles` 键仍然可用，并会打印一条警告。`dynamo.replay.run_trace_replay` 和 `run_synthetic_trace_replay` 在 `planner_config` 使用这种写法时也会打印这条警告。`roles` 和 `dataset_profiles` 可以同时使用，只要各自对应不同的 worker 类型；二者之一与 `ais_perf_model` 的任何其他键同时出现会报错。
 
 启动时，planner 总会先尝试从 `get_perf_metrics` Dynamo 端点获取自基准测试结果。如果不可用，则在配置存在时回退到 rapid 模式 AIC interpolation 数据或 `profile_results_dir` 中 profiler 生成的数据（npz 或 JSON）。这些数据都会转换为 ForwardPassMetrics，并用于调优或启动性能模型。当 `pre_deployment_sweeping_mode: none` 时，planner 仍然可以启动；吞吐量决策会在原生 AISimulate 可用或在线 FPM 足够之前报告 `model_not_ready`。
 
@@ -104,30 +107,30 @@ spec:
       optimization_target: sla
       mode: disagg
       ais_perf_model:
-        roles:
-          prefill:
-            model: Qwen/Qwen3-32B
-            system: h200_sxm
-            backend: vllm
-            worker_type: prefill
-            estimation_mode: auto
-            fallback_policy: deny
-            tp: 1
-          decode:
-            model: Qwen/Qwen3-32B
-            system: h200_sxm
-            backend: vllm
-            worker_type: decode
-            estimation_mode: auto
-            fallback_policy: deny
-            tp: 1
-            estimator_config:
-              fpm_regression:
-                sampling:
-                  bins_per_axis: [4, 4]
-                  max_observations: 64
-                min_observations: 5
+        - worker_type: prefill
+          model: Qwen/Qwen3-32B
+          system: h200_sxm
+          backend: vllm
+          estimation_mode: auto
+          fallback_policy: deny
+          tp: 1
+        - worker_type: decode
+          model: Qwen/Qwen3-32B
+          system: h200_sxm
+          backend: vllm
+          estimation_mode: auto
+          fallback_policy: deny
+          tp: 1
+          estimator_config:
+            fpm_regression:
+              sampling:
+                bins_per_axis: [4, 4]
+                max_observations: 64
+              min_observations: 5
 ```
+
+> [!NOTE]
+> 当 `optimization_target: sla` 时，profiler 会把每份配置的 `model`、`system`、`backend`、`tp` 以及其他并行度相关的键与它选定的部署进行比较。没有写出的键按默认值参与比较，因此不写 `tp` 等同于 `tp: 1`。只要有差异，请求就会失败，例如 `ais_perf_model entry for prefill: tp=1 conflicts with selected deployment tp=2`。不设置 `ais_perf_model` 时，由 profiler 写入该字段。完整规则见 [DynamoGraphDeploymentRequest 参考中的 ais_perf_model 字段](../../../../../../../pages/reference/kubernetes-api/dynamo-graph-deployment-request.mdx#performance-model-and-pre-deployment-sweeping)。
 
 ### 基于吞吐量的扩缩容设置
 
@@ -136,6 +139,9 @@ spec:
 | `throughput_adjustment_interval_seconds` | int | `180` | 基于吞吐量的扩缩容决策之间的秒数。 |
 | `max_throughput_scaling_replicas` | int | `8` | 单次吞吐量观测对每个组件产生的最大副本数变化。限幅后的目标会保留到下一次吞吐量观测。GPU 和 power budget 可以进一步缩小变化；端点下限和超出 budget band 后的恢复优先于该限制。 |
 | `throughput_metrics_source` | string | `frontend` | 用于吞吐量扩缩容的 Prometheus 流量来源：`frontend` 从公共 Frontend 读取 `dynamo_frontend_*` 指标；`router` 从 LocalRouter 读取 `dynamo_component_router_*` 指标。在 GlobalPlanner 部署中，为池本地 Planner 使用 `router`。 |
+| `throughput_target_utilization` | float | `1.0` | 吞吐量扩缩容计划使用的单副本建模容量比例：副本数 = `ceil(demand / (utilization × capacity))`。`1.0` 按该容量计算；更小的值会留出余量。取值范围 `(0, 2]`。 |
+| `throughput_require_eligible_capacity` | bool | `false` | 容量估算达不到 SLA 时不用它计算该池的副本数，decision reason 为 `capacity_misses_sla`。在估算达不到 SLA 期间，该池没有 throughput lower bound，disaggregated 部署的另一个池照常计算。 |
+| `throughput_mode` | string | `floor` | `floor`：计算出的副本数是基于负载的扩缩容的 lower bound。`feedforward`：副本水平由基于负载的扩缩容维持，计算出的副本数只在以下情况生效：基于负载的扩缩容正在扩容、需求上升了至少一个副本的份额，或所有 engine 都空闲时作为缩容目标。`feedforward` 要求 `optimization_target: sla`、同时启用两种扩缩容模式，且 `mode` 为 `disagg` 或 `agg`。见 [Feedforward Mode](planner-design.md#feedforward-mode)。 |
 | `min_endpoint` | int | `1` | `agg` 模式的最小端点数；在 `disagg` 模式中，将同一最小值同时应用于 prefill 和 decode；在 `prefill` 或 `decode` 单组件模式中，当对应角色专用字段为 `null` 时应用于当前角色。为兼容 scale-to-zero，可设置为 `0`。 |
 | `prefill_min_endpoint` | int 或 `null` | `null` | `disagg` 和 `prefill` 模式的最小 prefill 端点数。设置后会替换 `min_endpoint` 提供的 prefill 值。必须至少为 `1`。 |
 | `decode_min_endpoint` | int 或 `null` | `null` | `disagg` 和 `decode` 模式的最小 decode 端点数。设置后会替换 `min_endpoint` 提供的 decode 值。必须至少为 `1`。 |
@@ -150,8 +156,15 @@ spec:
 | `load_adjustment_interval_seconds` | int | `5` | FPM 调优更新和基于负载的扩缩容决策之间的秒数。即使只启用了吞吐量扩缩容，实时 FPM 观测也会按此间隔输入到性能模型中。必须短于 `throughput_adjustment_interval_seconds`。 |
 | `max_num_fpm_samples` | int | `64` | 为在线调优或回归保留的 FPM 观测最大数量。 |
 | `fpm_sample_bucket_size` | int | `16` | 用于观测淘汰的 bucket 数量（必须是完全平方数）。 |
-| `load_scaling_down_sensitivity` | int | `80` | 缩容敏感度 0-100（0=永不，100=激进）。 |
+| `load_scaling_down_sensitivity` | int | `80` | SLA 模式下的缩容敏感度 0-100（100=激进）。0 会阻止基于性能模型的缩容，但完全空闲的池仍会每次减少一个副本，直到端点下限（至少 1）。仅在 `optimization_target` 为 `sla` 时生效。 |
 | `load_min_observations` | int | `5` | 做出扩缩容决策前所需的最少观测数。 |
+| `load_scale_down_min_completion_ratio` | float 或 `null` | `null` | In-flight veto：在 request-flow 窗口内，如果完成的请求数低于到达请求数的这一比例（到达数至少为 20），则不做基于负载的缩容。需要 request flow，线上 Planner 只在 throughput tick 上收到它。取值范围 `(0, 1]`；`null` 表示关闭。 |
+| `load_scale_down_spacing_request_factor` | float | `0.0` | 同一个池两次基于负载的缩容之间的最小间隔，以平均请求时长的倍数表示（最多 600 秒）。需要 request flow 及其平均请求时长。`0` 表示关闭。 |
+| `load_scale_down_hold_share_ticks` | float | `0.0` | 一个池的缩容需要连续 `floor(value × G / g)` 个 load tick 都提出缩容，其中 `G` 是就绪 fleet 的 GPU 数，`g` 是该池一个副本的 GPU 数。取值范围 `[0, 100]`；`0` 表示关闭。 |
+| `load_scale_cooldown_seconds` | float | `0.0` | 一个池发生一次基于负载的扩缩容变更之后，在这么多秒内不再对该池做基于负载的变更（包括扩容）。每个池有自己的 cooldown。`0` 表示关闭。 |
+| `load_agg_itl_estimate` | string | `worst_case` | SLA 模式下 aggregated 的 ITL 估算：`worst_case`（带有典型 prefill 工作量的 forward pass）或 `expected`（对含 prefill 与不含 prefill 的 decode pass 平均值的估算）。仅在 `mode` 为 `agg` 时生效。 |
+
+其中八个字段默认关闭，不设置它们时，扩缩容行为与没有这些字段的 Planner 完全相同：从 `throughput_target_utilization` 到 `throughput_mode` 的三行，以及从 `load_scale_down_min_completion_ratio` 到 `load_agg_itl_estimate` 的五行。Planner 在启动时读取它们；runtime configuration API 会拒绝这些字段，retune 也不搜索它们。每个字段针对的现象和起始值见 [When to tune the scaling knobs](../../../../../../../pages/kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs)。具体规则见 [Scale-Down Gates and Cooldown](planner-design.md#scale-down-gates-and-cooldown) 和 [Feedforward Mode](planner-design.md#feedforward-mode)。
 
 ### 通用设置
 

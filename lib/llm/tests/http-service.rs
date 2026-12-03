@@ -4,29 +4,23 @@
 use anyhow::Error;
 use async_stream::stream;
 use base64::Engine as _;
-use dynamo_llm::protocols::{
+use dynamo_error::http::HttpError;
+use dynamo_frontend_protocols::types::openai::audios::OpenAIAudiosStreamingEngine;
+use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+use dynamo_frontend_protocols::{
     Annotated,
     codec::SseLineCodec,
-    common::extensions::NvExt,
     convert_sse_stream,
+    nvext::NvExt,
     openai::{
         audios::{AudioData, NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
         chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse},
         completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
     },
 };
-use dynamo_llm::types::openai::audios::OpenAIAudiosStreamingEngine;
-use dynamo_llm::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
-use dynamo_llm::{
-    endpoint_type::EndpointType,
-    http::service::{
-        Metrics,
-        error::HttpError,
-        metrics::{Endpoint, ErrorType, RequestType, Status},
-        service_v2::{BackendErrorCheck, HttpService},
-    },
-    model_card::ModelDeploymentCard,
-};
+use dynamo_llm::http::service::service_v2::{BackendErrorCheck, HttpService};
+use dynamo_metrics::request::{Endpoint, ErrorType, Metrics, RequestType, Status};
+use dynamo_model_card::{endpoint_type::EndpointType, model_card::ModelDeploymentCard};
 use dynamo_runtime::metrics::prometheus_names::{frontend_service, name_prefix};
 use dynamo_runtime::{
     CancellationToken,
@@ -64,6 +58,7 @@ struct CounterEngine {}
 #[derive(Default)]
 struct NvExtCaptureEngine {
     nvext: std::sync::Mutex<Option<Option<NvExt>>>,
+    messages: std::sync::Mutex<Option<serde_json::Value>>,
 }
 
 impl NvExtCaptureEngine {
@@ -395,6 +390,10 @@ impl
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         self.nvext.lock().unwrap().replace(request.nvext.clone());
+        self.messages
+            .lock()
+            .unwrap()
+            .replace(serde_json::to_value(&request.inner.messages)?);
         CounterEngine {}.generate(request).await
     }
 }
@@ -622,7 +621,11 @@ fn compute_index(endpoint: &Endpoint, request_type: &RequestType, status: &Statu
         Endpoint::Images => todo!(),
         Endpoint::Videos => todo!(),
         Endpoint::Audios => todo!(),
+        Endpoint::Transcriptions => todo!(),
         Endpoint::Generate => todo!(),
+        Endpoint::SystemOne | Endpoint::Decisions => {
+            unreachable!("this fixture indexes only completion endpoints")
+        }
     };
 
     let request_type = match request_type {
@@ -1620,19 +1623,169 @@ async fn test_request_id_annotation() {
     );
 
     let received_uuid_str = received_request_id.unwrap();
-    assert_eq!(
+    assert!(
+        uuid::Uuid::parse_str(&received_uuid_str).is_ok(),
+        "request_id annotation should be a UUID, got {received_uuid_str}"
+    );
+    assert_ne!(
         received_uuid_str,
         request_uuid.to_string(),
-        "Received request ID should match the one we sent: expected {}, got {}",
-        request_uuid,
-        received_uuid_str
+        "client-supplied x-dynamo-request-id must not become the request id"
     );
 
-    tracing::info!(
-        "✅ Request ID annotation test passed! Sent UUID: {}, Received: {}",
-        request_uuid,
-        received_uuid_str
-    );
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Echoes each request's messages back and holds every request until `barrier` releases them
+/// together, so concurrent requests overlap in the frontend. Records each request's context id.
+struct ConcurrentEchoChatEngine {
+    barrier: tokio::sync::Barrier,
+    context_ids: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateChatCompletionRequest>,
+        ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
+        Error,
+    > for ConcurrentEchoChatEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateChatCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        self.context_ids.lock().unwrap().push(ctx.id().to_string());
+        self.barrier.wait().await;
+
+        let echo = serde_json::to_string(&request.inner.messages)?;
+        let mut generator = request.response_generator(ctx.id().to_string());
+        let output = generator.create_choice(
+            0,
+            Some(echo),
+            Some(dynamo_protocols::types::FinishReason::Stop),
+            None,
+        );
+        Ok(ResponseStream::new(
+            Box::pin(futures::stream::iter([Annotated::from_data(output)])),
+            ctx,
+        ))
+    }
+}
+
+/// Two concurrent requests on each OpenAI-compatible route share client-supplied
+/// `x-dynamo-request-id` and `request-id` headers. Each must complete with its own output, and
+/// the engine must see distinct server-minted context ids rather than the client's id.
+#[tokio::test]
+async fn test_concurrent_requests_with_shared_client_request_id() {
+    use dynamo_runtime::pipeline::{ServiceBackend, ServiceFrontend, Source};
+
+    const MODEL: &str = "concurrent-echo-model";
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .enable_responses_endpoints(true)
+        .enable_anthropic_endpoints(true)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let engine = Arc::new(ConcurrentEchoChatEngine {
+        barrier: tokio::sync::Barrier::new(2),
+        context_ids: std::sync::Mutex::new(Vec::new()),
+    });
+    // Discovery-built pipelines start with a frontend source that matches responses to callers
+    // by request id; serve the engine through one so the test exercises that map.
+    let frontend = ServiceFrontend::<
+        SingleIn<NvCreateChatCompletionRequest>,
+        ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
+    >::new();
+    let pipeline = frontend
+        .link(ServiceBackend::from_engine(engine.clone()))
+        .unwrap()
+        .link_terminal(frontend)
+        .unwrap();
+    let card = ModelDeploymentCard::with_name_only(MODEL);
+    state
+        .manager()
+        .add_chat_completions_model(MODEL, card.mdcsum(), pipeline)
+        .unwrap();
+
+    let client_id = uuid::Uuid::new_v4().to_string();
+    let client = reqwest::Client::new();
+    type RequestBody = fn(&str) -> serde_json::Value;
+    let routes: [(&str, RequestBody); 3] = [
+        ("/v1/chat/completions", |marker| {
+            serde_json::json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": marker}],
+            })
+        }),
+        (
+            "/v1/responses",
+            |marker| serde_json::json!({"model": MODEL, "input": marker}),
+        ),
+        ("/v1/messages", |marker| {
+            serde_json::json!({
+                "model": MODEL,
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": marker}],
+            })
+        }),
+    ];
+
+    for (path, body) in routes {
+        let send = |marker: &'static str| {
+            client
+                .post(format!("http://localhost:{port}{path}"))
+                .header("x-dynamo-request-id", &client_id)
+                .header("request-id", &client_id)
+                .json(&body(marker))
+                .send()
+        };
+        let (first, second) = timeout(
+            std::time::Duration::from_secs(10),
+            futures::future::join(send("alpha-marker"), send("bravo-marker")),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{path}: concurrent requests must not hang"));
+
+        for (response, own, other) in [
+            (first, "alpha-marker", "bravo-marker"),
+            (second, "bravo-marker", "alpha-marker"),
+        ] {
+            let response = response.unwrap();
+            let status = response.status();
+            let text = response.text().await.unwrap();
+            assert!(status.is_success(), "{path}: status {status}, body {text}");
+            assert!(text.contains(own), "{path}: missing own output: {text}");
+            assert!(
+                !text.contains(other),
+                "{path}: got the other request's output: {text}"
+            );
+        }
+
+        let context_ids = std::mem::take(&mut *engine.context_ids.lock().unwrap());
+        assert_eq!(context_ids.len(), 2, "{path}");
+        assert_ne!(
+            context_ids[0], context_ids[1],
+            "{path}: context ids must differ"
+        );
+        for context_id in &context_ids {
+            assert_ne!(
+                context_id, &client_id,
+                "{path}: client id became the context id"
+            );
+        }
+    }
 
     cancel_token.cancel();
     task.await.unwrap().unwrap();
@@ -1754,8 +1907,8 @@ async fn test_model_ready_endpoint() {
 /// *any* registered model, displayable or not.
 #[tokio::test]
 async fn test_model_ready_endpoint_non_displayable_shadow() {
-    use dynamo_llm::discovery::WorkerSet;
-    use dynamo_llm::worker_type::WorkerType;
+    use dynamo_discovery::WorkerSet;
+    use dynamo_router_protocol::worker_type::WorkerType;
 
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
@@ -2553,7 +2706,7 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
         1,
         "one disconnect must be recorded once"
     );
-    let cancellation_labels = dynamo_llm::http::service::metrics::CancellationLabels {
+    let cancellation_labels = dynamo_metrics::request::CancellationLabels {
         model: MODEL.to_string(),
         endpoint: Endpoint::ChatCompletions.to_string(),
         request_type: RequestType::Stream.as_str().to_string(),
@@ -2962,7 +3115,7 @@ async fn test_audio_speech_speed_out_of_range_returns_400() {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Audios, true)
+        .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Audios, true)
         .unwrap();
 
     let state = service.state_clone();
@@ -3019,23 +3172,23 @@ struct InvalidArgumentAudiosEngine {}
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_llm::protocols::openai::audios::NvCreateAudioSpeechRequest>,
-        ManyOut<Annotated<dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse>>,
+        SingleIn<dynamo_frontend_protocols::openai::audios::NvCreateAudioSpeechRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse>>,
         Error,
     > for InvalidArgumentAudiosEngine
 {
     async fn generate(
         &self,
-        request: SingleIn<dynamo_llm::protocols::openai::audios::NvCreateAudioSpeechRequest>,
+        request: SingleIn<dynamo_frontend_protocols::openai::audios::NvCreateAudioSpeechRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse>>,
         Error,
     > {
         use dynamo_runtime::error::{BackendError, ErrorType as DynErrorType};
         let (_request, context) = request.transfer(());
         let ctx = context.context();
         let stream = stream! {
-            yield Annotated::<dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse> {
+            yield Annotated::<dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse> {
                 data: None,
                 id: None,
                 event: Some("error".to_string()),
@@ -3066,7 +3219,7 @@ async fn test_audio_speech_backend_invalid_argument_returns_4xx() {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Audios, true)
+        .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Audios, true)
         .unwrap();
 
     let state = service.state_clone();
@@ -3140,19 +3293,19 @@ struct FailedStatusAudiosEngine {}
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_llm::protocols::openai::audios::NvCreateAudioSpeechRequest>,
-        ManyOut<Annotated<dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse>>,
+        SingleIn<dynamo_frontend_protocols::openai::audios::NvCreateAudioSpeechRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse>>,
         Error,
     > for FailedStatusAudiosEngine
 {
     async fn generate(
         &self,
-        request: SingleIn<dynamo_llm::protocols::openai::audios::NvCreateAudioSpeechRequest>,
+        request: SingleIn<dynamo_frontend_protocols::openai::audios::NvCreateAudioSpeechRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse>>,
         Error,
     > {
-        use dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse;
+        use dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse;
         let (_request, context) = request.transfer(());
         let ctx = context.context();
         let stream = stream! {
@@ -3174,7 +3327,7 @@ async fn test_audio_speech_failed_status_meters_as_client_error() {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Audios, true)
+        .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Audios, true)
         .unwrap();
 
     let state = service.state_clone();
@@ -3236,16 +3389,16 @@ struct UncalledPoolingFamilyEngine {}
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_llm::protocols::openai::classify::NvCreateClassifyRequest>,
-        ManyOut<Annotated<dynamo_llm::protocols::openai::classify::NvCreateClassifyResponse>>,
+        SingleIn<dynamo_frontend_protocols::openai::classify::NvCreateClassifyRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::classify::NvCreateClassifyResponse>>,
         Error,
     > for UncalledPoolingFamilyEngine
 {
     async fn generate(
         &self,
-        _request: SingleIn<dynamo_llm::protocols::openai::classify::NvCreateClassifyRequest>,
+        _request: SingleIn<dynamo_frontend_protocols::openai::classify::NvCreateClassifyRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_llm::protocols::openai::classify::NvCreateClassifyResponse>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::classify::NvCreateClassifyResponse>>,
         Error,
     > {
         anyhow::bail!("engine must not be reached by a rejected request")
@@ -3255,16 +3408,16 @@ impl
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_llm::protocols::openai::pooling::NvCreatePoolingRequest>,
-        ManyOut<Annotated<dynamo_llm::protocols::openai::pooling::NvCreatePoolingResponse>>,
+        SingleIn<dynamo_frontend_protocols::openai::pooling::NvCreatePoolingRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::pooling::NvCreatePoolingResponse>>,
         Error,
     > for UncalledPoolingFamilyEngine
 {
     async fn generate(
         &self,
-        _request: SingleIn<dynamo_llm::protocols::openai::pooling::NvCreatePoolingRequest>,
+        _request: SingleIn<dynamo_frontend_protocols::openai::pooling::NvCreatePoolingRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_llm::protocols::openai::pooling::NvCreatePoolingResponse>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::pooling::NvCreatePoolingResponse>>,
         Error,
     > {
         anyhow::bail!("engine must not be reached by a rejected request")
@@ -3274,19 +3427,19 @@ impl
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_llm::protocols::openai::rerank::NvCreateRerankRequest>,
-        ManyOut<Annotated<dynamo_llm::protocols::openai::rerank::NvCreateRerankResponse>>,
+        SingleIn<dynamo_frontend_protocols::openai::rerank::NvCreateRerankRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::rerank::NvCreateRerankResponse>>,
         Error,
     > for UncalledPoolingFamilyEngine
 {
     async fn generate(
         &self,
-        request: SingleIn<dynamo_llm::protocols::openai::rerank::NvCreateRerankRequest>,
+        request: SingleIn<dynamo_frontend_protocols::openai::rerank::NvCreateRerankRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_llm::protocols::openai::rerank::NvCreateRerankResponse>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::rerank::NvCreateRerankResponse>>,
         Error,
     > {
-        use dynamo_llm::protocols::openai::rerank::{NvCreateRerankResponse, RerankResult};
+        use dynamo_frontend_protocols::openai::rerank::{NvCreateRerankResponse, RerankResult};
 
         let (_request, context) = request.transfer(());
         let response_ctx = context.context();
@@ -3319,13 +3472,19 @@ async fn test_pooling_family_validation_errors_are_metered() {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Classify, true)
+        .enable_model_endpoint(
+            dynamo_model_card::endpoint_type::EndpointType::Classify,
+            true,
+        )
         .unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Pooling, true)
+        .enable_model_endpoint(
+            dynamo_model_card::endpoint_type::EndpointType::Pooling,
+            true,
+        )
         .unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Rerank, true)
+        .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Rerank, true)
         .unwrap();
 
     let state = service.state_clone();
@@ -3463,8 +3622,9 @@ async fn test_pooling_family_validation_errors_are_metered() {
 // (back to a hardcoded generic 500) fails the 400 test below.
 // =============================================================================
 
-use dynamo_llm::protocols::openai::images::{NvCreateImageRequest, NvImagesResponse};
-use dynamo_llm::types::openai::images::OpenAIImagesStreamingEngine;
+use dynamo_frontend_protocols::openai::images::{NvCreateImageRequest, NvImagesResponse};
+use dynamo_frontend_protocols::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
+use dynamo_frontend_protocols::types::openai::images::OpenAIImagesStreamingEngine;
 
 /// Images engine whose stream carries a single error annotation, emulating a
 /// worker that raised during generation (Annotated::from_err on the wire).
@@ -3533,6 +3693,148 @@ async fn post_images_generation(port: u16) -> reqwest::Response {
         .unwrap()
 }
 
+/// Images engine that must not receive a request. The frontend rejects the
+/// request before dispatch. A call to `generate` is a test failure.
+struct UncalledImagesEngine {}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<NvCreateImageRequest>, ManyOut<Annotated<NvImagesResponse>>, Error>
+    for UncalledImagesEngine
+{
+    async fn generate(
+        &self,
+        _request: SingleIn<NvCreateImageRequest>,
+    ) -> Result<ManyOut<Annotated<NvImagesResponse>>, Error> {
+        anyhow::bail!("engine must not be reached by a rejected request")
+    }
+}
+
+/// The frontend owns the `n` range rule (1 to 10) and the
+/// `nvext.num_inference_steps` lower bound. A value outside the range
+/// returns a 400 that states the rule. The engine does not see the request.
+#[tokio::test]
+async fn test_images_out_of_range_values_return_400() {
+    let (port, token, task) = start_images_service(Arc::new(UncalledImagesEngine {})).await;
+
+    for (body, rule) in [
+        (
+            serde_json::json!({"model": "image-model", "prompt": "a red apple", "n": 0}),
+            "n must be between 1 and 10",
+        ),
+        (
+            serde_json::json!({
+                "model": "image-model",
+                "prompt": "a red apple",
+                "nvext": {"num_inference_steps": 0},
+            }),
+            "num_inference_steps must be at least 1",
+        ),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("http://localhost:{}/v1/images/generations", port))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{body} must return HTTP 400; got {status}, body: {text}"
+        );
+        assert!(
+            text.contains(rule),
+            "expected the validation message for {body} to state the rule; got: {text}"
+        );
+    }
+
+    token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Videos engine that must not receive a request. The frontend rejects the
+/// request before dispatch. A call to `generate` is a test failure.
+struct UncalledVideosEngine {}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosResponse>>, Error>
+    for UncalledVideosEngine
+{
+    async fn generate(
+        &self,
+        _request: SingleIn<NvCreateVideoRequest>,
+    ) -> Result<ManyOut<Annotated<NvVideosResponse>>, Error> {
+        anyhow::bail!("engine must not be reached by a rejected request")
+    }
+}
+
+/// The frontend owns the `seconds`, `nvext.fps`, and
+/// `nvext.num_inference_steps` lower bounds. A value below 1 returns a 400
+/// that states the rule. The engine does not see the request.
+#[tokio::test]
+async fn test_videos_non_positive_counts_return_400() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder().port(port).build().unwrap();
+    service
+        .enable_model_endpoint(EndpointType::Videos, true)
+        .unwrap();
+    let card = ModelDeploymentCard::with_name_only("video-model");
+    service
+        .state_clone()
+        .manager()
+        .add_videos_model(
+            "video-model",
+            card.mdcsum(),
+            Arc::new(UncalledVideosEngine {}),
+        )
+        .unwrap();
+    let token = CancellationToken::new();
+    let task = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_service_ready(port).await;
+
+    for (body, rule) in [
+        (
+            serde_json::json!({"model": "video-model", "prompt": "cat", "seconds": 0}),
+            "seconds must be at least 1",
+        ),
+        (
+            serde_json::json!({"model": "video-model", "prompt": "cat", "nvext": {"fps": 0}}),
+            "fps must be at least 1",
+        ),
+        (
+            serde_json::json!({
+                "model": "video-model",
+                "prompt": "cat",
+                "nvext": {"num_inference_steps": 0},
+            }),
+            "num_inference_steps must be at least 1",
+        ),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("http://localhost:{}/v1/videos", port))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{body} must return HTTP 400; got {status}, body: {text}"
+        );
+        assert!(
+            text.contains(rule),
+            "expected the validation message to state the rule; got: {text}"
+        );
+    }
+
+    token.cancel();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn test_images_worker_invalid_argument_maps_to_400_with_message() {
     let error = DynamoError::builder()
@@ -3581,10 +3883,10 @@ mod zero_top_logprobs {
 
     use std::time::Duration;
 
-    use dynamo_llm::protocols::{
+    use dynamo_frontend_protocols::{
         Annotated,
-        common::{FinishReason, llm_backend::BackendOutput},
         openai::{DeltaGeneratorExt, chat_completions::NvCreateChatCompletionRequest},
+        worker::{FinishReason, llm_backend::BackendOutput},
     };
     use serde_json::{Value, json};
 
@@ -3738,4 +4040,860 @@ mod zero_top_logprobs {
     async fn streaming_top_zero_preserves_chosen_logprobs() {
         run_case(true).await;
     }
+}
+
+async fn check_reject_media_openai(status: StatusCode) {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .enable_chat_endpoints(true)
+        .enable_responses_endpoints(true)
+        .media_rejection(
+            dynamo_model_card::frontend_config::MediaRejectionConfig::new(true, status.as_u16())
+                .unwrap(),
+        )
+        .port(port)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let mut card = ModelDeploymentCard::with_name_only("text-only");
+    card.runtime_config
+        .set_engine_specific(
+            dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES,
+            vec!["text"],
+        )
+        .unwrap();
+    let checksum = card.mdcsum().to_string();
+    let engine = Arc::new(NvExtCaptureEngine::default());
+    state
+        .manager()
+        .add_chat_completions_model_with_card("text-only", &checksum, card, engine.clone())
+        .unwrap();
+
+    let url = format!("http://localhost:{port}/v1/chat/completions");
+    let cases = [
+        (
+            "/v1/chat/completions",
+            "image_url",
+            serde_json::json!({
+                "model": "text-only",
+                "stream": true,
+                "messages": [
+                    {"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                    ]},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "continue"}
+                ]
+            }),
+        ),
+        (
+            "/v1/responses",
+            "image_url",
+            serde_json::json!({
+                "model": "text-only",
+                "stream": true,
+                "input": [{"role": "user", "content": [
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]}]
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            "input_audio",
+            serde_json::json!({
+                "model": "text-only",
+                "stream": true,
+                "messages": [
+                    {"role": "user", "content": [{
+                        "type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}
+                    }]},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "continue"}
+                ]
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            "image_url",
+            serde_json::json!({
+                "model": "unregistered-model",
+                "stream": true,
+                "messages": [{"role": "user", "content": [{
+                    "type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}
+                }]}]
+            }),
+        ),
+    ];
+    let url_media_cases = ["image_url", "video_url", "audio_url"]
+        .into_iter()
+        .flat_map(|content_type| {
+            ["user", "tool"].into_iter().map(move |role| {
+                (
+                    "/v1/chat/completions",
+                    content_type,
+                    serde_json::json!({
+                        "model": "text-only",
+                        "stream": true,
+                        "messages": [
+                            {"role": "user", "content": "inspect the media"},
+                            {"role": "assistant", "content": null, "tool_calls": [{
+                                "id": "call_1", "type": "function",
+                                "function": {"name": "inspect", "arguments": "{}"}
+                            }]},
+                            {"role": role, "tool_call_id": "call_1", "content": [{
+                                "type": content_type,
+                                (content_type): {"url": "https://example.com/media"}
+                            }]}
+                        ]
+                    }),
+                )
+            })
+        });
+    let responses_image_cases = [false, true].into_iter().flat_map(|strict| {
+        ["user", "system", "developer", "assistant"]
+            .into_iter()
+            .filter_map(move |role| {
+                if strict && role == "assistant" {
+                    return None;
+                }
+                let mut message = serde_json::json!({"role": role, "content": [
+                    {"type": "input_image", "file_id": "file-image"}
+                ]});
+                if strict {
+                    message["type"] = serde_json::json!("message");
+                }
+                Some((
+                    "/v1/responses",
+                    "image_url",
+                    serde_json::json!({
+                        "model": "text-only", "stream": true,
+                        "input": [message, {"role": "user", "content": "continue"}]
+                    }),
+                ))
+            })
+    });
+    let tool_image_case = (
+        "/v1/responses",
+        "image_url",
+        serde_json::json!({
+            "model": "text-only", "stream": true,
+            "input": [{"type": "function_call_output", "call_id": "call_1", "output": [
+                {"type": "input_image", "file_id": "file-image"}
+            ]}]
+        }),
+    );
+    for (path, content_type, request) in cases
+        .into_iter()
+        .chain(url_media_cases)
+        .chain(responses_image_cases)
+        .chain([tool_image_case])
+    {
+        let metric_model = state
+            .manager()
+            .metric_model_for(request["model"].as_str().unwrap())
+            .to_string();
+        let endpoint = if path == "/v1/responses" {
+            Endpoint::Responses
+        } else {
+            Endpoint::ChatCompletions
+        };
+        let metrics = state.metrics_clone();
+        let refusals_before = metrics.get_request_counter(
+            &metric_model,
+            &endpoint,
+            &RequestType::Stream,
+            &Status::Error,
+            &ErrorType::UnsupportedModality,
+        );
+        let overloads_before = metrics.get_request_counter(
+            &metric_model,
+            &endpoint,
+            &RequestType::Stream,
+            &Status::Error,
+            &ErrorType::Overload,
+        );
+        let response = client
+            .post(format!("http://localhost:{port}{path}"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{path}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["code"], status.as_u16(), "{path}");
+        assert_eq!(
+            body["message"],
+            format!(
+                "Model does not accept {} input; received unsupported content type '{content_type}'.",
+                if content_type == "input_audio" {
+                    "audio"
+                } else {
+                    content_type.trim_end_matches("_url")
+                }
+            ),
+            "{path}: {content_type}"
+        );
+        compare_counter(
+            &metrics,
+            &metric_model,
+            &endpoint,
+            &RequestType::Stream,
+            &Status::Error,
+            &ErrorType::UnsupportedModality,
+            refusals_before + 1,
+        );
+        compare_counter(
+            &metrics,
+            &metric_model,
+            &endpoint,
+            &RequestType::Stream,
+            &Status::Error,
+            &ErrorType::Overload,
+            overloads_before,
+        );
+        assert!(
+            engine.nvext.lock().unwrap().is_none(),
+            "refused request must not reach the engine: {path}"
+        );
+
+        let response = client
+            .post(format!("http://localhost:{port}{path}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["code"], 400, "{path}");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+    }
+
+    let response = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "model": "text-only",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    assert!(engine.nvext.lock().unwrap().is_some());
+
+    state.start_draining();
+    let response = client
+        .post(format!("http://localhost:{port}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "text-only",
+            "input": [{"role": "user", "content": [
+                {"type": "input_image", "file_id": "file-image"}
+            ]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "readiness must precede native media classification"
+    );
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+async fn check_reject_media_anthropic(status: StatusCode) {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .enable_anthropic_endpoints(true)
+        .media_rejection(
+            dynamo_model_card::frontend_config::MediaRejectionConfig::new(true, status.as_u16())
+                .unwrap(),
+        )
+        .port(port)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let mut card = ModelDeploymentCard::with_name_only("text-only");
+    card.runtime_config
+        .set_engine_specific(
+            dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES,
+            vec!["text"],
+        )
+        .unwrap();
+    let checksum = card.mdcsum().to_string();
+    let engine = Arc::new(NvExtCaptureEngine::default());
+    state
+        .manager()
+        .add_chat_completions_model_with_card("text-only", &checksum, card, engine.clone())
+        .unwrap();
+    let metric_model = state.manager().metric_model_for("text-only").to_string();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let image_sources = [
+        serde_json::json!({"type": "base64", "media_type": "image/png", "data": "AAAA"}),
+        serde_json::json!({"type": "url", "url": "https://example.com/a.png"}),
+    ];
+    for source in image_sources {
+        for in_tool_result in [false, true] {
+            let image = serde_json::json!({"type": "image", "source": source});
+            let content = if in_tool_result {
+                serde_json::json!([{"type": "tool_result", "tool_use_id": "call_1", "content": [{"type": "text", "text": "caption"}, image]}])
+            } else {
+                serde_json::json!([image])
+            };
+            let before = state.metrics_clone().get_request_counter(
+                &metric_model,
+                &Endpoint::AnthropicMessages,
+                &RequestType::Unary,
+                &Status::Error,
+                &ErrorType::UnsupportedModality,
+            );
+            let response = client
+                .post(format!("http://localhost:{port}/v1/messages"))
+                .json(&serde_json::json!({
+                    "model": "text-only", "max_tokens": 16,
+                    "messages": [{"role": "user", "content": content}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                status,
+                "tool_result={in_tool_result}, source={source}"
+            );
+            let request_id = response.headers()["request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["type"], "error");
+            assert_eq!(body["request_id"], request_id);
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            assert_eq!(
+                body["error"]["message"],
+                "Model does not accept image input; received unsupported content type 'image_url'."
+            );
+            assert!(engine.messages.lock().unwrap().is_none());
+            compare_counter(
+                &state.metrics_clone(),
+                &metric_model,
+                &Endpoint::AnthropicMessages,
+                &RequestType::Unary,
+                &Status::Error,
+                &ErrorType::UnsupportedModality,
+                before + 1,
+            );
+        }
+    }
+
+    for invalid_field in ["model", "max_tokens", "role"] {
+        let mut request = serde_json::json!({
+            "model": "unregistered", "max_tokens": 16,
+            "messages": [{"role": "user", "content": [{
+                "type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}
+            }]}]
+        });
+        match invalid_field {
+            "model" => {
+                request.as_object_mut().unwrap().remove("model");
+            }
+            "max_tokens" => request["max_tokens"] = serde_json::json!(0),
+            _ => request["messages"][0]["role"] = serde_json::json!("invalid"),
+        }
+        let response = client
+            .post(format!("http://localhost:{port}/v1/messages"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{invalid_field}"
+        );
+    }
+
+    let response = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/v1/messages"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_reject_media_refuses_streaming_request_before_routing() {
+    check_reject_media_openai(StatusCode::TOO_MANY_REQUESTS).await;
+}
+
+#[tokio::test]
+async fn test_reject_media_preserves_openai_422() {
+    check_reject_media_openai(StatusCode::UNPROCESSABLE_ENTITY).await;
+}
+
+#[tokio::test]
+async fn test_reject_media_refuses_text_only_images_anthropic() {
+    check_reject_media_anthropic(StatusCode::TOO_MANY_REQUESTS).await;
+}
+
+#[tokio::test]
+async fn test_reject_media_preserves_anthropic_422() {
+    check_reject_media_anthropic(StatusCode::UNPROCESSABLE_ENTITY).await;
+}
+
+#[tokio::test]
+async fn test_reject_media_preserves_anthropic_default_415() {
+    check_reject_media_anthropic(StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
+}
+
+#[tokio::test]
+async fn test_reject_media_disabled_preserves_anthropic_model_lookup_precedence() {
+    let svc = http_harness::HarnessService::start([]).await;
+    let response = svc
+        .client
+        .post(format!("{}/v1/messages", svc.base_url))
+        .json(&serde_json::json!({
+            "model": "unregistered", "max_tokens": 16,
+            "messages": [{"role": "user", "content": [{
+                "type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}
+            }]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "not_found_error");
+    assert!(svc.engine.take_requests().await.is_empty());
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_reject_media_disabled_preserves_backend_422_through_http_middleware() {
+    let engine = Arc::new(scripted_chat_engine::ScriptedChatEngine::new([Err(
+        HttpError {
+            code: 422,
+            message: "private backend diagnostic".into(),
+        }
+        .into(),
+    )]));
+    let svc = http_harness::HarnessService::start_with_engine(engine).await;
+    let response = svc
+        .client
+        .post(format!("{}/v1/chat/completions", svc.base_url))
+        .json(&serde_json::json!({
+            "model": http_harness::MODEL,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["message"], "Unprocessable Entity");
+    assert_eq!(body["code"], 422);
+    assert_eq!(svc.engine.take_requests().await.len(), 1);
+    svc.shutdown().await;
+}
+
+/// HTTP service with text-only, image-capable, and unknown-modality deployments
+/// sharing one capture engine.
+struct ImageOmissionService {
+    port: u16,
+    engine: Arc<NvExtCaptureEngine>,
+    client: reqwest::Client,
+    cancel: CancellationToken,
+    join: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl ImageOmissionService {
+    async fn start() -> Self {
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        let (listener, port) = bind_random_port().await;
+        let service = HttpService::builder()
+            .port(port)
+            .host("127.0.0.1")
+            .enable_chat_endpoints(true)
+            .enable_responses_endpoints(true)
+            .enable_anthropic_endpoints(true)
+            .build()
+            .unwrap();
+        let state = service.state_clone();
+        let engine = Arc::new(NvExtCaptureEngine::default());
+        for (name, modalities) in [
+            ("text-only", Some(vec!["text"])),
+            ("vision", Some(vec!["text", "image"])),
+            ("unknown", None),
+        ] {
+            let mut card = ModelDeploymentCard::with_name_only(name);
+            if let Some(modalities) = modalities {
+                card.runtime_config
+                    .set_engine_specific(SUPPORTED_INPUT_MODALITIES, modalities)
+                    .unwrap();
+            }
+            let checksum = card.mdcsum().to_string();
+            state
+                .manager()
+                .add_chat_completions_model_with_card(name, &checksum, card, engine.clone())
+                .unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let join = service.spawn_with_listener(cancel.clone(), listener).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        Self {
+            port,
+            engine,
+            client,
+            cancel,
+            join,
+        }
+    }
+}
+
+#[test]
+fn test_chat_engine_tuple_apis_stay_public() {
+    let manager = dynamo_discovery::ModelManager::new();
+    let card = ModelDeploymentCard::with_name_only("model");
+    let checksum = card.mdcsum().to_string();
+    manager
+        .add_chat_completions_model_with_card(
+            "model",
+            &checksum,
+            card,
+            Arc::new(NvExtCaptureEngine::default()),
+        )
+        .unwrap();
+    let (_, _): (
+        OpenAIChatCompletionsStreamingEngine,
+        dynamo_frontend_protocols::openai::ParsingOptions,
+    ) = manager
+        .get_chat_completions_engine_with_parsing("model")
+        .unwrap();
+    let unsupported: Option<(
+        OpenAIChatCompletionsStreamingEngine,
+        dynamo_frontend_protocols::openai::ParsingOptions,
+    )> = manager
+        .get_chat_completions_engine_with_parsing_for_capability("model", "unsupported")
+        .unwrap();
+    assert!(unsupported.is_none());
+}
+
+#[tokio::test]
+async fn test_image_omission_replaces_images_only_for_text_only_models() {
+    let ImageOmissionService {
+        port,
+        engine,
+        client,
+        cancel,
+        join,
+    } = ImageOmissionService::start().await;
+    for name in ["text-only", "vision", "unknown"] {
+        for (path, mut body) in [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"messages":[{"role":"user","content":[
+                {"type":"text","text":"before"}, {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+                {"type":"text","text":"after"}]}]}),
+            ),
+            (
+                "/v1/responses",
+                serde_json::json!({"input":[{"role":"user","content":[
+                {"type":"input_text","text":"before"}, {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
+                {"type":"input_text","text":"after"}]}]}),
+            ),
+            (
+                "/v1/messages",
+                serde_json::json!({"max_tokens":1,"messages":[{"role":"user","content":[
+                {"type":"text","text":"before"}, {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},
+                {"type":"text","text":"after"}]}]}),
+            ),
+            (
+                "/v1/responses",
+                serde_json::json!({"input":[
+                    {"type":"function_call", "call_id":"call_1", "name":"inspect", "arguments":"{}"},
+                    {"type":"function_call_output", "call_id":"call_1", "output":[
+                        {"type":"input_text", "text":"before"},
+                        {"type":"input_image", "image_url":"data:image/png;base64,AAAA"},
+                        {"type":"input_text", "text":"after"}
+                    ]}
+                ]}),
+            ),
+        ] {
+            body["model"] = serde_json::json!(name);
+            let input_kind = body
+                .pointer("/input/0/type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("message")
+                .to_owned();
+            let response = client
+                .post(format!("http://127.0.0.1:{port}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{name} {path} {input_kind}: {body}");
+            let captured = engine.messages.lock().unwrap().take().unwrap();
+            let captured = captured.to_string();
+            assert_eq!(
+                captured.contains("[image omitted]"),
+                name == "text-only",
+                "{name} {path}: {captured}"
+            );
+            assert_eq!(
+                captured.contains("image_url"),
+                name != "text-only",
+                "{name} {path}: {captured}"
+            );
+            assert!(captured.contains("before") && captured.contains("after"));
+            if name == "text-only" {
+                assert!(
+                    captured.find("before").unwrap() < captured.find("[image omitted]").unwrap()
+                );
+                assert!(
+                    captured.find("[image omitted]").unwrap() < captured.find("after").unwrap()
+                );
+            }
+        }
+    }
+    cancel.cancel();
+    join.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_image_omission_replaces_file_id_and_url_sources() {
+    let ImageOmissionService {
+        port,
+        engine,
+        client,
+        cancel,
+        join,
+    } = ImageOmissionService::start().await;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/responses"))
+        .json(&serde_json::json!({"model":"text-only", "input":[
+            {"type":"function_call_output", "call_id":"call_1", "output":[
+                {"type":"input_image", "file_id":"file-image"}
+            ]}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "function call output: {body}");
+    let captured = engine.messages.lock().unwrap().take().unwrap().to_string();
+    assert!(captured.contains("[image omitted]"));
+    assert!(!captured.contains("image_url") && !captured.contains("file-image"));
+    let url_image = serde_json::json!({
+        "type":"image", "source":{"type":"url","url":"https://invalid.invalid/image"}
+    });
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .json(&serde_json::json!({
+            "model":"text-only", "max_tokens":1, "messages":[{"role":"user","content":[url_image]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let captured = engine.messages.lock().unwrap().take().unwrap().to_string();
+    assert!(captured.contains("[image omitted]"));
+    assert!(!captured.contains("invalid.invalid"));
+    cancel.cancel();
+    join.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_image_omission_keeps_anthropic_request_validation() {
+    let ImageOmissionService {
+        port,
+        engine,
+        client,
+        cancel,
+        join,
+    } = ImageOmissionService::start().await;
+    let duplicate_model = r#"{"model":"text-only","model":"text-only","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://invalid.invalid/image"}}]}]}"#;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .header("content-type", "application/json")
+        .body(duplicate_model)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "duplicate fields must survive image omission"
+    );
+    assert!(engine.messages.lock().unwrap().is_none());
+
+    let invalid_source = r#"{"model":"text-only","max_tokens":1,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"\uD800"}}]}]}"#;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .header("content-type", "application/json")
+        .body(invalid_source)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(engine.messages.lock().unwrap().is_none());
+
+    for image in [
+        serde_json::json!({"type":"image"}),
+        serde_json::json!({"type":"image", "source":{"type":"base64","media_type":"image/png"}}),
+        serde_json::json!({"type":"image", "source":{"type":"url","url":null}}),
+        serde_json::json!({"type":"image", "source":{"type":"url","url":"https://invalid.invalid/image","data":null}}),
+    ] {
+        for part in [
+            image.clone(),
+            serde_json::json!({"type":"tool_result","tool_use_id":"call_1","content":[image]}),
+        ] {
+            let response = client
+                .post(format!("http://127.0.0.1:{port}/v1/messages"))
+                .json(&serde_json::json!({
+                    "model":"text-only", "max_tokens":1, "messages":[{"role":"user","content":[part]}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(engine.messages.lock().unwrap().is_none());
+        }
+    }
+    let invalid_extra = r#"{"type":"image","source":{"type":"url","url":"https://invalid.invalid/image"},"extra":"\uD800"}"#;
+    for model in ["text-only", "vision", "unknown"] {
+        for content in [
+            invalid_extra.to_string(),
+            format!(
+                r#"{{"type":"tool_result","tool_use_id":"call_1","content":[{invalid_extra}]}}"#
+            ),
+        ] {
+            let body = format!(
+                r#"{{"model":"{model}","max_tokens":1,"messages":[{{"role":"user","content":[{content}]}}]}}"#
+            );
+            let response = client
+                .post(format!("http://127.0.0.1:{port}/v1/messages"))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{model}: invalid image field must be validated before omission"
+            );
+            assert!(engine.messages.lock().unwrap().is_none());
+        }
+    }
+    cancel.cancel();
+    join.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_image_omission_keeps_responses_source_validation() {
+    let ImageOmissionService {
+        port,
+        engine,
+        client,
+        cancel,
+        join,
+    } = ImageOmissionService::start().await;
+    for model in ["text-only", "vision", "unknown"] {
+        for image in [
+            serde_json::json!({"type":"input_image"}),
+            serde_json::json!({"type":"input_image","file_id":""}),
+            serde_json::json!({"type":"input_image","file_id":"  "}),
+            serde_json::json!({"type":"input_image","image_url":""}),
+            serde_json::json!({"type":"input_image","image_url":"relative.png"}),
+            serde_json::json!({"type":"input_image","image_url":"relative.png","file_id":"file-image"}),
+        ] {
+            for input in [
+                serde_json::json!([{"role":"user","content":[image]}]),
+                serde_json::json!([{"type":"message","role":"user","content":[image]}]),
+                serde_json::json!([{"type":"function_call_output","call_id":"call_1","output":[image]}]),
+            ] {
+                let response = client
+                    .post(format!("http://127.0.0.1:{port}/v1/responses"))
+                    .json(&serde_json::json!({"model":model,"input":input}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{model}: image must name a source"
+                );
+                assert!(engine.messages.lock().unwrap().is_none());
+            }
+        }
+    }
+    cancel.cancel();
+    join.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_image_omission_leaves_count_tokens_unchanged() {
+    let ImageOmissionService {
+        port,
+        engine: _,
+        client,
+        cancel,
+        join,
+    } = ImageOmissionService::start().await;
+    let url_image = serde_json::json!({
+        "type":"image", "source":{"type":"url","url":"https://invalid.invalid/image"}
+    });
+    for model in ["text-only", "vision", "unknown"] {
+        let response = client.post(format!("http://127.0.0.1:{port}/v1/messages/count_tokens"))
+            .json(&serde_json::json!({"model":model,"messages":[{"role":"user","content":[url_image]}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["input_tokens"],
+            86
+        );
+    }
+    cancel.cancel();
+    join.await.unwrap().unwrap();
 }
