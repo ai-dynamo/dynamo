@@ -3640,8 +3640,6 @@ class TestRLAdminRouteHardening:
         ],
     )
     async def test_refused_cache_reset_fails_the_update(self, route, body):
-        # vLLM returns False, without raising, when running requests still
-        # hold KV blocks (for example after a keep-mode pause).
         handler = self._make_rl_handler()
         handler._paused = True
         await handler.set_weight_version({"weight_version": "policy-43"})
