@@ -81,6 +81,8 @@ async def test_direct_openpi_sessions(request, monkeypatch):
                     assert await unknown.receive_str() == (
                         '{"type":"error","error":"Robot policy not available","code":"unsupported"}'
                     )
+                    close = await unknown.receive()
+                    assert (close.type, close.data) == (aiohttp.WSMsgType.CLOSE, 1000)
                 async with client.ws_connect(route) as unavailable:
                     close = await unavailable.receive()
                     assert (close.type, close.data) == (aiohttp.WSMsgType.CLOSE, 1011)
