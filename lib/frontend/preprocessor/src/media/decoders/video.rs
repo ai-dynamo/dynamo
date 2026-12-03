@@ -186,18 +186,20 @@ fn get_target_times(
     anyhow::ensure!(frame_rate > 0.0, "Invalid frame rate {frame_rate}");
 
     let frame_duration = 1.0 / frame_rate;
-    // Add small buffer to avoid edge cases
-    // Variable frame rate might not work well here
-    let last_frame_time = (duration_secs - frame_duration - FRAME_TIME_BUFFER_SECS).max(0.0);
-
+    let last_frame_time = (duration_secs - frame_duration).max(0.0);
     if requested_frames == 1 {
-        return Ok(vec![Time::from_secs(last_frame_time as f32 / 2.0)]);
+        let buffered_end = (last_frame_time - FRAME_TIME_BUFFER_SECS).max(0.0);
+        return Ok(vec![Time::from_secs(buffered_end as f32 / 2.0)]);
     }
 
+    // A millisecond time base can round any frame's PTS down, including the
+    // first interior frame. Apply the allowance to each target after spacing
+    // the samples, keeping it below a frame interval for high-rate streams.
+    let tolerance = FRAME_TIME_BUFFER_SECS.min(frame_duration / 2.0);
     Ok((0..requested_frames)
         .map(|i| {
-            let time_secs = (i as f64 * last_frame_time) / (requested_frames as f64 - 1.0);
-            Time::from_secs(time_secs.max(0.0) as f32)
+            let target = (i as f64 * last_frame_time) / (requested_frames - 1) as f64;
+            Time::from_secs((target - tolerance).max(0.0) as f32)
         })
         .collect())
 }
@@ -733,6 +735,39 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn samples_frames_on_a_millisecond_webm_time_base() {
+        // Eight 7 fps VP9 frames on WebM's 1 ms clock. The first nonzero PTS
+        // is 142 ms, slightly earlier than its nominal 1/7-s target.
+        let bytes = include_bytes!("../../../../llm/tests/data/media/webm_7fps_8.webm");
+        let timestamps_ms = [0, 142, 285, 428, 571, 714, 857, 1000];
+        for (count, expected) in [
+            (8, &timestamps_ms[..]),
+            (4, &[0, 428, 714, 1000][..]),
+            (1, &[571][..]),
+        ] {
+            let decoder = VideoDecoder {
+                num_frames: Some(count),
+                strict: true,
+                ..Default::default()
+            };
+            let decoded = decoder
+                .decode(EncodedMediaData::from_bytes(bytes.to_vec()))
+                .unwrap();
+            let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata else {
+                panic!("expected video metadata");
+            };
+            let actual: Vec<_> = metadata
+                .sampled_timestamps
+                .iter()
+                .map(|time| (time * 1000.0).round() as u64)
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(decoded.tensor_info.shape, [count as usize, 16, 16, 3]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn test_decode_video_samples_relative_to_nonzero_stream_start() {
         let path = format!(
             "{}/../llm/tests/data/media/webm_nonzero_start_6.webm",
@@ -979,6 +1014,16 @@ mod tests {
     }
 
     // Unit tests for get_target_times
+
+    #[test]
+    fn high_frame_rate_targets_stay_after_the_preceding_frame() {
+        let fps = 4_000.0;
+        let times = get_target_times(5, 5.0 / fps, fps).unwrap();
+        for (index, target) in times.iter().enumerate().skip(1) {
+            let time = f64::from(target.as_secs());
+            assert!(time > (index - 1) as f64 / fps && time <= index as f64 / fps);
+        }
+    }
 
     #[test]
     fn test_get_target_times() {
