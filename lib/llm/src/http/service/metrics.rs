@@ -741,6 +741,7 @@ mod tests {
                 logprobs: None,
             };
             let data = NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test".to_string(),
@@ -789,6 +790,7 @@ mod tests {
             logprobs: None,
         };
         let stream_data = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test-stream".to_string(),
