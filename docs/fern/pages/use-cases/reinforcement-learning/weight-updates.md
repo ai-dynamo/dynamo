@@ -47,7 +47,7 @@ The transport name does not determine compatibility. Record checkpoint format, s
 | Delta reconstruction | The current ModelExpress generator path reconstructs its canonical XOR delta from an exact S3 base. Delta refit is not a generic Dynamo capability or an implicit property of NIXL and P2P transfer. |
 | Quantization and derived state | The inference adapter and engine own conversion, scales, fused parameters, compiled-graph storage, and post-load processing. Validate the exact model and engine path. |
 | Replacement-worker admission | ModelExpress can help a new worker obtain a version; the framework or deployment decides which version it must load and when it may join the rollout pool. |
-| Per-token policy identity | The current shared serving response does not attach a policy-version identity to every generated token. Preserve request, attempt, target-version, and worker evidence in the orchestrator. |
+| Per-token policy identity | Supported workers can return [weight version spans](../../reference/components/frontend-configuration.mdx#weight-version-attribution) for generated tokens. Preserve request, attempt, target-version, and worker evidence in the orchestrator. |
 
 ## Use the Shared Refresh Lifecycle
 
@@ -87,6 +87,8 @@ curl --fail-with-body "$WORKER_URL/engine/resume_generation" \
 Repeat the operation under one framework-owned barrier for the complete target set. The version is caller-supplied metadata, not a tensor digest; pair it with update success, cache handling, and post-update generation.
 
 For distributed vLLM updates, use the advertised group lifecycle and distributed-update routes only with the exact request schema and rank mapping validated by the integration. Treat group-initialization timeout as worker failure because the backend process can remain blocked.
+
+For the aggregated Python vLLM token worker, label each weight update with `weight_version` and [request weight version spans](../../reference/components/frontend-configuration.mdx#weight-version-attribution) from the frontend. Use a vLLM version with terminal span support. The worker publishes the label to vLLM before generation resumes. Attribution covers the base model on this path. A request that crosses an unpaused weight transfer can fail because the worker cannot identify the exact token boundary.
 
 ## Update an SGLang Worker from Disk
 

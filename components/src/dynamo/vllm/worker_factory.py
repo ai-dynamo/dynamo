@@ -2058,6 +2058,7 @@ class WorkerFactory:
         chat_handler._first_token_source = await chat_endpoint.first_token_source(
             WorkerType.Aggregated
         )
+        await chat_handler.initialize_weight_version()
         await self.register_vllm_model(
             ModelInput.Text if config.use_vllm_tokenizer else ModelInput.Tokens,
             parse_endpoint_types(config.endpoint_types),
@@ -2703,6 +2704,7 @@ class WorkerFactory:
             worker_type
         )
 
+        await handler.initialize_weight_version()
         await self.register_vllm_model(
             model_input,
             model_type,

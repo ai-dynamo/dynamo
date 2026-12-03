@@ -3489,6 +3489,98 @@ class TestRoutedEnginePath:
         assert "prompt_logprobs" not in chunks[0]["choices"][0]
 
     @pytest.mark.asyncio
+    async def test_worker_stop_preserves_terminal_weight_spans(
+        self, real_vllm_processor_module
+    ):
+        module = real_vllm_processor_module
+        spans = {
+            "0": [{"version": "v1", "start": 0, "end": 1}],
+            "1": [
+                {"version": "v1", "start": 0, "end": 1},
+                {"version": "v2", "start": 1, "end": 3},
+            ],
+        }
+        routed_engine = _FakeRoutedEngine(
+            [
+                {"index": 0, "token_ids": [11], "text": "left"},
+                {"index": 1, "token_ids": [12], "text": "right"},
+                {"index": 1, "token_ids": [13], "text": " side"},
+                {
+                    "index": 0,
+                    "token_ids": [],
+                    "text": "",
+                    "finish_reason": "stop",
+                    "stop_reason": "STOP",
+                    "weight_versions": spans["0"],
+                },
+                {
+                    "index": 1,
+                    "token_ids": [14],
+                    "text": " here",
+                    "finish_reason": "length",
+                    "weight_versions": spans["1"],
+                },
+            ]
+        )
+
+        class TextPostProcessor(_FakePostProcessor):
+            def process_output(self, output):
+                return {
+                    "index": output.index,
+                    "delta": {"content": output.text},
+                    "finish_reason": output.finish_reason,
+                }
+
+        processor = _make_processor(module, routed_engine)
+        processor.output_processor = module.OutputProcessor(
+            None, log_stats=False, stream_interval=3
+        )
+        vllm_request = module.EngineCoreRequest(
+            request_id="engine-stop",
+            external_req_id="engine-stop",
+            prompt_token_ids=[1],
+            mm_features=None,
+            sampling_params=SamplingParams(
+                n=2, stop=["STOP"], output_kind=module.RequestOutputKind.DELTA
+            ),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        frames = [
+            chunk["data"]
+            async for chunk in processor._generate_and_stream(
+                "engine-stop",
+                {"model": MODEL},
+                {"return_weight_versions": True},
+                [1],
+                vllm_request,
+                {0: TextPostProcessor(), 1: TextPostProcessor()},
+            )
+            if "data" in chunk
+        ]
+
+        assert routed_engine.yielded == 5
+        assert [
+            (choice["index"], choice["delta"]["content"], choice["finish_reason"])
+            for frame in frames
+            for choice in frame["choices"]
+        ] == [
+            (0, "left", None),
+            (1, "right", None),
+            (0, "", "stop"),
+            (1, " side here", "length"),
+        ]
+        assert [frame.get("dynamo_weight_versions") for frame in frames] == [
+            None,
+            None,
+            {"0": spans["0"]},
+            {"1": spans["1"]},
+        ]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("late_prompt_logprobs", [None, "metadata", "eof"])
     @pytest.mark.parametrize(
         "usage_mode", ["unary", "stream", "continuous", "stream-default", "no-usage"]

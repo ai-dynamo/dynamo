@@ -780,6 +780,7 @@ class VllmProcessor:
         structural_tag_excludes_reasoning: bool = False,
         backend_defers_grammar: bool = False,
         structural_tag_backend: str | None = None,
+        weight_version_spans_supported: bool = False,
     ):
         self.tokenizer = tokenizer
         self.input_processor = input_processor
@@ -797,6 +798,7 @@ class VllmProcessor:
         self.structural_tag_excludes_reasoning = structural_tag_excludes_reasoning
         self.backend_defers_grammar = backend_defers_grammar
         self.structural_tag_backend = structural_tag_backend
+        self.weight_version_spans_supported = weight_version_spans_supported
         # Sender for mm_kwargs transfer — instantiated lazily on first MM request.
         # MmKwargsShmSender for same-node transfers (default), MmKwargsNixlSender
         # for cross-node RDMA. Controlled by DYNAMO_MM_TRANSFER env var.
@@ -1012,6 +1014,9 @@ class VllmProcessor:
         routing metadata and worker arguments carry request settings to inference.
         """
         request_id = request_id_from_context(context)
+        return_weight_versions = request.get("return_weight_versions") is True
+        if return_weight_versions and not self.weight_version_spans_supported:
+            raise InvalidArgument("this model does not support return_weight_versions")
 
         _reject_unsupported_chat_logprobs(
             request.get("logprobs"),
@@ -1150,6 +1155,10 @@ class VllmProcessor:
         # request: routing hints, the cache salt, nvext and sampling
         # passthrough arguments, and the sampling and stop values not set here.
         sp = vllm_preproc.sampling_params
+        if return_weight_versions and sp.stop and request.get("no_stop_trim") is True:
+            raise InvalidArgument(
+                "vLLM does not support no_stop_trim with weight versions and stop strings"
+            )
         dynamo_preproc = {
             "model": request["model"],
             "token_ids": tokens,
@@ -1179,6 +1188,8 @@ class VllmProcessor:
             "eos_token_ids": self._get_eos_token_ids(),
             "annotations": [],
         }
+        if return_weight_versions:
+            dynamo_preproc["return_weight_versions"] = True
         if guided_decoding is not None:
             dynamo_preproc["sampling_options"]["guided_decoding"] = guided_decoding
         if reasoning_metadata.engine_reasoning_ended is not None:
@@ -1305,6 +1316,14 @@ class VllmProcessor:
         context: Any | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         sp = vllm_preproc.sampling_params
+        return_weight_versions = dynamo_preproc.get("return_weight_versions") is True
+        engine_detokenizes = return_weight_versions and bool(sp.stop)
+        if engine_detokenizes:
+            # Keep token/logprob buffering but use the worker's stop-trimmed text.
+            sp = msgspec_replace(
+                sp, stop=[], output_text_buffer_length=0, detokenize=False
+            )
+            vllm_preproc = msgspec_replace(vllm_preproc, sampling_params=sp)
         output_request_ids: dict[int, str]
         registered_request_ids: list[str]
 
@@ -1372,6 +1391,11 @@ class VllmProcessor:
         return_tokens_as_token_ids = request.get("return_tokens_as_token_ids") is True
         prompt_logprobs = PromptLogprobsAccumulator(request)
         pending_terminals: dict[int, dict[str, Any]] = {}
+        pending_engine_text: dict[int, str] | None = {} if engine_detokenizes else None
+        pending_weight_versions: dict[int, list[dict[str, Any]]] | None = (
+            {} if return_weight_versions else None
+        )
+        finished_weight_choices = 0
         locally_stopped_requests: set[str] = set()
 
         def attach_usage(output: dict[str, Any], *, finished: bool) -> None:
@@ -1465,6 +1489,22 @@ class VllmProcessor:
 
                 finish_reason = map_finish_reason(raw_finish_reason)
                 stop_reason = engine_response.get("stop_reason")
+                if pending_engine_text is not None:
+                    text = engine_response.get("text")
+                    if text is None:
+                        raise RuntimeError(
+                            "vLLM worker did not provide stop-trimmed text"
+                        )
+                    pending_engine_text[output_idx] = (
+                        pending_engine_text.get(output_idx, "") + text
+                    )
+                if pending_weight_versions is not None and finish_reason is not None:
+                    spans = engine_response.get("weight_versions")
+                    if spans is None:
+                        raise RuntimeError(
+                            "vLLM worker did not provide terminal weight versions"
+                        )
+                    pending_weight_versions[output_idx] = spans
                 if pending_terminals and finish_reason in (
                     FinishReason.ERROR,
                     FinishReason.ABORT,
@@ -1528,6 +1568,10 @@ class VllmProcessor:
                     [vllm_response]
                 )
 
+                if return_weight_versions and vllm_out.reqs_to_abort:
+                    raise RuntimeError(
+                        "vLLM frontend stopped before the worker returned spans"
+                    )
                 locally_stopped_requests.update(vllm_out.reqs_to_abort)
                 # Choices share a routed stream; a local stop on one must not
                 # cancel siblings that are still generating.
@@ -1537,6 +1581,7 @@ class VllmProcessor:
                 )
 
                 choices = []
+                choice_weight_versions: dict[str, list[dict[str, Any]]] | None = None
                 postprocess_error = False
                 if vllm_out.request_outputs:
                     for output in vllm_out.request_outputs[0].outputs:
@@ -1555,7 +1600,25 @@ class VllmProcessor:
                             )
                             postprocess_error = True
                             break
+                        if pending_engine_text is not None:
+                            output.text = pending_engine_text.pop(output.index, "")
                         choice = post.process_output(output)
+                        if (
+                            pending_weight_versions is not None
+                            and output.finish_reason
+                            and output.index in pending_weight_versions
+                        ):
+                            spans = pending_weight_versions.pop(output.index)
+                            if choice is None:
+                                choice = {
+                                    "index": output.index,
+                                    "delta": {},
+                                    "finish_reason": output.finish_reason,
+                                }
+                            if choice_weight_versions is None:
+                                choice_weight_versions = {}
+                            choice_weight_versions[str(output.index)] = spans
+                            finished_weight_choices += 1
                         if output.index == output_idx:
                             if choice_top_logprobs is not None:
                                 _apply_choice_logprobs(
@@ -1589,6 +1652,8 @@ class VllmProcessor:
                         "model": request["model"],
                         "object": "chat.completion.chunk",
                     }
+                    if choice_weight_versions:
+                        dynamo_out["dynamo_weight_versions"] = choice_weight_versions
                     attach_usage(
                         dynamo_out,
                         finished=bool(raw_finish_reason)
@@ -1645,6 +1710,10 @@ class VllmProcessor:
                 if locally_finished and not pending_terminals:
                     break
             else:
+                if return_weight_versions and finished_weight_choices != sp.n:
+                    raise RuntimeError(
+                        "vLLM stream ended before all choices reported weight versions"
+                    )
                 for terminal in pending_terminals.values():
                     attach_usage(terminal, finished=True)
                     yield {"_dynamo_annotated": True, "data": terminal}
@@ -1895,6 +1964,10 @@ class EngineFactory:
             structural_tag_excludes_reasoning=structural_tag_excludes_reasoning,
             backend_defers_grammar=runtime_backend_defers_grammar(runtime_config),
             structural_tag_backend=runtime_structural_tag_backend(runtime_config),
+            weight_version_spans_supported=(
+                runtime_config.get("runtime_data", {}).get("weight_version_spans")
+                is True
+            ),
         )
         gen.exclude_tools_when_tool_choice_none = (
             self.config.exclude_tools_when_tool_choice_none
