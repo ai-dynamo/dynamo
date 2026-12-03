@@ -132,11 +132,21 @@ class AisSession:
                 "config.worker_type conflicts with the requested worker role"
             )
         self._nextn = int(payload.get("nextn", 0))
-        speculation = payload.get("speculation") or {}
-        if speculation.get("kind") == "ngram":
-            self._nextn = int(
-                speculation.get("params", {}).get("num_speculative_tokens", 0)
-            )
+        speculation = payload.get("speculation")
+        if isinstance(speculation, dict) and speculation.get("kind"):
+            kind = speculation["kind"]
+            if kind == "none":
+                self._nextn = 0
+            elif kind == "ngram":
+                self._nextn = int(
+                    speculation.get("params", {}).get("num_speculative_tokens", 0)
+                )
+            elif kind == "mtp":
+                self._nextn = int(speculation.get("params", {}).get("depth", 0))
+            else:
+                from aisim_core.sdk.speculation.base import SpeculationConfig
+
+                self._nextn = int(SpeculationConfig(**speculation).replay_depth())
         self._estimator = RustForwardPassPerfModel.best_available(payload)
         diagnostics = self._estimator.diagnostics()
         provenance = diagnostics.get("provenance") or {}

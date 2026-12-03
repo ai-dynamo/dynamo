@@ -88,6 +88,13 @@ class DynamoReplayRunnerFactory:
             supports_agentic_host_offload=(
                 engine_capabilities.supports_agentic_host_offload
             ),
+            supports_generic_speculation=(
+                engine_capabilities.supports_generic_speculation
+            ),
+            supports_mtp_expected_acceptance=(
+                engine_capabilities.supports_mtp_expected_acceptance
+            ),
+            supports_mtp_host_offload=engine_capabilities.supports_mtp_host_offload,
             # The composed mocker path preserves HBM-only MTP and decode-speedup
             # support. The shared G2 gate and native guard reject that combination.
             supports_agentic_speculative_decoding=True,
@@ -433,15 +440,27 @@ class DynamoReplayRunner:
         )
         if payload is None:
             raise ValueError("ReplaySpec is missing required engine arguments")
-        return normalize_mocker_config(
-            materialize_engine_launch_config(
+        try:
+            launch = materialize_engine_launch_config(
                 deployment.backend,
                 deployment.backend_version,
                 deployment.parallel_config,
                 payload,
                 role,
             )
-        )
+        except ValueError as exc:
+            if (
+                "native_host_offload with speculative decoding requires canonical mtp speculation"
+                in str(exc)
+                and isinstance(payload, Mapping)
+                and _has_canonical_mtp_host_offload(payload)
+            ):
+                launch = _materialize_canonical_mtp_host_offload(
+                    deployment, payload, role
+                )
+            else:
+                raise
+        return normalize_mocker_config(launch)
 
     def _run_trace(
         self,
@@ -697,6 +716,52 @@ class DynamoReplayRunner:
 
 def _plain(value: Any) -> Any:
     return value.value if isinstance(value, Enum) else value
+
+
+def _has_canonical_mtp_host_offload(payload: Mapping[str, JSONValue]) -> bool:
+    rank = payload.get("rank", payload)
+    if not isinstance(rank, Mapping) or rank.get("native_host_offload") is None:
+        return False
+    timing = rank.get("timing_model")
+    identity = timing.get("config") if isinstance(timing, Mapping) else None
+    return any(
+        isinstance(spec, Mapping) and spec.get("kind") == "mtp"
+        for spec in (
+            rank.get("speculation"),
+            identity.get("speculation") if isinstance(identity, Mapping) else None,
+        )
+    )
+
+
+def _materialize_canonical_mtp_host_offload(
+    deployment, payload: Mapping[str, JSONValue], role: str
+) -> dict[str, JSONValue]:
+    """Work around aisim-core rewriting provider='aic' -> 'ais' before
+    EngineLaunchConfig::has_canonical_mtp_timing() checks provider == 'aic'."""
+    from aisim import _runtime
+    from aisim.runner import _materialize_engine_role, _startup_delay_ms
+
+    descriptor = _materialize_engine_role(
+        deployment.backend,
+        deployment.backend_version,
+        deployment.parallel_config,
+        payload,
+        role,
+    )
+    descriptor["rank"]["worker_type"] = role
+    host_offload = descriptor["rank"].pop("native_host_offload", None)
+    launch = json.loads(
+        _runtime.engine_launch_from_replay_role_json(
+            json.dumps(descriptor, allow_nan=False),
+            _startup_delay_ms(payload) / 1000.0,
+        )
+    )
+    if host_offload is not None:
+        launch["engine"]["native_host_offload"] = host_offload
+    timing = launch["engine"].get("timing_model")
+    if isinstance(timing, dict) and timing.get("provider") == "ais":
+        timing["provider"] = "aic"
+    return launch
 
 
 def _numeric_value(value: JSONValue, name: str) -> str | int | float:
