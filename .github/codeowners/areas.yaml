@@ -9,6 +9,7 @@ areas:
   - components/src/dynamo/frontend/
   - components/src/dynamo/frontend/tests/
   - examples/chat_templates/
+  - examples/openpi/
   - lib/bindings/python/rust/parsers.rs
   - lib/frontend/generate-format-catalog/
   - lib/frontend/generate-format/
@@ -1301,6 +1302,10 @@ shared:
 - glob: lib/sidecar/vllm/
   owners:
   - backend-vllm
+  - sidecar
+- glob: lib/backends/openpi/
+  owners:
+  - frontend
   - sidecar
 - glob: lib/backends/sglang/
   owners:

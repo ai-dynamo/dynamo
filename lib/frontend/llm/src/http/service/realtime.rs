@@ -33,25 +33,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
-
 use axum::{
     Router,
     extract::{
         State,
-        ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code},
+        ws::{Message, Utf8Bytes, WebSocketUpgrade, close_code},
     },
     http::Method,
-    response::{IntoResponse, Response},
+    response::Response,
     routing::get,
 };
 use dynamo_runtime::engine::AsyncEngineContextProvider;
 use dynamo_runtime::pipeline::{Context, ManyIn, ManyOut, RequestStream};
 use dynamo_runtime::protocols::annotated::Annotated;
-use futures::{
-    SinkExt, StreamExt,
-    stream::{SplitSink, SplitStream},
-};
+use futures::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
@@ -61,18 +56,15 @@ use tokio_util::sync::CancellationToken;
 mod tests;
 
 const WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bound on the per-connection request queue. Picks backpressure over
 /// unbounded growth so a fast client cannot drive memory exhaustion against
 /// a slow engine.
 const REQUEST_CHANNEL_CAPACITY: usize = 64;
 
-/// Bound on the time the connection task waits for the WebSocket sink to
-/// drain a final Close frame before tearing down the transport. Keeps a
-/// half-broken peer from parking the connection indefinitely.
-const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-
+use super::websocket::{
+    self, CLOSE_DRAIN_TIMEOUT, SOCKET_WRITE_TIMEOUT, StopGeneration, close_message,
+};
 use super::{RouteDoc, service_v2};
 use dynamo_discovery::ModelManagerError;
 use dynamo_error::http::SanitizedError;
@@ -101,54 +93,19 @@ async fn realtime_ws_handler(
     State(state): State<Arc<service_v2::State>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let permit = state.acquire_inflight();
-    // Count the upgrade attempt before the readiness gate so shutdown cannot
-    // observe zero inflight while this WebSocket admission is in progress.
-    if !state.is_ready() {
-        drop(permit);
-        return super::openai::ErrorMessage::_service_unavailable().into_response();
-    }
-
-    upgrade
-        .on_upgrade(move |socket| async move {
-            let (mut ws_tx, mut ws_rx) = socket.split();
-            let close_reason = Mutex::new(None);
-            let cancel = state.cancel_token();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {},
-                _ = handle_socket(&mut ws_tx, &mut ws_rx, &state, &close_reason) => {},
-            }
-            // The session can also finish by observing cancellation itself.
-            let message = if cancel.is_cancelled() {
-                close_message(close_code::RESTART, "service restarting")
-            } else {
-                close_reason
-                    .into_inner()
-                    .unwrap_or_else(|| close_message(close_code::NORMAL, "stream complete"))
-            };
-            // At the deadline, attempt the close once without waiting on a backpressured peer.
-            tokio::select! {
-                biased;
-                _ = async {
-                    // Flush the automatic reply even if sending after a peer Close fails.
-                    let _ = ws_tx.send(message).await;
-                    let _ = ws_tx.close().await;
-                } => {},
-                _ = cancel.cancelled() => {},
-                _ = tokio::time::sleep(CLOSE_DRAIN_TIMEOUT) => {},
-            }
-            drop(permit);
-        })
-        .into_response()
+    websocket::upgrade(
+        upgrade,
+        state,
+        "stream complete",
+        |writer, reader, state| Box::pin(handle_socket(writer, reader, state)),
+    )
 }
 
 async fn handle_socket(
-    writer: &mut SplitSink<WebSocket, Message>,
-    ws_rx: &mut SplitStream<WebSocket>,
+    writer: &mut websocket::Writer,
+    ws_rx: &mut websocket::Reader,
     state: &service_v2::State,
-    close_reason: &Mutex<Option<Message>>,
-) {
+) -> Option<Message> {
     // OpenAI Realtime spec requires `session.created` to be the first server
     // frame on the wire, before any client event arrives. The handler synthesizes
     // it here so the connection handshake works regardless of which engine is
@@ -161,11 +118,10 @@ async fn handle_socket(
         Ok(s) => s,
         Err(err) => {
             tracing::error!(%err, "/v1/realtime serializing session.created failed");
-            *close_reason.lock() = Some(close_message(
+            return Some(close_message(
                 close_code::ERROR,
                 "internal error preparing session.created",
             ));
-            return;
         }
     };
     if let Err(err) = writer
@@ -173,13 +129,10 @@ async fn handle_socket(
         .await
     {
         tracing::debug!(%err, "/v1/realtime client disconnected before session.created");
-        return;
+        return None;
     }
 
-    let Some((engine, session_update)) = select_engine(ws_rx, writer, state).await else {
-        // Client disconnected before an engine was selected.
-        return;
-    };
+    let (engine, session_update) = select_engine(ws_rx, writer, state).await?;
 
     let mut session = RealtimeSession::new(
         engine,
@@ -187,12 +140,9 @@ async fn handle_socket(
         state.migration_limit,
         state.cancel_token().clone(),
     );
-    if let Err(error) = session
-        .run(ws_rx, writer, close_reason, session_update)
-        .await
-    {
+    if let Err(error) = session.run(ws_rx, writer, session_update).await {
         tracing::warn!(%error, "Realtime session failed");
-        *close_reason.lock() = Some(close_message(
+        session.close_reason = Some(close_message(
             close_code::ERROR,
             &SanitizedError::Internal.to_string(),
         ));
@@ -207,14 +157,7 @@ async fn handle_socket(
         )
         .await;
     }
-}
-
-struct StopGeneration(dynamo_runtime::engine::Context);
-
-impl Drop for StopGeneration {
-    fn drop(&mut self) {
-        self.0.stop_generating();
-    }
+    session.close_reason
 }
 
 async fn wait_for_deadline(deadline: Option<Instant>) {
@@ -228,6 +171,7 @@ struct RealtimeSession {
     engine: RealtimeBidirectionalEngine,
     recovery: RealtimeRecovery,
     incoming: Option<DynamoRealtimeClientEvent>,
+    close_reason: Option<Message>,
     cancel: CancellationToken,
 }
 
@@ -242,6 +186,7 @@ impl RealtimeSession {
             engine,
             recovery: RealtimeRecovery::new(session, migration_limit),
             incoming: None,
+            close_reason: None,
             cancel,
         }
     }
@@ -251,7 +196,6 @@ impl RealtimeSession {
         &mut self,
         ws_rx: &mut S,
         ws_tx: &mut T,
-        close_reason: &Mutex<Option<Message>>,
         session: RealtimeClientEventSessionUpdate,
     ) -> anyhow::Result<()>
     where
@@ -261,7 +205,7 @@ impl RealtimeSession {
         let mut setup = RealtimeClientEvent::SessionUpdate(session).into();
         loop {
             self.recovery.start_attempt()?;
-            match self.run_attempt(ws_rx, ws_tx, close_reason, setup).await {
+            match self.run_attempt(ws_rx, ws_tx, setup).await {
                 Ok(()) => return Ok(()),
                 Err(error) => setup = self.recovery.retry(error)?,
             }
@@ -273,7 +217,6 @@ impl RealtimeSession {
         &mut self,
         ws_rx: &mut S,
         ws_tx: &mut T,
-        close_reason: &Mutex<Option<Message>>,
         setup: DynamoRealtimeClientEvent,
     ) -> anyhow::Result<()>
     where
@@ -284,11 +227,10 @@ impl RealtimeSession {
         req_tx.try_send(setup)?;
         let input = Context::new(RequestStream::new(Box::pin(ReceiverStream::new(req_rx))));
         let _stop = StopGeneration(input.context());
-        let Some(responses) = self.connect_worker(ws_rx, close_reason, input).await? else {
+        let Some(responses) = self.connect_worker(ws_rx, input).await? else {
             return Ok(());
         };
-        self.forward_events(ws_rx, ws_tx, close_reason, &req_tx, responses)
-            .await
+        self.forward_events(ws_rx, ws_tx, &req_tx, responses).await
     }
 
     /// Wait for a worker while buffering at most one client event and observing recovery's deadline.
@@ -296,7 +238,6 @@ impl RealtimeSession {
     async fn connect_worker<S>(
         &mut self,
         ws_rx: &mut S,
-        close_reason: &Mutex<Option<Message>>,
         input: ManyIn<DynamoRealtimeClientEvent>,
     ) -> anyhow::Result<Option<ManyOut<Annotated<RealtimeServerEvent>>>>
     where
@@ -310,7 +251,7 @@ impl RealtimeSession {
                 _ = wait_for_deadline(self.recovery.deadline()) => anyhow::bail!("realtime recovery timed out"),
                 response = &mut connecting => return response.map(Some),
                 msg = ws_rx.next(), if self.incoming.is_none() => {
-                    if !queue_client_message(msg, &mut self.incoming, close_reason) { return Ok(None); }
+                    if !queue_client_message(msg, &mut self.incoming, &mut self.close_reason) { return Ok(None); }
                 }
             }
         }
@@ -322,7 +263,6 @@ impl RealtimeSession {
         &mut self,
         ws_rx: &mut S,
         ws_tx: &mut T,
-        close_reason: &Mutex<Option<Message>>,
         req_tx: &mpsc::Sender<DynamoRealtimeClientEvent>,
         mut responses: ManyOut<Annotated<RealtimeServerEvent>>,
     ) -> anyhow::Result<()>
@@ -355,7 +295,7 @@ impl RealtimeSession {
                     if let Some(error) = annotated.error { return Err(error.into()); }
                     let Some(mut event) = annotated.data else { continue; };
                     if !self.recovery.reconcile(&mut event)? { continue; }
-                    if !self.write_client_event(ws_rx, ws_tx, close_reason, &event).await? {
+                    if !self.write_client_event(ws_rx, ws_tx, &event).await? {
                         return Ok(());
                     }
                 }
@@ -373,7 +313,7 @@ impl RealtimeSession {
                     }
                 }
                 msg = ws_rx.next(), if self.incoming.is_none() => {
-                    if !queue_client_message(msg, &mut self.incoming, close_reason) { return Ok(()); }
+                    if !queue_client_message(msg, &mut self.incoming, &mut self.close_reason) { return Ok(()); }
                 }
             }
         }
@@ -385,7 +325,6 @@ impl RealtimeSession {
         &mut self,
         ws_rx: &mut S,
         ws_tx: &mut T,
-        close_reason: &Mutex<Option<Message>>,
         event: &RealtimeServerEvent,
     ) -> anyhow::Result<bool>
     where
@@ -406,7 +345,7 @@ impl RealtimeSession {
                 _ = wait_for_deadline(self.recovery.deadline()) => anyhow::bail!("realtime recovery timed out"),
                 result = &mut writing => return Ok(matches!(result, Ok(Ok(())))),
                 msg = ws_rx.next(), if self.incoming.is_none() => {
-                    if !queue_client_message(msg, &mut self.incoming, close_reason) { return Ok(false); }
+                    if !queue_client_message(msg, &mut self.incoming, &mut self.close_reason) { return Ok(false); }
                 }
             }
         }
@@ -416,19 +355,18 @@ impl RealtimeSession {
 fn queue_client_message(
     msg: Option<Result<Message, axum::Error>>,
     incoming: &mut Option<DynamoRealtimeClientEvent>,
-    close_reason: &Mutex<Option<Message>>,
+    close_reason: &mut Option<Message>,
 ) -> bool {
     match msg {
         Some(Ok(Message::Text(text))) => match serde_json::from_str(text.as_str()) {
             Ok(event) => *incoming = Some(event),
             Err(_) => {
-                *close_reason.lock() =
-                    Some(close_message(close_code::INVALID, "malformed JSON frame"));
+                *close_reason = Some(close_message(close_code::INVALID, "malformed JSON frame"));
                 return false;
             }
         },
         Some(Ok(Message::Binary(_))) => {
-            *close_reason.lock() = Some(close_message(
+            *close_reason = Some(close_message(
                 close_code::UNSUPPORTED,
                 "binary frames not supported",
             ));
@@ -438,13 +376,6 @@ fn queue_client_message(
         _ => return false,
     }
     true
-}
-
-fn close_message(code: u16, reason: &str) -> Message {
-    Message::Close(Some(CloseFrame {
-        code,
-        reason: Utf8Bytes::from(reason.to_string()),
-    }))
 }
 
 /// Drive engine selection by looping over inbound client frames until either

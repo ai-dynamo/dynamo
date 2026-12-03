@@ -389,21 +389,14 @@ impl DirectEngineHost {
             .insert(self.instance_id, adapter);
         let mut hosted = HostedEngine {
             engine,
-            registered: Vec::with_capacity(2),
+            registered: Vec::new(),
             engine_cleanup,
         };
-        // The endpoint first, so routers built when the model card appears
-        // already see the instance.
-        for record in [endpoint, model] {
-            match self.drt.discovery().register_instance(record).await {
-                Ok(registered) => hosted.registered.push(registered),
-                Err(register_error) => {
-                    self.stop(hosted).await;
-                    return Err(ProbeError::NotRegistered(error(
-                        ErrorType::Backend(BackendError::Unknown),
-                        format!("register engine {}: {register_error}", self.spec.url),
-                    )));
-                }
+        match register_direct_records(&self.drt, [endpoint, model]).await {
+            Ok(records) => hosted.registered = records,
+            Err(error) => {
+                self.stop(hosted).await;
+                return Err(ProbeError::NotRegistered(error));
             }
         }
         tracing::info!(
@@ -559,30 +552,69 @@ impl DirectEngineHost {
             .disaggregation_mode
             .registration_component(&config.component)
             .to_string();
-        let endpoint = DiscoveryInstance::Endpoint(Instance {
-            namespace: config.namespace.clone(),
-            component: component.clone(),
-            endpoint: config.endpoint.clone(),
-            instance_id: self.instance_id,
-            transport: TransportType::Direct(self.spec.url.clone()),
-            device_type: None,
-            request_plane_codec: None,
-        });
-        let model = model_card_instance(
+        self.spec.discovery_records(
+            self.instance_id,
             config.namespace,
             component,
             config.endpoint,
             &card,
-            self.instance_id,
         )
-        .map_err(|card_error| {
-            error(
-                ErrorType::Backend(BackendError::Unknown),
-                format!("model card: {card_error}"),
-            )
-        })?;
+    }
+}
+
+impl DirectEngineSpec {
+    /// Build the direct endpoint and model records consumed by the discovery watcher.
+    pub fn discovery_records(
+        &self,
+        instance_id: u64,
+        namespace: String,
+        component: String,
+        endpoint_name: String,
+        card: &dynamo_model_card::model_card::ModelDeploymentCard,
+    ) -> Result<(DiscoveryInstance, DiscoveryInstance), DynamoError> {
+        let endpoint = DiscoveryInstance::Endpoint(Instance {
+            namespace: namespace.clone(),
+            component: component.clone(),
+            endpoint: endpoint_name.clone(),
+            instance_id,
+            transport: TransportType::Direct(self.url.clone()),
+            device_type: None,
+            request_plane_codec: None,
+        });
+        let model = model_card_instance(namespace, component, endpoint_name, card, instance_id)
+            .map_err(|card_error| {
+                error(
+                    ErrorType::Backend(BackendError::Unknown),
+                    format!("model card: {card_error}"),
+                )
+            })?;
         Ok((endpoint, model))
     }
+}
+
+/// Publish endpoints before their model cards. Roll back earlier records if publication fails.
+pub async fn register_direct_records(
+    drt: &DistributedRuntime,
+    records: impl IntoIterator<Item = DiscoveryInstance>,
+) -> Result<Vec<DiscoveryInstance>, DynamoError> {
+    let mut registered = Vec::new();
+    for record in records {
+        match drt.discovery().register_instance(record).await {
+            Ok(instance) => registered.push(instance),
+            Err(cause) => {
+                for instance in registered.into_iter().rev() {
+                    if let Err(error) = drt.discovery().unregister(instance).await {
+                        tracing::warn!(%error, "could not withdraw direct engine record");
+                    }
+                }
+                return Err(error(
+                    ErrorType::Backend(BackendError::Unknown),
+                    format!("register direct engine: {cause}"),
+                ));
+            }
+        }
+    }
+    Ok(registered)
 }
 
 /// Why a probe did not leave its engine serving. An engine that was started

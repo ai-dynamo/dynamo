@@ -3491,6 +3491,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-openpi"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "dynamo-backend-common",
+ "dynamo-frontend-protocols",
+ "dynamo-model-card",
+ "dynamo-router-protocol",
+ "dynamo-runtime",
+ "futures",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "dynamo-parsers"
 version = "11.0.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3648,9 +3668,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-protocols"
-version = "10.0.2"
+version = "10.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5b09675775fb8bcc5a4dc03ae5cd44724693ec00121309351000eb72d66668a"
+checksum = "cf8398ecf2625bff2fe9c675addc3a540e1dd3c84f9c367c58cbbe1136187340"
 dependencies = [
  "async-openai",
  "derive_builder",
@@ -10756,8 +10776,12 @@ checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -11268,6 +11292,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.4",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.18",
  "utf-8",

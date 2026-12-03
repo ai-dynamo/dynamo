@@ -1897,7 +1897,7 @@ class ModelType:
     """OpenAI-style surfaces supported by a model.
 
     Values are Chat, Completions, Embedding, Classify, Pooling, Rerank,
-    TensorBased, Images, Audios, Transcriptions, Videos, Realtime, and Empty
+    TensorBased, Images, Audios, Transcriptions, Videos, Realtime, Actions, and Empty
     (no OpenAI surface).
     """
     # No OpenAI surface — used by prefill / encode workers whose role is
@@ -1916,6 +1916,7 @@ class ModelType:
     Transcriptions: ModelType
     Videos: ModelType
     Realtime: ModelType
+    Actions: ModelType
     # Sequence-classification / cross-encoder pooling models served on /v1/classify.
     Classify: ModelType
     # Raw pooler output served on /v1/pooling (token embeddings, logits, rewards).
@@ -3220,10 +3221,10 @@ class EntrypointArgs:
             reject_media_status_code: Optional 4xx/5xx status for a request refused by reject_media (default 415)
             default_chat_template_kwargs: Chat template kwargs that the frontend applies
                 under each request's own kwargs, for every discovered model
-            direct_backend: Engine family the frontend dials directly ("sglang"); set
+            direct_backend: Engine family the frontend dials directly ("sglang" or "openpi"); set
                 only in --direct mode, where the dynamic engine serves the external
                 engines listed in engine_urls instead of discovered workers
-            engine_urls: Engine gRPC endpoints in --direct mode; each engine
+            engine_urls: Native engine endpoints in --direct mode; each SGLang engine
                 reports its own role
         """
         ...

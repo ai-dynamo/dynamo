@@ -68,6 +68,7 @@
 
 # === frontend  (@ai-dynamo/dynamo-frontend-codeowners) ===
 /lib/lora/                                                                                              @ai-dynamo/dynamo-frontend-codeowners
+/examples/openpi/                                                                                       @ai-dynamo/dynamo-frontend-codeowners
 /lib/http-server/                                                                                       @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/protocols/                                                                                @ai-dynamo/dynamo-frontend-codeowners
 /examples/chat_templates/                                                                               @ai-dynamo/dynamo-frontend-codeowners
@@ -623,6 +624,7 @@ requirements.txt                                                                
 /container/deps/vllm/                                                                                   @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-backend-vllm-codeowners
 /deploy/helm/**/*lpx*                                                                                   @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-lpx-codeowners
 /dev/nats-server.conf                                                                                   @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-runtime-codeowners
+/lib/backends/openpi/                                                                                   @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/backends/sglang/                                                                                   @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/backends/triton/                                                                                   @ai-dynamo/dynamo-backend-triton-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/backends/trtllm/                                                                                   @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-sidecar-codeowners

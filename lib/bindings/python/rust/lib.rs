@@ -887,6 +887,7 @@ fn register_model<'p>(
     let is_audios = model_type.inner.supports_audios();
     let is_videos = model_type.inner.supports_videos();
     let is_realtime = model_type.inner.supports_realtime();
+    let is_actions = model_type.inner.supports_actions();
 
     let model_type_obj = model_type.inner;
     let tensor_model_config = parse_tensor_model_config(tensor_model_config)?;
@@ -1004,7 +1005,13 @@ fn register_model<'p>(
         // These model types handle model loading internally. External adapters can
         // opt into the same minimal card without resolving local or HF assets.
         // Ordinary audio registrations retain the builder's metadata and checksum.
-        if is_tensor_based || is_images || is_videos || is_realtime || skip_model_assets {
+        if is_tensor_based
+            || is_images
+            || is_videos
+            || is_realtime
+            || is_actions
+            || skip_model_assets
+        {
             let model_name = model_name.unwrap_or_else(|| source_path.clone());
             let mut card =
                 dynamo_model_card::model_card::ModelDeploymentCard::with_name_only(&model_name);
@@ -1442,6 +1449,10 @@ impl ModelType {
     #[classattr]
     const Realtime: Self = ModelType {
         inner: dynamo_model_card::model_type::ModelType::Realtime,
+    };
+    #[classattr]
+    const Actions: Self = ModelType {
+        inner: dynamo_model_card::model_type::ModelType::Actions,
     };
     #[classattr]
     const Classify: Self = ModelType {

@@ -67,6 +67,11 @@ bitflags! {
         /// Batch speech-to-text through the OpenAI `/v1/audio/transcriptions`
         /// endpoint.
         const Transcriptions = 1 << 12;
+        /// Robot action policies served over the OpenPI WebSocket protocol
+        /// (`/v1/realtime/robot/openpi`): binary MessagePack observation
+        /// frames in, action-chunk frames out, on one bidirectional stream
+        /// per connection.
+        const Actions = 1 << 13;
     }
 }
 
@@ -105,6 +110,9 @@ impl ModelType {
     }
     pub fn supports_realtime(&self) -> bool {
         self.contains(ModelType::Realtime)
+    }
+    pub fn supports_actions(&self) -> bool {
+        self.contains(ModelType::Actions)
     }
     pub fn supports_transcriptions(&self) -> bool {
         self.contains(ModelType::Transcriptions)
@@ -160,6 +168,9 @@ impl ModelType {
         if self.supports_rerank() {
             result.push("rerank");
         }
+        if self.supports_actions() {
+            result.push("actions");
+        }
         result
     }
 
@@ -205,6 +216,9 @@ impl ModelType {
         }
         if self.supports_rerank() {
             result.push(ModelType::Rerank);
+        }
+        if self.supports_actions() {
+            result.push(ModelType::Actions);
         }
         result
     }
@@ -261,6 +275,9 @@ impl ModelType {
         }
         if self.contains(Self::Rerank) {
             endpoint_types.push(crate::endpoint_type::EndpointType::Rerank);
+        }
+        if self.contains(Self::Actions) {
+            endpoint_types.push(crate::endpoint_type::EndpointType::Actions);
         }
         // [gluo NOTE] ModelType::Tensor doesn't map to any endpoint type,
         // current use of endpoint type is LLM specific and so does the HTTP
@@ -403,6 +420,19 @@ mod tests {
         assert_eq!(
             ModelType::Realtime.as_endpoint_types(),
             vec![EndpointType::Realtime]
+        );
+    }
+
+    #[test]
+    fn actions_capability_and_endpoint_mapping() {
+        assert_eq!(ModelType::Actions.bits(), 1 << 13);
+        assert!(ModelType::Actions.supports_actions());
+        assert!(!ModelType::Realtime.supports_actions());
+        assert_eq!(ModelType::Actions.as_vec(), vec!["actions"]);
+        assert_eq!(ModelType::Actions.units(), vec![ModelType::Actions]);
+        assert_eq!(
+            ModelType::Actions.as_endpoint_types(),
+            vec![EndpointType::Actions]
         );
     }
 

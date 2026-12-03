@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-openpi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Direct WebSocket transport for OpenPI action policies."
+
+[dependencies]
+anyhow.workspace = true
+async-stream.workspace = true
+dynamo-backend-common.workspace = true
+dynamo-frontend-protocols.workspace = true
+dynamo-model-card.workspace = true
+dynamo-router-protocol.workspace = true
+dynamo-runtime.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+tokio-rustls = { workspace = true, features = ["ring"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+webpki-roots = "0.26"

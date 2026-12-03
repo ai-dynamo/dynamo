@@ -22,6 +22,7 @@ use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
+use dynamo_frontend_protocols::types::generic::actions::ActionFrame;
 use dynamo_frontend_protocols::types::generic::realtime::{
     DynamoRealtimeClientEvent, RealtimeServerEvent,
 };
@@ -254,6 +255,7 @@ const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Videos,
     ModelType::TensorBased,
     ModelType::Realtime,
+    ModelType::Actions,
     ModelType::Classify,
     ModelType::Pooling,
     ModelType::Rerank,
@@ -1110,6 +1112,18 @@ impl ModelWatcher {
                 worker_set.realtime_engine = Some(Arc::new(realtime_router));
             }
 
+            if card.model_type.supports_actions() {
+                // `Text` is overloaded for Actions too; frames pass through opaque.
+                let action_router =
+                    PushRouter::<ActionFrame, Annotated<ActionFrame>>::from_client_with_options(
+                        client.clone(),
+                        router_config.router_mode,
+                        dynamo_router_host::plugins::push_router_options(),
+                    )
+                    .await?;
+                worker_set.action_engine = Some(Arc::new(action_router));
+            }
+
             if card.model_type.is_empty() {
                 tracing::info!(
                     model_name = card.name(),
@@ -1190,7 +1204,7 @@ impl ModelWatcher {
             // prefill is routed off `worker_type`.)
             anyhow::bail!(
                 "Unsupported model configuration: {} with {} input. Supported combinations: \
-                Tokens+(Chat|Completions), Text+(Chat|Completions|Images|Audios|Transcriptions|Videos|Embeddings|Classify|Pooling|Rerank|Realtime), \
+                Tokens+(Chat|Completions), Text+(Chat|Completions|Images|Audios|Transcriptions|Videos|Embeddings|Classify|Pooling|Rerank|Realtime|Actions), \
                 Tokens+Embeddings, Tensor+TensorBased",
                 card.model_type,
                 card.model_input.as_str()

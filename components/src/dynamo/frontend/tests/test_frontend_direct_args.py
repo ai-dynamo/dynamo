@@ -73,3 +73,18 @@ def test_direct_mode_has_no_shared_indexer(flag: str) -> None:
         parse_frontend_config(
             ["--direct", "--engine-url", "http://a:30001", "--router-mode", "kv", flag]
         )
+
+
+def test_direct_openpi_rejects_token_routing() -> None:
+    with pytest.raises(ValueError, match="OpenPI supports --router-mode"):
+        parse_frontend_config(
+            [
+                "--direct",
+                "--direct-backend",
+                "openpi",
+                "--engine-url",
+                "ws://arm:8000",
+                "--router-mode",
+                "kv",
+            ]
+        )

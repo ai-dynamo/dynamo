@@ -38,11 +38,13 @@ pub mod metrics;
 pub mod openapi_docs;
 pub mod realtime;
 pub mod response_headers;
+pub mod robot_openpi;
 pub mod router_policy;
 pub mod service_v2;
 pub mod systemone;
 #[cfg(test)]
 mod unified_replay_tests;
+mod websocket;
 mod worker_metrics;
 
 pub use axum;

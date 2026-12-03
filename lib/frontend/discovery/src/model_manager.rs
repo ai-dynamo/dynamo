@@ -42,7 +42,7 @@ use dynamo_runtime::{
 use super::lora::LoadEstimatorSubscription;
 use crate::shared_cache::HicacheSharedKvCache;
 use dynamo_frontend_protocols::types::{
-    RealtimeBidirectionalEngine,
+    ActionBidirectionalEngine, RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
         audios::OpenAIAudiosStreamingEngine,
@@ -1333,6 +1333,20 @@ impl ModelManager {
             .collect()
     }
 
+    /// Names of the models that serve robot action policies, sorted.
+    pub fn list_action_models(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .catalog
+            .load()
+            .models
+            .iter()
+            .filter(|(_, model)| model.has_action_engine())
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
     pub fn list_generate_models(&self) -> Vec<String> {
         self.catalog
             .load()
@@ -1385,6 +1399,7 @@ impl ModelManager {
                 || (model_type.contains(ModelType::Videos) && model.has_videos_engine())
                 || (model_type.contains(ModelType::TensorBased) && model.has_tensor_engine())
                 || (model_type.contains(ModelType::Realtime) && model.has_realtime_engine())
+                || (model_type.contains(ModelType::Actions) && model.has_action_engine())
                 || (model_type.contains(ModelType::Classify) && model.has_classify_engine())
                 || (model_type.contains(ModelType::Pooling) && model.has_pooling_engine())
                 || (model_type.contains(ModelType::Rerank) && model.has_rerank_engine())
@@ -1535,6 +1550,18 @@ impl ModelManager {
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
             .get_transcriptions_engine()
+    }
+
+    pub fn get_action_engine(
+        &self,
+        model: &str,
+    ) -> Result<ActionBidirectionalEngine, ModelManagerError> {
+        self.catalog
+            .load()
+            .models
+            .get(model)
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
+            .get_action_engine()
     }
 
     pub fn get_realtime_engine(
@@ -2059,6 +2086,30 @@ impl ModelManager {
         Ok(())
     }
 
+    pub fn add_action_model(
+        &self,
+        model: &str,
+        card_checksum: &str,
+        engine: ActionBidirectionalEngine,
+    ) -> Result<(), ModelManagerError> {
+        let _reservation = self.reservation_lock.lock();
+        self.ensure_name_not_alias(model)?;
+        let model_entry = self.get_or_create_model(model);
+        if model_entry.has_action_engine() {
+            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
+        }
+        let namespace = format!("__local_actions_{}", model);
+        let mut ws = WorkerSet::new(
+            namespace.clone(),
+            card_checksum.to_string(),
+            Self::aggregated_local_card(),
+        );
+        ws.action_engine = Some(engine);
+        model_entry.add_worker_set(namespace, Arc::new(ws));
+        self.publish_catalog_locked();
+        Ok(())
+    }
+
     pub fn add_generate_model(
         &self,
         model: &str,
@@ -2188,6 +2239,13 @@ impl ModelManager {
 
     pub fn remove_realtime_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_realtime_{}", model);
+        self.remove_worker_set(model, &namespace)
+            .map(|_| ())
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
+    }
+
+    pub fn remove_action_model(&self, model: &str) -> Result<(), ModelManagerError> {
+        let namespace = format!("__local_actions_{}", model);
         self.remove_worker_set(model, &namespace)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
@@ -5241,6 +5299,8 @@ mod tests {
                 "ck",
                 Arc::new(crate::engines::EchoBidirectionalEngine),
             )
+        } else if model_type == ModelType::Actions {
+            manager.add_action_model(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Classify {
             manager.add_classify_model(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Pooling {

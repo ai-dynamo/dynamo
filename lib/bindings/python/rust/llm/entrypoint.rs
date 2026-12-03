@@ -546,7 +546,7 @@ pub(crate) struct EntrypointArgs {
     direct: Option<DirectEngines>,
 }
 
-/// Engines the frontend dials directly over their native gRPC API (`--direct`).
+/// Engines the frontend dials directly over their native API (`--direct`).
 #[derive(Clone, Debug)]
 struct DirectEngines {
     backend: String,
@@ -877,18 +877,22 @@ async fn serve_direct_engines(
     drt: &dynamo_runtime::DistributedRuntime,
     direct: DirectEngines,
     namespace: String,
+    model_name: &str,
     model_path: Option<String>,
 ) -> anyhow::Result<()> {
-    let options = DirectEngineOptions {
-        namespace,
-        model_path,
-    };
-    let factory = match direct.backend.as_str() {
-        "sglang" => dynamo_sglang::direct::direct_engine_factory(options),
-        other => anyhow::bail!("--direct-backend {other} is not supported; expected sglang"),
-    };
-    let specs = direct_engine_specs(&direct.urls)?;
-    dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
+    match direct.backend.as_str() {
+        "sglang" => {
+            let options = DirectEngineOptions {
+                namespace,
+                model_path,
+            };
+            let specs = direct_engine_specs(&direct.urls)?;
+            let factory = dynamo_sglang::direct::direct_engine_factory(options);
+            dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
+        }
+        "openpi" => dynamo_openpi::serve_direct(drt, namespace, model_name, direct.urls).await?,
+        other => anyhow::bail!("unsupported --direct-backend {other}; expected sglang or openpi"),
+    }
     Ok(())
 }
 
@@ -947,6 +951,7 @@ async fn select_engine(
                     &distributed_runtime.inner,
                     direct,
                     direct_namespace(args.namespace.as_deref(), args.namespace_prefix.as_deref()),
+                    local_model.display_name(),
                     args.model_path
                         .as_ref()
                         .map(|path| path.display().to_string()),
