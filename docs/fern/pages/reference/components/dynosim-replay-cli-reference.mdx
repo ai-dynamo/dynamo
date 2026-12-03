@@ -503,7 +503,10 @@ hardware offload recipe.
   live router takes with `--router-policy-config`. A `recommend` section takes one path or
   `choices` of paths, where a `null` choice searches the default policy; it searches them only
   under `kv_router`, and `router.use_kv_events` and `router.conversation_affinity` keep one value
-  for every `kv_router` candidate. The
+  for every `kv_router` candidate. A `recommend` section containing any of these three keys
+  requires `kv_router` among its policies. `retune.router` accepts only runtime-tunable fields
+  and preserves the running router's startup values. DGD export accepts the default startup
+  configuration, represented by omitting these three keys from the selected candidate. The
   [worker-selection policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#worker-selection-policies)
   it selects replaces the default cost function. The replay seed does not reach that policy, a
   policy that reads the clock reads wall time, and `router.conversation_affinity` pins a session's

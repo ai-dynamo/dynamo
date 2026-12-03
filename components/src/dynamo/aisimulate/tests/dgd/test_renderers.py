@@ -443,20 +443,31 @@ spec:
     assert env["DYN_ROUTER_TEMPERATURE"] == expected_temperature
 
 
-def test_patch_manifest_rejects_router_runtime_model_without_configuration(
-    monkeypatch,
+@pytest.mark.parametrize(
+    ("router_fields", "message"),
+    [
+        ({"prefill_load_model": {"type": "ais"}}, "runtime model"),
+        ({"policy_config": "two-tier.yaml"}, "policy_config"),
+        ({"router_policy_config": "two-tier.yaml"}, "router_policy_config"),
+        ({"use_kv_events": False}, "use_kv_events"),
+        ({"conversation_affinity": {"enabled": True}}, "conversation_affinity"),
+    ],
+)
+def test_patch_manifest_rejects_unrenderable_router_configuration(
+    monkeypatch, router_fields, message
 ) -> None:
     _stub_dgd_finalization(monkeypatch)
     candidate = _candidate(
         adapters={
             "dynamo.router": {
                 "policy": "kv_router",
-                "prefill_load_model": {"type": "ais"},
+                "prefill_load_model": {"type": "none"},
+                **router_fields,
             }
         }
     )
 
-    with pytest.raises(CandidateMaterializationError, match="runtime model"):
+    with pytest.raises(CandidateMaterializationError, match=message):
         base_module.patch_dgd_manifest(
             """
 apiVersion: nvidia.com/v1beta1
