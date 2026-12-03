@@ -9,10 +9,9 @@ impl<
     P: SequencePublisher + 'static,
     C: WorkerConfigLike + Send + Sync + 'static,
     Sel: WorkerSelector<C> + Send + 'static,
-    RF: OverlapScoresRefresh + Send + Sync + 'static,
-> SchedulerQueueActor<P, C, Sel, RF>
+> SchedulerQueueActor<P, C, Sel>
 {
-    /// Runs one turn per command, capacity wake, or class timer until every sender is gone.
+    /// Runs one turn per command, capacity wake, or due time until every sender is gone.
     pub(super) async fn run(mut self) {
         let mut commands_since_cleanup = 0usize;
         let capacity_updates = Arc::clone(&self.capacity_updates);
@@ -20,25 +19,28 @@ impl<
         affinity_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             self.turn_prepared.begin_turn();
-            let due_at = match (self.class_timers.next_deadline(), self.gate_recheck_at) {
-                (Some(class_due), Some(gate_due)) => Some(class_due.min(gate_due)),
-                (class_due, gate_due) => class_due.or(gate_due),
-            };
+            let due_at = self
+                .pending
+                .next_expiry()
+                .into_iter()
+                .chain(self.gate_recheck_at)
+                .min();
             let has_affinity_backlog = self.pending.has_affinity_backlog();
             let command = tokio::select! {
                 command = self.commands.next() => command,
                 _ = affinity_recheck.tick(), if has_affinity_backlog => {
                     self.pending.recheck_affinity_lanes();
-                    self.handle_update(None, None).await;
+                    self.handle_update(None);
                     continue;
                 }
                 _ = capacity_updates.notified() => {
-                    let drain_cleanup =
-                        self.commands.is_empty() || commands_since_cleanup == 256;
+                    // A waiting command drains the dropped leases itself.
+                    let drain_cleanup = self.commands.is_empty();
                     if drain_cleanup {
                         commands_since_cleanup = 0;
                     }
-                    self.handle_capacity_updates(drain_cleanup).await;
+                    let cleanup_ready = drain_cleanup && self.drain_cleanup();
+                    self.handle_update(cleanup_ready.then_some(RecheckScope::All));
                     continue;
                 }
                 _ = async {
@@ -52,7 +54,7 @@ impl<
                     if gate_due {
                         self.gate_recheck_at = None;
                     }
-                    self.handle_update(None, gate_due.then_some(RecheckScope::All)).await;
+                    self.handle_update(gate_due.then_some(RecheckScope::All));
                     continue;
                 }
             };
@@ -62,37 +64,18 @@ impl<
             if drain_cleanup {
                 commands_since_cleanup = 0;
             }
-            let (drain, reply) = self.apply_command(command, drain_cleanup);
-            self.drain_after_command(drain, reply).await;
+            self.handle_command(command, drain_cleanup);
         }
         self.drain_cleanup();
 
-        let class_counters = Arc::clone(&self.class_counters);
         for entry in self.pending.drain() {
-            class_counters[entry.class_index()].sub(entry.snapshot());
             let mut request = entry.into_payload().request;
             request.respond(Err(KvSchedulerError::SubscriberShutdown));
         }
     }
 
-    pub(super) async fn drain_after_command(&mut self, drain: Drain, reply: Option<CommandReply>) {
-        match drain {
-            Drain::None => {
-                if let Some(reply) = reply {
-                    reply.send();
-                }
-            }
-            Drain::Enqueued => self.handle_update(reply, None).await,
-            Drain::Full => self.handle_update(reply, Some(RecheckScope::All)).await,
-        }
-    }
-
-    /// Applies one command without draining: returns the drain it calls for and its reply.
-    pub(super) fn apply_command(
-        &mut self,
-        command: AdmissionCommand,
-        drain_cleanup: bool,
-    ) -> (Drain, Option<CommandReply>) {
+    /// Applies one command, drains the work it made ready, and then answers it.
+    pub(super) fn handle_command(&mut self, command: AdmissionCommand, drain_cleanup: bool) {
         match command {
             AdmissionCommand::Enqueue {
                 request,
@@ -116,21 +99,22 @@ impl<
                     prepared,
                     queue_metadata,
                 );
-                let drain = if cleanup_ready {
-                    Drain::Full
+                if cleanup_ready {
+                    self.handle_update(Some(RecheckScope::All));
                 } else if enqueue_ready {
-                    Drain::Enqueued
-                } else {
-                    Drain::None
-                };
-                (drain, Some(CommandReply::Enqueue { ack_tx, lease }))
+                    // An arrival that entered the queue or was booked. Blocked lanes are
+                    // rechecked only when a capacity change was recorded, so an older held
+                    // session competes with later shared arrivals once anything changed.
+                    self.handle_update(None);
+                }
+                let _ = ack_tx.send(lease);
             }
             AdmissionCommand::SelectWithoutAdmission { request, resp_tx } => {
                 let result = self.select_without_admission_inner(request, Instant::now());
-                (
-                    Drain::full_if(drain_cleanup && self.drain_cleanup()),
-                    Some(CommandReply::SelectWithoutAdmission { resp_tx, result }),
-                )
+                if drain_cleanup && self.drain_cleanup() {
+                    self.handle_update(Some(RecheckScope::All));
+                }
+                let _ = resp_tx.send(result);
             }
             AdmissionCommand::PolicyConfig { update, response } => {
                 // A cancelled or timed-out caller must not leave a queued mutation behind.
@@ -149,15 +133,22 @@ impl<
                     };
                     let _ = response.send(result);
                 }
-                (Drain::full_if(drain_cleanup && self.drain_cleanup()), None)
+                if drain_cleanup && self.drain_cleanup() {
+                    self.handle_update(Some(RecheckScope::All));
+                }
             }
             AdmissionCommand::Update { ack_tx } => {
                 if drain_cleanup {
                     self.drain_cleanup();
                 }
-                (Drain::Full, Some(CommandReply::Update { ack_tx }))
+                self.handle_update(Some(RecheckScope::All));
+                let _ = ack_tx.send(());
             }
-            AdmissionCommand::Cleanup => (Drain::full_if(self.drain_cleanup()), None),
+            AdmissionCommand::Cleanup => {
+                if self.drain_cleanup() {
+                    self.handle_update(Some(RecheckScope::All));
+                }
+            }
         }
     }
 }
