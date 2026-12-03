@@ -32,6 +32,8 @@ use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::request_classifier::*;
 use dynamo_kv_router::plugins::testing::classify_request;
 
+dynamo_allocator::jemalloc_global_allocator!();
+
 const BLOCK_SIZE: u32 = 64;
 const ISL: usize = 1_000;
 const HELD: usize = 1_000;

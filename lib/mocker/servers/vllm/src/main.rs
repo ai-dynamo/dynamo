@@ -14,6 +14,8 @@ use dynamo_vllm::proto::control_server::ControlServer;
 use dynamo_vllm::proto::inference_server::InferenceServer;
 use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
 
+dynamo_allocator::jemalloc_global_allocator!();
+
 #[derive(Parser, Debug)]
 #[command(
     name = "dynamo-vllm-mocker-server",
