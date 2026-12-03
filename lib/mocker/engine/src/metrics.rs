@@ -406,10 +406,27 @@ impl NativeMockerMetrics {
     }
 }
 
-/// Python's `round(value, digits)`: exact ties go to the even digit, so 0.125 becomes 0.12.
-fn round_like_python(value: f64, digits: i32) -> f64 {
-    let scale = 10f64.powi(digits);
-    (value * scale).round_ties_even() / scale
+/// Python's `round(value, digits)`. Like CPython, this rounds the double's exact decimal
+/// value, with exact ties going to the even digit (0.125 becomes 0.12), then parses the
+/// result back. Scaling by `10^digits` first would round twice: 0.005 is stored just above
+/// a half, but `0.005 * 100` is exactly 0.5, so it would become 0.0 instead of 0.01.
+fn round_like_python(value: f64, digits: usize) -> f64 {
+    use std::io::Write;
+
+    let mut buf = [0u8; 64];
+    let capacity = buf.len();
+    let written = {
+        let mut out = &mut buf[..];
+        // Usage is a fraction, so this fits; a value too large for the buffer is kept as is.
+        if !value.is_finite() || write!(out, "{value:.digits$}").is_err() {
+            return value;
+        }
+        capacity - out.len()
+    };
+    std::str::from_utf8(&buf[..written])
+        .ok()
+        .and_then(|rounded| rounded.parse().ok())
+        .unwrap_or(value)
 }
 
 fn label_names(engine_labels: &[&'static str]) -> Vec<&'static str> {
@@ -1043,6 +1060,36 @@ mod tests {
 
         metrics.update_scheduler_snapshot(&with_token_usage(1, 0.0));
         assert_values("sglang:token_usage", [0.12, 0.0]);
+
+        // Python rounds the stored binary value, not a scaled copy: 4/800 is stored just
+        // above 0.005, so round(4 / 800, 2) == 0.01 even though 0.005 * 100 is exactly 0.5.
+        metrics.update_scheduler_snapshot(&with_token_usage(0, 4.0 / 800.0));
+        assert_values("sglang:full_token_usage", [0.005, 0.0]);
+        assert_values("sglang:token_usage", [0.01, 0.0]);
+    }
+
+    #[test]
+    fn round_like_python_matches_python_round() {
+        // (value, Python's round(value, 2)). 0.005, 0.015 and 0.025 are stored just off a
+        // half, which scaling by 100 first gets wrong; 0.125 and 0.375 are exact ties.
+        let cases = [
+            (0.005, 0.01),
+            (0.015, 0.01),
+            (0.025, 0.03),
+            (0.125, 0.12),
+            (0.126, 0.13),
+            (0.375, 0.38),
+            (12.0 / 512.0, 0.02),
+            (0.0, 0.0),
+            (1.0, 1.0),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                crate::metrics::round_like_python(value, 2),
+                expected,
+                "round({value}, 2)"
+            );
+        }
     }
 
     #[test]
