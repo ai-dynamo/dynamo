@@ -1663,6 +1663,7 @@ mod tests {
     #[tokio::test]
     async fn media_requires_prefill_controls_conditional_bypass() {
         let (runtime, host, _dispatch) = conditional_test_host().await;
+        let binding = epd::local_prefill_binding("media-conditional-bypass").await;
         for (enabled, has_media, metadata, expect_bypass) in [
             (false, true, false, true),
             (true, true, false, false),
@@ -1675,6 +1676,7 @@ mod tests {
                 conditional_disagg_eff_isl_ratio_threshold: 2.0,
                 ..Default::default()
             });
+            media_router.set_test_binding(Some(binding.clone()));
             assert!(media_router.decode_routing_host.set(host.clone()).is_ok());
             let mut request = query_only_request();
             request.annotations.clear();
@@ -1697,7 +1699,11 @@ mod tests {
                 .plan_conditional_disagg_decode(&SingleIn::new(request), "media-routing")
                 .await
                 .unwrap();
-            assert_eq!(decision.is_some(), expect_bypass);
+            assert_eq!(
+                decision.is_some(),
+                expect_bypass,
+                "enabled={enabled}, has_media={has_media}, metadata={metadata}"
+            );
         }
         drop(host);
         runtime.shutdown();
