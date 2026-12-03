@@ -182,7 +182,7 @@ router. See [Router Guide](../../developer-guide/knowledge-base/modular-componen
 </ParamField>
 
 <ParamField path="--router-min-initial-workers" type="integer" default="0">
-  Minimum number of workers required before router startup continues. `0` disables the startup wait.
+  Minimum number of discovered workers required before router startup continues. A worker that is registered but unready counts, so the wait can end before any worker takes ordinary traffic. See [Unready Workers](../../developer-guide/knowledge-base/modular-components/router/unready-workers.md). `0` disables the startup wait.
 
   Environment variable: `DYN_ROUTER_MIN_INITIAL_WORKERS`
 </ParamField>
