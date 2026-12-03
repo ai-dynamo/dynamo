@@ -77,6 +77,9 @@ navigation:
             icon: rocket
             collapsed: open-by-default
             contents:
+              - page: Quickstart
+                path: pages/kubernetes/getting-started/quickstart.mdx
+                icon: bolt
               - page: Compatibility
                 icon: shield-halved
                 path: pages/reference/general/compatibility.mdx
@@ -99,8 +102,6 @@ navigation:
                     path: pages/agent-skills/development.mdx
                     slug: development
                     icon: code
-              - page: Quickstart
-                path: pages/kubernetes/getting-started/quickstart.mdx
           - section: Installation
             slug: installation
             path: pages/kubernetes/installation/overview.md
@@ -277,6 +278,9 @@ navigation:
             icon: rocket
             collapsed: open-by-default
             contents:
+              - page: Quickstart
+                path: pages/cli/getting-started/quickstart.mdx
+                icon: bolt
               # Compatibility and Agent Skills live under Kubernetes; these links show
               # them under Local too. DeploymentPathSwitch.tsx rewrites the hrefs for
               # the current version and language.
@@ -286,8 +290,6 @@ navigation:
               - link: Agent Skills
                 href: /dynamo/dev/agent-skills/overview
                 icon: robot
-              - page: Quickstart
-                path: pages/cli/getting-started/quickstart.mdx
           - section: Installation
             slug: installation
             path: pages/cli/installation/overview.md
