@@ -17,9 +17,9 @@ Every CLI argument has a corresponding environment variable. The CLI argument ta
 
 **Experimental.** `--enable-systemone-api` (environment variable `DYN_ENABLE_SYSTEMONE_API`, default `false`) enables both OpenAI `POST /v1/decisions` and Jev `POST /v1/systemone`. Supported causal backends are aggregated, single-rank SGLang and vLLM workers using their qualified serialized scoring profiles. See [Decision Models with SGLang](../../use-cases/decision-model/sglang.md) for SGLang launch commands and [Decision API Reference](../api/decision-apis.md) for wire contracts, usage accounting, and errors.
 
-For a qualified vLLM 0.33.0 causal worker, enable `--systemone-serial` or set `DYN_VLLM_SYSTEMONE_SERIAL=true`, together with `--max-num-seqs=1` and `--logprobs-mode=raw_logprobs`. The worker opt-in defaults to `false`; `--no-systemone-serial` overrides an enabled environment setting. It does not change engine scheduling settings, and incompatible profiles fail worker startup. Without the opt-in, ordinary vLLM workers do not advertise decision capability or change model-discovery checksums for decision support. The frontend flag remains independently required to expose the APIs.
+For a vLLM causal worker, enable `--systemone-serial` or set `DYN_VLLM_SYSTEMONE_SERIAL=true`, together with `--max-num-seqs=1` and `--logprobs-mode=raw_logprobs`. The worker opt-in defaults to `false`; `--no-systemone-serial` overrides an enabled environment setting. It does not change engine scheduling settings, and incompatible profiles fail worker startup. Without the opt-in, ordinary vLLM workers do not advertise decision capability or change model-discovery checksums for decision support. The frontend flag remains independently required to expose the APIs.
 
-The vLLM profile rejects forward-pass instrumentation enabled by `DYN_FORWARDPASS_METRIC_PORT`, `--fpm-trace`, or `DYN_FPM_TRACE`, including operator-injected settings. Startup also verifies installed cache-accounting source files against the qualified vLLM 0.33.0 release; patches to those files require requalification. Each question generates one internal engine token, so `usage.output_tokens` equals the question count in either public contract. SGLang's non-generating profile reports zero output tokens.
+The vLLM profile rejects forward-pass instrumentation enabled by `DYN_FORWARDPASS_METRIC_PORT`, `--fpm-trace`, or `DYN_FPM_TRACE`, including operator-injected settings. Each question generates one internal engine token, so `usage.output_tokens` equals the question count in either public contract. SGLang's non-generating profile reports zero output tokens.
 
 The Dynamo Kubernetes operator sets `DYN_FORWARDPASS_METRIC_PORT` on every worker, and a DynamoGraphDeployment (DGD) cannot unset it. Operator-managed vLLM workers therefore cannot use this decision profile yet. Run the qualified profile outside operator management; operator support requires a separate change to forward-pass instrumentation.
 
@@ -872,6 +872,47 @@ curl -s localhost:8000/metrics | grep dynamo_frontend_inter_token_latency_second
 - **Multiple providers:** Repeating the CLI option or listing whitespace-separated environment
   values loads multiple providers. Duplicate provider names are de-duplicated.
 
+### Direct engine mode
+
+In direct mode the frontend dials inference engines over their native gRPC API. The engines run with
+no Dynamo sidecar beside them, and the frontend needs no discovery service. Routing, disaggregated
+prefill and decode serving, and request migration work as they do with sidecars. For the limits, see
+the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md).
+
+<ParamField path="--direct" type="boolean" default="false">
+  Serve the engines listed with `--engine-url` instead of discovering Dynamo workers. Requires at
+  least one `--engine-url`. Direct mode applies only to the HTTP frontend, so it can't be combined
+  with `--interactive` or `--kserve-grpc-server`. The frontend uses in-process discovery, so
+  `--discovery-backend` is ignored.
+
+  Environment variable: `DYN_DIRECT`
+</ParamField>
+
+<ParamField path="--direct-backend" type="string" default="sglang">
+  Engine family behind `--engine-url`. The only value is `sglang`: SGLang's Rust server
+  (`SGLANG_RUST_SERVER=1`, v0.5.23 or later) started with `--grpc-port` and
+  `--incremental-streaming-output`. SGLang defaults to cumulative output, and the frontend does not
+  serve an engine that reports it.
+
+  ```bash
+  SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
+    --grpc-port 30001 --incremental-streaming-output
+  python -m dynamo.frontend --direct --engine-url grpc://127.0.0.1:30001
+  ```
+
+  Environment variable: `DYN_DIRECT_BACKEND`
+</ParamField>
+
+<ParamField path="--engine-url" type="string" default="[]">
+  gRPC endpoint of one engine, as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
+  option to list several engines. List one URL per SGLang node: each of a data-parallel node's
+  gRPC listeners reports the whole node, so listing two of them serves the node twice. Each engine reports its own role (aggregated, prefill, or decode), model, and
+  parsers, so aggregated and disaggregated deployments are listed the same way. Requires `--direct`.
+
+  Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
+  command line replaces them.
+</ParamField>
+
 ### Other experimental options
 
 <ParamField path="--enable-anthropic-api" type="boolean" default="false">
@@ -894,6 +935,26 @@ The `dynamo` chat processor runs Rust parsing in the frontend; workers publish p
   Any value other than `dynamo`, `vllm` or `sglang` loads a [custom chat processor](../../developer-guide/knowledge-base/modular-components/frontend/custom-chat-processors.md):
   a name registered in the `dynamo.frontend.chat_processors` entry-point group, or a `module:function` path.
 
+  The `sglang` processor can use SGLang's native recipe output parser for DeepSeek V4 and V4.1.
+  This requires the [DeepSeek recipe prompt encoder](../../developer-guide/knowledge-base/modular-components/backends/sglang/chat-processor.md#deepseek-prompt-encoding) and an SGLang build that provides `sglang.srt.parser.deepseek_recipe_output`.
+  If the request uses a different prompt encoder or the output parser module is absent, the processor uses its generic output parsers.
+  For V4, set `--reasoning-parser deepseek-v4` or `--tool-call-parser deepseekv4`.
+  For V4.1, set `--reasoning-parser deepseek-v41` or `--tool-call-parser deepseekv41`.
+  Set at least one of these flags. Each configured parser must match the checkpoint.
+
+  Recipe parsing preserves whitespace and numeric literals in tool arguments.
+  [Structural tags](../../use-cases/tool-calling-and-reasoning/structural-tag.md) are enabled by default.
+  On the native recipe path, `tool_choice: "required"` and named tool choices use the recipe parser
+  when Dynamo applies a structural tag to the request.
+  These tool choices use the JSON tool-call fallback when a tag is unavailable or when you set
+  `--dyn-structural-tag false` on the worker.
+
+  When JSON guided decoding does not require a reasoning phase first, the processor returns
+  the JSON in `content`, even when thinking is enabled.
+  Tool-call arguments stream incrementally. If the request is cancelled mid-call, fragments already
+  sent remain visible, and the response ends without completing the pending call or reporting
+  `tool_calls` as the finish reason.
+
   Environment variable: `DYN_CHAT_PROCESSOR`
 </ParamField>
 
@@ -910,7 +971,7 @@ The `dynamo` chat processor runs Rust parsing in the frontend; workers publish p
 </ParamField>
 
 <ParamField path="--dyn-debug-perf" type="boolean" default="false">
-  Log per-function timing for preprocessing (vllm processor only).
+  Log in-flight request count and preprocessing/post-processing timing (sglang processor only).
 
   Environment variable: `DYN_DEBUG_PERF`
 </ParamField>
@@ -995,6 +1056,32 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/videos/generations` | Video generation |
 | `POST` | `/v1/videos/generations/stream` | Video generation (streaming) |
 | `GET` | `/v1/models` | List available models |
+
+`POST /v1/responses` rejects duplicate JSON object fields in the request body
+with HTTP 400 before dispatching generation. Send each field once, including
+fields inside nested objects.
+
+### Log-probability limits
+
+`top_logprobs` on `/v1/chat/completions` and `/v1/responses`, and `logprobs` on
+`/v1/completions`, accept counts from 0 to 20 by default. A worker can publish
+its engine's own limit as `max_logprobs` in the model's runtime data, and the
+frontend then uses that limit for the model, whether it is above or below 20:
+
+- `/v1/chat/completions` and `/v1/completions` return `400` for a larger count.
+- `/v1/responses` lowers a larger count to the limit and reports the lowered
+  value in the response.
+
+The frontend uses the smallest limit among the model's workers, and a worker
+that publishes none counts as 20. The request fields are 8-bit, so the frontend
+rejects a count above 255 when it parses the request, whatever the workers
+publish.
+
+The vLLM worker (`dynamo.vllm`) publishes the engine's `--max-logprobs`. With
+`--max-logprobs -1` (no cap) the frontend accepts up to 255 entries per token,
+and response size grows with the count. Other workers publish no limit. To
+publish one from a custom backend, see
+[Writing unified backends](../../developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md).
 
 ### Image API Compatibility
 
@@ -1108,7 +1195,8 @@ recompute the busy set and does not change startup-only router options such as `
 ### Frontend feature switches
 
 Environment variables controlling frontend extensions and protocol admission. The variables below
-are disabled by default. Truthy values are `1`, `true`, `yes`, or `on`, case-insensitive.
+are disabled by default unless their entry says otherwise. Truthy values are `1`, `true`, `yes`,
+or `on`, case-insensitive.
 
 <ParamField path="DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS" type="boolean" default="false">
   When truthy, `/v1/chat/completions` and `/v1/completions` ignore and drop unknown top-level
@@ -1143,12 +1231,66 @@ are disabled by default. Truthy values are `1`, `true`, `yes`, or `on`, case-ins
   these endpoints do not use `x-tenant-id` or `x-dynamo-*` routing headers in either mode.
 </ParamField>
 
+<ParamField path="DYN_REQUEST_CONTROL_TOKENS_AS_TEXT" type="boolean" default="true">
+  Enabled by default with `--dyn-chat-processor dynamo`. In Jinja chat templates, Dynamo treats
+  recognized control-token spellings in messages, tool definitions, and `response_format` values
+  as ordinary text. A template can still interpret markers it reads from assistant history.
+  A trailing marker prefix can cause the renderer to split a prompt into segments even
+  without a complete marker spelling. A template that transforms protected text can cause
+  the request to fail.
+
+  Set the variable to `0`, `false`, `off`, or `no` to opt out for non-Harmony templates. Harmony
+  templates, such as the gpt-oss template, always apply their control-token protection. An unset
+  or blank value leaves protection enabled. Dynamo reads the value when the frontend process
+  builds its first prompt formatter. Restart the process after changing the setting. Dynamo
+  rejects rendered chat prompts containing NUL bytes before tokenization.
+</ParamField>
+
 ### Media refusal for text-only models
 
 A frontend that serves text-only models can refuse media before routing. A refused request never reaches a worker, and a streaming client receives the HTTP status instead of a `200` followed by an error event. Readiness checks on the OpenAI endpoints still take precedence.
 
+When `--reject-media` is off, the frontend replaces each image with the text
+`[image omitted]` if the deployment handling the request doesn't accept images.
+A deployment doesn't accept images when its workers, and its prefill and encoder
+workers if it has them, all publish a `supported_input_modalities` list that is
+non-empty and contains only `text`, `audio`, or `video`. If any of them accepts
+images, or doesn't publish a valid list, the image is sent unchanged. Today, only
+TensorRT-LLM workers served through the Dynamo sidecar publish this list; built-in
+vLLM and SGLang workers always receive images.
+
+The decision is made per request, for the deployment the request is routed to.
+If the same model name is served by a text-only deployment and an image-capable
+one, requests routed to the text-only deployment have their images replaced and
+the others don't. Identical requests can therefore be answered with or without
+their images.
+
+<Warning>
+The frontend doesn't tell the client that an image was replaced: the response
+succeeds normally, with no header or response field indicating replacement.
+If clients need to know, enable `--reject-media` so image requests fail with an
+explicit status.
+</Warning>
+
+At debug log level, the frontend records the model name and number of replaced
+images. Image replacement doesn't emit a dedicated metric.
+
+Replacement applies to:
+
+- `/v1/chat/completions`: image URL parts in user and tool messages, including UUID-only references.
+- `/v1/responses`: `input_image` parts in user messages and function-call outputs, including `file_id` references.
+- `/v1/messages`: image blocks, including images inside `tool_result` content.
+
+Surrounding text and message order are unchanged. Replaced images are not downloaded
+or decoded, so an unreachable image URL doesn't cause an error.
+`/v1/messages/count_tokens` counts the original images, so it can report more tokens
+than a text-only deployment uses. Audio and video inputs are not replaced.
+Image-generation endpoints are unchanged.
+To reject images instead of replacing them, enable `--reject-media` below.
+
 <ParamField path="--reject-media" type="boolean" default="false">
-  Refuse media in any message, including earlier turns, before conversion or routing:
+  Refuse media in the original request, including earlier turns, before conversion or
+  deployment selection. Rejection takes precedence over image replacement:
 
   - `/v1/chat/completions`: image, video, and audio URL parts, plus inline `input_audio`.
   - `/v1/responses`: `input_image` parts, including `file_id` references, system/developer messages, assistant history, and function-call outputs. Audio and video input parts are not accepted by the Responses request schema.

@@ -138,15 +138,6 @@ navigation:
                 - page: GKE Setup
                   path: pages/kubernetes/installation/managed-kubernetes/gcp/gke-setup.mdx
 
-      - section: Agent Sandboxes
-        icon: cube
-        collapsed: true
-        contents:
-          - page: Install Substrate
-            path: pages/kubernetes/agent-sandboxes/install-substrate.mdx
-          - page: Monitor Substrate
-            path: pages/kubernetes/agent-sandboxes/monitor-substrate.mdx
-
       # ==================== Usage ====================
       - section: Model Deployment
         icon: microchip
@@ -156,6 +147,9 @@ navigation:
             path: pages/kubernetes/model-deployment/introduction.mdx
           - page: Deploy with DGD
             path: pages/kubernetes/model-deployment/deploy-with-dgd.md
+          - link: Generate a DGD with AISim
+            href: /dynamo/dev/kubernetes/auto-deployment/generate-a-dgd-with-aisim
+            icon: link
           - page: Expose the Frontend
             path: pages/kubernetes/model-deployment/expose-the-frontend.md
           - page: Deploy on Intel GPUs
@@ -228,12 +222,20 @@ navigation:
         contents:
           - page: Overview
             path: pages/kubernetes/auto-deployment/overview.mdx
-          - page: Auto Deploy with DGDR
+          - page: Auto Deploy with DGDR v1beta1
             slug: dgdr-walkthrough
             path: pages/kubernetes/auto-deployment/auto-deploy-with-dgdr.md
+          - page: Search with DGDR v1beta2
+            path: pages/kubernetes/auto-deployment/dgdr-v1beta2.md
+          - page: Generate a DGD with AISim
+            slug: generate-a-dgd-with-aisim
+            path: pages/kubernetes/auto-deployment/aisimulate-dgd.mdx
           - page: Dynamo Profiler
             path: pages/kubernetes/auto-deployment/dynamo-profiler.md
-          - page: Dynamo Planner
+          - page: Get Started with Planner
+            path: pages/kubernetes/auto-deployment/planner-get-started.mdx
+          - page: Tune the Planner
+            slug: dynamo-planner
             path: pages/kubernetes/auto-deployment/dynamo-planner.mdx
           - page: Planner Live Retune
             path: pages/kubernetes/auto-deployment/planner-live-retune.md
@@ -252,6 +254,15 @@ navigation:
             path: pages/kubernetes/operations/performance-tuning.md
           - page: LoRA Adapters
             path: pages/kubernetes/operations/lora-adapters.md
+
+      - section: Agent Sandboxes
+        icon: cube
+        collapsed: true
+        contents:
+          - page: Install Substrate
+            path: pages/kubernetes/agent-sandboxes/install-substrate.mdx
+          - page: Monitor Substrate
+            path: pages/kubernetes/agent-sandboxes/monitor-substrate.mdx
 
   # ==================== Local Guide ====================
   - tab: cli-guide
@@ -445,6 +456,8 @@ navigation:
                     path: pages/developer-guide/knowledge-base/modular-components/frontend/frontend-guide.md
                   - page: Python Route Extensions
                     path: pages/developer-guide/knowledge-base/modular-components/frontend/python-route-extensions.md
+                  - page: Generate Format Plugins
+                    path: pages/developer-guide/knowledge-base/modular-components/frontend/generate-format-plugins.md
                   - page: Custom Chat Processors
                     path: pages/developer-guide/knowledge-base/modular-components/frontend/custom-chat-processors.md
                   - page: Tokenizer
@@ -530,8 +543,6 @@ navigation:
                         path: pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx
                       - page: Write an Admission Control Plugin
                         path: pages/developer-guide/knowledge-base/modular-components/router/custom-admission-control.md
-                      - page: Write a KV Hint Plugin
-                        path: pages/developer-guide/knowledge-base/modular-components/router/hint-policies.md
                       - page: Router Examples
                         path: pages/developer-guide/knowledge-base/modular-components/router/router-examples.md
                       - page: Router Testing
@@ -541,21 +552,52 @@ navigation:
               - section: Planner
                 collapsed: true
                 contents:
-                  - page: Overview
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/overview.md
-                  - page: Choose a Planner Mode
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/choose-planner-mode.md
-                  - page: Planner Guide
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/planner-guide.md
-                  - page: Global Planner Guide
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/global-planner-guide.md
-                  - page: Planner Examples
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/planner-examples.md
-                  - page: Simulate Planner Decisions (AISimulate)
-                    slug: aisimulate-planner-replay
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx
-                  - page: Planner Design
-                    path: pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md
+                  - section: Get Started
+                    skip-slug: true
+                    collapsed: open-by-default
+                    contents:
+                      - page: Overview
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/overview.md
+                      - link: Get Started on Kubernetes
+                        href: /dynamo/dev/kubernetes/auto-deployment/get-started-with-planner
+                  - section: Understand Planner
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Choose a Planner Mode
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/choose-planner-mode.md
+                      - page: Global Planner Guide
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/global-planner-guide.md
+                  - section: Configure and Operate
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Configure Planner
+                        slug: planner-guide
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-guide.md
+                      - page: Planner Operations
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-operations.md
+                      - link: Tune on Kubernetes
+                        href: /dynamo/dev/kubernetes/auto-deployment/dynamo-planner
+                      - link: Live Retune (Experimental)
+                        href: /dynamo/dev/kubernetes/auto-deployment/planner-live-retune
+                  - section: Evaluate Planner
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Simulate Planner Decisions (AISimulate)
+                        slug: aisimulate-planner-replay
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx
+                      - link: Compare Policies with Planner Gym
+                        href: /dynamo/dev/knowledge-base/modular-components/planner/planner-examples#compare-autoscaling-policies-with-planner-gym
+                  - section: Develop Planner
+                    skip-slug: true
+                    collapsed: true
+                    contents:
+                      - page: Planner Examples
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-examples.md
+                      - page: Planner Design
+                        path: pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md
               - section: Profiler
                 collapsed: true
                 contents:
@@ -1192,6 +1234,9 @@ navigation:
         path: pages/reference/general/releases/release-history.mdx
         collapsed: true
         contents:
+          - page: Dynamo v1.7.0
+            path: pages/reference/general/releases/dynamo-v1-7-0.mdx
+            slug: v1-7-0
           - page: Dynamo v1.6.0
             path: pages/reference/general/releases/dynamo-v1-6-0.mdx
             slug: v1-6-0
@@ -1362,6 +1407,9 @@ navigation:
             path: pages/reference/components/planner-configuration.mdx
           - page: Profiler Configuration
             path: pages/reference/components/profiler-configuration.mdx
+          - page: AISim DGD Output Adapter
+            slug: aisim-dgd-output-adapter
+            path: pages/reference/components/aisimulate-dgd-output.md
           - page: Mocker CLI Reference
             path: pages/reference/components/mocker-cli-reference.mdx
           - page: DynoSim Replay CLI Reference
