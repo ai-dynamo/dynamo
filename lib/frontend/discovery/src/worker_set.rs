@@ -17,8 +17,7 @@ use dynamo_runtime::protocols::EndpointId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
-use dynamo_frontend_protocols::types::{
+use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
@@ -31,6 +30,7 @@ use dynamo_frontend_protocols::types::{
         videos::OpenAIVideosStreamingEngine,
     },
 };
+use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_router_host::{
@@ -134,7 +134,7 @@ impl
     AsyncEngine<
         SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         ManyOut<
-            dynamo_frontend_protocols::types::Annotated<
+            crate::types::Annotated<
                 dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
             >,
         >,
@@ -146,7 +146,7 @@ impl
         mut request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
     ) -> Result<
         ManyOut<
-            dynamo_frontend_protocols::types::Annotated<
+            crate::types::Annotated<
                 dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
             >,
         >,
@@ -721,41 +721,25 @@ impl Drop for WorkerSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
-    use dynamo_frontend_protocols::types::Annotated;
-    use dynamo_frontend_protocols::types::generic::tensor::{
-        NvCreateTensorRequest, NvCreateTensorResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::audios::{
-        NvAudioSpeechResponse, NvCreateAudioSpeechRequest,
-    };
-    use dynamo_frontend_protocols::types::openai::chat_completions::{
+    use crate::types::Annotated;
+    use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
+    use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
+    use crate::types::openai::chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
     };
-    use dynamo_frontend_protocols::types::openai::classify::{
-        NvCreateClassifyRequest, NvCreateClassifyResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::completions::{
+    use crate::types::openai::classify::{NvCreateClassifyRequest, NvCreateClassifyResponse};
+    use crate::types::openai::completions::{
         NvCreateCompletionRequest, NvCreateCompletionResponse,
     };
-    use dynamo_frontend_protocols::types::openai::embeddings::{
-        NvCreateEmbeddingRequest, NvCreateEmbeddingResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::images::{
-        NvCreateImageRequest, NvImagesResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::pooling::{
-        NvCreatePoolingRequest, NvCreatePoolingResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::rerank::{
-        NvCreateRerankRequest, NvCreateRerankResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::transcriptions::{
+    use crate::types::openai::embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse};
+    use crate::types::openai::images::{NvCreateImageRequest, NvImagesResponse};
+    use crate::types::openai::pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse};
+    use crate::types::openai::rerank::{NvCreateRerankRequest, NvCreateRerankResponse};
+    use crate::types::openai::transcriptions::{
         NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
     };
-    use dynamo_frontend_protocols::types::openai::videos::{
-        NvCreateVideoRequest, NvVideosResponse,
-    };
+    use crate::types::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
+    use async_trait::async_trait;
     use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_model_card::model_card::ModelDeploymentCard;

@@ -38,6 +38,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use async_stream::stream;
+use dynamo_error::annotated::Annotated;
 use dynamo_parsers::tool_calling::ToolDefinition;
 use dynamo_parsers_v2::{
     ArgumentFraming, InvalidGuidedPayloadPolicy, MalformedToolCallPolicy, Tool, ToolCallPolicy,
@@ -51,7 +52,6 @@ use dynamo_protocols::types::{
     ChatCompletionStreamResponseDelta, ChatCompletionTokenLogprob, FinishReason, FunctionCall,
     FunctionCallStream, FunctionType,
 };
-use dynamo_runtime::protocols::annotated::Annotated;
 use futures::{Stream, StreamExt};
 use uuid::Uuid;
 

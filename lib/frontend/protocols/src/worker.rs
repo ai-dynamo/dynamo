@@ -12,7 +12,7 @@
 
 use anyhow::Result;
 use derive_builder::Builder;
-use dynamo_runtime::error::{DynamoError, ErrorType};
+use dynamo_error::{DynamoError, ErrorType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -922,7 +922,7 @@ mod tests {
     /// frontend inside a terminal chunk rather than failing the whole response.
     #[test]
     fn test_engine_output_carries_string_form_error_message() {
-        use dynamo_runtime::protocols::maybe_error::MaybeError;
+        use dynamo_error::maybe_error::MaybeError;
 
         let chunk = r#"{"token_ids":[],"finish_reason":"error: CustomEncoder failed: placeholder tokens (0) != image tensors (1)"}"#;
         let output: llm_backend::LLMEngineOutput = serde_json::from_str(chunk).unwrap();
@@ -1248,11 +1248,11 @@ mod tests {
         .unwrap_err();
 
         let dynamo_error = error
-            .downcast_ref::<dynamo_runtime::error::DynamoError>()
+            .downcast_ref::<dynamo_error::DynamoError>()
             .expect("guided-decoding conflicts must remain typed for HTTP 400 mapping");
         assert_eq!(
             dynamo_error.error_type(),
-            dynamo_runtime::error::ErrorType::InvalidArgument
+            dynamo_error::ErrorType::InvalidArgument
         );
         assert_eq!(
             dynamo_error.message(),
@@ -1267,11 +1267,11 @@ mod tests {
             GuidedDecodingOptions::validated(None, None, None, Some(grammar), None, None, None);
         let error = result.unwrap_err();
         let dynamo_error = error
-            .downcast_ref::<dynamo_runtime::error::DynamoError>()
+            .downcast_ref::<dynamo_error::DynamoError>()
             .expect("guided grammar depth must remain typed for HTTP 400 mapping");
         assert_eq!(
             dynamo_error.error_type(),
-            dynamo_runtime::error::ErrorType::InvalidArgument
+            dynamo_error::ErrorType::InvalidArgument
         );
         assert!(dynamo_error.message().contains("nesting depth"));
     }
@@ -1300,11 +1300,11 @@ mod tests {
         let error = validate_grammar(grammar)
             .expect_err("grammar whose root cannot terminate must be rejected");
         let dynamo_error = error
-            .downcast_ref::<dynamo_runtime::error::DynamoError>()
+            .downcast_ref::<dynamo_error::DynamoError>()
             .expect("non-terminating guided grammar must remain typed for HTTP 400 mapping");
         assert_eq!(
             dynamo_error.error_type(),
-            dynamo_runtime::error::ErrorType::InvalidArgument
+            dynamo_error::ErrorType::InvalidArgument
         );
         assert!(
             dynamo_error.message().contains("guided_grammar"),

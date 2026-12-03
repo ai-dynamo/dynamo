@@ -3011,7 +3011,7 @@ mod tests {
     #[tokio::test]
     async fn mistral_custom_stream_keeps_confirmed_raw_input_on_interrupted_finish() {
         use crate::openai::chat_completions::unified_parser;
-        use dynamo_runtime::protocols::annotated::Annotated;
+        use dynamo_error::annotated::Annotated;
         use futures::StreamExt;
 
         if crate::test_utils::run_isolated(

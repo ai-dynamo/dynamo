@@ -41,7 +41,7 @@ use dynamo_runtime::{
 
 use super::lora::LoadEstimatorSubscription;
 use crate::shared_cache::HicacheSharedKvCache;
-use dynamo_frontend_protocols::types::{
+use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
@@ -5016,7 +5016,7 @@ mod tests {
     // one WorkerSet carries an actual serving engine.
 
     fn make_chat_engine()
-    -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
+    -> crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine {
         Arc::new(crate::engines::StreamingEngineAdapter::new(
             crate::engines::make_echo_engine(),
         ))

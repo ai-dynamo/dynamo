@@ -185,7 +185,7 @@ fn legacy_history_coalescing_ignores_phases() {
 /// Freeform input remains byte-exact even when it happens to spell JSON.
 #[tokio::test]
 async fn custom_input_is_byte_exact_for_json_looking_payloads() {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     let req: NvCreateResponse = serde_json::from_value(json!({"model":"m","input":"hi",
         "tools":[{"type":"custom","name":"run","description":"d"}]}))
     .unwrap();
@@ -233,7 +233,7 @@ async fn custom_input_is_byte_exact_for_json_looking_payloads() {
 /// Unary and streaming expose the same interleaved reasoning/message order.
 #[tokio::test]
 async fn unary_and_streaming_preserve_interleaved_reasoning_order() {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     use futures::StreamExt;
     const TURN: &str = concat!(
         "<|start|>assistant to=self<|message|>R1<|eom|>",
