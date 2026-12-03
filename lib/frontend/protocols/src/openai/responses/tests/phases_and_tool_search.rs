@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::*;
+use dynamo_model_card_types::parser_family::ConfiguredParsers;
 use dynamo_renderer::{ChatTemplate, ContextMixins, OAIPromptFormatter, PromptFormatter};
 use serde_json::{Value, json};
 
@@ -543,11 +544,11 @@ fn python_chat_processor_preserves_history_phases_without_changing_worker_wire()
     let mut response = request(json!([]), input);
     response.inner.instructions = Some("Follow instructions.".into());
     let chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
-    let config = dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
-        tool_call_parser: Some("muse_spark_open".into()),
+    let config = ConfiguredParsers {
+        tool_call_parser: Some("muse_spark_open"),
         ..Default::default()
     };
-    let python = chat.python_chat_processor_request_json(&config).unwrap();
+    let python = chat.python_chat_processor_request_json(config).unwrap();
     assert_eq!(
         python["responses_history_phases"],
         json!(["commentary", null, "final_answer"])
@@ -567,7 +568,7 @@ fn python_chat_processor_preserves_history_phases_without_changing_worker_wire()
     assert!(decoded.responses_tools.is_none());
     assert!(
         decoded
-            .python_chat_processor_request_json(&config)
+            .python_chat_processor_request_json(config)
             .unwrap()
             .get("responses_history_phases")
             .is_none()

@@ -44,8 +44,7 @@ areas:
   - lib/frontend/protocols/src/worker/
   - lib/frontend/protocols/src/openai.rs
   - lib/frontend/protocols/src/openai/
-  - lib/model-card/src/parser_family.rs
-  - lib/model-card/src/tensor_model.rs
+  - lib/model-card-types/
   - lib/frontend/preprocessor/tests/test_reasoning_parser.rs
   - lib/frontend/preprocessor/tests/test_streaming_tool_parsers.rs
   - tests/frontend/

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 use super::super::*;
+use dynamo_model_card_types::parser_family::ConfiguredParsers;
 use dynamo_renderer::{ChatTemplate, ContextMixins, OAIPromptFormatter, PromptFormatter};
 use serde_json::{Value, json};
 
@@ -453,7 +454,7 @@ fn python_history_defaults_to_legacy_coalescing_before_model_selection() {
             "model-independent conversion must retain legacy history"
         );
         let python = phased
-            .python_chat_processor_request_json(&Default::default())
+            .python_chat_processor_request_json(Default::default())
             .unwrap();
         assert_eq!(
             python["messages"],
@@ -461,12 +462,11 @@ fn python_history_defaults_to_legacy_coalescing_before_model_selection() {
         );
         assert!(python.get("responses_history_phases").is_none());
         for (tool, reasoning) in [(Some("muse_spark_open"), None), (None, Some("muse_spark"))] {
-            let config = dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
-                tool_call_parser: tool.map(str::to_owned),
-                reasoning_parser: reasoning.map(str::to_owned),
-                ..Default::default()
+            let config = ConfiguredParsers {
+                tool_call_parser: tool,
+                reasoning_parser: reasoning,
             };
-            let spark = phased.python_chat_processor_request_json(&config).unwrap();
+            let spark = phased.python_chat_processor_request_json(config).unwrap();
             assert_eq!(
                 spark["responses_history_phases"],
                 json!([null, "commentary", null])
@@ -488,12 +488,12 @@ fn python_history_defaults_to_legacy_coalescing_before_model_selection() {
         // Even a previously selected phase view cannot leak to another model.
         let mut reused = phased;
         reused.normalize_responses_history_phases(true);
-        let other = dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
-            reasoning_parser: Some("qwen3".into()),
+        let other = ConfiguredParsers {
+            reasoning_parser: Some("qwen3"),
             ..Default::default()
         };
         assert_eq!(
-            reused.python_chat_processor_request_json(&other).unwrap()["messages"],
+            reused.python_chat_processor_request_json(other).unwrap()["messages"],
             python["messages"]
         );
     }

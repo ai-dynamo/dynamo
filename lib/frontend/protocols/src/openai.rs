@@ -508,10 +508,10 @@ pub struct ParsingOptions {
     /// tool-call-gate reconstruction consults the same configuration as the
     /// request preprocessor. Presence enables operator-controlled tags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub structural_tag: Option<dynamo_model_card::local_model::runtime_config::StructuralTagConfig>,
+    pub structural_tag: Option<dynamo_model_card_types::structural_tag::StructuralTagConfig>,
 
     #[serde(
-        default = "dynamo_model_card::local_model::runtime_config::default_exclude_tools_when_tool_choice_none"
+        default = "dynamo_model_card_types::structural_tag::default_exclude_tools_when_tool_choice_none"
     )]
     pub exclude_tools_when_tool_choice_none: bool,
 
@@ -562,7 +562,8 @@ impl ParsingOptions {
             move_reasoning_to_content_when_empty: false,
             structural_tag: None,
             exclude_tools_when_tool_choice_none:
-                dynamo_model_card::local_model::runtime_config::default_exclude_tools_when_tool_choice_none(),
+                dynamo_model_card_types::structural_tag::default_exclude_tools_when_tool_choice_none(
+                ),
             backend_defers_structured_output_reasoning: false,
             tools: Vec::new(),
             output_parsed_by_chat_processor: false,
@@ -571,7 +572,7 @@ impl ParsingOptions {
 
     pub fn responses_preserve_bare_tool_spelling(&self) -> bool {
         use chat_completions::unified_parser::selected_family;
-        use dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY;
+        use dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY;
 
         let tool_parser = self.tool_call_parser.as_deref();
         selected_family(tool_parser, self.reasoning_parser.as_deref())
