@@ -66,6 +66,14 @@ Set `--default-chat-template-kwargs` on the frontend, not on the SGLang worker. 
 > [!WARNING]
 > `--use-sglang-tokenizer` is deprecated. Use `--dyn-chat-processor sglang` on the frontend instead, which provides the same SGLang-native processing with KV router support and the completions endpoint.
 
+A value above 1 for `--gateway-workers` or `--tokenizer-worker-num` requests multiple gateway
+processes for one SGLang engine. This mode cannot report forward-pass metrics because the
+schedulers report the engine leader's identity while the gateway children serve the requests.
+The Dynamo Kubernetes operator sets `DYN_FORWARDPASS_METRIC_PORT` on workers, which enables
+these metrics even when the recipe omits `--enable-forward-pass-metrics`. When moving a
+standalone recipe to an operator-managed worker, leave both worker counts at their
+single-gateway defaults or set both flags to `1`.
+
 ## Request Cancellation
 
 When a client disconnects, Dynamo automatically cancels the in-flight request across all workers, freeing compute resources. A background cancellation monitor detects disconnection and aborts the SGLang request.
