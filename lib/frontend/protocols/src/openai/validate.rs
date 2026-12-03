@@ -563,6 +563,7 @@ pub(crate) fn validate_tool_definition_conflicts(
     }
 
     let selected_name = match choice {
+        Some(ChatCompletionToolChoiceOption::None) => return Ok(()),
         Some(ChatCompletionToolChoiceOption::Named(named)) => Some(named.function.name.as_str()),
         _ => None,
     };
@@ -1093,6 +1094,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn conflicting_tool_definitions_pass_when_tool_choice_is_none() {
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model":"test", "messages":[{"role":"user","content":"lookup"}], "tool_choice":"none",
+            "tools":[
+                {"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},
+                {"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"order_id":{"type":"integer"}}}}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(validated_effective_tools(&request).unwrap().len(), 2);
     }
 
     #[test]
