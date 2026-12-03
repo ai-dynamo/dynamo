@@ -293,8 +293,20 @@ enum OverloadCheck {
 struct DeviceAwareCandidates {
     candidates: Vec<RouteCandidate>,
     context: RouteContext,
-    embedding_cache_hit: bool,
     request_cache_keys: usize,
+}
+
+impl DeviceAwareCandidates {
+    fn worker_telemetry(&self, worker_id: u64) -> (bool, bool) {
+        let candidate = self
+            .candidates
+            .iter()
+            .find(|candidate| candidate.target.worker_id == worker_id);
+        (
+            candidate.is_some_and(|candidate| candidate.device == RouteDevice::Cpu),
+            candidate.is_some_and(|candidate| candidate.cache_hits > 0),
+        )
+    }
 }
 
 /// A DeviceAware policy decision whose optional occupancy booking is owned by
@@ -1029,10 +1041,7 @@ where
         if let Some(worker_id) = pinned_worker {
             self.ensure_routable(worker_id)?;
             let selection = self.device_aware_candidates(request, &[worker_id]);
-            let is_cpu = selection
-                .candidates
-                .first()
-                .is_some_and(|candidate| candidate.device == RouteDevice::Cpu);
+            let (is_cpu, embedding_cache_hit) = selection.worker_telemetry(worker_id);
             let reservation = state.reserve(worker_id);
             let load = reservation.load();
             return Ok(DeviceAwareSelection {
@@ -1040,7 +1049,7 @@ where
                 candidate_count: 1,
                 load,
                 is_cpu,
-                embedding_cache_hit: selection.embedding_cache_hit,
+                embedding_cache_hit,
                 request_cache_keys: selection.request_cache_keys,
                 reservation: Some(reservation),
             });
@@ -1056,9 +1065,7 @@ where
             .select_and_admit_device_aware(&selection.candidates, selection.context)
             .ok_or_else(|| self.empty_free_pool_error(&routing_instances))?;
         let worker_id = decision.target.worker_id;
-        let is_cpu = selection.candidates.iter().any(|candidate| {
-            candidate.target.worker_id == worker_id && candidate.device == RouteDevice::Cpu
-        });
+        let (is_cpu, embedding_cache_hit) = selection.worker_telemetry(worker_id);
         let reservation = counter
             .map(|counter| OccupancyReservation::from_counter(state.clone(), worker_id, counter));
 
@@ -1067,7 +1074,7 @@ where
             candidate_count: selection.candidates.len(),
             load: state.load(worker_id),
             is_cpu,
-            embedding_cache_hit: selection.embedding_cache_hit,
+            embedding_cache_hit,
             request_cache_keys: selection.request_cache_keys,
             reservation,
         })
@@ -1481,9 +1488,7 @@ where
         let instance_id = decision.target.worker_id;
         let permit = counter
             .map(|counter| OccupancyPermit::from_counter(state.clone(), instance_id, counter));
-        let is_cpu = selection.candidates.iter().any(|candidate| {
-            candidate.target.worker_id == instance_id && candidate.device == RouteDevice::Cpu
-        });
+        let (is_cpu, embedding_cache_hit) = selection.worker_telemetry(instance_id);
         tracing::info!(
             router_mode = "device-aware-weighted",
             worker_id = instance_id,
@@ -1491,7 +1496,7 @@ where
             load = state.load(instance_id),
             endpoint = %endpoint_id,
             is_cpu,
-            embedding_cache_hit = selection.embedding_cache_hit,
+            embedding_cache_hit,
             request_cache_keys = selection.request_cache_keys,
             "Selected worker"
         );
@@ -1538,7 +1543,6 @@ where
                 (Vec::new(), Vec::new())
             };
 
-        let embedding_cache_hit = !cache_matched_candidates.is_empty();
         let cache_hits = cache_matched_candidates
             .into_iter()
             .collect::<HashMap<_, _>>();
@@ -1561,7 +1565,6 @@ where
                 required_cache_hits: request_cache_key_count,
                 non_cpu_to_cpu_ratio: cuda_to_cpu_ratio,
             },
-            embedding_cache_hit,
             request_cache_keys: request_cache_keys.len(),
         }
     }
@@ -2459,11 +2462,12 @@ mod tests {
 
     struct StaticMultimodalCacheIndex {
         worker_id: u64,
+        hits: usize,
     }
 
     impl MultimodalCacheIndex for StaticMultimodalCacheIndex {
         fn workers_with_cache_key_hits(&self, cache_keys: &[String]) -> Vec<(u64, usize)> {
-            vec![(self.worker_id, cache_keys.len())]
+            vec![(self.worker_id, self.hits.min(cache_keys.len()))]
         }
 
         fn remove_worker(&self, _worker_id: u64) {}
@@ -3410,8 +3414,15 @@ mod tests {
         rt.shutdown();
     }
 
+    #[rstest::rstest]
+    #[case::full_hit_on_selected_worker(true, 2)]
+    #[case::partial_hit_on_selected_worker(true, 1)]
+    #[case::partial_hit_only_on_other_available_worker(false, 1)]
     #[tokio::test]
-    async fn device_aware_exact_selection_preserves_full_multimodal_cache_hit() {
+    async fn device_aware_reports_selected_worker_embedding_cache_hit(
+        #[case] matches_selected: bool,
+        #[case] hits: usize,
+    ) {
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
@@ -3423,28 +3434,45 @@ mod tests {
         let endpoint = component.endpoint("test_endpoint".to_string());
         let client = endpoint.client().await.unwrap();
         endpoint.register_endpoint_instance().await.unwrap();
-        let cache_worker = client.wait_for_instances().await.unwrap()[0].id();
+        client.wait_for_instances().await.unwrap();
+        let [selected_worker, other_worker] = [1, 2];
+        client.override_instance_avail(vec![selected_worker, other_worker]);
 
         let router = PushRouter::<u64, TestResponse>::from_client_with_options(
             client,
             RouterMode::DeviceAwareWeighted,
             PushRouterOptions {
                 multimodal_cache_indexer: Some(Arc::new(StaticMultimodalCacheIndex {
-                    worker_id: cache_worker,
+                    worker_id: if matches_selected {
+                        selected_worker
+                    } else {
+                        other_worker
+                    },
+                    hits,
                 })),
-                multimodal_cache_key_extractor: Some(Arc::new(|_| vec!["image-key".to_string()])),
+                multimodal_cache_key_extractor: Some(Arc::new(|_| {
+                    vec!["image-one".to_string(), "image-two".to_string()]
+                })),
                 ..PushRouterOptions::default()
             },
         )
         .await
         .unwrap();
 
+        let occupancy = router.occupancy_state().unwrap();
+        let _other_busy = occupancy.reserve(other_worker);
         let selection = router.select_device_aware_and_reserve(&42, None).unwrap();
-        assert_eq!(selection.worker_id(), cache_worker);
-        assert!(
+        assert_eq!(selection.worker_id(), selected_worker);
+        assert_eq!(selection.embedding_cache_hit(), matches_selected);
+        assert_eq!(
             selection.into_reservation().is_none(),
-            "full cache hits bypass occupancy charging"
+            matches_selected && hits == 2,
+            "only full cache hits bypass occupancy charging"
         );
+        let pinned = router
+            .select_device_aware_and_reserve(&42, Some(selected_worker))
+            .unwrap();
+        assert_eq!(pinned.embedding_cache_hit(), matches_selected);
 
         rt.shutdown();
     }
