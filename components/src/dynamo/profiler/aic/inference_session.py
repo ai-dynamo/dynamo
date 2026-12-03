@@ -927,7 +927,6 @@ class DisaggInferenceSession:
                         category_results.append(disagg_dict)
 
                 if category_results:
-                    # only return the best one for each category
                     best_result = max(
                         category_results,
                         key=lambda x: (x["tokens/s/gpu"], -x["num_total_gpus"]),

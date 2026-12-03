@@ -139,7 +139,6 @@ def _build_param_values(
     """
     gpus_per_worker = tp * pp * dp
 
-    # Build the worker params for the candidate side
     worker_params: dict[str, Any] = {
         "tensor_parallel_size": tp,
         "pipeline_parallel_size": pp,
@@ -152,7 +151,6 @@ def _build_param_values(
     if max_num_tokens is not None:
         worker_params["max_num_tokens"] = max_num_tokens
 
-    # Minimal placeholder for the other worker side
     placeholder: dict[str, Any] = {
         "tensor_parallel_size": 1,
         "pipeline_parallel_size": 1,

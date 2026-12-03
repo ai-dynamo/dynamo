@@ -479,7 +479,6 @@ def _get_best_configs_under_constraint(
     else:
         candidate_configs["_sla_exceeded"] = False
 
-    # compute achieved cluster-scale tokens/s/gpu
     candidate_configs["tokens/s/gpu_cluster"] = (
         candidate_configs["tokens/s/gpu"]
         * (total_gpus // candidate_configs["num_total_gpus"])
