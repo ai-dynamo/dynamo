@@ -86,9 +86,9 @@ BLOCK_SIZE = 16
 ROUTER_OVERLOAD_DEBUG_DYN_LOG = (
     "info,"
     "dynamo_state_sync=debug,"
-    "dynamo_llm::kv_router=debug,"
+    "dynamo_router_host=debug,dynamo_discovery::shared_cache=debug,dynamo_backend_common::kv_publisher=debug,dynamo_kv_state_agent=debug,"
     "dynamo_runtime::pipeline::network::egress::push_router=debug,"
-    "dynamo_llm::mocker=debug"
+    "dynamo_mocker_engine=debug"
 )
 PLANNER_PROFILE_DATA_DIR = (
     Path(__file__).resolve().parents[2]
@@ -1130,7 +1130,7 @@ def test_mocker_disagg_startup_lifecycle(
     """A unique P/D topology activates for every meaningful discovery order."""
     monkeypatch.setenv(
         "DYN_LOG",
-        "info,dynamo_llm::discovery=debug,dynamo_state_sync::load::worker_monitor=debug,"
+        "info,dynamo_discovery=debug,dynamo_state_sync::load::worker_monitor=debug,"
         "dynamo_state_sync::membership=debug,dynamo_state_sync::runtime_configs=debug",
     )
     namespace = f"test-namespace-{generate_random_suffix()}"
