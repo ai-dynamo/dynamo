@@ -4548,9 +4548,13 @@ class TestControlMarkerStrip:
         reasoning_parser_class=None,
         response_reasoning_ended=None,
         chat_template_kwargs=None,
+        response_format=None,
+        stream_response=True,
     ):
         request = json.loads(json.dumps(TOOL_REQUEST))
         request.pop("tools", None)
+        if response_format is not None:
+            request["response_format"] = response_format
         request, _, _, _, _ = _prepare_request(
             request, tokenizer=tokenizer, tool_parser_class=None
         )
@@ -4563,7 +4567,7 @@ class TestControlMarkerStrip:
             reasoning_parser_class=reasoning_parser_class,
             chat_template_kwargs=chat_template_kwargs or {},
             response_reasoning_ended=response_reasoning_ended,
-            stream_response=True,
+            stream_response=stream_response,
         )
 
     @staticmethod
@@ -4579,6 +4583,23 @@ class TestControlMarkerStrip:
         )
         assert choice is not None
         return choice["delta"].get("content")
+
+    @staticmethod
+    def _chunked_content(post, chunks):
+        content = ""
+        for at, text in enumerate(chunks):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text=text,
+                    token_ids=[],
+                    finish_reason="stop" if at == len(chunks) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                content += choice["delta"].get("content") or ""
+        return content
 
     def test_reported_leak_is_removed(self, tokenizer):
         post = self._post(
@@ -4642,6 +4663,49 @@ class TestControlMarkerStrip:
         )
         assert post.reasoning_parser is None
         assert self._content(post, "<|im_end|>408<|im_end|>") == "408"
+
+    @pytest.mark.parametrize("stream_response", [True, False], ids=["stream", "unary"])
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ['{"note":"<|im_end|>"}'],
+            ['{"note":"<|im', '_end|>"}'],
+            ['{"a":"\\', '"<|im_end|>"}'],
+        ],
+        ids=["one-chunk", "split-marker", "split-escape"],
+    )
+    def test_structured_json_keeps_literal_markers(
+        self, tokenizer, chunks, stream_response
+    ):
+        """A marker inside the leading JSON document's strings is data (#19345)."""
+        post = self._post(
+            tokenizer,
+            reasoning_parser_class=_InactiveReasoningParser,
+            chat_template_kwargs={"enable_thinking": False},
+            response_format={"type": "json_object"},
+            stream_response=stream_response,
+        )
+        assert self._chunked_content(post, chunks) == "".join(chunks)
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ('{"a":1}<|im_end|>', '{"a":1}'),
+            ("<|im_end|>408", "408"),
+            ('{"a":1 <|im_end|>', '{"a":1 '),
+        ],
+        ids=["after-document", "not-json", "unquoted-markup"],
+    )
+    def test_structured_json_suffix_and_non_json_still_strip(
+        self, tokenizer, text, expected
+    ):
+        post = self._post(
+            tokenizer,
+            reasoning_parser_class=_InactiveReasoningParser,
+            chat_template_kwargs={"enable_thinking": False},
+            response_format={"type": "json_object"},
+        )
+        assert self._content(post, text) == expected
 
 
 class TestToolCallGuidedDecoding:
