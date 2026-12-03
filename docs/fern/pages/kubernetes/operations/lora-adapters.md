@@ -44,7 +44,7 @@ See the [feature support matrix](../../reference/general/compatibility.mdx#featu
         ManagerNode --> HF["hf://<br/>(custom)"]
     ```
 
-    - **Rust core** (`lib/llm/src/lora/`): Downloading, caching, and validation
+    - **Rust core** (`lib/lora/`): Downloading, caching, and validation
     - **Python manager** (`components/src/dynamo/common/lora/`): Custom source support
     - **Worker handlers** (`components/src/dynamo/vllm/handlers.py` and `components/src/dynamo/sglang/request_handlers/handler_base.py`): Backend load/unload and inference integration
   </Accordion>
@@ -153,6 +153,7 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
     | `AWS_REGION` | AWS region | `us-east-1` |
     | `AWS_ALLOW_HTTP` | Allow HTTP (non-TLS) connections | `false` |
     | `AWS_VIRTUAL_HOSTED_STYLE_REQUEST` | Use bucket-qualified virtual-hosted requests | `false` |
+    | `DYN_LORA_S3_TLS_INSECURE` | Skip TLS certificate verification for S3 LoRA downloads. Use only on trusted internal networks, such as S3-compatible storage with a private-CA or self-signed certificate | `false` |
 
     For `s3://` sources, Dynamo uses the standard AWS credential provider chain, including environment variables, shared configuration and credentials files, web identity, container credentials, and Amazon EC2 instance metadata. Endpoint precedence is `AWS_ENDPOINT_URL_S3`, the active profile's S3 service endpoint, `AWS_ENDPOINT_URL`, the active profile's generic `endpoint_url`, then the legacy `AWS_ENDPOINT` fallback.
 
@@ -374,7 +375,7 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
     ./agg_lora.sh
     ```
 
-    The script starts `dynamo.sglang` with `--enable-lora`, `--max-lora-rank 64`, and `--lora-target-modules all`. It also sets `DYN_LORA_ENABLED`, `DYN_LORA_PATH`, and the worker system port.
+    The script starts `dynamo.sglang` with `--enable-lora`, `--max-lora-rank 64`, and the example adapter's target modules (`--lora-target-modules q_proj k_proj v_proj o_proj gate_proj up_proj down_proj`). It also sets `DYN_LORA_ENABLED`, `DYN_LORA_PATH`, and the worker system port.
   </Step>
 
   <Step title="Load and query the adapter">
@@ -405,6 +406,34 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
   </Step>
 </Steps>
 
+## Replace a Loaded Adapter
+
+Loading a name that is already loaded keeps the current adapter. Set `DYN_LORA_HOTSWAP_ENABLED=true` on the worker to replace it with the new `source.uri` instead. A swap waits for the adapter's in-flight requests to finish, then resets the prefix cache.
+
+Give each adapter version its own `source.uri`. The worker downloads a remote source, such as `s3://` or `hf://`, once and caches it by URI, so loading the same URI again reuses the cached copy even if the files behind it changed.
+
+RL trainers that update the adapter every step under live traffic can add `"load_inplace": true` to the load request. This is supported on vLLM workers:
+
+```json
+{
+  "lora_name": "policy",
+  "source": {"uri": "s3://my-loras/policy/step-42"},
+  "load_inplace": true
+}
+```
+
+The weights are then replaced right away, under the same LoRA ID: in-flight requests continue on the new weights, and the prefix cache is kept. vLLM keys cached prefixes by adapter name and checkpoint path, so versions loaded from different URIs never share them. The KV router matches cached blocks by adapter name only. To keep it from routing a request toward blocks from an older version, send the version as `nvext.cache_salt` in each generation request:
+
+```json
+{
+  "model": "policy",
+  "messages": [{"role": "user", "content": "Hello"}],
+  "nvext": {"cache_salt": "step-42"}
+}
+```
+
+Requests already running keep the previous checkpoint path, and vLLM reloads the adapter from it if it evicts the adapter from its CPU LoRA cache. An in-place swap therefore requires every adapter on the worker to fit in that cache (`--max-cpu-loras`, which defaults to `--max-loras`). After the swap, loading a new adapter past that limit fails until the adapter has no requests in flight.
+
 ## KV Cache-Aware LoRA Routing
 
 This section describes the validated vLLM path. KV-aware routing with SGLang LoRA remains experimental because the combined path is not end-to-end validated.
@@ -417,7 +446,7 @@ This section describes the validated vLLM path. KV-aware routing with SGLang LoR
     - **Prefix sharing within the same adapter**: Requests targeting the same LoRA adapter reuse KV prefix blocks like base-model requests.
     - **No extra configuration**: The LoRA name propagates through KV events (`BlockStored`) from the engine to the router. The router uses the `lora_name` field to route requests to workers with matching cached blocks.
 
-    This works across the publisher pipeline, the KV consolidator, and the routing query path.
+    This works across the publisher pipeline and the routing query path.
 
     For a local two-worker demo with KV-aware routing, run [`agg_lora_router.sh`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/lora/agg_lora_router.sh) and load the adapter on both worker system ports.
   </Accordion>

@@ -132,6 +132,39 @@ response provides them, and compare it against `message.content` and
 `message.tool_calls` to decide whether the issue is in the model output,
 the parser configuration, or the parser logic.
 
+## Custom-Tool Grammar Constraints
+
+If generated custom-tool input does not match its declared regex or Lark
+grammar, check the endpoint's decoding contract. Dynamo's Responses endpoint
+accepts these descriptors as **advisory** metadata. The model generates a
+freeform `input` string; decoding does not enforce the grammar. This also
+applies to custom tools inside a `namespace` tool and to tools added through
+`additional_tools` input items. The response retains the descriptor.
+
+The frontend logs this exact warning once per process:
+
+```text
+Responses custom-tool grammars are advisory; decoding does not enforce regex or Lark constraints
+```
+
+Validate each generated custom-tool input before executing it. An HTTP 200
+response or echoed descriptor does not establish grammar enforcement. If your
+client requires constrained output, note that Dynamo doesn't enforce custom-tool
+grammars on any endpoint: Responses treats them as advisory, and Chat Completions rejects them.
+Function-tool and response-format guided decoding use separate constraints; see
+[Structural Tags](structural-tag.md).
+
+Older frontends can reject a Responses custom-tool grammar with:
+
+```text
+Custom tool grammar formats are not supported
+```
+
+If freeform input is acceptable, replace the custom tool's format with
+`{"type":"text"}` and validate the generated input in your application. This
+workaround does not enforce the original grammar. Chat Completions also rejects
+grammar formats; use its `text` format for freeform custom tools.
+
 ## Parser Generation Routing
 
 Set `DYN_PARSER_VERSION` on the frontend running the `dynamo` processor and on workers that build parser-dependent guidance. Workers publish `--dyn-tool-call-parser` and `--dyn-reasoning-parser`; the frontend runs parsing. Restart after changing the environment because version selection is cached. For release-specific parser versions, inspect `Cargo.toml` and `Cargo.lock` in your release checkout. The development [Cargo.toml](https://github.com/ai-dynamo/dynamo/blob/main/Cargo.toml) and [Cargo.lock](https://github.com/ai-dynamo/dynamo/blob/main/Cargo.lock) links track `main`. The frontend-crates library examples may target a newer release.
@@ -144,7 +177,7 @@ Set `DYN_PARSER_VERSION` on the frontend running the `dynamo` processor and on w
 
 Only `auto`, `1`, and `2` are accepted; `v1` and `v2` stop startup. Invalid combinations are rejected during model setup with an error naming the configured selectors and the missing implementation. Runtime V2 parse errors never retry through V1. On V1 routes, an empty tool selector is treated as unset; an empty reasoning selector is rejected. Dynamo requires exact, case-sensitive V1 selector names. Omit selectors you do not need.
 
-For token-input chat using a [Python chat processor](chat-processors.mdx), the processor owns both parser registries, so Dynamo does not validate those names against its Rust registries. Parser-generation environment values are still validated. Completions do not use chat parsers; text-input chat retains Rust selector validation.
+For token-input chat using a [Python chat processor](chat-processors.mdx), the processor owns both parser registries, so Dynamo does not validate those names against its Rust registries. Parser-generation environment values are still validated, and so is the Mistral tokenizer requirement below, because the frontend's response handling still reads the selectors. Completions do not use chat parsers; text-input chat retains Rust selector validation.
 
 V2 uses one family grammar for reasoning, text, and tools. Either selector can usually choose that family; when both are set, they must resolve to the same family or a supported shared grammar. Auto requires both selectors to be `beam` for Beam. V1 uses separate reasoning and tool-call parsers, so it can mix formats when both names exist in their respective V1 registries. This table lists parser availability, not model/backend or GPU qualification.
 
@@ -157,8 +190,9 @@ V2 uses one family grammar for reasoning, text, and tools. Either selector can u
 | Kimi K2 / K2.5 | `kimi_k2`, `kimi_k25` |
 | Kimi K3 | `kimi_k3`, `kimi-k3` |
 | MiniMax M3 | `minimax_m3`, `minimax-m3` |
+| Mistral v11+ | `mistral_4`, `mistral`. The tokenizer must have `[ARGS]` (Mistral tokenizer v11 or later); otherwise the model is rejected at registration under `auto` or `2`. Serve an older Mistral tokenizer with `mistral` and `DYN_PARSER_VERSION=1`. |
 | Qwen3 Coder | `qwen3`, `qwen3_coder` |
-| Muse Glimmer | `muse_glimmer`, `muse` |
+| Muse Glimmer | `muse_glimmer`; `muse` is a deprecated alias of `muse_glimmer` |
 | Muse Spark | `muse_spark`, `muse_spark_open` |
 | Nemotron V3 | `nemotron_v3`, `nemotron3` |
 | Beam | `beam` |
@@ -187,6 +221,10 @@ For MiniMax M3, explicit `guided_json`, `guided_regex`, `guided_choice`, or `gui
 Forced choices can install guided JSON or family-native structural tags. A mode requiring the V1 jail cannot silently fall back under explicit V2; unsupported combinations are rejected. See [Structural Tags](structural-tag.md) for builder availability and backend activation.
 
 ## Known limitations and follow-up
+
+When GPT-OSS uses its Harmony tool-call format with `--dyn-tool-call-parser gpt_oss` or `--dyn-tool-call-parser harmony` on the worker, the Chat Completions and Responses APIs return at most one tool call per response on the vLLM and SGLang backends if `tool_choice: "auto"` is set. This limit applies even when `parallel_tool_calls: true` is set.
+
+To allow multiple tool calls in a single response, set `tool_choice: "required"` and `parallel_tool_calls: true`, and use the [V2 parser route](#parser-generation-routing) with [structural tags enabled](structural-tag.md). This mode requires at least one tool call but does not guarantee multiple calls.
 
 The pinned V2 release includes the quoted-control and streaming fixes from [frontend-crates #326](https://github.com/ai-dynamo/frontend-crates/pull/326) and Kimi tool-ID and call-boundary fixes from [#332](https://github.com/ai-dynamo/frontend-crates/pull/332).
 
