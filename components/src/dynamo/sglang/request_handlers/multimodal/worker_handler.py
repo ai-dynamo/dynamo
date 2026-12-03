@@ -301,6 +301,10 @@ class StreamProcessor:
             # raises ValueError for a bad one, before producing any output.
             if isinstance(e, ValueError) and not received_output:
                 raise InvalidArgument(str(e)) from e
+            # The worker compares a media prompt's tokens in that same first
+            # read and raises InvalidArgument itself: also an HTTP 400.
+            if isinstance(e, InvalidArgument) and not received_output:
+                raise
             logger.error(f"Error in stream processing: {e}")
             error_output = {
                 "token_ids": [],
