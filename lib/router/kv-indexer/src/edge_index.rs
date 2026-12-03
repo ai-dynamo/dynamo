@@ -143,8 +143,12 @@ impl EdgeIndex {
     /// Indexes `edge[old_len..]` after a tail append.
     pub(crate) fn extend(&mut self, edge: &[EdgeEntry], old_len: usize) {
         // Only leaves append, and a split leaves its prefix internal for good, so no
-        // tombstone can come back to life as a second slot for a live position.
-        debug_assert!(
+        // tombstone can come back to life as a second slot for a live position. Each tree
+        // only appends to a node it has checked is a leaf. This full slot scan runs in
+        // tests only: a leaf grown one block at a time would pay O(n^2) for it in every
+        // debug build.
+        #[cfg(test)]
+        assert!(
             self.slots
                 .iter()
                 .all(|&slot| slot == EMPTY || (slot as usize) < old_len),
