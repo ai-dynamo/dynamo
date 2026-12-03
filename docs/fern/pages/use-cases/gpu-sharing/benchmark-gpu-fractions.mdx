@@ -200,7 +200,7 @@ Each model's memory request is its measured runtime overhead plus the KV cache i
 
 **How the shares were chosen**
 
-The shares come from the procedure in [Size Model's Share of a GPU](size-model-share.mdx): measure the forward-pass curves once, admit each share that passes the ITL, load, and violation checks, and take the smallest admitted share. The targets are `R` = 0.1 req/s per model, `TTFT_max` = 20 s, and `ITL_max` = 100 ms. At these targets the procedure admits share 0.20 and rejects 0.15, so it packs five models, and a sixth does not fit.
+The shares come from the procedure in [Size Model's Share of a GPU](size-model-share.mdx): measure the forward-pass curves once, admit each share that passes the ITL, load, and violation checks, and take the smallest admitted share. The targets are `rps` (requests per second) = 0.1 per model, `TTFT_max` = 20 s, and `ITL_max` = 100 ms. At these targets the procedure admits share 0.20 and rejects 0.15, so it packs five models, and a sixth does not fit.
 
 ### Measured Curves
 
@@ -231,15 +231,15 @@ Prefill time does not fall between shares 0.10 and 0.15, then drops by a third a
 
 Overpack's predicted worst-model TTFT p99 is 16.4 s, under the 20-second target, and its decode steps are far below 100 ms, so it can look as if it should have been admitted. It is rejected because a share must pass three checks, and share 0.15 fails one of them. A sixth model needs a share of at most 1/6, and the largest measured share that fits is 0.15.
 
-![Three charts of the admission checks against SM share, at 0.1 req/s per model. ITL check: the predicted decode step is about 20 ms at shares 0.10 to 0.15 and 15 ms at 0.20, and the worst measured request's mean ITL is at most 31 ms, all far below the 100 ms limit. Load check: rho is about 0.53 at shares 0.10 to 0.15 and 0.40 at 0.20, below the limit of 1. Violation check, on a log scale: the expected time to the first TTFT violation is about 39 minutes at share 0.15, below the one-hour limit, and about 13 hours at share 0.20. Shares 0.10, 0.12, and 0.15 are marked rejected; shares 0.20 and above are admitted.](../../../assets/img/optimal-packing-admission.svg)
+![Three charts of the admission checks against SM share, at 0.1 req/s per model. ITL check: the predicted decode step is about 20 ms at shares 0.10 to 0.15 and 15 ms at 0.20, and the worst measured request's mean ITL is at most 31 ms, all far below the 100 ms limit. Load check: engine_load is about 0.53 at shares 0.10 to 0.15 and 0.40 at 0.20, below the limit of 1. Violation check, on a log scale: avg_first_sla_violation, the average time to the first TTFT violation, is about 39 minutes at share 0.15, below the one-hour limit, and about 13 hours at share 0.20. Shares 0.10, 0.12, and 0.15 are marked rejected; shares 0.20 and above are admitted.](../../../assets/img/optimal-packing-admission.svg)
 
 | Check | Limit | Share 0.20 (optimal) | Share 0.15 (overpack) |
 |---|---|---:|---:|
 | ITL: predicted decode step | at most 100 ms | 15.0 ms, passes | 19.8 ms, passes |
-| Load: $$\rho$$ | below 1 | 0.40, passes | 0.53, passes |
-| Expected time to first TTFT violation: $$\tau$$ | at least 1 hour | 13 hours, passes | 39 minutes, **fails** |
+| Load: `engine_load` | below 1 | 0.40, passes | 0.53, passes |
+| Average time to first TTFT violation: `avg_first_sla_violation` | at least 1 hour | 13 hours, passes | 39 minutes, **fails** |
 
-ITL and load are not what limit the packing. Every share from 0.10 up passes both. The limit is the violation check, and it is set by prefill. At share 0.15 a 2048-token prefill takes 415 ms, half again as long as the 269 ms it takes at 0.20, because prefill time does not fall between shares 0.10 and 0.15 (see [Measured Curves](#measured-curves)). Each request queued ahead adds a full prefill to a new request's TTFT, so the longer prefill both raises the load and lowers the number of queued requests that still fit within 20 seconds. Together, those cut the expected time to the first TTFT violation from 13 hours to 39 minutes, below the one-hour requirement.
+ITL and load are not what limit the packing. Every share from 0.10 up passes both. The limit is the violation check, and it is set by prefill. At share 0.15 a 2048-token prefill takes 415 ms, half again as long as the 269 ms it takes at 0.20, because prefill time does not fall between shares 0.10 and 0.15 (see [Measured Curves](#measured-curves)). Each request queued ahead adds a full prefill to a new request's TTFT, so the longer prefill both raises the load and lowers the number of queued requests that still fit within 20 seconds. Together, those cut the average time to the first TTFT violation from 13 hours to 39 minutes, below the one-hour requirement.
 
 **Targets under Poisson load**
 
@@ -265,7 +265,7 @@ The optimal packing serves 2.5 times as many models as the naive packing on the 
 The packing procedure is deliberately pessimistic, and the measurements agree. In every packed configuration, each measured TTFT bar sits below the predicted bar to its left: the measured p50 is 6% to 26% under the prediction, and the worst model's measured p99 is 27% to 57% under it. No model in these runs did worse than its prediction, so a share the procedure admits can be expected to meet its targets, and the optimal packing's five models clear the 20-second target with room to spare.
 </Note>
 
-Overpack still met its TTFT target on every request, which a single run can show even for a rejected share. As described in [Why the Sixth Model Does Not Fit](#why-the-sixth-model-does-not-fit), a violation is expected about once every 39 minutes on average, but the timing is random, and the 60-minute overpack run happened to have none: no request exceeded 9 s, and the measured tail is about half the predicted tail. The procedure is conservative, so some capacity goes unused at these targets. Even so, the requirement is the expected time to a violation, not one clean run, and share 0.15 does not meet it.
+Overpack still met its TTFT target on every request, which a single run can show even for a rejected share. As described in [Why the Sixth Model Does Not Fit](#why-the-sixth-model-does-not-fit), a violation is expected about once every 39 minutes on average, but the timing is random, and the 60-minute overpack run happened to have none: no request exceeded 9 s, and the measured tail is about half the predicted tail. The procedure is conservative, so some capacity goes unused at these targets. Even so, the requirement is `avg_first_sla_violation`, the average time to a violation, not one clean run, and share 0.15 does not meet it.
 
 **Cost per 1M output tokens at fixed traffic per model**
 
@@ -359,7 +359,7 @@ In the green region below the dashed line, a packed GPU serves each token for le
 At one to four requests per model, a dedicated GPU sits mostly idle, and every packing recovers that idle capacity. The optimal and overpack packings are the cheapest there, at 20% to 27% below the baseline and within 1.4 points of each other.
 
 <Warning>
-Overpack's lower $/1M in some rows is not a saving you can take. Overpack does not meet the service requirements, and the optimal packing does. The requirements are a 20-second TTFT ceiling and a 100 ms ITL ceiling at 0.1 req/s per model, with an expected time of at least one hour before the first TTFT violation. At share 0.15, that expected time is about 39 minutes, so the packing procedure rejects overpack. At share 0.20 it is about 13 hours, so the procedure admits the optimal packing. Overpack appears here as the control that shows what one more model per GPU would cost, not as a packing to deploy.
+Overpack's lower $/1M in some rows is not a saving you can take. Overpack does not meet the service requirements, and the optimal packing does. The requirements are a 20-second TTFT ceiling and a 100 ms ITL ceiling at 0.1 req/s per model, with an `avg_first_sla_violation`, the average time to the first TTFT violation, of at least one hour. At share 0.15, `avg_first_sla_violation` is about 39 minutes, so the packing procedure rejects overpack. At share 0.20 it is about 13 hours, so the procedure admits the optimal packing. Overpack appears here as the control that shows what one more model per GPU would cost, not as a packing to deploy.
 </Warning>
 
 As concurrency rises, each packed GPU fills up, and splitting it into smaller shares stops paying. At 32 requests per model the optimal packing costs 9.7% more per token than the baseline, and overpack, which is also short of KV cache, costs 23.9% more.
@@ -404,6 +404,14 @@ As load rises, each step does more compute per weight read, so the duplicated re
 ### Latency Is the Price of a Smaller Share
 
 Every model on a share of 0.20 decodes more slowly than a model on a whole GPU: in the sized-shares benchmark, ITL p50 rises from 7.0 ms to 25.1 ms at one request per model. The packing procedure accounts for this. The share it picks is the smallest at which the targets still hold, so the latency each model pays is the latency its targets allow, and no more. In the closed-loop sweep, the optimal packing stays under the 100 ms ITL target up to 16 requests per model and reaches it at 32. That is past the load the targets were set for.
+
+## Make the Case
+
+When you propose GPU fractions, or argue against it, frame it around how many GPUs your models need, and what the shared GPUs cost in latency and isolation. In your own numbers:
+
+> We serve N distinct models. Each uses a small part of a GPU, so one GPU per model leaves most of N GPUs idle. GPU fractions packs them onto M GPUs, each model capped at the share of compute and memory it needs, and each still meets its latency targets in our measurements. Unlike MIG, each model gets exactly its share, so fewer GPUs are needed, and one model can be resized without disturbing the others. In the A100 benchmark on this page, sixteen models ran on eight GPUs instead of sixteen, at 22.9% lower cost per output token than one model per GPU at one request per model.
+
+Back each claim with a measurement from your own models: the share each needs to meet its targets, measured next to a busy neighbor, and the GPU count before and after. [Size Model's Share of a GPU](size-model-share.mdx) and the method on this page produce those numbers.
 
 ## Summary
 

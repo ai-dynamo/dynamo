@@ -3,22 +3,23 @@
 # SPDX-License-Identifier: Apache-2.0
 r"""Check which GPU shares meet a low-rate model's latency targets.
 
-For each measured share, prints the load rho and the expected time to the first
-TTFT violation tau, and whether the share passes the ITL, load, and violation
-checks. Requests are assumed to arrive as a Poisson process at the given rate.
-The checks apply at low rates, where a request usually finishes before the next
-one arrives; the load check (rho < 1) rejects shares where requests overlap.
+For each measured share, prints the engine's load (engine_load) and the average
+time to the first TTFT violation (avg_first_sla_violation), and whether the share
+passes the ITL, load, and violation checks. Requests are assumed to arrive as a
+Poisson process at rps, the rate in requests per second. The checks apply at low
+rates, where a request usually finishes before the next one arrives; the load
+check (engine_load < 1) rejects shares where requests overlap.
 Standard library only.
 
 Inputs are measured with one request in flight: the median TTFT (prefill_ms)
 and the median ITL (itl_ms), both in ms.
 
 One share:
-    python3 size_share.py --rate 0.1 --osl 256 --ttft-max 20 --itl-max 100 \
+    python3 size_share.py --rps 0.1 --osl 256 --ttft-max 20 --itl-max 100 \
         --prefill 243.5 --itl 8.3
 
 Every share in a CSV with columns share,prefill_ms,itl_ms:
-    python3 size_share.py --rate 0.1 --osl 256 --ttft-max 20 --itl-max 100 \
+    python3 size_share.py --rps 0.1 --osl 256 --ttft-max 20 --itl-max 100 \
         --curves curves.csv
 """
 
@@ -43,14 +44,14 @@ def poisson_tail(k0, lam):
         k += 1
 
 
-def violation_rate(rho, l_max):
+def violation_rate(engine_load, l_max):
     """1 - theta_1 for the queue-length matrix Q on states 0..l_max.
 
     Power iteration finds the quasi-stationary distribution v; the mass that leaves
     through the top of the queue per step is then 1 - theta_1.
     """
     n = l_max + 1
-    p = [poisson(k, rho) for k in range(n + 1)]
+    p = [poisson(k, engine_load) for k in range(n + 1)]
     # Q[j][to]: the queue goes from j to `to` while the engine finishes one request.
     Q = [
         [p[to - j + 1] if to >= 1 and to - j + 1 >= 0 else 0.0 for to in range(n)]
@@ -60,7 +61,7 @@ def violation_rate(rho, l_max):
     if n > 1:
         Q[1][0] = p[0]
     # Probability, from each state, of the queue growing past l_max in one step.
-    leak = [poisson_tail(l_max - j + 2, rho) for j in range(n)]
+    leak = [poisson_tail(l_max - j + 2, engine_load) for j in range(n)]
     v = [1.0 / n] * n
     for _ in range(100_000):
         w = [sum(v[j] * Q[j][to] for j in range(n)) for to in range(n)]
@@ -77,19 +78,24 @@ def check(args, prefill_ms, itl_ms):
     """Run the three checks for one share."""
     T_p, F_d = prefill_ms / 1000, itl_ms / 1000
     T_eff = T_p + args.osl * F_d  # engine time per request, served one at a time
-    rho = args.rate * T_eff
+    engine_load = args.rps * T_eff
     l_max = math.floor((args.ttft_max - T_p) / T_eff)
-    tau = 0.0 if l_max < 0 or rho >= 1 else T_eff / violation_rate(rho, l_max)
+    avg_first_sla_violation = (
+        0.0
+        if l_max < 0 or engine_load >= 1
+        else T_eff / violation_rate(engine_load, l_max)
+    )
     failed = [
         name
         for name, ok in [
             ("ITL", itl_ms <= args.itl_max),
-            ("load", rho < 1),
-            ("violation", tau >= args.tau_min),
+            ("load", engine_load < 1),
+            ("violation", avg_first_sla_violation >= args.avg_first_sla_violation_min),
         ]
         if not ok
     ]
-    return rho, tau, ("fails " + ", ".join(failed)) if failed else "admitted"
+    result = ("fails " + ", ".join(failed)) if failed else "admitted"
+    return engine_load, avg_first_sla_violation, result
 
 
 def load_curves(path):
@@ -117,15 +123,15 @@ def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("--rate", type=float, required=True, help="requests/s (R)")
+    ap.add_argument("--rps", type=float, required=True, help="requests per second")
     ap.add_argument("--osl", type=int, required=True, help="output tokens per request")
     ap.add_argument("--ttft-max", type=float, required=True, help="TTFT ceiling, s")
     ap.add_argument("--itl-max", type=float, required=True, help="ITL ceiling, ms")
     ap.add_argument(
-        "--tau-min",
+        "--avg-first-sla-violation-min",
         type=float,
         default=3600,
-        help="required time to the first violation, s (default 3600)",
+        help="required average time to the first TTFT violation, s (default 3600)",
     )
     ap.add_argument("--curves", help="CSV with columns share,prefill_ms,itl_ms")
     ap.add_argument("--prefill", type=float, help="one share: median TTFT, ms")
@@ -139,13 +145,18 @@ def main():
     else:
         ap.error("give --curves, or --prefill and --itl")
 
-    print(f"{'share':>6} {'ITL ms':>7} {'rho':>6} {'tau':>11}  result")
+    print(
+        f"{'share':>6} {'ITL ms':>7} {'engine_load':>11} {'avg_first_sla_violation':>23}  result"
+    )
     admitted = []
     for share in sorted(shares, key=lambda s: -1 if s is None else s):
         prefill_ms, itl_ms = shares[share]
-        rho, tau, result = check(args, prefill_ms, itl_ms)
+        engine_load, avg_first_sla_violation, result = check(args, prefill_ms, itl_ms)
         label = "-" if share is None else share
-        print(f"{label:>6} {itl_ms:>7.1f} {rho:>6.2f} {fmt_time(tau):>11}  {result}")
+        print(
+            f"{label:>6} {itl_ms:>7.1f} {engine_load:>11.2f}"
+            f" {fmt_time(avg_first_sla_violation):>23}  {result}"
+        )
         if result == "admitted":
             admitted.append(share)
     if args.curves:

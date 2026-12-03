@@ -53,16 +53,8 @@ These workloads are better served another way:
 
 If your models pass all three checks, GPU fractions fits them. If they don't need to run at the same time, such as on a development cluster with bursty, latency-tolerant traffic, HAMi or time-slicing is enough. The [overview](overview.mdx#four-ways-to-share-a-gpu) compares the four approaches side by side.
 
-## Make the Case
-
-When you propose GPU fractions, or argue against it, frame it around how many GPUs your models need, and what the shared GPUs cost in latency and isolation. In your own numbers:
-
-> We serve N distinct models. Each uses a small part of a GPU, so one GPU per model leaves most of N GPUs idle. GPU fractions packs them onto M GPUs, each model capped at the share of compute and memory it needs, and each still meets its latency targets in our measurements. Unlike MIG, each model gets exactly its share, so fewer GPUs are needed, and one model can be resized without disturbing the others. In the published A100 benchmark, sixteen models ran on eight GPUs instead of sixteen, at 22.9% lower cost per output token than one model per GPU at one request per model.
-
-Back each claim with a measurement from your own models: the share each needs to meet its targets, measured next to a busy neighbor, and the GPU count before and after. [Size Model's Share of a GPU](size-model-share.mdx) and [Benchmark GPU Fractions](benchmark-gpu-fractions.mdx) produce those numbers.
-
-
 ## Next Steps
 
 - [Size Model's Share of a GPU](size-model-share.mdx): turn your latency targets and traffic into a compute share and a memory request for each model.
+- [Benchmark GPU Fractions](benchmark-gpu-fractions.mdx): measure what sharing costs, and make the case for GPU fractions in your own numbers.
 - [Overview](overview.mdx): how MPS, MIG, HAMi, and time-slicing differ.

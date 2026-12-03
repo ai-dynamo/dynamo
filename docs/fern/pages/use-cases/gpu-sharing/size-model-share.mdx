@@ -243,23 +243,23 @@ This method is for models with low request rates, where a request usually finish
    ```
 
    Check the new share with `docker exec` as before: at 20%, `model_a` gets 36 SMs on a 188-SM GPU. Then run `bench` again to add the new share's row to `curves.csv`. Measure once per model and GPU type, and reuse the curves for every packing decision.
-2. **Set the targets.** For each model, write down its expected request rate `R` (from your historical traffic), its TTFT ceiling `TTFT_max` (your latency tolerance), and its ITL ceiling `ITL_max` (your interactivity tolerance).
+2. **Set the targets.** For each model, write down its expected request rate `rps`, in requests per second (from your historical traffic), its TTFT ceiling `TTFT_max` (your latency tolerance), and its ITL ceiling `ITL_max` (your interactivity tolerance).
 3. **Admit the shares that pass three checks.** A share is admitted only when it passes all three:
 
    | Check | Passes when |
    |---|---|
    | ITL | The ITL with one request in flight is at most `ITL_max`. |
-   | Load | The engine's load $$\rho$$, the fraction of time it is busy serving `R`, is below 1. |
-   | Violation | The expected time until the first request misses `TTFT_max`, $$\tau$$, is at least one hour or your own setting. |
+   | Load | The engine's load `engine_load`, the fraction of time it is busy serving `rps`, is below 1. |
+   | Violation | The average time until the first request misses `TTFT_max`, `avg_first_sla_violation`, is at least one hour or your own setting. |
 
-   The checks assume that requests arrive at random and independently, as a Poisson process with an average rate of `R`. Run them on every share in `curves.csv` with [`size_share.py`](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/common/size_share.py), a single Python file with no dependencies. Pass `R` in requests per second, `TTFT_max` in seconds, and `ITL_max` in milliseconds:
+   The checks assume that requests arrive at random and independently, as a Poisson process with an average rate of `rps`. Run them on every share in `curves.csv` with [`size_share.py`](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/common/size_share.py), a single Python file with no dependencies. Pass `TTFT_max` in seconds and `ITL_max` in milliseconds:
 
    ```bash
    curl -fsSLO https://raw.githubusercontent.com/ai-dynamo/dynamo/main/examples/gpu-sharing/common/size_share.py
-   python3 size_share.py --rate 0.1 --osl 256 --ttft-max 20 --itl-max 100 --curves curves.csv
+   python3 size_share.py --rps 0.1 --osl 256 --ttft-max 20 --itl-max 100 --curves curves.csv
    ```
 
-   For each share, it prints the ITL, $$\rho$$, $$\tau$$, and which checks fail, then the smallest admitted share. `--tau-min` changes the one-hour requirement, in seconds.
+   For each share, it prints the ITL, `engine_load`, `avg_first_sla_violation`, and which checks fail, then the smallest admitted share. `--avg-first-sla-violation-min` changes the one-hour requirement, in seconds.
 
    <details>
    <summary>How the tool computes the checks</summary>
@@ -271,12 +271,12 @@ This method is for models with low request rates, where a request usually finish
    | $$T_p$$ | The time to prefill one request: the share's `prefill_ms`. |
    | $$F_d$$ | The time of one decode step: the share's `itl_ms`. |
    | $$T_{\text{eff}}$$ | The engine time each request takes, its prefill plus its decode steps: $$T_{\text{eff}} = T_p + \text{OSL} \cdot F_d$$. Each request queued ahead of a new one delays it by $$T_{\text{eff}}$$. |
-   | $$\rho$$ | The load: $$\rho = R \cdot T_{\text{eff}}$$. Below 1, a request finishes, on average, before the next one arrives. |
+   | `engine_load` | The load: $$\texttt{engine\_load} = \texttt{rps} \cdot T_{\text{eff}}$$. Below 1, a request finishes, on average, before the next one arrives. |
    | $$l_{\max}$$ | The longest queue a new request can wait behind and still meet `TTFT_max`: $$l_{\max} = \lfloor (\text{TTFT}_{\max} - T_p) / T_{\text{eff}} \rfloor$$. If it is negative, the share fails. |
-   | $$p(k)$$ | The probability that $$k$$ requests arrive during one $$T_{\text{eff}}$$: $$p(k) = \rho^k e^{-\rho} / k!$$, and $$p(k) = 0$$ for $$k < 0$$. |
+   | $$p(k)$$ | The probability that $$k$$ requests arrive during one $$T_{\text{eff}}$$: $$p(k) = \texttt{engine\_load}^k e^{-\texttt{engine\_load}} / k!$$, and $$p(k) = 0$$ for $$k < 0$$. |
    | $$Q$$ | The $$(l_{\max}+1) \times (l_{\max}+1)$$ matrix of how the queue length changes from $$j$$ to $$l$$ during one $$T_{\text{eff}}$$, in which the engine finishes one request: $$Q_{j,l} = p(l - j + 1)$$ for $$l \geq 1$$; $$Q_{0,0} = p(0) + p(1)$$, $$Q_{1,0} = p(0)$$, and $$Q_{j,0} = 0$$ for $$j \geq 2$$. A queue that grows past $$l_{\max}$$ has no column, so the rows sum to less than 1. |
    | $$\theta_1$$ | The eigenvalue of $$Q$$ with the largest absolute value. |
-   | $$\tau$$ | The expected time to the first TTFT violation: $$\tau = T_{\text{eff}} / (1 - \theta_1)$$. |
+   | `avg_first_sla_violation` | The average time to the first TTFT violation: $$\texttt{avg\_first\_sla\_violation} = T_{\text{eff}} / (1 - \theta_1)$$. |
 
    The ITL a client sees includes the time to stream each token, so it is longer than the engine's own decode step. Using it makes $$T_{\text{eff}}$$ longer and the checks stricter.
 
@@ -287,7 +287,7 @@ This method is for models with low request rates, where a request usually finish
 
 The targets decide how many models fit. For Qwen3-4B on one RTX PRO 6000 with 2048-token inputs and 256-token outputs, at `ITL_max` = 100 ms, the procedure packs this many models per GPU:
 
-| Rate per model (req/s) | `TTFT_max` 10 s | `TTFT_max` 20 s | `TTFT_max` 30 s |
+| `rps` per model | `TTFT_max` 10 s | `TTFT_max` 20 s | `TTFT_max` 30 s |
 |---:|---:|---:|---:|
 | 0.02 | 10 | 10 | 10 |
 | 0.05 | 5 | 10 | 10 |
