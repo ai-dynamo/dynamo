@@ -26,19 +26,24 @@ from extract_engines import SCHEMA_VERSION as ENGINES_SCHEMA_VERSION
 from extract_engines import engine_facts
 from extract_timelines import bucket_grid, timeline_jobs, validate_timeline
 
+# Leaderboard names. Saved runs keep the labels they were recorded with
+# (cloudAI-MPC, Dynamo, KnowLine-31B); the pages show these instead.
 PLANNERS = {
-    "mpc": "cloudAI-MPC",
-    "planner": "Dynamo",
+    "mpc": "Dynamo-MPC",
+    "planner": "Dynamo-planner",
     "keda": "KEDA",
     "reactive": "Reactive",
     "static": "Static",
-    "knowline31b": "Cognitive Agent",
+    "knowline31b": "Dynamo-Agent",
 }
 CORE = ("mpc", "planner", "keda", "reactive", "static", "knowline31b")
-# What a reader must know about a planner's results. Every page shows the text,
-# and a mark next to the planner's name points to it.
+# A footnote per planner: what it is, and what a reader must know about its
+# results. Every page shows the text, and a mark next to the planner's name
+# points to it. The marks follow this order: †, ‡, §.
 PLANNER_NOTES = {
-    "planner": "Dynamo runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample). Every other planner runs one configuration for all traces.",
+    "planner": "Dynamo-planner is the Planner built into Dynamo, with its load-based and throughput-based scaling policies. It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample). Every other planner runs one configuration for all traces.",
+    "mpc": "Dynamo-MPC is a model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and takes the fleet with the most requests within the latency objectives per GPU-second.",
+    "knowline31b": "Dynamo-Agent uses the open decision model KnowLine-31B (PelaAI/KnowLine-31B-Gen1) to make every scaling decision directly: from the measured serving outcomes, the model chooses the next fleet among the feasible options.",
 }
 # The label recorded in saved runs. The leaderboard shows PLANNERS instead.
 KNOWLINE_RUN_LABEL = "KnowLine-31B"
@@ -984,7 +989,7 @@ def make_report(inputs, *, include_diagnostics=True):
         "case_count": len(cases),
         "planners": {p: PLANNERS[p] for p in CORE},
         "core": list(CORE),
-        "planner_notes": {p: PLANNER_NOTES[p] for p in CORE if p in PLANNER_NOTES},
+        "planner_notes": {p: PLANNER_NOTES[p] for p in PLANNER_NOTES if p in CORE},
         "pages": pages,
         "input_manifest": input_manifest,
         "methodology": [
@@ -992,10 +997,10 @@ def make_report(inputs, *, include_diagnostics=True):
             "Every shared case has equal weight. Exact ties receive average ranks and share win credit. Raw scores are available per case.",
             "Only traces completed and validated for every compared controller enter a ranking. Failure and missing metrics stay null, never zero.",
             f"Every case allows up to {resource_policy_description(plan['policy']['resources'])}. All planners start with that original fleet; Static holds it fixed. The per-case setup lists the exact worker bounds. Active, starting and draining workers share the GPU ceiling.",
-            "The main comparison covers cloudAI-MPC, Dynamo, KEDA, Reactive, Static and Cognitive Agent on 60 traces. Pending results have no score and do not enter ranks.",
-            "Dynamo runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so Dynamo's ranks are in-sample. The other planners run one configuration on all 60 traces.",
-            "Cognitive Agent is a scaling agent built around the open decision model PelaAI/KnowLine-31B-Gen1, whose weights are unchanged and served locally. The agent supplies the measured observations, generates the feasible fleet options, states the efficiency objective and validates every answer before acting. Each completed cell represents one independent full-trace result.",
-            "Cognitive Agent decides worker scaling; throughput, request latency and simulated GPU hours describe the serving workload, not KnowLine inference performance. Decision-call latency is recorded separately and is excluded from simulated time and GPU-hour rankings.",
+            "The main comparison covers Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive on 60 traces. Pending results have no score and do not enter ranks.",
+            "Dynamo-planner runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so its ranks are in-sample. The other planners run one configuration on all 60 traces.",
+            "Dynamo-Agent is a scaling agent built around the open decision model PelaAI/KnowLine-31B-Gen1, whose weights are unchanged and served locally. The agent supplies the measured observations, generates the feasible fleet options, states the efficiency objective and validates every answer before acting. Each completed cell represents one independent full-trace result.",
+            "Dynamo-Agent decides worker scaling; throughput, request latency and simulated GPU hours describe the serving workload, not KnowLine inference performance. Decision-call latency is recorded separately and is excluded from simulated time and GPU-hour rankings.",
             "Static uses the current validated fixed-allocation replay in every tab, including ranks, winner highlighting and latency.",
             "Every Static replay is checked against the trace fingerprint, full request count, SLOs, measurement window and fixed GPU allocation. The same saved result supplies all Static metrics.",
             "Autoscaling scores preserve the planned trace fingerprint, request count, arrival window, SLOs, worker limits and scorecard contract. Static holds the original 2- or 16-worker starting deployment fixed.",

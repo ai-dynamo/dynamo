@@ -52,10 +52,12 @@ if (report.counts.pending) {
 const state = {regime:'all',topology:'all',query:'',attention:false};
 const plannerIds = report.core;
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-// report.planner_notes: what to know about a planner's results. A mark by its name; the text below the table.
+// report.planner_notes: what a planner is and what to know about its results. A mark by its name, one per
+// planner in the order of the notes; the text below the table.
 const plannerNotes = report.planner_notes || {};
-const noteMark = p => plannerNotes[p] ? `<sup class="note-mark" title="${esc(plannerNotes[p])}">†</sup>` : '';
-const noteText = () => Object.values(plannerNotes).map(t=>`<span class="planner-note">† ${esc(t)}</span>`).join('');
+const noteSign = p => { const i = Object.keys(plannerNotes).indexOf(p); return i < 0 ? '' : ['†','‡','§','¶'][i] || `[${i+1}]`; };
+const noteMark = p => plannerNotes[p] ? `<sup class="note-mark" title="${esc(plannerNotes[p])}">${noteSign(p)}</sup>` : '';
+const noteText = () => Object.keys(plannerNotes).map(p=>`<span class="planner-note">${noteSign(p)} ${esc(plannerNotes[p])}</span>`).join('');
 const number = (x,d=2) => x == null ? '—' : x.toLocaleString('en-US',{maximumFractionDigits:d,minimumFractionDigits:d});
 const percent = x => x == null ? '—' : number(x*100,1)+'%';
 const hours = s => s == null ? '—' : number(s/3600,2)+' h';
@@ -77,7 +79,7 @@ function rankTable(cohort,compact=false){
 }
 function stats(view){
  const failed=view.expected-(view.counts.completed||0);
- return `<div class="stats" aria-live="polite"><div class="stat"><div class="stat-label">Validated results</div><div class="stat-value">${view.counts.completed||0}<span> / ${view.expected}</span></div><div class="small">Six planners across 60 traces</div></div><div class="stat"><div class="stat-label">Shared cases</div><div class="stat-value">${view.core.shared_cases.length}<span> / ${view.core.case_count}</span></div><div class="small">Same cases for every planner</div></div><div class="stat"><div class="stat-label">Planners ranked</div><div class="stat-value">${report.core.length}</div><div class="small">Including Static and Cognitive Agent</div></div><div class="stat"><div class="stat-label">Pending or failed runs</div><div class="stat-value" style="color:${failed?'var(--warn)':'var(--accent)'}">${failed}</div><div class="small">${failed?'Kept visible; excluded from ranks':'Every planned run in this view complete'}</div></div></div>`;
+ return `<div class="stats" aria-live="polite"><div class="stat"><div class="stat-label">Validated results</div><div class="stat-value">${view.counts.completed||0}<span> / ${view.expected}</span></div><div class="small">Six planners across 60 traces</div></div><div class="stat"><div class="stat-label">Shared cases</div><div class="stat-value">${view.core.shared_cases.length}<span> / ${view.core.case_count}</span></div><div class="small">Same cases for every planner</div></div><div class="stat"><div class="stat-label">Planners ranked</div><div class="stat-value">${report.core.length}</div><div class="small">Including ${esc(report.planners.static)} and ${esc(report.planners.knowline31b)}</div></div><div class="stat"><div class="stat-label">Pending or failed runs</div><div class="stat-value" style="color:${failed?'var(--warn)':'var(--accent)'}">${failed}</div><div class="small">${failed?'Kept visible; excluded from ranks':'Every planned run in this view complete'}</div></div></div>`;
 }
 
 const resourceMultiplier=report.resource_policy.gpu_budget_multiplier;
@@ -674,25 +676,24 @@ function paretoLabels(marks,r,lines,area){
  const places=marks.map(m=>{
   const reach=Math.max(r,m.size),list=[];
   for(const [x0,side] of [[m.px-m.width/2,10],[area.x1-m.width,10],[area.x0,10],...[4,14,24,44,64,94,124].flatMap(gap=>[[m.px+reach+gap,0],[m.px-reach-gap-m.width,3]])])for(let row=-10;row<=10;row++){
-   const y=m.py+row*9,box={x0,x1:x0+m.width,y0:y-8,y1:y+8},ink={x0:x0+2,x1:x0+m.width-2,y0:y-7,y1:y+7},room={x0:x0-2,x1:x0+m.width+2,y0:y-10,y1:y+10};
+   const y=m.py+row*9,box={x0,x1:x0+m.width,y0:y-8,y1:y+8},ink={x0:x0+2,x1:x0+m.width-2,y0:y-7-m.rise,y1:y+7},room={x0:x0-2,x1:x0+m.width+2,y0:y-10,y1:y+10};
    const own=away(m,box),out=m.width*16-shared(box,area),nearer=marks.some(o=>o!==m&&away(o,ink)<away(m,ink)-.5),line=own>reach+6||nearer?tie(m,box):null;
-   // A line through a mark that does not touch its own costs as much as a long way.
+   // A line through a mark that does not touch its own costs as much as a long way. A label further than 96 px
+   // from its mark is taken only when every nearer place lies on a mark or on another label.
    const through=line&&marks.some(o=>Math.hypot(o.px-m.px,o.py-m.py)>=m.size+o.size&&cut(line,disc(o)));
-   list.push({y,box,ink,room,tie:line,cost:own*3+Math.max(0,own-30)**2/3+side+Math.abs(row)*4+hard(out)+out*100+nearer*60+through*400+lines.reduce((sum,line)=>sum+shared(box,line),0)*2+marks.reduce((sum,o)=>sum+hard(shared(ink,disc(o)))+shared(room,disc(o))*30,0)});
+   list.push({y,box,ink,room,tie:line,cost:own*3+Math.max(0,own-30)**2/3+(own>96)*5e3+side+Math.abs(row)*4+hard(out)+out*100+nearer*60+through*400+lines.reduce((sum,line)=>sum+shared(box,line),0)*2+marks.reduce((sum,o)=>sum+hard(shared(ink,disc(o)))+shared(room,disc(o))*30,0)});
   }
   return list.sort((a,b)=>a.cost-b.cost);
  });
  // What a label costs beside another: one on the other, and a line through a label.
  const pair=(a,b)=>hard(shared(a.ink,b.ink))+shared(a.room,b.box)*30+((a.tie&&cut(a.tie,b.box)?1:0)+(b.tie&&cut(b.tie,a.box)?1:0))*1e4;
- // Each label in turn takes its cheapest place with the others where they are, until none moves. The order of the
- // turns changes the result: every order is tried from each mark, both ways, and the cheapest result is kept.
- const turns=marks.map((m,i)=>i);
- let best=Infinity,kept;
- for(const first of turns)for(const order of [[...turns.slice(first),...turns.slice(0,first)],[...turns.slice(first),...turns.slice(0,first)].reverse()]){
-  const taken=marks.map(()=>null);
+ // Each label in turn takes its cheapest place with the others where they are, until none moves. A label that is
+ // held keeps its place.
+ const settle=(taken,order,held=-1)=>{
   for(let round=0,moved=true;moved&&round<6;round++){
    moved=false;
    for(const i of order){
+    if(i===held)continue;
     let least=Infinity,place=taken[i];
     for(const p of places[i]){
      if(p.cost>=least)break;
@@ -702,8 +703,27 @@ function paretoLabels(marks,r,lines,area){
     if(place!==taken[i]){taken[i]=place;moved=true;}
    }
   }
-  const total=taken.reduce((sum,a,i)=>sum+a.cost+taken.reduce((more,b,j)=>more+(j===i?0:pair(a,b)),0),0);
+  return taken;
+ };
+ const sum=taken=>taken.reduce((sum,a,i)=>sum+a.cost+taken.reduce((more,b,j)=>more+(j===i?0:pair(a,b)),0),0);
+ // The order of the turns changes the result: every order is tried from each mark, both ways, and the cheapest
+ // result is kept.
+ const turns=marks.map((m,i)=>i);
+ let best=Infinity,kept;
+ for(const first of turns)for(const order of [[...turns.slice(first),...turns.slice(0,first)],[...turns.slice(first),...turns.slice(0,first)].reverse()]){
+  const taken=settle(marks.map(()=>null),order),total=sum(taken);
   if(total<best){best=total;kept=taken;}
+ }
+ // A label left out of reach of its mark, because the others took the room first: it takes each nearer place in
+ // turn and the others settle again around it, until the whole is cheaper.
+ for(const i of turns){
+  if(kept[i].cost<5e3)continue;
+  for(const p of places[i]){
+   if(p.cost>=5e3)break;
+   const trial=kept.slice();trial[i]=p;
+   const total=sum(settle(trial,turns,i));
+   if(total<best){best=total;kept=trial;break;}
+  }
  }
  marks.forEach((m,i)=>{m.label=kept[i];});
 }
@@ -726,8 +746,10 @@ function drawPareto(key,width){
  // The front as steps: everything below and left of the line is beaten on both axes by a planner on it.
  const front=marks.filter(m=>m.front).sort((a,b)=>a.x-b.x||b.y-a.y),steps=front.flatMap((m,i)=>[[X(m.x),Y(m.y)],[X(m.x),Y(front[i+1]?.y??0)]]);
  if(front.length)steps.unshift([X(0),Y(front[0].y)]);
- paretoInk.font='650 12px '+getComputedStyle(document.body).fontFamily;
- for(const m of marks)Object.assign(m,{px:X(m.x),py:Y(m.y),label:null,width:paretoInk.measureText(name(m.planner)+(plannerNotes[m.planner]?'†':'')).width+16});
+ // A label is as wide as its name in the label's font plus its note mark, which is drawn smaller (.note-mark) 1 px on
+ // and raised: rise is how far it stands above the name.
+ const family=getComputedStyle(document.body).fontFamily,inked=(text,font)=>{paretoInk.font=font+family;return paretoInk.measureText(text).width;};
+ for(const m of marks)Object.assign(m,{px:X(m.x),py:Y(m.y),label:null,rise:noteSign(m.planner)?2:0,width:inked(name(m.planner),'650 12px ')+(noteSign(m.planner)?1+inked(noteSign(m.planner),'400 8.4px '):0)+16});
  // Two marks closer than a dot are drawn one inside the other. The one on top is smaller, still well larger than a
  // trace dot; the one below is as large as it takes to show 3 px of it around the other. Each can be seen and
  // pointed at.
@@ -739,7 +761,7 @@ function drawPareto(key,width){
  paretoLabels(marks,r,steps.slice(1).map(([x,y],i)=>({x0:Math.min(x,steps[i][0])-1,x1:Math.max(x,steps[i][0])+1,y0:Math.min(y,steps[i][1])-1,y1:Math.max(y,steps[i][1])+1})),{x0:left,x1:w,y0:1,y1:bottom});
  const point=(d,kind,more)=>`<circle class="pareto-${kind}" data-planner="${d.planner}"${d.c?` data-pareto-case="${d.c.case_id}"`:''} data-x="${d.x}" data-y="${d.y}" ${at(d)} fill="${traceStyle[d.planner].color}"${more}/>`;
  const told=m=>`${name(m.planner)}${m.c?' on '+m.c.case_id:''}: ${m.c?'':'mean '}goodput ${number(m.x,1)}% of requests, ${m.c?'':'mean '}goodput per GPU ${number(m.y,1)}% of the best planner${m.c?'':`, ${m.n} ${m.n===1?'trace':'traces'}`}${m.front?', on the front':''}${plannerNotes[m.planner]?'. '+plannerNotes[m.planner]:''}`;
- plot.innerHTML=`<svg viewBox="0 0 ${w} ${h}" role="group" aria-label="${esc(report.pages[key].title)}: goodput per GPU against goodput, ${marks.length} planners on ${traces} ${traces===1?'trace':'traces'}">${grid}${traces===1?'':shown.map(d=>point(d,'dot',` r="${r/2.4}" tabindex="-1"`)).join('')}${front.length?`<path class="pareto-front" d="M${steps.map(p=>p.map(v=>v.toFixed(1)).join(' ')).join('L')}"/>`:''}${marks.map(m=>m.label.tie?`<line class="leader" data-planner="${m.planner}" ${m.label.tie.map((v,i)=>`${'xyxy'[i]}${i>>1?2:1}="${v.toFixed(1)}"`).join(' ')}/>`:'').join('')}${marks.map(m=>(m.front?`<circle class="pareto-ring" ${at(m)} r="${(Math.max(r,m.size)+4).toFixed(1)}"/>`:'')+point(m,'mark',` r="${m.size.toFixed(1)}" tabindex="0" role="img" aria-label="${esc(told(m))}"${m.n?` data-n="${m.n}"`:''}${m.front?' data-front':''}`)).join('')}${marks.map(m=>`<rect class="pareto-swatch" x="${(m.label.box.x0+2).toFixed(1)}" y="${(m.label.y-4).toFixed(1)}" width="8" height="8" rx="2" fill="${traceStyle[m.planner].color}"/><text class="pareto-label" data-planner="${m.planner}" x="${(m.label.box.x0+14).toFixed(1)}" y="${m.label.y.toFixed(1)}" dominant-baseline="central">${esc(name(m.planner))}${plannerNotes[m.planner]?'<tspan class="note-mark" dx="1" dy="-4">†</tspan>':''}</text>`).join('')}</svg><div class="trace-tip" hidden></div>`;
+ plot.innerHTML=`<svg viewBox="0 0 ${w} ${h}" role="group" aria-label="${esc(report.pages[key].title)}: goodput per GPU against goodput, ${marks.length} planners on ${traces} ${traces===1?'trace':'traces'}">${grid}${traces===1?'':shown.map(d=>point(d,'dot',` r="${r/2.4}" tabindex="-1"`)).join('')}${front.length?`<path class="pareto-front" d="M${steps.map(p=>p.map(v=>v.toFixed(1)).join(' ')).join('L')}"/>`:''}${marks.map(m=>m.label.tie?`<line class="leader" data-planner="${m.planner}" ${m.label.tie.map((v,i)=>`${'xyxy'[i]}${i>>1?2:1}="${v.toFixed(1)}"`).join(' ')}/>`:'').join('')}${marks.map(m=>(m.front?`<circle class="pareto-ring" ${at(m)} r="${(Math.max(r,m.size)+4).toFixed(1)}"/>`:'')+point(m,'mark',` r="${m.size.toFixed(1)}" tabindex="0" role="img" aria-label="${esc(told(m))}"${m.n?` data-n="${m.n}"`:''}${m.front?' data-front':''}`)).join('')}${marks.map(m=>`<rect class="pareto-swatch" x="${(m.label.box.x0+2).toFixed(1)}" y="${(m.label.y-4).toFixed(1)}" width="8" height="8" rx="2" fill="${traceStyle[m.planner].color}"/><text class="pareto-label" data-planner="${m.planner}" x="${(m.label.box.x0+14).toFixed(1)}" y="${m.label.y.toFixed(1)}" dominant-baseline="central">${esc(name(m.planner))}${plannerNotes[m.planner]?`<tspan class="note-mark" dx="1" dy="-4">${noteSign(m.planner)}</tspan>`:''}</text>`).join('')}</svg><div class="trace-tip" hidden></div>`;
  // A redraw keeps the keyboard on the mark it was on.
  if(held)plot.querySelector(`.${held.classList[0]}[data-planner="${held.dataset.planner}"]${held.dataset.paretoCase?`[data-pareto-case="${held.dataset.paretoCase}"]`:''}`)?.focus({preventScroll:true});
 }

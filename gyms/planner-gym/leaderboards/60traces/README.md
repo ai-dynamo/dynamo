@@ -186,8 +186,8 @@ Unfinished replacements contain no previous result or score. `plan.json` defines
 the expected case/controller pairs and the resource policy.
 `publish_latest.py` does not rewrite it: its configuration hashes are not those
 of the saved replays, and it has no planner configuration. A record's
-`configuration` holds the hash of the configuration it ran with, and a Dynamo
-record holds its planner configuration in `runtime.planner_config` of its
+`configuration` holds the hash of the configuration it ran with, and a
+Dynamo-planner record holds its planner configuration in `runtime.planner_config` of its
 result.
 The 60 Static records are in `static-latency.json`. During a rerun, unfinished
 Static records remain pending without previous metrics. Every tab uses only
@@ -196,10 +196,21 @@ Campaign preparation uses the current Static runtime and peak-memory measurement
 in `static-latency.json` for execution resource estimates.
 There are 360 main outcomes. Paid JEV is excluded.
 
-`Cognitive Agent` is the leaderboard name of the scaling agent built around the
-open KnowLine-31B decision model. Planner keys, saved run labels, result sources
-and identity checks keep the model's name (`knowline31b`, `KnowLine-31B`,
-`KnowLine`).
+The leaderboard names three entries after Dynamo. `PLANNERS` in
+`build_leaderboards.py` holds the names and `PLANNER_NOTES` a footnote for each,
+which every page shows below its tables, with a mark (†, ‡, §) by the
+planner's name:
+
+| Leaderboard name | What it is | Planner key | Label in saved runs |
+| --- | --- | --- | --- |
+| Dynamo-planner † | The Planner built into Dynamo, with its load-based and throughput-based scaling policies; one planner configuration per trace, selected on that trace | `planner` | `Dynamo` |
+| Dynamo-MPC ‡ | The Gym's model predictive controller ([details](../../docs/mpc.md)) | `mpc` | `cloudAI-MPC` |
+| Dynamo-Agent § | The scaling agent in which the open KnowLine-31B decision model makes every scaling decision ([details](../../docs/knowline.md)) | `knowline31b` | `KnowLine-31B` |
+
+Planner keys, saved run labels, result sources and identity checks keep the
+names the runs were recorded with; for Dynamo-Agent these are the model's
+(`knowline31b`, `KnowLine-31B`, `KnowLine`). Renaming an entry changes
+`PLANNERS` only and leaves every saved result and score as it is.
 
 The builder validates trace fingerprints, complete request counts, SLOs,
 measurement windows, worker limits, normalization and KnowLine model identity.
@@ -257,10 +268,10 @@ diagnoses, and writes the pages. Like a build, it removes from its output the
 pages it does not write. Its defaults
 identify the source snapshot of the first `efficiency-plus3-20261106` campaign;
 the saved results are later replays of it, published with `publish_latest.py`.
-Dynamo's 60 results are runs with a planner configuration per case
-([Dynamo's row](../../docs/reproducibility.md#dynamos-row)), published the same
-way. Publishing the first campaign's collection again replaces all 360 results
-with that campaign's, Dynamo's included.
+Dynamo-planner's 60 results are runs with a planner configuration per case
+([Dynamo-planner's row](../../docs/reproducibility.md#dynamo-planners-row)),
+published the same way. Publishing the first campaign's collection again
+replaces all 360 results with that campaign's, Dynamo-planner's included.
 The bundled evidence is optional for HTML regeneration: `inputs/` is
 self-contained.
 

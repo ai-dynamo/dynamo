@@ -5,6 +5,12 @@ SPDX-License-Identifier: Apache-2.0
 
 # Per-case planner configuration for Dynamo
 
+> [!NOTE]
+> This record keeps the planner names of the day it was generated. On the
+> leaderboard, `Dynamo` is now **Dynamo-planner**, `cloudAI-MPC` is
+> **Dynamo-MPC** and `Cognitive Agent` is **Dynamo-Agent**. The results are the
+> same.
+
 For each of the 60 leaderboard cases, this directory records the
 `planner_config` overrides of the pick of the case: the best, by goodput per
 GPU, of the 5 to 15 shortlisted configurations that were run again on that case.
@@ -12,7 +18,7 @@ It also records how that run ranks against the saved results of the other five
 planners. The Dynamo row of the [leaderboard](../README.md) is these picks, run
 again with this branch's planner code from
 [dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json)
-([how](../../../docs/reproducibility.md#dynamos-row)). In 60 of the 60 cases
+([how](../../../docs/reproducibility.md#dynamo-planners-row)). In 60 of the 60 cases
 that run has exactly the goodput per GPU recorded here. The numbers below are
 those of the runs that selected the picks.
 
@@ -26,7 +32,7 @@ row was replaced
 (`git show 92d38b4ada:gyms/planner-gym/leaderboards/60traces/aggregated-runs.csv`,
 and the same for `disaggregated-runs.csv`). The rows of the other five planners
 are the same in today's [aggregated-runs.csv](../aggregated-runs.csv) and
-[disaggregated-runs.csv](../disaggregated-runs.csv). The script and the run
+[disaggregated-runs.csv](../disaggregated-runs.csv), under their new names. The script and the run
 results are not part of this branch. Generated on 2026-12-02 (UTC).
 
 ## Summary
@@ -338,7 +344,7 @@ configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
   [dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json)
   holds the picks without the removed key (†); `scripts/prepare_comparison.py`
   merges a case's mapping into its Dynamo job, and
-  [reproducibility](../../../docs/reproducibility.md#dynamos-row) has the
+  [reproducibility](../../../docs/reproducibility.md#dynamo-planners-row) has the
   commands. The numbers repeat only with the hash key fixed (seed 0); without
   the fixed key Dynamo's results vary from run to run. The port sits on the
   planner of commit `92d38b4ada`, which is the planner of Dynamo main at

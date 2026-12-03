@@ -6,7 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 # Running all 60 traces
 
 [comparison.yaml](../configs/60traces/comparison.yaml) is the common execution
-policy. MPC, Dynamo, KEDA, Reactive, Static and Cognitive Agent each cover all 60 cases.
+policy. Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive each
+cover all 60 cases.
 Paid JEV is excluded.
 
 ## CPU replay
@@ -31,9 +32,9 @@ runtime, and runs the rolling queue. Free CPU slots are filled as jobs finish.
 Reinvoking it resumes pending work and preserves completed results. Genuine
 failures stay explicit. A campaign lock prevents overlapping launchers.
 
-### Dynamo's planner_config for each case
+### Dynamo-planner's planner_config for each case
 
-The policy key `dynamo_planner_config` names a JSON file with Dynamo's
+The policy key `dynamo_planner_config` names a JSON file with Dynamo-planner's
 `planner_config` for each case:
 [dynamo-planner-config.json](../configs/60traces/dynamo-planner-config.json).
 The name is a path relative to the policy file. It cannot be absolute and
@@ -54,10 +55,10 @@ copy is rewritten on each call until the plan exists; edit the original.
 - `schema_version` is 1. `cases` maps a case id to a mapping of `PlannerConfig`
   fields. Other top-level keys, such as `description`, are not read.
 - Preparation merges a case's mapping into `backend.planner_config` of its
-  Dynamo job. The jobs of the other planners do not change.
-- `{}` keeps the gym's defaults for Dynamo for that case. These are the values
-  of `_sim_planner_config` in `src/autoscaling_arena/match_runner.py`, not the
-  defaults of `PlannerConfig`.
+  Dynamo-planner job. The jobs of the other planners do not change.
+- `{}` keeps the gym's defaults for Dynamo-planner for that case. These are the
+  values of `_sim_planner_config` in `src/autoscaling_arena/match_runner.py`,
+  not the defaults of `PlannerConfig`.
 - The file names every case of the catalog. A case id outside the catalog is
   rejected.
 - Reserved keys are rejected. The resource policy sets `min_endpoint`;
@@ -77,13 +78,13 @@ field of the installed Dynamo's `PlannerConfig`, and on a value that
 `PlannerConfig` rejects. Use field names; an alias such as `ttft` for `ttft_ms`
 is not accepted.
 
-To make Dynamo's scaling decisions repeat, set the
-[fixed hash key](reproducibility.md#dynamos-random-hash-key) on the
+To make Dynamo-planner's scaling decisions repeat, set the
+[fixed hash key](reproducibility.md#dynamo-planners-random-hash-key) on the
 `run_campaign.py` command.
 
-The saved Dynamo results were made with this file
-([Dynamo's row](reproducibility.md#dynamos-row)). Remove the key to run Dynamo
-with the gym's defaults in every case.
+The saved Dynamo-planner results were made with this file
+([Dynamo-planner's row](reproducibility.md#dynamo-planners-row)). Remove the key
+to run Dynamo-planner with the gym's defaults in every case.
 
 ## KnowLine on a GPU cluster
 
@@ -110,9 +111,9 @@ python scripts/run_campaign.py knowline --workspace runs/benchmark \
 
 This prepares all 60 cases, divides them into two queues with four model/replay
 lanes per node, and submits the two-node array. The two largest traces go to
-separate nodes. A submission receipt prevents duplicate submission.
-Native runtime verification and any rebuild happen inside the compute allocation.
-The two nodes share a setup lock and reuse the same validated build.
+separate nodes. A submission receipt prevents duplicate submission. Native
+runtime verification and any rebuild happen inside the compute allocation. The
+two nodes share a setup lock and reuse the same validated build.
 
 Each node needs 64 CPU cores, approximately 2 TiB RAM and eight 80 GiB GPUs.
 This schedules at most two nodes (16 GPUs), with up to eight concurrent traces.
@@ -122,14 +123,15 @@ the next case from their node's queue while reusing the loaded model server.
 Specify the account and partition using your cluster's `sbatch` options.
 `PLANNER_TRACE_DIR` can override the expanded input directory.
 
-Each node queue has one owner and four disjoint CPU/GPU lanes. Four-hour allocations
-reserve a 3h40m work window. A dependent successor continues unfinished cases,
-up to 16 allocations per shard, and is cancelled when the shard finishes.
-Saved decisions retain their original inference latency. Continuation replays
-from the trace start and rejects any changed observation, answer or action;
-replayed decisions do not count as new inference. Two allocations without
-progress mark a case as needing a longer allocation. Memory-limited cases
-continue alone with a 1400 GiB guard. Other failures stay explicit.
+Each node queue has one owner and four disjoint CPU/GPU lanes. Four-hour
+allocations reserve a 3h40m work window. A dependent successor continues
+unfinished cases, up to 16 allocations per shard, and is cancelled when the
+shard finishes. Saved decisions retain their original inference latency.
+Continuation replays from the trace start and rejects any changed observation,
+answer or action; replayed decisions do not count as new inference. Two
+allocations without progress mark a case as needing a longer allocation.
+Memory-limited cases continue alone with a 1400 GiB guard. Other failures stay
+explicit.
 
 ```bash
 python scripts/run_campaign.py status --workspace runs/benchmark

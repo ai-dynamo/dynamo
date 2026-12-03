@@ -4305,7 +4305,7 @@
   "resource_policy": {
     "gpu_budget_extra_workers": 3
   },
-  "generated_at": "2026-12-02T23:59:40.927109+00:00",
+  "generated_at": "2026-12-03T00:46:13.359883+00:00",
   "counts": {
     "completed": 360
   },
@@ -4321,12 +4321,12 @@
   "knowline_completed": 60,
   "case_count": 60,
   "planners": {
-    "mpc": "cloudAI-MPC",
-    "planner": "Dynamo",
+    "mpc": "Dynamo-MPC",
+    "planner": "Dynamo-planner",
     "keda": "KEDA",
     "reactive": "Reactive",
     "static": "Static",
-    "knowline31b": "Cognitive Agent"
+    "knowline31b": "Dynamo-Agent"
   },
   "core": [
     "mpc",
@@ -4337,7 +4337,9 @@
     "knowline31b"
   ],
   "planner_notes": {
-    "planner": "Dynamo runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample). Every other planner runs one configuration for all traces."
+    "planner": "Dynamo-planner is the Planner built into Dynamo, with its load-based and throughput-based scaling policies. It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample). Every other planner runs one configuration for all traces.",
+    "mpc": "Dynamo-MPC is a model predictive controller. At every step it forecasts the arrival rate, predicts TTFT and ITL of the candidate fleets with a performance model of the engines over a horizon that covers the cold-start delay, and takes the fleet with the most requests within the latency objectives per GPU-second.",
+    "knowline31b": "Dynamo-Agent uses the open decision model KnowLine-31B (PelaAI/KnowLine-31B-Gen1) to make every scaling decision directly: from the measured serving outcomes, the model chooses the next fleet among the feasible options."
   },
   "pages": {
     "agg": {
@@ -4362,7 +4364,7 @@
               "job_id": "A-HT-S01-mpc",
               "case_id": "A-HT-S01",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.09750883342379978,
@@ -4540,7 +4542,7 @@
               "job_id": "A-HT-S01-planner",
               "case_id": "A-HT-S01",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.08982244683673149,
@@ -5048,7 +5050,7 @@
               "job_id": "A-HT-S01-knowline31b",
               "case_id": "A-HT-S01",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.08610702902508419,
@@ -5260,7 +5262,7 @@
               "job_id": "A-HT-S02-mpc",
               "case_id": "A-HT-S02",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.16931311845379315,
@@ -5438,7 +5440,7 @@
               "job_id": "A-HT-S02-planner",
               "case_id": "A-HT-S02",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.18684836816232975,
@@ -5948,7 +5950,7 @@
               "job_id": "A-HT-S02-knowline31b",
               "case_id": "A-HT-S02",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.1817270543833303,
@@ -6160,7 +6162,7 @@
               "job_id": "A-HT-S03-mpc",
               "case_id": "A-HT-S03",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.17204999137796512,
@@ -6343,7 +6345,7 @@
               "job_id": "A-HT-S03-planner",
               "case_id": "A-HT-S03",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.26482917432627995,
@@ -6868,7 +6870,7 @@
               "job_id": "A-HT-S03-knowline31b",
               "case_id": "A-HT-S03",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.27358248391021683,
@@ -7082,7 +7084,7 @@
               "job_id": "A-HT-S04-mpc",
               "case_id": "A-HT-S04",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 1.0091583394739807,
@@ -7265,7 +7267,7 @@
               "job_id": "A-HT-S04-planner",
               "case_id": "A-HT-S04",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.9681166816294964,
@@ -7790,7 +7792,7 @@
               "job_id": "A-HT-S04-knowline31b",
               "case_id": "A-HT-S04",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.9471549568067846,
@@ -8007,7 +8009,7 @@
               "job_id": "A-HT-S05-mpc",
               "case_id": "A-HT-S05",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.1548622412649108,
@@ -8190,7 +8192,7 @@
               "job_id": "A-HT-S05-planner",
               "case_id": "A-HT-S05",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.21258591851679254,
@@ -8715,7 +8717,7 @@
               "job_id": "A-HT-S05-knowline31b",
               "case_id": "A-HT-S05",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.19761131506480842,
@@ -8929,7 +8931,7 @@
               "job_id": "A-HT-S06-mpc",
               "case_id": "A-HT-S06",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.057241039358493374,
@@ -9112,7 +9114,7 @@
               "job_id": "A-HT-S06-planner",
               "case_id": "A-HT-S06",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.09581352874523935,
@@ -9637,7 +9639,7 @@
               "job_id": "A-HT-S06-knowline31b",
               "case_id": "A-HT-S06",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.08365388641535851,
@@ -9851,7 +9853,7 @@
               "job_id": "A-HT-S07-mpc",
               "case_id": "A-HT-S07",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.040339886658315935,
@@ -10034,7 +10036,7 @@
               "job_id": "A-HT-S07-planner",
               "case_id": "A-HT-S07",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.0705671260922609,
@@ -10562,7 +10564,7 @@
               "job_id": "A-HT-S07-knowline31b",
               "case_id": "A-HT-S07",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.04725521862861598,
@@ -10776,7 +10778,7 @@
               "job_id": "A-HT-S08-mpc",
               "case_id": "A-HT-S08",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.10034990114501022,
@@ -10959,7 +10961,7 @@
               "job_id": "A-HT-S08-planner",
               "case_id": "A-HT-S08",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.09743959385799857,
@@ -11484,7 +11486,7 @@
               "job_id": "A-HT-S08-knowline31b",
               "case_id": "A-HT-S08",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.07504184561047027,
@@ -11698,7 +11700,7 @@
               "job_id": "A-HT-S09-mpc",
               "case_id": "A-HT-S09",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.032038540669848056,
@@ -11881,7 +11883,7 @@
               "job_id": "A-HT-S09-planner",
               "case_id": "A-HT-S09",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.05375319585897536,
@@ -12409,7 +12411,7 @@
               "job_id": "A-HT-S09-knowline31b",
               "case_id": "A-HT-S09",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.048902265431613835,
@@ -12623,7 +12625,7 @@
               "job_id": "A-HT-S10-mpc",
               "case_id": "A-HT-S10",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.03281057634609682,
@@ -12806,7 +12808,7 @@
               "job_id": "A-HT-S10-planner",
               "case_id": "A-HT-S10",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.03725215357776796,
@@ -13333,7 +13335,7 @@
               "job_id": "A-HT-S10-knowline31b",
               "case_id": "A-HT-S10",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.034005977031256004,
@@ -13550,7 +13552,7 @@
               "job_id": "A-HT-L01-mpc",
               "case_id": "A-HT-L01",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.056899792105601525,
@@ -13733,7 +13735,7 @@
               "job_id": "A-HT-L01-planner",
               "case_id": "A-HT-L01",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.08326004753039534,
@@ -14257,7 +14259,7 @@
               "job_id": "A-HT-L01-knowline31b",
               "case_id": "A-HT-L01",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.06279941278329902,
@@ -14471,7 +14473,7 @@
               "job_id": "A-HT-L02-mpc",
               "case_id": "A-HT-L02",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.17816551150556292,
@@ -14654,7 +14656,7 @@
               "job_id": "A-HT-L02-planner",
               "case_id": "A-HT-L02",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.20972426405825612,
@@ -15178,7 +15180,7 @@
               "job_id": "A-HT-L02-knowline31b",
               "case_id": "A-HT-L02",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.21884285817207105,
@@ -15395,7 +15397,7 @@
               "job_id": "A-HT-L03-mpc",
               "case_id": "A-HT-L03",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.02140788587736805,
@@ -15578,7 +15580,7 @@
               "job_id": "A-HT-L03-planner",
               "case_id": "A-HT-L03",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.06446656233030032,
@@ -16102,7 +16104,7 @@
               "job_id": "A-HT-L03-knowline31b",
               "case_id": "A-HT-L03",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.055779983882534086,
@@ -16316,7 +16318,7 @@
               "job_id": "A-HT-L04-mpc",
               "case_id": "A-HT-L04",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.029640877179205206,
@@ -16499,7 +16501,7 @@
               "job_id": "A-HT-L04-planner",
               "case_id": "A-HT-L04",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.03595872044793283,
@@ -17023,7 +17025,7 @@
               "job_id": "A-HT-L04-knowline31b",
               "case_id": "A-HT-L04",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.03538208449096828,
@@ -17237,7 +17239,7 @@
               "job_id": "A-HT-L05-mpc",
               "case_id": "A-HT-L05",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.03288529007523148,
@@ -17420,7 +17422,7 @@
               "job_id": "A-HT-L05-planner",
               "case_id": "A-HT-L05",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.036356996865235504,
@@ -17945,7 +17947,7 @@
               "job_id": "A-HT-L05-knowline31b",
               "case_id": "A-HT-L05",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.035408538332141436,
@@ -18162,7 +18164,7 @@
               "job_id": "A-LC-S01-mpc",
               "case_id": "A-LC-S01",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.05827407601611535,
@@ -18345,7 +18347,7 @@
               "job_id": "A-LC-S01-planner",
               "case_id": "A-LC-S01",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.06200038242876205,
@@ -18859,7 +18861,7 @@
               "job_id": "A-LC-S01-knowline31b",
               "case_id": "A-LC-S01",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.04657988261762818,
@@ -19076,7 +19078,7 @@
               "job_id": "A-LC-S02-mpc",
               "case_id": "A-LC-S02",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.23063060554925488,
@@ -19259,7 +19261,7 @@
               "job_id": "A-LC-S02-planner",
               "case_id": "A-LC-S02",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.23115306572668626,
@@ -19773,7 +19775,7 @@
               "job_id": "A-LC-S02-knowline31b",
               "case_id": "A-LC-S02",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.2275933555455842,
@@ -19987,7 +19989,7 @@
               "job_id": "A-LC-S03-mpc",
               "case_id": "A-LC-S03",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.23295264078669348,
@@ -20170,7 +20172,7 @@
               "job_id": "A-LC-S03-planner",
               "case_id": "A-LC-S03",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.23377193444402566,
@@ -20684,7 +20686,7 @@
               "job_id": "A-LC-S03-knowline31b",
               "case_id": "A-LC-S03",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.22683787187015128,
@@ -20901,7 +20903,7 @@
               "job_id": "A-LC-S04-mpc",
               "case_id": "A-LC-S04",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.1041518330212807,
@@ -21084,7 +21086,7 @@
               "job_id": "A-LC-S04-planner",
               "case_id": "A-LC-S04",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.1513556094260197,
@@ -21597,7 +21599,7 @@
               "job_id": "A-LC-S04-knowline31b",
               "case_id": "A-LC-S04",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.15646749592562118,
@@ -21814,7 +21816,7 @@
               "job_id": "A-LC-S05-mpc",
               "case_id": "A-LC-S05",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.10357201143102748,
@@ -21997,7 +21999,7 @@
               "job_id": "A-LC-S05-planner",
               "case_id": "A-LC-S05",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.10583908027064257,
@@ -22511,7 +22513,7 @@
               "job_id": "A-LC-S05-knowline31b",
               "case_id": "A-LC-S05",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.060914261240804284,
@@ -22725,7 +22727,7 @@
               "job_id": "A-LC-S06-mpc",
               "case_id": "A-LC-S06",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.05278501461763915,
@@ -22908,7 +22910,7 @@
               "job_id": "A-LC-S06-planner",
               "case_id": "A-LC-S06",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.058031035836718585,
@@ -23422,7 +23424,7 @@
               "job_id": "A-LC-S06-knowline31b",
               "case_id": "A-LC-S06",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.015308843857841044,
@@ -23636,7 +23638,7 @@
               "job_id": "A-LC-S07-mpc",
               "case_id": "A-LC-S07",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.0064518557150000265,
@@ -23819,7 +23821,7 @@
               "job_id": "A-LC-S07-planner",
               "case_id": "A-LC-S07",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.01300192473411614,
@@ -24332,7 +24334,7 @@
               "job_id": "A-LC-S07-knowline31b",
               "case_id": "A-LC-S07",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.005992650605606145,
@@ -24546,7 +24548,7 @@
               "job_id": "A-LC-S08-mpc",
               "case_id": "A-LC-S08",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.08007331210439385,
@@ -24729,7 +24731,7 @@
               "job_id": "A-LC-S08-planner",
               "case_id": "A-LC-S08",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.09322875126625707,
@@ -25245,7 +25247,7 @@
               "job_id": "A-LC-S08-knowline31b",
               "case_id": "A-LC-S08",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.07554004660627818,
@@ -25459,7 +25461,7 @@
               "job_id": "A-LC-S09-mpc",
               "case_id": "A-LC-S09",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.039940482027049265,
@@ -25642,7 +25644,7 @@
               "job_id": "A-LC-S09-planner",
               "case_id": "A-LC-S09",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.04705613431047054,
@@ -26159,7 +26161,7 @@
               "job_id": "A-LC-S09-knowline31b",
               "case_id": "A-LC-S09",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.04020743311681561,
@@ -26373,7 +26375,7 @@
               "job_id": "A-LC-S10-mpc",
               "case_id": "A-LC-S10",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.07722435695953538,
@@ -26556,7 +26558,7 @@
               "job_id": "A-LC-S10-planner",
               "case_id": "A-LC-S10",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.14653869994457897,
@@ -27072,7 +27074,7 @@
               "job_id": "A-LC-S10-knowline31b",
               "case_id": "A-LC-S10",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.0844616685339046,
@@ -27286,7 +27288,7 @@
               "job_id": "A-LC-L01-mpc",
               "case_id": "A-LC-L01",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.06143005267934621,
@@ -27469,7 +27471,7 @@
               "job_id": "A-LC-L01-planner",
               "case_id": "A-LC-L01",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.06237923506199186,
@@ -27982,7 +27984,7 @@
               "job_id": "A-LC-L01-knowline31b",
               "case_id": "A-LC-L01",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.04228253646451596,
@@ -28199,7 +28201,7 @@
               "job_id": "A-LC-L02-mpc",
               "case_id": "A-LC-L02",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.33745951197753427,
@@ -28382,7 +28384,7 @@
               "job_id": "A-LC-L02-planner",
               "case_id": "A-LC-L02",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.3293159469497314,
@@ -28898,7 +28900,7 @@
               "job_id": "A-LC-L02-knowline31b",
               "case_id": "A-LC-L02",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.33006677166910786,
@@ -29115,7 +29117,7 @@
               "job_id": "A-LC-L03-mpc",
               "case_id": "A-LC-L03",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.011682187625364113,
@@ -29298,7 +29300,7 @@
               "job_id": "A-LC-L03-planner",
               "case_id": "A-LC-L03",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.012646685478562241,
@@ -29811,7 +29813,7 @@
               "job_id": "A-LC-L03-knowline31b",
               "case_id": "A-LC-L03",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.003542736393242223,
@@ -30025,7 +30027,7 @@
               "job_id": "A-LC-L04-mpc",
               "case_id": "A-LC-L04",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.053761559473366645,
@@ -30208,7 +30210,7 @@
               "job_id": "A-LC-L04-planner",
               "case_id": "A-LC-L04",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.055966111806473484,
@@ -30722,7 +30724,7 @@
               "job_id": "A-LC-L04-knowline31b",
               "case_id": "A-LC-L04",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.0547170114004874,
@@ -30936,7 +30938,7 @@
               "job_id": "A-LC-L05-mpc",
               "case_id": "A-LC-L05",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.0729446801715979,
@@ -31119,7 +31121,7 @@
               "job_id": "A-LC-L05-planner",
               "case_id": "A-LC-L05",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.07630304897717408,
@@ -31633,7 +31635,7 @@
               "job_id": "A-LC-L05-knowline31b",
               "case_id": "A-LC-L05",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.07215438628295708,
@@ -31909,7 +31911,7 @@
             "rows": [
               {
                 "planner": "planner",
-                "name": "Dynamo",
+                "name": "Dynamo-planner",
                 "completed": 30,
                 "expected": 30,
                 "compared": 30,
@@ -31921,7 +31923,7 @@
               },
               {
                 "planner": "knowline31b",
-                "name": "Cognitive Agent",
+                "name": "Dynamo-Agent",
                 "completed": 30,
                 "expected": 30,
                 "compared": 30,
@@ -31933,7 +31935,7 @@
               },
               {
                 "planner": "mpc",
-                "name": "cloudAI-MPC",
+                "name": "Dynamo-MPC",
                 "completed": 30,
                 "expected": 30,
                 "compared": 30,
@@ -32028,7 +32030,7 @@
             "rows": [
               {
                 "planner": "planner",
-                "name": "Dynamo",
+                "name": "Dynamo-planner",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -32040,7 +32042,7 @@
               },
               {
                 "planner": "knowline31b",
-                "name": "Cognitive Agent",
+                "name": "Dynamo-Agent",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -32064,7 +32066,7 @@
               },
               {
                 "planner": "mpc",
-                "name": "cloudAI-MPC",
+                "name": "Dynamo-MPC",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -32147,7 +32149,7 @@
             "rows": [
               {
                 "planner": "planner",
-                "name": "Dynamo",
+                "name": "Dynamo-planner",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -32159,7 +32161,7 @@
               },
               {
                 "planner": "mpc",
-                "name": "cloudAI-MPC",
+                "name": "Dynamo-MPC",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -32171,7 +32173,7 @@
               },
               {
                 "planner": "knowline31b",
-                "name": "Cognitive Agent",
+                "name": "Dynamo-Agent",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -32245,7 +32247,7 @@
               "job_id": "D-HT-S01-mpc",
               "case_id": "D-HT-S01",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.5793101017424315,
@@ -32429,7 +32431,7 @@
               "job_id": "D-HT-S01-planner",
               "case_id": "D-HT-S01",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.5785920132249055,
@@ -32975,7 +32977,7 @@
               "job_id": "D-HT-S01-knowline31b",
               "case_id": "D-HT-S01",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.5282781380645879,
@@ -33194,7 +33196,7 @@
               "job_id": "D-HT-S02-mpc",
               "case_id": "D-HT-S02",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.7376410959810831,
@@ -33378,7 +33380,7 @@
               "job_id": "D-HT-S02-planner",
               "case_id": "D-HT-S02",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.7257267456290483,
@@ -33921,7 +33923,7 @@
               "job_id": "D-HT-S02-knowline31b",
               "case_id": "D-HT-S02",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.7251150341152824,
@@ -34137,7 +34139,7 @@
               "job_id": "D-HT-S03-mpc",
               "case_id": "D-HT-S03",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 2.0496186553230085,
@@ -34321,7 +34323,7 @@
               "job_id": "D-HT-S03-planner",
               "case_id": "D-HT-S03",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 2.0771738870044048,
@@ -34864,7 +34866,7 @@
               "job_id": "D-HT-S03-knowline31b",
               "case_id": "D-HT-S03",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 1.986407373814752,
@@ -35083,7 +35085,7 @@
               "job_id": "D-HT-S04-mpc",
               "case_id": "D-HT-S04",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 1.9757071073485206,
@@ -35267,7 +35269,7 @@
               "job_id": "D-HT-S04-planner",
               "case_id": "D-HT-S04",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 1.9830336798758248,
@@ -35813,7 +35815,7 @@
               "job_id": "D-HT-S04-knowline31b",
               "case_id": "D-HT-S04",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 1.925344251483517,
@@ -36032,7 +36034,7 @@
               "job_id": "D-HT-S05-mpc",
               "case_id": "D-HT-S05",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 1.300260240915311,
@@ -36211,7 +36213,7 @@
               "job_id": "D-HT-S05-planner",
               "case_id": "D-HT-S05",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 1.2829114516305729,
@@ -36742,7 +36744,7 @@
               "job_id": "D-HT-S05-knowline31b",
               "case_id": "D-HT-S05",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 1.160616060335597,
@@ -36953,7 +36955,7 @@
               "job_id": "D-HT-S06-mpc",
               "case_id": "D-HT-S06",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.54139221405689,
@@ -37137,7 +37139,7 @@
               "job_id": "D-HT-S06-planner",
               "case_id": "D-HT-S06",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.5673400609338861,
@@ -37676,7 +37678,7 @@
               "job_id": "D-HT-S06-knowline31b",
               "case_id": "D-HT-S06",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.5159370364175959,
@@ -37895,7 +37897,7 @@
               "job_id": "D-HT-S07-mpc",
               "case_id": "D-HT-S07",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.14028411174592856,
@@ -38074,7 +38076,7 @@
               "job_id": "D-HT-S07-planner",
               "case_id": "D-HT-S07",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.20884591117848753,
@@ -38600,7 +38602,7 @@
               "job_id": "D-HT-S07-knowline31b",
               "case_id": "D-HT-S07",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.1337440452452881,
@@ -38811,7 +38813,7 @@
               "job_id": "D-HT-S08-mpc",
               "case_id": "D-HT-S08",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.38178415980918917,
@@ -38990,7 +38992,7 @@
               "job_id": "D-HT-S08-planner",
               "case_id": "D-HT-S08",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.3957003597366078,
@@ -39514,7 +39516,7 @@
               "job_id": "D-HT-S08-knowline31b",
               "case_id": "D-HT-S08",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.3183207123652096,
@@ -39725,7 +39727,7 @@
               "job_id": "D-HT-S09-mpc",
               "case_id": "D-HT-S09",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.18654447738704222,
@@ -39904,7 +39906,7 @@
               "job_id": "D-HT-S09-planner",
               "case_id": "D-HT-S09",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.19602733074484585,
@@ -40427,7 +40429,7 @@
               "job_id": "D-HT-S09-knowline31b",
               "case_id": "D-HT-S09",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.17190603960323833,
@@ -40638,7 +40640,7 @@
               "job_id": "D-HT-S10-mpc",
               "case_id": "D-HT-S10",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.17291588612961162,
@@ -40822,7 +40824,7 @@
               "job_id": "D-HT-S10-planner",
               "case_id": "D-HT-S10",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.18382312187076122,
@@ -41360,7 +41362,7 @@
               "job_id": "D-HT-S10-knowline31b",
               "case_id": "D-HT-S10",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.14307815294383852,
@@ -41579,7 +41581,7 @@
               "job_id": "D-HT-L01-mpc",
               "case_id": "D-HT-L01",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.7362292151155019,
@@ -41763,7 +41765,7 @@
               "job_id": "D-HT-L01-planner",
               "case_id": "D-HT-L01",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.7248982331503742,
@@ -42306,7 +42308,7 @@
               "job_id": "D-HT-L01-knowline31b",
               "case_id": "D-HT-L01",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.4456661648859682,
@@ -42522,7 +42524,7 @@
               "job_id": "D-HT-L02-mpc",
               "case_id": "D-HT-L02",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 2.2003396391471637,
@@ -42706,7 +42708,7 @@
               "job_id": "D-HT-L02-planner",
               "case_id": "D-HT-L02",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 2.1853450337371063,
@@ -43249,7 +43251,7 @@
               "job_id": "D-HT-L02-knowline31b",
               "case_id": "D-HT-L02",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 2.087226743939527,
@@ -43465,7 +43467,7 @@
               "job_id": "D-HT-L03-mpc",
               "case_id": "D-HT-L03",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.10956787788897261,
@@ -43649,7 +43651,7 @@
               "job_id": "D-HT-L03-planner",
               "case_id": "D-HT-L03",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.2262129834593936,
@@ -44190,7 +44192,7 @@
               "job_id": "D-HT-L03-knowline31b",
               "case_id": "D-HT-L03",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.19029913276268284,
@@ -44406,7 +44408,7 @@
               "job_id": "D-HT-L04-mpc",
               "case_id": "D-HT-L04",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.23450804483253163,
@@ -44590,7 +44592,7 @@
               "job_id": "D-HT-L04-planner",
               "case_id": "D-HT-L04",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.25392431125197573,
@@ -45128,7 +45130,7 @@
               "job_id": "D-HT-L04-knowline31b",
               "case_id": "D-HT-L04",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.23364048866593976,
@@ -45344,7 +45346,7 @@
               "job_id": "D-HT-L05-mpc",
               "case_id": "D-HT-L05",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.2000893558413894,
@@ -45528,7 +45530,7 @@
               "job_id": "D-HT-L05-planner",
               "case_id": "D-HT-L05",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.194425223264437,
@@ -46067,7 +46069,7 @@
               "job_id": "D-HT-L05-knowline31b",
               "case_id": "D-HT-L05",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.1566555675155489,
@@ -46283,7 +46285,7 @@
               "job_id": "D-LC-S01-mpc",
               "case_id": "D-LC-S01",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.05000053391285692,
@@ -46467,7 +46469,7 @@
               "job_id": "D-LC-S01-planner",
               "case_id": "D-LC-S01",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.05560604804219479,
@@ -46987,7 +46989,7 @@
               "job_id": "D-LC-S01-knowline31b",
               "case_id": "D-LC-S01",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.04913463191640241,
@@ -47206,7 +47208,7 @@
               "job_id": "D-LC-S02-mpc",
               "case_id": "D-LC-S02",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.244198029786903,
@@ -47390,7 +47392,7 @@
               "job_id": "D-LC-S02-planner",
               "case_id": "D-LC-S02",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.24421665184540875,
@@ -47915,7 +47917,7 @@
               "job_id": "D-LC-S02-knowline31b",
               "case_id": "D-LC-S02",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.24115099177154714,
@@ -48134,7 +48136,7 @@
               "job_id": "D-LC-S03-mpc",
               "case_id": "D-LC-S03",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.37847468460065026,
@@ -48318,7 +48320,7 @@
               "job_id": "D-LC-S03-planner",
               "case_id": "D-LC-S03",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.38232370056335846,
@@ -48841,7 +48843,7 @@
               "job_id": "D-LC-S03-knowline31b",
               "case_id": "D-LC-S03",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.36698298608207525,
@@ -49060,7 +49062,7 @@
               "job_id": "D-LC-S04-mpc",
               "case_id": "D-LC-S04",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.0904179457705266,
@@ -49244,7 +49246,7 @@
               "job_id": "D-LC-S04-planner",
               "case_id": "D-LC-S04",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.12254105523240527,
@@ -49765,7 +49767,7 @@
               "job_id": "D-LC-S04-knowline31b",
               "case_id": "D-LC-S04",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.12570139467696526,
@@ -49984,7 +49986,7 @@
               "job_id": "D-LC-S05-mpc",
               "case_id": "D-LC-S05",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.08896065805002391,
@@ -50168,7 +50170,7 @@
               "job_id": "D-LC-S05-planner",
               "case_id": "D-LC-S05",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.09298129867622788,
@@ -50697,7 +50699,7 @@
               "job_id": "D-LC-S05-knowline31b",
               "case_id": "D-LC-S05",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.08898675082088779,
@@ -50913,7 +50915,7 @@
               "job_id": "D-LC-S06-mpc",
               "case_id": "D-LC-S06",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.027563813102207818,
@@ -51097,7 +51099,7 @@
               "job_id": "D-LC-S06-planner",
               "case_id": "D-LC-S06",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.049572248369229965,
@@ -51623,7 +51625,7 @@
               "job_id": "D-LC-S06-knowline31b",
               "case_id": "D-LC-S06",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.04745580316864394,
@@ -51839,7 +51841,7 @@
               "job_id": "D-LC-S07-mpc",
               "case_id": "D-LC-S07",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.0034859350906007638,
@@ -52023,7 +52025,7 @@
               "job_id": "D-LC-S07-planner",
               "case_id": "D-LC-S07",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.008723109549659295,
@@ -52544,7 +52546,7 @@
               "job_id": "D-LC-S07-knowline31b",
               "case_id": "D-LC-S07",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.007198913547509001,
@@ -52760,7 +52762,7 @@
               "job_id": "D-LC-S08-mpc",
               "case_id": "D-LC-S08",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.1166692395653623,
@@ -52944,7 +52946,7 @@
               "job_id": "D-LC-S08-planner",
               "case_id": "D-LC-S08",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.1235941497661343,
@@ -53464,7 +53466,7 @@
               "job_id": "D-LC-S08-knowline31b",
               "case_id": "D-LC-S08",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.11598793844261517,
@@ -53680,7 +53682,7 @@
               "job_id": "D-LC-S09-mpc",
               "case_id": "D-LC-S09",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.04851099288785021,
@@ -53859,7 +53861,7 @@
               "job_id": "D-LC-S09-planner",
               "case_id": "D-LC-S09",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.048852002080418504,
@@ -54364,7 +54366,7 @@
               "job_id": "D-LC-S09-knowline31b",
               "case_id": "D-LC-S09",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.04394198368888589,
@@ -54575,7 +54577,7 @@
               "job_id": "D-LC-S10-mpc",
               "case_id": "D-LC-S10",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.0543227329321436,
@@ -54759,7 +54761,7 @@
               "job_id": "D-LC-S10-planner",
               "case_id": "D-LC-S10",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.06655640647018624,
@@ -55284,7 +55286,7 @@
               "job_id": "D-LC-S10-knowline31b",
               "case_id": "D-LC-S10",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.054212287062451826,
@@ -55503,7 +55505,7 @@
               "job_id": "D-LC-L01-mpc",
               "case_id": "D-LC-L01",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.09607409926731948,
@@ -55687,7 +55689,7 @@
               "job_id": "D-LC-L01-planner",
               "case_id": "D-LC-L01",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.1109464415893502,
@@ -56212,7 +56214,7 @@
               "job_id": "D-LC-L01-knowline31b",
               "case_id": "D-LC-L01",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.05789610294806146,
@@ -56431,7 +56433,7 @@
               "job_id": "D-LC-L02-mpc",
               "case_id": "D-LC-L02",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.8799366731236019,
@@ -56615,7 +56617,7 @@
               "job_id": "D-LC-L02-planner",
               "case_id": "D-LC-L02",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.8779546723249555,
@@ -57140,7 +57142,7 @@
               "job_id": "D-LC-L02-knowline31b",
               "case_id": "D-LC-L02",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.7888793275880489,
@@ -57356,7 +57358,7 @@
               "job_id": "D-LC-L03-mpc",
               "case_id": "D-LC-L03",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.010714038796034522,
@@ -57540,7 +57542,7 @@
               "job_id": "D-LC-L03-planner",
               "case_id": "D-LC-L03",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.01183078507379282,
@@ -58068,7 +58070,7 @@
               "job_id": "D-LC-L03-knowline31b",
               "case_id": "D-LC-L03",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.007336586086136863,
@@ -58284,7 +58286,7 @@
               "job_id": "D-LC-L04-mpc",
               "case_id": "D-LC-L04",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.08850982964383071,
@@ -58468,7 +58470,7 @@
               "job_id": "D-LC-L04-planner",
               "case_id": "D-LC-L04",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.10145457064037654,
@@ -58997,7 +58999,7 @@
               "job_id": "D-LC-L04-knowline31b",
               "case_id": "D-LC-L04",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.09345986925232103,
@@ -59213,7 +59215,7 @@
               "job_id": "D-LC-L05-mpc",
               "case_id": "D-LC-L05",
               "planner": "mpc",
-              "name": "cloudAI-MPC",
+              "name": "Dynamo-MPC",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.10811036046814879,
@@ -59397,7 +59399,7 @@
               "job_id": "D-LC-L05-planner",
               "case_id": "D-LC-L05",
               "planner": "planner",
-              "name": "Dynamo",
+              "name": "Dynamo-planner",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.1085436921338509,
@@ -59918,7 +59920,7 @@
               "job_id": "D-LC-L05-knowline31b",
               "case_id": "D-LC-L05",
               "planner": "knowline31b",
-              "name": "Cognitive Agent",
+              "name": "Dynamo-Agent",
               "status": "completed",
               "metrics": {
                 "goodput_per_gpu": 0.08955720911830563,
@@ -60196,7 +60198,7 @@
             "rows": [
               {
                 "planner": "planner",
-                "name": "Dynamo",
+                "name": "Dynamo-planner",
                 "completed": 30,
                 "expected": 30,
                 "compared": 30,
@@ -60208,7 +60210,7 @@
               },
               {
                 "planner": "mpc",
-                "name": "cloudAI-MPC",
+                "name": "Dynamo-MPC",
                 "completed": 30,
                 "expected": 30,
                 "compared": 30,
@@ -60232,7 +60234,7 @@
               },
               {
                 "planner": "knowline31b",
-                "name": "Cognitive Agent",
+                "name": "Dynamo-Agent",
                 "completed": 30,
                 "expected": 30,
                 "compared": 30,
@@ -60315,7 +60317,7 @@
             "rows": [
               {
                 "planner": "planner",
-                "name": "Dynamo",
+                "name": "Dynamo-planner",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -60327,7 +60329,7 @@
               },
               {
                 "planner": "mpc",
-                "name": "cloudAI-MPC",
+                "name": "Dynamo-MPC",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -60351,7 +60353,7 @@
               },
               {
                 "planner": "knowline31b",
-                "name": "Cognitive Agent",
+                "name": "Dynamo-Agent",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -60434,7 +60436,7 @@
             "rows": [
               {
                 "planner": "planner",
-                "name": "Dynamo",
+                "name": "Dynamo-planner",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -60446,7 +60448,7 @@
               },
               {
                 "planner": "mpc",
-                "name": "cloudAI-MPC",
+                "name": "Dynamo-MPC",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -60470,7 +60472,7 @@
               },
               {
                 "planner": "knowline31b",
-                "name": "Cognitive Agent",
+                "name": "Dynamo-Agent",
                 "completed": 15,
                 "expected": 15,
                 "compared": 15,
@@ -60538,10 +60540,10 @@
     "Every shared case has equal weight. Exact ties receive average ranks and share win credit. Raw scores are available per case.",
     "Only traces completed and validated for every compared controller enter a ranking. Failure and missing metrics stay null, never zero.",
     "Every case allows up to the original Static GPU allocation plus 3 \u00d7 the largest per-worker GPU cost. All planners start with that original fleet; Static holds it fixed. The per-case setup lists the exact worker bounds. Active, starting and draining workers share the GPU ceiling.",
-    "The main comparison covers cloudAI-MPC, Dynamo, KEDA, Reactive, Static and Cognitive Agent on 60 traces. Pending results have no score and do not enter ranks.",
-    "Dynamo runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so Dynamo's ranks are in-sample. The other planners run one configuration on all 60 traces.",
-    "Cognitive Agent is a scaling agent built around the open decision model PelaAI/KnowLine-31B-Gen1, whose weights are unchanged and served locally. The agent supplies the measured observations, generates the feasible fleet options, states the efficiency objective and validates every answer before acting. Each completed cell represents one independent full-trace result.",
-    "Cognitive Agent decides worker scaling; throughput, request latency and simulated GPU hours describe the serving workload, not KnowLine inference performance. Decision-call latency is recorded separately and is excluded from simulated time and GPU-hour rankings.",
+    "The main comparison covers Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive on 60 traces. Pending results have no score and do not enter ranks.",
+    "Dynamo-planner runs each trace with its own planner configuration, recorded in configs/60traces/dynamo-planner-config.json. Each configuration was selected on the trace it is scored on, by this score, so its ranks are in-sample. The other planners run one configuration on all 60 traces.",
+    "Dynamo-Agent is a scaling agent built around the open decision model PelaAI/KnowLine-31B-Gen1, whose weights are unchanged and served locally. The agent supplies the measured observations, generates the feasible fleet options, states the efficiency objective and validates every answer before acting. Each completed cell represents one independent full-trace result.",
+    "Dynamo-Agent decides worker scaling; throughput, request latency and simulated GPU hours describe the serving workload, not KnowLine inference performance. Decision-call latency is recorded separately and is excluded from simulated time and GPU-hour rankings.",
     "Static uses the current validated fixed-allocation replay in every tab, including ranks, winner highlighting and latency.",
     "Every Static replay is checked against the trace fingerprint, full request count, SLOs, measurement window and fixed GPU allocation. The same saved result supplies all Static metrics.",
     "Autoscaling scores preserve the planned trace fingerprint, request count, arrival window, SLOs, worker limits and scorecard contract. Static holds the original 2- or 16-worker starting deployment fixed.",

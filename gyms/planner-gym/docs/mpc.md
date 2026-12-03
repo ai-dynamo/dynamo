@@ -3,11 +3,16 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# cloudAI-MPC
+# Dynamo-MPC
 
-MPC is the Gym's model predictive controller. Select `type: mpc` and use `cloudAI-MPC`
-as its display name. The implementation is `adapters/mpc.py`, exported as
-`MPCAutoscaler`; controller tests live in `tests/test_mpc.py`.
+Dynamo-MPC is the Gym's model predictive controller. At every step it forecasts
+the arrival rate, predicts TTFT and ITL of the candidate fleets with a
+performance model of the engines over a horizon that covers the cold-start
+delay, and takes the fleet with the most requests within the latency objectives
+per GPU-second. Select `type: mpc`. The benchmark's jobs name it `cloudAI-MPC`,
+the label the saved runs keep; the leaderboard shows `Dynamo-MPC`. The
+implementation is `adapters/mpc.py`, exported as `MPCAutoscaler`; controller
+tests live in `tests/test_mpc.py`.
 
 ## Decision model
 

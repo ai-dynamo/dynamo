@@ -476,7 +476,7 @@ and future projections.
 
 ## Extend the Arena
 
-See the [KnowLine decision interface](knowline.md) and [cloudAI-MPC controller](mpc.md)
+See the [KnowLine decision interface](knowline.md) and [Dynamo-MPC controller](mpc.md)
 for the learned decision model and predictive controller used in the benchmark.
 
 ### Add an offline autoscaler

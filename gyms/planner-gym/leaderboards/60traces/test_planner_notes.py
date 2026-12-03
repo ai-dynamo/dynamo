@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Every page says that Dynamo's configuration was selected per trace, in-sample."""
+"""Every page carries the planners' footnotes: what each Dynamo entry is, and that
+Dynamo-planner's configuration was selected per trace, in-sample."""
 
 import json
 import shutil
@@ -8,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from build_leaderboards import DATASET_PAGE, PAGES, PLANNER_NOTES, TRACE_PAGE
+from build_leaderboards import DATASET_PAGE, PAGES, PLANNER_NOTES, PLANNERS, TRACE_PAGE
 
 ROOT = Path(__file__).parent
 NOTE = PLANNER_NOTES["planner"]
@@ -22,13 +23,36 @@ def test_the_dynamo_note_states_per_trace_selection_and_one_configuration_for_th
     assert "Every other planner runs one configuration" in NOTE
 
 
-def test_saved_report_and_pages_carry_the_note():
+def test_the_three_dynamo_entries_are_named_and_described():
+    assert PLANNERS == {
+        "mpc": "Dynamo-MPC",
+        "planner": "Dynamo-planner",
+        "keda": "KEDA",
+        "reactive": "Reactive",
+        "static": "Static",
+        "knowline31b": "Dynamo-Agent",
+    }
+    # The order of the notes is the order of their marks: †, ‡, §.
+    assert list(PLANNER_NOTES) == ["planner", "mpc", "knowline31b"]
+    for planner, words in {
+        "planner": "load-based and throughput-based scaling policies",
+        "mpc": "model predictive controller",
+        "knowline31b": "decision model KnowLine-31B",
+    }.items():
+        assert PLANNER_NOTES[planner].startswith(PLANNERS[planner] + " "), planner
+        assert words in PLANNER_NOTES[planner], planner
+
+
+def test_saved_report_and_pages_carry_the_notes():
     report = json.loads((ROOT / "leaderboards.json").read_text())
-    assert report["planner_notes"] == {"planner": NOTE}
+    assert report["planner_notes"] == PLANNER_NOTES
+    assert list(report["planner_notes"]) == list(PLANNER_NOTES)
+    assert report["planners"] == PLANNERS
     for filename, _ in [*PAGES, DATASET_PAGE, TRACE_PAGE]:
         page = (ROOT / filename).read_text()
         data = page.split('<script id="report-data" type="application/json">', 1)[1]
-        assert json.dumps(NOTE)[1:-1] in data.split("</script>", 1)[0], filename
+        for note in PLANNER_NOTES.values():
+            assert json.dumps(note)[1:-1] in data.split("</script>", 1)[0], filename
         # The page code that shows it: the mark, the visible line and the notes list.
         for code in (
             "noteMark(r.planner)",
@@ -99,7 +123,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const data = JSON.parse(fs.readFileSync(0, 'utf8'));
 const esc = v => String(v).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-const result = vm.runInNewContext(data.source + '\\nJSON.stringify({methods:methods(),text:noteText(),mark:noteMark("planner"),none:noteMark("static")})', {report:data.report,selected:data.selected,dataset_page:data.dataset_page,esc});
+const result = vm.runInNewContext(data.source + '\\nJSON.stringify({methods:methods(),text:noteText(),mark:noteMark("planner"),second:noteMark("keda"),none:noteMark("static")})', {report:data.report,selected:data.selected,dataset_page:data.dataset_page,esc});
 process.stdout.write(result);
 """
     completed = subprocess.run(
@@ -117,6 +141,11 @@ process.stdout.write(result);
         assert (words in result["methods"]) == policy, words
     assert "Experiment setup" not in result["methods"]
     assert f'<span class="planner-note">† {NOTE}</span>' in result["text"]
-    assert "&lt;b&gt;escaped&lt;/b&gt;" in result["text"]
+    assert (
+        '<span class="planner-note">‡ &lt;b&gt;escaped&lt;/b&gt;</span>'
+        in result["text"]
+    )
     assert 'class="note-mark"' in result["mark"] and "†" in result["mark"]
+    # Each planner with a note has its own mark.
+    assert "‡" in result["second"] and "†" not in result["second"]
     assert result["none"] == ""
