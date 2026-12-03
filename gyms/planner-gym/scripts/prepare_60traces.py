@@ -37,7 +37,7 @@ def prepare(case: dict) -> Path:
         (scaler, case["scaler_sha256"]),
     ):
         if digest(path) != expected:
-            raise ValueError(f"Checksum mismatch: {path.relative_to(ROOT)}")
+            raise ValueError(f"Checksum mismatch: {path}")
     output = ROOT / case["output"]
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.with_suffix(".lock").open("a") as lock:

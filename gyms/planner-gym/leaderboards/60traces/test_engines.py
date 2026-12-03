@@ -255,17 +255,10 @@ def test_datasets_page_is_written_checked_and_linked_only_when_built(tmp_path, r
     assert (tmp_path / "no-engines/traces.html").exists()
 
 
-def test_pages_of_an_earlier_build_are_removed_and_fail_the_check(tmp_path, report):
+def test_a_tab_whose_inputs_are_gone_is_removed_and_fails_the_check(tmp_path, report):
     view = make_trace_view(ROOT / "inputs", report)
     write_report(report, tmp_path, trace_view=view)
-    for name in ("slo-rankings.html", "knowline-vs-jev.html"):
-        (tmp_path / name).write_text("stale")
-        with pytest.raises(ValueError, match=name):
-            check_report(report, tmp_path, trace_view=view)
-        write_report(report, tmp_path, trace_view=view)
-        assert not (tmp_path / name).exists()
     check_report(report, tmp_path, trace_view=view)
-    # A tab whose inputs are gone goes with them.
     without = {key: value for key, value in report.items() if key != "engines"}
     with pytest.raises(ValueError, match=DATASET_PAGE[0]):
         check_report(without, tmp_path, trace_view=view)
@@ -276,7 +269,7 @@ def test_pages_of_an_earlier_build_are_removed_and_fail_the_check(tmp_path, repo
     write_report(without, tmp_path)
     assert not (tmp_path / TRACE_PAGE[0]).exists()
     # The data files alone are not a set of pages.
-    (tmp_path / "slo-rankings.html").write_text("kept")
+    (tmp_path / TRACE_PAGE[0]).write_text("kept")
     write_report(without, tmp_path, data_only=True)
     check_report(without, tmp_path, data_only=True)
-    assert (tmp_path / "slo-rankings.html").exists()
+    assert (tmp_path / TRACE_PAGE[0]).exists()

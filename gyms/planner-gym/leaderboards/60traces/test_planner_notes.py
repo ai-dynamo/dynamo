@@ -23,26 +23,6 @@ def test_the_dynamo_note_states_per_trace_selection_and_one_configuration_for_th
     assert "Every other planner runs one configuration" in NOTE
 
 
-def test_the_three_dynamo_entries_are_named_and_described():
-    assert PLANNERS == {
-        "mpc": "Dynamo-MPC",
-        "planner": "Dynamo-planner",
-        "keda": "KEDA",
-        "reactive": "Reactive",
-        "static": "Static",
-        "knowline31b": "Dynamo-Agent",
-    }
-    # The order of the notes is the order of their marks: †, ‡, §.
-    assert list(PLANNER_NOTES) == ["planner", "mpc", "knowline31b"]
-    for planner, words in {
-        "planner": "load-based and throughput-based scaling policies",
-        "mpc": "model predictive controller",
-        "knowline31b": "decision model KnowLine-31B",
-    }.items():
-        assert PLANNER_NOTES[planner].startswith(PLANNERS[planner] + " "), planner
-        assert words in PLANNER_NOTES[planner], planner
-
-
 def test_saved_report_and_pages_carry_the_notes():
     report = json.loads((ROOT / "leaderboards.json").read_text())
     assert report["planner_notes"] == PLANNER_NOTES

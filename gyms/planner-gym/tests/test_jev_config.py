@@ -38,6 +38,20 @@ def test_jev_pilot_defaults_and_matrix(tmp_path):
     assert config.backend.autoscalers[0].config["min_confidence"] == 0
 
 
+def test_hosted_provider_stays_out_of_the_resolved_config(tmp_path):
+    # The hosted provider is the default; only a self-hosted entry resolves it.
+    hosted = load_example(tmp_path).to_dict()["backend"]["autoscalers"][0]
+    assert "provider" not in hosted["config"]
+    agent = load_example(
+        tmp_path,
+        {"provider": "self_hosted", "model": "open-model", "base_url": "http://[::1]"},
+        lambda config: config["backend"]["replay"].update(
+            telemetry_sample_interval_s=5
+        ),
+    ).to_dict()["backend"]["autoscalers"][0]
+    assert agent["config"]["provider"] == "self_hosted"
+
+
 def test_dynamo_agent_example_selects_the_self_hosted_model():
     root = Path(__file__).resolve().parents[1]
     config = load_match_config(root / "configs/match.dynamo-agent.example.yaml")

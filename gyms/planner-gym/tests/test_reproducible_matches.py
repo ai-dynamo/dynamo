@@ -182,16 +182,39 @@ def test_gpu_budget_is_held_in_transitions_only_with_worker_limits(
     fake = types.ModuleType("autoscaling_arena.runners.sims")
     fake.run_arena_replay = replay
     monkeypatch.setitem(sys.modules, "autoscaling_arena.runners.sims", fake)
+    plain, limited = object(), object()
     monkeypatch.setattr(
-        match_runner, "_build_sim_factory", lambda *args, **kwargs: object()
+        match_runner, "_build_sim_factory", lambda *args, **kwargs: plain
     )
-    monkeypatch.setattr(
-        match_runner, "_limit_sim_factory", lambda factory, *args: factory
-    )
+    wrapped = []
+
+    def limit(factory, *args):
+        wrapped.append(factory)
+        return limited
+
+    monkeypatch.setattr(match_runner, "_limit_sim_factory", limit)
     (result,) = match_runner.execute_match_config(config)["results"]
     assert result["status"] == "failed"
-    # Without worker limits a match keeps Dynamo's own replay adapter.
+    # Worker limits bring both halves: the engine that keeps the fleet feasible
+    # and the replay adapter that holds the budget in transitions. Without
+    # them a match keeps its own engine and Dynamo's replay adapter.
     assert calls[0]["hold_gpu_budget"] is (limits is not None)
+    assert calls[0]["autoscaler"] is (limited if limits is not None else plain)
+    assert wrapped == ([plain] if limits is not None else [])
+
+
+def test_unset_options_stay_out_of_the_resolved_config(raw_match, tmp_path):
+    # Published reports carry a digest of the resolved config: a config that
+    # uses none of the later options must resolve as it did before them.
+    backend = _parse(raw_match, tmp_path).to_dict()["backend"]
+    assert "worker_limits" not in backend
+    assert "planner_details" not in backend["replay"]
+
+    raw_match["backend"]["worker_limits"] = {"min_total": 1, "max_total": 2}
+    raw_match["backend"]["replay"]["planner_details"] = False
+    backend = _parse(raw_match, tmp_path).to_dict()["backend"]
+    assert backend["worker_limits"] == {"min_total": 1, "max_total": 2}
+    assert backend["replay"]["planner_details"] is False
 
 
 def test_planner_details_can_be_turned_off_per_match(raw_match, tmp_path):

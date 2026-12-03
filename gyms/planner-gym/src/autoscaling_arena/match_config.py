@@ -538,7 +538,35 @@ class MatchConfig:
     def to_dict(self) -> dict[str, Any]:
         """Return the resolved, JSON-serializable configuration."""
 
-        return _jsonable(asdict(self))
+        data = _jsonable(asdict(self))
+        _drop_unset_options(data)
+        return data
+
+
+def _drop_unset_options(resolved: dict[str, Any]) -> None:
+    """Leave optional settings out of the resolved config while they are unset.
+
+    The resolved config is hashed into the digests that published reports and
+    their replay commands carry. A config that uses none of these settings
+    therefore resolves, and hashes, as it did before they existed.
+    """
+
+    backend = resolved.get("backend")
+    if not isinstance(backend, dict):
+        return
+    if backend.get("worker_limits") is None:
+        backend.pop("worker_limits", None)
+    replay = backend.get("replay")
+    if isinstance(replay, dict) and replay.get("planner_details") is True:
+        del replay["planner_details"]
+    for autoscaler in backend.get("autoscalers") or []:
+        config = autoscaler.get("config")
+        if (
+            autoscaler.get("type") == "jev"
+            and isinstance(config, dict)
+            and config.get("provider") == _JEV_DEFAULTS["provider"]
+        ):
+            del config["provider"]
 
 
 def load_match_config(path: str | Path) -> MatchConfig:

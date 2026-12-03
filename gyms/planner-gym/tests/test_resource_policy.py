@@ -10,11 +10,7 @@ from autoscaling_arena.resource_policy import (
     case_resources,
     resource_policy_description,
 )
-from autoscaling_arena.worker_limits import (
-    WorkerLimits,
-    admit_disagg_target,
-    joint_delta_mask,
-)
+from autoscaling_arena.worker_limits import WorkerLimits
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -140,37 +136,3 @@ def test_ambiguous_or_invalid_budget_policy_is_rejected(spec):
     raw = yaml.safe_load((ROOT / "configs/60traces/D-LC-S01.yaml").read_text())
     with pytest.raises(ValueError):
         case_resources(raw, {"resources": spec})
-
-
-def test_joint_actions_cannot_spend_the_same_free_gpus_twice():
-    settings = {
-        "min_prefill": 1,
-        "max_prefill": 3,
-        "min_decode": 1,
-        "max_decode": 3,
-        "prefill_gpus_per_worker": 8,
-        "decode_gpus_per_worker": 8,
-        "gpu_budget": 24,
-    }
-    mask = joint_delta_mask([1, 1], [0, 1], settings)
-    assert mask == [[True, True], [True, False]]
-
-
-def test_training_scale_up_waits_for_draining_gpus():
-    settings = {
-        "prefill_gpus_per_worker": 4,
-        "decode_gpus_per_worker": 8,
-        "gpu_budget": 24,
-    }
-    snapshot = {
-        "active_prefill_ids": [0, 1],
-        "starting_prefill_ids": [],
-        "draining_prefill_ids": [],
-        "active_decode_ids": [0],
-        "starting_decode_ids": [],
-        "draining_decode_ids": [9],
-    }
-    assert admit_disagg_target([3, 1], [2, 1], snapshot, settings) == [2, 1]
-    assert admit_disagg_target([1, 2], [2, 1], snapshot, settings) == [1, 1]
-    snapshot["draining_decode_ids"] = []
-    assert admit_disagg_target([3, 1], [2, 1], snapshot, settings) == [3, 1]

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import run_campaign as campaign
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+POLICY = "configs/60traces/comparison.yaml"
 
 
 @pytest.fixture
@@ -50,11 +51,16 @@ def test_gpu_submission_does_not_check_the_runtime_on_login_node(
 
 
 def test_compute_worker_checks_runtime_before_replay(entrypoint, monkeypatch):
-    invoke, runtime, workspace = entrypoint
+    invoke, runtime, _ = entrypoint
     run = Mock(side_effect=lambda *args: runtime.assert_called_once_with())
     monkeypatch.setattr(
         campaign, "knowline_modules", lambda path: (None, SimpleNamespace(run=run))
     )
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    with pytest.raises(SystemExit):
+        invoke("worker", "--shard", "1", "--round", "2")
+    run.assert_not_called()
+    monkeypatch.setenv("SLURM_JOB_ID", "7")
     invoke("worker", "--shard", "1", "--round", "2")
     run.assert_called_once_with(1, 2)
 
@@ -64,7 +70,22 @@ def test_cpu_checks_runtime_before_dispatch(entrypoint, monkeypatch):
     run = Mock(side_effect=lambda *args: runtime.assert_called_once_with())
     monkeypatch.setattr(campaign, "run_cpu", run)
     invoke("cpu")
-    run.assert_called_once()
+    run.assert_called_once_with(workspace, campaign.GYM / POLICY, [])
+    # A plan for another host takes that host's cores and memory.
+    run.reset_mock(side_effect=True)
+    invoke("cpu", "--physical-cores", "8", "--memory-gib", "512")
+    assert run.call_args.args[2] == ["--physical-cores", 8, "--memory-gib", 512]
+
+
+def test_publish_needs_the_collected_exports(entrypoint, monkeypatch):
+    invoke, _, workspace = entrypoint
+    publish = Mock()
+    monkeypatch.setattr(campaign, "publish_results", publish)
+    with pytest.raises(SystemExit):
+        invoke("publish")
+    publish.assert_not_called()
+    invoke("publish", "--collection", str(workspace / "exports"))
+    publish.assert_called_once()
 
 
 def test_status_does_not_check_the_runtime(entrypoint):

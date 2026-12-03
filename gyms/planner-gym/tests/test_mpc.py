@@ -369,8 +369,13 @@ def test_mpc_decisions_stay_within_bounds(mode: str):
         (4413, 1685, 1.4, 1.4),  # capacity-model regression input
     ],
 )
-def test_ais_capacity_matches_observed_saturated_rates(isl, osl, rps, observed):
+def test_ais_capacity_matches_observed_saturated_rates(
+    isl, osl, rps, observed, monkeypatch
+):
     """Per-worker rates measured in saturated windows of aggregated replays."""
+    # The rates were measured with vLLM 0.24.0, which the simulator still ships
+    # data for but answers for only on request.
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     model = AISCapacityModel(
         config={
             "model": "openai/gpt-oss-120b",

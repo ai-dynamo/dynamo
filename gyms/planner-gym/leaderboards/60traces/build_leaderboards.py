@@ -57,8 +57,6 @@ PAGES = [
 ]
 TRACE_PAGE = ("traces.html", "trace")
 DATASET_PAGE = ("datasets.html", "datasets")
-# Files of earlier builds that no build writes any more.
-OBSOLETE = ("knowline-vs-jev.html", "knowline-vs-jev.csv", "slo-rankings.html")
 
 
 def finite(value):
@@ -1359,9 +1357,9 @@ def write_pages(report, output, trace_view=None):
 
 
 def stale_pages(report, output, trace_view=None):
-    """Files in `output` that a build of these inputs does not write: obsolete
-    pages, and the Traces and Datasets tabs when their inputs are missing."""
-    names = list(OBSOLETE)
+    """Pages in `output` that a build of these inputs does not write: the
+    Traces and Datasets tabs when their inputs are missing."""
+    names = []
     if not trace_view:
         names.append(TRACE_PAGE[0])
     if not trace_view or "engines" not in report:
@@ -1410,7 +1408,12 @@ def main():
     )
     args = parser.parse_args()
     report = make_report(args.inputs)
-    trace_view = make_trace_view(args.inputs, report)
+    # Without the arrival series the other pages are complete.
+    trace_view = (
+        make_trace_view(args.inputs, report)
+        if (args.inputs / "arrivals.json").exists()
+        else None
+    )
     if args.check:
         check_report(report, args.out, data_only=args.data_only, trace_view=trace_view)
     else:

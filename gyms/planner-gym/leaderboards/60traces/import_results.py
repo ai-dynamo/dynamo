@@ -321,6 +321,7 @@ def import_campaign(campaign, inputs, knowline_campaign=None):
         ),
     )
     write(inputs / "experiment-setup.json", portable({"rows": setups}))
+    return len(records), len(static), len(setups)
 
 
 def main():
@@ -331,11 +332,12 @@ def main():
     )
     parser.add_argument("--inputs", type=Path, default=ROOT / "inputs")
     args = parser.parse_args()
-    import_campaign(
+    dynamic, static, setups = import_campaign(
         args.campaign.resolve(), args.inputs.resolve(), args.knowline_campaign
     )
     print(
-        "Imported 328 dynamic results, 60 Static latency results and 60 experiment settings."
+        f"Imported {dynamic} dynamic results, {static} Static latency results "
+        f"and {setups} experiment settings."
     )
 
 

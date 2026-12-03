@@ -1,9 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-import fcntl
 import queue
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -85,14 +83,6 @@ class ParallelPlanTests(unittest.TestCase):
 
     def test_node_count_never_creates_empty_owners(self):
         self.assertEqual(len(assign_shards(self.cases()[:1], nodes=2)), 1)
-
-    def test_second_case_owner_cannot_take_lock(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "case.lock"
-            with path.open("a") as first, path.open("a") as second:
-                fcntl.flock(first, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @pytest.fixture

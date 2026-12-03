@@ -20,6 +20,8 @@ from dynamo.planner.core.types import (
     TickInput,
 )
 
+_RECONFIGURATION_METHODS = ("apply_runtime_configuration", "next_scheduled_tick")
+
 
 class LimitedEngine:
     def __init__(
@@ -36,6 +38,11 @@ class LimitedEngine:
         self._targets = targets
         self._current = start
         self._log_path = log_path
+        # A protocol check looks an attribute up without __getattr__, so the
+        # engine's optional reconfiguration methods are set on the wrapper.
+        for name in _RECONFIGURATION_METHODS:
+            if hasattr(engine, name):
+                setattr(self, name, getattr(engine, name))
 
     def __getattr__(self, name: str) -> Any:
         # Forward optional replay capabilities (bootstrap and telemetry hooks).

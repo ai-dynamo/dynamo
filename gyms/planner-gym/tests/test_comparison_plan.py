@@ -7,6 +7,7 @@ import json
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -111,6 +112,13 @@ def test_all_generated_configs_preserve_each_cases_gpu_budget(campaign, tmp_path
         # Full traces keep no per-tick planner charts; other matches keep them.
         assert resolved.backend.replay.planner_details is False
         assert resolved.backend.planner_config["report_interval_hours"] is None
+        # The whole offered window is scored, with the last fleet charged to its end.
+        (planned,) = resolved.iter_runs()
+        assert planned.measurement_window["idle_tail_policy"] == "hold_final"
+        assert resolved.execution.timeout_s == job["timeout_s"]
+        assert resolved.execution.max_memory_mb == (job["memory_gib"] - 1) * 1024
+        # Only a planner that changes the fleet is held to the worker limits.
+        assert (resolved.backend.worker_limits is None) == (job["planner"] == "static")
         if job["planner"] == "static":
             assert scaler.type == "static"
             assert resolved.backend.replay.telemetry_sample_interval_s == 5
@@ -361,6 +369,119 @@ def test_resume_runs_only_pending_selected_planners_and_keeps_failures(
         == 1
     )
     assert len(commands) == 2  # Neither failures nor completed runs are retried.
+
+
+def _resumable_plan(campaign, tmp_path, monkeypatch, states):
+    """Two jobs of one case with a saved status, on a host that fits them."""
+    jobs, policy = campaign
+    selected = [
+        dict(job, config=f"{job['id']}.yaml", session=f"sessions/{job['id']}")
+        for job in jobs
+        if job["case_id"] == "A-HT-S05"
+    ][:2]
+    (tmp_path / "status.json").write_text(
+        json.dumps(
+            {
+                "jobs": {j["id"]: state for j, state in zip(selected, states)},
+                "pending_resources": [],
+            }
+        )
+    )
+    monkeypatch.setattr(run.sys, "platform", "linux")
+    monkeypatch.setattr(run, "physical_cpu_ids", lambda: list(range(32)))
+    monkeypatch.setattr(run, "cpu_capacity", lambda cpus: len(cpus))
+    monkeypatch.setattr(run, "memory_capacity", lambda: (256, 240))
+    monkeypatch.setattr(run.shutil, "which", lambda name: "/usr/bin/taskset")
+    plan = {
+        "jobs": selected,
+        "policy": policy,
+        "batches": [[j["id"]] for j in selected],
+        "blocked_jobs": [],
+    }
+    return plan, selected
+
+
+@pytest.mark.parametrize("rolling", [False, True])
+@pytest.mark.parametrize("left", ["running", "interrupted"])
+def test_resume_returns_the_jobs_of_a_stopped_launcher_to_the_queue(
+    campaign, tmp_path, monkeypatch, rolling, left
+):
+    plan, selected = _resumable_plan(
+        campaign, tmp_path, monkeypatch, [left, "completed"]
+    )
+    unfinished = selected[0]
+    partial = tmp_path / unfinished["session"] / "partial.jsonl"
+    partial.parent.mkdir(parents=True)
+    partial.write_text("half a replay")
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / f"{unfinished['id']}.log").write_text("stopped here")
+    monkeypatch.setattr(run.psutil, "process_iter", lambda attrs: [])
+    commands = []
+
+    def launch(command, **kwargs):
+        commands.append(command)
+        # The replay starts again from an empty session.
+        assert not partial.exists()
+        return SimpleNamespace(returncode=0, poll=lambda: 0)
+
+    monkeypatch.setattr(run.subprocess, "Popen", launch)
+    assert run.execute(plan, tmp_path, resume_pending=True, rolling=rolling) == 0
+    after = json.loads((tmp_path / "status.json").read_text())["jobs"]
+    assert set(after.values()) == {"completed"}
+    assert len(commands) == 1 and str(tmp_path / unfinished["session"]) in commands[0]
+
+
+def test_resume_leaves_a_replay_that_is_still_alive(campaign, tmp_path, monkeypatch):
+    plan, selected = _resumable_plan(
+        campaign, tmp_path, monkeypatch, ["running", "pending"]
+    )
+    session = tmp_path / selected[0]["session"]
+    session.mkdir(parents=True)
+    alive = SimpleNamespace(pid=4242, info={"cmdline": ["python", str(session)]})
+    monkeypatch.setattr(run.psutil, "process_iter", lambda attrs: [alive])
+    monkeypatch.setattr(run.subprocess, "Popen", Mock())
+    with pytest.raises(ValueError, match="still has a live replay"):
+        run.execute(plan, tmp_path, resume_pending=True, rolling=True)
+    assert session.exists()
+    run.subprocess.Popen.assert_not_called()
+
+
+@pytest.mark.parametrize("rolling", [False, True])
+def test_a_stopped_launcher_stops_its_replays_and_records_them(
+    campaign, tmp_path, monkeypatch, rolling
+):
+    plan, selected = _resumable_plan(
+        campaign, tmp_path, monkeypatch, ["pending", "completed"]
+    )
+    (tmp_path / "status.json").unlink()
+    stopped = []
+    monkeypatch.setattr(run, "stop_process", stopped.append)
+    polls = iter([KeyboardInterrupt()])
+
+    def poll():
+        for stop in polls:
+            raise stop
+        return None
+
+    process = SimpleNamespace(returncode=None, poll=poll)
+    monkeypatch.setattr(run.subprocess, "Popen", lambda command, **kwargs: process)
+    monkeypatch.setattr(run.time, "sleep", lambda seconds: None)
+    with pytest.raises(KeyboardInterrupt):
+        run.execute(plan, tmp_path, rolling=rolling)
+    after = json.loads((tmp_path / "status.json").read_text())["jobs"]
+    assert after[selected[0]["id"]] == "interrupted"
+    assert "running" not in after.values()
+    # Every replay that was started is stopped: one per batch, both when rolling.
+    assert len(stopped) == (2 if rolling else 1)
+    assert all(item is process for item in stopped)
+
+
+def test_a_plan_that_was_launched_needs_the_resume_flag(
+    campaign, tmp_path, monkeypatch
+):
+    plan, _ = _resumable_plan(campaign, tmp_path, monkeypatch, ["pending", "pending"])
+    with pytest.raises(ValueError, match="--resume-pending"):
+        run.execute(plan, tmp_path, rolling=True)
 
 
 def test_oversized_cases_remain_pending_when_partial_execution_is_explicit(

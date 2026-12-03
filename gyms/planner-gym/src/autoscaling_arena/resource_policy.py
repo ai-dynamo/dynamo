@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared resource accounting for trace comparisons and result validation."""
+"""GPU ceiling and worker bounds of an Autoscaling Gym case.
+
+Reads a case's base Match Config (``configs/60traces/<case>.yaml``), in which
+every pool states its own engine sizes and the first autoscaler is the Static
+fleet the ceiling is derived from.
+"""
 
 from __future__ import annotations
 

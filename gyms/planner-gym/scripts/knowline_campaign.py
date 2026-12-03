@@ -34,7 +34,6 @@ TRACE_DIR = Path(
 ).resolve()
 MODEL = "PelaAI/KnowLine-31B-Gen1"
 REVISION = "8f052a8130e599b53e5324c34f0f5ff90696e1c6"
-GROUPS = ("A-HT", "A-LC", "D-HT", "D-LC")
 MAX_ROUNDS = 16
 TERMINAL = {"completed", "failed", "needs_longer_allocation"}
 
@@ -96,9 +95,7 @@ def prepare(case_ids=None, *, policy=None):
         raise RuntimeError("Campaign is already prepared")
     catalog = json.loads((GYM / "configs/60traces/catalog.json").read_text())["cases"]
     if not len(catalog) == len({row["case_id"] for row in catalog}) == 60:
-        raise ValueError(
-            "Campaign validation failed: len(catalog) == len({row['case_id'] for row in catalog}) == 60"
-        )
+        raise ValueError("configs/60traces/catalog.json must list 60 distinct cases")
     if case_ids is not None:
         if not case_ids or len(case_ids) != len(set(case_ids)):
             raise ValueError("Selection must contain distinct case IDs")
@@ -163,22 +160,20 @@ def prepare(case_ids=None, *, policy=None):
             load_match_config(path)
         if not config["slo_profiles"] == original["slo_profiles"]:
             raise ValueError(
-                "Campaign validation failed: config['slo_profiles'] == original['slo_profiles']"
+                f"{path}: the prepared config changed the case's SLO profiles"
             )
         if (
             not config["evaluations"]["defaults"]["seed"]
             == original["evaluations"]["defaults"]["seed"]
         ):
-            raise ValueError(
-                "Campaign validation failed: config['evaluations']['defaults']['seed'] == original['evaluations']['defaults']['seed']"
-            )
+            raise ValueError(f"{path}: the prepared config changed the case's seed")
         for key in ("start_s", "end_s"):
             if (
                 not config["evaluations"]["defaults"]["measurement_window"][key]
                 == original["evaluations"]["defaults"]["measurement_window"][key]
             ):
                 raise ValueError(
-                    "Campaign validation failed: config['evaluations']['defaults']['measurement_window'][key] == original['evaluations']['defaults']['measurement_window'][key]"
+                    f"{path}: the prepared config changed the measurement window ({key})"
                 )
         jobs.append(
             {
@@ -271,12 +266,12 @@ def start_server(lane, cpus, allocation):
     provenance = json.loads((model / "model-manifest.json").read_text())
     if not (provenance["model"] == MODEL and provenance["revision"] == REVISION):
         raise ValueError(
-            "Campaign validation failed: provenance['model'] == MODEL and provenance['revision'] == REVISION"
+            f"{model}: not the pinned model {MODEL} at revision {REVISION}"
         )
     for name, expected in provenance["serving_source_sha256"].items():
         if not digest(model / name) == expected:
             raise ValueError(
-                "Campaign validation failed: digest(model / name) == expected"
+                f"{model / name}: serving source differs from the model manifest"
             )
     port = 18080 + lane
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": f"{lane * 2},{lane * 2 + 1}"}
@@ -339,7 +334,7 @@ def run_case(job, lane, cpus, port, deadline, isolated):
     before = len(rows)
     if not digest(job["config"]) == job["config_sha256"]:
         raise ValueError(
-            "Campaign validation failed: digest(job['config']) == job['config_sha256']"
+            f"{job['config']}: config changed since the campaign was prepared"
         )
     trace = TRACE_DIR / f"{name}.jsonl"
     if not trace.exists() or trace.stat().st_size != job["bytes"]:

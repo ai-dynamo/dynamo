@@ -59,27 +59,34 @@ def export(campaign, output, knowline=False):
                 raise ValueError("Configuration changed: " + job_id)
             if budget != job["resources"]["gpu_budget"]:
                 raise ValueError("Configured GPU budget differs from plan: " + job_id)
-        # A normal CPU launcher preserves its session; compact it directly.
-        # Archived sessions instead carry a completion receipt from their audit.
+        # A session that is still on disk is audited here; an archived one
+        # carries the receipt of its audit.
         if receipt is None:
             receipt = {
                 "budget_audit": audit_budget(campaign / job["session"], budget),
             }
         audit = receipt["budget_audit"]
-        assert (
+        if not (
             audit["gpu_budget"] == budget
             and audit["peak_allocated_gpus"] <= budget
             and audit["telemetry_samples"] > 0
-        )
+        ):
+            raise ValueError("GPU budget audit failed: " + job_id)
         report, fingerprint = compact(path)
         (row,) = report["results"]
-        assert row["status"] == "ok" and row["runtime"]["gpu_budget"] == budget
-        assert (
+        if row["status"] != "ok" or row["runtime"]["gpu_budget"] != budget:
+            raise ValueError("Result is not a successful run on its budget: " + job_id)
+        if (
             row["raw_metrics"]["attempted_requests"]
-            == row["raw_metrics"]["completed_requests"]
-        )
-        if not knowline and "results_sha256" in receipt:
-            assert fingerprint == receipt["results_sha256"]
+            != row["raw_metrics"]["completed_requests"]
+        ):
+            raise ValueError("Result has requests that did not complete: " + job_id)
+        if (
+            not knowline
+            and "results_sha256" in receipt
+            and fingerprint != receipt["results_sha256"]
+        ):
+            raise ValueError("Result differs from its completion receipt: " + job_id)
         value = {
             "job_id": job_id,
             "plan_job": {

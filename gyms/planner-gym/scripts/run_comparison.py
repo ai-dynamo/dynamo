@@ -173,6 +173,36 @@ def choose_rolling_job(
     return None
 
 
+def reset_unfinished(job: dict, directory: Path) -> None:
+    """Return a job that a stopped launcher left unfinished to the queue.
+
+    A replay starts from the first request of its trace, so the partial
+    session and log are removed. A replay that is still alive is left alone.
+    """
+    session = directory / job["session"]
+    alive = [
+        process.pid
+        for process in psutil.process_iter(["cmdline"])
+        if str(session) in (process.info["cmdline"] or [])
+    ]
+    if alive:
+        raise ValueError(
+            f"{job['id']} still has a live replay (pid {alive}); stop it before "
+            "resuming"
+        )
+    shutil.rmtree(session, ignore_errors=True)
+    (directory / "logs" / f"{job['id']}.log").unlink(missing_ok=True)
+    print(f"Returned unfinished {job['id']} to the queue", flush=True)
+
+
+def mark_interrupted(status: dict, job_ids, save_status) -> None:
+    """Record the replays that a stopping launcher leaves unfinished."""
+    for job_id in job_ids:
+        if status["jobs"][job_id] == "running":
+            status["jobs"][job_id] = "interrupted"
+    save_status()
+
+
 def execute_rolling(
     jobs: dict,
     status: dict,
@@ -195,73 +225,82 @@ def execute_rolling(
     active = {}
     halt = False
     with ExitStack() as cleanup:
-        while pending or active:
-            for job_id, (job, process, allocated, resources) in list(active.items()):
-                code = process.poll()
-                if code is None:
-                    continue
-                status["jobs"][job_id] = "completed" if code == 0 else "failed"
-                save_status()
-                resources.close()
-                del active[job_id]
-                print(f"Finished {job_id}: {status['jobs'][job_id]}", flush=True)
-                if code != 0 and not keep_going:
-                    halt = True
-            if not halt:
-                while pending:
-                    job = choose_rolling_job(
-                        pending,
-                        [item[0] for item in active.values()],
-                        policy,
-                        memory_capacity()[1],
-                    )
-                    if job is None:
-                        break
-                    used = {cpu for item in active.values() for cpu in item[2]}
-                    allocated = [cpu for cpu in cpus if cpu not in used][: job["cores"]]
-                    resources = cleanup.enter_context(ExitStack())
-                    log = resources.enter_context(
-                        (directory / "logs" / f"{job['id']}.log").open("x")
-                    )
-                    command = [
-                        taskset,
-                        "--cpu-list",
-                        ",".join(map(str, allocated)),
-                        sys.executable,
-                        str(ROOT / "scripts/run_match_config.py"),
-                        str(directory / job["config"]),
-                        "--session-dir",
-                        str(directory / job["session"]),
-                        "--expect-trace-sha256",
-                        job["trace_sha256"],
-                    ]
-                    process = subprocess.Popen(
-                        command,
-                        cwd=ROOT,
-                        env=environment,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-                    resources.callback(stop_process, process)
-                    active[job["id"]] = (job, process, allocated, resources)
-                    pending = [item for item in pending if item["id"] != job["id"]]
-                    status["jobs"][job["id"]] = "running"
+        try:
+            while pending or active:
+                for job_id, (job, process, allocated, resources) in list(
+                    active.items()
+                ):
+                    code = process.poll()
+                    if code is None:
+                        continue
+                    status["jobs"][job_id] = "completed" if code == 0 else "failed"
                     save_status()
-                    print(
-                        f"Started {job['id']} on CPUs {allocated}; "
-                        f"{len(active)}/{policy['max_parallel_runs']} active",
-                        flush=True,
-                    )
-            if not active:
-                if halt:
-                    break
-                if pending:
-                    raise RuntimeError(
-                        "no pending job fits the available memory including host reserve"
-                    )
-            if active:
-                time.sleep(0.25)
+                    resources.close()
+                    del active[job_id]
+                    print(f"Finished {job_id}: {status['jobs'][job_id]}", flush=True)
+                    if code != 0 and not keep_going:
+                        halt = True
+                if not halt:
+                    while pending:
+                        job = choose_rolling_job(
+                            pending,
+                            [item[0] for item in active.values()],
+                            policy,
+                            memory_capacity()[1],
+                        )
+                        if job is None:
+                            break
+                        used = {cpu for item in active.values() for cpu in item[2]}
+                        allocated = [cpu for cpu in cpus if cpu not in used][
+                            : job["cores"]
+                        ]
+                        resources = cleanup.enter_context(ExitStack())
+                        log = resources.enter_context(
+                            (directory / "logs" / f"{job['id']}.log").open("x")
+                        )
+                        command = [
+                            taskset,
+                            "--cpu-list",
+                            ",".join(map(str, allocated)),
+                            sys.executable,
+                            str(ROOT / "scripts/run_match_config.py"),
+                            str(directory / job["config"]),
+                            "--session-dir",
+                            str(directory / job["session"]),
+                            "--expect-trace-sha256",
+                            job["trace_sha256"],
+                        ]
+                        process = subprocess.Popen(
+                            command,
+                            cwd=ROOT,
+                            env=environment,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                        resources.callback(stop_process, process)
+                        active[job["id"]] = (job, process, allocated, resources)
+                        pending = [item for item in pending if item["id"] != job["id"]]
+                        status["jobs"][job["id"]] = "running"
+                        save_status()
+                        print(
+                            f"Started {job['id']} on CPUs {allocated}; "
+                            f"{len(active)}/{policy['max_parallel_runs']} active",
+                            flush=True,
+                        )
+                if not active:
+                    if halt:
+                        break
+                    if pending:
+                        raise RuntimeError(
+                            "no pending job fits the available memory including host reserve"
+                        )
+                if active:
+                    time.sleep(0.25)
+        except BaseException:
+            # The stack stops the replays; the next launch returns them to the queue.
+            mark_interrupted(status, list(active), save_status)
+            raise
     return int("failed" in status["jobs"].values())
 
 
@@ -312,15 +351,17 @@ def execute(
             or previous["pending_resources"] != status["pending_resources"]
         ):
             raise ValueError("saved status does not match the plan")
-        if any(
-            value not in {"pending", "completed", "failed"}
-            for value in previous["jobs"].values()
-        ):
-            raise ValueError(
-                "resolve running/interrupted jobs before resuming pending work"
-            )
+        for job_id, value in previous["jobs"].items():
+            if value not in {"pending", "completed", "failed"}:
+                # A launcher that was stopped left this job running or interrupted.
+                reset_unfinished(jobs[job_id], directory)
+                previous["jobs"][job_id] = "pending"
         status = previous
     else:
+        if (directory / "status.json").exists():
+            raise ValueError(
+                "this plan was launched before; pass --resume-pending to continue it"
+            )
         with (directory / "status.json").open("x") as stream:
             stream.write(json.dumps(status, indent=2) + "\n")
 
@@ -392,8 +433,12 @@ def execute(
                 processes.append(process)
                 status["jobs"][job["id"]] = "running"
                 save_status()
-            while any(p.poll() is None for p in processes):
-                time.sleep(0.25)
+            try:
+                while any(p.poll() is None for p in processes):
+                    time.sleep(0.25)
+            except BaseException:
+                mark_interrupted(status, [job["id"] for job in batch], save_status)
+                raise
             failures = [
                 job["id"]
                 for job, process in zip(batch, processes)
@@ -414,6 +459,10 @@ def execute(
             if not keep_going:
                 return 1
     return int("failed" in status["jobs"].values())
+
+
+def _stop_launcher(signum, frame) -> None:
+    raise SystemExit(128 + signum)
 
 
 def main() -> int:
@@ -465,13 +514,26 @@ def main() -> int:
     if not args.execute:
         print("Plan inspection only. Nothing executed.")
         return 0
+    # A terminated launcher stops its replays, as an interrupted one does.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, _stop_launcher)
     with (path.parent / "launcher.lock").open("a") as lock:
         if args.wait_for_lock:
             print(
                 "Waiting for the active launcher to release the campaign lock.",
                 flush=True,
             )
-        fcntl.flock(lock, fcntl.LOCK_EX | (0 if args.wait_for_lock else fcntl.LOCK_NB))
+        try:
+            fcntl.flock(
+                lock, fcntl.LOCK_EX | (0 if args.wait_for_lock else fcntl.LOCK_NB)
+            )
+        except BlockingIOError:
+            print(
+                "Another launcher is running this plan; pass --wait-for-lock to "
+                "start when it finishes.",
+                file=sys.stderr,
+            )
+            return 1
         return execute(
             plan,
             path.parent,

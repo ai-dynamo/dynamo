@@ -26,6 +26,8 @@ from autoscaling_arena.resource_policy import (
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "configs/60traces"
 REFERENCE = ROOT / "leaderboards/60traces/inputs/static-latency.json"
+# Run labels. The saved results carry them, so they stay as they were recorded;
+# the leaderboard shows its own names (PLANNERS in build_leaderboards.py).
 NAMES = {
     "mpc": "cloudAI-MPC",
     "planner": "Dynamo",
@@ -444,7 +446,7 @@ def main() -> None:
             "Planning only: no simulator or API has been called.",
             "Linux replay uses the configured CPU affinity and memory reservations.",
             "Resource reservations are estimates. The RSS guard fails a run that exceeds its allowance.",
-            "Main ranks use cloudAI-MPC, Dynamo, KEDA, Reactive, Static and KnowLine on 60 traces.",
+            "Main ranks use Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive on 60 traces.",
             "Current validated Static replays supply scores and execution RAM estimates.",
         ],
     }

@@ -48,7 +48,12 @@ def check_runtime():
         )
 
 
-def run_cpu(workspace, policy_path):
+def run_cpu(workspace, policy_path, host=()):
+    """Prepare the CPU plan once, then run or resume it.
+
+    ``host`` holds the options of ``prepare_comparison.py`` that describe the
+    launch host, for a plan that is prepared on another machine.
+    """
     directory = workspace / "cpu"
     plan = directory / "plan.json"
     if not plan.exists():
@@ -70,7 +75,12 @@ def run_cpu(workspace, policy_path):
         selected = workspace / "cpu-policy.yaml"
         selected.write_text(yaml.safe_dump(policy, sort_keys=False))
         invoke(
-            "scripts/prepare_comparison.py", "--policy", selected, "--output", directory
+            "scripts/prepare_comparison.py",
+            "--policy",
+            selected,
+            "--output",
+            directory,
+            *host,
         )
     saved = json.loads(plan.read_text())
     if len(saved["jobs"]) != 300 or {j["planner"] for j in saved["jobs"]} != set(
@@ -93,8 +103,7 @@ def run_cpu(workspace, policy_path):
 
 
 def knowline_modules(workspace):
-    # The normal implementation includes server replacement, memory isolation,
-    # exact-decision continuation and skipping completed cases.
+    # The campaign modules read their locations from the environment on import.
     os.environ["PLANNER_GYM"] = str(GYM)
     os.environ["PLANNER_PYTHON"] = sys.executable
     os.environ["PLANNER_CAMPAIGN_WORKSPACE"] = str(workspace)
@@ -145,17 +154,10 @@ def submit_knowline(workspace, policy_path, account, partition):
 
 
 def publish_results(collection, output):
-    if (collection / "cpu/manifest.json").is_file():
-        invoke(
-            "leaderboards/60traces/publish_collection.py",
-            collection,
-            "--output",
-            output,
-        )
-        return
-    # Plain exports from this entry point can also be published after transfer.
+    """Publish the collected exports of all 360 runs in place of the saved results."""
     code = GYM / "leaderboards/60traces"
     sys.path.insert(0, str(code))
+    from build_leaderboards import stale_pages
     from publish_latest import publish, refresh
 
     cases = {
@@ -180,12 +182,17 @@ def publish_results(collection, output):
         )
         if report["counts"] != {"completed": 360}:
             raise ValueError("Publication requires all 360 validated results")
-        publish(report, stage)
+        # With the inputs, the Traces and Datasets pages are written too, and the
+        # time series of a replaced result is dropped.
+        trace_view = publish(report, stage, stage / "inputs")
         for path in stage.rglob("*"):
             if path.is_file():
                 target = output / path.relative_to(stage)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(path, target)
+        # A page left in the output by an earlier publication is not of this one.
+        for path in stale_pages(report, output, trace_view):
+            path.unlink()
 
 
 def main():
@@ -205,7 +212,17 @@ def main():
     parser.add_argument(
         "--collection",
         type=Path,
-        default=GYM / "runs/efficiency-plus3-20261106/collection",
+        help="publish: the directory that holds the cpu and knowline exports",
+    )
+    parser.add_argument(
+        "--physical-cores",
+        type=int,
+        help="cpu: physical cores of the launch host, when the plan is prepared elsewhere",
+    )
+    parser.add_argument(
+        "--memory-gib",
+        type=int,
+        help="cpu: RAM of the launch host, when the plan is prepared elsewhere",
     )
     parser.add_argument("--output", type=Path, default=GYM / "leaderboards/60traces")
     args = parser.parse_args()
@@ -215,6 +232,8 @@ def main():
         filter(None, (str(GYM / "src"), os.environ.get("PYTHONPATH")))
     )
     if args.command == "publish":
+        if args.collection is None:
+            parser.error("publish requires --collection")
         publish_results(args.collection.resolve(), args.output.resolve())
         return
     if args.command == "worker":
@@ -222,6 +241,8 @@ def main():
             parser.error("worker requires --shard")
         if sys.platform != "linux":
             parser.error("Replay execution requires Linux")
+        if "SLURM_JOB_ID" not in os.environ:
+            parser.error("worker runs inside a Slurm allocation of the GPU campaign")
         check_runtime()
         _, parallel = knowline_modules(workspace)
         parallel.run(args.shard, args.round)
@@ -252,10 +273,24 @@ def main():
         )
     workspace.mkdir(parents=True, exist_ok=True)
     with (workspace / f"{args.command}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error(
+                f"another `run_campaign.py {args.command}` is active in {workspace}"
+            )
         if args.command == "cpu":
             check_runtime()
-            run_cpu(workspace, args.policy)
+            host = [
+                item
+                for flag, value in (
+                    ("--physical-cores", args.physical_cores),
+                    ("--memory-gib", args.memory_gib),
+                )
+                if value is not None
+                for item in (flag, value)
+            ]
+            run_cpu(workspace, args.policy, host)
         else:
             submit_knowline(workspace, args.policy, args.account, args.partition)
 

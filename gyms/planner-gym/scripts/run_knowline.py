@@ -64,16 +64,16 @@ def prepare(*, lanes_per_node=4, nodes=2):
     original = json.loads(original_path.read_text())
     if not core.digest(core.__file__) == original["launcher_sha256"]:
         raise ValueError(
-            "Campaign validation failed: core.digest(core.__file__) == original['launcher_sha256']"
+            "scripts/knowline_campaign.py changed since the campaign was prepared"
         )
     for job in original["cases"]:
         if not core.digest(job["config"]) == job["config_sha256"]:
             raise ValueError(
-                "Campaign validation failed: core.digest(job['config']) == job['config_sha256']"
+                f"{job['config']}: config changed since the campaign was prepared"
             )
         trace = core.TRACE_DIR / f"{job['case_id']}.jsonl"
         if not trace.stat().st_size == job["bytes"]:
-            raise ValueError(job["case_id"])
+            raise ValueError(f"{trace}: size differs from the prepared campaign")
     shards = assign_shards(original["cases"], lanes_per_node, nodes)
     plan = {
         "created_at": core.now(),
@@ -115,19 +115,17 @@ def check_plan():
     plan = json.loads(PLAN.read_text())
     if not core.digest(__file__) == plan["wrapper_sha256"]:
         raise ValueError(
-            "Campaign validation failed: core.digest(__file__) == plan['wrapper_sha256']"
+            "scripts/run_knowline.py changed since the parallel plan was prepared"
         )
     if not core.digest(core.__file__) == plan["core_sha256"]:
         raise ValueError(
-            "Campaign validation failed: core.digest(core.__file__) == plan['core_sha256']"
+            "scripts/knowline_campaign.py changed since the parallel plan was prepared"
         )
     if not core.digest(BATCH) == plan["batch_sha256"]:
-        raise ValueError(
-            "Campaign validation failed: core.digest(BATCH) == plan['batch_sha256']"
-        )
+        raise ValueError(f"{BATCH} changed since the parallel plan was prepared")
     if not core.digest(core.ROOT / "plan.json") == plan["original_plan_sha256"]:
         raise ValueError(
-            "Campaign validation failed: core.digest(core.ROOT / 'plan.json') == plan['original_plan_sha256']"
+            "the campaign's plan.json changed since the parallel plan was prepared"
         )
     return plan
 
@@ -459,4 +457,8 @@ if __name__ == "__main__":
     elif args.command == "status":
         print(json.dumps(aggregate_status()["counts"]))
     else:
+        if args.shard is None:
+            parser.error("run requires --shard")
+        if "SLURM_JOB_ID" not in os.environ:
+            parser.error("run must be started inside a Slurm allocation")
         run(args.shard, args.round)
