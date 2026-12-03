@@ -135,8 +135,8 @@ different default; see
 
 At startup the canary is also the readiness gate. An endpoint with a canary payload starts
 `notready`, and Dynamo sends the first canary as soon as the endpoint registers instead of waiting
-for the idle timer. Until the endpoint is first ready, a failed canary is retried after one second,
-or after `DYN_CANARY_WAIT_TIME` if that is shorter. Each canary finishes before the next is sent.
+for the idle timer. A failed canary is retried after one second, and the retry interval doubles
+after each further failure, up to `DYN_CANARY_WAIT_TIME`. Each canary finishes before the next is sent.
 
 Normal traffic suppresses unnecessary canaries because response activity shows engine progress;
 it does not establish completion of every request or successful client delivery. Active checks are

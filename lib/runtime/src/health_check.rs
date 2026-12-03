@@ -14,8 +14,8 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
-/// Retry interval for a failed canary before the endpoint is first ready,
-/// capped at the canary wait time.
+/// Retry interval after the first failed canary, capped at the canary wait
+/// time. Each further failure doubles it, up to the canary wait time.
 const STARTUP_CANARY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Longest a canary waits for its response, however many forward passes the
@@ -110,15 +110,13 @@ impl HealthCheckManager {
             info!("Health check task started for: {}", endpoint_subject);
 
             // The first canary is the endpoint's readiness gate, so send it at
-            // registration and retry quickly until the endpoint is first ready.
-            // After that the canary only probes idle endpoints.
-            let startup_retry = STARTUP_CANARY_RETRY_INTERVAL.min(canary_wait);
+            // registration. A failed canary is retried with backoff up to the
+            // canary wait time; after a success the canary only probes idle endpoints.
             let mut wait = Duration::ZERO;
-            let mut ever_ready = false;
             // The canary in flight. The timer is off until it finishes, so canaries
             // never overlap, but activity is still handled meanwhile. Behind a long
             // request it keeps waiting while the engine makes progress.
-            let mut canary: Option<JoinHandle<()>> = None;
+            let mut canary: Option<JoinHandle<bool>> = None;
 
             loop {
                 // Wait for timeout, the canary in flight, or activity notification
@@ -133,7 +131,10 @@ impl HealthCheckManager {
                         if let Some(target) = target {
                             match manager.send_health_check_request(&endpoint_subject, &target.payload, progress.clone()) {
                                 Ok(check) => canary = Some(check),
-                                Err(e) => error!("Failed to send health check for {}: {}", endpoint_subject, e),
+                                Err(e) => {
+                                    error!("Failed to send health check for {}: {}", endpoint_subject, e);
+                                    wait = next_canary_wait(wait, false, canary_wait);
+                                }
                             }
                         } else {
                             // This should never happen - targets are registered at startup and never removed
@@ -147,9 +148,11 @@ impl HealthCheckManager {
 
                     result = async { canary.as_mut().unwrap().await }, if canary.is_some() => {
                         canary = None;
-                        if let Err(e) = result {
+                        let healthy = result.unwrap_or_else(|e| {
                             error!("Health check task for {} failed: {}", endpoint_subject, e);
-                        }
+                            false
+                        });
+                        wait = next_canary_wait(wait, healthy, canary_wait);
                     }
 
                     _ = notifier.notified() => {
@@ -162,21 +165,9 @@ impl HealthCheckManager {
                             &endpoint_subject,
                             crate::config::HealthStatus::Ready,
                         );
+                        wait = canary_wait;
                     }
                 }
-
-                ever_ready = ever_ready
-                    || manager
-                        .drt
-                        .system_health()
-                        .lock()
-                        .get_endpoint_health_status(&endpoint_subject)
-                        == Some(HealthStatus::Ready);
-                wait = if ever_ready {
-                    canary_wait
-                } else {
-                    startup_retry
-                };
             }
 
             info!("Health check task for {} exiting", endpoint_subject);
@@ -245,13 +236,14 @@ impl HealthCheckManager {
     }
 
     /// Send a health check request via the local endpoint registry (in-process).
-    /// Returns the task that waits for the response and records the result.
+    /// Returns the task that waits for the response, records the result, and
+    /// yields whether the endpoint was healthy.
     fn send_health_check_request(
         &self,
         endpoint_subject: &str,
         payload: &serde_json::Value,
         progress: Arc<tokio::sync::Notify>,
-    ) -> anyhow::Result<JoinHandle<()>> {
+    ) -> anyhow::Result<JoinHandle<bool>> {
         debug!(
             "Sending health check to {} via local registry",
             endpoint_subject
@@ -317,6 +309,7 @@ impl HealthCheckManager {
                                 HealthStatus::NotReady
                             },
                         );
+                        is_healthy
                     }
                     Err(e) => {
                         error!(
@@ -327,6 +320,7 @@ impl HealthCheckManager {
                             &endpoint_subject_owned,
                             HealthStatus::NotReady,
                         );
+                        false
                     }
                 }
             })
@@ -341,10 +335,22 @@ impl HealthCheckManager {
             }
 
             debug!("Health check completed for {}", endpoint_subject_owned);
+            result.unwrap_or(false)
         });
 
         Ok(canary)
     }
+}
+
+/// Wait before the next canary. A healthy canary returns to the idle wait. A
+/// failed one doubles the wait, from `STARTUP_CANARY_RETRY_INTERVAL` up to
+/// `canary_wait`, so a canary that never passes backs off to the idle rate.
+fn next_canary_wait(wait: Duration, healthy: bool, canary_wait: Duration) -> Duration {
+    if healthy {
+        return canary_wait;
+    }
+    let min = STARTUP_CANARY_RETRY_INTERVAL.min(canary_wait);
+    (wait * 2).clamp(min, canary_wait)
 }
 
 /// Wait for `check`, giving up once `timeout` passes with neither a result nor
@@ -497,6 +503,33 @@ mod tests {
         let progress = engine_progress(u32::MAX);
 
         assert_eq!(unanswered(&progress).await, MAX_WAIT);
+    }
+
+    #[test]
+    fn canary_wait_backs_off_on_failure() {
+        let secs = Duration::from_secs;
+        let idle = secs(10);
+
+        // Startup failures from the first canary (wait 0) double up to the idle wait.
+        let mut wait = Duration::ZERO;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            wait = next_canary_wait(wait, false, idle);
+            waits.push(wait);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 10, 10].map(secs));
+
+        // A healthy canary returns to the idle wait, from startup or after backoff.
+        assert_eq!(next_canary_wait(Duration::ZERO, true, idle), idle);
+        assert_eq!(next_canary_wait(secs(4), true, idle), idle);
+
+        // A failure after the endpoint was ready stays at the idle wait.
+        assert_eq!(next_canary_wait(idle, false, idle), idle);
+
+        // A canary wait below the retry interval caps every wait.
+        let short = Duration::from_millis(500);
+        assert_eq!(next_canary_wait(Duration::ZERO, false, short), short);
+        assert_eq!(next_canary_wait(short, false, short), short);
     }
 }
 
