@@ -21,6 +21,7 @@ testing = []
 # repo
 dynamo-admission = { workspace = true }
 dynamo-env-names = { workspace = true }
+dynamo-error = { workspace = true }
 dynamo-frontend-env = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-kv-hints = { workspace = true }

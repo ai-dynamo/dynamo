@@ -1518,11 +1518,7 @@ mod tests {
         let error = result.expect_err("value must be rejected").into();
         assert_eq!(error.to_string(), expected);
         assert_eq!(error.chain().count(), 1);
-        assert!(
-            error
-                .downcast_ref::<dynamo_runtime::error::DynamoError>()
-                .is_none()
-        );
+        assert!(error.downcast_ref::<dynamo_error::DynamoError>().is_none());
     }
 
     #[test]

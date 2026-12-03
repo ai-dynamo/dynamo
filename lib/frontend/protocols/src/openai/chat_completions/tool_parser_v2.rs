@@ -12,12 +12,12 @@ use std::sync::LazyLock;
 #[cfg(test)]
 use async_stream::stream;
 #[cfg(test)]
+use dynamo_error::annotated::Annotated;
+#[cfg(test)]
 use dynamo_protocols::types::{
     ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk, FinishReason,
     FunctionCallStream, FunctionType,
 };
-#[cfg(test)]
-use dynamo_runtime::protocols::annotated::Annotated;
 #[cfg(test)]
 use futures::{Stream, StreamExt};
 use uuid::Uuid;

@@ -184,7 +184,7 @@ async fn phased_chunks(
     text: &str,
     char_chunks: bool,
 ) -> Vec<crate::openai::chat_completions::NvCreateChatCompletionStreamResponse> {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     use futures::StreamExt;
     let texts = if char_chunks {
         text.chars().map(|c| c.to_string()).collect()
@@ -213,7 +213,7 @@ async fn phased_chunks(
 #[tokio::test]
 async fn commentary_stream_lifecycle_and_unary_order_are_preserved() {
     use crate::openai::chat_completions::DeltaAggregator;
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     const TURN: &str = concat!(
         "<|start|>assistant to=self<|message|>Private.<|eom|>",
         "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
@@ -466,7 +466,7 @@ fn client_search_replay_requires_matching_unique_call_ids() {
 
 #[tokio::test]
 async fn raw_unary_parser_preserves_phase_and_tool_order() {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     let turn = concat!(
         "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
         "<|start|>assistant to=user<|message|>Done.<|eot|>"
@@ -486,7 +486,7 @@ async fn raw_unary_parser_preserves_phase_and_tool_order() {
 
 #[tokio::test]
 async fn interrupted_final_answer_leaves_completed_commentary_intact() {
-    use dynamo_runtime::protocols::annotated::Annotated;
+    use dynamo_error::annotated::Annotated;
     use futures::StreamExt;
     let turn = concat!(
         "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",

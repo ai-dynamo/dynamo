@@ -3,8 +3,8 @@
 
 use crate::Annotated;
 use anyhow::Result;
+use dynamo_error::annotated::AnnotationsProvider;
 use dynamo_model_card::tensor_model::{DataType, Parameters, TensorMetadata};
-use dynamo_runtime::protocols::annotated::AnnotationsProvider;
 use futures::{Stream, StreamExt, pin_mut};
 use half::{bf16, f16};
 use serde::{Deserialize, Serialize};

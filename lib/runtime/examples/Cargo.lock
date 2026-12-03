@@ -809,6 +809,7 @@ name = "dynamo-frontend-env"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "dynamo-env-names",
  "dynamo-truthy",
  "tracing",
 ]

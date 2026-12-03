@@ -3,7 +3,7 @@
 
 use anyhow::Context;
 use derive_builder::Builder;
-use dynamo_runtime::protocols::annotated::AnnotationsProvider;
+use dynamo_error::annotated::AnnotationsProvider;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
@@ -723,11 +723,11 @@ mod conversion_error_tests {
         let error = worker::CompletionRequest::try_from(request).unwrap_err();
         let dynamo_error = error
             .chain()
-            .find_map(|source| source.downcast_ref::<dynamo_runtime::error::DynamoError>())
+            .find_map(|source| source.downcast_ref::<dynamo_error::DynamoError>())
             .expect("conversion must preserve the HTTP error type");
         assert_eq!(
             dynamo_error.error_type(),
-            dynamo_runtime::error::ErrorType::InvalidArgument
+            dynamo_error::ErrorType::InvalidArgument
         );
     }
 }

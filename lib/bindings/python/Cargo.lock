@@ -2286,6 +2286,7 @@ name = "dynamo-frontend-env"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "dynamo-env-names",
  "dynamo-truthy",
  "tracing",
 ]
@@ -2302,6 +2303,8 @@ dependencies = [
  "chrono",
  "derive_builder",
  "dynamo-admission",
+ "dynamo-env-names",
+ "dynamo-error",
  "dynamo-frontend-env",
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
