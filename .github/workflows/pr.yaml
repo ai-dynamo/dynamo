@@ -131,6 +131,8 @@ jobs:
       - helm-chart-tests
       - power-agent
       - sidecar-build
+      - sidecar-vllm-test
+      - sidecar-sglang-test
       - vllm-build
       - vllm-local-dev-build
       - sglang-local-dev-build
@@ -824,6 +826,47 @@ jobs:
   # ============================================================================
   # TEST PIPELINES
   # ============================================================================
+
+  # TODO: remove these jobs after this PR's sidecar CI validation.
+  sidecar-vllm-test:
+    name: sidecar-runtime
+    needs: [changed-files, vllm-build, sidecar-build]
+    if: needs.changed-files.outputs.sidecar == 'true'
+    uses: $/.github/workflows/shared-test.yml
+    with:
+      test_suite_name: vllm
+      framework: vllm
+      test_type: vLLM Sidecar 1-GPU E2E Test
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
+      target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
+      cuda_version: '["13.0"]'
+      platform: '["amd64"]'
+      run_sanity_check: false
+      gpu_test_markers: pre_merge and sidecar and vllm and gpu_1
+      gpu_test_timeout_minutes: 60
+      sidecar_backend: vllm
+      sidecar_binary_artifact: ${{ needs.sidecar-build.outputs.binary_artifact }}
+    secrets: inherit
+
+  sidecar-sglang-test:
+    name: sidecar-runtime
+    needs: [changed-files, sglang-build, sidecar-build]
+    if: needs.changed-files.outputs.sidecar == 'true'
+    uses: $/.github/workflows/shared-test.yml
+    with:
+      test_suite_name: sglang
+      framework: sglang
+      test_type: SGLang Sidecar 1-GPU E2E Test
+      amd_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
+      target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
+      cuda_version: '["13.0"]'
+      platform: '["amd64"]'
+      run_sanity_check: false
+      gpu_test_markers: pre_merge and sidecar and sglang and gpu_1
+      gpu_test_timeout_minutes: 60
+      sidecar_backend: sglang
+      sidecar_binary_artifact: ${{ needs.sidecar-build.outputs.binary_artifact }}
+    secrets: inherit
 
   vllm-test:
     name: vllm-runtime # This name overlaps with other vllm jobs to group them in the UI
