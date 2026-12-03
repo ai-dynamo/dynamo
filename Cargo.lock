@@ -2887,6 +2887,7 @@ dependencies = [
  "dynamo-llm",
  "dynamo-metrics",
  "dynamo-model-card",
+ "dynamo-model-selector",
  "dynamo-pool-relay",
  "dynamo-runtime",
  "futures",
@@ -3472,6 +3473,29 @@ dependencies = [
  "utoipa 5.5.0",
  "uuid",
  "validator",
+]
+
+[[package]]
+name = "dynamo-model-selector"
+version = "1.8.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.4",
+ "bytes",
+ "http 1.4.1",
+ "prost 0.13.5",
+ "prost-types 0.13.5",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.13.1",
+ "tonic-build 0.13.1",
+ "tracing",
+ "url",
 ]
 
 [[package]]
