@@ -3,8 +3,9 @@
 
 use std::collections::BTreeSet;
 
+use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
 use dynamo_backend_common::{RuntimeConfig, WorkerConfig};
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportArgs, HttpEndpoint};
+use dynamo_sidecar_common::GrpcTransportArgs;
 use dynamo_triton::TritonEngineOptions;
 
 const GRPC_ENDPOINT_ENV: &str = "DYN_SIDECAR_GRPC_ENDPOINT";
