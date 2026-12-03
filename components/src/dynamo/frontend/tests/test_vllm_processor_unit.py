@@ -4540,16 +4540,57 @@ class TestGemma4EmptyThoughtChannel:
             tokenizer, self._token_splits(_G4_LABEL_EMPTY), "final answer"
         )
 
+    @pytest.mark.parametrize("whitespace", ["\n", " \n\t"])
+    @pytest.mark.parametrize(
+        "tokens", [_G4_LABEL_EMPTY, _G4_RAW_EMPTY], ids=["hidden", "visible"]
+    )
+    def test_empty_channel_after_whitespace_is_stripped(
+        self, tokenizer, whitespace, tokens
+    ):
+        """Leading whitespace must be skipped in both the text and token checks."""
+        prefix = [
+            (tokenizer.decode([token_id]), token_id)
+            for token_id in tokenizer.encode(whitespace, add_special_tokens=False)
+        ]
+        self._assert_all_splits(
+            tokenizer, self._token_splits([*prefix, *tokens]), "final answer"
+        )
+        post = self._post(tokenizer)
+        deltas = [(text, [token_id]) for text, token_id in [*prefix, *tokens]]
+        assert self._stream(post, deltas) == "final answer"
+
+    @pytest.mark.parametrize(
+        "tokens, expected",
+        [
+            (_G4_LABEL_WITHOUT_CHANNEL, "thought\nfinal answer"),
+            (_G4_LABEL_NON_EMPTY, "thought\nprivatefinal answer"),
+        ],
+        ids=["ordinary-label", "non-empty-channel"],
+    )
+    def test_whitespace_before_other_text_is_preserved(
+        self, tokenizer, tokens, expected
+    ):
+        """Whitespace does not make a label or a non-empty channel removable."""
+        prefix = [
+            (tokenizer.decode([token_id]), token_id)
+            for token_id in tokenizer.encode("\n", add_special_tokens=False)
+        ]
+        self._assert_all_splits(
+            tokenizer, self._token_splits([*prefix, *tokens]), "\n" + expected
+        )
+
     def test_one_token_per_chunk_is_stripped(self, tokenizer):
         post = self._post(tokenizer)
         deltas = [(text, [token_id]) for text, token_id in _G4_LABEL_EMPTY]
         assert self._stream(post, deltas) == "final answer"
 
-    def test_text_lagging_ids_is_stripped(self, tokenizer):
+    @pytest.mark.parametrize("whitespace", ["", "\n"])
+    def test_text_lagging_ids_is_stripped(self, tokenizer, whitespace):
         """A request `stop` makes vLLM's detokenizer hold text back, so the
         channel ids can be complete while the text is still `thought`."""
         post = self._post(tokenizer)
         deltas = [
+            (whitespace, tokenizer.encode(whitespace, add_special_tokens=False)),
             ("", [100]),
             ("thought", [45518]),
             ("", [107]),

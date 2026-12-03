@@ -1639,6 +1639,18 @@ class StreamingPostProcessor:
         # alone cannot tell an empty channel from an answer starting "thought\n".
         channel_ids = self._empty_thought_channel_ids
         ids = self._empty_thought_ids
+        if channel_ids is not None and ids and ids[0] != channel_ids[0]:
+            try:
+                channel_start = ids.index(channel_ids[0])
+            except ValueError:
+                channel_start = len(ids)
+            # Match lstrip() without treating ordinary text or hidden special
+            # tokens before the opener as whitespace.
+            prefix = self.tokenizer.decode(
+                ids[:channel_start], skip_special_tokens=False
+            )
+            if prefix.isspace():
+                ids = ids[channel_start:]
         ids_complete = (
             channel_ids is not None and ids[: len(channel_ids)] == channel_ids
         )
