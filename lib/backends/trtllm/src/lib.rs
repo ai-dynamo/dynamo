@@ -26,10 +26,9 @@ mod headless;
 mod model;
 mod node;
 
-/// Generated OpenEngine gRPC types, exposed for the Mocker server until
-/// `openengine.v1` is published as a standalone protocol crate.
+/// The generated `openengine.v1` types, from `dynamo-openengine`.
 #[doc(hidden)]
-pub mod proto;
+pub use dynamo_openengine as proto;
 
 /// The transport types of [`TrtllmEngineOptions`].
 pub use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};

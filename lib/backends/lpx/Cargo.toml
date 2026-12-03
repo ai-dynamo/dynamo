@@ -11,20 +11,25 @@ homepage.workspace = true
 repository.workspace = true
 description = "Dynamo's LPX integration: the engine for the LPX engines' OpenEngine gRPC servers."
 
+[package.metadata.cargo-machete]
+# dynamo-preprocessor: optional and unnamed in source; only the `mm-routing`
+# feature below pulls it in.
+ignored = ["dynamo-preprocessor"]
+
 [features]
 # Off by default; the LPX sidecar turns it on so its SBOM lists the
 # multimodal crates the shared sidecar image build links into it.
-mm-routing = ["dynamo-trtllm/mm-routing"]
+mm-routing = ["dep:dynamo-preprocessor", "dynamo-preprocessor/mm-routing"]
 
 [dependencies]
 dynamo-backend-common = { workspace = true }
+# Generated `openengine.v1` types; see `src/lib.rs`.
+dynamo-openengine = { workspace = true }
+dynamo-preprocessor = { workspace = true, optional = true }
 # `logging::get_distributed_tracing_context` for W3C trace metadata and the
 # metrics label names.
 dynamo-runtime = { workspace = true }
 dynamo-sidecar-common = { workspace = true }
-# Generated `openengine.v1` types; see `src/lib.rs`. The Mocker server
-# (`lib/mocker/servers/trtllm`) reuses them the same way.
-dynamo-trtllm = { workspace = true }
 
 async-stream = { workspace = true }
 async-trait = { workspace = true }

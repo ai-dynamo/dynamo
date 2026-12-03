@@ -134,6 +134,7 @@ areas:
   - lib/mocker/servers/trtllm/
   - lib/sidecar/trtllm/
   - lib/backends/trtllm/
+  - lib/backends/openengine/
 - label: backend-sglang
   github_team: '@ai-dynamo/dynamo-backend-sglang-codeowners'
   path_globs:
@@ -1315,6 +1316,11 @@ shared:
   - sidecar
 - glob: lib/backends/lpx/
   owners:
+  - lpx
+  - sidecar
+- glob: lib/backends/openengine/
+  owners:
+  - backend-trtllm
   - lpx
   - sidecar
 - glob: lib/backends/triton/
