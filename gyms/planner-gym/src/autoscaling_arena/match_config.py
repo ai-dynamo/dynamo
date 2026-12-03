@@ -105,7 +105,7 @@ _JEV_DEFAULTS = {
     "timeout_s": 5.0,
     "min_confidence": 0.0,
     "history_ticks": 4,
-    "max_calls": 600,
+    "max_calls": 500,
     "failure_mode": "raise",
 }
 _REACTIVE_CONFIG_KEYS = frozenset(
@@ -650,7 +650,7 @@ def parse_match_config(data: Any, *, source_path: str | Path) -> MatchConfig:
                             f"backend.planner_config.{key} conflicts with SLO profile {profile.name!r}; omit the duplicate target to use each profile"
                         )
         for autoscaler in backend.autoscalers:
-            # MPC and Cognitive Agent read measured outcomes from replay
+            # Dynamo-MPC and Dynamo-Agent read measured outcomes from replay
             # telemetry at one fixed cadence; catch a mismatch before the run.
             if autoscaler.type not in _MPC_TYPES and not (
                 autoscaler.type == "jev"
@@ -666,14 +666,22 @@ def parse_match_config(data: Any, *, source_path: str | Path) -> MatchConfig:
                     f"{autoscaler.name!r} requires {FEEDBACK_TELEMETRY_INTERVAL_S:g}-second "
                     "replay telemetry"
                 )
-            if autoscaler.type not in _MPC_TYPES:
-                continue
-            # A latency prediction is checked against the telemetry interval
-            # that follows it, so decisions must fall on sample boundaries.
             ticks_per_sample = (
                 float(autoscaler.config["poll_interval_s"])
                 / FEEDBACK_TELEMETRY_INTERVAL_S
             )
+            if autoscaler.type not in _MPC_TYPES:
+                # Dynamo-Agent checks each decision against the fleet its
+                # previous decision requested, so a sample must fall between.
+                if ticks_per_sample < 1:
+                    raise MatchConfigError(
+                        f"backend.autoscalers.{autoscaler.name}.config.poll_interval_s: "
+                        f"must be at least the {FEEDBACK_TELEMETRY_INTERVAL_S:g}-second "
+                        "telemetry interval"
+                    )
+                continue
+            # A latency prediction is checked against the telemetry interval
+            # that follows it, so decisions must fall on sample boundaries.
             if ticks_per_sample < 1 or not math.isclose(
                 ticks_per_sample, round(ticks_per_sample), rel_tol=0, abs_tol=1e-9
             ):
@@ -705,6 +713,19 @@ def parse_match_config(data: Any, *, source_path: str | Path) -> MatchConfig:
             "trace preparation, short-output overrides, measurement windows and predictor warmup require the sim backend"
         )
     execution = _parse_execution(root.get("execution", {}))
+    if isinstance(backend, SimBackendConfig):
+        # A decision log records one run; its requests match no other run.
+        runs_per_autoscaler = (
+            len(evaluations) * len(sla_profiles) * execution.repetitions
+        )
+        for autoscaler in backend.autoscalers:
+            if "replay_decisions" in autoscaler.config and runs_per_autoscaler > 1:
+                raise MatchConfigError(
+                    f"backend.autoscalers.{autoscaler.name}.config.replay_decisions: "
+                    "a decision log replays one run, but this config plans "
+                    f"{runs_per_autoscaler} runs for the autoscaler (workloads x "
+                    "SLO profiles x repetitions)"
+                )
     publish = _parse_publish(
         _required(root, "publish", "config"), base_dir=source.parent
     )
@@ -1063,7 +1084,7 @@ def _parse_planner_config(
             )
         except OSError as exc:
             raise MatchConfigError(
-                f"backend.planner_config: cannot read {planner_config_path}: {exc}"
+                "backend.planner_config: cannot read " f"{planner_config_path}: {exc}"
             ) from exc
         data = _mapping(loaded, "backend.planner_config")
     else:
@@ -1387,6 +1408,9 @@ def _parse_sim_autoscaler(
                 "decode_kv_up",
                 "decode_kv_down",
                 "kv_threshold",
+                "prefill_gpus_per_worker",
+                "kv_transfer_gbps",
+                "kv_bytes_per_token",
             }.intersection(adapter_config)
         else:
             unused = {"agg_queue_up", "agg_queue_down"}.intersection(adapter_config)
@@ -1653,7 +1677,7 @@ def _resolve_mpc_config(
                 "moe_tp_size": engine.moe_tp_size,
                 "moe_ep_size": engine.moe_ep_size,
                 "attention_dp": engine.attention_dp_size,
-                "nextn": engine.extra_args.get("ais_nextn"),
+                "nextn": engine.nextn,
                 "worker_type": role,
                 "estimation_mode": "auto",
                 "fallback_policy": "deny",
@@ -1840,7 +1864,8 @@ def _validate_start_against_adapter(
             raise MatchConfigError(f"{path}.config: min_prefill must be <= max_prefill")
         if not min_prefill <= start.prefill <= max_prefill:
             raise MatchConfigError(
-                f"{path}.start.prefill: must be within [{min_prefill}, {max_prefill}]"
+                f"{path}.start.prefill: must be within "
+                f"[{min_prefill}, {max_prefill}]"
             )
 
 

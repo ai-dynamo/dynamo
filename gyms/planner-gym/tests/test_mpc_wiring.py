@@ -3,13 +3,13 @@
 
 """Match Config and factory wiring of MPC.
 
-Pure Python: no Dynamo, numpy or torch is needed. Adapter behaviour is covered
-by ``test_mpc.py``.
+Config resolution needs no Dynamo runtime; the tests that build real adapters
+skip without it. Controller behaviour is covered by ``test_mpc.py``.
 """
 
 from __future__ import annotations
 
-import importlib
+import asyncio
 import sys
 import textwrap
 import types
@@ -32,8 +32,8 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
 ARENA_ROOT = Path(__file__).resolve().parents[1]
 PLANNER_CONFIG = ARENA_ROOT / "configs" / "planner.sim.example.yaml"
-MPC_EXAMPLE = ARENA_ROOT / "tests" / "fixtures" / "match.sim.mpc.example.yaml"
-JEV_EXAMPLE = ARENA_ROOT / "tests" / "fixtures" / "match.jev.example.yaml"
+MPC_EXAMPLE = ARENA_ROOT / "configs" / "match.mpc.example.yaml"
+DYNAMO_AGENT_EXAMPLE = ARENA_ROOT / "configs" / "match.dynamo-agent.example.yaml"
 
 # ``substrate: gpt_oss`` resolves a separate AIS identity for each deployed role.
 EXPECTED_AIS_SPEC = {
@@ -83,7 +83,7 @@ def _write_sim_config(
           autoscalers:
         @@AUTOSCALERS@@
         evaluations:
-          workloads: [unit-a]
+          workloads: [flat]
           defaults:
             seed: 0
             max_requests: 50
@@ -141,6 +141,8 @@ def test_mpc_defaults_resolve_forward_model_from_backend(tmp_path: Path):
     assert mpc.config["gpus_per_worker"] == 1
     assert mpc.config["prefill_gpus_per_worker"] == 1  # disagg: prefill pool cost
     assert mpc.config["max_replicas"] == 8 and mpc.config["poll_interval_s"] == 5.0
+    # Startup delay follows the deployed decode engine unless set explicitly.
+    assert mpc.config["cold_start_s"] == 60.0
     assert mpc.start.prefill == 1 and mpc.start.decode == 1
 
 
@@ -365,7 +367,7 @@ def test_mpc_requires_five_second_telemetry(tmp_path: Path, interval: str):
 
 
 def test_mpc_requires_one_cold_start_delay_for_both_pools(tmp_path: Path):
-    example = yaml.safe_load(JEV_EXAMPLE.read_text())["backend"]
+    example = yaml.safe_load(DYNAMO_AGENT_EXAMPLE.read_text())["backend"]
 
     def explicit_engines(prefill: float, decode: float) -> str:
         engines = {
@@ -413,12 +415,12 @@ def test_unknown_autoscaler_type_lists_supported_choices(tmp_path: Path):
     )
 
 
-def test_mpc_fixture_expands_the_roster():
+def test_mpc_example_expands_the_roster():
     config = load_match_config(MPC_EXAMPLE)
     backend = config.backend
     assert isinstance(backend, SimBackendConfig)
     types_by_name = {entry.name: entry.type for entry in backend.autoscalers}
-    assert types_by_name["cloudAI-MPC"] == "mpc"
+    assert types_by_name["Dynamo-MPC"] == "mpc"
     assert set(types_by_name.values()) == {
         "planner",
         "keda",
@@ -532,26 +534,96 @@ def test_build_sim_factory_mpc_roofline_needs_no_engine_spec(
     assert instance.kwargs["mode"] == "agg"
 
 
+def test_mpc_reads_the_canonical_nextn_and_an_explicit_cold_start(tmp_path: Path):
+    config = yaml.safe_load(MPC_EXAMPLE.read_text())
+    backend = config["backend"]
+    backend["planner_config"] = str(PLANNER_CONFIG)
+    backend["engines"]["common"]["extra_args"]["aic_nextn"] = 2
+    backend["engines"]["common"]["runtime"]["cold_start_delay_s"] = 45
+    entry = next(a for a in backend["autoscalers"] if a["type"] == "mpc")
+    entry["config"]["cold_start_s"] = 45
+    path = tmp_path / "match.yaml"
+    path.write_text(yaml.safe_dump(config))
+
+    mpc = next(a for a in _sim_autoscalers(path) if a.type == "mpc")
+    # Both sessions predict with the speculative-decoding setting the engine runs.
+    assert mpc.config["forward_model"]["config"]["nextn"] == 2
+    assert mpc.config["forward_model"]["decode_config"]["nextn"] == 2
+    assert mpc.config["cold_start_s"] == 45
+
+
+def test_mpc_rejects_disaggregated_settings_in_aggregated_topology(tmp_path: Path):
+    with pytest.raises(MatchConfigError, match="unused for agg topology"):
+        load_match_config(
+            _write_sim_config(
+                tmp_path,
+                topology="agg",
+                autoscalers="""
+                - name: bad
+                  type: mpc
+                  start: {decode: 1}
+                  config: {kv_transfer_gbps: 100}
+                """,
+            )
+        )
+
+
 # --------------------------------------------------------------------------- #
-# Lazy exports
+# Real adapters from the example configs (need Dynamo's planner types)
 # --------------------------------------------------------------------------- #
 
 
-def test_lazy_exports_do_not_import_torch_until_used(monkeypatch: pytest.MonkeyPatch):
+def test_mpc_example_builds_the_real_controller():
     pytest.importorskip("dynamo.planner.core.types")
-    for name in [m for m in sys.modules if m.startswith("autoscaling_arena.adapters")]:
-        monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setitem(sys.modules, "torch", None)  # make `import torch` fail
+    from autoscaling_arena.adapters.mpc import AISCapacityModel, MPCAutoscaler
 
-    adapters = importlib.import_module("autoscaling_arena.adapters")
+    backend = load_match_config(MPC_EXAMPLE).backend
+    entry = next(a for a in backend.autoscalers if a.type == "mpc")
+    factory = match_runner._build_sim_factory(
+        entry,
+        topology=backend.topology,
+        feasible_targets=feasible_worker_targets(backend, entry),
+        short_output_itl="fail",
+    )
+    # Every resolved setting must be one the controller's constructor accepts.
+    controller = factory(None, SimpleNamespace(decode=None))
+    assert isinstance(controller, MPCAutoscaler)
+    assert isinstance(controller._capacity, AISCapacityModel)
+    assert controller._fleet_targets == tuple((0, n) for n in range(1, 9))
+    assert controller._cold_start_s == 30
 
-    for name in (
-        "MPCAutoscaler",
-        "CloudAIRLAutoscaleLSTM",
-        "CloudAIRLDisaggAutoscaler",
-    ):
-        assert name in adapters.__all__ and name in dir(adapters)
-    with pytest.raises(ImportError):
-        adapters.CloudAIRLAutoscaleLSTM  # noqa: B018 — the access is the test
-    with pytest.raises(AttributeError):
-        adapters.NotAnAdapter  # noqa: B018
+
+def test_dynamo_agent_example_builds_the_joint_fleet_policy(tmp_path: Path):
+    pytest.importorskip("dynamo.planner.core.types")
+    pytest.importorskip("httpx")
+    from autoscaling_arena.adapters.jev import JevAutoscaler
+
+    backend = load_match_config(
+        ARENA_ROOT / "configs" / "match.dynamo-agent.example.yaml"
+    ).backend
+    entry = backend.autoscalers[0]
+    # The context the Match runner supplies: no separate worker-count limit.
+    context = {
+        "slo": {"ttft_ms": 2000.0, "itl_ms": 50.0, "e2e_ms": None},
+        "short_output_itl": "fail",
+        "gpu_budget": backend.gpu_budget,
+        "engines": {
+            role: {"gpus_per_worker": 1, "cold_start_delay_s": 60.0}
+            for role in ("prefill", "decode")
+        },
+    }
+    factory = match_runner._build_sim_factory(
+        entry,
+        topology=backend.topology,
+        decision_log=tmp_path / "decisions.jsonl",
+        jev_context=context,
+    )
+    agent = factory(None, None)
+    try:
+        assert isinstance(agent, JevAutoscaler) and agent.consumes_replay_telemetry
+        # Fleets are bounded by the pool maxima (16 prefill, 8 decode) and 32 GPUs.
+        targets = agent._knowline.targets
+        assert (16, 8) in targets and (16, 9) not in targets
+        assert all(p + d <= backend.gpu_budget for p, d in targets)
+    finally:
+        asyncio.run(agent.shutdown())

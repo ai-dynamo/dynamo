@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 import shutil
@@ -31,68 +30,22 @@ def invoke(script, *arguments):
     )
 
 
-def prepare_runtime(workspace):
-    """Serialize native setup across the two compute-node workers."""
-    workspace.mkdir(parents=True, exist_ok=True)
-    with (workspace / "native.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        _prepare_runtime(workspace)
-
-
-def _prepare_runtime(workspace):
-    """Reuse a build only when both its source and installed binary match."""
-    root = GYM.parents[1]
-    sources = {
-        root / name for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
-    }
-    for name in ("lib", "vendor/aisimulate-core", ".cargo"):
-        sources.update(
-            path
-            for path in (root / name).rglob("*")
-            if path.is_file()
-            and "target" not in path.parts
-            and path.suffix in {".rs", ".toml", ".lock"}
-        )
-    sources.add(GYM / "scripts/build_queue_runtime.sh")
-    digest = hashlib.sha256()
-    for path in sorted(sources):
-        digest.update(str(path.relative_to(root)).encode() + b"\0")
-        digest.update(path.read_bytes())
-    source_hash = digest.hexdigest()
-    build = workspace / "native"
-    receipt = build / "source-identity.json"
-    import install_queue_runtime as runtime
-
-    if receipt.exists():
-        saved = json.loads(receipt.read_text())
-        try:
-            current = runtime.check()
-            if (
-                saved["source_sha256"] == source_hash
-                and runtime.digest(Path(current["library"])) == saved["binary_sha256"]
-            ):
-                return
-        except (subprocess.CalledProcessError, OSError, ValueError):
-            pass
-    subprocess.run(
+def check_runtime():
+    """Stop before any replay when Dynamo's replay runtime is not installed."""
+    completed = subprocess.run(
         [
-            "bash",
-            str(GYM / "scripts/build_queue_runtime.sh"),
-            str(root),
             sys.executable,
-            str(build),
+            "-c",
+            "from dynamo.replay import TelemetryOptions, run_trace_replay",
         ],
-        cwd=GYM,
-        check=True,
+        capture_output=True,
+        text=True,
     )
-    record = runtime.install(build / "overlay/dynamo/_core.abi3.so")
-    receipt.write_text(
-        json.dumps(
-            {"source_sha256": source_hash, "binary_sha256": record["binary_sha256"]},
-            indent=2,
+    if completed.returncode:
+        raise RuntimeError(
+            "Dynamo's replay runtime is not installed in this environment. "
+            "Run scripts/setup_simulation_env.sh first.\n" + completed.stderr[-2000:]
         )
-        + "\n"
-    )
 
 
 def run_cpu(workspace, policy_path):
@@ -269,7 +222,7 @@ def main():
             parser.error("worker requires --shard")
         if sys.platform != "linux":
             parser.error("Replay execution requires Linux")
-        prepare_runtime(workspace)
+        check_runtime()
         _, parallel = knowline_modules(workspace)
         parallel.run(args.shard, args.round)
         return
@@ -301,7 +254,7 @@ def main():
     with (workspace / f"{args.command}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.command == "cpu":
-            prepare_runtime(workspace)
+            check_runtime()
             run_cpu(workspace, args.policy)
         else:
             submit_knowline(workspace, args.policy, args.account, args.partition)

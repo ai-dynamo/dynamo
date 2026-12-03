@@ -72,8 +72,8 @@ def request_itl_ms(rec: dict[str, Any]) -> Optional[float]:
     the request emitted < 2 tokens (ITL undefined → request cannot satisfy an ITL
     constraint), mirroring AIPerf's NoMetricValue.
 
-    Without that field, compute ``(e2e - ttft) / (output_length - 1)``.
-    Replay records distinguish actual
+    Falls back to ``(e2e - ttft) / (output_length - 1)`` for legacy records
+    lacking the field. Canonical replay records distinguish actual
     ``output_length`` from ``requested_output_length``; always use the former.
     """
     if "itl_ms" in rec:

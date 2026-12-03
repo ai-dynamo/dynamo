@@ -760,7 +760,8 @@ def publish_match_results(
             temporary_path = item["temporary"]
             if path.is_symlink():
                 raise MatchPublishError(
-                    f"{item['type'].upper()} destination became a symbolic link: {path}"
+                    f"{item['type'].upper()} destination became a symbolic "
+                    f"link: {path}"
                 )
             if item["overwrite"]:
                 existed = path.exists()
@@ -947,7 +948,8 @@ def format_match_matrix(config: MatchConfig) -> str:
     """Render the expanded plan without importing either runtime backend."""
 
     lines = [
-        f"Match {config.name!r}: {config.expected_runs} runs ({config.backend.type})"
+        f"Match {config.name!r}: {config.expected_runs} runs "
+        f"({config.backend.type})"
     ]
     for item in config.iter_runs():
         lines.append(
@@ -1025,15 +1027,24 @@ def _run_sim_item(
         planner_config["load_predictor_warmup_trace"] = str(warmup_path)
     factory_options = {}
     if autoscaler.type == "jev":
+        # The joint-fleet agent scores its own feedback with the scorer's rule.
+        feedback_rule = (
+            {"short_output_itl": config.metrics.short_output_itl}
+            if autoscaler.config.get("provider") == "self_hosted"
+            else {}
+        )
+        limits = (
+            {"worker_limits": asdict(backend.worker_limits)}
+            if backend.worker_limits is not None
+            else {}
+        )
         factory_options = {
             "decision_log": run_dir / "jev-decisions.jsonl",
             "jev_context": {
                 "slo": asdict(profile),
-                "short_output_itl": config.metrics.short_output_itl,
+                **feedback_rule,
                 "gpu_budget": backend.gpu_budget,
-                "worker_limits": (
-                    asdict(backend.worker_limits) if backend.worker_limits else None
-                ),
+                **limits,
                 "engines": {
                     role: {
                         "gpus_per_worker": engine.num_gpus,
@@ -1754,10 +1765,6 @@ def _limit_sim_factory(factory, backend, autoscaler, log_path):
             log_path=log_path,
         )
 
-    # The wrapped engine reads the capabilities, so keep its factory's convention.
-    limited_factory.per_rank_capabilities = getattr(
-        factory, "per_rank_capabilities", False
-    )
     return limited_factory
 
 

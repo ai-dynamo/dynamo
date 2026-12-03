@@ -240,6 +240,10 @@ def test_linux_launcher_assigns_disjoint_cores_and_caps_threads(
     assert run.execute(plan, tmp_path) == 0
     assert [command[2] for command, _ in calls] == ["0,2", "4,6"]
     assert all(kwargs["env"]["OPENBLAS_NUM_THREADS"] == "1" for _, kwargs in calls)
+    # The cases pin an engine version that the simulator answers for on request.
+    assert all(
+        kwargs["env"]["AIC_ALLOW_UNLISTED_VERSIONS"] == "1" for _, kwargs in calls
+    )
     assert (
         len({command[command.index("--session-dir") + 1] for command, _ in calls}) == 2
     )

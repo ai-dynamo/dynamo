@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-
+# Dynamo-Agent: the joint-fleet scaling agent around a self-hosted open
+# decision model. Serve the model first (docs/dynamo-agent.md) and install
+# the jev extra. No paid API is called; no retries or hidden fallback.
 schema_version: 1
-name: jev-vs-planner-pilot
-description: Synthetic decision-quality pilot; Jev API wall time is recorded separately
-  from simulated serving time.
+name: dynamo-agent-vs-planner
+description: Synthetic decision-quality comparison; model inference wall time is recorded
+  separately from simulated serving time.
 backend:
   type: sim
   topology: disagg
@@ -32,22 +34,25 @@ backend:
     decode: {}
   router:
     mode: round_robin
-  planner_config: ../../configs/planner.sim.example.yaml
+  planner_config: planner.sim.example.yaml
   replay:
     ais_bootstrap: true
     concurrency: null
     telemetry_sample_interval_s: 5
   autoscalers:
-  - name: jev
+  - name: dynamo-agent
     type: jev
     start:
       prefill: 1
       decode: 1
     config:
-      model: jev-1.13.0
+      provider: self_hosted
+      model: PelaAI/KnowLine-31B-Gen1
+      base_url: http://127.0.0.1:18080
+      timeout_s: 180
       poll_interval_s: 15
       step: 1
-      max_calls: 100
+      max_calls: 1000
       failure_mode: raise
       min_confidence: 0
   - name: planner
@@ -94,11 +99,14 @@ backend:
       num_decode: 4
       poll_interval_s: 5
 evaluations:
-  workloads: [unit-a, unit-b]
+  workloads:
+  - flat
+  - staircase
+  - flash_crowd
   defaults:
     seed: 0
-    max_requests: 20
-
+    max_requests: null
+    arrival_speedup: 1.0
 slo_profiles:
 - name: relaxed
   ttft_ms: 2000
@@ -117,13 +125,13 @@ metrics:
   - scale_events
 execution:
   repetitions: 1
-  fail_fast: true
+  fail_fast: false
   max_runs: 15
 publish:
-  artifact_root: ../runs/jev-pilot/artifacts
+  artifact_root: ../runs/dynamo-agent/artifacts
   destinations:
   - type: console
   - type: json
-    path: ../runs/jev-pilot/results.json
+    path: ../runs/dynamo-agent/results.json
   - type: html
-    path: ../runs/jev-pilot/report.html
+    path: ../runs/dynamo-agent/report.html

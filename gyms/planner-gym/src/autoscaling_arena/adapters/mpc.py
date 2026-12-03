@@ -184,11 +184,9 @@ class CapacityModel(abc.ABC):
             raise ValueError("attention-DP parallelism must be positive")
         self.prefill_parallelism = prefill_parallelism
         self.decode_parallelism = decode_parallelism
-        # KV capacity is reported per worker; sequence limits and AIS queries
-        # describe one attention-DP rank.
-        self._max_kv_tokens = (
-            max_kv_tokens / decode_parallelism if max_kv_tokens is not None else None
-        )
+        # KV capacity, sequence limits and AIS queries describe one
+        # attention-DP rank, as Dynamo reports them.
+        self._max_kv_tokens = max_kv_tokens
         self._max_concurrency = (
             float(max_num_seqs) if max_num_seqs else _MAX_CONCURRENCY
         )

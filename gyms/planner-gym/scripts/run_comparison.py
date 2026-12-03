@@ -24,6 +24,9 @@ import psutil
 
 ROOT = Path(__file__).resolve().parents[1]
 CGROUP = Path("/sys/fs/cgroup")
+# The cases pin vLLM 0.24.0. The simulator release that Dynamo pins still ships
+# that version's performance data, but answers for it only on request.
+REPLAY_ENVIRONMENT = {"AIC_ALLOW_UNLISTED_VERSIONS": "1"}
 
 
 def memory_capacity(cgroup: Path = CGROUP) -> tuple[float, float]:
@@ -291,7 +294,11 @@ def execute(
             "actual host is smaller than the planned physical CPU/RAM capacity"
         )
     jobs = {job["id"]: job for job in plan["jobs"]}
-    environment = {**os.environ, **policy["thread_environment"]}
+    environment = {
+        **os.environ,
+        **policy["thread_environment"],
+        **REPLAY_ENVIRONMENT,
+    }
     logs = directory / "logs"
     logs.mkdir(exist_ok=True)
     status = {

@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-
+# Dynamo-MPC beside Planner and the CPU baselines. MPC consumes replay telemetry
+# with completion feedback; see docs/mpc.md for the runtime requirement.
 schema_version: 1
-name: planner-vs-baselines-sim
-description: Compare Planner, KEDA, reactive, and fixed-capacity baselines in DynoSim.
+name: mpc-vs-baselines-sim
+description: Compare Dynamo-MPC with Planner, KEDA, reactive, and fixed-capacity baselines in DynoSim.
 
 backend:
   type: sim
-  topology: disagg
+  topology: agg
   gpu_budget: 32
 
   model:
@@ -19,24 +20,21 @@ backend:
     common:
       system: h200_sxm
       backend: vllm
-      backend_version: "0.19.0"
+      backend_version: current
       tp_size: 1
       moe_tp_size: 1
       moe_ep_size: 1
       attention_dp_size: 1
       runtime:
-        cold_start_delay_s: 60
-      extra_args: {}
-    prefill:
-      runtime:
-        kv_transfer_bandwidth_gbps: 100
-        kv_bytes_per_token: 131072
-    decode: {}
+        cold_start_delay_s: 30
+      extra_args:
+        num_gpu_blocks: 29920
+    aggregate: {}
 
   router:
     mode: round_robin
 
-  planner_config: ../../configs/planner.sim.example.yaml
+  planner_config: planner.sim.example.yaml
 
   replay:
     ais_bootstrap: true
@@ -47,20 +45,15 @@ backend:
     - name: planner
       type: planner
       start:
-        prefill: 1
         decode: 1
 
     - name: keda-default
       type: keda
       start:
-        prefill: 1
         decode: 1
       config:
         poll_interval_s: 15
         queue_threshold: 5
-        kv_threshold: 0.9
-        min_prefill: 1
-        max_prefill: 16
         min_decode: 1
         max_decode: 8
         tolerance: 0.1
@@ -70,44 +63,56 @@ backend:
     - name: reactive-default
       type: reactive
       start:
-        prefill: 1
         decode: 1
       config:
         poll_interval_s: 15
         step: 1
-        prefill_queue_up: 4
-        prefill_queue_down: 1
-        decode_kv_up: 0.8
-        decode_kv_down: 0.3
-        min_prefill: 1
-        max_prefill: 16
+        agg_queue_up: 4
+        agg_queue_down: 1
         min_decode: 1
         max_decode: 8
 
-    - name: static-4p4d
+    - name: static-4
       type: static
       config:
-        num_prefill: 4
         num_decode: 4
         poll_interval_s: 5
 
+    - name: Dynamo-MPC
+      type: mpc
+      start:
+        decode: 1
+      config:
+        forward_model: ais
+        poll_interval_s: 5
+        horizon: 5
+        slo_ttft_ms: 2000
+        slo_itl_ms: 50
+        scale_up_penalty: 0
+        scale_down_penalty: 0
+        reactive_queue_threshold: 6
+        min_replicas: 1
+        max_replicas: 8
+        cold_start_s: 30
+
 evaluations:
-  workloads: [unit-a, unit-b]
+  workloads: [flat, flash_crowd]
   defaults:
     seed: 0
-    max_requests: 20
+    max_requests: null
+    arrival_speedup: 1.0
 
 slo_profiles:
-  - name: interactive
-    ttft_ms: [300, 500]
-    itl_ms: [50, 100]
+  - name: relaxed
+    ttft_ms: 2000
+    itl_ms: 50
 
 metrics:
   rank_by: goodput_per_gpu
   include:
     - goodput_per_gpu
-    - goodput_rps
     - good_rate
+    - goodput_rps
     - gpu_hours
     - mean_ttft_ms
     - p99_ttft_ms
@@ -118,13 +123,14 @@ metrics:
 execution:
   repetitions: 1
   fail_fast: false
-  max_runs: 48
+  # 5 autoscalers x 2 workloads x 1 SLO profile x 1 repetition.
+  max_runs: 10
 
 publish:
-  artifact_root: ../runs/match-sim/artifacts
+  artifact_root: ../runs/match-mpc/artifacts
   destinations:
     - type: console
     - type: json
-      path: ../runs/match-sim/results.json
+      path: ../runs/match-mpc/results.json
     - type: html
-      path: ../runs/match-sim/report.html
+      path: ../runs/match-mpc/report.html

@@ -8,6 +8,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import ssl
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -105,11 +106,21 @@ def decision_http_client(*, timeout_s: float, **endpoint: Any) -> Any:
         raise ImportError(
             "the decision endpoint client needs httpx; install the Gym's `jev` extra"
         )
+    # Internal endpoints must not be routed through ambient HTTP proxies.
+    trust_env = provider == "typesafe"
+    verify: Any = True
+    if not trust_env and origin.startswith("https://"):
+        # Without trust_env, httpx also ignores the standard CA variables that
+        # an endpoint signed by a private CA is verified with.
+        cafile = os.environ.get("SSL_CERT_FILE") or None
+        capath = os.environ.get("SSL_CERT_DIR") or None
+        if cafile or capath:
+            verify = ssl.create_default_context(cafile=cafile, capath=capath)
     return httpx.AsyncClient(
         base_url=origin,
         headers=headers,
         timeout=timeout_s,
         follow_redirects=False,
-        # Internal endpoints must not be routed through ambient HTTP proxies.
-        trust_env=provider == "typesafe",
+        verify=verify,
+        trust_env=trust_env,
     )

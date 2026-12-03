@@ -21,9 +21,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
 def load_example(tmp_path, changes=None, edit=None):
     root = Path(__file__).resolve().parents[1]
-    config = yaml.safe_load(
-        (root / "tests/fixtures/match.jev.example.yaml").read_text()
-    )
+    config = yaml.safe_load((root / "configs/match.jev.example.yaml").read_text())
     config["backend"]["planner_config"] = str(root / "configs/planner.sim.example.yaml")
     config["backend"]["autoscalers"][0]["config"].update(changes or {})
     if edit is not None:
@@ -38,6 +36,16 @@ def test_jev_pilot_defaults_and_matrix(tmp_path):
     assert config.backend.autoscalers[0].type == "jev"
     assert config.backend.autoscalers[0].config["max_prefill"] == 16
     assert config.backend.autoscalers[0].config["min_confidence"] == 0
+
+
+def test_dynamo_agent_example_selects_the_self_hosted_model():
+    root = Path(__file__).resolve().parents[1]
+    config = load_match_config(root / "configs/match.dynamo-agent.example.yaml")
+    agent = config.backend.autoscalers[0]
+    assert (agent.name, agent.type) == ("dynamo-agent", "jev")
+    assert agent.config["provider"] == "self_hosted"
+    assert agent.config["model"] == "PelaAI/KnowLine-31B-Gen1"
+    assert config.backend.replay.telemetry_sample_interval_s == 5
 
 
 def test_self_hosted_endpoint_survives_match_resolution(tmp_path):
@@ -115,6 +123,10 @@ def test_jev_rejects_invalid_or_unsafe_configuration(tmp_path, change):
         load_example(tmp_path, change)
 
 
+def one_run(config):
+    config["evaluations"]["workloads"] = ["staircase"]
+
+
 def test_recovery_log_is_resolved_and_budget_is_retained(tmp_path):
     source = tmp_path / "previous.jsonl"
     source.write_text("")
@@ -126,6 +138,7 @@ def test_recovery_log_is_resolved_and_budget_is_retained(tmp_path):
             "replay_decisions": "previous.jsonl",
             "replay_decisions_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         },
+        edit=one_run,
     )
     parameters = config.backend.autoscalers[0].config
     assert parameters["replay_decisions"] == str(source)
@@ -162,6 +175,16 @@ def test_self_hosted_requires_five_second_telemetry(tmp_path, interval):
     load_example(tmp_path, edit=change_cadence)
 
 
+@pytest.mark.parametrize("interval", [3, 4.9])
+def test_self_hosted_decisions_wait_for_a_telemetry_sample(tmp_path, interval):
+    with pytest.raises(MatchConfigError, match="at least the 5-second telemetry"):
+        load_example(tmp_path, {**SELF_HOSTED, "poll_interval_s": interval})
+    # Unlike MPC, the interval need not be a multiple of the telemetry cadence.
+    load_example(tmp_path, {**SELF_HOSTED, "poll_interval_s": 7})
+    # Hosted Jev does not read replay telemetry.
+    load_example(tmp_path, {"poll_interval_s": interval})
+
+
 def test_self_hosted_token_requires_https_beyond_loopback(tmp_path):
     remote = {**SELF_HOSTED, "api_key_env": "MODEL_TOKEN"}
     with pytest.raises(MatchConfigError, match="https"):
@@ -178,10 +201,34 @@ def _recovery(source):
     }
 
 
+@pytest.mark.parametrize(
+    "widen",
+    [
+        lambda c: c["evaluations"].update(workloads=["staircase", "flash_crowd"]),
+        lambda c: c["slo_profiles"].append(
+            {"name": "tight", "ttft_ms": 500, "itl_ms": 50}
+        ),
+        lambda c: c["execution"].update(repetitions=2),
+    ],
+    ids=["workloads", "slo_profiles", "repetitions"],
+)
+def test_recovery_log_serves_a_single_run(tmp_path, widen):
+    def more_than_one_run(config):
+        one_run(config)
+        widen(config)
+
+    source = tmp_path / "previous.jsonl"
+    with pytest.raises(MatchConfigError, match="replays one run, but .* 2 runs"):
+        load_example(tmp_path, _recovery(source), edit=more_than_one_run)
+    # The same matrix is fine without a log to replay.
+    load_example(tmp_path, edit=more_than_one_run)
+
+
 def test_recovery_log_cannot_be_a_publish_destination(tmp_path):
     source = tmp_path / "previous.jsonl"
 
     def publish_over_the_log(config):
+        one_run(config)
         config["publish"]["destinations"] = [
             {"type": "json", "path": str(source), "overwrite": True}
         ]
@@ -195,6 +242,7 @@ def test_publication_preflight_protects_the_recovery_log(tmp_path):
     results = tmp_path / "results.json"
 
     def publish_beside_the_log(config):
+        one_run(config)
         config["publish"] = {
             "artifact_root": str(tmp_path / "artifacts"),
             "destinations": [{"type": "json", "path": str(results), "overwrite": True}],

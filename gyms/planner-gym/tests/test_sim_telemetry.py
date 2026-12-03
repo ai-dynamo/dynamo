@@ -32,24 +32,12 @@ def _package(name: str) -> types.ModuleType:
     return module
 
 
-@pytest.mark.pre_merge
-@pytest.mark.unit
-@pytest.mark.gpu_0
-def test_replay_rejects_native_runtime_without_queue_fix(sims_module):
-    del sims_module._native_core.REPLAY_QUEUE_STATISTICS_REVISION
-    with pytest.raises(RuntimeError, match="ensure_queue_runtime.sh"):
-        sims_module.run_arena_replay(
-            trace_file="unused.jsonl", autoscaler=lambda *_: None, substrate_config={}
-        )
-
-
 @pytest.fixture
 def sims_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[types.ModuleType]:
     """Import the simulation wrapper without a built Dynamo runtime."""
 
     dynamo = _package("dynamo")
     dynamo_core = types.ModuleType("dynamo._core")
-    dynamo_core.REPLAY_QUEUE_STATISTICS_REVISION = "incremental-queue-stats-v1"
     dynamo_core.run_mocker_trace_replay = lambda *args, **kwargs: {}
     replay = _package("dynamo.replay")
     replay_config = types.ModuleType("dynamo.replay.config")
@@ -82,13 +70,6 @@ def sims_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[types.ModuleType]:
     replay_adapter.ReplayPlannerAdapter = object
     budgeted_replay = types.ModuleType("autoscaling_arena.runners.budgeted_replay")
     budgeted_replay.BudgetedReplayPlannerAdapter = object
-    # The two engine classes that the replay setup checks an engine against.
-    limited = types.ModuleType("autoscaling_arena.adapters.limited")
-    limited.LimitedEngine = type("LimitedEngine", (), {})
-    engine_adapter = types.ModuleType(
-        "dynamo.planner.plugins.orchestrator.engine_adapter"
-    )
-    engine_adapter.OrchestratorEngineAdapter = type("OrchestratorEngineAdapter", (), {})
     trace_data = types.ModuleType("dynamo.planner.offline.trace_data")
     trace_data.extract_traffic_observations_from_trace = lambda path, interval: []
 
@@ -122,12 +103,11 @@ def sims_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[types.ModuleType]:
     replay_reporting.write_report_json = lambda *args, **kwargs: None
 
     stubs = {
-        "autoscaling_arena.adapters.limited": limited,
-        "autoscaling_arena.runners.budgeted_replay": budgeted_replay,
         "dynamo": dynamo,
         "dynamo._core": dynamo_core,
         "dynamo.replay": replay,
         "dynamo.replay.config": replay_config,
+        "autoscaling_arena.runners.budgeted_replay": budgeted_replay,
         "dynamo.replay.planner": replay_planner,
         "dynamo.replay.report": replay_report,
         "dynamo.replay.reporting": replay_reporting,
@@ -140,7 +120,6 @@ def sims_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[types.ModuleType]:
         "dynamo.planner.offline": planner_offline,
         "dynamo.planner.offline.replay_adapter": replay_adapter,
         "dynamo.planner.offline.trace_data": trace_data,
-        "dynamo.planner.plugins.orchestrator.engine_adapter": engine_adapter,
     }
     for name, module in stubs.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -698,8 +677,8 @@ def test_explicit_engine_role_must_match_slot(
 
 
 @pytest.mark.parametrize(
-    ("telemetry_interval", "expected_telemetry"),
-    [(5.0, True), (None, False)],
+    ("telemetry_interval", "expected_telemetry", "consumes_telemetry"),
+    [(5.0, True, False), (None, False, False), (5.0, True, True)],
 )
 def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
     sims_module: types.ModuleType,
@@ -707,15 +686,24 @@ def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
     tmp_path: Path,
     telemetry_interval: float | None,
     expected_telemetry: bool,
+    consumes_telemetry: bool,
 ) -> None:
     # An advisory rival config: the arena must still apply its decisions.
     config = types.SimpleNamespace(mode="agg", advisory=True)
-    engine_args = {
-        "dp_size": 1,
-        **_canonical_engine_args({"backend": "vllm", "backend_version": "current"}),
-    }
+    engine_args = _canonical_engine_args(
+        {"backend": "vllm", "backend_version": "current"}
+    )
     capabilities = types.SimpleNamespace(decode="decode-caps")
-    engine = object()
+    # An engine that opts in receives every sample through the native callback.
+    engine: Any = (
+        types.SimpleNamespace(
+            consumes_replay_telemetry=True,
+            telemetry_interval_s=5.0,
+            on_telemetry=lambda sample: None,
+        )
+        if consumes_telemetry
+        else object()
+    )
     lifecycle: list[str] = []
     runtime_kwargs: dict[str, Any] = {}
     bootstrap_calls: list[dict[str, Any]] = []
@@ -817,7 +805,10 @@ def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
     }
     assert runtime_kwargs["capture_telemetry"] is False
     assert runtime_kwargs["telemetry_sample_interval_ms"] == 5_000.0
-    assert "telemetry_callback" not in runtime_kwargs
+    if consumes_telemetry:
+        assert runtime_kwargs["telemetry_callback"] is engine.on_telemetry
+    else:
+        assert "telemetry_callback" not in runtime_kwargs
     assert (runtime_kwargs["telemetry_jsonl_path"] is not None) is expected_telemetry
     assert result.replay_report.telemetry is None
     assert bool(result.timeline) is expected_telemetry
@@ -965,7 +956,7 @@ def test_planner_warmup_uses_current_dynamo_observation_contract(
     monkeypatch.setattr(
         sims_module,
         "extract_traffic_observations_from_trace",
-        lambda path, interval: calls.append((path, interval)) or observations,
+        lambda path, interval: (calls.append((path, interval)) or observations),
     )
     config = types.SimpleNamespace(
         load_predictor_warmup_trace="warmup/*.jsonl",
@@ -1323,3 +1314,37 @@ def test_planner_bootstrap_without_metadata_reads_canonical_engine_dicts(
     )
     assert calls == [(None, prefill), (None, decode)]
     assert metadata[-1]["status"] == "not_configured_load_only"
+
+
+def test_telemetry_consumer_is_opt_in_and_pins_its_cadence(sims_module, monkeypatch):
+    consumer = sims_module._replay_telemetry_consumer
+    # Engines that do not opt in leave the native call unchanged.
+    assert consumer(object(), telemetry_sample_interval_s=5.0) is None
+
+    class Engine:
+        consumes_replay_telemetry = True
+        telemetry_interval_s = 5.0
+
+        def on_telemetry(self, sample):
+            del sample
+
+    engine = Engine()
+    assert consumer(engine, telemetry_sample_interval_s=5.0) == engine.on_telemetry
+    with pytest.raises(ValueError, match="telemetry_sample_interval_s"):
+        consumer(engine, telemetry_sample_interval_s=None)
+    with pytest.raises(ValueError, match="samples every 15 s"):
+        consumer(engine, telemetry_sample_interval_s=15.0)
+
+    def without_callback(trace_files):
+        del trace_files
+
+    without_callback.__text_signature__ = "(trace_files)"
+    monkeypatch.setattr(sims_module, "_run_mocker_trace_replay", without_callback)
+    with pytest.raises(RuntimeError, match="telemetry_callback"):
+        consumer(engine, telemetry_sample_interval_s=5.0)
+
+    class WithoutHook:
+        consumes_replay_telemetry = True
+
+    with pytest.raises(TypeError, match="on_telemetry"):
+        consumer(WithoutHook(), telemetry_sample_interval_s=5.0)

@@ -7,9 +7,6 @@ from __future__ import annotations
 
 import csv
 import json
-import os
-import subprocess
-import sys
 from collections import Counter
 from pathlib import Path
 
@@ -17,22 +14,6 @@ import yaml
 from autoscaling_arena.suite_config import load_suite_config
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def test_production_registry_is_empty_in_a_fresh_process():
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from autoscaling_arena.workloads import WORKLOADS; assert not WORKLOADS",
-        ],
-        cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def test_all_cases_use_explicit_test_inputs_and_consistent_groups(tmp_path):

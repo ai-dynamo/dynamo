@@ -26,7 +26,7 @@ import logging
 import math
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 
@@ -34,7 +34,6 @@ from autoscaling_arena.runners.budgeted_replay import (
     BudgetedReplayPlannerAdapter as ReplayPlannerAdapter,
 )
 
-from dynamo import _core as _native_core
 from dynamo._core import run_mocker_trace_replay as _run_mocker_trace_replay
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.engine_protocol import EngineProtocol
@@ -61,51 +60,6 @@ _generate_ais_decode_fpms = _replay_planner._generate_ais_decode_fpms
 _generate_ais_prefill_fpms = _replay_planner._generate_ais_prefill_fpms
 
 
-def _whole_worker_capabilities(
-    capabilities: WorkerCapabilities,
-    *,
-    prefill_args: Optional[dict[str, Any]],
-    decode_args: Optional[dict[str, Any]],
-) -> WorkerCapabilities:
-    """Return ``capabilities`` with the KV capacity of a whole worker.
-
-    Dynamo reports ``max_kv_tokens`` for one attention-DP rank. Rival
-    controllers compare it with the KV usage summed over a worker's ranks.
-    """
-    # Remove this conversion when adapters/aggregation.py reads KV use per rank.
-    whole_worker = {}
-    for role, args in (("prefill", prefill_args), ("decode", decode_args)):
-        ranks = max(args["dp_size"], 1) if args else 1
-        if ranks == 1:
-            continue
-        caps = getattr(capabilities, role)
-        if caps.max_kv_tokens is not None:
-            whole_worker[role] = replace(caps, max_kv_tokens=caps.max_kv_tokens * ranks)
-    return replace(capabilities, **whole_worker) if whole_worker else capabilities
-
-
-def _reject_unmarked_planner(engine: Any) -> None:
-    """Fail when the builtin Planner was built with whole-worker capabilities.
-
-    This happens when a factory wraps the builtin Planner's factory without
-    copying ``per_rank_capabilities``.
-    """
-    from autoscaling_arena.adapters.limited import LimitedEngine
-
-    from dynamo.planner.plugins.orchestrator.engine_adapter import (
-        OrchestratorEngineAdapter,
-    )
-
-    # A wrapper may wrap another wrapper.
-    while isinstance(engine, LimitedEngine):
-        engine = engine._engine
-    if isinstance(engine, OrchestratorEngineAdapter):
-        raise ValueError(
-            "the builtin Planner reads max_kv_tokens per attention-DP rank: "
-            "set per_rank_capabilities = True on the factory that builds it"
-        )
-
-
 def _native_replay_accepts(parameter: str) -> bool:
     """Whether the compiled replay entry point exposes ``parameter``.
 
@@ -126,7 +80,7 @@ class ArenaReplayResult:
 
     @property
     def trace_report(self) -> dict[str, Any]:
-        """Canonical replay summary."""
+        """Backward-compatible view of the canonical replay summary."""
 
         return self.replay_report.summary
 
@@ -785,7 +739,7 @@ class _TelemetryContractValidator:
         if field:
             location = f"{location} ({field})"
         raise ValueError(
-            f"invalid {TELEMETRY_CONTRACT} telemetry JSONL at {location}: {message}"
+            f"invalid {TELEMETRY_CONTRACT} telemetry JSONL at " f"{location}: {message}"
         )
 
     def _required(
@@ -1039,7 +993,7 @@ def _ingest_telemetry_jsonl(path: Path, planner: Any) -> _TelemetryJsonlIngestio
             sample_count += 1
     if sample_count == 0:
         raise ValueError(
-            f"invalid {TELEMETRY_CONTRACT} telemetry JSONL at {path}: file is empty"
+            f"invalid {TELEMETRY_CONTRACT} telemetry JSONL at {path}: " "file is empty"
         )
     return _TelemetryJsonlIngestion(
         timeline=_ReplayTelemetryTimeline.add_decisions(timeline, planner),
@@ -1133,7 +1087,7 @@ def _normalize_engine_args_role(
     Arena callers commonly reuse one role-neutral substrate JSON object for
     both disaggregated pools. Dynamo's unified replay validates the role on
     each engine launch config, so infer it from the slot unless the caller
-    already supplied ``worker_type`` or explicit role flags.
+    already supplied ``worker_type`` or the legacy role flags.
     """
 
     if raw_args is None:
@@ -1497,9 +1451,8 @@ def run_arena_replay(
             ``"dynamo"`` for one or more native Dynamo request-trace shards.
         autoscaler: factory ``(PlannerConfig, WorkerCapabilities) -> EngineProtocol``
             building the autoscaler-under-test (e.g. ``StaticAutoscaler``). Its
-            capabilities carry the ``max_kv_tokens`` of a whole worker. A
-            factory with ``per_rank_capabilities = True`` (the builtin
-            Planner's) gets the limit of one attention-DP rank instead.
+            capabilities carry the ``max_kv_tokens`` of one attention-DP rank,
+            as Dynamo reports it.
         substrate_config: deployment substrate descriptor (mode, per-engine GPU
             counts, SLA targets) — NOT autoscaler-algorithm config. A
             ``PlannerConfig``, JSON string, or dict.
@@ -1539,15 +1492,6 @@ def run_arena_replay(
         An :class:`ArenaReplayResult` combining Dynamo's planner report with
         the Arena timeline and optional per-request records.
     """
-    if (
-        getattr(_native_core, "REPLAY_QUEUE_STATISTICS_REVISION", None)
-        != "incremental-queue-stats-v1"
-    ):
-        raise RuntimeError(
-            "The installed native simulator lacks incremental queue statistics. "
-            "Run scripts/ensure_queue_runtime.sh with this Dynamo checkout and "
-            "the simulation environment before starting another trace."
-        )
     if trace_file is not None and trace_files is not None:
         raise ValueError("trace_file and trace_files are mutually exclusive")
     if trace_file is None and trace_files is None:
@@ -1663,20 +1607,7 @@ def run_arena_replay(
             report_json=report_json,
         )
 
-    # Only the builtin Planner reads max_kv_tokens per attention-DP rank. Every
-    # other controller, and what the replay adapter records for it, keeps the
-    # max_kv_tokens of a whole worker.
-    per_rank = getattr(autoscaler, "per_rank_capabilities", False)
-    if not per_rank:
-        disagg = config.mode == "disagg"
-        capabilities = _whole_worker_capabilities(
-            capabilities,
-            prefill_args=p_args if disagg else None,
-            decode_args=d_args if disagg else agg_args,
-        )
     engine = autoscaler(config, capabilities)
-    if not per_rank:
-        _reject_unmarked_planner(engine)
     telemetry_consumer = _replay_telemetry_consumer(
         engine, telemetry_sample_interval_s=telemetry_sample_interval_s
     )

@@ -21,6 +21,7 @@ import yaml
 from autoscaling_arena.match_config import load_match_config
 from autoscaling_arena.resource_policy import case_resources
 from prepare_comparison import HEADER, ROOT, SOURCE, make_config
+from run_comparison import REPLAY_ENVIRONMENT
 
 
 def main() -> int:
@@ -98,7 +99,11 @@ def main() -> int:
     print(f"Prepared {len(paths)} synthetic smoke runs in {output}", flush=True)
     if not args.execute:
         return 0
-    environment = {**os.environ, **policy["parallel"]["thread_environment"]}
+    environment = {
+        **os.environ,
+        **policy["parallel"]["thread_environment"],
+        **REPLAY_ENVIRONMENT,
+    }
     for path in paths:
         print(f"Running {path.stem}", flush=True)
         with path.with_suffix(".log").open("x") as log:

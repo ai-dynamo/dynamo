@@ -24,6 +24,7 @@ from autoscaling_arena.jev_report import summarize_decisions
 from autoscaling_arena.match_config import load_match_config
 from autoscaling_arena.resource_policy import case_resources
 from prepare_comparison import make_config
+from run_comparison import REPLAY_ENVIRONMENT
 
 GYM = Path(os.environ.get("PLANNER_GYM", Path(__file__).resolve().parents[1])).resolve()
 BASE = Path(os.environ.get("KNOWLINE_WORKSPACE", GYM / "runs/knowline")).resolve()
@@ -411,7 +412,7 @@ def run_case(job, lane, cpus, port, deadline, isolated):
             command,
             check=False,
             cwd=GYM,
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+            env={**os.environ, **REPLAY_ENVIRONMENT, "CUDA_VISIBLE_DEVICES": ""},
             stdout=log,
             stderr=subprocess.STDOUT,
         )

@@ -1,12 +1,13 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-
+# Copy this file into a run directory containing step-and-recovery.jsonl (or a
+# symlink to it) before running it. Relative paths resolve from the copied file.
 schema_version: 1
-name: planner-vs-keda-quickstart
-description: Compare Planner and KEDA on 100 public Mooncake requests.
+name: golden-set-planner-vs-keda-quickstart
+description: Run Planner and KEDA on an exact step-and-recovery Golden Set trace.
 labels:
-  dataset: unit
+  dataset: golden-set
   purpose: onboarding
 
 backend:
@@ -82,12 +83,15 @@ backend:
 
 evaluations:
   traces:
-    - name: cli-input
-      path: unit-trace.ndjson
-      block_size: 512
+    - name: step-and-recovery
+      format: mooncake
+      path: step-and-recovery.jsonl
+      block_size: 16
+      presorted: true
   defaults:
     seed: 0
-    max_requests: 20
+    max_requests: null
+    arrival_speedup: 1.0
 
 slo_profiles:
   - name: relaxed
@@ -116,10 +120,10 @@ execution:
   max_runs: 2
 
 publish:
-  artifact_root: ../runs/quickstart/artifacts
+  artifact_root: planner-gym-runs/planner-vs-keda/artifacts
   destinations:
     - type: console
     - type: json
-      path: ../runs/quickstart/results.json
+      path: planner-gym-runs/planner-vs-keda/results.json
     - type: html
-      path: ../runs/quickstart/report.html
+      path: planner-gym-runs/planner-vs-keda/report.html

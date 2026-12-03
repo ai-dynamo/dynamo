@@ -363,14 +363,14 @@ def test_mpc_decisions_stay_within_bounds(mode: str):
 @pytest.mark.parametrize(
     "isl,osl,rps,observed",
     [
-        (8300, 39, 5.4, 4.0),  # unit-a: prefill-bound
-        (8190, 39, 5.0, 3.6),  # unit-b
+        (8300, 39, 5.4, 4.0),  # prefill-bound
+        (8190, 39, 5.0, 3.6),
         (4478, 1676, 1.7, 1.4),  # capacity-model regression input
         (4413, 1685, 1.4, 1.4),  # capacity-model regression input
     ],
 )
 def test_ais_capacity_matches_observed_saturated_rates(isl, osl, rps, observed):
-    """Per-worker rates measured in saturated windows of the published agg runs."""
+    """Per-worker rates measured in saturated windows of aggregated replays."""
     model = AISCapacityModel(
         config={
             "model": "openai/gpt-oss-120b",
@@ -655,7 +655,7 @@ def test_forecaster_level_is_flat_on_constant_traffic_with_noise():
     _feed(f, [1.4, 1.6, 1.5, 1.7, 1.3, 1.5] * 6)  # 3 min of jittery 1.5 rps
     mean, hi = f.forecast(11, 5.0)
     assert mean[0] == pytest.approx(1.5, abs=0.1)
-    assert mean[-1] == pytest.approx(mean[0])  # no significant trend on unit-a data
+    assert mean[-1] == pytest.approx(mean[0])  # no significant trend on flat data
     assert hi[0] - mean[0] == pytest.approx(
         0.84 * (1.5 * (0.25 / (1.75 * 15.0) + 1 / 55.0)) ** 0.5, rel=0.1
     )
@@ -919,7 +919,7 @@ def test_startup_keeps_asymmetric_fleet_until_traffic_is_observed():
 def test_attention_dp_changes_worker_capacity_without_inflating_rank_limits():
     serial = _LinearCapacityModel(max_kv_tokens=1024, max_num_seqs=32)
     parallel = _LinearCapacityModel(
-        max_kv_tokens=8192, max_num_seqs=32, prefill_parallelism=8, decode_parallelism=8
+        max_kv_tokens=1024, max_num_seqs=32, prefill_parallelism=8, decode_parallelism=8
     )
     a = _mpc(serial, mode="disagg")
     b = _mpc(parallel, mode="disagg")

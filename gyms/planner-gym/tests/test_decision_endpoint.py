@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import ssl
 
 import pytest
 from autoscaling_arena.decision_endpoint import decision_base_url, decision_http_client
@@ -100,6 +101,47 @@ def test_self_hosted_request_never_carries_typesafe_key(monkeypatch, use_key):
     assert seen[0].headers.get("Authorization") == (
         "Bearer local-token" if use_key else None
     )
+
+
+@pytest.mark.parametrize(
+    "base_url,ca_file,private_ca",
+    [
+        ("https://decision.internal:8443", True, True),
+        ("https://decision.internal:8443", False, False),
+        # A clear-text endpoint has no certificate to verify.
+        ("http://localhost:8123", True, False),
+    ],
+)
+def test_self_hosted_https_honors_the_ca_bundle_variable(
+    monkeypatch, tmp_path, base_url, ca_file, private_ca
+):
+    httpx = pytest.importorskip("httpx")
+    certifi = pytest.importorskip("certifi")
+    # One public root stands in for a private CA certificate.
+    end = "-----END CERTIFICATE-----"
+    bundle = tmp_path / "ca.pem"
+    first_root = open(certifi.where()).read().split(end)[0]
+    bundle.write_text(first_root + end + "\n")
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    if ca_file:
+        monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    else:
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    seen = {}
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: seen.update(kwargs))
+    decision_http_client(
+        provider="self_hosted", base_url=base_url, model="open-model", timeout_s=5
+    )
+    # The proxy bypass stays; only certificate trust follows the environment.
+    assert seen["trust_env"] is False
+    if not private_ca:
+        assert seen["verify"] is True
+        return
+    context = seen["verify"]
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    # Only the named bundle is trusted, as httpx does with trust_env.
+    assert len(context.get_ca_certs()) == 1
 
 
 def test_explicit_auth_does_not_silently_fall_back(monkeypatch):

@@ -40,7 +40,8 @@ class OutcomeFeedback:
         feedback = sample.get("completion_feedback")
         if not isinstance(feedback, Mapping) or feedback.get("schema_version") != 1:
             raise ValueError(
-                "MPC/KnowLine requires completion feedback v1; rebuild the native replay runtime"
+                "Dynamo-MPC and Dynamo-Agent require completion feedback v1, which this "
+                "replay runtime's telemetry does not carry; see docs/mpc.md"
             )
         if feedback["sla"] != self.slo:
             raise ValueError("completion-feedback SLO differs from controller SLO")

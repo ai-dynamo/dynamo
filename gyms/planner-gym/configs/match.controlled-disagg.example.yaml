@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 schema_version: 1
 name: controlled-disaggregated
 backend:
@@ -30,11 +29,8 @@ backend:
       type: static
       config: {num_prefill: 1, num_decode: 1}
 evaluations:
-  workloads: [unit-a, unit-b]
-  defaults:
-    seed: 0
-    max_requests: 20
-
+  workloads: [flat, staircase]
+  defaults: {seed: 7, max_requests: 16}
 slo_profiles:
   - {name: interactive, ttft_ms: 300, itl_ms: 50}
 metrics:
