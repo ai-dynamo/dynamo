@@ -265,14 +265,8 @@ impl<T: OpenAIStopConditionsProvider> StopConditionsProvider for T {
                 stop.len()
             )));
         }
-        if let Some(stop_token_ids) = &stop_token_ids
-            && stop_token_ids.len() > MAX_STOP_SEQUENCES
-        {
-            return Err(worker::invalid_argument_error(format!(
-                "Maximum of {} stop token IDs allowed, got {}",
-                MAX_STOP_SEQUENCES,
-                stop_token_ids.len()
-            )));
+        if let Some(stop_token_ids) = &stop_token_ids {
+            validate::validate_stop_token_id_count(stop_token_ids)?;
         }
 
         // Use the trait method to get ignore_eos, which handles precedence
