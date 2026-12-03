@@ -198,9 +198,10 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
     session_affinity_ttl_secs: Option<u64>,
     session_affinity_mode: SessionAffinityMode,
 ) -> anyhow::Result<PreprocessedRouting> {
-    // Fail fast on an unsupported LoRA + router-mode combination BEFORE waiting for the initial
-    // worker set, so a misconfiguration surfaces immediately at startup rather than after the
-    // (possibly long) DYN_ROUTER_MIN_INITIAL_WORKERS wait.
+    // Reject an unsupported LoRA and router-mode combination before the wait below, which has
+    // no deadline. This does not report it at startup: the discovery controller starts this
+    // build only once the worker set has its `DYN_ROUTER_MIN_INITIAL_WORKERS` workers, so this
+    // and every other build-time configuration error is reported when the last of them arrives.
     validate_router_mode_for_lora(
         router_mode,
         model_manager.lora_enabled(),
@@ -391,6 +392,8 @@ mod tests {
 
     /// The wait for `DYN_ROUTER_MIN_INITIAL_WORKERS` workers has no deadline, so a pipeline
     /// build that started with one worker is still waiting when a slow second one registers.
+    /// That worker registers unready and counts: a pipeline is built while its workers are
+    /// unready.
     #[tokio::test]
     async fn initial_worker_wait_outlasts_a_slow_second_worker() {
         use dynamo_runtime::{Runtime, distributed::DistributedConfig};
@@ -427,8 +430,17 @@ mod tests {
             "the wait ended before the second worker registered"
         );
 
-        client.override_discovered_instances(vec![first_worker, first_worker.wrapping_add(1)]);
-        wait.await.unwrap().unwrap();
+        let second_worker = first_worker.wrapping_add(1);
+        client.override_discovered_instances_with_unready(
+            vec![first_worker, second_worker],
+            vec![second_worker],
+        );
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("an unready second worker did not end the wait")
+            .unwrap()
+            .unwrap();
+        assert_eq!(client.instance_ids_avail(), vec![first_worker]);
         tokio::time::resume();
         runtime.shutdown();
     }

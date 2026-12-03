@@ -1371,6 +1371,13 @@ impl Instance {
         })
     }
 
+    /// False while the instance is registered but unready. Automatic routing leaves an
+    /// unready instance out; a request that names it still reaches it.
+    #[getter]
+    fn ready(&self) -> bool {
+        self.inner.ready
+    }
+
     fn __str__(&self) -> String {
         self.inner.to_string()
     }
@@ -2164,15 +2171,17 @@ impl ModelCardInstanceId {
 
 #[pymethods]
 impl Client {
-    /// Get list of current instances.
+    /// Get the IDs of the instances that discovery lists, unready ones included.
+    /// `wait_for_instances()` returns only the ones automatic routing can select.
     /// Replaces endpoint_ids.
     fn instance_ids(&self) -> Vec<u64> {
         self.router.client.instance_ids()
     }
 
-    /// Get a snapshot of the current instances with full transport details.
-    /// Like `instance_ids()`, the result is a snapshot of the watched instance
-    /// set; pair with `wait_for_instances()` to block until instances exist.
+    /// Get a snapshot of the instances that discovery lists, with full transport
+    /// details. Like `instance_ids()`, the result includes unready instances;
+    /// `Instance.ready` tells them apart. Pair with `wait_for_instances()` to block
+    /// until an instance that automatic routing can select exists.
     fn instances(&self) -> Vec<Instance> {
         self.router
             .client

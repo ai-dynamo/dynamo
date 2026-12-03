@@ -149,7 +149,12 @@ impl RoutingHost {
         // would report the named one as unable to serve the adapter. An ID that discovery does
         // not list is rejected below. A session's hard binding is not the caller's choice of a
         // worker, and it keeps its worker.
+        //
+        // Direct mode is the exception. Its caller selected the worker, cannot see this router's
+        // inhibition, and would name the worker again for as long as the inhibition lasts, so
+        // the request is sent (#11993).
         if let Some(pin) = explicit
+            && !is_direct
             && self.inner.client.is_instance_discovered(pin.worker_id)
         {
             self.inner
@@ -164,8 +169,9 @@ impl RoutingHost {
         // An unready worker takes only the request that names it. That request's candidates come
         // from the dispatchable instances, and the named worker is free unless it is overloaded
         // itself: the free set that automatic routing reads leaves unready workers out. Every
-        // other request sees only the routable instances.
+        // other request sees only the routable instances. Only a candidate policy reads these.
         let unready_pin = explicit
+            .filter(|_| self.candidate_policy.is_some())
             .map(|pin| pin.worker_id)
             .filter(|worker_id| self.inner.client.is_instance_unready(*worker_id));
         let live_worker_ids = || match unready_pin {

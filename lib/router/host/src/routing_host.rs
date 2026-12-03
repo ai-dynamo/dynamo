@@ -79,6 +79,16 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// request that names the unready worker to bind the session in between.
 const UNREADY_REBIND_ATTEMPTS: usize = 3;
 
+/// The error of a request whose session is bound to an unready worker that it cannot leave.
+/// The caller can retry: the worker takes the session again once it is ready.
+fn unready_affinity_target() -> Error {
+    DynamoError::builder()
+        .error_type(ErrorType::Unavailable)
+        .message("session affinity target is unready")
+        .build()
+        .into()
+}
+
 pub(crate) struct PrefillDispatch<M> {
     pub(crate) metadata: M,
     pub(crate) stream: ManyOut<Annotated<LLMEngineOutput>>,
@@ -640,11 +650,7 @@ impl RoutingHost {
         if !bound_to_unready_worker(&operation) {
             return Ok(operation);
         }
-        Err(DynamoError::builder()
-            .error_type(ErrorType::Unavailable)
-            .message("session affinity target is unready")
-            .build()
-            .into())
+        Err(unready_affinity_target())
     }
 
     async fn select_with_session_affinity<T, Select, SelectionFuture>(
@@ -672,12 +678,20 @@ impl RoutingHost {
             .unwrap_or(session_id);
         // An unready worker takes only requests that name it, so a session binding to one is
         // stale. Dropping it here leaves an unready exact target one possible source, the caller.
+        //
+        // Direct mode selects no worker, so it has no other worker to move the session to. The
+        // request fails as one the caller can retry, and the binding stays for when the worker
+        // is ready.
+        let is_direct = matches!(&self.policy, RoutingPolicy::Direct);
+        let is_unready = |worker_id| self.inner.client.is_instance_unready(worker_id);
         if is_query_only {
-            let target = affinity
-                .query_target(&session_id, explicit)?
-                .filter(|target| {
-                    explicit.is_some() || !self.inner.client.is_instance_unready(target.worker_id)
-                });
+            let target = affinity.query_target(&session_id, explicit)?;
+            let bound_to_unready_worker =
+                explicit.is_none() && target.is_some_and(|target| is_unready(target.worker_id));
+            if bound_to_unready_worker && is_direct {
+                return Err(unready_affinity_target());
+            }
+            let target = target.filter(|_| !bound_to_unready_worker);
             return Ok((select(target).await?, None));
         }
 
@@ -718,9 +732,16 @@ impl RoutingHost {
             operation = reacquire().await?;
         }
         if explicit.is_none() {
-            operation = self
-                .rebind_off_unready_worker(operation, &reacquire)
-                .await?;
+            if !is_direct {
+                operation = self
+                    .rebind_off_unready_worker(operation, &reacquire)
+                    .await?;
+            } else if operation
+                .target()
+                .is_some_and(|target| is_unready(target.worker_id))
+            {
+                return Err(unready_affinity_target());
+            }
         }
         let target = operation.target().map(from_table);
         match select(target).await {

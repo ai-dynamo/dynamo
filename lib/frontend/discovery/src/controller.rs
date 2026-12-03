@@ -282,6 +282,9 @@ struct DesiredGroup {
     cohorts: HashMap<String, BTreeSet<String>>,
     cohort_order: VecDeque<String>,
     reported_rejections: HashSet<String>,
+    /// The worker count last logged as below the host's minimum for a first build, so each
+    /// count is logged once while the group waits.
+    reported_initial_worker_shortfall: Option<usize>,
     admission_tx: watch::Sender<Vec<u64>>,
     retained: Option<RetainedPipeline>,
     /// Encoder policy of the current status; a retained pipeline owns its prior policy.
@@ -297,6 +300,7 @@ impl DesiredGroup {
             cohorts: HashMap::new(),
             cohort_order: VecDeque::new(),
             reported_rejections: HashSet::new(),
+            reported_initial_worker_shortfall: None,
             admission_tx,
             retained: None,
             encoder_policy: EncoderPolicy::default(),
@@ -699,9 +703,6 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         );
         let contract_changed = status_checksum(&old_status)
             .is_some_and(|previous| previous != fingerprint || policy_changed);
-        let below_initial_workers = members.first().is_some_and(|representative| {
-            admitted_ids(&members).len() < self.host.min_initial_workers(representative)
-        });
         let mut retained_commit = status_committed_members(&old_status).cloned();
         // The contract the currently committed pipeline serves with. While a rebuild
         // is pending, `old_status` names the replacement, so the retained pipeline is
@@ -884,7 +885,11 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 generation,
                 cancellation,
                 ..
-            } if building_checksum == fingerprint && !policy_changed && !below_initial_workers => {
+            } if building_checksum == fingerprint
+                && !policy_changed
+                && initial_worker_shortfall(self.host.as_ref(), &self.desired, &member_keys)
+                    .is_none() =>
+            {
                 GroupStatus::Building {
                     mdc_checksum: fingerprint,
                     generation,
@@ -1010,17 +1015,35 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             let GroupStatus::Queued { .. } = &group.status else {
                 continue;
             };
-            let committed_members = match &group.status {
-                GroupStatus::Queued {
-                    committed_members, ..
-                } => committed_members.clone(),
-                _ => unreachable!("queued status was checked above"),
-            };
             let Some(mdc_checksum) = group.selected_checksum().map(str::to_string) else {
                 continue;
             };
             let Some(member_keys) = group.cohorts.get(&mdc_checksum) else {
                 continue;
+            };
+            // A group below its minimum stays queued and takes no build slot. It is checked
+            // again on every controller turn, so the check comes before anything is cloned.
+            if let Some((workers, min_initial_workers)) =
+                initial_worker_shortfall(self.host.as_ref(), &self.desired, member_keys)
+            {
+                if group.reported_initial_worker_shortfall != Some(workers) {
+                    group.reported_initial_worker_shortfall = Some(workers);
+                    tracing::info!(
+                        model = %key.model_name,
+                        worker_set = %key.worker_set_key,
+                        workers,
+                        min_initial_workers,
+                        "Worker set is not built until it has its initial workers"
+                    );
+                }
+                continue;
+            }
+            group.reported_initial_worker_shortfall = None;
+            let committed_members = match &group.status {
+                GroupStatus::Queued {
+                    committed_members, ..
+                } => committed_members.clone(),
+                _ => unreachable!("queued status was checked above"),
             };
             let members = member_keys
                 .iter()
@@ -1029,11 +1052,6 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             let Some(representative) = members.first().cloned() else {
                 continue;
             };
-            // The group stays queued and takes no build slot. Every membership change runs
-            // this function again.
-            if admitted_ids(&members).len() < self.host.min_initial_workers(&representative) {
-                continue;
-            }
             let video_contract = cohort_video_contract(&members);
             let encoder_policy = cohort_encoder_policy(&members);
             let excludes_images = cohort_excludes_images(&members);
@@ -1368,6 +1386,30 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             self.desired.contains_key(key) || observed.contains(key) || *revision > result.revision
         });
     }
+}
+
+/// The cohort's worker count and the host's minimum for a first build, when the cohort is
+/// below that minimum.
+///
+/// It reads the members in place. A cohort that waits for workers is checked on every
+/// controller turn, and a member holds its model card.
+fn initial_worker_shortfall<H: ControllerHost>(
+    host: &H,
+    desired: &HashMap<String, DesiredInstance>,
+    member_keys: &BTreeSet<String>,
+) -> Option<(usize, usize)> {
+    let members = || member_keys.iter().filter_map(|key| desired.get(key));
+    let min_initial_workers = host.min_initial_workers(members().next()?);
+    if min_initial_workers == 0 {
+        return None;
+    }
+    // Several members can belong to one worker.
+    let mut worker_ids = members()
+        .map(|member| member.mcid.instance_id)
+        .collect::<Vec<_>>();
+    worker_ids.sort_unstable();
+    worker_ids.dedup();
+    (worker_ids.len() < min_initial_workers).then_some((worker_ids.len(), min_initial_workers))
 }
 
 fn admitted_ids(members: &[DesiredInstance]) -> Vec<u64> {

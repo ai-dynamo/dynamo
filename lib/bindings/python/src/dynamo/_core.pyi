@@ -364,6 +364,13 @@ class Instance:
     def device_type(self) -> Optional[str]:
         """Device type, e.g. "cpu" or "cuda", or None if unspecified."""
         ...
+    @property
+    def ready(self) -> bool:
+        """
+        False while the instance is registered but unready. Automatic routing leaves
+        an unready instance out; a request that names it still reaches it.
+        """
+        ...
 
 class Client:
     """
@@ -374,24 +381,27 @@ class Client:
 
     def instance_ids(self) -> List[int]:
         """
-        Get list of current instance IDs.
+        Get the IDs of the instances that discovery lists, unready ones included.
+        ``wait_for_instances()`` returns only the IDs that automatic routing can select.
 
         Returns:
-            A list of currently available instance IDs
+            A list of the discovered instance IDs
         """
         ...
 
     def instances(self) -> List[Instance]:
         """
-        Get a snapshot of the current instances with full transport details.
+        Get a snapshot of the instances that discovery lists, with full transport
+        details.
 
         Like ``instance_ids()``, the result is a snapshot of the watched
-        instance set; pair with ``wait_for_instances()`` to block until
-        instances exist.
+        instance set and includes unready instances; ``Instance.ready`` tells
+        them apart. Pair with ``wait_for_instances()`` to block until an
+        instance that automatic routing can select exists.
 
         Returns:
-            A list of ``Instance`` for the currently available instances,
-            across all transports (TCP, NATS, ...).
+            A list of ``Instance`` for the discovered instances, across all
+            transports (TCP, NATS, ...).
         """
         ...
 

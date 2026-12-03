@@ -883,8 +883,9 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
             let _started_guard = StartedGuard(started);
             let mut kv_metrics_rx = kv_metrics_rx;
             let mut runtime_configs_rx = runtime_configs_rx;
-            let mut known_workers: HashSet<u64> =
-                instances_rx.borrow().ids().iter().copied().collect();
+            // The sorted IDs of the instances that `known_workers` was built from.
+            let mut known_worker_ids: Vec<u64> = instances_rx.borrow().ids().to_vec();
+            let mut known_workers: HashSet<u64> = known_worker_ids.iter().copied().collect();
 
             let mut known_worker_dp_ranks: HashMap<u64, std::collections::HashSet<u32>> =
                 HashMap::new();
@@ -1181,8 +1182,17 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
                             tracing::debug!(source = ?source, "endpoint instance watcher closed");
                             break;
                         }
-                        let current_instances: std::collections::HashSet<u64> =
-                            instances_rx.borrow_and_update().ids().iter().copied().collect();
+                        let current_instances: std::collections::HashSet<u64> = {
+                            let instances = instances_rx.borrow_and_update();
+                            // A worker that turns ready or unready republishes the instances
+                            // with the same IDs, so no worker was removed.
+                            if instances.ids() == known_worker_ids {
+                                continue;
+                            }
+                            known_worker_ids.clear();
+                            known_worker_ids.extend_from_slice(instances.ids());
+                            instances.ids().iter().copied().collect()
+                        };
 
                         let removed_workers: Vec<u64> = known_workers
                             .difference(&current_instances)

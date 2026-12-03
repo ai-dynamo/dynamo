@@ -1188,10 +1188,27 @@ async fn builtin_policies_reach_an_unready_worker_only_through_an_explicit_targe
             "{case}"
         );
 
-        // A session bound to the unready worker is automatic selection too: the binding is
-        // dropped and the session moves to a routable worker.
+        // A query-only request reads its session's binding and does not take the session's
+        // slot. A binding to the unready worker is not used, and it stays as it is.
         let session_id = SessionAffinityId::new("bound-to-unready");
         bind_affinity_target(&host, &session_id, AffinityTarget::worker(UNREADY)).await;
+        let mut query = affinity_request("bound-to-unready", None);
+        query.annotations.push("query_instance_id:".to_string());
+        let mut stream = host.generate(query).await.unwrap();
+        while stream.next().await.is_some() {}
+        assert_eq!(
+            dispatch.worker_ids.lock().unwrap().last(),
+            Some(&READY),
+            "{case}"
+        );
+        assert_eq!(
+            affinity.query_target(&session_id, None).unwrap(),
+            Some(AffinityTarget::worker(UNREADY)),
+            "{case}"
+        );
+
+        // A session bound to the unready worker is automatic selection too: the binding is
+        // dropped and the session moves to a routable worker.
         let mut stream = host
             .generate(affinity_request("bound-to-unready", None))
             .await
@@ -1350,30 +1367,21 @@ async fn direct_request_for_a_vanished_worker_is_not_answered_by_another() {
     runtime.shutdown();
 }
 
-/// Direct mode refuses a request for a worker that local fault detection has inhibited, ready or
-/// not, as the other router modes do. Discovery still lists the worker, so the request passes
-/// validation, and nothing else would stop it from being sent to an address that just failed.
+/// Direct mode sends a request to the worker it names while local fault detection inhibits that
+/// worker, ready or not. The caller selected the worker and cannot see this router's inhibition,
+/// so a refusal would repeat for as long as the inhibition lasts (#11993). Every other mode
+/// refuses the request as one the caller can retry.
 #[tokio::test]
 #[serial_test::serial]
-async fn direct_request_for_an_inhibited_worker_is_refused() {
+async fn only_direct_mode_sends_a_request_to_the_inhibited_worker_it_names() {
     let runtime = Runtime::from_current().unwrap();
     let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
         .await
         .unwrap();
-    let endpoint = distributed
-        .namespace("direct-inhibited-worker")
+    let component = distributed
+        .namespace("named-inhibited-worker")
         .unwrap()
         .component("workers")
-        .unwrap()
-        .endpoint("generate");
-    let (client, _source_tx) = client_with_an_unready_and_a_ready_worker(&endpoint).await;
-    let load_context = test_load_context(&client).await;
-    let dispatch = Arc::new(CompletedBuiltinDispatch::default());
-    let host = RoutingHost::builder(client.clone(), RouterMode::Direct)
-        .load_context(load_context)
-        .dispatch(dispatch.clone() as LlmDispatch)
-        .build()
-        .await
         .unwrap();
     let named = |worker: u64| {
         let mut content = request();
@@ -1381,30 +1389,120 @@ async fn direct_request_for_an_inhibited_worker_is_refused() {
         Context::new(content)
     };
 
-    for worker in [UNREADY_WORKER, READY_WORKER] {
-        let mut stream = host.generate(named(worker)).await.unwrap();
-        while stream.next().await.is_some() {}
-    }
-    assert_eq!(
-        dispatch.worker_ids.lock().unwrap().as_slice(),
-        &[UNREADY_WORKER, READY_WORKER]
-    );
+    for mode in [RouterMode::Direct, RouterMode::RoundRobin] {
+        let endpoint = component.endpoint(format!("{mode:?}").to_lowercase());
+        let (client, _source_tx) = client_with_an_unready_and_a_ready_worker(&endpoint).await;
+        let load_context = test_load_context(&client).await;
+        let dispatch = Arc::new(CompletedBuiltinDispatch::default());
+        let host = RoutingHost::builder(client.clone(), mode)
+            .load_context(load_context)
+            .dispatch(dispatch.clone() as LlmDispatch)
+            .build()
+            .await
+            .unwrap();
 
-    for worker in [UNREADY_WORKER, READY_WORKER] {
-        client.report_instance_down(worker);
-        assert!(client.is_instance_discovered(worker));
-        let error = match host.generate(named(worker)).await {
-            Err(error) => error,
-            Ok(_) => panic!("a request was sent to inhibited worker {worker}"),
+        for worker in [UNREADY_WORKER, READY_WORKER] {
+            client.report_instance_down(worker);
+            assert!(client.is_instance_discovered(worker));
+            assert!(!client.instance_ids_dispatchable().contains(&worker));
+            match (mode, host.generate(named(worker)).await) {
+                (RouterMode::Direct, Ok(mut stream)) => while stream.next().await.is_some() {},
+                (RouterMode::Direct, Err(error)) => {
+                    panic!("Direct mode refused inhibited worker {worker}: {error:#}")
+                }
+                (_, Ok(_)) => panic!("{mode:?} sent a request to inhibited worker {worker}"),
+                (_, Err(error)) => assert!(
+                    match_error_chain(error.as_ref(), &[ErrorType::CannotConnect], &[]),
+                    "{mode:?}, worker {worker}: {error:#}"
+                ),
+            }
+        }
+        let sent: &[u64] = match mode {
+            RouterMode::Direct => &[UNREADY_WORKER, READY_WORKER],
+            _ => &[],
         };
-        assert!(
-            match_error_chain(error.as_ref(), &[ErrorType::CannotConnect], &[]),
-            "{worker}: {error:#}"
+        assert_eq!(
+            dispatch.worker_ids.lock().unwrap().as_slice(),
+            sent,
+            "{mode:?}"
         );
+        drop(host);
     }
-    assert_eq!(dispatch.worker_ids.lock().unwrap().len(), 2);
+    runtime.shutdown();
+}
 
-    drop(host);
+/// Direct mode selects no worker, so a session bound to an unready worker has no other worker
+/// to move to. A request of that session that names no worker fails as one the caller can
+/// retry, the binding stays, and the session reaches its worker again once that worker is ready.
+#[tokio::test]
+#[serial_test::serial]
+async fn direct_session_bound_to_an_unready_worker_keeps_its_binding() {
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let component = distributed
+        .namespace("direct-unready-session")
+        .unwrap()
+        .component("workers")
+        .unwrap();
+
+    for affinity_mode in [
+        crate::session_affinity::SessionAffinityMode::Soft,
+        crate::session_affinity::SessionAffinityMode::Hard,
+    ] {
+        let endpoint = component.endpoint(format!("{affinity_mode:?}").to_lowercase());
+        let (client, _source_tx) = client_with_an_unready_and_a_ready_worker(&endpoint).await;
+        let load_context = test_load_context(&client).await;
+        let dispatch = Arc::new(CompletedBuiltinDispatch::default());
+        let (host, affinity) = builtin_host_with_affinity(
+            client.clone(),
+            RouterMode::Direct,
+            dispatch.clone(),
+            load_context,
+            affinity_mode,
+        )
+        .await;
+        let session_id = SessionAffinityId::new("direct-bound-to-unready");
+        let bound = AffinityTarget::worker(UNREADY_WORKER);
+        bind_affinity_target(&host, &session_id, bound).await;
+
+        for is_query_only in [false, true] {
+            let mut request = affinity_request("direct-bound-to-unready", None);
+            if is_query_only {
+                request.annotations.push("query_instance_id:".to_string());
+            }
+            let case = format!("{affinity_mode:?} affinity, query-only {is_query_only}");
+            let error = match host.generate(request).await {
+                Err(error) => error,
+                Ok(_) => panic!("{case}: the request was sent"),
+            };
+            assert!(
+                match_error_chain(error.as_ref(), &[ErrorType::Unavailable], &[]),
+                "{case}: {error:#}"
+            );
+            assert_eq!(
+                affinity.query_target(&session_id, None).unwrap(),
+                Some(bound),
+                "{case}"
+            );
+        }
+        assert!(dispatch.worker_ids.lock().unwrap().is_empty());
+
+        client
+            .override_discovered_instances_with_unready(vec![UNREADY_WORKER, READY_WORKER], vec![]);
+        let mut stream = host
+            .generate(affinity_request("direct-bound-to-unready", None))
+            .await
+            .unwrap();
+        while stream.next().await.is_some() {}
+        assert_eq!(
+            dispatch.worker_ids.lock().unwrap().as_slice(),
+            &[UNREADY_WORKER],
+            "{affinity_mode:?} affinity"
+        );
+        drop(host);
+    }
     runtime.shutdown();
 }
 

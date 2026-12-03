@@ -153,11 +153,6 @@ impl DispatchableInstances {
         &self.ids
     }
 
-    /// The unready subset of [`Self::ids`], sorted.
-    pub fn unready(&self) -> &[u64] {
-        &self.unready
-    }
-
     pub fn contains(&self, instance_id: u64) -> bool {
         self.ids.binary_search(&instance_id).is_ok()
     }
@@ -194,8 +189,6 @@ pub(crate) struct RoutingInstances {
     /// Shared with readers, and kept across rebuilds that leave the routable IDs
     /// unchanged, so they can tell one availability snapshot from another by pointer.
     routable_id_set: Arc<HashSet<u64>>,
-    /// The dispatchable IDs, shared with readers on the same terms as `routable_id_set`.
-    dispatchable_id_set: Arc<HashSet<u64>>,
     /// True after this client has observed at least one discovered instance.
     /// Once set, a later empty snapshot is authoritative rather than startup
     /// absence of information.
@@ -236,7 +229,6 @@ impl RoutingInstances {
         let next_request_overload_expiry = request_overload_deadlines.values().min().copied();
         let free_ids = Self::derive_free_ids(&routable_ids, &overloaded_ids);
         let routable_id_set = Arc::new(routable_ids.iter().copied().collect());
-        let dispatchable_id_set = Arc::new(dispatchable_ids.iter().copied().collect());
         Self {
             discovered_ids: discovered_ids.into(),
             unready_ids: unready_ids.into(),
@@ -248,12 +240,11 @@ impl RoutingInstances {
             overloaded_ids: Arc::new(overloaded_ids),
             free_ids,
             routable_id_set,
-            dispatchable_id_set,
             availability_initialized,
         }
     }
 
-    /// Overload changes on the request path, so this shares the instance lists and ID sets
+    /// Overload changes on the request path, so this shares the instance lists and the ID set
     /// and recomputes only the overloaded and free IDs.
     fn with_overload(
         &self,
@@ -273,7 +264,30 @@ impl RoutingInstances {
             request_overload_deadlines,
             overloaded_ids: Arc::new(overloaded_ids),
             routable_id_set: Arc::clone(&self.routable_id_set),
-            dispatchable_id_set: Arc::clone(&self.dispatchable_id_set),
+            availability_initialized: self.availability_initialized,
+        }
+    }
+
+    /// A worker turning ready or unready leaves the discovered and dispatchable instances as
+    /// they are, so this shares both lists and recomputes the unready, routable and free IDs.
+    fn with_unready(&self, mut unready_ids: Vec<u64>) -> Self {
+        unready_ids.sort_unstable();
+        unready_ids.dedup();
+        unready_ids.retain(|id| self.discovered_ids.binary_search(id).is_ok());
+        let routable_ids = Self::derive_routable_ids(&self.dispatchable_ids, &unready_ids);
+        let free_ids = Self::derive_free_ids(&routable_ids, &self.overloaded_ids);
+        let routable_id_set = Arc::new(routable_ids.iter().copied().collect());
+        Self {
+            discovered_ids: Arc::clone(&self.discovered_ids),
+            unready_ids: unready_ids.into(),
+            dispatchable_ids: Arc::clone(&self.dispatchable_ids),
+            routable_ids: routable_ids.into(),
+            monitor_overloaded_ids: self.monitor_overloaded_ids.clone(),
+            request_overload_deadlines: self.request_overload_deadlines.clone(),
+            next_request_overload_expiry: self.next_request_overload_expiry,
+            overloaded_ids: Arc::clone(&self.overloaded_ids),
+            free_ids,
+            routable_id_set,
             availability_initialized: self.availability_initialized,
         }
     }
@@ -309,11 +323,6 @@ impl RoutingInstances {
     fn available_ids(&self) -> Option<Arc<HashSet<u64>>> {
         self.availability_initialized
             .then(|| Arc::clone(&self.routable_id_set))
-    }
-
-    fn dispatchable_id_set(&self) -> Option<Arc<HashSet<u64>>> {
-        self.availability_initialized
-            .then(|| Arc::clone(&self.dispatchable_id_set))
     }
 
     fn dispatchable_instances(&self) -> DispatchableInstances {
@@ -354,17 +363,14 @@ impl RoutingInstances {
         Some(Arc::clone(&self.overloaded_ids))
     }
 
-    /// This rebuild of `previous`, sharing its overloaded, routable and dispatchable sets
-    /// when the rebuild left them unchanged.
+    /// This rebuild of `previous`, sharing its overloaded and routable sets when the rebuild
+    /// left them unchanged.
     fn sharing_unchanged_sets(mut self, previous: &Self) -> Self {
         if self.overloaded_ids == previous.overloaded_ids {
             self.overloaded_ids = Arc::clone(&previous.overloaded_ids);
         }
         if self.routable_ids == previous.routable_ids {
             self.routable_id_set = Arc::clone(&previous.routable_id_set);
-        }
-        if self.dispatchable_ids == previous.dispatchable_ids {
-            self.dispatchable_id_set = Arc::clone(&previous.dispatchable_id_set);
         }
         self
     }
@@ -400,14 +406,7 @@ impl RoutingInstances {
         if discovered_ids != *self.discovered_ids {
             return self.reconcile_discovered(discovered_ids, unready_ids);
         }
-        Self::from_parts(
-            discovered_ids,
-            self.dispatchable_ids.to_vec(),
-            unready_ids,
-            self.monitor_overloaded_ids.clone(),
-            self.request_overload_deadlines.clone(),
-            self.availability_initialized,
-        )
+        self.with_unready(unready_ids)
     }
 
     fn report_instance_down(&self, instance_id: u64) -> Self {
@@ -1121,14 +1120,6 @@ impl Client {
         self.routing_instances.available_ids()
     }
 
-    /// Workers a request that names its worker may be dispatched to: discovered and not
-    /// locally inhibited, unready ones included.
-    ///
-    /// `None` and `Some(empty)` mean the same as for [`Self::available_instance_ids`].
-    pub fn dispatchable_instance_ids(&self) -> Option<Arc<HashSet<u64>>> {
-        self.routing_instances.snapshot().dispatchable_id_set()
-    }
-
     /// Monitor the key-value instance source and update instance_avail.
     ///
     /// This function also performs periodic reconciliation: every `reconcile_interval`, we
@@ -1505,7 +1496,7 @@ mod tests {
     fn dispatchable_instances_keep_their_ids_sorted_and_their_unready_ids_a_subset() {
         let instances = DispatchableInstances::new(vec![8, 7, 7], vec![9, 8]);
         assert_eq!(instances.ids(), [7, 8]);
-        assert_eq!(instances.unready(), [8]);
+        assert_eq!(instances.unready, [8]);
         assert!(instances.contains(7) && instances.contains(8));
         assert!(instances.is_unready(8));
         assert!(!instances.contains(9) && !instances.is_unready(9));
@@ -1999,16 +1990,55 @@ mod tests {
                 &instances.routable_id_set,
                 &rebuilt.routable_id_set
             ));
-            assert!(Arc::ptr_eq(
-                &instances.dispatchable_id_set,
-                &rebuilt.dispatchable_id_set
-            ));
         }
 
         // The free IDs still follow the new overload state.
         assert_eq!(rebuilds[0].free_ids(), &[3]);
         assert_eq!(rebuilds[1].free_ids(), &[1]);
         assert_eq!(rebuilds[2].free_ids(), &[1, 3]);
+    }
+
+    /// A worker that turns ready or unready changes no membership, so the update shares the
+    /// discovered and dispatchable lists and keeps the overload state and the inhibition.
+    #[test]
+    fn a_readiness_update_shares_the_discovered_and_dispatchable_lists() {
+        let instances = RoutingInstances::new(vec![1, 2, 3, 4], vec![2])
+            .set_overloaded(HashSet::from([3]))
+            .report_instance_down(4);
+        // The update names an ID twice and one that discovery does not list.
+        let now_ready = instances.update_discovered(vec![4, 3, 2, 1], vec![3, 3, 9]);
+
+        assert!(Arc::ptr_eq(
+            &instances.discovered_ids,
+            &now_ready.discovered_ids
+        ));
+        assert!(Arc::ptr_eq(
+            &instances.dispatchable_ids,
+            &now_ready.dispatchable_ids
+        ));
+        assert!(Arc::ptr_eq(
+            &instances.overloaded_ids,
+            &now_ready.overloaded_ids
+        ));
+        assert_eq!(&*now_ready.unready_ids, &[3]);
+        assert_eq!(now_ready.dispatchable_ids(), &[1, 2, 3]);
+        assert_eq!(now_ready.routable_ids(), &[1, 2]);
+        assert_eq!(now_ready.free_ids(), &[1, 2]);
+        assert_eq!(
+            *now_ready.routable_id_set,
+            HashSet::from([1, 2]),
+            "the availability set follows the routable IDs"
+        );
+        assert!(now_ready.is_overloaded(3));
+
+        // An update that changes nothing keeps the availability set that readers hold.
+        let unchanged = now_ready
+            .update_discovered(vec![1, 2, 3, 4], vec![3])
+            .sharing_unchanged_sets(&now_ready);
+        assert!(Arc::ptr_eq(
+            &now_ready.routable_id_set,
+            &unchanged.routable_id_set
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2633,12 +2663,6 @@ mod tests {
         assert!(client.is_instance_discovered(worker_id));
         assert!(client.is_instance_unready(worker_id));
         assert_eq!(client.instance_ids_dispatchable(), vec![worker_id]);
-        assert!(
-            client
-                .dispatchable_instance_ids()
-                .unwrap()
-                .contains(&worker_id)
-        );
         assert!(client.instance_ids_avail().is_empty());
         assert!(client.instance_ids_free().is_empty());
         assert!(client.instance_avail_watcher().borrow().is_empty());
