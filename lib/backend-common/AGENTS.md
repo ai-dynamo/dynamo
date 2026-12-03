@@ -20,6 +20,10 @@ requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.
 `endpoint_types` parses `images`/`videos`/`audios` (→ `ModelType`) for
 the raw path alongside the LLM `chat`/`completions`/`embedding`/etc.
 
+## Worker-Side Services
+
+Besides the engine contract and `Worker`, this crate owns `admission_gate`, `first_token`, and `kv_publisher` (including `worker_query_endpoint`). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`; cross-process wire formats, subjects, and metrics follow the [N-2 rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility).
+
 ## Engine Lifecycle
 
 ```text
@@ -247,7 +251,7 @@ aggregates it when present. `usage(prompt, completion)` computes
 
 `DisaggregationMode` (`disagg.rs`) is metadata carried on `WorkerConfig`.
 `Aggregated` is the default and keeps existing callers unchanged.
-`CommonArgs` exposes the `--disaggregation-mode` flag (env
+`CommonArgs` (`args.rs`) exposes the `--disaggregation-mode` flag (env
 `DYN_DISAGGREGATION_MODE`) so engines that flatten `CommonArgs` get the
 flag automatically.
 
@@ -276,7 +280,7 @@ can't introspect leave the default `Ok(None)` (wait the budget);
 aggregated/decode engines are never polled (drain is prefill-only).
 
 `PrefillResult` and `BootstrapInfo` are re-exported from
-`dynamo-backend-common` so engines don't need a separate `dynamo-llm`
+`dynamo-backend-common` so engines don't need a separate `dynamo-frontend-protocols`
 dep just to read these fields off `PreprocessedRequest`.
 
 ## Adding a New Engine
@@ -322,6 +326,8 @@ between Worker framework code and engine implementation code is not
 visible (or relevant) outside the backend. Top-level `ErrorType::X`
 variants are reserved for non-backend code paths (pipeline transport,
 frontend parsing, router scheduling).
+
+Two constructors in `transport/status.rs` are exceptions: `transport::cancelled()` builds `ErrorType::Cancelled`, and a gRPC `UNIMPLEMENTED` status maps to `ErrorType::NotImplemented`. A gRPC `CANCELLED` status still maps to `BackendError::Cancelled`.
 
 Common nested categories: `BackendError::InvalidArgument` (engine or
 setup rejected the input), `BackendError::CannotConnect` (can't reach
@@ -557,9 +563,11 @@ Also available: `testing::mock_context()` and
 | `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` lives here. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
 | `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
-| `args.rs` | `CommonArgs` — shared CLI flags (`--namespace`, `--component`, `--disaggregation-mode`, etc.) that every engine's `Args` flattens in. `worker_config()` builds the `WorkerConfig` they describe. |
+| `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value), its parser, and `resolve_structural_tag`. |
+| `args.rs` | `CommonArgs`, the worker command-line flags a backend binary flattens; `dynamo-sidecar-common`'s `SidecarArgs` flattens it for gRPC sidecars. |
 | `disagg.rs` | `DisaggregationMode` enum (`Aggregated` / `Prefill` / `Decode` / `Encode`) with `clap::ValueEnum` derive. `registration_component()` is the component a role registers under. |
 | `error.rs` | Re-exports `DynamoError`, `ErrorType`, `BackendError` from `dynamo-runtime`, and the constructors `backend_error`, `invalid_argument`, `engine_shutdown`, `cannot_connect`, `connection_timeout`, `stream_incomplete`. No custom error types. |
+| `transport.rs`, `transport/` | The connection to an engine's native server: `GrpcEndpoint`, `HttpEndpoint`, `GrpcTransportConfig`, `GrpcChannelPool`, `startup_deadline`, gRPC status mapping (`status_to_dynamo`, `stream_status_to_dynamo`, `protocol_error`) and `Struct` <-> JSON (`json_to_struct`, `struct_to_json`). The `tonic-v14` feature adds `transport::v14` and the `_v14` codecs for engines generated against prost 0.14. |
 | `validate.rs` | Debug-build stream validator. Compiled out in release. |
 | `testing.rs` | Conformance test kit. Gated behind the `testing` feature. |
 

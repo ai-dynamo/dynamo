@@ -17,7 +17,7 @@ from .kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 
 logger = logging.getLogger(__name__)
 
-# Matches `VLLM_MOONCAKE_STORE_RUNTIME_KEY` in `lib/llm/src/kv_router/shared_cache.rs`.
+# Matches `VLLM_MOONCAKE_STORE_RUNTIME_KEY` in dynamo-model-card's `runtime_config`.
 VLLM_MOONCAKE_STORE_RUNTIME_KEY = "vllm_mooncake_store"
 MOONCAKE_STORE_CONNECTOR = "MooncakeStoreConnector"
 SUPPORTED_HASH_ALGOS = ("sha256", "sha256_cbor")

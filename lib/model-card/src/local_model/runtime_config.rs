@@ -25,6 +25,12 @@ use dynamo_parsers::tool_calling::parsers::get_available_tool_parsers;
 /// directly without type duplication.
 pub use dynamo_parsers::tool_calling::StructuralTagSchemaMode;
 
+mod vllm_mooncake_store;
+pub use vllm_mooncake_store::{
+    MAX_VLLM_LOOKUP_PREFIXES, VLLM_MOONCAKE_STORE_RUNTIME_KEY, VllmHashAlgo,
+    VllmMooncakeStoreConfig,
+};
+
 // Reserve a topology namespace so generated taints can be rebuilt without touching caller taints.
 pub const TOPOLOGY_TAINT_PREFIX: &str = "dynamo.topology/";
 
