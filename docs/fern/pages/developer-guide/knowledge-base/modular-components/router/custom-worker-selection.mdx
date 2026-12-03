@@ -28,7 +28,7 @@ For multiple compile-checked policies, see the [custom policy examples](https://
 
 ## Use a Built-In Policy First
 
-The Dynamo frontend ships built-in worker-selection policies, in [`lib/router-plugins`](https://github.com/ai-dynamo/dynamo/tree/main/lib/router-plugins). Selecting one needs router-policy YAML only — no policy crate, no rebuild, no private image. See [Worker-Selection Policies](configuration-and-tuning.md#worker-selection-policies) for the available types and how to select one.
+The Dynamo frontend ships built-in worker-selection policies, in [`lib/router/plugins`](https://github.com/ai-dynamo/dynamo/tree/main/lib/router/plugins). Selecting one needs router-policy YAML only — no policy crate, no rebuild, no private image. See [Worker-Selection Policies](configuration-and-tuning.md#worker-selection-policies) for the available types and how to select one.
 
 Write your own policy when no shipped policy expresses the rule you need. The rest of this page covers that case; a custom policy is added alongside the shipped ones, so you keep both.
 
@@ -54,8 +54,8 @@ A plugin crate depends on `dynamo-kv-router` alone and imports the module for th
 | `plugins::worker_selection` | `WorkerFilter`, `WorkerScorer`, `WorkerPicker`, `WorkerSelectionPolicy`, `WorkerSelectionRequest`, the picker's table, `WorkerSelectionPolicyContext`, `SelectionConfig`, factories, and everything in the root `plugins` module | The plugin API can change in a minor release. Each change is listed in that release's [deprecation notes](../../../../reference/general/releases/deprecations.mdx) |
 | `plugins::request_classifier` | `RequestClassifier`, `ClassifyRequest`, `ClassifyEvent`, `RequestProgress`, its registration types, and everything in the root `plugins` module | Same |
 | `plugins` | Only what both kinds share: `RouterPluginRegistry`, `WorkerInputs`, the rows both read (`WorkerCandidates`, `WorkerCandidate`, `WorkerLoadInput`, `WorkerCacheInput`), `WorkerInfo`, `RequestInfo`, `SessionContext`, and the identity types. A crate that only registers plugins imports this | Same |
-| `plugins::experimental` | One submodule per API, imported by name: the [resident block counts](#experimental-resident-block-counts) and [KVCR occupancy](#kvcr-occupancy) in `resident_blocks`, [decode progress](#experimental-decode-progress) in `decode_progress`, the dispatch gate in `dispatch_gate`, and hint policies in `hints`. An API's names move into a kind's module when it is ready | None: an item can change or be removed in any release |
-| `plugins::testing` | `SelectionCase` and `CaseWorker`, which run a policy over a request and workers that a test describes. Import it only from tests and benches | Same as the plugin API |
+| `plugins::experimental` | One submodule per API, imported by name: the [resident block counts](#experimental-resident-block-counts) and [KVCR occupancy](#kvcr-occupancy) in `resident_blocks`, [decode progress](#experimental-decode-progress) in `decode_progress`, and the dispatch gate in `dispatch_gate`. An API's names move into a kind's module when it is ready | None: an item can change or be removed in any release |
+| `plugins::testing` | `SelectionCase` and `CaseWorker`, which run a policy over a request and workers that a test describes. Import it only from tests and benches | Same as the plugin API, except `SelectionCase::dispatch_head`, which returns an experimental type and follows the dispatch gate |
 
 A policy and a classifier read workers through the same rows, so a value added to an input group reaches both.
 
@@ -388,7 +388,7 @@ Rust embedders start with the host registry, which includes the default policy, 
 ```rust
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_llm::entrypoint::input::http::HttpFrontend;
-use dynamo_llm::kv_router::plugins::router_plugin_registry;
+use dynamo_router_host::plugins::router_plugin_registry;
 
 let mut registry = router_plugin_registry();
 acme_routing_catalog::register(&mut registry)?;
@@ -429,6 +429,9 @@ Filters, scorers, and pickers receive each request as a `WorkerSelectionRequest`
 | `isl_tokens()` | Input sequence length in tokens; zero when the request has no token IDs, such as embeddings-only input |
 | `session_context()` | Optional session metadata described below |
 | `pinned_worker()` | Exact worker and rank the request must run on, if any, such as an explicit request target, a hard session binding to one rank, or the worker Dynamo chose when it previewed the route. Read-only: Dynamo offers the policy only this worker. A session binding that Dynamo passes only as `affinity_target()` is not a pin |
+| `expected_output_tokens()` | Output length expected for the request, in tokens, if the frontend that received it supplies one. The OpenAI-compatible endpoints pass the caller's estimate (`nvext.agent_hints.osl`); vLLM's `/inference/v1/generate` passes the request's `max_tokens`, which is a cap and not an estimate; the Decision APIs pass the zero or one token their scoring request generates |
+| `priority_jump()` | The caller's priority within its strict tier of the router queue; zero when the caller sent none. A larger value is served sooner under the `fcfs`, `lcfs`, and `wspt` queue policies (under `fcfs` it is a head start in seconds); `edf` does not use it. The queue treats a negative value as zero |
+| `strict_priority()` | The caller's strict priority tier; zero when the caller sent none. A queue with the `fcfs`, `lcfs`, or `wspt` policy serves a larger value first; `edf`, the default for a policy class in the policy file, does not use it |
 
 What exists only at worker selection is on the `WorkerSelectionRequest` itself:
 
@@ -438,9 +441,6 @@ What exists only at worker selection is on the `WorkerSelectionRequest` itself:
 | `block_size()` | Tokens in one KV block |
 | `tracks_prefill_tokens()` | Whether the request contributes to prefill-load tracking |
 | `affinity_target()` | Optional advisory worker and data-parallel rank from soft session affinity |
-| `expected_output_tokens()` | Optional expected output length |
-| `priority_jump()` | Scheduler priority boost. Queue policies treat negative values as zero |
-| `strict_priority()` | Strict integer priority. The queue orders larger values first |
 | `router_temperature_override()` | Optional per-request router temperature override |
 
 ### Session Context
@@ -518,8 +518,6 @@ A filter or scorer reads groups through `WorkerCandidate::cache()` or `load()`. 
 Declare `ACTIVE_REQUESTS` instead of `LOAD` when a request count is all the picker needs. It is cheaper, and `LOAD` needs the KV scheduler, which tracks each worker's active tokens and blocks.
 
 A scorer reads `KV_COPY` through `WorkerCandidate::kv_copy()`. Filters and pickers do not receive it, and declaring it there has no effect. The host picks each worker's copy offer with the [KV fetch hint](topology-aware-kv-transfer.md#kv-fetch-hints) rules, including topology islands.
-
-A policy whose scorer reads `KV_COPY` commits the selected worker to its offer, so the worker's role must run a [hint policy](hint-policies.md) that sends it, such as `kv_fetch`.
 
 This scorer charges each worker for the prompt blocks it can neither reuse nor copy. A worker without copy data still counts its own cache:
 
@@ -669,7 +667,7 @@ For example, a classifier can inspect the sequence before it queues the request:
 
 ```rust
 use dynamo_kv_router::plugins::request_classifier::{
-    ClassifierError, ClassifyRequest, RequestClassifier, WorkerCandidates,
+    ClassifyRequest, RequestClassifier, RequestClassifierError, WorkerCandidates,
 };
 
 struct InspectPrefixes;
@@ -679,7 +677,7 @@ impl RequestClassifier for InspectPrefixes {
         &mut self,
         request: ClassifyRequest,
         _workers: WorkerCandidates<'_>,
-    ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+    ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
         let _tracked_blocks = request.sequence_hashes().map(|hashes| hashes.len());
         Ok(request)
     }

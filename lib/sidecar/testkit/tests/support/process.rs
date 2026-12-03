@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dynamo_backend_common::{DisaggregationMode, LLMEngineOutput, PreprocessedRequest};
-use dynamo_llm::discovery::ModelWatcher;
-use dynamo_llm::entrypoint::RouterConfig;
+use dynamo_discovery::ModelWatcher;
 use dynamo_llm::http::service::service_v2::HttpService;
-use dynamo_llm::model_card::ModelDeploymentCard;
-use dynamo_llm::namespace::NamespaceFilter;
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_model_card::router_config::RouterConfig;
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery};
 use dynamo_runtime::distributed::{DiscoveryBackend, DistributedConfig};
+use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_runtime::pipeline::{AsyncEngine, Context, ManyOut, PushRouter, RouterMode};
 use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::storage::kv::Selector;
@@ -128,7 +128,7 @@ impl Environment {
             Router::from_client_with_options(
                 client,
                 RouterMode::RoundRobin,
-                dynamo_llm::kv_router::plugins::push_router_options(),
+                dynamo_router_host::plugins::push_router_options(),
             )
             .await
             .unwrap(),
@@ -180,7 +180,17 @@ impl Environment {
         mode: DisaggregationMode,
         deadline: u64,
     ) -> Process {
-        Process::spawn::<F>(self, endpoint, mode, deadline, false, 0)
+        self.spawn_with_args::<F>(endpoint, mode, deadline, &[])
+    }
+
+    pub fn spawn_with_args<F: ProcessFixture>(
+        &self,
+        endpoint: &str,
+        mode: DisaggregationMode,
+        deadline: u64,
+        extra: &[&str],
+    ) -> Process {
+        Process::spawn::<F>(self, endpoint, mode, deadline, false, 0, extra)
     }
 
     pub fn spawn_with_grace<F: ProcessFixture>(
@@ -189,7 +199,7 @@ impl Environment {
         mode: DisaggregationMode,
         grace_secs: u64,
     ) -> Process {
-        Process::spawn::<F>(self, endpoint, mode, 5, false, grace_secs)
+        Process::spawn::<F>(self, endpoint, mode, 5, false, grace_secs, &[])
     }
 
     pub fn spawn_env<F: ProcessFixture>(
@@ -198,7 +208,7 @@ impl Environment {
         mode: DisaggregationMode,
         deadline: u64,
     ) -> Process {
-        Process::spawn::<F>(self, endpoint, mode, deadline, true, 0)
+        Process::spawn::<F>(self, endpoint, mode, deadline, true, 0, &[])
     }
 }
 
@@ -318,6 +328,7 @@ impl Process {
         deadline: u64,
         from_env: bool,
         grace_secs: u64,
+        extra: &[&str],
     ) -> Self {
         use std::os::unix::process::CommandExt;
         let role = match mode {
@@ -332,6 +343,7 @@ impl Process {
         let stdout = env.root.path().join(format!("{role}-{index}.stdout"));
         let stderr = env.root.path().join(format!("{role}-{index}.stderr"));
         let mut command = F::command(&env.model);
+        command.args(extra);
         for (key, _) in std::env::vars_os() {
             let key_text = key.to_string_lossy();
             if key_text.starts_with("DYN_")

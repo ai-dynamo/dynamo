@@ -197,7 +197,7 @@ allow-direct-references = true
 # this also overrides the grpc_generated folder, since it is generated
 
 # Ignore data files and auto-generated files
-skip = "./.git,./.github,./lib/llm/tests/data,*.lock,*.sum"
+skip = "./.git,./.github,./lib/frontend/llm/tests/data,*.lock,*.sum"
 
 # ignore allowed words used in code
 ignore-words-list = "afterall,ser,ende"
@@ -514,6 +514,12 @@ ignore_missing_imports = true
 # import-not-found on the guarded `import PyNvVideoCodec`.
 module = ["PyNvVideoCodec", "PyNvVideoCodec.*"]
 follow_imports = "skip"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# nvidia-ml-py ships no type stubs; the vLLM self-benchmark power window reads
+# the NVML energy counters through it.
+module = ["pynvml"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
