@@ -39,27 +39,17 @@ How each candidate is scored depends on the [search strategy](#search-strategy):
 
 The profiler selects the prefill and decode engine configuration that satisfies your SLA. *What* it optimizes for — minimum GPUs, maximum throughput, or independent engines for the Planner to scale — is chosen automatically from your spec. See [How the profiler picks a configuration](#how-the-profiler-picks-a-configuration).
 
-In rapid mode the profiler runs AIConfigurator in-process, so its ranked candidate tables appear directly in the profiling job logs (`kubectl logs -f <profiling-pod>`). For a `backend: auto` request, AIConfigurator compares aggregated against disaggregated and prints a ranked table per serving mode — abridged here (real tables carry more columns, and the winning row names the concrete backend):
+In rapid mode the profiler runs the AIConfigurator search in-process. The profiling job logs (`kubectl logs -f <profiling-pod>`) name each experiment and the number of candidates it produced. For a `backend: auto` request, the profiler runs an aggregated and a disaggregated experiment for each backend. An abridged example:
 
 ```text
-agg Top Configurations: (Sorted by tokens/s/gpu)
-+------+--------------+---------------+--------+----------+--------------+-------------+----------+
-| Rank | tokens/s/gpu | tokens/s/user |  TTFT  | replicas | gpus/replica | gpus/worker | parallel |
-+------+--------------+---------------+--------+----------+--------------+-------------+----------+
-|  1   |    410.22    |     108.48    | 251.10 |    8     |      4       | 4 (=4x1x1)  |  tp4pp1  |
-|  2   |    361.33    |     107.43    | 224.48 |    4     |      8       | 8 (=8x1x1)  |  tp8pp1  |
-+------+--------------+---------------+--------+----------+--------------+-------------+----------+
-
-disagg Top Configurations: (Sorted by tokens/s/gpu)
-+------+--------------+---------------+--------+----------+------------+-------------+------------+-------------+
-| Rank | tokens/s/gpu | tokens/s/user |  TTFT  | replicas | (p)workers | (p)parallel | (d)workers | (d)parallel |
-+------+--------------+---------------+--------+----------+------------+-------------+------------+-------------+
-|  1   |    684.79    |     100.31    | 295.71 |    4     |     2      |    tp2pp1   |     1      |    tp4pp1   |
-|  2   |    684.79    |     100.16    | 295.71 |    2     |     4      |    tp2pp1   |     1      |    tp8pp1   |
-+------+--------------+---------------+--------+----------+------------+-------------+------------+-------------+
+Starting experiment: agg_vllm
+Experiment agg_vllm completed with 248 results.
+Starting experiment: disagg_vllm
+Experiment disagg_vllm completed with 31 results.
+All experiments completed in 10.34 seconds
 ```
 
-Read the tables the same way as the [AIConfigurator sizing walkthrough](../disaggregated-serving/sizing-with-aiconfigurator.mdx#read-the-recommended-parallelism): `parallel` is the tensor- and pipeline-parallel layout (`tp4pp1` means TP 4, PP 1), `gpus/worker` equals TP × PP, and the disaggregated table sizes prefill `(p)` and decode `(d)` engines separately. The profiler takes the rank-1 row of the winning experiment and renders it into the generated DGD.
+The logs do not list the ranked candidates. The profiler takes the top-ranked candidate of the winning experiment and renders it into the generated DGD. To see its parallelism and replica counts, read `status.profilingResults.selectedConfig`.
 
 </Step>
 
@@ -96,7 +86,7 @@ spec:
 
 Reach for rapid when you are getting started, iterating on SLA targets, or running in CI. It supports all three backends and both aggregated and disaggregated topologies. The tradeoff is accuracy: results are estimated, and unusual configurations can carry error.
 
-If AIC does not support your model, GPU SKU, and backend combination, the profiler falls back to a naive memory-fit calculation and logs `AIC does not support this combo — falling back to naive config generation`. The fallback may not be optimal and skips the ranked tables above, so confirm your SKU is in the [Profiler support matrix](../../developer-guide/knowledge-base/modular-components/profiler/profiler-guide.md#support-matrix) first.
+If AIC does not support your model, GPU SKU, and backend combination, the profiler falls back to a naive memory-fit calculation and logs `AIC does not support this combo — falling back to naive config generation`. The fallback may not be optimal, so confirm your SKU is in the [Profiler support matrix](../../developer-guide/knowledge-base/modular-components/profiler/profiler-guide.md#support-matrix) first.
 
 ### Thorough
 
@@ -128,7 +118,7 @@ You do not choose a picking mode. The profiler derives it from two things you al
 The Planner takes precedence: if you set both a Planner and a target load, the profiler optimizes for autoscaling. To size for a fixed load instead, leave the Planner out and set `workload.requestRate` or `workload.concurrency`.
 
 <Note>
-The picking mode is a Dynamo profiler concept, not an AIConfigurator setting — there is no picking-mode field on the DGDR and no matching flag on the `aiconfigurator` CLI. The profiler derives the mode from your spec and sets the objective it hands to AIConfigurator; AIConfigurator then ranks candidate layouts against that objective. The aggregated-versus-disaggregated winner and the rank-1 row in the [ranked tables](#pick-the-best-configuration) are AIConfigurator's ranking *within* the mode the profiler selected.
+The picking mode is a Dynamo profiler concept, not an AIConfigurator setting — there is no picking-mode field on the DGDR and no matching flag on the `aiconfigurator` CLI. The profiler derives the mode from your spec and sets the objective it hands to AIConfigurator; AIConfigurator then ranks candidate layouts against that objective. The aggregated-versus-disaggregated winner and the [top-ranked candidate](#pick-the-best-configuration) are AIConfigurator's ranking *within* the mode the profiler selected.
 </Note>
 
 ## Model and parallelization support
