@@ -15,9 +15,8 @@ pub mod request;
 
 use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use once_cell::sync::Lazy;
 use std::collections::HashMap;
 
 // Import commonly used items to avoid verbose prefixes
@@ -1200,7 +1199,7 @@ struct FamilyMerger<'a> {
 /// its one warning has rotated out of the logs. Unlabeled: the family name is in
 /// that warning, and as a label it could take as many values as there are
 /// families.
-pub(crate) static MERGE_CONFLICTS_TOTAL: Lazy<prometheus::IntCounter> = Lazy::new(|| {
+pub(crate) static MERGE_CONFLICTS_TOTAL: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
     prometheus::IntCounter::new(
         format!(
             "{}_{}",
@@ -1225,7 +1224,7 @@ pub fn register_merge_conflicts_counter(registry: &MetricsRegistry) {
 /// True the first time a help/type conflict is reported for `name` in this
 /// process, false after that.
 fn first_conflict_for(name: &str) -> bool {
-    static REPORTED: Lazy<Mutex<HashSet<String>>> = Lazy::new(Default::default);
+    static REPORTED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
     let mut reported = REPORTED.lock();
     if reported.contains(name) {
         return false;

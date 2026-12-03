@@ -55,7 +55,6 @@ uuid = { workspace = true }
 validator = { workspace = true }
 
 bitflags = { version = "2.4", features = ["serde"] }
-half = { version = "2", features = ["serde", "num-traits"] }
 json-five = { version = "0.3" }
 tokenizers = { version = "0.23.2", default-features = false, features = [
   "onig",

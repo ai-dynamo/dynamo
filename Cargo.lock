@@ -2134,12 +2134,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
 
 [[package]]
-name = "defmac"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aafbece59594ed57696a1a69e8bb3ca1683fbc9cdb41d5c02726070b2cd8f19d"
-
-[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2769,7 +2763,6 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-metrics",
  "dynamo-model-card",
- "dynamo-runtime",
  "mime",
  "serde",
  "serde_json",
@@ -3314,11 +3307,9 @@ version = "1.8.0"
 dependencies = [
  "anyhow",
  "dynamo-error",
- "once_cell",
  "parking_lot",
  "prometheus",
  "rand 0.9.4",
- "regex",
  "serde",
  "tracing",
 ]
@@ -3441,7 +3432,6 @@ dependencies = [
  "dynamo-tokenizers",
  "either",
  "futures",
- "half",
  "hf-hub",
  "json-five",
  "libc",
@@ -3602,7 +3592,6 @@ dependencies = [
  "ffmpeg-next",
  "flate2",
  "futures",
- "galil-seiferas",
  "hf-hub",
  "image",
  "insta",
@@ -4168,7 +4157,6 @@ dependencies = [
  "approx",
  "async-nats",
  "async-trait",
- "axum 0.8.4",
  "bytemuck",
  "bytes",
  "dynamo-frontend-protocols",
@@ -4180,6 +4168,7 @@ dependencies = [
  "dynamo-worker-selection",
  "flate2",
  "futures",
+ "http 1.4.1",
  "object_store 0.12.5",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -5049,16 +5038,6 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "galil-seiferas"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "794ac25cfda3fa11d2b07ff8c65889c6c03411646df54e59e606878d899e1d5a"
-dependencies = [
- "defmac",
- "unchecked-index",
 ]
 
 [[package]]
@@ -11376,12 +11355,6 @@ checksum = "e1b88fcfe09e89d3866a5c11019378088af2d24c3fbd4f0543f96b479ec90697"
 dependencies = [
  "version_check",
 ]
-
-[[package]]
-name = "unchecked-index"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeba86d422ce181a719445e51872fa30f1f7413b62becb52e95ec91aa262d85c"
 
 [[package]]
 name = "unicase"

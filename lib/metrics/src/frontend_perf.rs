@@ -4,10 +4,10 @@
 //! Frontend pipeline stage and finer-grained perf metrics.
 //! Used by both runtime (route, transport_roundtrip) and llm (preprocess, postprocess, tokenize, template, detokenize).
 
-use once_cell::sync::{Lazy, OnceCell};
 use prometheus::{
     Counter, Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry,
 };
+use std::sync::{LazyLock, OnceLock};
 
 use super::prometheus_names::{frontend_perf, labels, name_prefix};
 
@@ -19,7 +19,7 @@ fn frontend_metric_name(suffix: &str) -> String {
 
 /// Per-stage inflight request count: preprocess, route, dispatch.
 /// Labels: stage (pipeline stage), phase (prefill/decode/aggregated or empty for preprocess).
-pub static STAGE_REQUESTS: Lazy<IntGaugeVec> = Lazy::new(|| {
+pub static STAGE_REQUESTS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     IntGaugeVec::new(
         Opts::new(
             frontend_metric_name(frontend_perf::STAGE_REQUESTS),
@@ -60,7 +60,7 @@ impl Drop for StageGuard {
 }
 
 /// Per-stage latency: preprocess, route, transport_roundtrip, postprocess.
-pub static STAGE_DURATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+pub static STAGE_DURATION_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
     HistogramVec::new(
         HistogramOpts::new(
             frontend_metric_name(frontend_perf::STAGE_DURATION_SECONDS),
@@ -75,7 +75,7 @@ pub static STAGE_DURATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
 });
 
 /// Tokenization time in preprocessor (gather_tokens).
-pub static TOKENIZE_SECONDS: Lazy<Histogram> = Lazy::new(|| {
+pub static TOKENIZE_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
     Histogram::with_opts(
         HistogramOpts::new(
             frontend_metric_name(frontend_perf::TOKENIZE_SECONDS),
@@ -89,7 +89,7 @@ pub static TOKENIZE_SECONDS: Lazy<Histogram> = Lazy::new(|| {
 });
 
 /// Template application time in preprocessor (apply_template).
-pub static TEMPLATE_SECONDS: Lazy<Histogram> = Lazy::new(|| {
+pub static TEMPLATE_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
     Histogram::with_opts(
         HistogramOpts::new(
             frontend_metric_name(frontend_perf::TEMPLATE_SECONDS),
@@ -104,7 +104,7 @@ pub static TEMPLATE_SECONDS: Lazy<Histogram> = Lazy::new(|| {
 
 /// Cumulative detokenization time across all tokens (microseconds).
 /// Use `rate(total) / rate(count)` in Prometheus to derive per-token average.
-pub static DETOKENIZE_TOTAL_US: Lazy<Counter> = Lazy::new(|| {
+pub static DETOKENIZE_TOTAL_US: LazyLock<Counter> = LazyLock::new(|| {
     Counter::with_opts(Opts::new(
         frontend_metric_name(frontend_perf::DETOKENIZE_TOTAL_US),
         "Cumulative detokenization time (microseconds)",
@@ -113,7 +113,7 @@ pub static DETOKENIZE_TOTAL_US: Lazy<Counter> = Lazy::new(|| {
 });
 
 /// Total number of tokens detokenized.
-pub static DETOKENIZE_TOKEN_COUNT: Lazy<Counter> = Lazy::new(|| {
+pub static DETOKENIZE_TOKEN_COUNT: LazyLock<Counter> = LazyLock::new(|| {
     Counter::with_opts(Opts::new(
         frontend_metric_name(frontend_perf::DETOKENIZE_TOKEN_COUNT),
         "Total tokens detokenized",
@@ -122,7 +122,7 @@ pub static DETOKENIZE_TOKEN_COUNT: Lazy<Counter> = Lazy::new(|| {
 });
 
 /// Cumulative L1 tokenizer cache hits. The cache is enabled unless `DYN_TOKENIZER_CACHE=0`.
-pub static TOKENIZER_CACHE_HITS_TOTAL: Lazy<Counter> = Lazy::new(|| {
+pub static TOKENIZER_CACHE_HITS_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
     Counter::with_opts(Opts::new(
         frontend_metric_name(frontend_perf::TOKENIZER_CACHE_HITS_TOTAL),
         "Cumulative L1 tokenizer prefix-cache hits",
@@ -131,7 +131,7 @@ pub static TOKENIZER_CACHE_HITS_TOTAL: Lazy<Counter> = Lazy::new(|| {
 });
 
 /// Cumulative L1 tokenizer cache misses. The cache is enabled unless `DYN_TOKENIZER_CACHE=0`.
-pub static TOKENIZER_CACHE_MISSES_TOTAL: Lazy<Counter> = Lazy::new(|| {
+pub static TOKENIZER_CACHE_MISSES_TOTAL: LazyLock<Counter> = LazyLock::new(|| {
     Counter::with_opts(Opts::new(
         frontend_metric_name(frontend_perf::TOKENIZER_CACHE_MISSES_TOTAL),
         "Cumulative L1 tokenizer prefix-cache misses",
@@ -140,7 +140,7 @@ pub static TOKENIZER_CACHE_MISSES_TOTAL: Lazy<Counter> = Lazy::new(|| {
 });
 
 /// Tokens returned from the L1 tokenizer prefix cache, labeled by served model name.
-pub static TOKENIZER_CACHE_CACHED_TOKENS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+pub static TOKENIZER_CACHE_CACHED_TOKENS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
         Opts::new(
             frontend_metric_name(frontend_perf::TOKENIZER_CACHE_CACHED_TOKENS_TOTAL),
@@ -152,7 +152,7 @@ pub static TOKENIZER_CACHE_CACHED_TOKENS_TOTAL: Lazy<IntCounterVec> = Lazy::new(
 });
 
 /// Tokens freshly encoded after an L1 tokenizer prefix-cache lookup, labeled by served model name.
-pub static TOKENIZER_CACHE_UNCACHED_TOKENS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+pub static TOKENIZER_CACHE_UNCACHED_TOKENS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
         Opts::new(
             frontend_metric_name(frontend_perf::TOKENIZER_CACHE_UNCACHED_TOKENS_TOTAL),
@@ -164,7 +164,7 @@ pub static TOKENIZER_CACHE_UNCACHED_TOKENS_TOTAL: Lazy<IntCounterVec> = Lazy::ne
 });
 
 /// Guards idempotency for the raw `prometheus::Registry` registration path.
-static PROMETHEUS_REGISTERED: OnceCell<()> = OnceCell::new();
+static PROMETHEUS_REGISTERED: OnceLock<()> = OnceLock::new();
 
 fn register_frontend_perf_metrics_prometheus(registry: &Registry) -> Result<(), prometheus::Error> {
     registry.register(Box::new(STAGE_REQUESTS.clone()))?;

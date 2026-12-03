@@ -35,9 +35,9 @@ dynamo-protocols = { workspace = true }
 anyhow = { workspace = true }
 async-nats = { workspace = true }
 async-trait = { workspace = true }
-axum = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
+http = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 opentelemetry_sdk = { workspace = true }

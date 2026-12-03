@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
@@ -42,8 +41,8 @@ impl DataType {
             DataType::Int16 => size_of::<i16>(),
             DataType::Int32 => size_of::<i32>(),
             DataType::Int64 => size_of::<i64>(),
-            DataType::Float16 => size_of::<f16>(),
-            DataType::BFloat16 => size_of::<bf16>(),
+            DataType::Float16 => size_of::<u16>(),
+            DataType::BFloat16 => size_of::<u16>(),
             DataType::Float32 => size_of::<f32>(),
             DataType::Float64 => size_of::<f64>(),
             DataType::Bytes => 0, // variable length, return 0 as indicator
