@@ -5,7 +5,7 @@ title: Request Migration
 subtitle: Keep in-flight generations alive across worker failures and shutdown interruptions by retrying them on a healthy worker.
 ---
 
-When a worker fails mid-generation or its shutdown grace period expires, Dynamo can migrate the in-progress request to a healthy worker and continue from the point of failure — no tokens lost or duplicated, and no interruption visible to the client. Whether the tokens after that point match an uninterrupted generation depends on the engine and the sampling settings; see [Continuation After Migration](#continuation-after-migration). Migration is configured once on the **Frontend** and applies globally to every model it serves.
+When a worker fails mid-generation or its shutdown grace period expires, Dynamo can migrate the in-progress request to a healthy worker and continue from the point of failure — no tokens lost or duplicated, and no interruption visible to the client. [Continuation After Migration](#continuation-after-migration) covers when the tokens after that point match an uninterrupted generation, and the `prompt_embeds` requests that restart instead. Migration is configured once on the **Frontend** and applies globally to every model it serves.
 
 Migration is **off by default** (`--migration-limit 0`). The steps below turn it on, optionally bound its memory use, and verify it is working.
 
@@ -96,7 +96,7 @@ A rising `max_seq_len_exceeded` counter means your limit may be too low for the 
 
 ## Continuation After Migration
 
-The retry sends the original prompt plus every token already delivered, so the replacement worker rebuilds their KV cache with a prefill instead of the decode steps that first produced them (prefix-cache hits on the replacement worker skip part of it). The tokens generated after the failure, and their logprobs, are identical to an uninterrupted generation only when all of these hold:
+The retry sends the original prompt plus every token already delivered. Except for a `prompt_embeds` request (see below), the replacement worker rebuilds the delivered tokens' KV cache with a prefill instead of the decode steps that first produced them (prefix-cache hits on the replacement worker skip part of it). The tokens generated after the failure, and their logprobs, are identical to an uninterrupted generation only when all of these hold:
 
 - **The engine's prefill reproduces its decode bit for bit.** vLLM does when every worker sets `VLLM_BATCH_INVARIANT=1`, and SGLang does when every worker runs with `--enable-deterministic-inference`. Each engine's docs list the GPUs, models and attention backends these modes support, and both modes slow generation. Without these modes, the recomputed tokens can get slightly different logits, and a greedy or sampled choice can then flip later in the sequence.
 - **Sampling is greedy or seeded.** In those modes, vLLM and SGLang derive a seeded request's random draw from the seed and the token's position in the sequence, so the replacement worker draws the same value. vLLM gives a request without `seed` a new random seed on the replacement worker.
@@ -124,7 +124,7 @@ Request migration is **not supported** for requests that use guided decoding (st
 
 ## Benefits
 
-Migration preserves partial generations rather than restarting them, so individual worker failures become transparent to clients — the system continues operating with no token loss and no visible interruption, tunable per deployment via the migration limit.
+Except for requests that send `prompt_embeds`, migration preserves partial generations rather than restarting them, so individual worker failures become transparent to clients — the system continues operating with no token loss and no visible interruption, tunable per deployment via the migration limit.
 
 ## Related Documentation
 
