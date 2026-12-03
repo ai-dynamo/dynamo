@@ -4,12 +4,14 @@
 import logging
 import os
 import re
+import signal
 import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 
+import psutil
 import pytest
 import requests
 from openai import APIError
@@ -22,15 +24,21 @@ from tests.utils.managed_process import ManagedProcess, terminate_process_tree
 from tests.utils.prometheus import sum_metric_samples
 
 from .request_utils import (
+    TokenStream,
     assert_same_continuation,
     start_request,
     start_token_stream,
     validate_response,
     wait_for_response,
+    wait_for_stream_to_settle,
     wait_for_tokens,
 )
 
 logger = logging.getLogger(__name__)
+
+# An attempt whose worker sent every token before the fault tests nothing, so the
+# request is sent again, at most this many times in total.
+EXACT_CONTINUATION_FAULT_ATTEMPTS = 3
 
 
 @contextmanager
@@ -732,6 +740,108 @@ def run_migration_test(
     return replacement_worker, completed_output
 
 
+def _signal_process_tree(pid: int, sig: signal.Signals) -> None:
+    """Send ``sig`` to a process and all of its descendants, parent first."""
+    try:
+        parent = psutil.Process(pid)
+        processes = [parent, *parent.children(recursive=True)]
+    except psutil.NoSuchProcess:
+        return
+    for process in processes:
+        try:
+            process.send_signal(sig)
+        except psutil.Error:
+            pass
+
+
+def _ongoing_migration_count(frontend_port: int) -> int:
+    """Read the frontend's ongoing-request migration counter."""
+    response = requests.get(f"http://localhost:{frontend_port}/metrics", timeout=1)
+    response.raise_for_status()
+    return _parse_migration_metric(
+        response.text, FAULT_TOLERANCE_MODEL_NAME, "ongoing_request"
+    )
+
+
+def _fault_mid_generation(
+    frontend: DynamoFrontendProcess,
+    worker1: ManagedProcess,
+    worker2: ManagedProcess,
+    receiving_pattern: str,
+    prompt: str,
+    sampling: dict,
+    max_tokens: int,
+    fault_after_tokens: int,
+) -> TokenStream | None:
+    """Stream the request and SIGKILL the serving worker while it is generating.
+
+    After ``fault_after_tokens`` delivered tokens, SIGSTOP freezes both workers'
+    process trees, so the serving worker cannot finish generating however long
+    it takes to identify it. The other worker is resumed, and the tokens the
+    serving worker already sent are left to arrive. If the stream is still
+    short, SIGKILL lands mid-generation. If every token already arrived, the
+    worker finished before the freeze: it is resumed, and None reports an
+    attempt that tested nothing.
+    """
+    log_offsets = tuple(
+        os.path.getsize(worker.log_path) if worker.log_path else 0
+        for worker in (worker1, worker2)
+    )
+    thread, stream = start_token_stream(
+        frontend.frontend_port,
+        prompt=prompt,
+        max_tokens=max_tokens,
+        sampling=sampling,
+    )
+    wait_for_tokens(stream, fault_after_tokens)
+    pid1, pid2 = worker1.get_pid(), worker2.get_pid()
+    assert pid1 is not None and pid2 is not None, "A worker has no process"
+    frozen: list[int] = []
+    killed = False
+    try:
+        for pid in (pid1, pid2):
+            frozen.append(pid)
+            _signal_process_tree(pid, signal.SIGSTOP)
+        worker, worker_name, _ = determine_request_receiving_worker(
+            worker1,
+            worker2,
+            receiving_pattern=receiving_pattern,
+            log_offsets=log_offsets,
+        )
+        serving_pid, idle_pid = (pid1, pid2) if worker is worker1 else (pid2, pid1)
+        frozen.remove(idle_pid)
+        _signal_process_tree(idle_pid, signal.SIGCONT)
+        frozen_at = len(stream.token_ids)
+        wait_for_stream_to_settle(thread, stream)
+        if thread.is_alive() and len(stream.token_ids) < max_tokens:
+            logger.info(
+                "Killing frozen %s after %d tokens (%d when frozen)",
+                worker_name,
+                len(stream.token_ids),
+                frozen_at,
+            )
+            terminate_process_tree(serving_pid, immediate_kill=True, timeout=0)
+            frozen.remove(serving_pid)
+            killed = True
+    finally:
+        for pid in frozen:
+            _signal_process_tree(pid, signal.SIGCONT)
+    thread.join(timeout=240)
+    assert not thread.is_alive(), "Request did not complete"
+    assert stream.error is None, stream.error
+    if not killed:
+        return None
+    assert stream.worker_ids, "The stream did not report its worker IDs"
+    if len(stream.worker_ids) == 1:
+        # The last token was already on its way when the worker was frozen, so
+        # the kill caused no migration, and no second worker is left to retry.
+        assert (
+            _ongoing_migration_count(frontend.frontend_port) == 0
+        ), "The frontend counted a migration, but the stream reported one worker"
+        pytest.skip(f"{worker_name} sent all {max_tokens} tokens before it was frozen")
+    return stream
+
+
 def run_exact_continuation_test(
     frontend: DynamoFrontendProcess,
     worker1: ManagedProcess,
@@ -741,12 +851,17 @@ def run_exact_continuation_test(
     max_tokens: int,
     fault_after_tokens: int,
 ) -> None:
-    """Kill the serving worker mid-stream and require the uninterrupted output.
+    """Kill the serving worker mid-generation and require the uninterrupted output.
 
-    Runs the request once without a fault, then again with a SIGKILL of the
-    serving worker after ``fault_after_tokens`` delivered tokens. The migrated
-    run must return the same token IDs and bit-identical logprobs. Use it only
-    with engines in their batch-invariant mode, where prefill reproduces decode.
+    Runs the request once without a fault, then again with the serving worker
+    killed mid-generation (see ``_fault_mid_generation``). An attempt whose
+    worker finished before the fault is sent again. The migrated run must return
+    the same token IDs and bit-identical logprobs. Use it only with engines in
+    their batch-invariant mode, where prefill reproduces decode, and with prefix
+    caching off, so the replacement worker recomputes every delivered token.
+
+    There is no retry on a mismatch: exactness is the property under test, and
+    the invariant modes make it reachable (see tests/README.md on retries).
     """
     prompt = "Tell me a long long long story about yourself?"
     thread, reference = start_token_stream(
@@ -760,29 +875,31 @@ def run_exact_continuation_test(
     assert reference.error is None, reference.error
     assert len(reference.token_ids) == max_tokens
 
-    log_offsets = tuple(
-        os.path.getsize(worker.log_path) if worker.log_path else 0
-        for worker in (worker1, worker2)
-    )
-    thread, migrated = start_token_stream(
-        frontend.frontend_port,
-        prompt=prompt,
-        max_tokens=max_tokens,
-        sampling=sampling,
-    )
-    worker, worker_name, _ = determine_request_receiving_worker(
-        worker1,
-        worker2,
-        receiving_pattern=receiving_pattern,
-        log_offsets=log_offsets,
-    )
-    wait_for_tokens(migrated, fault_after_tokens)
-    assert thread.is_alive(), "Request completed before the worker fault"
-    logger.info("Killing %s after %d tokens", worker_name, len(migrated.token_ids))
-    terminate_process_tree(worker.get_pid(), immediate_kill=True, timeout=0)
-    thread.join(timeout=240)
-    assert not thread.is_alive(), "Migrated request did not complete"
-    assert migrated.error is None, migrated.error
+    migrated: TokenStream | None = None
+    for attempt in range(1, EXACT_CONTINUATION_FAULT_ATTEMPTS + 1):
+        migrated = _fault_mid_generation(
+            frontend,
+            worker1,
+            worker2,
+            receiving_pattern,
+            prompt,
+            sampling,
+            max_tokens,
+            fault_after_tokens,
+        )
+        if migrated is not None:
+            break
+        logger.warning(
+            "Attempt %d: the serving worker sent all %d tokens before it was "
+            "frozen; sending the request again",
+            attempt,
+            max_tokens,
+        )
+    if migrated is None:
+        pytest.skip(
+            "The serving worker finished before the fault in all "
+            f"{EXACT_CONTINUATION_FAULT_ATTEMPTS} attempts, so none tested migration"
+        )
 
     assert_same_continuation(migrated, reference)
     verify_migration_metrics(

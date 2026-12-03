@@ -254,6 +254,7 @@ class DynamoWorkerProcess(ManagedProcess):
         max_model_len: Maximum input-plus-output context exposed by the worker
         batch_invariant: Run vLLM with VLLM_BATCH_INVARIANT=1
         enforce_eager: Disable CUDA graphs and torch.compile
+        prefix_caching: Keep vLLM's prefix cache enabled
     """
 
     def __init__(
@@ -265,6 +266,7 @@ class DynamoWorkerProcess(ManagedProcess):
         max_model_len: int = 8192,
         batch_invariant: bool = False,
         enforce_eager: bool = True,
+        prefix_caching: bool = True,
     ):
         self.worker_id = worker_id
         allocated_ports: list[int] = []
@@ -304,6 +306,7 @@ class DynamoWorkerProcess(ManagedProcess):
             "--model",
             FAULT_TOLERANCE_MODEL_NAME,
             *(["--enforce-eager"] if enforce_eager else []),
+            *([] if prefix_caching else ["--no-enable-prefix-caching"]),
             "--max-model-len",
             str(max_model_len),
             "--max-num-seqs",
@@ -635,6 +638,7 @@ def test_request_migration_vllm_decode(
 
 @pytest.mark.timeout(300)  # ~63 s per case; headroom for a cold compile cache
 @pytest.mark.nightly
+@pytest.mark.h100  # validated on H100 only
 @pytest.mark.profiled_vram_gib(4.9)  # measured NVML peak with two workers
 @pytest.mark.requested_vllm_kv_cache_bytes(331_711_000)
 @EXACT_SAMPLING_PARAMETERS
@@ -665,6 +669,10 @@ def test_request_migration_vllm_exact_continuation(
                 # Keep CUDA graphs on (the serving default): with --enforce-eager
                 # this test also passed without VLLM_BATCH_INVARIANT=1.
                 enforce_eager=False,
+                # The replacement worker served the uninterrupted run; with its
+                # prefix cache on, it would reuse that run's KV instead of
+                # recomputing the delivered tokens.
+                prefix_caching=False,
             )
             for worker_id in ("worker1", "worker2")
         )

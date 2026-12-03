@@ -150,10 +150,15 @@ def start_request(
 
 @dataclass
 class TokenStream:
-    """Completion token IDs and their logprobs, in delivery order."""
+    """Completion token IDs and their logprobs, in delivery order.
+
+    ``worker_ids`` lists the workers that generated the stream, one entry per
+    change of worker, so a migrated stream lists two.
+    """
 
     token_ids: list[int] = field(default_factory=list)
     logprobs: list[float] = field(default_factory=list)
+    worker_ids: list[int] = field(default_factory=list)
     error: Exception | None = None
 
 
@@ -180,7 +185,7 @@ def start_token_stream(
         "extra_body": {
             "ignore_eos": True,
             "min_tokens": max_tokens,
-            "nvext": {"extra_fields": ["completion_token_ids"]},
+            "nvext": {"extra_fields": ["completion_token_ids", "worker_id"]},
         },
     }
 
@@ -199,6 +204,9 @@ def start_token_stream(
                     f"chunk has {len(token_ids)} token IDs but "
                     f"{len(logprobs)} logprobs"
                 )
+                worker_id = (nvext.get("worker_id") or {}).get("decode_worker_id")
+                if worker_id is not None and stream.worker_ids[-1:] != [worker_id]:
+                    stream.worker_ids.append(worker_id)
                 stream.logprobs.extend(logprobs)
                 stream.token_ids.extend(token_ids)
         except Exception as error:  # surfaced by the caller after join()
@@ -225,6 +233,33 @@ def wait_for_tokens(
         f"Only {len(stream.token_ids)}/{num_tokens} tokens arrived "
         f"within {max_wait_time}s"
     )
+
+
+def wait_for_stream_to_settle(
+    thread: threading.Thread,
+    stream: TokenStream,
+    quiet_time: float = 1.0,
+    max_wait_time: float = 10.0,
+) -> None:
+    """Return once no token has arrived for ``quiet_time`` or the stream ended.
+
+    Call it after freezing the serving worker: the tokens the worker sent before
+    the freeze are still on their way, and nothing arrives after them.
+    """
+    deadline = time.monotonic() + max_wait_time
+    count, last_change = len(stream.token_ids), time.monotonic()
+    while thread.is_alive():
+        now = time.monotonic()
+        if len(stream.token_ids) != count:
+            count, last_change = len(stream.token_ids), now
+        elif now - last_change >= quiet_time:
+            return
+        if now >= deadline:
+            pytest.fail(
+                f"Tokens kept arriving for {max_wait_time}s after the serving "
+                "worker was frozen"
+            )
+        time.sleep(0.01)
 
 
 def assert_same_continuation(migrated: TokenStream, reference: TokenStream) -> None:

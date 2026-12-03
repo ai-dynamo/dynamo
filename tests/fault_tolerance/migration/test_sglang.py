@@ -882,6 +882,7 @@ def test_request_migration_sglang_spec_decoding(
 
 @pytest.mark.timeout(SGLANG_MIGRATION_TEST_TIMEOUT_S)
 @pytest.mark.nightly
+@pytest.mark.h100  # validated on H100 only
 @pytest.mark.profiled_vram_gib(5.4)  # measured NVML peak 5.3 GiB with two workers
 @pytest.mark.requested_sglang_kv_tokens(1024)
 @pytest.mark.parametrize(
@@ -916,7 +917,13 @@ def test_request_migration_sglang_exact_continuation(
                 worker_id,
                 frontend.frontend_port,
                 max_model_len=AGGREGATED_MAX_MODEL_LEN,
-                extra_args=["--enable-deterministic-inference"],
+                # The replacement worker served the uninterrupted run; with the
+                # radix cache on, it would reuse that run's KV instead of
+                # recomputing the delivered tokens.
+                extra_args=[
+                    "--enable-deterministic-inference",
+                    "--disable-radix-cache",
+                ],
                 # Keep CUDA graphs on (the serving default): without them, the
                 # greedy case also passed without deterministic inference.
                 cuda_graph=True,
