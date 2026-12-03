@@ -1783,7 +1783,7 @@ async fn chat_allowed_tools_preserves_catalog_and_limits_dispatched_tools() {
 
 #[tokio::test]
 #[serial]
-async fn chat_allowed_tools_blocks_disallowed_backend_calls() {
+async fn chat_allowed_tools_blocks_disallowed_or_conflicting_backend_calls() {
     let env = [
         BASE_ENV.as_slice(),
         &[(DYN_ENABLE_STREAMING_TOOL_DISPATCH, Some("1"))],
@@ -1791,8 +1791,15 @@ async fn chat_allowed_tools_blocks_disallowed_backend_calls() {
     .concat();
     temp_env::async_with_vars(env, async {
         let script = chat_allowed_tools_script("delete");
-        let svc = HarnessService::start([script.clone(), script]).await;
-        for stream in [false, true] {
+        let mut conflicting = chat_allowed_tools_script("lookup");
+        conflicting[1].data.as_mut().unwrap().inner.choices[0]
+            .delta
+            .tool_calls
+            .as_mut()
+            .unwrap()[0]
+            .id = Some("conflicting-id".to_string());
+        let svc = HarnessService::start([script.clone(), script, conflicting]).await;
+        for stream in [false, true, true] {
             let response = post_json(
                 &svc,
                 "/v1/chat/completions",
