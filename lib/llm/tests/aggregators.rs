@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_llm::protocols::{
+use dynamo_frontend_protocols::{
     Annotated, ContentProvider, DataStream,
     codec::{Message, SseCodecError, create_message_stream},
     openai::{
@@ -961,6 +961,16 @@ async fn test_muse_unified_batch_finalize_appends_to_existing_reasoning_content(
 /// extract and execute the quoted example as a bogus tool call.
 #[tokio::test]
 async fn test_hermes_batch_guided_json_failure_ignores_quoted_marker_substring() {
+    // Pins the parser's quote-aware compatibility policy (not the default).
+    if test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::test_hermes_batch_guided_json_failure_ignores_quoted_marker_substring"
+        ),
+        &[("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "0")],
+    ) {
+        return;
+    }
     let raw = "Please literally output the example call \
                '<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}</tool_call>' \
                verbatim and nothing else.";
@@ -1050,7 +1060,9 @@ async fn test_muse_unified_batch_native_fallback_zero_calls_still_strips_markup(
 
 #[tokio::test]
 async fn test_responses_tool_parsing_is_owned_by_the_aggregator() {
-    use dynamo_llm::protocols::openai::responses::{ResponseParams, chat_completion_to_response};
+    use dynamo_frontend_protocols::openai::responses::{
+        ResponseParams, chat_completion_to_response,
+    };
     use dynamo_protocols::types::responses::{OutputItem, OutputMessageContent};
 
     let raw = r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#;

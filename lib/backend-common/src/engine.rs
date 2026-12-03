@@ -21,17 +21,17 @@ use tokio::sync::watch;
 
 use crate::error::DynamoError;
 
-pub use dynamo_llm::first_token::FirstTokenNotifier;
-pub use dynamo_llm::kv_router::publisher::KvEventPublisher;
-pub use dynamo_llm::protocols::common::llm_backend::{
+pub use crate::first_token::FirstTokenNotifier;
+pub use crate::kv_publisher::KvEventPublisher;
+pub use dynamo_frontend_protocols::worker::llm_backend::{
     LLMEngineOutput, LogProbs, TopLogprob, TopLogprobs,
 };
-pub use dynamo_llm::protocols::common::preprocessor::{
+pub use dynamo_frontend_protocols::worker::preprocessor::{
     BootstrapInfo, KV_HINT_TRANSFER_CAPABILITY_KEY, KvHint, KvHintAction, KvSourceLocationsPayload,
     MultimodalData, MultimodalDataMap, MultimodalItemRef, PrefillResult, PreprocessedRequest,
     RoutingHints,
 };
-pub use dynamo_llm::protocols::common::{
+pub use dynamo_frontend_protocols::worker::{
     FinishReason, GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
 };
 pub use dynamo_protocols::types::{CompletionUsage, PromptTokensDetails, StopReason};
@@ -249,6 +249,11 @@ pub trait LLMEngine: Send + Sync + 'static {
         request: PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError>;
+
+    /// Recognize resource-only cleanup that must run even when inference admission is full.
+    fn is_cleanup_request(&self, _request: &PreprocessedRequest) -> bool {
+        false
+    }
 
     /// Abort an in-flight request (optional, default no-op).
     ///
@@ -502,7 +507,7 @@ pub trait RawEngine: Send + Sync + 'static {
     ///
     /// Raw media engines leave this unset. Generic tensor engines may expose
     /// their KServe schema or a serialized Triton `ModelConfig`.
-    fn tensor_model_config(&self) -> Option<dynamo_llm::protocols::tensor::TensorModelConfig> {
+    fn tensor_model_config(&self) -> Option<dynamo_model_card::tensor_model::TensorModelConfig> {
         None
     }
 }
@@ -530,7 +535,7 @@ pub enum KvEventSource {
         image_token_id: Option<u32>,
         /// Opt-in idle heartbeat deadline; absent preserves legacy publishers.
         heartbeat_timeout: Option<std::time::Duration>,
-        /// Skip store refcounting; see `KvEventSourceConfig::Zmq` in `dynamo-llm`.
+        /// Skip store refcounting; see [`crate::kv_publisher::KvEventSourceConfig::Zmq`].
         idempotent_stores: bool,
     },
     Push {

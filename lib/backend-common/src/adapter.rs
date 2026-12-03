@@ -15,9 +15,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use dynamo_llm::first_token::FirstTokenSource;
-use dynamo_llm::protocols::common::llm_backend::LLMEngineOutput;
-use dynamo_llm::protocols::common::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_runtime::engine::AsyncEngineContext;
 use dynamo_runtime::pipeline::{
     AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
@@ -34,32 +33,24 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use crate::disagg::DisaggregationMode;
 use crate::engine::{FinishReason, FirstTokenNotifier, GenerateContext, LLMEngine, RawEngine};
 use crate::error::{BackendError, DynamoError, ErrorType};
+use crate::first_token::FirstTokenSource;
 
 const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Test-only override count. Compiled out of release builds — tests acquire
 /// an `OtlpExportOverride` RAII guard to force-enable the recording
-/// fast-path without touching `OTEL_EXPORT_ENABLED` (which would require
-/// `unsafe { set_var }` and race with concurrent `getenv`). Multiple guards
-/// stack; the default is restored when the last drops.
+/// fast-path without initializing logging with an OTLP trace exporter.
+/// Multiple guards stack; the default is restored when the last drops.
 #[cfg(test)]
 static OTLP_EXPORT_OVERRIDES: AtomicUsize = AtomicUsize::new(0);
 
-/// OTLP-export gate. When the runtime isn't exporting traces (the operator
-/// hasn't set `OTEL_EXPORT_ENABLED=1`), the per-chunk ttft capture and
-/// terminal attribute writes are dead work — the span has nowhere to go but
-/// the local `tracing` event stream, which doesn't read these fields. The
-/// span itself still gets created so log events stay correlated with the
-/// request_id.
-///
-/// Read uncached (~tens of ns per request) — small cost, but it removes a
-/// class of test-ordering hazards that a cached version would introduce.
+/// Check if OTLP trace-export is enabled.
 fn is_otlp_export_enabled() -> bool {
     #[cfg(test)]
     if OTLP_EXPORT_OVERRIDES.load(Ordering::Relaxed) > 0 {
         return true;
     }
-    dynamo_runtime::config::env_is_truthy("OTEL_EXPORT_ENABLED")
+    dynamo_runtime::logging::otlp_traces_export_installed()
 }
 
 /// On drop, marks the `engine.generate` span as cancelled unless
@@ -265,6 +256,25 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
         let (request, handle) = input.into_parts();
         let ctx: Arc<dyn AsyncEngineContext> = handle.context();
+        let is_release = request
+            .extra_args
+            .as_ref()
+            .and_then(|args| {
+                args.get(dynamo_frontend_protocols::worker::preprocessor::RELEASE_ENCODER_RESULT)
+            })
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if is_release
+            && (!self.mode.is_encode()
+                || !request.is_encoder_result_release()
+                || !self.engine.is_cleanup_request(&request))
+        {
+            return Err(DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+                .message("unsupported or malformed encoder result release")
+                .build()
+                .into());
+        }
 
         // Per-request worker-side span. Nests under `handle_payload` (set up
         // by the runtime's NATS ingress) so the trace tree has a contiguous
@@ -322,10 +332,10 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         // Capture this worker's trace identity once, for stamping on the
         // first non-empty chunk. Yields None when `DistributedTraceIdLayer`
         // is not installed.
-        let worker_trace_link: Option<dynamo_llm::protocols::common::preprocessor::TraceLink> = {
+        let worker_trace_link: Option<dynamo_frontend_protocols::worker::preprocessor::TraceLink> = {
             let link = span.in_scope(|| {
                 dynamo_runtime::logging::get_distributed_tracing_context().map(|tc| {
-                    dynamo_llm::protocols::common::preprocessor::TraceLink {
+                    dynamo_frontend_protocols::worker::preprocessor::TraceLink {
                         trace_id: tc.trace_id,
                         span_id: tc.span_id,
                     }
@@ -340,10 +350,8 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             link
         };
 
-        // Decode workers defer engine.abort() until first-token to protect
-        // in-flight NIXL transfers. The Sender goes to the engine (via
-        // GenerateContext + the stream wrapper's auto-fire); the Receiver
-        // gates the monitor's abort call.
+        let is_encoder_control = self.mode.is_encode() && (request.is_probe || is_release);
+        // Decode must receive staged KV before it can be aborted.
         let (ft_tx, mut ft_rx) = if self.mode.is_decode() {
             let (tx, rx) = watch::channel(false);
             (Some(tx), Some(rx))
@@ -444,7 +452,15 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         });
 
         #[cfg(debug_assertions)]
-        let chunks = crate::validate::wrap(chunks, self.mode);
+        let chunks = crate::validate::wrap(
+            chunks,
+            if is_encoder_control {
+                // Probes and releases acknowledge completion without exporting a handoff.
+                DisaggregationMode::Aggregated
+            } else {
+                self.mode
+            },
+        );
         let guard = CancelMonitorGuard {
             stream: Some(chunks),
             drop_tx: Some(drop_tx),
@@ -457,7 +473,8 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         // their handoff payload (disaggregated_params and encoder_result
         // respectively), so both need the worker_trace_link stamped on
         // the terminal even when the chunk has no tokens.
-        let is_handoff_terminal_mode = self.mode.is_prefill() || self.mode.is_encode();
+        let is_handoff_terminal_mode =
+            self.mode.is_prefill() || (self.mode.is_encode() && !is_encoder_control);
         let finalizer_span = span.clone();
         let engine_cleanup = self.engine_cleanup.clone();
         let mapped = async_stream::stream! {
@@ -733,7 +750,7 @@ mod tests {
     use super::*;
     use crate::engine::{EngineConfig, FinishReason, LLMEngineOutputExt, chunk, usage};
     use crate::error::{BackendError, DynamoError, ErrorType};
-    use dynamo_llm::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_runtime::pipeline::Context;
     use futures::StreamExt;
     use futures::stream::BoxStream;
@@ -781,6 +798,15 @@ mod tests {
     impl LLMEngine for MockEngine {
         async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
             Ok(EngineConfig::default())
+        }
+
+        fn is_cleanup_request(&self, request: &PreprocessedRequest) -> bool {
+            // The adapter must validate shape even when an engine only checks intent.
+            request
+                .extra_args
+                .as_ref()
+                .and_then(|args| args.get("release_encoder_result"))
+                == Some(&serde_json::Value::Bool(true))
         }
 
         async fn generate(
@@ -1308,61 +1334,59 @@ mod tests {
         );
     }
 
-    /// Aggregated-mode fires `engine.abort()` immediately — only decode
-    /// opts into deferral.
     #[tokio::test(start_paused = true)]
-    async fn aggregated_fires_abort_immediately() {
-        let (engine, release, abort_calls) = ParkedEngine::new();
-        let adapter = EngineAdapter::new(engine, DisaggregationMode::Aggregated);
+    async fn non_decode_modes_abort_immediately() {
+        for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Prefill] {
+            let (engine, release, abort_calls) = ParkedEngine::new();
+            let adapter = EngineAdapter::new(engine, mode);
+            let input = Context::new(make_request(vec![1]));
+            let ctrl = input.context();
+            let mut stream = adapter.generate(input).await.unwrap();
 
-        let input: Context<PreprocessedRequest> = Context::new(make_request(vec![1]));
-        let ctrl = input.context();
-        let mut stream = adapter.generate(input).await.unwrap();
-
-        ctrl.stop_generating();
-        tokio::time::advance(std::time::Duration::from_millis(100)).await;
-        assert_eq!(
-            abort_calls.load(Ordering::SeqCst),
-            1,
-            "aggregated worker must fire abort immediately on cancellation"
-        );
-
-        release.notify_one();
-        while stream.next().await.is_some() {}
+            ctrl.stop_generating();
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert_eq!(abort_calls.load(Ordering::SeqCst), 1, "{mode:?}");
+            release.notify_one();
+            while stream.next().await.is_some() {}
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert_eq!(abort_calls.load(Ordering::SeqCst), 1, "{mode:?}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn cancellation_followed_by_stream_drop_still_aborts() {
-        const REQUESTS: usize = 64;
-        let (engine, _release, abort_calls) = ParkedEngine::new();
-        let engine_lifetime = Arc::downgrade(&engine);
-        let adapter = EngineAdapter::new(engine, DisaggregationMode::Aggregated);
+        for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Encode] {
+            const REQUESTS: usize = 64;
+            let (engine, _release, abort_calls) = ParkedEngine::new();
+            let engine_lifetime = Arc::downgrade(&engine);
+            let adapter = EngineAdapter::new(engine, mode);
 
-        // Exercise the monitor's randomized select order with both signals ready.
-        for _ in 0..REQUESTS {
-            let input = Context::new(make_request(vec![1]));
-            let ctrl = input.context();
-            let mut stream = adapter.generate(input).await.unwrap();
-            assert!(futures::poll!(stream.next()).is_pending());
-            tokio::task::yield_now().await;
-
-            ctrl.stop_generating();
-            drop(stream);
-        }
-        drop(adapter);
-
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while engine_lifetime.strong_count() != 0 {
+            // Exercise the monitor's randomized select order with both signals ready.
+            for _ in 0..REQUESTS {
+                let input = Context::new(make_request(vec![1]));
+                let ctrl = input.context();
+                let mut stream = adapter.generate(input).await.unwrap();
+                assert!(futures::poll!(stream.next()).is_pending());
                 tokio::task::yield_now().await;
+
+                ctrl.stop_generating();
+                drop(stream);
             }
-        })
-        .await
-        .expect("cancellation monitors did not finish");
-        assert_eq!(
-            abort_calls.load(Ordering::SeqCst),
-            REQUESTS,
-            "every cancelled request must call engine.abort despite stream teardown"
-        );
+            drop(adapter);
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while engine_lifetime.strong_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancellation monitors did not finish");
+            assert_eq!(
+                abort_calls.load(Ordering::SeqCst),
+                REQUESTS,
+                "every cancelled request must call engine.abort despite stream teardown"
+            );
+        }
     }
 
     /// Engine that fires the side-channel first-token notify on entry and
@@ -1830,7 +1854,7 @@ mod tests {
     /// the regression.
     #[tokio::test]
     async fn auto_span_handles_malformed_hex_gracefully() {
-        use dynamo_llm::protocols::common::preprocessor::TraceLink;
+        use dynamo_frontend_protocols::worker::preprocessor::TraceLink;
 
         let (captured, _guard) = install_capture();
         let (engine, _abort) = MockEngine::new(vec![chunk::token(1), LLMEngineOutput::length()]);
@@ -1864,7 +1888,7 @@ mod tests {
     /// trace the request's migration path.
     #[tokio::test]
     async fn auto_span_records_migration_link() {
-        use dynamo_llm::protocols::common::preprocessor::TraceLink;
+        use dynamo_frontend_protocols::worker::preprocessor::TraceLink;
 
         let (captured, _guard) = install_capture();
         let (engine, _abort) = MockEngine::new(vec![chunk::token(1), LLMEngineOutput::length()]);
@@ -2043,6 +2067,78 @@ mod tests {
             .expect("prefill terminal with no tokens must be stamped via fallback");
         assert_eq!(link.trace_id, trace_id);
         assert_eq!(link.span_id, span_id);
+    }
+
+    #[tokio::test]
+    async fn encode_release_acknowledges_without_a_handoff_or_trace_link() {
+        let (_guard, _, _) = install_trace_context_injection();
+        let (engine, _) = MockEngine::new(vec![LLMEngineOutput::stop()]);
+        let adapter = EngineAdapter::new(engine, DisaggregationMode::Encode);
+        let mut request = make_request(Vec::new());
+        request.encoder_result = Some(serde_json::json!({"opaque": "encoder-cache"}));
+        request.extra_args = Some(serde_json::json!({"release_encoder_result": true}));
+        let stream = adapter.generate(Context::new(request)).await.unwrap();
+        let chunks: Vec<_> = stream.collect().await;
+
+        assert_eq!(chunks.len(), 1);
+        let ack = chunks[0]
+            .data
+            .as_ref()
+            .expect("successful release acknowledgement");
+        assert_eq!(ack.finish_reason, Some(FinishReason::Stop));
+        assert!(ack.token_ids.is_empty());
+        assert!(ack.encoder_result.is_none());
+        assert!(ack.worker_trace_link.is_none());
+    }
+
+    #[tokio::test]
+    async fn malformed_encoder_release_cannot_run_as_inference() {
+        let (engine, _) = MockEngine::new(Vec::new());
+        let adapter = EngineAdapter::new(engine, DisaggregationMode::Encode);
+        let mut request = make_request(vec![1]);
+        request.encoder_result = Some(serde_json::json!({"ref": "original"}));
+        request.extra_args = Some(serde_json::json!({"release_encoder_result": true}));
+        let error = adapter.generate(Context::new(request)).await.err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<DynamoError>().unwrap().error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+    }
+
+    #[tokio::test]
+    async fn encoder_release_is_rejected_by_backends_without_cleanup_support() {
+        let (engine, _, _) = ParkedEngine::new();
+        let adapter = EngineAdapter::new(engine, DisaggregationMode::Encode);
+        let mut request = make_request(Vec::new());
+        request.encoder_result = Some(serde_json::json!({"ref": "original"}));
+        request.extra_args = Some(serde_json::json!({"release_encoder_result": true}));
+        let error = adapter.generate(Context::new(request)).await.err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<DynamoError>().unwrap().error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+    }
+
+    #[tokio::test]
+    async fn encode_health_probe_acknowledges_without_a_handoff_or_trace_link() {
+        let (_guard, _, _) = install_trace_context_injection();
+        let (engine, _) = MockEngine::new(vec![LLMEngineOutput::stop()]);
+        let adapter = Arc::new(EngineAdapter::new(engine, DisaggregationMode::Encode));
+        let probe = JsonProbeAdapter::new(adapter);
+        let stream = probe
+            .generate(Context::new(serde_json::json!({
+                "token_ids": [1], "_HEALTH_CHECK": true,
+                "multi_modal_data": {"image": [{"Url": "https://example.com/image.png"}]}
+            })))
+            .await
+            .unwrap();
+        let chunks: Vec<_> = stream.collect().await;
+        assert_eq!(chunks.len(), 1);
+        assert!(!chunks[0].is_error());
+        let ack: LLMEngineOutput = serde_json::from_value(chunks[0].data.clone().unwrap()).unwrap();
+        assert_eq!(ack.finish_reason, Some(FinishReason::Stop));
+        assert!(ack.encoder_result.is_none());
+        assert!(ack.worker_trace_link.is_none());
     }
 
     /// Encode terminal with no token chunks (handoff via
