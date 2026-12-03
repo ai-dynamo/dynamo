@@ -9,7 +9,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use dynamo_backend_common::args::{StructuralTagFlag, resolve_structural_tag};
+use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, GenerateContext,
     KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, ModelInput,
@@ -18,7 +19,6 @@ use dynamo_backend_common::{
 use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
 use futures::stream::BoxStream;
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -922,10 +922,10 @@ mod tests {
 
     use std::num::NonZeroUsize;
 
-    use dynamo_backend_common::args::StructuralTagFlag;
+    use dynamo_backend_common::structural_tag::StructuralTagFlag;
+    use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
     use dynamo_backend_common::{BackendError, DynamoError, ErrorType, ModelInput, WorkerConfig};
     use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
-    use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
     use serde_json::json;
 
     use super::{
