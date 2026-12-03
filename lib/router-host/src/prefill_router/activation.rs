@@ -1581,7 +1581,10 @@ mod tests {
     }
 
     /// Run one request through `Migration` with up to one retry, returning its
-    /// first decode tokens or the error the client would see.
+    /// first decode tokens or the error the client would see. The error carries
+    /// each attempt's dispatch error as context: when a retry cannot dispatch,
+    /// Migration returns the earlier attempt's error, so only that context shows
+    /// why the retry failed.
     async fn migrate(
         router: &Arc<PrefillRouter>,
         id: &str,
@@ -1593,25 +1596,30 @@ mod tests {
             "test-model".into(),
             Arc::new(dynamo_metrics::request::Metrics::new()),
         );
-        let next: dynamo_runtime::pipeline::ServerStreamingEngine<
-            PreprocessedRequest,
-            Annotated<LLMEngineOutput>,
-        > = Arc::new(PrefillThenDecode {
+        let pipeline = Arc::new(PrefillThenDecode {
             router: router.clone(),
             decode: Arc::new(decode),
             errors: Default::default(),
         });
+        let next: dynamo_runtime::pipeline::ServerStreamingEngine<
+            PreprocessedRequest,
+            Annotated<LLMEngineOutput>,
+        > = pipeline.clone();
         let request = dynamo_runtime::pipeline::Context::with_id_and_metadata(
             request(),
             id.to_string(),
             Default::default(),
         );
-        let mut response = migration.generate(request, next).await?;
-        let item = response.next().await.expect("decode must respond");
-        if let Some(error) = item.err() {
-            return Err(error.into());
+        let result: Result<Vec<u32>> = async {
+            let mut response = migration.generate(request, next).await?;
+            let item = response.next().await.expect("decode must respond");
+            if let Some(error) = item.err() {
+                return Err(error.into());
+            }
+            Ok(item.data.map(|data| data.token_ids).unwrap_or_default())
         }
-        Ok(item.data.map(|data| data.token_ids).unwrap_or_default())
+        .await;
+        result.with_context(|| format!("dispatch errors: {:?}", pipeline.errors.lock().unwrap()))
     }
 
     #[tokio::test]
@@ -2243,8 +2251,9 @@ mod tests {
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
                 .kill_on_drop(true);
-            // Longer than the three scenarios' own deadlines (25 s each), so a
-            // hang fails inside the child, whose output shows where it stopped.
+            // Longer than the three scenarios' timed waits (up to 25 s each), so a
+            // hang in one of them fails inside the child, whose output shows where
+            // it stopped.
             let output = tokio::time::timeout(Duration::from_secs(90), child.output())
                 .await
                 .unwrap()

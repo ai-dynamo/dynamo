@@ -131,8 +131,9 @@ Successful consumption adds no cleanup wait.
   Migration retries under the same request id. When Migration can retry the failure, the hop
   first marks the stop as one for a retry, and decode's routing host parks the classifier
   lifecycle for the retry to resume instead of aborting it, as after a migratable decode
-  failure. If decode has not ended within 5 s, the hop logs a warning and returns the failure
-  anyway, and the retry may fail because decode still holds its booking.
+  failure. If decode has not ended within 5 s, the hop logs a warning, drops decode's stream,
+  and returns the failure anyway. The drop aborts a classifier lifecycle decode still holds but
+  only queues its booking's release, so the retry may still fail on that booking.
 - If background prefill fails while decode is still being dispatched, the hop returns the
   failure at once and drops decode's request, which aborts its classifier lifecycle with no
   cause; the retry starts a new one.

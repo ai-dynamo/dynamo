@@ -27,8 +27,9 @@ use dynamo_frontend_protocols::{
 pub(super) type PrefillOutput = Option<Box<serde_json::Value>>;
 
 /// Bounds the wait for stopped decode to end after a prefill failure. The
-/// routing host's stream ends as soon as it sees the stop. Past this bound the
-/// failure is returned anyway, and a retry may still find decode's booking.
+/// routing host's stream ends as soon as it sees the stop. Past this bound
+/// decode's stream is dropped and the failure returned anyway, and a retry may
+/// still find decode's booking, whose release the drop only queues.
 const DECODE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Dropping the observer detaches the task: client disconnects must not abort a
@@ -111,8 +112,9 @@ impl PrefillTask {
     }
 
     /// Observe prefill failures both during decode dispatch and while streaming.
-    /// A failure while decode streams stops decode and waits up to
-    /// `DECODE_DRAIN_TIMEOUT` for it to end before returning the failure.
+    /// A failure while decode streams stops decode, waits up to
+    /// `DECODE_DRAIN_TIMEOUT` for it to end, and drops it before returning the
+    /// failure.
     /// Successful decode terminals wait only for required prefill metadata.
     /// After success, drain decode and await prefill cleanup; late failures are logged.
     /// `output` sends prefill's output into the stream as soon as prefill
@@ -184,7 +186,7 @@ impl PrefillTask {
                     Err(error) => {
                         let failure = stop_decode(
                             error,
-                            &mut response,
+                            response,
                             decode_ended,
                             request_context.as_ref(),
                             migration_state.as_ref(),
@@ -218,7 +220,7 @@ impl PrefillTask {
                             Err(error) => {
                                 let failure = stop_decode(
                                     error,
-                                    &mut response,
+                                    response,
                                     false,
                                     request_context.as_ref(),
                                     migration_state.as_ref(),
@@ -259,7 +261,7 @@ impl PrefillTask {
                                     // Bare EOF means decode already ended.
                                     let failure = stop_decode(
                                         error,
-                                        &mut response,
+                                        response,
                                         output.is_none(),
                                         request_context.as_ref(),
                                         migration_state.as_ref(),
@@ -293,14 +295,19 @@ impl PrefillTask {
     }
 }
 
-/// Stop decode after a prefill failure and return the failure as a stream item.
+/// Stop decode after a prefill failure, drop its stream, and return the failure
+/// as a stream item.
 ///
 /// Unless decode has already ended, this waits up to `DECODE_DRAIN_TIMEOUT` for
 /// it to end. When its stream ends, decode's routing host releases decode's
 /// booking, keyed by the request ID, and waits until the scheduler has released
 /// it; dropping the stream only queues that release. Migration retries a prefill
 /// failure under the same request ID and keeps this stream until that retry
-/// dispatches, so decode must end first or the retry collides with it.
+/// dispatches, so decode must end first or the retry collides with it. Past the
+/// bound, dropping decode's stream here releases what its routing host still
+/// holds before Migration sees the failure, rather than after the retry
+/// dispatches: a classifier lifecycle it still owns is aborted, and its
+/// booking's release is queued.
 ///
 /// When Migration can retry the failure, the stop is marked as one for a retry,
 /// so decode's routing host parks the request's classifier lifecycle for the
@@ -309,7 +316,7 @@ impl PrefillTask {
 /// sees it.
 async fn stop_decode(
     error: PrefillError,
-    response: &mut ManyOut<Annotated<LLMEngineOutput>>,
+    mut response: ManyOut<Annotated<LLMEngineOutput>>,
     decode_ended: bool,
     request_context: &dyn AsyncEngineContext,
     migration_state: Option<&MigrationState>,
@@ -343,6 +350,7 @@ async fn stop_decode(
     if let Some(state) = retry {
         state.take_stop_for_retry();
     }
+    drop(response);
     failure
 }
 
@@ -641,34 +649,72 @@ mod tests {
         }
     }
 
+    /// Decode whose stream ignores the stop: it yields `items` and then never
+    /// ends. The returned flag is set once the stream is dropped, which is when
+    /// a routing host's request guard would release what it still holds.
+    fn decode_ignoring_stop(
+        context: Arc<Controller>,
+        items: Vec<Annotated<LLMEngineOutput>>,
+    ) -> (
+        ManyOut<Annotated<LLMEngineOutput>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = SetOnDrop(dropped.clone());
+        let decode = async_stream::stream! {
+            let _guard = guard;
+            for item in items {
+                yield item;
+            }
+            std::future::pending::<()>().await;
+        };
+        (ResponseStream::new(Box::pin(decode), context), dropped)
+    }
+
     /// A decode stream that ignores the stop delays a prefill failure by at most
-    /// the drain bound; it never hides the failure, and the retry mark is gone
-    /// before the failure surfaces.
+    /// the drain bound, at each point where the failure stops decode. It never
+    /// hides the failure: decode's stream is dropped before the failure
+    /// surfaces, so Migration's retry does not run beside it, and the retry
+    /// mark is gone by then.
     #[tokio::test(start_paused = true)]
     async fn prefill_failure_surfaces_when_decode_ignores_stop() {
-        let (tx, task) = pending_prefill();
-        let context = Arc::new(Controller::default());
-        let state = MigrationState::default();
-        let decode: ManyOut<Annotated<LLMEngineOutput>> =
-            ResponseStream::new(Box::pin(stream::pending()), context.clone());
-        let mut response = task
-            .forward_decode(
-                async { Ok(decode) },
-                context.clone(),
-                PrefillNeed::None,
-                Some(Arc::new(Controller::default())),
-                Some(state.clone()),
-            )
-            .await
-            .unwrap();
-        assert!(response.next().now_or_never().is_none());
-        tx.send(migratable_failure()).unwrap();
-        let started = tokio::time::Instant::now();
-        let item = response.next().await.unwrap();
-        assert!(item.err().is_some());
-        assert_eq!(started.elapsed(), DECODE_DRAIN_TIMEOUT);
-        assert!(context.is_stopped());
-        assert!(!state.take_stop_for_retry());
+        for (output, items) in stopping_points() {
+            let (tx, task) = pending_prefill();
+            let context = Arc::new(Controller::default());
+            let state = MigrationState::default();
+            let (decode, dropped) = decode_ignoring_stop(context.clone(), items);
+            let mut response = task
+                .forward_decode(
+                    async { Ok(decode) },
+                    context.clone(),
+                    output,
+                    Some(Arc::new(Controller::default())),
+                    Some(state.clone()),
+                )
+                .await
+                .unwrap();
+            while let Some(item) = response.next().now_or_never() {
+                assert!(item.is_some_and(|item| item.err().is_none()), "{output:?}");
+            }
+            tx.send(migratable_failure()).unwrap();
+            let started = tokio::time::Instant::now();
+            let item = response.next().await.unwrap();
+            assert!(item.err().is_some(), "{output:?}");
+            assert_eq!(started.elapsed(), DECODE_DRAIN_TIMEOUT, "{output:?}");
+            assert!(context.is_stopped(), "{output:?}");
+            assert!(
+                dropped.load(std::sync::atomic::Ordering::SeqCst),
+                "{output:?}: decode's stream must be dropped before the failure surfaces"
+            );
+            assert!(!state.take_stop_for_retry(), "{output:?}");
+            assert!(response.next().await.is_none(), "{output:?}");
+        }
     }
 
     #[tokio::test]
