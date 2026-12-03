@@ -340,15 +340,21 @@ def parse_args() -> (
         # auto-detection picks UnspecifiedPlatform and the
         # AsyncEngineArgs.add_cli_args call below crashes inside
         # DeviceConfig.__post_init__. Frontend uses vLLM for parsers
-        # only and never constructs an engine, so coerce CpuPlatform.
-        # Must run before importing vllm.engine.arg_utils, which binds
-        # current_platform at module scope.
+        # only and never constructs an engine, so coerce CpuPlatform and
+        # skip its engine config checks, which reject x86 hosts without
+        # Triton. Must run before importing vllm.engine.arg_utils, which
+        # binds current_platform at module scope.
         import vllm.platforms
 
         if vllm.platforms.current_platform.device_type == "":
             from vllm.platforms.cpu import CpuPlatform
 
-            vllm.platforms.current_platform = CpuPlatform()
+            class _FrontendCpuPlatform(CpuPlatform):
+                @classmethod
+                def check_and_update_config(cls, vllm_config) -> None:
+                    pass
+
+            vllm.platforms.current_platform = _FrontendCpuPlatform()
 
         try:
             from vllm.engine.arg_utils import AsyncEngineArgs
@@ -490,7 +496,6 @@ async def async_main():
         "router_config": router_config,
         "migration_limit": config.migration_limit,
         "metrics_prefix": metrics_prefix,
-        "enable_anthropic_api": config.enable_anthropic_api,
         "enable_systemone_api": config.enable_systemone_api,
         "strip_anthropic_preamble": config.strip_anthropic_preamble,
         "reject_media": config.reject_media,
@@ -542,6 +547,10 @@ async def async_main():
 
     if config.router_prefill_load_model == "ais":
         kwargs["ais_perf_config"] = AisPerfConfig(**config.ais_perf_kwargs())
+
+    if config.direct:
+        kwargs["direct_backend"] = config.direct_backend
+        kwargs["engine_urls"] = config.engine_urls
 
     e = EntrypointArgs(EngineType.Dynamic, **kwargs)
     engine = await make_engine(runtime, e)

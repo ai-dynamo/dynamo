@@ -18,6 +18,7 @@ from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, nullcontext
+from dataclasses import replace
 from typing import (
     Any,
     AsyncIterator,
@@ -37,7 +38,6 @@ import torch
 from vllm import PoolingParams
 from vllm.config import ModelConfig
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
-from vllm.exceptions import VLLMClientError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput
@@ -47,7 +47,7 @@ from vllm.sampling_params import (
     SamplingParams,
     StructuredOutputsParams,
 )
-from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
 from dynamo._core import Context
@@ -78,7 +78,13 @@ from dynamo.common.utils.input_params import (
     InputParamManager,
     resolve_thinking_token_budget,
 )
-from dynamo.common.utils.structural_tag import serialize_structural_tag
+from dynamo.common.utils.structural_tag import (
+    publish_vllm_structural_tag_backend,
+    publish_vllm_structural_tag_reasoning_policy,
+    serialize_structural_tag,
+    structural_tag_backend_compatible,
+    structural_tag_backend_error,
+)
 from dynamo.common.utils.time_section import time_and_log_code_section
 from dynamo.common.utils.token_ids import normalize_request_token_ids
 from dynamo.llm import (
@@ -115,9 +121,9 @@ from .engine_generate import (
     adapt_engine_generate_request,
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
+    response_mm_placeholders,
 )
 from .engine_monitor import VllmEngineMonitor
-from .errors import uuid_image_cache_miss_error, vllm_client_error_to_http_error
 from .lora_state import LoRAState
 from .multimodal_utils.custom_encoder import (
     AsyncVisionEncoder,
@@ -432,7 +438,7 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
     )
 
 
-# Must match DYNAMO_CACHE_SALT_PREFIX in lib/kv-events/src/zmq_wire/extra_keys.rs.
+# Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
 _DYNAMO_CACHE_SALT_PREFIX = "dynamo-cache-salt:"
 
 
@@ -772,7 +778,7 @@ def build_sampling_params(
     # skip_special_tokens is intentionally NOT forwarded to vLLM here: this path
     # forces detokenize=False (below), so vLLM never detokenizes and ignores it.
     # Dynamo detokenizes in the Rust backend, which reads skip_special_tokens
-    # directly from the request output_options (lib/llm/src/backend.rs).
+    # directly from the request output_options (lib/frontend/preprocessor/src/backend.rs).
 
     # Legacy completions use SamplingParams defaults; chat and Responses use
     # the remaining context when the model has no generation limit.
@@ -864,6 +870,15 @@ def _build_vllm_kv_hints(request: Mapping[str, Any]) -> KvHintsEnvelope | None:
     return envelope
 
 
+@functools.lru_cache(maxsize=1)
+def _response_format_type_adapter():
+    # Optional SDK protocol imports must not run during lightweight discovery.
+    from pydantic import TypeAdapter
+    from vllm.entrypoints.generate.base.protocol import AnyResponseFormat
+
+    return TypeAdapter(AnyResponseFormat)
+
+
 def build_sampling_params_openai(
     request: Dict[str, Any],
     default_sampling_params: Dict[str, Any],
@@ -880,6 +895,59 @@ def build_sampling_params_openai(
     """
     sampling_params = SamplingParams(**default_sampling_params)
     sampling_params.detokenize = True
+    if sampling_params.structured_outputs is not None:
+        # Native validation records backend selection on this per-request object.
+        sampling_params.structured_outputs = replace(sampling_params.structured_outputs)
+
+    response_format = request.get("response_format")
+    if response_format is not None:
+        # Text workers bypass the Rust response_format -> guided_decoding mapping.
+        from pydantic import ValidationError
+        from vllm.entrypoints.generate.base.protocol import (
+            structured_outputs_from_response_format,
+        )
+
+        try:
+            typed_format = _response_format_type_adapter().validate_python(
+                response_format
+            )
+        except ValidationError as exc:
+            raise InvalidArgument("Invalid response_format") from exc
+        if typed_format.type == "json_schema" and (
+            typed_format.json_schema is None
+            or typed_format.json_schema.json_schema is None
+        ):
+            raise InvalidArgument("Invalid response_format")
+        sampling_params.structured_outputs = structured_outputs_from_response_format(
+            sampling_params.structured_outputs, typed_format
+        )
+
+    legacy = {
+        key: value
+        for key in ("json", "regex", "grammar", "choice")
+        if (value := request.get(f"guided_{key}")) is not None
+        and not (key == "choice" and value == [])
+    }
+    if "json" in legacy:
+        # Match Rust get_guided_json: an explicit legacy schema wins response_format.
+        legacy["json_object"] = None
+    outputs = sampling_params.structured_outputs
+    if legacy or outputs is not None:
+        if (whitespace := request.get("guided_whitespace_pattern")) is not None:
+            legacy["whitespace_pattern"] = whitespace
+        if legacy:
+            sampling_params.structured_outputs = (
+                replace(outputs, **legacy)
+                if outputs is not None
+                else StructuredOutputsParams(**legacy)
+            )
+    if (
+        sampling_params.structured_outputs is not None
+        and sampling_params.structured_outputs.json is not None
+    ):
+        reject_nonprogressing_guided_json_ref_cycles(
+            sampling_params.structured_outputs.json
+        )
 
     # Map common OpenAI parameters to SamplingParams
     openai_mapping = {
@@ -976,20 +1044,15 @@ RequestT = TypeVar("RequestT")
 ResponseT = TypeVar("ResponseT")
 
 
-async def _translate_vllm_client_errors(
+def _translate_vllm_client_errors(
     generator: AsyncIterator[ResponseT],
-    request: dict[str, Any],
+    request: dict[str, Any] | None = None,
+    request_id: str = "",
 ) -> AsyncIterator[ResponseT]:
-    """Keep request-side vLLM errors client-visible on worker endpoints."""
-    try:
-        async for chunk in generator:
-            yield chunk
-    except VLLMClientError as exc:
-        raise vllm_client_error_to_http_error(exc) from exc
-    except (ValueError, EngineGenerateError) as exc:
-        if error := uuid_image_cache_miss_error(exc, request):
-            raise error from exc
-        raise
+    # Keep exception imports lazy for optional-SDK module discovery.
+    from .errors import _translate_vllm_client_errors as translate
+
+    return translate(generator, request, request_id)
 
 
 def _as_exact_int(value: object) -> Optional[int]:
@@ -1033,6 +1096,19 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
     _ep_capacity_inflight: Optional["asyncio.Future[dict]"] = None
     _ep_capacity_executor: Optional[ThreadPoolExecutor] = None
+
+    def _validate_structural_tag_backend(self, sampling_params: SamplingParams) -> None:
+        structured_outputs = sampling_params.structured_outputs
+        if structured_outputs is None or not structured_outputs.structural_tag:
+            return
+
+        # The selected worker knows the effective backend, even when workers
+        # serving the same model have different structured-output settings.
+        backend = self.engine_client.vllm_config.structured_outputs_config.backend
+        if not structural_tag_backend_compatible(
+            structured_outputs.structural_tag, backend
+        ):
+            raise InvalidArgument(structural_tag_backend_error(backend))
 
     @property
     def loaded_loras(self) -> dict[str, LoRAInfo]:
@@ -2328,6 +2404,105 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         message = str(error).lower()
         return "not loaded" in message or "not found" in message
 
+    async def _restore_lora(
+        self, lora_name: str, old_info: LoRAInfo, in_place: bool
+    ) -> None:
+        """Reload the previous checkpoint after a failed swap, or forget the adapter."""
+        try:
+            async with self._pause_lock:
+                # vLLM loads the old checkpoint before replacing whatever the
+                # failed swap left under the ID.
+                await self.engine_client.add_lora(
+                    LoRARequest(
+                        lora_name=lora_name,
+                        lora_int_id=old_info.id,
+                        lora_path=old_info.path,
+                        load_inplace=True,
+                    )
+                )
+            self._engine_loaded_loras.add(lora_name)
+            return
+        except Exception as e:
+            logger.exception(f"Rollback failed for LoRA {lora_name}: {e}")
+        try:
+            async with self._pause_lock:
+                # vLLM rejects most bad checkpoints before touching the old one.
+                if in_place and old_info.id in await self.engine_client.list_loras():
+                    return
+                await self.engine_client.remove_lora(old_info.id)
+        except Exception as e:
+            logger.exception(f"Failed to clear LoRA {lora_name} from the engine: {e}")
+        self._lora_state.loaded_loras.pop(lora_name, None)
+        self._engine_loaded_loras.discard(lora_name)
+
+    def _max_cpu_loras(self) -> int:
+        """Return how many adapters vLLM caches before evicting one."""
+        engine_args = self.config.engine_args
+        return getattr(engine_args, "max_cpu_loras", None) or engine_args.max_loras
+
+    async def _swap_lora_in_place(
+        self, lora_name: str, lora_uri: str, old_info: LoRAInfo
+    ) -> dict[str, Any]:
+        """Replace a loaded adapter's weights under its in-flight requests.
+
+        Keeps the prefix cache: vLLM keys it by checkpoint path, and callers
+        salt the KV router's cache per version.
+        """
+        # vLLM reloads an evicted adapter from the running request's path,
+        # which is still the old one: swap only if nothing can be evicted.
+        async with self._lora_capacity_guard:
+            max_cpu_loras = self._max_cpu_loras()
+            if len(self._lora_state.loaded_loras) > max_cpu_loras:
+                return {
+                    "status": "error",
+                    "message": (
+                        "load_inplace requires every LoRA adapter to fit "
+                        f"in vLLM's CPU LoRA cache (--max-cpu-loras {max_cpu_loras})"
+                    ),
+                    "lora_name": lora_name,
+                }
+            self._lora_state.mark_stale_path_requests(lora_name)
+
+        logger.info(f"Downloading LoRA adapter: {lora_name} from {lora_uri}")
+        path_ok, lora_path_or_error = await self._resolve_lora_source_path(lora_uri)
+        if not path_ok:
+            return {"status": "error", "message": lora_path_or_error}
+        lora_path = lora_path_or_error
+        lora_id = lora_name_to_id(lora_name)
+
+        # A metadata-only prefill registration has no engine weights to replace.
+        if lora_name in self._engine_loaded_loras:
+            try:
+                async with self._pause_lock:
+                    await self.engine_client.add_lora(
+                        LoRARequest(
+                            lora_name=lora_name,
+                            lora_int_id=lora_id,
+                            lora_path=lora_path,
+                            load_inplace=True,
+                        )
+                    )
+            except Exception as e:
+                await self._restore_lora(lora_name, old_info, in_place=True)
+                return {
+                    "status": "error",
+                    "message": f"Failed to add LoRA '{lora_name}': {e}",
+                    "lora_name": lora_name,
+                }
+
+        self._lora_state.loaded_loras[lora_name] = LoRAInfo(id=lora_id, path=lora_path)
+        logger.info(
+            f"Successfully hot-swapped LoRA adapter in place: {lora_name} "
+            f"with ID {lora_id}"
+        )
+        return {
+            "status": "success",
+            "message": f"LoRA adapter '{lora_name}' hot-swapped successfully",
+            "lora_name": lora_name,
+            "lora_id": lora_id,
+            "hot_swap": True,
+        }
+
     def _get_lora_lock(self, lora_name: str) -> asyncio.Lock:
         """Get/create the per-LoRA lock without eagerly allocating a new lock each call."""
         return self._lora_state.get_lock(lora_name)
@@ -2417,6 +2592,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         )
         runtime_config.tool_call_parser = self.config.dyn_tool_call_parser
         runtime_config.reasoning_parser = self.config.dyn_reasoning_parser
+        publish_vllm_structural_tag_backend(
+            runtime_config, self.engine_client.vllm_config
+        )
+        publish_vllm_structural_tag_reasoning_policy(
+            runtime_config, self.engine_client.vllm_config
+        )
 
         if lora_worker_type in (WorkerType.Aggregated, WorkerType.Decode):
             lora_config = self.engine_client.vllm_config.lora_config
@@ -2534,20 +2715,24 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             "lora_name": str,
             "source": {
                 "uri": str  # e.g., "s3://bucket/path" or "file:///path"
-            }
+            },
+            "load_inplace": bool  # optional
         }
 
         Concurrent calls for the same LoRA are serialized. Re-loading an already
         loaded LoRA is idempotent by default. Set
         ``DYN_LORA_HOTSWAP_ENABLED=true`` to replace an already loaded LoRA with
-        a new URI.
+        a new URI. With ``load_inplace``, the swap reloads the weights under
+        in-flight requests instead of waiting for them to drain, and keeps the
+        prefix cache (callers isolate it, e.g. with ``cache_salt``).
         """
         try:
             try:
-                lora_name, lora_uri = require_lora_load_request(request)
+                load_request = require_lora_load_request(request)
             except RLAdminValidationError as e:
                 yield {"status": "error", "message": str(e)}
                 return
+            lora_name, lora_uri = load_request.lora_name, load_request.uri
 
             # Debug: Log the incoming request
             logger.debug(f"load_lora request keys: {list(request.keys())}")
@@ -2578,13 +2763,26 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         }
                         return
 
-                    lora_capacity = getattr(self, "_lora_capacity", None)
+                    if old_info is not None and load_request.load_inplace:
+                        yield await self._swap_lora_in_place(
+                            lora_name, lora_uri, old_info
+                        )
+                        return
+
                     # Guard capacity check: serialize new adapter loads to prevent two
                     # concurrent loads from both observing capacity below limit and proceeding.
-                    if lora_capacity is not None and old_info is None:
+                    if old_info is None:
                         async with self._lora_capacity_guard:
-                            # Re-check under lock in case another load slipped in
-                            if len(self._lora_state.loaded_loras) >= lora_capacity:
+                            lora_capacity = getattr(self, "_lora_capacity", None)
+                            if (
+                                lora_capacity is None
+                                and self._lora_state.has_stale_path_requests()
+                            ):
+                                lora_capacity = self._max_cpu_loras()
+                            if (
+                                lora_capacity is not None
+                                and len(self._lora_state.loaded_loras) >= lora_capacity
+                            ):
                                 yield {
                                     "status": "error",
                                     "message": (
@@ -2678,22 +2876,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                                 and old_info is not None
                                 and old_engine_loaded
                             ):
-                                try:
-                                    async with self._pause_lock:
-                                        await self.engine_client.add_lora(
-                                            LoRARequest(
-                                                lora_name=lora_name,
-                                                lora_int_id=old_info.id,
-                                                lora_path=old_info.path,
-                                            )
-                                        )
-                                    self._engine_loaded_loras.add(lora_name)
-                                except Exception as rollback_error:
-                                    self._lora_state.loaded_loras.pop(lora_name, None)
-                                    logger.exception(
-                                        f"Rollback failed for LoRA {lora_name}: "
-                                        f"{rollback_error}"
-                                    )
+                                await self._restore_lora(
+                                    lora_name, old_info, in_place=False
+                                )
                             else:
                                 # For new loads that weren't hot-swap, clean up reservation
                                 if capacity_reserved:
@@ -3252,6 +3437,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         kv_hints=None,
         artifact_session=None,
         emit_routed_experts=True,
+        nvtx_stages=_nvtx.NO_STAGES,
     ):
         try:
             # Log LoRA usage for this generation (debug level to avoid log spam)
@@ -3260,9 +3446,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 request_id,
                 lora_request,
             )
-            gen = self._generate_with_lora_admission_lock(
-                lora_request,
-                lambda admitted_lora_request: self.engine_client.generate(
+
+            def create_engine_generator(admitted_lora_request):
+                # Mark the engine call after LoRA admission, so lock waits stay
+                # in prepare rather than first_output.
+                nvtx_stages.engine_start()
+                return self.engine_client.generate(
                     prompt,
                     sampling_params,
                     request_id,
@@ -3276,7 +3465,10 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         reasoning_ended,
                         reasoning_parser_kwargs,
                     ),
-                ),
+                )
+
+            gen = self._generate_with_lora_admission_lock(
+                lora_request, create_engine_generator
             )
 
             total_output_tokens_by_index: dict[int, int] = {}
@@ -3292,6 +3484,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             engine_prompt_token_ids: Optional[list[int]] = None
             async for res in gen:
                 # res is vllm's RequestOutput
+                if nvtx_stages.first_output_pending:
+                    nvtx_stages.first_output()
                 if want_engine_data and engine_prompt_token_ids is None:
                     engine_prompt_token_ids = res.prompt_token_ids
                 if (
@@ -3544,36 +3738,54 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self._multimodal_request_processor.validate_multimodal_request(request)
         first_token = True
         first_token_output_seen = False
-        with time_and_log_code_section(
-            f"[DECODE] request: {request_id} generate"
-        ) as decode_timer:
-            if self.use_vllm_tokenizer and request.get("encoder_result") is not None:
-                yield {
-                    "finish_reason": (
-                        "error: external encoder results require token-in/token-out "
-                        "mode"
-                    ),
-                    "index": 0,
-                    "token_ids": [],
-                }
-                return
-            if self.use_vllm_tokenizer:
-                # Text-in-text-out mode: use InputParamManager and OpenAI-compatible format
-                generator = self._generate_text_mode(request, context, request_id)
-            else:
-                # Token-in-token-out mode: internal protocol format
-                generator = self._generate_token_mode(request, context, request_id)
+        nvtx_stages = _nvtx.handler_stages(
+            "decode"
+            if self.config.disaggregation_mode == DisaggregationMode.DECODE
+            else "aggregated",
+            request_id,
+        )
+        try:
+            with time_and_log_code_section(
+                f"[DECODE] request: {request_id} generate"
+            ) as decode_timer:
+                if (
+                    self.use_vllm_tokenizer
+                    and request.get("encoder_result") is not None
+                ):
+                    yield {
+                        "finish_reason": (
+                            "error: external encoder results require token-in/token-out "
+                            "mode"
+                        ),
+                        "index": 0,
+                        "token_ids": [],
+                    }
+                    return
+                if self.use_vllm_tokenizer:
+                    # Text-in-text-out mode: use InputParamManager and OpenAI-compatible format
+                    generator = self._generate_text_mode(
+                        request, context, request_id, nvtx_stages=nvtx_stages
+                    )
+                else:
+                    # Token-in-token-out mode: internal protocol format
+                    generator = self._generate_token_mode(
+                        request, context, request_id, nvtx_stages=nvtx_stages
+                    )
 
-            async for chunk in _translate_vllm_client_errors(generator, request):
-                if first_token:
-                    decode_timer.stop_interval()
-                    first_token = False
-                if not self.use_vllm_tokenizer and not first_token_output_seen:
-                    token_ids = chunk.get("token_ids") or []
-                    if token_ids:
-                        first_token_output_seen = True
-                        context.notify_first_token()
-                yield chunk
+                async for chunk in _translate_vllm_client_errors(
+                    generator, request, request_id
+                ):
+                    if first_token:
+                        decode_timer.stop_interval()
+                        first_token = False
+                    if not self.use_vllm_tokenizer and not first_token_output_seen:
+                        token_ids = chunk.get("token_ids") or []
+                        if token_ids:
+                            first_token_output_seen = True
+                            context.notify_first_token()
+                    yield chunk
+        finally:
+            nvtx_stages.close()
 
     async def _assemble_custom_encoder_prompt(
         self,
@@ -3710,7 +3922,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         logger.debug("Request %s: prepared external encoder prompt", request_id)
         return prompt
 
-    async def _generate_token_mode(self, request, context, request_id):
+    async def _generate_token_mode(
+        self, request, context, request_id, nvtx_stages=_nvtx.NO_STAGES
+    ):
         """Generate tokens using internal protocol format (token-in-token-out)."""
         # Firstly extract disaggregated params from prefill result if available
         prefill_result = request.get("prefill_result")
@@ -3765,7 +3979,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             multi_modal_data = None
             mm_processor_kwargs = None
             pre_rendered = None
-        elif engine_generate_input is not None:
+        elif engine_generate_input is not None and not has_mm_data:
             multi_modal_data = None
             mm_processor_kwargs = None
             pre_rendered = engine_generate_input.prompt
@@ -3850,6 +4064,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 enable_rl=self.config.enable_rl,
             )
         )
+        self._validate_structural_tag_backend(sampling_params)
 
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
@@ -3984,6 +4199,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     raise InvalidArgument(str(exc)) from None
                 raise
 
+        return_token_ids = (
+            engine_generate_input is not None and engine_generate_input.return_token_ids
+        )
+        if return_token_ids and prompt.get("multi_modal_data"):
+            # Expand the images to return their token positions in the prompt.
+            # This caches the images, so only do it once all checks passed.
+            (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+
         with (
             closing(artifact_session) if artifact_session is not None else nullcontext()
         ):
@@ -4003,6 +4226,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     if want_engine_data
                     else None
                 )
+                response_placeholders = (
+                    response_mm_placeholders(prompt) if return_token_ids else None
+                )
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
@@ -4020,9 +4246,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         # Transferred prefill KV counts as cached in vLLM, so a
                         # decode attempt's count would not be local reuse.
                         report_kv_cache_hit=kv_params is None,
-                        want_engine_data=want_engine_data,
+                        want_engine_data=want_engine_data or return_token_ids,
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
+                        nvtx_stages=nvtx_stages,
                         emit_routed_experts=(
                             artifact_session is None
                             or want_engine_data
@@ -4053,6 +4280,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                                 accumulated_token_ids,
                                 accumulated_log_probs,
                             )
+                        if response_placeholders is not None:
+                            tok.setdefault("engine_data", {})[
+                                "mm_placeholders"
+                            ] = response_placeholders
+                            response_placeholders = None
                         yield tok
                 except EngineDeadError as e:
                     logger.error(f"vLLM EngineDeadError: {e}")
@@ -4063,7 +4295,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     if artifact_session is not None:
                         artifact_session.close()
 
-    async def _generate_text_mode(self, request, context, request_id):
+    async def _generate_text_mode(
+        self, request, context, request_id, nvtx_stages=_nvtx.NO_STAGES
+    ):
         """Generate text using OpenAI-compatible format (text-in-text-out)."""
         # Get text input using InputParamManager
         input_data = self.input_param_manager.get_input_param(
@@ -4087,6 +4321,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
         priority = -int(routing.get("priority", 0))
         openai_request_id = request.get("id") or request.get("request_id", request_id)
+        model_name = request.get("model") or self._served_model_name
         previous_text_per_choice: dict[int, str] = {}
         first_token_output_seen = False
 
@@ -4096,6 +4331,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
         async with self._abort_monitor(context, request_id):
             try:
+                nvtx_stages.engine_start()
                 gen = self.engine_client.generate(
                     prompt,
                     sampling_params,
@@ -4108,12 +4344,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 )
 
                 async for res in gen:
+                    if nvtx_stages.first_output_pending:
+                        nvtx_stages.first_output()
                     if not res.outputs:
                         yield {
                             "id": openai_request_id,
                             "created": int(time.time()),
                             "object": "chat.completion.chunk",
-                            "model": "unknown",
+                            "model": model_name,
                             "choices": [
                                 {
                                     "index": 0,
@@ -4150,7 +4388,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             "id": openai_request_id,
                             "created": int(time.time()),
                             "object": "chat.completion.chunk",
-                            "model": "unknown",
+                            "model": model_name,
                             "choices": [choice_data],
                         }
 
@@ -4214,11 +4452,19 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         logger.debug("Prefill Request ID: %s", request_id)
         self._multimodal_request_processor.validate_multimodal_request(request)
 
-        # Token-in-token-out mode: internal protocol format
-        with time_and_log_code_section(f"[PREFILL] request: {request_id} generate"):
-            generator = self._generate_token_mode(request, context, request_id)
-            async for chunk in _translate_vllm_client_errors(generator, request):
-                yield chunk
+        nvtx_stages = _nvtx.handler_stages("prefill", request_id)
+        try:
+            # Token-in-token-out mode: internal protocol format
+            with time_and_log_code_section(f"[PREFILL] request: {request_id} generate"):
+                generator = self._generate_token_mode(
+                    request, context, request_id, nvtx_stages=nvtx_stages
+                )
+                async for chunk in _translate_vllm_client_errors(
+                    generator, request, request_id
+                ):
+                    yield chunk
+        finally:
+            nvtx_stages.close()
 
     def _prefill_kv_protocol(
         self, is_local_probe: bool, sampling_params
@@ -4268,7 +4514,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             embedding_params,
         )
 
-    async def _generate_token_mode(self, request, context, request_id):
+    async def _generate_token_mode(
+        self, request, context, request_id, nvtx_stages=_nvtx.NO_STAGES
+    ):
         """Generate prefill using internal protocol format (token-in-token-out)."""
         # Read the marker first: input preparation below can replace the request.
         is_local_probe = is_probe(request)
@@ -4306,6 +4554,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             self.model_max_len,
             enable_rl=self.config.enable_rl,
         )
+        self._validate_structural_tag_backend(sampling_params)
 
         kv_protocol = self._prefill_kv_protocol(is_local_probe, sampling_params)
 
@@ -4333,9 +4582,12 @@ class PrefillWorkerHandler(BaseWorkerHandler):
 
         async with self._abort_monitor(context, request_id, is_prefill=True):
             try:
-                gen = self._generate_with_lora_admission_lock(
-                    lora_request,
-                    lambda admitted_lora_request: self.engine_client.generate(
+
+                def create_engine_generator(admitted_lora_request):
+                    # Mark the engine call after LoRA admission, so lock waits
+                    # stay in prepare rather than first_output.
+                    nvtx_stages.engine_start()
+                    return self.engine_client.generate(
                         prompt,
                         sampling_params,
                         request_id,
@@ -4349,7 +4601,10 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                             reasoning_ended,
                             reasoning_parser_kwargs,
                         ),
-                    ),
+                    )
+
+                gen = self._generate_with_lora_admission_lock(
+                    lora_request, create_engine_generator
                 )
             except EngineDeadError as e:
                 logger.error(f"vLLM EngineDeadError: {e}")
@@ -4358,6 +4613,8 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 os._exit(1)
 
             async for res in gen:
+                if nvtx_stages.first_output_pending:
+                    nvtx_stages.first_output()
                 logger.debug(f"kv transfer params: {res.kv_transfer_params}")
 
                 token_ids = res.outputs[0].token_ids if res.outputs else []
@@ -4799,7 +5056,7 @@ class EmbeddingWorkerHandler:
                 # Input vLLM rejects here (e.g. a conversation that renders
                 # to an empty prompt) is a client error, as with ``vllm serve``.
                 async for out in _translate_vllm_client_errors(
-                    self.engine_client.encode(**encode_kwargs), request
+                    self.engine_client.encode(**encode_kwargs), request, request_id
                 ):
                     final_output = out
             if final_output is None:

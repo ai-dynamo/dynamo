@@ -36,6 +36,7 @@ from dynamo.planner.config.planner_config import (
     ais_perf_model_role_config,
 )
 from dynamo.planner.core.perf_model.engine_query import (
+    AggPrefillWorkload,
     AISCoreEnginePerfModel,
     EngineCapacityRequest,
     EnginePerfLimits,
@@ -101,6 +102,10 @@ class _MovingAverage:
             self._sum -= self._values.pop(0)
 
     @property
+    def has_samples(self) -> bool:
+        return bool(self._values)
+
+    @property
     def value(self) -> float:
         if not self._values:
             return 0.0
@@ -139,6 +144,12 @@ class PlannerEnginePerfModel:
         self._retained_iterations: list[list[ForwardPassMetrics]] = []
         self._avg_isl = _MovingAverage(config.max_num_fpm_samples)
         self._avg_decode_length = _MovingAverage(config.max_num_fpm_samples)
+        # Keep live workload state across AIS estimator rebuilds.
+        self._agg_prefill_workload = (
+            AggPrefillWorkload(config.max_num_fpm_samples)
+            if worker_type == "aggregated"
+            else None
+        )
 
         self._init_engine_model()
 
@@ -173,6 +184,7 @@ class PlannerEnginePerfModel:
                 limits=limits,
                 max_observations=self._config.max_num_fpm_samples,
                 attention_dp_size=self._attention_dp_size() or 1,
+                prefill_workload=self._agg_prefill_workload,
             )
             diagnostics = self._engine_diagnostics()
             logger.info(
@@ -402,14 +414,26 @@ class PlannerEnginePerfModel:
                 self._observe_for_next_request(fpm)
         if not valid:
             return
-        self._tune(self._iteration_groups(valid, for_query=False))
+        iterations = self._iteration_groups(valid, for_query=False)
+        if self._agg_prefill_workload is not None:
+            self._agg_prefill_workload.observe_iterations(
+                iterations, attention_dp_size=self._attention_dp_size() or 1
+            )
+        self._tune(iterations)
+        if (
+            self._engine_model is not None
+            and self._worker_type == "aggregated"
+            and self._config.load_agg_itl_estimate == "expected"
+        ):
+            self._engine_model.observe_load_tick(iterations)
 
     def load_benchmark_fpms(self, fpms: list[ForwardPassMetrics]) -> None:
         valid = [fpm for fpm in fpms if self._is_supported_fpm(fpm)]
         if not valid:
             return
+        # Benchmark prefill sizes calibrate engine cost, not the live workload.
         for fpm in valid:
-            self._observe_for_next_request(fpm)
+            self._observe_decode_length(fpm.scheduled_requests)
         self._tune(self._iteration_groups_from_list(valid))
 
     def _observe_for_next_request(self, fpm: ForwardPassMetrics) -> None:
@@ -420,6 +444,9 @@ class PlannerEnginePerfModel:
             )
         else:
             self._avg_isl.add_after_first_nonzero(0.0)
+        self._observe_decode_length(scheduled)
+
+    def _observe_decode_length(self, scheduled: ScheduledRequestMetrics) -> None:
         if scheduled.num_decode_requests > 0:
             self._avg_decode_length.add_after_first_nonzero(
                 scheduled.sum_decode_kv_tokens / scheduled.num_decode_requests
@@ -565,6 +592,8 @@ class PlannerEnginePerfModel:
         """
         if self._engine_model is None:
             return None
+        if add_next_request and not self.has_live_prefill:
+            return None
 
         scale = 1.0 - _clamp_kv_hit_rate(kv_hit_rate)
         fpms = [
@@ -593,8 +622,12 @@ class PlannerEnginePerfModel:
         include_queued_decode: bool = True,
         include_queued_prefill_as_kv: bool = False,
         add_next_request: bool = True,
+        expected: bool = False,
     ) -> Optional[float]:
         """Estimate next-request ITL in seconds from scheduled decode work.
+
+        ``expected`` (aggregated only) asks for the mean decode-pass duration
+        instead of a pass that carries a typical prefill.
 
         AIS query failures are treated as unavailable estimates so load
         scaling can skip the current tick.
@@ -613,7 +646,12 @@ class PlannerEnginePerfModel:
             for fpm in metrics_by_rank
         ]
         try:
-            result = self._engine_model.get_scheduled_decode_itl(fpms)
+            if expected and self._worker_type == "aggregated":
+                result = self._engine_model.get_scheduled_decode_itl(
+                    fpms, expected=True, prefill_share_scale=decode_scale
+                )
+            else:
+                result = self._engine_model.get_scheduled_decode_itl(fpms)
         except _ENGINE_MODEL_EXCEPTIONS as e:
             logger.warning("AIS scheduled decode estimate failed: %s", e)
             return None
@@ -692,6 +730,11 @@ class PlannerEnginePerfModel:
     @property
     def min_observations(self) -> int:
         return self._config.load_min_observations
+
+    @property
+    def has_live_prefill(self) -> bool:
+        """Whether live FPMs have supplied a next-request prefill estimate."""
+        return self._avg_isl.has_samples
 
     @property
     def avg_isl(self) -> float:
