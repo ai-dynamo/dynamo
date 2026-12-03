@@ -66,11 +66,11 @@ the model's answers can be altered in transit, so use an `https` origin there.
 Each decision asks one Choice question about the joint fleet. Options specify
 absolute prefill/decode worker counts, weighted GPU cost, and the GPUs needed
 immediately. The candidate set intersects bounded per-pool steps with the
-shared GPU budget, the pool bounds and `backend.worker_limits` when set. Workers remain indivisible: adding a
-four-GPU prefill worker uses four GPUs; adding an eight-GPU decode worker uses
-eight. Because every option fits the budget, a disaggregated Match Config
-needs only a starting fleet that fits; `max_prefill` and `max_decode` may
-together exceed it.
+shared GPU budget, the pool bounds and `backend.worker_limits` when set.
+Workers remain indivisible: adding a four-GPU prefill worker uses four GPUs;
+adding an eight-GPU decode worker uses eight. Because every option fits the
+budget, a disaggregated Match Config needs only a starting fleet that fits;
+`max_prefill` and `max_decode` may together exceed it.
 
 Active, starting and draining workers occupy the budget. A reduction cannot
 fund growth until its workers release their GPUs. Confidence gating holds the
@@ -118,6 +118,7 @@ CUDA_VISIBLE_DEVICES=0,1 python "$MODEL_DIR/knowline_server.py" \
   --box-prompt gemma --box-coords yxyx
 ```
 
+`scripts/serve_knowline.sh "$MODEL_DIR"` runs the same server command.
 Install the serving dependencies the model repository lists, and the Gym's
 `jev` extra for the HTTP client.
 

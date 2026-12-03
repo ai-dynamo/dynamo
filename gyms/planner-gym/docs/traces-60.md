@@ -169,4 +169,4 @@ The same four group suites exist for `A-LC`, `D-HT` and `D-LC`. Generated inputs
 
 All 60 expanded files total 82,236,977 requests and 45,372,641,752 bytes. The 11 unique bases total 8,597,832 requests and 3,843,469,145 bytes. Repeated source/base sizes must not be summed across cases. A-LC-S08 / D-LC-S08 and A-LC-L04 / D-LC-L04 share identical input bytes; they remain different serving experiments.
 
-Provenance: `configs/60traces/catalog.json`, imported from the supplied reproduction package's `legal-inventory.json` and `cases.json`, plus each versioned Match Config. Frozen regeneration recipes live in `reproduction/`; expanded inputs live in `data/60traces/reproduction/generated/`.
+Provenance: `configs/60traces/catalog.json` and each versioned Match Config. The recipes that rebuild the inputs live in `reproduction/` (`source-catalog.json`, `base-recipes.json`, `cases.json`); expanded inputs live in `data/60traces/reproduction/generated/`.

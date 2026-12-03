@@ -429,7 +429,7 @@ available capacity before starting work; large jobs run alone when required.
 These are execution profiles, not measured minimum requirements. The GPU
 campaign defaults to two node queues with four concurrent traces per node.
 The longest cases start on separate nodes; smaller cases fill each free lane,
-reusing its loaded model. `--nodes` sets the node count when preparing a campaign.
+reusing its loaded model.
 Serving GPUs shown in the result tables are simulated allocations. Only the
 KnowLine decision model needs physical GPUs.
 
@@ -480,11 +480,8 @@ Detailed timeline extraction remains available through `extract_diagnostics.py`.
 The curves of the Traces tab come from each run's telemetry; see
 [report details](leaderboards/60traces/README.md#traces-tab).
 
-The local `runs/efficiency-plus3-20261106/` retains the first campaign's 360
-compact exports, transfer manifests and source/runtime identity receipts. It is
-the default `--collection`, so `publish` without one puts that campaign's
-results back in place of the saved replays, Dynamo-planner's per-case runs included.
-Large input traces and these local bundles are ignored by Git.
+`publish` replaces all 360 saved results with those of the collection. Large
+input traces and the campaign workspace are ignored by Git.
 
 The versioned compact `inputs/` remain sufficient to rebuild HTML after a fresh
 checkout. The expanded traces can be regenerated from `reproduction/` when a new

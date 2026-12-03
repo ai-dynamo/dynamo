@@ -16,7 +16,8 @@ leaderboard's; the saved records keep the labels they ran with (`Dynamo`,
 
 ## What the saved results were run on
 
-The saved results were run before this branch followed Dynamo `main`:
+The saved results were run on the development branch of this benchmark, before
+it followed Dynamo `main`:
 
 - **Simulator.** AISimulate core `0.13.0-dev.202610240000000082`, with two
   additions that the branch carried in its tree at the time. One is the
@@ -28,7 +29,10 @@ The saved results were run before this branch followed Dynamo `main`:
   Dynamo-planner it carried a port of the scaling logic of
   [ai-dynamo/dynamo#19700](https://github.com/ai-dynamo/dynamo/pull/19700),
   described under [Dynamo-planner's row](#dynamo-planners-row).
-- **Tree.** Commit `451acbce6d` of this branch has both.
+- **Tree.** Commit
+  [`451acbce6d`](https://github.com/yimingzhang2026/dynamo/commit/451acbce6d45aa8877f80bea401bbb7e00ce822e)
+  of that branch has both. The commits named on this page are commits of that
+  branch; they are not part of Dynamo's history.
 
 This tree has neither. It uses Dynamo's own Planner and the simulator release
 that Dynamo pins, `0.15.0-dev.202611230000000114`. That release models the
@@ -44,7 +48,7 @@ the saved results are to be replaced by one. Until then they reproduce from
 commit `451acbce6d`. The rest of this page describes how they were made.
 
 All 360 outcomes were replayed again on 2026-11-23 and 2026-11-24 with the
-source of this branch at that time. The saved results of Dynamo-MPC, KEDA,
+source of that branch at that time. The saved results of Dynamo-MPC, KEDA,
 Reactive, Static and Dynamo-Agent are these replays. They were not replayed
 after the planner port described under [Dynamo-planner's
 row](#dynamo-planners-row), apart from the control of 23 runs named there.
@@ -94,7 +98,8 @@ Dynamo-planner job.
 
 The planner of that commit was a port. It carried the scaling logic of
 [ai-dynamo/dynamo#19700](https://github.com/ai-dynamo/dynamo/pull/19700)
-(pull request commit `f8f0caa331`) on the planner of commit `92d38b4ada`, which
+(pull request commit `f8f0caa331`) on the planner of commit
+[`92d38b4ada`](https://github.com/yimingzhang2026/dynamo/commit/92d38b4adab248a8eb19a2c8bb4b5331d2b00fb3), which
 is the planner of Dynamo main at `45e30e07a4` (2026-10-27). Main's planner had
 changed since, so the port did not decide as main does in every case. One
 example: main's GPU-ceiling clamp no longer grows the decode pool of a
@@ -111,7 +116,7 @@ installed packages. The saved records of the other five planners name
 `1.7.0.dev20261027`. One control compared the two versions. On 2026-12-01,
 before the last changes of the port, 23 replays (KEDA, Reactive and
 Dynamo-MPC, 7 each, and Static, 2) on 10 cases ran on a workstation whose
-packages report `1.7.0`, with the sources of this branch at that time. All 23
+packages report `1.7.0`, with the sources of that branch at that time. All 23
 had the same telemetry SHA-256 as the saved results. The control ran on
 another machine than Dynamo-planner's 60 runs, and it did not replay
 Dynamo-Agent.
@@ -198,7 +203,7 @@ bundles.
 
 ## Repeat the experiment
 
-Use the source in this branch with Dynamo's replay runtime, installed by
+Use this tree with Dynamo's replay runtime, installed by
 `scripts/setup_simulation_env.sh`: Dynamo's checked-in Cargo locks and
 `rust-toolchain.toml` pin the native dependency graph, the simulator release
 and the toolchain. The cases pin vLLM `0.24.0`. That release still ships the

@@ -15,8 +15,9 @@ Paid JEV is excluded.
 The default policy budgets 8 CPU cores and 512 GiB RAM. It reserves
 64 GiB for the host and allows up to 8 single-core jobs. Numeric, Rayon and
 Tokio thread pools are capped at one. Each job has a separate session, config,
-request stream and result. Override `--physical-cores` and `--memory-gib` when
-preparing a plan; edit the policy to adjust concurrency and per-run cores.
+request stream and result. Pass `--physical-cores` and `--memory-gib` to
+`run_campaign.py cpu` when the plan is prepared for another host; edit the
+policy to adjust concurrency and per-run cores.
 
 Memory reservations use the saved reference peak: at least 8 GiB, otherwise
 `ceil(2 * peak_RSS_GiB + 2)`. Jobs reserving 256 GiB or more run alone. These
@@ -29,8 +30,13 @@ python scripts/run_campaign.py cpu --workspace runs/benchmark
 
 The entry point checks that Dynamo's replay runtime is installed, prepares the
 300 CPU jobs, and runs the rolling queue. Free CPU slots are filled as jobs finish.
-Reinvoking it resumes pending work and preserves completed results. Genuine
-failures stay explicit. A campaign lock prevents overlapping launchers.
+Reinvoking it resumes pending work and preserves completed results. A replay
+that a stopped launcher left unfinished starts again from its first request.
+Genuine failures stay explicit. A campaign lock prevents overlapping launchers.
+
+Before a campaign, `python scripts/smoke_comparison.py --output runs/smoke
+--execute` replays a short synthetic trace through every CPU planner on each
+of the four layouts, which checks the installed runtime end to end.
 
 The cases pin vLLM `0.24.0`. The simulator release that Dynamo pins still ships
 that version's performance data, but answers for it only on request. The
@@ -145,9 +151,8 @@ python scripts/run_campaign.py collect --kind knowline --workspace runs/benchmar
 
 The standard scheduler replaces failed model-server processes before continuing
 saved decision prefixes. It also handles interrupted allocations and isolates
-memory-heavy cases. These fixes are in the main implementation; no patch or
-recovery package is applied. Collection and publication use the same entry
-point; see the [benchmark guide](../README.md).
+memory-heavy cases. Collection and publication use the same entry point; see
+the [benchmark guide](../README.md).
 
 ## Benchmark constraints
 

@@ -441,10 +441,6 @@ Config's directory. Real autoscaler entries refer to endpoint catalog entries
 by `name`; the runner
 benchmarks those deployments but does not create or reconfigure them. Pass
 `--overwrite` explicitly to replace an existing JSON or HTML destination.
-`--autoscaler NAME` (repeatable) runs only the named roster entries, and
-`--merge` folds those runs into the configured results JSON and HTML report
-in place, replacing earlier runs of the same entries and keeping the rest,
-so a new planner can join a published comparison without rerunning it.
 Optional `autoscaler_type` and `declared_config` fields on a real entry are
 recorded as controller provenance only. Each real endpoint's `model` is the
 operational value passed to AIPerf. Its optional `declared_deployment` block

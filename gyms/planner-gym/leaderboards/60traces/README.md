@@ -21,11 +21,9 @@ its window.
 
 `datasets.html` is written when `inputs/engines.json` and the arrival series
 of the Traces tab are present. Without them the other pages are complete and
-none links a Datasets tab. A build removes from its output the pages it does
-not write: `datasets.html` without those
-inputs, and the files of earlier report versions (`slo-rankings.html`,
-`knowline-vs-jev.html`, `knowline-vs-jev.csv`). `--check` fails while one of
-them is there.
+none links a Datasets tab. A build removes from its output a page it does not
+write, such as `datasets.html` without those inputs, and `--check` fails while
+one is there.
 
 ## Goodput per GPU against goodput
 
@@ -243,11 +241,11 @@ rate at most 50% or either ratio above 1. Missing values never become zero.
 
 `diagnostic-evidence.json` contains reduced queue/fleet histories where available.
 `red-diagnoses.json` contains explanations tied to the current result hashes and
-metrics. Explanations without a timeline are marked as inferences. The extractor
-code is retained for new runs:
+metrics. Explanations without a timeline are marked as inferences. To read the
+evidence again from a campaign's results:
 
 ```bash
-python extract_diagnostics.py --refresh --results-root ../../runs/60traces
+python extract_diagnostics.py --refresh --results-root ../../runs/benchmark/cpu
 ```
 
 To analyze new results, import the completed campaign with `import_results.py`.
@@ -261,19 +259,13 @@ CPU results; add `--knowline` for KnowLine campaigns. It audits the preserved CP
 session telemetry or verifies an existing archive receipt. It requires a resident-GPU
 audit and preserves the full-trace metrics and hashes.
 
-`publish_collection.py <collection-directory>` verifies every file against the
-CPU and KnowLine transfer manifests, validates all 360 results, reconstructs
-portable inputs, extracts `engines.json` from the base configs, refreshes
-diagnoses, and writes the pages. Like a build, it removes from its output the
-pages it does not write. Its defaults
-identify the source snapshot of the first `efficiency-plus3-20261106` campaign;
-the saved results are later replays of it, published with `publish_latest.py`.
-Dynamo-planner's 60 results are runs with a planner configuration per case
+The saved results were published with `publish_latest.py`. Dynamo-planner's 60
+results are runs with a planner configuration per case
 ([Dynamo-planner's row](../../docs/reproducibility.md#dynamo-planners-row)),
-published the same way. Publishing the first campaign's collection again
-replaces all 360 results with that campaign's, Dynamo-planner's included.
-The bundled evidence is optional for HTML regeneration: `inputs/` is
-self-contained.
+published the same way. `scripts/run_campaign.py publish --collection <exports>`
+publishes a whole new campaign: it requires all 360 exports, replaces every
+saved result, and like a build removes from its output the pages it does not
+write. `inputs/` is self-contained for HTML regeneration.
 
 `publish_latest.py <export-directory>` imports completed, GPU-audited results
 incrementally and rebuilds the pages. A case/controller key has only its current
@@ -282,9 +274,11 @@ and budget evidence. It refreshes analysis against the selected result hashes;
 summary-only explanations are explicitly distinguished from timeline diagnoses.
 To refresh queue and worker evidence on the machine holding the raw results, run
 `extract_diagnostics.py --manifest <selected-results.json> --results-root <campaign> --output <diagnostics>`
-(use `--knowline-campaign` for KnowLine). The manifest supplies each selected
-result's job ID, case ID, planner, source and trace hashes, duration, metrics and
-SLOs. Extraction verifies the raw result hash and never reruns a simulation.
+(use `--knowline-campaign` for KnowLine). The manifest is a JSON file you write
+for the results to analyze: `{"records": [...]}`, where each record has the
+`job_id`, `case_id`, `planner`, `source_sha256` and `duration_s` of one result
+and whatever else its explanation should keep, such as `metrics` and `sla`.
+Extraction verifies the raw result hash and never reruns a simulation.
 Pass the exported directory to `publish_latest.py --diagnostics <diagnostics>`;
 only evidence matching the selected result can replace its explanation.
 
