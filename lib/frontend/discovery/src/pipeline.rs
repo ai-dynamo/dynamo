@@ -255,17 +255,17 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
 
     // LoRA-aware selection lives in the host only for the built-in modes; under
     // KV routing the KV router applies the adapter filter itself.
-    let candidate_policy = (router_mode != RouterMode::KV)
+    let lora_policy = (router_mode != RouterMode::KV)
         .then(|| {
             model_manager
                 .lora_filter_for(&endpoint_id)
-                .map(|filter| (filter, model_manager.lora_load_estimator_for(&endpoint_id)))
+                .zip(model_manager.lora_demand_for(&endpoint_id))
         })
         .flatten()
-        .map(|(filter, estimator)| {
+        .map(|(filter, demand)| {
             dynamo_router_host::lora_routing::LoraHostedPolicy::hosted(
                 filter,
-                estimator,
+                demand,
                 router_mode,
                 runtime_configs,
             )
@@ -276,7 +276,7 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
             .kv_router(chooser)
             .load_context(load_context)
             .affinity_coordinator(affinity)
-            .candidate_policy(candidate_policy)
+            .lora_policy(lora_policy)
             .multimodal_cache(embedding_cache_indexer.zip(cache_key_extractor))
             .build()
             .await?,
