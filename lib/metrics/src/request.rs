@@ -855,6 +855,18 @@ pub enum ErrorType {
     UnsupportedModality,
 }
 
+/// Called with the request id when a request's first output token is observed.
+pub type FirstTokenHook = fn(&str);
+
+static FIRST_TOKEN_HOOK: OnceLock<FirstTokenHook> = OnceLock::new();
+
+/// Install a process-wide hook that [`ResponseMetricCollector`] calls at each request's
+/// first output token (the TTFT point). The first installed hook wins; later calls
+/// are ignored.
+pub fn set_first_token_hook(hook: FirstTokenHook) {
+    let _ = FIRST_TOKEN_HOOK.set(hook);
+}
+
 /// Track response-specific metrics
 pub struct ResponseMetricCollector {
     metrics: Arc<Metrics>,
@@ -883,6 +895,9 @@ pub struct ResponseMetricCollector {
     // we use is_first_token to distinguish TTFT from ITL. It is true by default and
     // flipped to false when the first token is returned and TTFT is published.
     is_first_token: bool,
+    // Request id passed to the first-token hook; captured only while a hook is installed
+    // so the common path never clones it.
+    first_token_request_id: Option<Arc<str>>,
     // we track the last response time so that ITL for the newly returned tokens can
     // be computed.
     last_response_time: Option<Duration>,
@@ -2021,11 +2036,15 @@ impl InflightGuard {
 
     /// Create the [`ResponseMetricCollector`] for this request's responses.
     pub fn response_collector(&self) -> ResponseMetricCollector {
-        ResponseMetricCollector::new(
+        let mut collector = ResponseMetricCollector::new(
             self.metrics.clone(),
             self.model.clone(),
             self.request.clone(),
-        )
+        );
+        if FIRST_TOKEN_HOOK.get().is_some() {
+            collector.first_token_request_id = Some(Arc::from(self.request_id.as_str()));
+        }
+        collector
     }
 
     pub fn mark_ok(&mut self) {
@@ -2250,6 +2269,7 @@ impl ResponseMetricCollector {
             audio_count_val: 0,
             multimodal_counts_observed: false,
             is_first_token: true,
+            first_token_request_id: None,
             last_response_time: None,
             start_time: Instant::now(),
             osl: 0,
@@ -2453,6 +2473,12 @@ impl ResponseMetricCollector {
             // we use the full response time as TTFT and ignore the ITL
             self.is_first_token = false;
 
+            if let Some(request_id) = &self.first_token_request_id
+                && let Some(hook) = FIRST_TOKEN_HOOK.get()
+            {
+                hook(request_id);
+            }
+
             // Publish TTFT and store for span recording
             let ttft = self.start_time.elapsed().as_secs_f64();
             self.ttft_ms = Some(ttft * 1000.0);
@@ -2612,6 +2638,31 @@ mod tests {
             model.to_string(),
             Arc::new(RequestMetrics::new(metrics, model)),
         )
+    }
+
+    #[test]
+    fn first_token_hook_fires_once_with_the_request_id() {
+        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        // The hook is process-wide, so other tests' requests may reach it too; count
+        // only this test's id.
+        set_first_token_hook(|request_id| SEEN.lock().unwrap().push(request_id.to_owned()));
+
+        let rid = "first-token-hook-test-rid";
+        let metrics = Arc::new(Metrics::new());
+        let inflight =
+            metrics.create_inflight_guard("hook-model", Endpoint::Completions, true, rid);
+        let mut collector = inflight.response_collector();
+        collector.observe_response(10, 1);
+        collector.observe_response(10, 3);
+        collector.observe_response(10, 2);
+
+        let hits = SEEN
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| *seen == rid)
+            .count();
+        assert_eq!(hits, 1);
     }
 
     #[test]
