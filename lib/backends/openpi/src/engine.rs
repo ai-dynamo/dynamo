@@ -32,7 +32,7 @@ use url::Url;
 use super::error;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
