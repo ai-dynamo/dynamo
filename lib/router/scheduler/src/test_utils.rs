@@ -250,12 +250,10 @@ pub fn test_schedule_request(
     isl_tokens: usize,
 ) -> crate::ScheduleRequest {
     crate::ScheduleRequest {
-        accounting_attribution: Default::default(),
         mode,
         token_seq: None,
         block_hashes: None,
         isl_tokens,
-        lora_name: None,
         expected_output_tokens: None,
         affinity_target: None,
         pinned_worker: None,

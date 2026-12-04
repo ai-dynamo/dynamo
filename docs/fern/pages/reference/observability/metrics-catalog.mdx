@@ -46,7 +46,7 @@ Metrics defined in Python, such as the planner metrics, also expose a `_created`
 | `trtllm_*` metrics that Dynamo computes | TensorRT-LLM workers | `/metrics` on `DYN_SYSTEM_PORT` |
 | Imitation `vllm:*`, `sglang:*`, and `trtllm_*` metrics | Mocker (`python -m dynamo.mocker`) | `/metrics` on `DYN_SYSTEM_PORT` |
 | `dynamo_quic_response_*` | Every process, with `--response-plane quic` or `DYN_RESPONSE_PLANE=quic` | `/metrics` on `DYN_SYSTEM_PORT`; `/metrics` on `DYN_HTTP_PORT` for the frontend |
-| `dynamo_planner_*` | Planner (`python -m dynamo.planner`) | `/metrics` on the planner's own port; see [Planner Metrics](#planner-metrics) |
+| `dynamo_planner_*` | Planner (`python -m dynamo.planner`) | `/metrics` on the planner's own port, and the [OTLP export](otlp-metrics-export.mdx) when it is enabled; see [Planner Metrics](#planner-metrics) |
 | `dynamo_kvindexer_*`, `dynamo_kvrouter_*` | Standalone KV indexer (`python -m dynamo.indexer`) | `/metrics` on `--port` |
 | `dynamo_epp_*` | Endpoint picker (Gateway API Inference Extension routing) | `/metrics` on `DYN_EPP_METRICS_PORT` (default 9090) |
 | `dynamo_global_frontend_*` | Global Frontend (`global-frontend`), which forwards each request to a pool frontend | `/metrics` on `--port` (default 8000) |
@@ -124,7 +124,7 @@ These histograms carry a `model` label.
 | `dynamo_frontend_images_per_request` | histogram | — | `image_url` content parts per request. Text-only requests record 0. | |
 | `dynamo_frontend_videos_per_request` | histogram | — | `video_url` content parts per request. | |
 | `dynamo_frontend_audio_per_request` | histogram | — | `audio_url` content parts per request. | |
-| `dynamo_frontend_image_tokens_per_request` | histogram | — | Image placeholder tokens per request that contains images. Recorded only when every image resolves and no processor override is set. | |
+| `dynamo_frontend_image_tokens_per_request` | histogram | — | Image placeholder tokens per request that contains images. Recorded only when the model family has a Rust image token counter (see the [support matrix](../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md#support-matrix)), every image resolves, and no processor override is set. | |
 
 ### Migration
 
@@ -610,7 +610,7 @@ With the QUIC response plane (`--response-plane quic` or `DYN_RESPONSE_PLANE=qui
 
 ## Planner Metrics
 
-Exposed by `python -m dynamo.planner` at `/metrics` on its own port, set by `metric_reporting_prometheus_port`. It defaults to the `PLANNER_PROMETHEUS_PORT` environment variable, or to `0`, which disables the server, when that variable is unset. The Kubernetes operator sets the port to `9085`. Planner metrics carry no automatic labels. See [Planner Configuration](../components/planner-configuration.mdx).
+Exposed by `python -m dynamo.planner` at `/metrics` on its own port, set by `metric_reporting_prometheus_port`. It defaults to the `PLANNER_PROMETHEUS_PORT` environment variable, or to `0`, which disables the server, when that variable is unset. The Kubernetes operator sets the port to `9085`. With [OTLP export](otlp-metrics-export.mdx) enabled, a planner that runs with a Dynamo runtime and a non-zero port also exports the same families over OTLP. Planner metrics carry no automatic labels. See [Planner Configuration](../components/planner-configuration.mdx).
 
 ### Replicas, Traffic, and SLA
 
@@ -644,8 +644,8 @@ Exposed by `python -m dynamo.planner` at `/metrics` on its own port, set by `met
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
-| `dynamo_planner_load_scaling_decision` | gauge | `dynamo_planner_load_scaling_decision` | Reason for the latest load-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. | |
-| `dynamo_planner_throughput_scaling_decision` | gauge | `dynamo_planner_throughput_scaling_decision` | Reason for the latest throughput-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. | |
+| `dynamo_planner_load_scaling_decision` | gauge | `dynamo_planner_load_scaling_decision` | Reason for the latest load-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. See [Planner load decision reasons](metric-labels.mdx#planner-load-decision-reasons). | |
+| `dynamo_planner_throughput_scaling_decision` | gauge | `dynamo_planner_throughput_scaling_decision` | Reason for the latest throughput-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. See [Planner throughput decision reasons](metric-labels.mdx#planner-throughput-decision-reasons). | |
 | `dynamo_planner_signal_unavailable` | gauge | `component`, `signal` | 1 if a required planner input was unavailable at its latest observation. | Experimental |
 | `dynamo_planner_degraded_signals_total` | counter | `component`, `signal` | Times a required input was unavailable for 3 observations in a row. | Experimental |
 | `dynamo_planner_power_budget_total_watts` | gauge | — | Configured total GPU power budget, in watts. Set only with power awareness enabled; 0 otherwise. | |

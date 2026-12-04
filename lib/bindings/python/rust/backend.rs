@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
+use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
 use dynamo_backend_common::{
     AsyncEngineContext, BackendError, ComponentSnapshot,
     DisaggregationMode as RsDisaggregationMode, DynamoError, EngineConfig as RsEngineConfig,
@@ -27,9 +28,8 @@ use dynamo_backend_common::{
     PreprocessedRequest, RawEngine, RuntimeConfig as RsRuntimeConfig,
     SnapshotPublisher as RsSnapshotPublisher, Worker as RsWorker, WorkerConfig as RsWorkerConfig,
 };
-use dynamo_llm::admission_gate::WorkerAdmissionGate;
-use dynamo_llm::local_model::runtime_config::StructuralTagConfig as RsStructuralTagConfig;
-use dynamo_llm::model_type::ModelInput as RsModelInput;
+use dynamo_model_card::local_model::runtime_config::StructuralTagConfig as RsStructuralTagConfig;
+use dynamo_model_card::model_type::ModelInput as RsModelInput;
 use dynamo_runtime as rs;
 use dynamo_runtime::logging::{DistributedTraceContext, get_distributed_tracing_context};
 use dynamo_sidecar_common::SidecarStartupError;
@@ -128,8 +128,8 @@ fn vllm_sidecar_argv(argv: Vec<String>) -> Vec<String> {
 #[pyo3(signature = (argv=None))]
 fn _run_vllm_sidecar(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
     let cli_argv = vllm_sidecar_argv(argv.unwrap_or_default());
-    let bootstrap = dynamo_vllm_sidecar::VllmSidecarEngine::try_from_args_async(cli_argv)
-        .map_err(sidecar_startup_to_pyerr)?;
+    let bootstrap =
+        dynamo_vllm_sidecar::try_from_args_async(cli_argv).map_err(sidecar_startup_to_pyerr)?;
 
     py.detach(move || dynamo_sidecar_common::run(bootstrap))
         .map_err(sidecar_run_to_pyerr)
@@ -632,11 +632,9 @@ impl Worker {
             // the DistributedRuntime init path — required so workers using
             // `dynamo.common.backend.Worker` directly (without constructing a
             // DistributedRuntime first) install the tracing + OTLP exporter
-            // layers. Without this, OTEL_EXPORT_ENABLED workers emit no
+            // layers. Without this, OTLP-exporting workers emit no
             // logs and no spans.
-            if dynamo_runtime::config::env_is_truthy(
-                dynamo_runtime::config::environment_names::logging::otlp::OTEL_EXPORT_ENABLED,
-            ) {
+            if dynamo_runtime::logging::otlp_export_enabled() {
                 rs::logging::init();
                 // Runtime canary: if a future refactor drops or breaks the
                 // init above, this loud stderr message fires once per worker
@@ -647,7 +645,7 @@ impl Worker {
                 // signal MUST bypass tracing.
                 if !tracing::dispatcher::has_been_set() {
                     eprintln!(
-                        "ERROR: OTEL_EXPORT_ENABLED=1 but no tracing subscriber \
+                        "ERROR: OTLP export is enabled but no tracing subscriber \
                          installed after `Worker::run` init. Worker telemetry \
                          (spans, logs) will be SILENT — check the conditional \
                          `rs::logging::init()` call in `Worker::run`."
@@ -795,7 +793,7 @@ impl PyEngineCore {
         // this span and routes engine telemetry calls to it via
         // `current_span` / `start_span` — wrong span = wrong attributes
         // silently. See the `auto_span_records_*` tests in
-        // `lib/backend-common/src/adapter.rs` for the assertions that depend
+        // `lib/backends/common/src/adapter.rs` for the assertions that depend
         // on this invariant.
         debug_assert_eq!(
             tracing::Span::current().metadata().map(|m| m.name()),

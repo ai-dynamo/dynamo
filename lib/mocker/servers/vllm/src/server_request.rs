@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use dynamo_mocker::common::protocols::DirectRequest;
 use dynamo_mocker::live::{DeterministicTokenGenerator, stable_request_uuid};
-use dynamo_vllm_sidecar::proto as pb;
+use dynamo_vllm::proto as pb;
 use prost_types::{ListValue, Struct, Value, value::Kind};
 use tonic::Status;
 use uuid::Uuid;

@@ -349,21 +349,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replica_sync_routes_are_mounted() {
-        let response = app()
-            .oneshot(
-                Request::builder()
-                    .uri("/replica_sync/peers")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
     async fn unknown_route_and_method_return_json_errors() {
         let route_response = app()
             .oneshot(

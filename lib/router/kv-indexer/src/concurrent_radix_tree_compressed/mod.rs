@@ -22,7 +22,6 @@ use crate::prelude::*;
 
 mod block_lookup;
 mod children;
-mod edge_index;
 mod lane_lookup;
 mod node;
 mod state;

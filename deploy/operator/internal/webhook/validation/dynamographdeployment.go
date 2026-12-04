@@ -26,6 +26,7 @@ import (
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	disaggregatedset "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/disaggregatedset"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	dynamolpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
@@ -68,6 +69,7 @@ type dynamoGraphDeploymentSpecValidationOptions struct {
 	pcsName                 string
 	generation              int64
 	workloadProvider        string
+	componentFrameworks     map[string]string
 	grovePathway            bool
 	grovePathwayRequirement string
 	oldComponents           map[string]*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
@@ -234,9 +236,29 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	if oldDGD != nil {
 		oldComponents = componentsByName(oldDGD.Spec.Components)
 	}
+	// Resolve the framework the generated DCDs carry so admission matches rendering.
+	graphBackendFramework, frameworkErr := dynamo.BackendFrameworkForGeneratedDCDs(dgd)
+	if frameworkErr != nil {
+		graphBackendFramework = dgd.Spec.BackendFramework
+	}
+
+	// Resolve each component against the framework its serving rendering path uses.
+	var dsSelection map[string]string
+	if workloadProvider == consts.WorkloadProviderDisaggregatedSet {
+		selection, _ := disaggregatedset.Select(dgd)
+		dsSelection = selection.ComponentToRole
+	}
+	componentFrameworks := make(map[string]string, len(dgd.Spec.Components))
+	for i := range dgd.Spec.Components {
+		component := &dgd.Spec.Components[i]
+		componentFrameworks[component.ComponentName] = dynamo.ServingPathBackendFramework(
+			dgd, component, graphBackendFramework, grovePathway, dsSelection,
+		)
+	}
 	specOpts := dynamoGraphDeploymentSpecValidationOptions{
 		generation:              dgd.Generation,
 		workloadProvider:        workloadProvider,
+		componentFrameworks:     componentFrameworks,
 		grovePathway:            grovePathway,
 		grovePathwayRequirement: grovePathwayRequirement,
 		oldComponents:           oldComponents,
@@ -337,9 +359,16 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 
 	allErrs := field.ErrorList{}
 
-	// LPX cardinality determines the root overrides and shared draft/target contract.
-	lpxComponentCount, independentEngineCount := 0, 0
+	// Count graph-scoped owners before validating each component's local fields.
+	lpxComponentCount, independentEngineCount, frontendCount, plannerCount := 0, 0, 0, 0
 	for i := range spec.Components {
+		component := &spec.Components[i]
+		if component.ComponentType == nvidiacomv1beta1.ComponentTypeFrontend {
+			frontendCount++
+		}
+		if component.ComponentType == nvidiacomv1beta1.ComponentTypePlanner {
+			plannerCount++
+		}
 		if spec.Components[i].IsLPX() {
 			lpxComponentCount++
 			if dynamolpx.ServesEndpoint(&spec.Components[i]) {
@@ -394,6 +423,17 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		component := &spec.Components[i]
 		componentPath := componentsPath.Index(i)
 
+		// Ordinary Planners also attempt cleanup against the graph's Retune Leases.
+		if component.Retune != nil && component.Retune.Enabled {
+			retunePath := componentPath.Child("retune")
+			if frontendCount != 1 {
+				allErrs = append(allErrs, field.Forbidden(retunePath, "enabled Retune requires exactly one frontend component selected by type"))
+			}
+			if plannerCount != 1 {
+				allErrs = append(allErrs, field.Forbidden(retunePath, "enabled Retune requires exactly one Planner component in the DGD"))
+			}
+		}
+
 		// Draft fanout expands models; the target owns the shared endpoint and availability.
 		if lpxComponentCount == 2 && independentEngineCount == 1 && component.IsLPX() {
 			replicas := k8sptr.Deref(component.Replicas, 1)
@@ -403,6 +443,9 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				}
 				if component.ModelRef != nil {
 					allErrs = append(allErrs, field.Forbidden(componentPath.Child("modelRef"), "the shared target owns the serving endpoint"))
+				}
+				if component.ProviderOverride != nil {
+					allErrs = append(allErrs, field.Forbidden(componentPath.Child("providerOverride"), "shared LPX draft has no independent Grove scaling group; configure providerOverride on the target component"))
 				}
 				if k8sptr.Deref(component.MinAvailable, 1) != 1 {
 					allErrs = append(allErrs, field.Forbidden(componentPath.Child("minAvailable"), "draft minAvailable must be omitted or 1; the shared target owns minimum availability"))
@@ -460,8 +503,9 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		// Phase-1 power accounting reads scalar GPU resources and cannot account for DRA devices.
 		allErrs = append(allErrs, v.validateDGDComponentPowerAnnotation(component, componentPath)...)
 
-		allErrs = append(allErrs, validateElasticEPRequiresCommand(spec.BackendFramework, component, componentPath)...)
-		allErrs = append(allErrs, dynamo.ValidateSnapshotFailover(component, componentPath, spec.BackendFramework)...)
+		componentFramework := opts.componentFrameworks[component.ComponentName]
+		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
+		allErrs = append(allErrs, dynamo.ValidateSnapshotFailover(component, componentPath, componentFramework)...)
 
 		// Allow existing LPX components to survive disablement without accepting new or changed specs.
 		allErrs = append(allErrs, lpxComponentGateErrors(
@@ -476,6 +520,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				validateInferencePoolAvailability: validateInferencePoolAvailability,
 				providerOverridesSupported:        true,
 				workloadProvider:                  opts.workloadProvider,
+				backendFramework:                  componentFramework,
 				oldComponent:                      opts.oldComponents[component.ComponentName],
 				groveUpdateStrategy:               opts.groveUpdateStrategy,
 				groveStrategyChanged:              opts.oldGroveUpdateStrategy != opts.groveUpdateStrategy,
@@ -500,10 +545,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				allErrs = append(allErrs, field.Required(componentsPath.Index(index).Child("roles").Index(roleIndex).Child("podTemplate"), "LPX conductor requires an explicit podTemplate"))
 			}
 		}
-	}
-	if hasLPXComponent && independentEngineCount != lpxComponentCount && !(lpxComponentCount == 2 && independentEngineCount == 1) {
-		allErrs = append(allErrs, field.Forbidden(componentsPath, fmt.Sprintf(
-			"LPX components must each declare a conductor role or an agent %q sidecar, or form a shared draft and target pair", consts.RuntimeContainerName)))
 	}
 
 	// The source-alpha recursion owns its differently named root envs field.

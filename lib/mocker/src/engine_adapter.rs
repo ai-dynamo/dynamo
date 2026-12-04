@@ -4,13 +4,15 @@
 //! Shared Dynamo-to-AISimulate engine configuration boundary.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aisim_core::engine::{
     EngineConfig, EngineFactory, FittedIterationTiming, TimingModel, TimingModelConfig, WorkerType,
 };
 use aisim_core::replay::{ReplayEngineConfig, ReplayEngineFactory, ReplayRoleConfig};
 use aisim_core::{
-    BackendKind, EstimationMode, ForwardPassRegressionWorkloadKind, ForwardPassWorkerType,
+    BackendKind, EstimationMode, ForwardPassPerfModel, ForwardPassRegressionWorkloadKind,
+    ForwardPassWorkerType,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
@@ -101,13 +103,25 @@ fn offline_replay_components(args: &MockerConfig) -> Result<EngineComponents> {
         role_name(model_role),
         role_name(role),
     );
-    let required = iteration_stores(role, &provenance.config.backend, components.args.dp_size);
-    let ready = model
-        .readiness_report()
-        .stores
-        .iter()
-        .all(|store| store.ready || !required.contains(&store.workload_kind));
-    if ready {
+    let missing = missing_iteration_stores(
+        &model,
+        role,
+        &provenance.config.backend,
+        components.args.dp_size,
+    );
+    if !missing.is_empty() {
+        // A retune sweep sets up a replay per candidate and window; say it once
+        // at info, then at debug.
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        let missing = missing.join(", ");
+        let message = "the fitted AIS model lacks workload stores this role needs, \
+                       so offline replay keeps callback pricing";
+        if LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::debug!(role = role_name(role), missing_stores = %missing, "{message}");
+        } else {
+            tracing::info!(role = role_name(role), missing_stores = %missing, "{message}");
+        }
+    } else {
         // The cause goes into the message itself: Python shows only the
         // outermost error of a chain.
         let timing = FittedIterationTiming::from_model(model).map_err(|error| {
@@ -130,6 +144,34 @@ fn offline_replay_components(args: &MockerConfig) -> Result<EngineComponents> {
         components.timing = Some(Arc::new(timing));
     }
     Ok(components)
+}
+
+/// The stores of [`iteration_stores`] that `model` has not made ready, in
+/// readiness-report order, as AISimulate names them: the store and why it is
+/// not ready, e.g. `contains_locally_mixed (insufficient_data)`.
+fn missing_iteration_stores(
+    model: &ForwardPassPerfModel,
+    role: ForwardPassWorkerType,
+    backend: &BackendKind,
+    attention_dp: u32,
+) -> Vec<String> {
+    fn wire_name(value: impl serde::Serialize + std::fmt::Debug) -> String {
+        match serde_json::to_value(&value) {
+            Ok(Value::String(name)) => name,
+            _ => format!("{value:?}"),
+        }
+    }
+    let required = iteration_stores(role, backend, attention_dp);
+    model
+        .readiness_report()
+        .stores
+        .into_iter()
+        .filter(|store| !store.ready && required.contains(&store.workload_kind))
+        .map(|store| match store.not_ready_reason {
+            Some(reason) => format!("{} ({})", wire_name(store.workload_kind), wire_name(reason)),
+            None => wire_name(store.workload_kind),
+        })
+        .collect()
 }
 
 /// The workload stores `FittedIterationTiming` requires to price every pass a
@@ -289,7 +331,6 @@ impl TimingModel for DynamoPerfTimingModel {
 mod tests {
     use std::num::NonZeroU32;
 
-    use aisim_core::ForwardPassPerfModel;
     use aisim_core::engine::generalized::EngineIdentity;
     use aisim_core::replay::WorkerStage;
     use ndarray_interp::InterpolateError;
@@ -700,5 +741,36 @@ mod tests {
         // The callback prices the prefill pass at 1 ms; the fitted store would
         // price it at 10 ms.
         assert_eq!(prefill.end_ms, 1.0);
+    }
+
+    #[test]
+    fn missing_iteration_stores_names_the_stores_an_aggregated_role_lacks() {
+        let model = |mixed: bool, dir: &std::path::Path| {
+            let args = fitted_ais_args(dir, mixed);
+            let PerfModel::Ais { callback } = args.perf_model.as_ref() else {
+                panic!("the fixture configures an AIS callback");
+            };
+            callback.forward_pass_model().unwrap()
+        };
+        let (with_mixed, without_mixed) =
+            (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let complete = model(true, with_mixed.path());
+        let profiled = model(false, without_mixed.path());
+        let aggregated = ForwardPassWorkerType::Aggregated;
+
+        assert!(missing_iteration_stores(&complete, aggregated, &BackendKind::Vllm, 1).is_empty());
+        assert_eq!(
+            missing_iteration_stores(&profiled, aggregated, &BackendKind::Vllm, 1),
+            ["contains_locally_mixed (untrained_forest_store)"]
+        );
+        // SGLang never computes prefill and decode in one pass.
+        assert!(
+            missing_iteration_stores(&profiled, aggregated, &BackendKind::Sglang, 1).is_empty()
+        );
+        // Attention DP above one also needs cross-rank passes.
+        assert_eq!(
+            missing_iteration_stores(&complete, aggregated, &BackendKind::Vllm, 2),
+            ["cross_rank_aggregated (untrained_forest_store)"]
+        );
     }
 }

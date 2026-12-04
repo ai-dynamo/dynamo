@@ -3,6 +3,8 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -291,6 +293,55 @@ pub struct PolicyQueueStats {
     pub cached_tokens: usize,
 }
 
+/// One class's queue totals, for readers on other threads ([`PolicyQueue::shared_stats`]).
+/// Only the queue writes them, so each write is a plain load and store. A reader loads the
+/// three fields one at a time and can see them from different updates: each is a gauge of
+/// its own, and together they are not a snapshot of one queue state. They read zero once
+/// the queue is dropped or drained.
+#[derive(Debug, Default)]
+pub struct SharedQueueStats {
+    requests: AtomicUsize,
+    raw_isl_tokens: AtomicUsize,
+    cached_tokens: AtomicUsize,
+}
+
+impl SharedQueueStats {
+    pub fn requests(&self) -> usize {
+        self.requests.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn raw_isl_tokens(&self) -> usize {
+        self.raw_isl_tokens.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn load(&self) -> PolicyQueueStats {
+        PolicyQueueStats {
+            requests: self.requests.load(AtomicOrdering::Relaxed),
+            raw_isl_tokens: self.raw_isl_tokens.load(AtomicOrdering::Relaxed),
+            cached_tokens: self.cached_tokens.load(AtomicOrdering::Relaxed),
+        }
+    }
+
+    fn store(&self, stats: PolicyQueueStats) {
+        self.requests.store(stats.requests, AtomicOrdering::Relaxed);
+        self.raw_isl_tokens
+            .store(stats.raw_isl_tokens, AtomicOrdering::Relaxed);
+        self.cached_tokens
+            .store(stats.cached_tokens, AtomicOrdering::Relaxed);
+    }
+}
+
+/// A class's totals as its queue holds them. Dropping the queue, or draining it, clears them
+/// for the readers that remain.
+#[derive(Default)]
+struct PublishedStats(Arc<SharedQueueStats>);
+
+impl Drop for PublishedStats {
+    fn drop(&mut self) {
+        self.0.store(PolicyQueueStats::default());
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QueuePriority {
     strict_priority: u32,
@@ -494,7 +545,7 @@ struct LaneRoot {
 struct PolicyClassQueue<T> {
     config: PolicyClassConfig,
     pending: BinaryHeap<PolicyQueueEntry<T>>,
-    stats: PolicyQueueStats,
+    stats: PublishedStats,
     deficit: usize,
     ready_by_lane: FxHashMap<LaneId, BinaryHeap<PolicyQueueEntry<T>>>,
     /// Lanes whose head could not dispatch for capacity or fallback, with the reason the last
@@ -639,6 +690,15 @@ impl<T> PolicyClassQueue<T> {
                 debug_assert!(removed);
             }
             self.candidate_lane_heads.insert(new_head);
+        }
+    }
+
+    /// The key of the earliest due time at which an entry of the class expires.
+    fn next_due(&self) -> Option<DueKey> {
+        if self.head_expiry {
+            Some(self.expiring_roots.first()?.due)
+        } else {
+            Some(self.due_entries.first()?.0)
         }
     }
 
@@ -1168,10 +1228,16 @@ pub struct PolicyQueue<T> {
     carry_class: Option<usize>,
     next_enqueue_seq: u64,
     pending_count: usize,
+    /// Whether an entry that can expire was ever queued. Until one is, no class has a due
+    /// time, and [`Self::next_expiry`] reads none. It is never cleared, so no removal path
+    /// has to maintain it.
+    expiry_queued: bool,
     /// Origin of every due-time key, fixed at construction: an EDF class due time can stay
     /// queued past its due time, so keys taken at different times must share one origin.
     deadline_origin: Instant,
     candidates: Vec<Option<DispatchCandidate>>,
+    /// Each class's credit as a pass began, for [`Self::extract_next_if`] to restore.
+    credit_before: Vec<usize>,
 }
 
 impl<T> PolicyQueue<T> {
@@ -1210,7 +1276,7 @@ impl<T> PolicyQueue<T> {
                     candidate_lane_heads: BTreeSet::new(),
                     fallback_heads: BTreeSet::new(),
                     recheck: RecheckPlan::default(),
-                    stats: PolicyQueueStats::default(),
+                    stats: PublishedStats::default(),
                     deficit: 0,
                     due_entries: BTreeSet::new(),
                     expiring_roots: BTreeSet::new(),
@@ -1221,8 +1287,10 @@ impl<T> PolicyQueue<T> {
             carry_class: None,
             next_enqueue_seq: 0,
             pending_count: 0,
+            expiry_queued: false,
             deadline_origin: Instant::now(),
             candidates: vec![None; class_count],
+            credit_before: Vec::with_capacity(class_count),
         }
     }
 
@@ -1266,13 +1334,23 @@ impl<T> PolicyQueue<T> {
 
     /// The earliest due time at which an entry of the class expires.
     pub fn next_due_at(&self, class_index: usize) -> Option<Instant> {
-        let class = &self.classes[class_index];
-        let due = if class.head_expiry {
-            class.expiring_roots.first()?.due
-        } else {
-            class.due_entries.first()?.0
-        };
-        // A deadline before the origin has the origin's key, so its timer wakes at the origin.
+        // A deadline before the origin has the origin's key, so it is due at the origin.
+        self.classes[class_index]
+            .next_due()?
+            .due_at(self.deadline_origin)
+    }
+
+    /// The earliest due time at which any entry expires. An empty queue, and one that never
+    /// held an entry that can expire, answer without reading a class.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        if self.pending_count == 0 || !self.expiry_queued {
+            return None;
+        }
+        let due = self
+            .classes
+            .iter()
+            .filter_map(|class| class.next_due())
+            .min()?;
         due.due_at(self.deadline_origin)
     }
 
@@ -1289,7 +1367,15 @@ impl<T> PolicyQueue<T> {
     }
 
     pub fn class_stats(&self, class_index: usize) -> PolicyQueueStats {
-        self.classes[class_index].stats
+        self.classes[class_index].stats.0.load()
+    }
+
+    /// Every class's stats for a reader on another thread, indexed by class.
+    pub fn shared_stats(&self) -> Box<[Arc<SharedQueueStats>]> {
+        self.classes
+            .iter()
+            .map(|class| Arc::clone(&class.stats.0))
+            .collect()
     }
 
     /// A rank's capacity changed: the next dispatch re-asks the lanes pinned or bound to that
@@ -1375,7 +1461,8 @@ impl<T> PolicyQueue<T> {
         } = metadata;
         let deadline_origin = self.deadline_origin;
         let class = &mut self.classes[class_index];
-        if let Some(rejection) = queue_rejection(class, worker_count) {
+        let stats = class.stats.0.load();
+        if let Some(rejection) = queue_rejection(&class.config, stats, worker_count) {
             return Err((rejection, payload));
         }
 
@@ -1397,6 +1484,9 @@ impl<T> PolicyQueue<T> {
         if expires {
             class.due_entries.insert((due, enqueue_seq));
         }
+        if expires || (class.head_expiry && due != DueKey::NONE) {
+            self.expiry_queued = true;
+        }
         let entry = PolicyQueueEntry {
             class_index,
             priority: QueuePriority {
@@ -1415,7 +1505,7 @@ impl<T> PolicyQueue<T> {
             payload,
         };
         self.next_enqueue_seq = self.next_enqueue_seq.wrapping_add(1);
-        add_stats(&mut class.stats, snapshot);
+        add_stats(&class.stats.0, snapshot);
         class.push_ready(lane, entry);
         self.pending_count += 1;
         Ok(())
@@ -1458,7 +1548,7 @@ impl<T> PolicyQueue<T> {
             && root.due <= now_key
         {
             let entry = class.pop_expiring_root(root.lane);
-            subtract_stats(&mut class.stats, entry.snapshot());
+            subtract_stats(&class.stats.0, entry.snapshot());
             self.pending_count -= 1;
             expired.push(entry);
         }
@@ -1504,7 +1594,7 @@ impl<T> PolicyQueue<T> {
         class.rebuild_expiring_roots();
 
         for entry in &removed {
-            subtract_stats(&mut class.stats, entry.snapshot());
+            subtract_stats(&class.stats.0, entry.snapshot());
             self.pending_count -= 1;
             remove_due_time(&mut class.due_entries, entry);
         }
@@ -1535,8 +1625,46 @@ impl<T> PolicyQueue<T> {
     /// [`Self::settle`] once the admission outcome is known.
     pub fn extract_next<V: Into<LaneCheck>>(
         &mut self,
-        mut is_dispatchable: impl FnMut(usize, &PolicyClassConfig, &T) -> V,
+        is_dispatchable: impl FnMut(usize, &PolicyClassConfig, &T) -> V,
     ) -> Option<(PolicyQueueEntry<T>, DispatchCharge)> {
+        let (class_index, candidate) = self.select_next(is_dispatchable)?;
+        Some(self.extract_candidate(class_index, candidate))
+    }
+
+    /// As [`Self::extract_next`], for a host that may hold the chosen head back: `confirm`
+    /// sees the head DRR chose before it leaves. When it declines, the head stays queued and
+    /// the pass leaves class credit and the carried class as it found them, so the same head
+    /// is chosen again once the host lets it go. A host starts work for a head from here and
+    /// not from `is_dispatchable`, which is asked in visiting order, not in DRR's.
+    pub fn extract_next_if<V: Into<LaneCheck>>(
+        &mut self,
+        is_dispatchable: impl FnMut(usize, &PolicyClassConfig, &T) -> V,
+        confirm: impl FnOnce(&T) -> bool,
+    ) -> Option<(PolicyQueueEntry<T>, DispatchCharge)> {
+        let carried_class = self.carry_class;
+        self.credit_before.clear();
+        self.credit_before
+            .extend(self.classes.iter().map(|class| class.deficit));
+        let (class_index, candidate) = self.select_next(is_dispatchable)?;
+        let chosen = self.classes[class_index]
+            .lane(candidate.lane)
+            .and_then(BinaryHeap::peek)
+            .expect("chosen lane has a head");
+        if confirm(chosen.payload()) {
+            return Some(self.extract_candidate(class_index, candidate));
+        }
+        for (class, credit) in self.classes.iter_mut().zip(&self.credit_before) {
+            class.deficit = *credit;
+        }
+        self.carry_class = carried_class;
+        None
+    }
+
+    /// The DRR pass behind [`Self::extract_next`]: the class and lane whose head goes next.
+    fn select_next<V: Into<LaneCheck>>(
+        &mut self,
+        mut is_dispatchable: impl FnMut(usize, &PolicyClassConfig, &T) -> V,
+    ) -> Option<(usize, DispatchCandidate)> {
         if self.pending_count == 0 {
             self.carry_class = None;
             return None;
@@ -1551,7 +1679,7 @@ impl<T> PolicyQueue<T> {
             if let Some(candidate) = candidate
                 && candidate.cost <= class.deficit
             {
-                return Some(self.extract_candidate(class_index, candidate));
+                return Some((class_index, candidate));
             }
             self.candidates[class_index] = candidate;
             if class.ready_is_empty() {
@@ -1579,12 +1707,12 @@ impl<T> PolicyQueue<T> {
             if candidate.cost <= class.deficit {
                 // Quantum is granted per ring round, not per request. Spend
                 // carried credit before granting this class another quantum.
-                return Some(self.extract_candidate(class_index, candidate));
+                return Some((class_index, candidate));
             }
             class.deficit = class.deficit.saturating_add(class.config.quantum);
             if candidate.cost <= class.deficit {
                 // The normal single-round visit made this head affordable.
-                return Some(self.extract_candidate(class_index, candidate));
+                return Some((class_index, candidate));
             }
         }
 
@@ -1622,7 +1750,7 @@ impl<T> PolicyQueue<T> {
             if let Some(candidate) = self.candidates[class_index]
                 && candidate.cost <= class.deficit
             {
-                return Some(self.extract_candidate(class_index, candidate));
+                return Some((class_index, candidate));
             }
         }
 
@@ -1630,6 +1758,7 @@ impl<T> PolicyQueue<T> {
     }
 
     pub fn drain(self) -> impl Iterator<Item = PolicyQueueEntry<T>> {
+        // Each class's published totals clear as the class is consumed here.
         self.classes.into_iter().flat_map(|class| {
             class
                 .pending
@@ -1662,7 +1791,7 @@ impl<T> PolicyQueue<T> {
         self.round_cursor = (class_index + 1) % self.classes.len();
         let class = &mut self.classes[class_index];
         let entry = class.pop_lane(candidate.lane);
-        subtract_stats(&mut class.stats, entry.snapshot());
+        subtract_stats(&class.stats.0, entry.snapshot());
         self.pending_count -= 1;
         remove_due_time(&mut class.due_entries, &entry);
         if class.ready_is_empty() {
@@ -1718,24 +1847,28 @@ fn queue_policy_score(
     }
 }
 
-fn queue_rejection<T>(class: &PolicyClassQueue<T>, worker_count: usize) -> Option<QueueRejection> {
+fn queue_rejection(
+    config: &PolicyClassConfig,
+    stats: PolicyQueueStats,
+    worker_count: usize,
+) -> Option<QueueRejection> {
     // Limits scale from the current discovered endpoint count and intentionally
     // compare only existing usage; the request that crosses a cap is accepted.
     for (limit_kind, current, limit_per_worker) in [
         (
             QueueLimitKind::Requests,
-            class.stats.requests,
-            class.config.request_queue_limit_per_worker,
+            stats.requests,
+            config.request_queue_limit_per_worker,
         ),
         (
             QueueLimitKind::RawIslTokens,
-            class.stats.raw_isl_tokens,
-            class.config.raw_isl_token_queue_limit_per_worker,
+            stats.raw_isl_tokens,
+            config.raw_isl_token_queue_limit_per_worker,
         ),
         (
             QueueLimitKind::CachedTokens,
-            class.stats.cached_tokens,
-            class.config.cached_token_queue_limit_per_worker,
+            stats.cached_tokens,
+            config.cached_token_queue_limit_per_worker,
         ),
     ] {
         let Some(limit_per_worker) = limit_per_worker else {
@@ -1744,7 +1877,7 @@ fn queue_rejection<T>(class: &PolicyClassQueue<T>, worker_count: usize) -> Optio
         let limit = limit_per_worker.saturating_mul(worker_count);
         if current >= limit {
             return Some(QueueRejection {
-                policy_class: class.config.name.clone(),
+                policy_class: config.name.clone(),
                 limit_kind,
                 current,
                 limit,
@@ -1755,16 +1888,24 @@ fn queue_rejection<T>(class: &PolicyClassQueue<T>, worker_count: usize) -> Optio
     None
 }
 
-fn add_stats(stats: &mut PolicyQueueStats, snapshot: QueueSnapshot) {
-    stats.requests += 1;
-    stats.raw_isl_tokens = stats.raw_isl_tokens.saturating_add(snapshot.raw_isl_tokens);
-    stats.cached_tokens = stats.cached_tokens.saturating_add(snapshot.cached_tokens);
+fn add_stats(stats: &SharedQueueStats, snapshot: QueueSnapshot) {
+    let mut totals = stats.load();
+    totals.requests += 1;
+    totals.raw_isl_tokens = totals
+        .raw_isl_tokens
+        .saturating_add(snapshot.raw_isl_tokens);
+    totals.cached_tokens = totals.cached_tokens.saturating_add(snapshot.cached_tokens);
+    stats.store(totals);
 }
 
-fn subtract_stats(stats: &mut PolicyQueueStats, snapshot: QueueSnapshot) {
-    stats.requests = stats.requests.saturating_sub(1);
-    stats.raw_isl_tokens = stats.raw_isl_tokens.saturating_sub(snapshot.raw_isl_tokens);
-    stats.cached_tokens = stats.cached_tokens.saturating_sub(snapshot.cached_tokens);
+fn subtract_stats(stats: &SharedQueueStats, snapshot: QueueSnapshot) {
+    let mut totals = stats.load();
+    totals.requests = totals.requests.saturating_sub(1);
+    totals.raw_isl_tokens = totals
+        .raw_isl_tokens
+        .saturating_sub(snapshot.raw_isl_tokens);
+    totals.cached_tokens = totals.cached_tokens.saturating_sub(snapshot.cached_tokens);
+    stats.store(totals);
 }
 
 /// Test hooks over the queue's private indexes, for the profile-driven tests that live beside
@@ -1828,14 +1969,21 @@ impl<T> PolicyQueue<T> {
         self.deadline_origin
     }
 
-    /// Every index holds exactly what the queued entries imply: each explicit deadline of a
-    /// class without head expiry, and each finite lane root of a class with it.
+    /// Every index and published total holds exactly what the queued entries imply: each
+    /// explicit deadline of a class without head expiry, and each finite lane root of a class
+    /// with it.
     pub fn assert_indexes_match_entries(&self) {
         let mut queued = 0;
         for class in &self.classes {
             let entries = class.entries().collect::<Vec<_>>();
             queued += entries.len();
-            assert_eq!(class.stats.requests, entries.len());
+            let mut totals = PolicyQueueStats::default();
+            for snapshot in entries.iter().map(|entry| entry.snapshot()) {
+                totals.requests += 1;
+                totals.raw_isl_tokens += snapshot.raw_isl_tokens;
+                totals.cached_tokens += snapshot.cached_tokens;
+            }
+            assert_eq!(class.stats.0.load(), totals);
             let indexed = entries
                 .iter()
                 .filter_map(|entry| entry.expiry_key().map(|key| (key, entry.enqueue_seq)))
@@ -1847,6 +1995,7 @@ impl<T> PolicyQueue<T> {
                 .filter_map(|lane| class.expiring_root(lane))
                 .collect::<BTreeSet<_>>();
             assert_eq!(roots, class.expiring_roots);
+            assert!(self.expiry_queued || (roots.is_empty() && indexed.is_empty()));
         }
         assert_eq!(self.pending_count(), queued);
     }
@@ -1968,6 +2117,51 @@ mod tests {
             );
             assert_eq!(queue.pending_count(), 0);
             assert_eq!(queue.class_stats(0), PolicyQueueStats::default());
+        }
+    }
+
+    #[test]
+    fn shared_stats_read_zero_once_the_queue_is_dropped_or_drained() {
+        for drained in [false, true] {
+            let mut queue =
+                PolicyQueue::new(&PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs));
+            let stats = queue.shared_stats();
+            queue
+                .enqueue_with_due_at(
+                    QueueMetadata {
+                        class_index: 0,
+                        snapshot: QueueSnapshot::new(64, 16),
+                        due_at: None,
+                        class_due_at: None,
+                        arrival_offset_secs: 0.0,
+                        lane_key: None,
+                    },
+                    1,
+                    0.0,
+                    0,
+                    QueueLane::Shared,
+                    "queued",
+                )
+                .unwrap();
+            assert_eq!(
+                stats[0].load(),
+                PolicyQueueStats {
+                    requests: 1,
+                    raw_isl_tokens: 64,
+                    cached_tokens: 16,
+                },
+                "drained: {drained}"
+            );
+            if drained {
+                assert_eq!(queue.drain().count(), 1);
+            } else {
+                drop(queue);
+            }
+            assert_eq!(
+                stats[0].load(),
+                PolicyQueueStats::default(),
+                "drained: {drained}"
+            );
         }
     }
 }

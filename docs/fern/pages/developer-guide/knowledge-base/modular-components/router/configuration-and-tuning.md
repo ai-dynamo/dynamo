@@ -395,9 +395,9 @@ the router's queue-deadline error, spends none of its class's
 scheduling credit, and is counted in
 `dynamo_frontend_router_admission_rejected_total` with
 `reason="due_time_passed"`. A request whose client has already disconnected
-when the router checks it is dropped uncounted. Each class queue keeps its own
-expiry timer, so a request expires on time even when no request arrives and no
-capacity frees. Without `controlled_delay`, the budget only orders the class.
+when the router checks it is dropped uncounted. The router wakes at the earliest
+due time across the class queues, so a request expires on time even when no
+request arrives and no capacity frees. Without `controlled_delay`, the budget only orders the class.
 `fcfs` and `wspt` classes neither order by the budget nor expire on it. In
 every class, a classifier's explicit deadline expires a waiting request,
 including one waiting behind an `edf` head whose class due time only orders
@@ -786,7 +786,7 @@ Use `--router-track-output-blocks` when your workload is output-heavy and you wa
 
 This threshold delays dispatch. It does not remove workers from the candidate set; for that distinction, see [Router Filtering](worker-filtering.md).
 
-Use `DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS` when queued requests may wait long enough for worker cache state to materially change before dispatch. The default is `10` seconds; set it to `0` to disable dequeue-time overlap refresh. Arriving requests, capacity changes, and other requests' queue deadlines are handled while the refresh runs, and the request then dispatches with the refreshed scores. A refresh that takes longer than 250 ms is abandoned, and the request dispatches with its queued scores. If the request's own due time passes first, the router rejects it, and if its client disconnects, the router drops it, without waiting for the refresh.
+Use `DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS` when queued requests may wait long enough for worker cache state to materially change before dispatch. The default is `10` seconds; set it to `0` to disable the refresh. The request stays in its queue while the refresh runs: arriving requests, capacity changes, and queue deadlines are handled, but no other queued request dispatches until the refresh ends. The request then dispatches with the refreshed scores if a worker it can run on still has room; if not, it waits, and refreshes again once the result is itself older than the threshold. A refresh that takes longer than 250 ms is abandoned, and the request keeps the scores it has. If the request's own due time passes first, the router rejects it without waiting for the refresh. If its client disconnects, the router drops it.
 
 **Note for the SGLang backend.** In Dynamo v1.1.0 and later, the value the SGLang worker publishes for `max_num_batched_tokens` in its Model Deployment Card depends on the server args:
 

@@ -14,7 +14,7 @@
 //      require a new package path (v2/).
 //
 // Layout follows dynamo convention (proto in src tree, generated stubs
-// alongside; see `lib/llm/src/grpc/protos/` for parallel example).
+// alongside; see `lib/frontend/llm/src/grpc/protos/` for parallel example).
 
 syntax = "proto3";
 

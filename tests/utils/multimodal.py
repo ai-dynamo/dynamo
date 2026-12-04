@@ -2,14 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import hashlib
 import os
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
-from typing import Any, Optional, Type
+from typing import Any, Callable, Optional, Type, TypeVar
+from urllib.request import urlopen
 
 import pytest
+from PIL import Image, ImageOps, PngImagePlugin
+from werkzeug.utils import send_file
 
 from dynamo.common.utils.paths import WORKSPACE_DIR
 from tests.serve.conftest import (
@@ -21,14 +26,24 @@ from tests.serve.conftest import (
 )
 from tests.utils.engine_process import EngineConfig
 from tests.utils.payload_builder import chat_payload
-from tests.utils.payloads import BasePayload, CachedTokensChatPayload, ChatPayload
+from tests.utils.payloads import (
+    AudioAccuracyPayload,
+    BasePayload,
+    CachedTokensChatPayload,
+    ChatPayload,
+    EncoderImagePayload,
+    ImageAccuracyPayload,
+    ImageCacheIdentityPayload,
+    MediaAccuracyPayload,
+    VideoAccuracyPayload,
+)
 
 # Same triangle clip the http fixtures use (see tests/serve/conftest.py), so the
 # local-file and NVDEC paths describe identical content and can assert the same
 # word. Keeping them different subjects is what let expectations drift from the
 # footage they were written against.
 LOCAL_VIDEO_TEST_PATH = Path(
-    WORKSPACE_DIR, "lib/llm/tests/data/media/triangle_240p_10.mp4"
+    WORKSPACE_DIR, "lib/frontend/llm/tests/data/media/triangle_240p_10.mp4"
 ).resolve()
 LOCAL_VIDEO_TEST_URI = LOCAL_VIDEO_TEST_PATH.as_uri()
 
@@ -41,6 +56,119 @@ AUDIO_TEST_URL = (
 # ---------------------------------------------------------------------------
 # Payload factories
 # ---------------------------------------------------------------------------
+
+
+_SIDECAR_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAIAAAD9b0jDAAAAK0lEQVR4nGP8z0AsYGQgVi0T0WaSAEYNHTV01NBRQ0cNHTV01NBRQwefoQBvcAI3xbX7+QAAAABJRU5ErkJggg=="
+_SIDECAR_VIDEO_SHA256 = (
+    "04171a85ee3ba5ac9118b0a5858adf0892b49474cdf15320e32599a3d1ab9919"
+)
+_SIDECAR_AUDIO_URL = "https://raw.githubusercontent.com/yuekaizhang/Triton-ASR-Client/8e35ed77aeece087fa53abf2a68a282dc13efc8c/datasets/mini_en/wav/1221-135766-0002.wav"
+_SIDECAR_AUDIO_SHA256 = (
+    "65b222837919ccbb924a4e1077413ea7cc6af3e68b663b012a9539d5c05850f0"
+)
+
+
+def _sidecar_image_source(_iteration: int) -> str:
+    return "data:image/png;base64," + _SIDECAR_IMAGE
+
+
+def _checked_media_uri(data: bytes, expected: str, mime: str) -> str:
+    assert hashlib.sha256(data).hexdigest() == expected, f"{mime} fixture changed"
+    return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+
+
+def _sidecar_video_source(_iteration: int) -> str:
+    return _checked_media_uri(
+        LOCAL_VIDEO_TEST_PATH.read_bytes(), _SIDECAR_VIDEO_SHA256, "video/mp4"
+    )
+
+
+def _sidecar_audio_source(_iteration: int) -> str:
+    with urlopen(_SIDECAR_AUDIO_URL, timeout=30) as response:
+        data = response.read(1024 * 1024 + 1)
+    return _checked_media_uri(data, _SIDECAR_AUDIO_SHA256, "audio/wav")
+
+
+_MediaPayload = TypeVar("_MediaPayload", bound=MediaAccuracyPayload)
+
+
+def _sidecar_payload(
+    payload_type: type[_MediaPayload],
+    prompt: str,
+    source: Callable[[int], str],
+    initial_source: str,
+    *,
+    max_tokens: int | None = 64,
+    repeat_count: int = 1,
+) -> _MediaPayload:
+    payload = chat_payload(
+        [
+            {
+                "type": payload_type.media_part,
+                payload_type.media_part: {"url": initial_source},
+            },
+            {"type": "text", "text": prompt},
+        ],
+        expected_response=[],
+        temperature=0,
+        extra_body={
+            "seed": 0,
+            "nvext": {"extra_fields": ["prompt_token_ids", "worker_id", "timing"]},
+        },
+    )
+    if max_tokens is None:
+        payload.body.pop("max_tokens")
+    else:
+        payload.body["max_tokens"] = max_tokens
+    return payload_type(
+        body=payload.body,
+        expected_response=[],
+        expected_log=[],
+        media_source=source,
+        repeat_count=repeat_count,
+        timeout=120,
+        max_attempts=3,
+    )
+
+
+def make_sidecar_image_payload() -> ImageAccuracyPayload:
+    return _sidecar_payload(
+        ImageAccuracyPayload,
+        "Name the colors from left to right.",
+        _sidecar_image_source,
+        _sidecar_image_source(0),
+        max_tokens=None,
+    )
+
+
+def make_sidecar_video_payload() -> VideoAccuracyPayload:
+    return _sidecar_payload(
+        VideoAccuracyPayload,
+        "Describe the shape and its motion in this video.",
+        _sidecar_video_source,
+        LOCAL_VIDEO_TEST_URI,
+    )
+
+
+def make_sidecar_audio_payload() -> AudioAccuracyPayload:
+    return _sidecar_payload(
+        AudioAccuracyPayload,
+        "",
+        _sidecar_audio_source,
+        _SIDECAR_AUDIO_URL,
+        max_tokens=96,
+    )
+
+
+def make_sidecar_image_routing_payload() -> ImageCacheIdentityPayload:
+    return _sidecar_payload(
+        ImageCacheIdentityPayload,
+        "Inspect the image carefully and answer only with the two colors in order. " * 8
+        + "Name the colors from left to right.",
+        _sidecar_image_source,
+        _sidecar_image_source(0),
+        repeat_count=4,
+    )
 
 
 _MULTIMODAL_COLOR_PROMPT = (
@@ -375,6 +503,45 @@ def make_image_payload_b64(
     )
 
 
+def make_encoder_image_payloads(*, split: bool) -> list[EncoderImagePayload]:
+    """Two distinct images requiring native encoder handoffs and expanded usage."""
+    payloads = []
+    for color in ("green", "red"):
+        payload = chat_payload(
+            [
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64,"
+                        + base64.b64encode(
+                            get_multimodal_test_image_bytes(color)
+                        ).decode()
+                    },
+                },
+                {
+                    "type": "text",
+                    "text": "What color is the square? Answer with one color.",
+                },
+            ],
+            temperature=0,
+            max_tokens=16,
+            expected_response=[color],
+            extra_body={"seed": 0, "nvext": {"extra_fields": ["worker_id"]}},
+        )
+        payloads.append(
+            EncoderImagePayload(
+                body=payload.body,
+                color=color,
+                split=split,
+                expected_response=payload.expected_response,
+                expected_log=payload.expected_log,
+                # Content-only retry: https://github.com/ai-dynamo/dynamo/issues/19445
+                max_attempts=3,
+            )
+        )
+    return payloads
+
+
 def make_video_payload(
     expected_response: list[str], *, frontend_decoding: bool = False
 ) -> ChatPayload:
@@ -687,3 +854,42 @@ def make_multimodal_configs(
             )
 
     return configs
+
+
+def make_sidecar_image_identity_payload(server) -> ImageCacheIdentityPayload:
+    """Keep the URL identity stable while replacing the pixels on the last request."""
+    payload = make_sidecar_image_routing_payload()
+    encoded = base64.b64decode(payload.media_source(0).split(",", 1)[1])
+    image = Image.open(BytesIO(encoded)).convert("RGB")
+    alias, changed = BytesIO(), BytesIO()
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add_text("cache-alias", "same pixels, different URI")
+    image.save(alias, format="PNG", pnginfo=metadata)
+    ImageOps.mirror(image).save(changed, format="PNG")
+    state = {"pixels": encoded}
+    server.expect_request("/identity.png").respond_with_handler(
+        lambda req: send_file(
+            BytesIO(state["pixels"]),
+            req.environ,
+            mimetype="image/png",
+            conditional=True,
+            etag=False,
+        )
+    )
+    server.expect_request("/alias.png").respond_with_handler(
+        lambda req: send_file(
+            BytesIO(alias.getvalue()),
+            req.environ,
+            mimetype="image/png",
+            conditional=True,
+            etag=False,
+        )
+    )
+
+    def source(iteration):
+        if iteration == 3:
+            state["pixels"] = changed.getvalue()
+        return server.url_for("/alias.png" if iteration == 2 else "/identity.png")
+
+    payload.media_source = source
+    return payload

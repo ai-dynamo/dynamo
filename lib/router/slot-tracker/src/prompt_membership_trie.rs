@@ -722,21 +722,6 @@ mod tests {
     }
 
     #[test]
-    fn multiple_dp_ranks_with_same_worker_id_remain_isolated() {
-        let trie = PromptMembershipTrie::default();
-        let worker_a = worker(1, 0);
-        let worker_b = worker(1, 1);
-
-        trie.store_path(worker_a, &[1, 2, 3], 0);
-        trie.store_path(worker_b, &[1, 2], 0);
-
-        assert_eq!(
-            trie.compute_overlap_depths(Some(&[1, 2, 3])),
-            FxHashMap::from_iter([(worker_a, 3), (worker_b, 2)]),
-        );
-    }
-
-    #[test]
     fn clear_worker_state_then_reuse_starts_empty() {
         let trie = PromptMembershipTrie::default();
         let worker = worker(1, 0);

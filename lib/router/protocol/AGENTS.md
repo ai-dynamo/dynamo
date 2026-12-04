@@ -4,9 +4,9 @@
 
 ## Entry rule
 
-A type enters protocol only if it is serialized across a process boundary to an engine, a worker, or a sidecar, or is an identity every crate names.
+A type enters protocol only if it is serialized across a process boundary to an engine, a worker, or a sidecar, or is an identity every crate names — and it needs no Dynamo crate or async dependencies.
 
-Everything else belongs to the crate that produces it. When a second crate needs such a type, it depends on the producer; it does not lift the type here.
+Everything else stays in its owning crate: either the crate that produces it, or `dynamo-state-sync` for worker-to-router event-plane and runtime-coupled wire contracts shared with state-sync subscribers (`ActiveLoad`, `KV_METRICS_SUBJECT`, `WorkerKvQueryReply`, `MultimodalEmbeddingCacheEvent`, `KvEventSource`, and the `kv_state_agent` discovery vocabulary). When a second crate needs such a type, it depends on that crate rather than lifting the type here or adding a separate wire crate.
 
 ## `AttemptId` and `AttemptIdMinter`
 

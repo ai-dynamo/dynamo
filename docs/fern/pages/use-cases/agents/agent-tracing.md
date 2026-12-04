@@ -104,7 +104,7 @@ The endpoint is a ZMQ PULL bind address. Configure it on only one process. The h
 
 The wire format is `[topic, seq_be_u64, msgpack(RequestTraceToolEventIngress)]`. The event has top-level `schema`, `event_type`, `event_time_unix_ms`, `session_id`, an optional `parent_session_id`, and `tool`. Dynamo adds the `harness` event source and builds the record's agent context from the session fields. Use a monotonic sequence and a background PUSH publisher with a bounded queue. Include `started_at_unix_ms`, `ended_at_unix_ms`, and `duration_ms` on terminal `tool_end` and `tool_error` events so timing survives a dropped `tool_start`.
 
-Use the same `session_id` as the surrounding LLM requests. Set `tool_call_id` to the exact ID the client received in the model response. On `/v1/messages` that is the `toolu_...` ID, not the backend's ID.
+Use the same `session_id` as the surrounding LLM requests. Set `tool_call_id` to the exact ID the client received in the model response. On `/v1/messages` that is the `toolu_...` ID, not the backend's ID. On `/v1/responses` it is the item's `call_id`, which can differ from the backend's ID for a tool in a namespace.
 
 ```json title="Explicit tool_end event"
 {
@@ -185,7 +185,7 @@ Default request traces do not capture prompt, response, or tool-call argument bo
 
 Requests with recognized session identity can include opaque strings in `agent_context.agent_headers`. Trace consumers decide how to interpret them and must tolerate unknown names, values, and embedded JSON. Captured headers do not change request placement or evict cached blocks. See [Captured agent headers](session-ids.mdx#agent-headers) for capture rules and limits. Older frontends cannot supply the map during a rolling upgrade.
 
-For chat streams, Dynamo records finish metadata after parser and jail rewrites. Completion streams record the final OpenAI-compatible completion finish reason. On `/v1/responses`, each `tool_calls` entry records the tool name the client receives, and a `namespace` field for a tool in a namespace.
+For chat streams, Dynamo records finish metadata after parser and jail rewrites. Completion streams record the final OpenAI-compatible completion finish reason. On `/v1/responses`, each `tool_calls` entry records the tool name and `call_id` the client receives, and a `namespace` field for a tool in a namespace.
 
 <Warning>
 Request tracing covers eligible chat completions, completions, Responses, and Messages requests that pass through the Rust preprocessor. It skips unsupported replay shapes, including `n > 1`, `best_of > 1`, `prompt_embeds`, multimodal inputs, and requests without a tracker or usable KV cache block size. Sinks use best-effort delivery and can drop records when they lag, so check warnings and validate row counts before treating a capture as complete.

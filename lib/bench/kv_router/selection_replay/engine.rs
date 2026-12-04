@@ -33,8 +33,8 @@ use dynamo_kv_events::event::{KvCacheEvent, RouterEvent};
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_scheduler::host::{
-    AccountingAttribution, KvSchedulerError, PromptRequest, SelectionAdmission, SelectionError,
-    SelectionOperation, SelectionOutcome, SessionBinding,
+    KvSchedulerError, PromptRequest, SelectionAdmission, SelectionError, SelectionOperation,
+    SelectionOutcome, SessionBinding,
 };
 use dynamo_slot_tracker::host::{
     ActiveSequenceEvent, ActiveSequenceEventData, ActiveSequenceEventOrigin, BusyThresholds,
@@ -1052,7 +1052,6 @@ async fn admit(shared: Arc<Shared>, index: usize, tokens: Vec<u32>, prompt: Prom
             .core()
             .run_selection(SelectionOperation {
                 key: shared.host.partition.key().clone(),
-                accounting_attribution: AccountingAttribution::default(),
                 prompt: request.view(),
                 router_config_override: None,
                 expected_output_tokens: None,
@@ -1122,7 +1121,6 @@ async fn mark_prefill_complete(shared: &Shared, index: usize) {
         worker: booking.worker,
         data: ActiveSequenceEventData::MarkPrefillCompleted,
         router_id: booking.worker.worker_id,
-        lora_name: None,
         origin: ActiveSequenceEventOrigin::Worker,
     };
     // A full channel drops the mark, as the frontend's ingress does; it counts them too.

@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_llm::protocols::openai::chat_completions::{
+use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_preprocessor::request_envelope::{RequestEnvelope, RequestScope};
 
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -20,8 +21,10 @@ use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 
-use dynamo_llm::admission_gate::{AdmissionRequest, AdmissionResponse, WorkerAdmissionGate};
-use dynamo_runtime::dynamo_nvtx_range;
+use dynamo_backend_common::admission_gate::{
+    AdmissionRequest, AdmissionResponse, WorkerAdmissionGate,
+};
+use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 use dynamo_runtime::logging::get_distributed_tracing_context;
 use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
@@ -90,6 +93,7 @@ pub(crate) async fn invoke_generator<F, G>(
     event_loop: Arc<Py<PyAny>>,
     to_python_input: F,
     to_python_kwargs: Option<G>,
+    nvtx_key: Option<u64>,
 ) -> Result<PyItemStream>
 where
     F: FnOnce(Python) -> PyResult<Py<PyAny>> + Send + 'static,
@@ -99,7 +103,7 @@ where
         // Covers GIL acquisition plus the Rust->Python crossing that builds the
         // request object and calls the handler's `generate`. Not token
         // generation: the generator has not been advanced when this range ends.
-        let _nvtx = dynamo_nvtx_range!("pybridge.invoke_generator");
+        let _nvtx = dynamo_nvtx_keyed_range!("pybridge.invoke_generator", nvtx_key);
         Python::attach(|py| {
             let python_input = to_python_input(py)?;
 
@@ -121,7 +125,7 @@ where
             }?;
 
             let locals = TaskLocals::new(event_loop.bind(py).clone());
-            demand_driven_python_stream(locals, gen_result.into_bound(py))
+            demand_driven_python_stream(locals, gen_result.into_bound(py), nvtx_key)
         })
     })
     .await
@@ -133,13 +137,14 @@ where
 fn demand_driven_python_stream(
     locals: TaskLocals,
     generator: Bound<'_, PyAny>,
+    nvtx_key: Option<u64>,
 ) -> PyResult<PyItemStream> {
     let anext = generator.getattr("__anext__")?.unbind();
-    let stream = futures::stream::unfold((anext, locals), |(anext, locals)| async move {
+    let stream = futures::stream::unfold((anext, locals), move |(anext, locals)| async move {
         // Only the GIL-bound `__anext__` call is annotated. The `.await` below is
         // the Python generator (and, for a worker, the engine) producing the item,
         // so leaving it outside the range keeps engine time out of the bridge cost.
-        let nvtx_anext = dynamo_nvtx_range!("pybridge.anext_call");
+        let nvtx_anext = dynamo_nvtx_keyed_range!("pybridge.anext_call", nvtx_key);
         let next = Python::attach(|py| {
             pyo3_async_runtimes::into_future_with_locals(&locals, anext.bind(py).call0()?)
         });
@@ -216,11 +221,13 @@ impl PythonAsyncEngine {
 impl PythonAsyncEngine {
     pub(crate) fn chat_engine(
         &self,
-        runtime_config: dynamo_llm::local_model::runtime_config::ModelRuntimeConfig,
+        runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+        envelope: RequestEnvelope,
     ) -> PythonChatEngine {
         PythonChatEngine {
             engine: self.0.clone(),
             runtime_config: Arc::new(runtime_config),
+            envelope,
         }
     }
 
@@ -241,7 +248,8 @@ impl PythonAsyncEngine {
 /// their normal serialization contract, including the N-2 worker wire.
 pub(crate) struct PythonChatEngine {
     engine: PythonServerStreamingEngine,
-    runtime_config: Arc<dynamo_llm::local_model::runtime_config::ModelRuntimeConfig>,
+    runtime_config: Arc<dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+    envelope: RequestEnvelope,
 }
 
 #[async_trait::async_trait]
@@ -257,9 +265,11 @@ impl
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         let runtime_config = self.runtime_config.clone();
+        let request_scope = self.envelope.begin_chat(&request);
         generate_python_stream(
             &self.engine,
             request,
+            Some(request_scope),
             move |py, request| {
                 // Ordinary Chat Completions retain direct typed serialization.
                 if request.responses_tools.is_none() {
@@ -270,6 +280,14 @@ impl
                     let dict = object.cast::<PyDict>()?;
                     if let Some(tools) = &request.chat_template_tools {
                         dict.set_item("chat_template_tools", pythonize(py, tools.as_ref())?)?;
+                    }
+                    let positional_history = request
+                        .python_positional_tool_history(&runtime_config)
+                        .map_err(|error| {
+                            pyo3::exceptions::PyValueError::new_err(error.to_string())
+                        })?;
+                    if let Some(history) = positional_history {
+                        dict.set_item("positional_tool_history", pythonize(py, &history)?)?;
                     }
                     for (key, value) in request.passthrough_extra_fields() {
                         dict.set_item(key, pythonize(py, value)?)?;
@@ -350,6 +368,7 @@ impl AsyncEngine<SingleIn<PythonPayload>, ManyOut<EncodedPythonResponse>, Error>
         let generate = generate_python_stream(
             &self.engine,
             request,
+            None,
             |_py, request| Ok(request.into_inner()),
             move |stream, ctx, request_id| {
                 encoded_python_response_stream(
@@ -431,6 +450,7 @@ where
         generate_python_stream(
             self,
             request,
+            None,
             |py, request| Ok(pythonize(py, &request)?.unbind()),
             buffered_typed_response_stream::<Resp>,
         )
@@ -441,6 +461,7 @@ where
 async fn generate_python_stream<Req, Resp, ToPythonInput, ForwardResponses>(
     engine: &PythonServerStreamingEngine,
     request: SingleIn<Req>,
+    request_scope: Option<RequestScope>,
     to_python_input: ToPythonInput,
     forward_responses: ForwardResponses,
 ) -> Result<ManyOut<Resp>, Error>
@@ -463,8 +484,7 @@ where
             Context::new(ctx.clone(), current_trace_context, None, metadata)
                 .with_session_affinity_from(&context)
                 .map_err(anyhow::Error::msg)?
-                .with_agent_context_from(&context)
-                .map_err(anyhow::Error::msg)?
+                .with_request_scope(request_scope)
                 .with_response_headers_from(&context),
         )
     } else {
@@ -479,6 +499,7 @@ where
                 Py::new(py, py_context).map(|context| vec![("context", context.into_any())])
             }
         }),
+        dynamo_runtime::nvtx::request_key(&id),
     )
     .await?;
 
@@ -523,6 +544,7 @@ where
 
 async fn process_item<Resp>(
     item: Result<Py<PyAny>, PyErr>,
+    nvtx_key: Option<u64>,
 ) -> Result<Annotated<Resp>, ResponseProcessingError>
 where
     Resp: Data + for<'de> Deserialize<'de>,
@@ -531,7 +553,7 @@ where
     let response = tokio::task::spawn_blocking(move || {
         // Per-response Python->Rust deserialization: pure Dynamo overhead paid
         // once per streamed chunk.
-        let _nvtx = dynamo_nvtx_range!("pybridge.decode_response");
+        let _nvtx = dynamo_nvtx_keyed_range!("pybridge.decode_response", nvtx_key);
         Python::attach(|py| depythonize_annotated::<Resp>(&item.into_bound(py)))
     })
     .await
@@ -639,6 +661,7 @@ where
 
         let mut stream = stream;
         let mut count = 0;
+        let nvtx_key = dynamo_runtime::nvtx::request_key(&request_id);
 
         while let Some(item) = stream.next().await {
             count += 1;
@@ -650,7 +673,7 @@ where
 
             let mut done = false;
 
-            let response = match process_item::<Resp>(item).await {
+            let response = match process_item::<Resp>(item, nvtx_key).await {
                 Ok(response) => response,
                 Err(e) => {
                     done = true;
@@ -732,13 +755,15 @@ fn encoded_python_response_stream(
     payload_codec: RequestPlanePayloadCodec,
     classification: WaitClassification,
 ) -> DataStream<EncodedPythonResponse> {
+    let nvtx_key = dynamo_runtime::nvtx::request_key(&request_id);
     let items = unbuffered_python_response_stream(stream, ctx, request_id);
     Box::pin(futures::stream::unfold(
         (items, classification),
         move |(mut items, classification)| async move {
             let item = items.next().await?;
             let response =
-                encode_python_item(payload_codec, item, classification.classifies()).await;
+                encode_python_item(payload_codec, item, classification.classifies(), nvtx_key)
+                    .await;
             classification.accepted(response.admission_output());
             Some((response, (items, classification)))
         },
@@ -929,6 +954,7 @@ impl AsyncEngine<ManyIn<PythonPayload>, ManyOut<PythonResponseItem>, Error>
                         .map(|c| vec![("context", c.into_any())])
                 }
             }),
+            dynamo_runtime::nvtx::request_key(&request_id),
         )
         .await?;
 
