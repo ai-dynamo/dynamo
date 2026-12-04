@@ -151,12 +151,13 @@ fn saturation_runs_on_while_the_router_queues() {
     assert_eq!(result.admitted + result.rejected, result.window_requests);
     // Queued admissions held every slot at least once, and trace time ran on.
     assert!(result.stall_advances > 0, "the router never queued");
-    // The router's queue showed it held them, which moved trace time on without the
-    // 10 ms wait. The eight ranks' first prefills make that stall every run.
+    // With the router queueing and nothing of the bench's in flight, a stall does not
+    // wait the full timeout out.
     assert!(
-        result.stall_timeouts < result.stall_advances,
-        "all {} stalls waited the timeout out",
-        result.stall_advances
+        result.stall_wait_ns < result.stall_advances * engine::STALL_NS,
+        "{} stalls waited {} ns",
+        result.stall_advances,
+        result.stall_wait_ns
     );
 }
 
