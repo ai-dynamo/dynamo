@@ -3,7 +3,7 @@
 
 use crate::discovery::{
     DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryMetadata,
-    reconcile_discovery_snapshot,
+    classify_discovery_change, reconcile_discovery_snapshot,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ pub(super) struct CachedCrMetadata {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub(super) struct ReadyEntry {
+pub(super) struct ReadinessEntry {
     pub(super) instance_id: u64,
     pub(super) pod_uid: String,
     /// False for a starting Pod (not ready, not terminating), which publishes only its model
@@ -25,7 +25,7 @@ pub(super) struct ReadyEntry {
     pub(super) ready: bool,
 }
 
-impl ReadyEntry {
+impl ReadinessEntry {
     pub(super) fn new(instance_id: u64, pod_uid: String) -> Self {
         Self {
             instance_id,
@@ -46,7 +46,7 @@ impl ReadyEntry {
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct ReadinessContribution {
     cr_key: String,
-    ready: ReadyEntry,
+    ready: ReadinessEntry,
 }
 
 /// Tracks the readiness entries contributed by each watched Kubernetes object.
@@ -58,14 +58,14 @@ struct ReadinessContribution {
 #[derive(Default)]
 pub(super) struct ReadinessIndex {
     by_object: HashMap<String, HashSet<ReadinessContribution>>,
-    by_cr_key: HashMap<String, HashMap<ReadyEntry, usize>>,
+    by_cr_key: HashMap<String, HashMap<ReadinessEntry, usize>>,
 }
 
 impl ReadinessIndex {
     pub(super) fn replace_object(
         &mut self,
         object_key: String,
-        entries: Vec<(String, ReadyEntry)>,
+        entries: Vec<(String, ReadinessEntry)>,
     ) -> HashSet<String> {
         let mut affected = self.remove_object(&object_key);
         let contributions: HashSet<_> = entries
@@ -116,7 +116,7 @@ impl ReadinessIndex {
         affected
     }
 
-    pub(super) fn resolved(&self, cr_key: &str) -> Option<ReadyEntry> {
+    pub(super) fn resolved(&self, cr_key: &str) -> Option<ReadinessEntry> {
         let entries = self.by_cr_key.get(cr_key)?;
         // Starting contributions count only when no contribution is ready, so a ready Pod
         // resolves exactly as it does when starting Pods are not listed.
@@ -135,7 +135,7 @@ impl ReadinessIndex {
         Some(resolved.clone())
     }
 
-    pub(super) fn resolved_entries(&self) -> HashMap<String, ReadyEntry> {
+    pub(super) fn resolved_entries(&self) -> HashMap<String, ReadinessEntry> {
         self.by_cr_key
             .keys()
             .filter_map(|cr_key| self.resolved(cr_key).map(|ready| (cr_key.clone(), ready)))
@@ -144,7 +144,7 @@ impl ReadinessIndex {
 }
 
 pub(super) struct JoinTable {
-    left: HashMap<String, ReadyEntry>,
+    left: HashMap<String, ReadinessEntry>,
     right: HashMap<String, CachedCrMetadata>,
     pub(super) known: HashMap<u64, Arc<DiscoveryMetadata>>,
     /// When false, a starting entry publishes nothing, as if it were not listed.
@@ -181,7 +181,7 @@ impl JoinTable {
     pub(super) fn set_readiness(
         &mut self,
         cr_key: String,
-        ready: Option<ReadyEntry>,
+        ready: Option<ReadinessEntry>,
         changes: &mut BatchChanges,
     ) {
         if self.left.get(&cr_key) == ready.as_ref() {
@@ -234,7 +234,7 @@ impl JoinTable {
 
     pub(super) fn replace_readiness(
         &mut self,
-        mut next: HashMap<String, ReadyEntry>,
+        mut next: HashMap<String, ReadinessEntry>,
         changes: &mut BatchChanges,
     ) {
         let keys: HashSet<String> = self.left.keys().chain(next.keys()).cloned().collect();
@@ -261,7 +261,9 @@ impl JoinTable {
     ) -> Vec<DiscoveryEvent> {
         let next = next
             .into_iter()
-            .map(|(cr_key, (instance_id, pod_uid))| (cr_key, ReadyEntry::new(instance_id, pod_uid)))
+            .map(|(cr_key, (instance_id, pod_uid))| {
+                (cr_key, ReadinessEntry::new(instance_id, pod_uid))
+            })
             .collect();
         let mut changes = BatchChanges::default();
         self.replace_readiness(next, &mut changes);
@@ -281,6 +283,12 @@ impl JoinTable {
     #[cfg(test)]
     pub(super) fn cr_uid(&self, cr_key: &str) -> Option<&str> {
         self.right.get(cr_key)?.uid.as_deref()
+    }
+
+    fn is_starting(&self, instance_id: u64) -> bool {
+        self.left
+            .values()
+            .any(|entry| entry.instance_id == instance_id && !entry.ready)
     }
 
     fn reconcile_key(&mut self, cr_key: &str) {
@@ -331,13 +339,34 @@ impl BatchChanges {
                 continue;
             }
 
-            let old_instances = flatten_metadata(before.as_deref());
+            let mut old_instances = flatten_metadata(before.as_deref());
             let new_instances = flatten_metadata(after.as_deref());
             // Check raw instance equality before moving new_instances.
             // reconcile_discovery_snapshot intentionally suppresses same-ID EventChannel
             // diffs, so using diff.is_empty() as the Upsert gate would leave list_state
             // stale when an EventChannel transport changes.
             let instances_changed = old_instances != new_instances;
+            if join_table.is_starting(instance_id) {
+                // A container that restarts in place keeps its instance ID and may register
+                // a card with different content, such as a new KV block count. Cards are
+                // immutable, so replace it: removed, then added. Nothing routes to a starting
+                // worker, and watchers would otherwise keep the old card that list_state no
+                // longer holds.
+                let replaced: Vec<DiscoveryInstanceId> = new_instances
+                    .iter()
+                    .filter(|(id, new)| {
+                        matches!(id, DiscoveryInstanceId::Model(_))
+                            && old_instances.get(*id).is_some_and(|old| {
+                                classify_discovery_change(Some(old), new).is_err()
+                            })
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in replaced {
+                    old_instances.remove(&id);
+                    events.push(DiscoveryEvent::Removed(id));
+                }
+            }
             let (diff, _) = reconcile_discovery_snapshot(&old_instances, new_instances);
             events.extend(diff);
 
@@ -386,8 +415,8 @@ mod tests {
 
     const TEST_POD_UID: &str = "pod-uid-test";
 
-    fn ready(instance_id: u64, pod_uid: &str) -> ReadyEntry {
-        ReadyEntry::new(instance_id, pod_uid.to_string())
+    fn ready(instance_id: u64, pod_uid: &str) -> ReadinessEntry {
+        ReadinessEntry::new(instance_id, pod_uid.to_string())
     }
 
     fn cached(cr_uid: &str, owner_pod_uid: &str) -> CachedCrMetadata {
@@ -411,7 +440,10 @@ mod tests {
         }
     }
 
-    fn apply_readiness(table: &mut JoinTable, next: HashMap<String, ReadyEntry>) -> Publication {
+    fn apply_readiness(
+        table: &mut JoinTable,
+        next: HashMap<String, ReadinessEntry>,
+    ) -> Publication {
         let mut changes = BatchChanges::default();
         table.replace_readiness(next, &mut changes);
         changes.finish(table)
@@ -596,12 +628,19 @@ mod tests {
         ));
     }
 
-    fn starting(instance_id: u64, pod_uid: &str) -> ReadyEntry {
-        ReadyEntry::starting(instance_id, pod_uid.to_string())
+    fn starting(instance_id: u64, pod_uid: &str) -> ReadinessEntry {
+        ReadinessEntry::starting(instance_id, pod_uid.to_string())
     }
 
     /// A CR for instance 1 that registers one record of each kind.
     fn cached_worker(owner_pod_uid: &str) -> CachedCrMetadata {
+        cached_worker_with_card(owner_pod_uid, serde_json::json!({"display_name": "model"}))
+    }
+
+    fn cached_worker_with_card(
+        owner_pod_uid: &str,
+        card_json: serde_json::Value,
+    ) -> CachedCrMetadata {
         use crate::discovery::{EventScope, EventTransport};
 
         let scope = EventScope::Namespace {
@@ -625,7 +664,7 @@ mod tests {
                 component: "comp".to_string(),
                 endpoint: "ep".to_string(),
                 instance_id: 1,
-                card_json: serde_json::json!({"display_name": "model"}),
+                card_json,
                 model_suffix: None,
             })
             .unwrap();
@@ -694,11 +733,10 @@ mod tests {
         changes.finish(table)
     }
 
-    /// By default a starting entry publishes nothing, exactly as when it is not listed.
     #[test]
     fn starting_pod_publishes_nothing_until_ready_by_default() {
         let mut table = JoinTable::new();
-        let readiness = |entry: ReadyEntry| HashMap::from([("worker".to_string(), entry)]);
+        let readiness = |entry: ReadinessEntry| HashMap::from([("worker".to_string(), entry)]);
 
         apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)));
         let publication = apply_crs(
@@ -729,7 +767,7 @@ mod tests {
     #[test]
     fn starting_pod_publishes_only_its_model_cards_until_ready() {
         let mut table = JoinTable::new();
-        let readiness = |entry: ReadyEntry| HashMap::from([("worker".to_string(), entry)]);
+        let readiness = |entry: ReadinessEntry| HashMap::from([("worker".to_string(), entry)]);
 
         // Starting, with its CR: nothing yet.
         apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)));
@@ -770,6 +808,52 @@ mod tests {
             publication.state_changes.as_slice(),
             [StateChange::Remove(1)]
         ));
+    }
+
+    #[test]
+    fn starting_pod_replaces_a_card_it_registers_again_with_different_content() {
+        let mut table = JoinTable::new();
+        include_starting_model_cards(&mut table);
+        let readiness = |entry: ReadinessEntry| HashMap::from([("worker".to_string(), entry)]);
+        let worker = |blocks: u64| {
+            let card = serde_json::json!({"display_name": "model", "total_kv_blocks": blocks});
+            HashMap::from([(
+                "worker".to_string(),
+                cached_worker_with_card(TEST_POD_UID, card),
+            )])
+        };
+
+        apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)));
+        let publication = apply_crs(&mut table, worker(100));
+        assert_eq!(record_changes(&publication), ["+model"]);
+
+        // The container restarts in place and registers a different KV block count.
+        let publication = apply_crs(&mut table, worker(99));
+        let [
+            DiscoveryEvent::Removed(removed),
+            DiscoveryEvent::Added(added),
+        ] = publication.events.as_slice()
+        else {
+            panic!(
+                "expected the old card removed, then the new one added: {:?}",
+                publication.events
+            );
+        };
+        assert_eq!(*removed, added.id());
+        let DiscoveryInstance::Model { card_json, .. } = added else {
+            panic!("expected a model card, got {added:?}");
+        };
+        assert_eq!(card_json["total_kv_blocks"], 99);
+        // A fresh list returns the same card that watchers now hold.
+        let [StateChange::Upsert(1, metadata)] = publication.state_changes.as_slice() else {
+            panic!("expected one upsert of instance 1");
+        };
+        assert_eq!(metadata.get_all_model_cards(), vec![added.clone()]);
+
+        // Once the worker is ready, a changed card is rejected as on main.
+        apply_readiness(&mut table, readiness(ready(1, TEST_POD_UID)));
+        let publication = apply_crs(&mut table, worker(98));
+        assert!(publication.events.is_empty(), "{:?}", publication.events);
     }
 
     #[test]

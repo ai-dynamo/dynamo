@@ -20,7 +20,9 @@ use super::utils::{KubeDiscoveryMode, PodInfo, extract_endpoint_info, extract_re
 
 mod state;
 
-use state::{BatchChanges, CachedCrMetadata, JoinTable, ReadinessIndex, ReadyEntry, StateChange};
+use state::{
+    BatchChanges, CachedCrMetadata, JoinTable, ReadinessEntry, ReadinessIndex, StateChange,
+};
 
 const SOURCE_CHANNEL_CAPACITY: usize = 1024;
 
@@ -52,7 +54,7 @@ pub(super) struct DaemonOutputs {
 enum ReadinessEvent {
     Apply {
         object_key: String,
-        entries: Vec<(String, ReadyEntry)>,
+        entries: Vec<(String, ReadinessEntry)>,
     },
     Delete {
         object_key: String,
@@ -72,15 +74,15 @@ enum DiscoverySource {
 }
 
 /// Lists starting Pods too; the join decides whether their model cards are published.
-fn endpoint_slice_update(slice: &EndpointSlice) -> Option<(String, Vec<(String, ReadyEntry)>)> {
+fn endpoint_slice_update(slice: &EndpointSlice) -> Option<(String, Vec<(String, ReadinessEntry)>)> {
     let object_key = slice.metadata.name.clone()?;
     let entries = extract_endpoint_info(slice)
         .into_iter()
         .map(|(instance_id, cr_key, pod_uid, ready)| {
             let entry = if ready {
-                ReadyEntry::new(instance_id, pod_uid)
+                ReadinessEntry::new(instance_id, pod_uid)
             } else {
-                ReadyEntry::starting(instance_id, pod_uid)
+                ReadinessEntry::starting(instance_id, pod_uid)
             };
             (cr_key, entry)
         })
@@ -88,11 +90,11 @@ fn endpoint_slice_update(slice: &EndpointSlice) -> Option<(String, Vec<(String, 
     Some((object_key, entries))
 }
 
-fn pod_update(pod: &Pod) -> Option<(String, Vec<(String, ReadyEntry)>)> {
+fn pod_update(pod: &Pod) -> Option<(String, Vec<(String, ReadinessEntry)>)> {
     let object_key = pod.metadata.name.clone()?;
     let entries = extract_ready_containers(pod)
         .into_iter()
-        .map(|(instance_id, cr_key, pod_uid)| (cr_key, ReadyEntry::new(instance_id, pod_uid)))
+        .map(|(instance_id, cr_key, pod_uid)| (cr_key, ReadinessEntry::new(instance_id, pod_uid)))
         .collect();
     Some((object_key, entries))
 }
@@ -750,11 +752,11 @@ mod tests {
         );
         let ready = (
             "worker-0".to_string(),
-            ReadyEntry::new(hash_pod_name("worker-0"), "U0".to_string()),
+            ReadinessEntry::new(hash_pod_name("worker-0"), "U0".to_string()),
         );
         let starting = (
             "worker-1".to_string(),
-            ReadyEntry::starting(hash_pod_name("worker-1"), "U1".to_string()),
+            ReadinessEntry::starting(hash_pod_name("worker-1"), "U1".to_string()),
         );
 
         assert_eq!(
@@ -862,7 +864,7 @@ mod tests {
         assert!(listed(DiscoveryQuery::AllModels).await.is_empty());
         assert!(events.try_recv().is_err());
 
-        if include {
+        let model = if include {
             starting_model_cards.send_replace(true);
             let added = tokio::time::timeout(Duration::from_secs(1), events.recv())
                 .await
@@ -872,9 +874,49 @@ mod tests {
             assert!(events.try_recv().is_err());
             assert!(listed(DiscoveryQuery::AllEndpoints).await.is_empty());
             assert_eq!(listed(DiscoveryQuery::AllModels).await, vec![model.clone()]);
-        }
 
-        // The Pod turns ready.
+            // The container restarts in place and registers a different card. Watchers get
+            // the new card, and a fresh list agrees, before the endpoint returns.
+            let restarted = DiscoveryInstance::Model {
+                namespace: "ns".to_string(),
+                component: "comp".to_string(),
+                endpoint: "ep".to_string(),
+                instance_id: target.instance_id(),
+                card_json: serde_json::json!({"display_name": "model", "total_kv_blocks": 99}),
+                model_suffix: None,
+            };
+            let mut metadata = DiscoveryMetadata::new();
+            metadata.register_endpoint(endpoint.clone()).unwrap();
+            metadata.register_model_card(restarted.clone()).unwrap();
+            let cr = super::super::crd::build_cr(
+                &target.cr_name(),
+                TEST_POD_NAME,
+                TEST_POD_UID,
+                &metadata,
+            )
+            .unwrap();
+            cr_tx.send(CrEvent::Apply(cr)).await.unwrap();
+            for expected in [
+                DiscoveryEvent::Removed(model.id()),
+                DiscoveryEvent::Added(restarted.clone()),
+            ] {
+                let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                    .await
+                    .expect("a changed card of a starting worker must be replaced")
+                    .unwrap();
+                assert_eq!(event, expected);
+            }
+            assert!(events.try_recv().is_err());
+            assert!(listed(DiscoveryQuery::AllEndpoints).await.is_empty());
+            assert_eq!(
+                listed(DiscoveryQuery::AllModels).await,
+                vec![restarted.clone()]
+            );
+            restarted
+        } else {
+            model
+        };
+
         let event = endpoint_slice_event(watcher::Event::Apply(slice(true))).unwrap();
         readiness_tx.send(event).await.unwrap();
         let first = tokio::time::timeout(Duration::from_secs(1), events.recv())
