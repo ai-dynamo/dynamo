@@ -232,7 +232,17 @@ async def test_load_video_batch_reads_decoded_variant_with_metadata(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_load_video_batch_normalizes_rust_frontend_metadata(monkeypatch):
+@pytest.mark.parametrize(
+    ("source_fps", "source_duration", "timestamps", "indices", "total_frames"),
+    [
+        (24.0, 10.0, [0.0, 5.0, 9.0], [0, 120, 216], 240),
+        # A short final presentation interval still contains the eighth source frame.
+        (8.0, 0.9, [0.0, 0.5, 0.875], [0, 4, 7], 8),
+    ],
+)
+async def test_load_video_batch_normalizes_rust_frontend_metadata(
+    monkeypatch, source_fps, source_duration, timestamps, indices, total_frames
+):
     loader = VideoLoader(enable_frontend_decoding=False)
     loader._enable_frontend_decoding = True
     loader._nixl_connector = object()
@@ -240,9 +250,9 @@ async def test_load_video_batch_normalizes_rust_frontend_metadata(monkeypatch):
     frames = np.zeros((3, 2, 2, 3), dtype=np.uint8)
     rust_metadata = {
         "Video": {
-            "source_fps": 24.0,
-            "source_duration": 10.0,
-            "sampled_timestamps": [0.0, 5.0, 9.0],
+            "source_fps": source_fps,
+            "source_duration": source_duration,
+            "sampled_timestamps": timestamps,
         }
     }
     monkeypatch.setattr(
@@ -257,10 +267,10 @@ async def test_load_video_batch_normalizes_rust_frontend_metadata(monkeypatch):
 
     np.testing.assert_array_equal(loaded_frames, frames)
     assert metadata == {
-        "fps": 24.0,
-        "duration": 10.0,
-        "frames_indices": [0, 120, 216],
-        "total_num_frames": 240,
+        "fps": source_fps,
+        "duration": source_duration,
+        "frames_indices": indices,
+        "total_num_frames": total_frames,
         "video_backend": "dynamo_frontend",
         "do_sample_frames": False,
     }
