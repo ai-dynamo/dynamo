@@ -21,6 +21,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 ## v1.8.0 - Upcoming
 
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Anthropic Messages API enablement options** ([#20025](https://github.com/ai-dynamo/dynamo/pull/20025)). The frontend serves the Anthropic Messages API by default for chat models. The `DYN_ENABLE_ANTHROPIC_API` environment variable, `--enable-anthropic-api` and `--no-enable-anthropic-api` flags, and `EntrypointArgs(enable_anthropic_api=...)` Python keyword are accepted for compatibility but have no effect in v1.8. Setting `DYN_ENABLE_ANTHROPIC_API=0` no longer disables the API. These options warn on use and are scheduled for removal in v1.9.
+
+  > **Migrate:** Unset `DYN_ENABLE_ANTHROPIC_API` and remove the flags or keyword from launch commands and Python callers. No replacement setting is needed.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend rejects `--router-policy-config` combined with a `--router-mode` other than `kv`.** A policy file now selects each role's worker-selection policy without `--router-mode kv`. Previously, a policy file passed with `round-robin`, `random`, `least-loaded`, `direct`, or `device-aware-weighted` was silently ignored, and so was a policy file passed with no `--router-mode`: that frontend ran `round-robin` and now routes by the file. `--router-mode kv` still works, with or without a policy file.
 
   > **Migrate:** If you pass a policy file with a `--router-mode` other than `kv`, remove one of the two. If you set `--router-policy-config` or `DYN_ROUTER_POLICY_CONFIG` with no `--router-mode` and want to keep `round-robin`, remove the file. `--router-mode kv --router-policy-config <file>` can drop `--router-mode kv`.
@@ -256,7 +260,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate (Rust):** A crate that imported `KvStateAgent`, `KvStateAgentHost`, `KvStateAttachmentOwner`, `KvStateAttachmentDescriptor`, the `KvStateAgent*` configuration types, `resolve_stable_dp_slot_id`, or the `DEFAULT_KV_STATE_AGENT_*` constants from `dynamo_llm::kv_router::publisher` adds `dynamo-kv-state-agent` to its `Cargo.toml` and imports them from the `dynamo_kv_state_agent` crate root. Import `KvStateIngressProtocol` from `dynamo_state_sync::membership::kv_state_agent::KvStateIngressProtocol`.
 
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The mocker runtime adapter, `/generate` format contract, and compatibility re-exports moved out of `dynamo-llm`.** The runtime mocker adapter (`mocker`) moved to `dynamo-mocker-engine` (`lib/mocker/engine`), the `/generate` format contract (`generate_format`) moved to `dynamo-generate-format` (`lib/generate-format`), and the remaining compatibility re-exports (`namespace`, `lora`, `tokenizers`, `file_json_field`/`log_json_err`, `worker_type`) and unused `common::versioned::Versioned` trait were removed from `dynamo-llm`.
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The mocker runtime adapter, `/generate` format contract, and compatibility re-exports moved out of `dynamo-llm`.** The runtime mocker adapter (`mocker`) moved to `dynamo-mocker-engine` (`lib/mocker/engine`), the `/generate` format contract (`generate_format`) moved to `dynamo-generate-format` (`lib/frontend/generate-format`), and the remaining compatibility re-exports (`namespace`, `lora`, `tokenizers`, `file_json_field`/`log_json_err`, `worker_type`) and unused `common::versioned::Versioned` trait were removed from `dynamo-llm`.
 
 | Before (`dynamo_llm`) | Now |
 | :---- | :---- |
@@ -344,6 +348,10 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Control-token spellings in chat request text tokenize as text by default** ([#18159](https://github.com/ai-dynamo/dynamo/pull/18159)). With `--dyn-chat-processor dynamo`, Jinja chat templates treat recognized control-token spellings in messages, tool definitions, and `response_format` values as ordinary text. Templates can still interpret markers they read from assistant history. Dynamo rejects rendered chat prompts containing NUL bytes before tokenization.
 
   > **Migrate:** For non-Harmony Jinja templates that rely on clients sending control tokens in message text, set `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0`.
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the C bindings crate `libdynamo_llm` (`lib/bindings/c`)**, which built `libdynamo_llm_capi` and the `llm_engine.h` header. Its only consumer was the Go endpoint picker, which the Rust endpoint picker replaced. The crate was never published to a registry, and no current image ships the library.
+
+  > **Migrate:** None in this repository. To publish KV cache events from a worker, use the Python bindings or the Rust crates directly.
 
 <a id="v170"></a>
 

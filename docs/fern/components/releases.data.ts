@@ -75,7 +75,7 @@ export const CURRENT_WHEEL = "1.7.0";
 
 export const MAIN_TOT: BackendPins = {
   sglang: "0.5.23",
-  trtllm: "1.4.0rc4",
+  trtllm: "1.4.0rc5",
   vllm: "0.34.0",
   nixlSglang: "1.5.2",
   nixlTrtllm: "1.5.2",
@@ -1021,7 +1021,21 @@ export interface ModelEaBuild {
 
 const MODEL_COVERAGE: Coverage = { images: true, wheels: false, helm: false, crates: false };
 
+// The shared early access reference links to current dev recipes across versions.
 export const MODEL_EA_BUILDS: ModelEaBuild[] = [
+  {
+    model: "Kimi-K3",
+    tag: "1.7.0-kimi-k3-post.1",
+    releaseLine: "v1.7.0",
+    runtimes: ["sglang-runtime"],
+    shipped: "Dec 2, 2026",
+    gaPath: "dev-only",
+    gaLabel: "Dev-only",
+    statusLine: "Published multi-arch SGLang image (amd64 + arm64). The Kimi-K3 SGLang recipes on GB300 pin this image. GB200 stays on 1.5.0-kimi-k3-dev.1. No GitHub release is published yet.",
+    recipeLabel: "Kimi-K3 recipe",
+    recipeHref: "/dynamo/dev/recipes/kimi-k3",
+    coverage: MODEL_COVERAGE,
+  },
   {
     model: "Kimi-K3.1-Pro",
     tag: "1.7.0-kimi-k3.1-pro-dev.1",
@@ -1197,9 +1211,9 @@ export const MODEL_EA_BUILDS: ModelEaBuild[] = [
     releaseLine: "v1.5.1",
     runtimes: ["sglang-runtime"],
     shipped: "Oct 8, 2026",
-    gaPath: "dev-only",
-    gaLabel: "Dev-only",
-    statusLine: "Multi-arch SGLang image (amd64 + arm64). The Kimi-K3 SGLang recipes on GB300 pin it, while the GB200 SGLang recipes stay on 1.5.0-kimi-k3-dev.1.",
+    gaPath: "superseded",
+    gaLabel: "Superseded by 1.7.0-kimi-k3-post.1",
+    statusLine: "Historical multi-arch SGLang image (amd64 + arm64). The Kimi-K3 SGLang recipes on GB300 now pin 1.7.0-kimi-k3-post.1.",
     recipeLabel: "Kimi-K3 recipe",
     recipeHref: "/dynamo/dev/recipes/kimi-k3",
     github: `${GH}v1.5.1-kimi-k3-post.1`,
@@ -1241,7 +1255,7 @@ export const MODEL_EA_BUILDS: ModelEaBuild[] = [
     shipped: "Sep 9, 2026",
     gaPath: "dev-only",
     gaLabel: "Dev-only",
-    statusLine: "One tag on both runtimes: vLLM for H200, GB200, and GB300 and SGLang for GB200. SGLang on GB300 uses 1.5.1-kimi-k3-post.1.",
+    statusLine: "One tag on both runtimes: vLLM for H200, GB200, and GB300 and SGLang for GB200. SGLang on GB300 uses 1.7.0-kimi-k3-post.1.",
     recipeLabel: "Kimi-K3 recipe",
     recipeHref: "/dynamo/dev/recipes/kimi-k3",
     github: `${GH}v1.5.0-kimi-k3-dev.1`,

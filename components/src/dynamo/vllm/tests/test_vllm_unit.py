@@ -23,6 +23,7 @@ import dynamo.llm as dynamo_llm
 from dynamo.llm.exceptions import HttpError, InvalidArgument
 from dynamo.vllm import decision_execution as decisions
 from dynamo.vllm import envs, errors
+from dynamo.vllm import handlers as vllm_handlers
 from dynamo.vllm.args import (
     _connector_to_kv_transfer_json,
     _is_routable,
@@ -667,7 +668,7 @@ def test_vllm_publishes_llguidance_lark_grammar(backend: str, expected: bool) ->
 
 _MOCK_TEKKEN_DIR = (
     Path(__file__).resolve().parents[5]
-    / "lib/llm/tests/data/sample-models/mock-mistral-tekken"
+    / "lib/frontend/llm/tests/data/sample-models/mock-mistral-tekken"
 )
 
 
@@ -2970,6 +2971,59 @@ async def test_generate_text_mode_notifies_for_empty_decoded_token():
 
     assert chunks[0]["choices"][0]["delta"]["content"] == ""
     assert context.notifications == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_model", "with_outputs", "expected_model"),
+    [
+        pytest.param("requested-model", True, "requested-model", id="request"),
+        pytest.param("requested-model", False, "requested-model", id="no-outputs"),
+        pytest.param(None, True, "served-model", id="served-name-fallback"),
+    ],
+)
+async def test_generate_text_mode_chunks_carry_the_model_name(
+    request_model, with_outputs, expected_model
+):
+    class InputParams:
+        def get_input_param(self, request, use_tokenizer):
+            return [1, 2, 3]
+
+    class EngineClient:
+        def generate(self, prompt, *args, **kwargs):
+            async def gen():
+                output = SimpleNamespace(
+                    index=0, text="hi", token_ids=[11], finish_reason=None
+                )
+                yield SimpleNamespace(outputs=[output] if with_outputs else [])
+
+            return gen()
+
+    @asynccontextmanager
+    async def abort_monitor(*args, **kwargs):
+        yield
+
+    handler = SimpleNamespace(
+        input_param_manager=InputParams(),
+        default_sampling_params={},
+        engine_client=EngineClient(),
+        _abort_monitor=abort_monitor,
+        _to_local_dp_rank=lambda rank: None,
+        _served_model_name="served-model",
+    )
+    context = SimpleNamespace(trace_headers=lambda: {}, notify_first_token=lambda: None)
+    request = {"prompt": "hi"}
+    if request_model is not None:
+        request["model"] = request_model
+
+    chunks = [
+        chunk
+        async for chunk in vllm_handlers.DecodeWorkerHandler._generate_text_mode(
+            handler, request, context, "req-1"
+        )
+    ]
+
+    assert [chunk["model"] for chunk in chunks] == [expected_model]
 
 
 @pytest.mark.parametrize("enabled", [True, False])
