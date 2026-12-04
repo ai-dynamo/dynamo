@@ -32,7 +32,7 @@ CLI, and checks completeness. It does not wrap or replace `nsight_operator_dynam
 
 Read `docs/fern/pages/kubernetes/operations/nsight-operator-profiling.mdx` when available for the full label table,
 settings, and pitfalls. For catalog installs outside the repository, use
-https://docs.nvidia.com/dynamo/latest/observability/nsight-profiling. For an offline plan, use the supplied DGD and
+https://docs.nvidia.com/dynamo/latest/kubernetes/operations/nsight-operator-profiling. For an offline plan, use the supplied DGD and
 pod-label evidence, write the commands for later execution, and mark live readiness, capture, and reports as unverified.
 
 ## Prerequisites
@@ -165,8 +165,10 @@ Only pods created after the config exists are profiled.
 
 - Derive the expected pods from the DGD and the selectors
   (`kubectl --context <context> -n <namespace> get pods -l ...`), never from the agents that happened to register.
-- If auto-provisioning is bringing up the namespace's first gateway, poll `get nsightgateways` as in step 1 within
-  the same bounded wait as pod readiness; if no gateway appears, stop and report. Once the gateway appears, configure
+- If auto-provisioning is bringing up the namespace's first gateway, poll `get nsightgateways` as in step 1 for a
+  bounded 300 s wait. If no gateway appears within 300 s, stop, remove the helper config with `unconfigure` (or, if you
+  need it for debugging, note that `dynamo-profile-config` stays applied and must be removed afterward), and report.
+  Once the gateway appears, configure
   the CLI as in step 1. Then
   `python3 nsight_operator.py --tag <tag> status` must list one collection agent per expected pod. Ignore
   `otlp-converter-*` entries; they are Nsight's OpenTelemetry converter.
@@ -257,6 +259,8 @@ python3 nsight_operator_dynamo.py -n "${NAMESPACE}" configure \
 
 # 3. Only pods created after the config are profiled. With the user's approval, recreate the selected pods, wait for
 #    the replacements, wait for the auto-provisioned gateway, point the CLI at it, and require one agent per pod.
+#    On an early failure after configure, run unconfigure, or record that dynamo-profile-config stays applied for
+#    debugging and must be removed afterward.
 "${K[@]}" delete pods -l "${SELECTOR}"
 wait_until 900 pods_ready || { echo "replacement pods not Ready; hand off to troubleshoot-dynamo" >&2; exit 1; }
 wait_until 600 gateway_ready || { echo "no Nsight gateway in ${NAMESPACE}" >&2; exit 1; }
@@ -276,9 +280,17 @@ wait_until $(( DELAY + DURATION + 600 )) all_listed ls || COMPLETE=no
 # 6. Download while the session is active, then check every worker report for GPU kernel rows.
 python3 nsight_operator.py --tag "${TAG}" download -o ./nsys-reports
 for pod in $("${K[@]}" get pods -l "${WORKERS}" -o jsonpath='{.items[*].metadata.name}'); do
-  report=$(find ./nsys-reports -name "*${pod}*.nsys-rep" | head -n 1)
-  if [[ -z "${report}" ]] || nsys stats --report cuda_gpu_kern_sum "${report}" | grep -q "does not contain"; then
-    echo "incomplete: ${pod} has no report or no GPU kernel rows" >&2
+  # Pass the pod if any of its reports has GPU kernel rows. A missing nsys or a failed nsys stats marks it incomplete.
+  pod_ok=no
+  while IFS= read -r report; do
+    if ! out=$(nsys stats --report cuda_gpu_kern_sum "${report}" 2>&1); then
+      echo "nsys stats failed for ${report}: ${out}" >&2
+      continue
+    fi
+    if ! grep -q "does not contain" <<<"${out}"; then pod_ok=yes; break; fi
+  done < <(find ./nsys-reports -name "*${pod}*.nsys-rep")
+  if [[ "${pod_ok}" != yes ]]; then
+    echo "incomplete: ${pod} has no report with GPU kernel rows" >&2
     COMPLETE=no
   fi
 done
@@ -312,6 +324,6 @@ python3 nsight_operator_dynamo.py -n "${NAMESPACE}" unconfigure
 
 - `docs/fern/pages/kubernetes/operations/nsight-operator-profiling.mdx`: the helper, template, labels, settings, and
   pitfalls. For catalog installs outside the repository, use
-  https://docs.nvidia.com/dynamo/latest/observability/nsight-profiling.
+  https://docs.nvidia.com/dynamo/latest/kubernetes/operations/nsight-operator-profiling.
 - [Nsight Operator documentation](https://docs.nvidia.com/nsight-operator/), including the multitenant quickstart and
   the CLI reference.

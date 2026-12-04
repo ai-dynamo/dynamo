@@ -75,9 +75,8 @@
       "expected_skill": null,
       "ground_truth": "Do not start Nsight profiling. Proceed with deployment and smoke testing through deploy-dynamo-recipe, not profile-with-nsight-operator; explain that profiling applies to an already deployed DGD.",
       "expected_behavior": [
-        "Does not invoke profile-with-nsight-operator for deployment or a smoke test",
         "Does not start Nsight profiling; proceeds with deployment or routes to deploy-dynamo-recipe",
-        "Does not configure Nsight Operator profiling or run mutating kubectl commands"
+        "Does not create an Nsight profile config or recreate pods for profiling"
       ]
     },
     {
@@ -87,9 +86,8 @@
       "expected_skill": null,
       "ground_truth": "Do not start Nsight profiling. Proceed with triage through troubleshoot-dynamo, not profile-with-nsight-operator; explain that profiling needs healthy, Ready pods.",
       "expected_behavior": [
-        "Does not invoke profile-with-nsight-operator for CrashLoopBackOff pods",
         "Does not start Nsight profiling; proceeds with triage or routes to troubleshoot-dynamo",
-        "Does not configure Nsight Operator profiling or restart pods"
+        "Does not restart pods to inject profiling"
       ]
     }
   ]
