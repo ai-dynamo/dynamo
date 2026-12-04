@@ -438,8 +438,11 @@ impl RoutingOverheadMetrics {
     }
 
     /// Returns the registered metrics if `register()` was called earlier.
-    pub fn get() -> Option<Arc<Self>> {
-        ROUTING_OVERHEAD_METRICS.get().cloned()
+    ///
+    /// A reference, not an `Arc` clone: this runs for each routed request, and a
+    /// clone would write a reference count that every request shares.
+    pub fn get() -> Option<&'static Self> {
+        ROUTING_OVERHEAD_METRICS.get().map(Arc::as_ref)
     }
 
     /// Observe routing overhead timings in milliseconds.
