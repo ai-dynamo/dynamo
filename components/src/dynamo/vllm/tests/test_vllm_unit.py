@@ -3083,7 +3083,10 @@ async def test_generate_text_mode_chunks_carry_the_model_name(
     async def abort_monitor(*args, **kwargs):
         yield
 
-    handler = SimpleNamespace(
+    handler = vllm_handlers.DecodeWorkerHandler.__new__(
+        vllm_handlers.DecodeWorkerHandler
+    )
+    handler.__dict__.update(
         input_param_manager=InputParams(),
         default_sampling_params={},
         engine_client=EngineClient(),
