@@ -5,7 +5,9 @@
 
 The capacity model combines prefill work, decode batching and KV-cache limits
 into a sustainable request rate. A bounded online correction uses completions
-observed while the fleet is saturated. Arrival forecasts use coarse bins,
+observed while the fleet is saturated; a disaggregated prefill pool is
+corrected from its own saturated throughput and a decode pool from the
+forward-pass times its ranks report. Arrival forecasts use coarse bins,
 EWMA levels, change-point detection and statistically significant trends.
 
 Each candidate fleet is evaluated over the cold-start delay plus the planning
@@ -161,6 +163,12 @@ class _ArrivalForecaster:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _corrected(bias: float, measured: float, model: float, alpha: float = 0.1) -> float:
+    """Move ``bias`` a fraction ``alpha`` toward ``measured / model``, held to [0.25, 4]."""
+    ratio = min(4.0, max(0.25, measured / model))
+    return (1.0 - alpha) * bias + alpha * ratio
 
 
 class CapacityModel(abc.ABC):
@@ -331,9 +339,7 @@ class CapacityModel(abc.ABC):
         model = self.service_rate(load_per_worker, isl, osl, kv_hit) / self._bias
         if model <= 0:
             return
-        ratio = measured_rate_per_worker / model
-        ratio = min(4.0, max(0.25, ratio))
-        self._bias = (1.0 - alpha) * self._bias + alpha * ratio
+        self._bias = _corrected(self._bias, measured_rate_per_worker, model, alpha)
 
 
 class AISCapacityModel(CapacityModel):
@@ -615,6 +621,9 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         )
         self._latency_prediction = None
         self._observed_outcomes = None
+        # Telemetry delivered since the last decision: a poll interval longer
+        # than the telemetry interval spans several samples.
+        self._unread_samples: list = []
         self._gpus_per_worker = gpus_per_worker
         self._poll_interval_s = poll_interval_s
         self._min_replicas = min_replicas
@@ -671,6 +680,11 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._prev_inflight: float | None = None
         self._prev_queue: int = 0
         self._prev_ready: int = 0
+        # Disaggregated pools each carry their own bias: [prefill, decode].
+        # The prefill one compares each tick with the one before it: prefill
+        # (in flight, queue, ready) and the decode queue.
+        self._pool_bias = [1.0, 1.0]
+        self._prev_prefill: tuple[float, int, int, int] | None = None
         self._traffic_observed = False
 
         # The planning horizon includes the startup lag.
@@ -702,13 +716,16 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
 
     def on_telemetry(self, sample) -> None:
         self._feedback.observe(sample)
+        latest = self._feedback.latest
+        # A repeated final sample leaves ``latest`` as it was.
+        if not self._unread_samples or self._unread_samples[-1] is not latest:
+            self._unread_samples.append(latest)
 
     def _observe_outcomes(self, now_s, fleet) -> None:
         self._observed_outcomes = self._feedback.view(now_s)
-        if self._feedback.latest is not None:
-            self._latency_calibration.observe(
-                self._feedback.latest, self._latency_prediction, fleet
-            )
+        for sample in self._unread_samples:
+            self._latency_calibration.observe(sample, self._latency_prediction, fleet)
+        self._unread_samples.clear()
 
     def initial_tick(self, start_s: float) -> ScheduledTick:
         return ScheduledTick(
@@ -1079,23 +1096,95 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         return bits / (self._kv_transfer_gbps * 1e9) * 1000.0
 
     def _mu_prefill(self) -> float:
-        """Requests/s one prefill worker sustains: serial prefill plus KV transfer."""
-        return 1000.0 / max(
-            1e-3,
-            self._prefill_ms() / self._capacity.prefill_parallelism
-            + self._kv_transfer_ms(),
+        """Requests/s one prefill worker sustains: serial prefill plus KV transfer (bias applied)."""
+        return self._pool_bias[0] * (
+            1000.0
+            / max(
+                1e-3,
+                self._prefill_ms() / self._capacity.prefill_parallelism
+                + self._kv_transfer_ms(),
+            )
         )
 
     def _mu_decode(self) -> float:
-        """Requests/s one decode worker sustains at its KV concurrency cap."""
+        """Requests/s one decode worker sustains at its KV concurrency cap (bias applied)."""
         isl, osl = max(1.0, self._isl_now), max(1.0, self._osl_ema)
         c = self._capacity.saturated_concurrency(isl, osl)
-        t_d = self._capacity.decode_step_ms(c, isl, osl) / 1000.0
+        t_d = self._decode_step_ms(c, isl, osl) / 1000.0
         return (
             self._capacity.decode_parallelism
             * c
             / max(1e-3, self._capacity.decode_steps(osl) * t_d)
         )
+
+    def _update_pool_bias(
+        self, fpm, observed_rps: float, queues: tuple[int, int]
+    ) -> None:
+        """Correct each pool's model from what that pool measured.
+
+        Prefill is limited by throughput. Requests leave it at ``arrivals -
+        d(prefill queued + running)``. When its queue stayed above the
+        reactive threshold across the interval and its ready count did not
+        change, that throughput per ready worker-second is a capacity sample.
+        The sample also needs the decode queue at or below the threshold: a
+        prefill worker that cannot hand its requests over is held up by
+        decode, and what it then delivers is not its capacity.
+
+        Decode is limited by its step time: the ITL target is reached long
+        before a rank fills up and a queue forms. Every decode rank reports
+        the time of its latest forward pass and the requests in it, so the
+        modelled step time of those batches over the measured one is a
+        capacity sample at every decision, at any load.
+        """
+        dt = self._poll_interval_s
+        threshold = self._reactive_queue_threshold
+        running = sum(
+            m.scheduled_requests.num_prefill_requests
+            + m.scheduled_requests.num_decode_requests
+            for m in ((fpm.prefill if fpm is not None else None) or {}).values()
+        )
+        prefill = (float(queues[0] + running), queues[0], self._book_p.ready, queues[1])
+        before, self._prev_prefill = self._prev_prefill, prefill
+        if before is not None:
+            inflight, queue, ready, decode_queue = prefill
+            delivered = observed_rps * dt - (inflight - before[0])
+            if (
+                ready > 0
+                and ready == before[2]
+                and min(queue, before[1]) > threshold
+                and max(decode_queue, before[3]) <= threshold
+                and delivered > 0
+            ):
+                self._pool_bias[0] = _corrected(
+                    self._pool_bias[0],
+                    delivered / ready / dt,
+                    self._mu_prefill() / self._pool_bias[0],
+                )
+
+        isl, osl = max(1.0, self._isl_now), max(1.0, self._osl_ema)
+        measured_ms = modelled_ms = 0.0
+        for m in ((fpm.decode if fpm is not None else None) or {}).values():
+            batch = m.scheduled_requests
+            # An idle rank reports no pass, and a pass that also prefills is
+            # not a decode step.
+            if (
+                m.wall_time > 0
+                and batch.num_decode_requests > 0
+                and batch.num_prefill_requests == 0
+            ):
+                measured_ms += m.wall_time * 1000.0
+                modelled_ms += self._capacity.decode_step_ms(
+                    batch.num_decode_requests, isl, osl
+                )
+        if measured_ms > 0:
+            # Capacity is the reciprocal of the step time.
+            self._pool_bias[1] = _corrected(
+                self._pool_bias[1], modelled_ms, measured_ms
+            )
+
+    def _decode_step_ms(self, concurrency: float, isl: float, osl: float) -> float:
+        """Decode step time of the decode pool (bias applied)."""
+        return self._capacity.decode_step_ms(concurrency, isl, osl) / self._pool_bias[1]
 
     def _decode_itl_ms(self, load_per_worker: float) -> float:
         """Decode step time at the pool's Little's-law concurrency (no prefill on the worker)."""
@@ -1104,7 +1193,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         load_per_rank = load_per_worker / self._capacity.decode_parallelism
         c = 1.0
         for _ in range(30):
-            t_d = self._capacity.decode_step_ms(c, isl, osl) / 1000.0
+            t_d = self._decode_step_ms(c, isl, osl) / 1000.0
             c_new = min(
                 cap,
                 max(1.0, load_per_rank * self._capacity.decode_steps(osl) * t_d),
@@ -1113,7 +1202,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                 c = c_new
                 break
             c = c_new
-        return self._capacity.decode_step_ms(c, isl, osl)
+        return self._decode_step_ms(c, isl, osl)
 
     def _stage_step(
         self,
@@ -1328,6 +1417,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         queues = (q_p, q_d)
         queue_depth = q_p + q_d
 
+        self._update_pool_bias(fpm, observed_rps, queues)
         self._update_rho_disagg(observed_rps, queues)
         self._forecaster.update(
             observed_rps * self._poll_interval_s, self._poll_interval_s

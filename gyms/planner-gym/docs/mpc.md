@@ -38,14 +38,23 @@ requests a rank decodes together.
 
 Capacity is evaluated at saturation. Offered load also enters the latency
 estimate, while a bounded correction learns scheduler effects from observed
-completions during saturated intervals. That correction applies to aggregate
-workers only: in disaggregated mode the prefill and decode rates stay at the
-capacity model's prediction. An interval counts as saturated when the queue is
-above `reactive_queue_threshold` at both of its ends and the ready fleet did
-not change; the controller sees no queue reading in between, so a queue that
-empties and refills within one interval is read as saturated too. Each such
-interval moves the correction by at most a tenth of the way toward a measured
-ratio that is itself held between 0.25 and 4. Arrival-rate forecasts use coarse
+completions during saturated intervals. Aggregate workers carry one
+correction. In disaggregated mode the prefill pool and the decode pool each
+carry their own. The prefill correction is learned from what the pool
+delivered, the arrivals minus the growth of its queued and running requests,
+over saturated intervals: its queue is above `reactive_queue_threshold` at
+both ends of the interval and its ready workers did not change. The controller
+sees no queue reading in between, so a queue that empties and refills within
+one interval is read as saturated too. The interval also needs the decode
+queue at or below the threshold, because prefill that cannot hand its requests
+over is not running at its capacity. The decode correction is learned from
+step time, because a decode rank reaches the ITL target long before it fills
+up and a queue forms: every rank reports the duration of its latest forward
+pass and the requests in it, and at every decision the controller compares
+that duration with the modelled step for the same batch. This correction
+enters the decode pool's capacity and its predicted ITL. Each sample moves a
+correction by at most a tenth of the way toward a measured ratio that is
+itself held between 0.25 and 4. Arrival-rate forecasts use coarse
 bins, an exponentially weighted level, change-point detection and significant
 linear trends. Token lengths and cache-hit rates use smoothed observations.
 
@@ -72,12 +81,13 @@ completion delays can cross decision intervals.
 
 A deterministic reservoir retains at most 64 paired TTFT/mean-ITL observations
 per telemetry interval. MPC keeps at most 256 latency residual pairs from the
-last 60 seconds, comparing outcomes with the previous interval's prediction.
+last 60 seconds, comparing outcomes with the previous decision's prediction.
 It learns only when the predicted and observed fleet agree and the sample has
-no starting or draining workers. It reads the newest telemetry sample at each
-decision, so a `poll_interval_s` of 10 or 15 seconds uses the pairs of every
-second or third sample. Candidate joint success uses these paired
-residuals, blending with the model's smooth prior until 32 samples arrive.
+no starting or draining workers. Each decision reads every telemetry sample
+delivered since the previous one, so a `poll_interval_s` above the telemetry
+interval uses the pairs of all its samples. Candidate joint success uses these
+paired residuals, blending with the model's smooth prior until 32 samples
+arrive.
 In the residuals, one-token outputs obey the scoring profile's
 `short_output_itl` rule. The prior does not: it multiplies a TTFT term and an
 ITL term for every request, because the controller observes the mean output

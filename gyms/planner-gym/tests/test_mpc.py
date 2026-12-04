@@ -264,6 +264,27 @@ def test_mpc_uses_measured_goodput_per_resident_gpu_second(mode, p, d):
     assert mpc._observed_outcomes["good_rate"] == 0.2
 
 
+@pytest.mark.parametrize("poll_interval_s", [5, 10, 15])
+def test_latency_calibration_uses_every_sample_between_decisions(poll_interval_s):
+    """Twelve samples of eight pairs on a steady fleet: all 96 pairs are learned."""
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        poll_interval_s=float(poll_interval_s),
+        cold_start_s=0,
+    )
+    slo = {"ttft_ms": 2000.0, "itl_ms": 50.0, "e2e_ms": None}
+    for at in range(0, 61, 5):
+        pairs = [(100.0, 10.0)] * 8 if at else ()
+        mpc.on_telemetry(sample(at, p=0, d=1, slo=slo, pairs=pairs))
+        if at % poll_interval_s == 0:
+            tick, tick_input = _tick(
+                float(at), rps=1.0, isl=500, osl=40, queue=0, ready=1, expected=1
+            )
+            assert asyncio.run(mpc.tick(tick, tick_input)).scale_to.num_decode == 1
+    assert len(mpc._latency_calibration.residuals) == 96
+    assert not mpc._unread_samples
+
+
 def test_match_factory_passes_the_scorers_short_output_policy():
     entry = SimAutoscalerConfig(
         name="mpc",
@@ -672,7 +693,21 @@ def test_forecaster_uses_a_trend_only_when_significant():
 
 
 def _disagg_tick(
-    at_s, *, rps, isl, osl, q_prefill, q_decode, ready_p, exp_p, ready_d, exp_d
+    at_s,
+    *,
+    rps,
+    isl,
+    osl,
+    q_prefill,
+    q_decode,
+    ready_p,
+    exp_p,
+    ready_d,
+    exp_d,
+    running_p=0,
+    running_d=0,
+    pass_ms_d=0.0,
+    prefilling_d=0,
 ):
     fpm = pytest.importorskip("dynamo.common.forward_pass_metrics")
     counts = dynamo_types.WorkerCounts(
@@ -686,10 +721,15 @@ def _disagg_tick(
     )
     pm = fpm.ForwardPassMetrics(
         worker_id="p0",
+        scheduled_requests=fpm.ScheduledRequestMetrics(num_prefill_requests=running_p),
         queued_requests=fpm.QueuedRequestMetrics(num_prefill_requests=q_prefill),
     )
     dm = fpm.ForwardPassMetrics(
         worker_id="d0",
+        wall_time=pass_ms_d / 1000.0,
+        scheduled_requests=fpm.ScheduledRequestMetrics(
+            num_prefill_requests=prefilling_d, num_decode_requests=running_d
+        ),
         queued_requests=fpm.QueuedRequestMetrics(num_decode_requests=q_decode),
     )
     obs = dynamo_types.FpmObservations(prefill={("p0", 0): pm}, decode={("d0", 0): dm})
@@ -725,6 +765,113 @@ def test_disagg_pool_capacities_follow_their_binding_resources():
         c / (1679 * (5 + 0.1 * c) / 1000), rel=1e-6
     )
     assert mpc._mu_decode() < mpc._mu_prefill()
+
+
+def _saturated_interval(mpc, *, first, second, rps):
+    """Two ticks five seconds apart; ``rps`` arrives between them."""
+    shape = {"isl": 4500, "osl": 1680, "ready_p": 2, "exp_p": 2, "ready_d": 2}
+    shape["exp_d"] = 2
+    asyncio.run(mpc.tick(*_disagg_tick(0.0, rps=1.0, **shape, **first)))
+    asyncio.run(mpc.tick(*_disagg_tick(5.0, rps=rps, **{**shape, **second})))
+
+
+def test_disagg_prefill_learns_its_capacity_from_a_saturated_interval():
+    """A prefill pool with a standing queue that delivers half its modelled rate."""
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), mode="disagg", cold_start_s=0
+    )
+    mpc._isl_now, mpc._osl_ema = 4500.0, 1680.0
+    modelled = (mpc._mu_prefill(), mpc._mu_decode())
+    state = {"q_prefill": 20, "q_decode": 0}
+    # Nothing accumulates, so what arrives is what the two workers deliver.
+    _saturated_interval(mpc, first=state, second=state, rps=modelled[0])
+    learned = 0.9 + 0.1 * 0.5  # a tenth of the way from 1 to the measured half
+    assert mpc._pool_bias == [pytest.approx(learned), 1.0]
+    assert mpc._mu_prefill() == pytest.approx(learned * modelled[0])
+    assert mpc._mu_decode() == pytest.approx(modelled[1])
+
+
+def test_disagg_pool_throughput_counts_what_stays_in_the_pool():
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), mode="disagg", cold_start_s=0
+    )
+    mpc._isl_now, mpc._osl_ema = 4500.0, 1680.0
+    modelled = mpc._mu_prefill()
+    # 2 x modelled x 5 s arrive; the prefill queue and running set grow by
+    # 5 x modelled, so the two workers delivered 5 x modelled: half their rate.
+    grown = round(5 * modelled)
+    _saturated_interval(
+        mpc,
+        first={"q_prefill": 20, "q_decode": 0, "running_p": 2},
+        second={"q_prefill": 20 + grown - 1, "q_decode": 0, "running_p": 3},
+        rps=modelled + grown / 5,
+    )
+    assert mpc._pool_bias == [pytest.approx(0.95), 1.0]
+
+
+@pytest.mark.parametrize(
+    "fault", ["queue_empties", "fleet_changes", "nothing_leaves", "decode_backs_up"]
+)
+def test_disagg_prefill_correction_needs_a_steady_saturated_pool(fault):
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), mode="disagg", cold_start_s=0
+    )
+    first = {"q_prefill": 20, "q_decode": 0}
+    second = dict(first)
+    rps = 1.0
+    if fault == "queue_empties":
+        second["q_prefill"] = 6
+    if fault == "fleet_changes":
+        second.update(ready_p=3, exp_p=3)
+    if fault == "nothing_leaves":
+        rps = 0.0
+    if fault == "decode_backs_up":
+        # Prefill that cannot hand its requests over is not at its capacity.
+        second["q_decode"] = 20
+    _saturated_interval(mpc, first=first, second=second, rps=rps)
+    assert mpc._pool_bias == [1.0, 1.0]
+
+
+def _decode_pass_tick(**decode_rank):
+    """One decision with no queue anywhere; the decode rank reports ``decode_rank``."""
+    shape = {"rps": 1.0, "isl": 4500, "osl": 1680, "q_prefill": 0, "q_decode": 0}
+    shape.update(ready_p=2, exp_p=2, ready_d=2, exp_d=2)
+    return _disagg_tick(0.0, **shape, **decode_rank)
+
+
+def test_disagg_decode_learns_its_step_time_from_a_forward_pass():
+    """A decode rank whose pass of 8 requests takes 1.25 times the modelled step."""
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), mode="disagg", cold_start_s=0
+    )
+    mpc._isl_now, mpc._osl_ema = 4500.0, 1680.0
+    modelled = (mpc._mu_prefill(), mpc._mu_decode(), mpc._decode_itl_ms(2.0))
+    step_ms = 5.0 + 0.1 * 8
+    asyncio.run(mpc.tick(*_decode_pass_tick(running_d=8, pass_ms_d=1.25 * step_ms)))
+    learned = 0.9 + 0.1 / 1.25  # a tenth of the way from 1 to the measured 0.8
+    assert mpc._pool_bias == [1.0, pytest.approx(learned)]
+    assert mpc._decode_step_ms(8, 4500, 1680) == pytest.approx(step_ms / learned)
+    assert mpc._mu_decode() == pytest.approx(learned * modelled[1])
+    # A slower step also raises the concurrency the same load settles at.
+    assert mpc._decode_itl_ms(2.0) > modelled[2] / learned
+    assert mpc._mu_prefill() == pytest.approx(modelled[0])
+
+
+@pytest.mark.parametrize(
+    "decode_rank",
+    [
+        {"running_d": 8, "pass_ms_d": 0.0},
+        {"running_d": 0, "pass_ms_d": 7.25},
+        {"running_d": 8, "pass_ms_d": 7.25, "prefilling_d": 1},
+    ],
+    ids=["idle_heartbeat", "no_decode_request", "pass_also_prefills"],
+)
+def test_disagg_decode_correction_needs_a_decode_only_pass(decode_rank):
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), mode="disagg", cold_start_s=0
+    )
+    asyncio.run(mpc.tick(*_decode_pass_tick(**decode_rank)))
+    assert mpc._pool_bias == [1.0, 1.0]
 
 
 def test_disagg_sizes_pools_independently_on_a_prefill_backlog():
