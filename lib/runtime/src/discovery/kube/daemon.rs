@@ -17,8 +17,6 @@ use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
 use super::crd::DynamoWorkerMetadata;
 use super::utils::{KubeDiscoveryMode, PodInfo, extract_endpoint_info, extract_ready_containers};
-use crate::config::env_is_truthy;
-use crate::config::environment_names::discovery;
 
 mod state;
 
@@ -69,28 +67,23 @@ enum CrEvent {
 }
 
 enum DiscoverySource {
-    EndpointSlice {
-        reader: reflector::Store<EndpointSlice>,
-        /// `DYN_KUBE_DISCOVERY_EARLY_CARDS`: also list starting Pods, for their model cards.
-        early_cards: bool,
-    },
+    EndpointSlice(reflector::Store<EndpointSlice>),
     Pod(reflector::Store<Pod>),
 }
 
-fn endpoint_slice_update(
-    slice: &EndpointSlice,
-    early_cards: bool,
-) -> Option<(String, Vec<(String, ReadyEntry)>)> {
+/// Lists starting Pods too; the join decides whether their model cards are published.
+fn endpoint_slice_update(slice: &EndpointSlice) -> Option<(String, Vec<(String, ReadyEntry)>)> {
     let object_key = slice.metadata.name.clone()?;
     let entries = extract_endpoint_info(slice)
         .into_iter()
-        .filter_map(
-            |(instance_id, cr_key, pod_uid, ready)| match (ready, early_cards) {
-                (true, _) => Some((cr_key, ReadyEntry::new(instance_id, pod_uid))),
-                (false, true) => Some((cr_key, ReadyEntry::starting(instance_id, pod_uid))),
-                (false, false) => None,
-            },
-        )
+        .map(|(instance_id, cr_key, pod_uid, ready)| {
+            let entry = if ready {
+                ReadyEntry::new(instance_id, pod_uid)
+            } else {
+                ReadyEntry::starting(instance_id, pod_uid)
+            };
+            (cr_key, entry)
+        })
         .collect();
     Some((object_key, entries))
 }
@@ -104,17 +97,12 @@ fn pod_update(pod: &Pod) -> Option<(String, Vec<(String, ReadyEntry)>)> {
     Some((object_key, entries))
 }
 
-fn endpoint_slice_event(
-    event: watcher::Event<EndpointSlice>,
-    early_cards: bool,
-) -> Option<ReadinessEvent> {
+fn endpoint_slice_event(event: watcher::Event<EndpointSlice>) -> Option<ReadinessEvent> {
     match event {
         watcher::Event::Apply(slice) => {
-            endpoint_slice_update(&slice, early_cards).map(|(object_key, entries)| {
-                ReadinessEvent::Apply {
-                    object_key,
-                    entries,
-                }
+            endpoint_slice_update(&slice).map(|(object_key, entries)| ReadinessEvent::Apply {
+                object_key,
+                entries,
             })
         }
         watcher::Event::Delete(slice) => slice
@@ -167,8 +155,7 @@ impl DiscoverySource {
             KubeDiscoveryMode::Pod => {
                 let api: Api<EndpointSlice> = Api::namespaced(kube_client, &pod_info.pod_namespace);
                 let (reader, writer) = reflector::store();
-                let early_cards = env_is_truthy(discovery::DYN_KUBE_DISCOVERY_EARLY_CARDS);
-                tracing::info!(early_cards, "Daemon watching EndpointSlices (pod mode)");
+                tracing::info!("Daemon watching EndpointSlices (pod mode)");
 
                 let stream = reflector(writer, watcher(api, labels)).default_backoff();
                 tokio::spawn(async move {
@@ -176,7 +163,7 @@ impl DiscoverySource {
                     while let Some(res) = stream.next().await {
                         match res {
                             Ok(event) => {
-                                if let Some(event) = endpoint_slice_event(event, early_cards)
+                                if let Some(event) = endpoint_slice_event(event)
                                     && events.send(event).await.is_err()
                                 {
                                     break;
@@ -189,10 +176,7 @@ impl DiscoverySource {
                     }
                 });
 
-                Self::EndpointSlice {
-                    reader,
-                    early_cards,
-                }
+                Self::EndpointSlice(reader)
             }
             KubeDiscoveryMode::Container => {
                 let api: Api<Pod> = Api::namespaced(kube_client, &pod_info.pod_namespace);
@@ -226,14 +210,9 @@ impl DiscoverySource {
     fn rebuild_index(&self) -> ReadinessIndex {
         let mut index = ReadinessIndex::default();
         match self {
-            Self::EndpointSlice {
-                reader,
-                early_cards,
-            } => {
+            Self::EndpointSlice(reader) => {
                 for slice in reader.state() {
-                    if let Some((object_key, entries)) =
-                        endpoint_slice_update(slice.as_ref(), *early_cards)
-                    {
+                    if let Some((object_key, entries)) = endpoint_slice_update(slice.as_ref()) {
                         index.replace_object(object_key, entries);
                     }
                 }
@@ -256,6 +235,8 @@ pub(super) struct DiscoveryDaemon {
     kube_client: KubeClient,
     pod_info: PodInfo,
     cancel_token: CancellationToken,
+    /// Turns on when the client opts in to the model cards of starting workers.
+    starting_model_cards: watch::Receiver<bool>,
 }
 
 impl DiscoveryDaemon {
@@ -263,11 +244,13 @@ impl DiscoveryDaemon {
         kube_client: KubeClient,
         pod_info: PodInfo,
         cancel_token: CancellationToken,
+        starting_model_cards: watch::Receiver<bool>,
     ) -> Result<Self> {
         Ok(Self {
             kube_client,
             pod_info,
             cancel_token,
+            starting_model_cards,
         })
     }
 
@@ -314,6 +297,7 @@ impl DiscoveryDaemon {
             cr_reader,
             readiness_rx,
             cr_rx,
+            self.starting_model_cards,
             &outputs,
             &self.cancel_token,
         )
@@ -332,6 +316,14 @@ impl DiscoveryDaemon {
     }
 }
 
+/// Resolves once the client includes the model cards of starting workers.
+async fn starting_model_cards_included(flag: &mut watch::Receiver<bool>) {
+    if flag.wait_for(|include| *include).await.is_err() {
+        // Every client handle is gone with the flag off, so it can no longer turn on.
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Each reflector sends one `Rebuild` after its initial list. `Ready` waits for both, because
 /// only then does the join table hold every instance the cluster had at start. Returns `Ok` on
 /// cancellation and an error when a reflector stream ends.
@@ -340,6 +332,7 @@ async fn event_loop(
     cr_reader: reflector::Store<DynamoWorkerMetadata>,
     mut readiness_rx: mpsc::Receiver<ReadinessEvent>,
     mut cr_rx: mpsc::Receiver<CrEvent>,
+    mut starting_model_cards: watch::Receiver<bool>,
     outputs: &DaemonOutputs,
     cancel_token: &CancellationToken,
 ) -> Result<()> {
@@ -386,6 +379,13 @@ async fn event_loop(
                     &mut join_table,
                     &mut changes,
                 );
+            }
+            // Starting workers already in the table publish their cards now, without waiting
+            // for another EndpointSlice update.
+            _ = starting_model_cards_included(&mut starting_model_cards),
+                if !join_table.includes_starting_model_cards() =>
+            {
+                join_table.include_starting_model_cards(&mut changes);
             }
         }
 
@@ -702,6 +702,7 @@ mod tests {
                     cr_reader,
                     readiness_rx,
                     cr_rx,
+                    watch::channel(false).1,
                     &outputs,
                     &cancel_token,
                 )
@@ -736,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_slice_update_lists_starting_pods_only_with_early_cards() {
+    fn endpoint_slice_update_lists_ready_and_starting_pods() {
         use super::super::utils::{hash_pod_name, test_slice};
 
         let slice = test_slice(
@@ -757,24 +758,19 @@ mod tests {
         );
 
         assert_eq!(
-            endpoint_slice_update(&slice, false),
-            Some(("slice-a".to_string(), vec![ready.clone()]))
-        );
-        assert_eq!(
-            endpoint_slice_update(&slice, true),
+            endpoint_slice_update(&slice),
             Some(("slice-a".to_string(), vec![ready, starting]))
         );
     }
 
-    /// A starting Pod with a CR: with early cards its model card is listed before the Pod is
-    /// ready, and readiness adds only the endpoint. Without, both wait for readiness.
+    /// A starting Pod with a CR lists nothing by default. Once starting model cards are
+    /// included, its card is listed without another EndpointSlice update, and readiness adds
+    /// only the endpoint. Otherwise both wait for readiness.
     #[rstest::rstest]
-    #[case::early_cards(true)]
+    #[case::included(true)]
     #[case::default(false)]
     #[tokio::test]
-    async fn event_loop_lists_a_starting_pods_model_card_only_with_early_cards(
-        #[case] early_cards: bool,
-    ) {
+    async fn event_loop_lists_a_starting_pods_model_card_once_included(#[case] include: bool) {
         use super::super::utils::{KubeDiscoveryTarget, test_slice};
         use crate::discovery::DiscoveryQuery;
 
@@ -816,6 +812,7 @@ mod tests {
         let (readiness_tx, readiness_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
         let (cr_tx, cr_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
         let (state_tx, mut state_rx) = watch::channel(DaemonState::Pending);
+        let (starting_model_cards, starting_model_cards_rx) = watch::channel(false);
         let list_state: ListState = Arc::new(RwLock::new(HashMap::new()));
         let event_tx = broadcast::channel(16).0;
         let mut events = event_tx.subscribe();
@@ -829,13 +826,11 @@ mod tests {
             let cancel_token = cancel_token.clone();
             async move {
                 event_loop(
-                    DiscoverySource::EndpointSlice {
-                        reader: slice_reader,
-                        early_cards,
-                    },
+                    DiscoverySource::EndpointSlice(slice_reader),
                     cr_reader,
                     readiness_rx,
                     cr_rx,
+                    starting_model_cards_rx,
                     &outputs,
                     &cancel_token,
                 )
@@ -864,19 +859,23 @@ mod tests {
         .expect("both initial lists must make the daemon ready")
         .unwrap();
         assert!(listed(DiscoveryQuery::AllEndpoints).await.is_empty());
-        let early_model = if early_cards {
-            vec![model.clone()]
-        } else {
-            vec![]
-        };
-        assert_eq!(listed(DiscoveryQuery::AllModels).await, early_model);
-        if early_cards {
-            assert_eq!(events.try_recv(), Ok(DiscoveryEvent::Added(model.clone())));
-        }
+        assert!(listed(DiscoveryQuery::AllModels).await.is_empty());
         assert!(events.try_recv().is_err());
 
+        if include {
+            starting_model_cards.send_replace(true);
+            let added = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("including starting model cards must publish the card")
+                .unwrap();
+            assert_eq!(added, DiscoveryEvent::Added(model.clone()));
+            assert!(events.try_recv().is_err());
+            assert!(listed(DiscoveryQuery::AllEndpoints).await.is_empty());
+            assert_eq!(listed(DiscoveryQuery::AllModels).await, vec![model.clone()]);
+        }
+
         // The Pod turns ready.
-        let event = endpoint_slice_event(watcher::Event::Apply(slice(true)), early_cards).unwrap();
+        let event = endpoint_slice_event(watcher::Event::Apply(slice(true))).unwrap();
         readiness_tx.send(event).await.unwrap();
         let first = tokio::time::timeout(Duration::from_secs(1), events.recv())
             .await
@@ -887,7 +886,7 @@ mod tests {
             published.push(event);
         }
         let mut expected = vec![DiscoveryEvent::Added(endpoint.clone())];
-        if !early_cards {
+        if !include {
             expected.push(DiscoveryEvent::Added(model.clone()));
         }
         assert_eq!(published.len(), expected.len(), "{published:?}");
@@ -1127,7 +1126,7 @@ mod tests {
 
     #[test]
     fn relist_events_only_wake_on_init_done() {
-        assert!(endpoint_slice_event(watcher::Event::Init, false).is_none());
+        assert!(endpoint_slice_event(watcher::Event::Init).is_none());
         assert!(pod_event(watcher::Event::Init).is_none());
 
         let slice = EndpointSlice {
@@ -1136,9 +1135,9 @@ mod tests {
             endpoints: Vec::new(),
             ports: None,
         };
-        assert!(endpoint_slice_event(watcher::Event::InitApply(slice), false).is_none());
+        assert!(endpoint_slice_event(watcher::Event::InitApply(slice)).is_none());
         assert_eq!(
-            endpoint_slice_event(watcher::Event::InitDone, false),
+            endpoint_slice_event(watcher::Event::InitDone),
             Some(ReadinessEvent::Rebuild)
         );
         assert!(matches!(

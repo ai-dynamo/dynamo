@@ -21,7 +21,7 @@ pub(super) struct ReadyEntry {
     pub(super) instance_id: u64,
     pub(super) pod_uid: String,
     /// False for a starting Pod (not ready, not terminating), which publishes only its model
-    /// cards. Only `DYN_KUBE_DISCOVERY_EARLY_CARDS` lists starting Pods.
+    /// cards, and only once the client includes starting model cards.
     pub(super) ready: bool,
 }
 
@@ -147,6 +147,8 @@ pub(super) struct JoinTable {
     left: HashMap<String, ReadyEntry>,
     right: HashMap<String, CachedCrMetadata>,
     pub(super) known: HashMap<u64, Arc<DiscoveryMetadata>>,
+    /// When false, a starting entry publishes nothing, as if it were not listed.
+    include_starting_model_cards: bool,
 }
 
 impl JoinTable {
@@ -155,6 +157,24 @@ impl JoinTable {
             left: HashMap::new(),
             right: HashMap::new(),
             known: HashMap::new(),
+            include_starting_model_cards: false,
+        }
+    }
+
+    pub(super) fn includes_starting_model_cards(&self) -> bool {
+        self.include_starting_model_cards
+    }
+
+    /// Publishes the model cards of starting workers from now on, and re-joins every worker
+    /// under that rule. One-way.
+    pub(super) fn include_starting_model_cards(&mut self, changes: &mut BatchChanges) {
+        if std::mem::replace(&mut self.include_starting_model_cards, true) {
+            return;
+        }
+        let cr_keys: Vec<String> = self.left.keys().cloned().collect();
+        for cr_key in cr_keys {
+            changes.capture(self.left[&cr_key].instance_id, &self.known);
+            self.reconcile_key(&cr_key);
         }
     }
 
@@ -279,8 +299,11 @@ impl JoinTable {
 
         let metadata = if ready.ready {
             cached.metadata.clone()
-        } else {
+        } else if self.include_starting_model_cards {
             Arc::new(cached.metadata.model_cards_only())
+        } else {
+            self.known.remove(&ready.instance_id);
+            return;
         };
         self.known.insert(ready.instance_id, metadata);
     }
@@ -665,23 +688,64 @@ mod tests {
         )
     }
 
+    fn include_starting_model_cards(table: &mut JoinTable) -> Publication {
+        let mut changes = BatchChanges::default();
+        table.include_starting_model_cards(&mut changes);
+        changes.finish(table)
+    }
+
+    /// By default a starting entry publishes nothing, exactly as when it is not listed.
+    #[test]
+    fn starting_pod_publishes_nothing_until_ready_by_default() {
+        let mut table = JoinTable::new();
+        let readiness = |entry: ReadyEntry| HashMap::from([("worker".to_string(), entry)]);
+
+        apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)));
+        let publication = apply_crs(
+            &mut table,
+            HashMap::from([("worker".to_string(), cached_worker(TEST_POD_UID))]),
+        );
+        assert!(publication.events.is_empty());
+        assert!(publication.state_changes.is_empty());
+        assert!(!table.known.contains_key(&1));
+
+        let publication = apply_readiness(&mut table, readiness(ready(1, TEST_POD_UID)));
+        assert_eq!(
+            record_changes(&publication),
+            ["+endpoint", "+event_channel", "+event_source", "+model"]
+        );
+
+        let publication = apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)));
+        assert_eq!(
+            record_changes(&publication),
+            ["-endpoint", "-event_channel", "-event_source", "-model"]
+        );
+        assert!(matches!(
+            publication.state_changes.as_slice(),
+            [StateChange::Remove(1)]
+        ));
+    }
+
     #[test]
     fn starting_pod_publishes_only_its_model_cards_until_ready() {
         let mut table = JoinTable::new();
         let readiness = |entry: ReadyEntry| HashMap::from([("worker".to_string(), entry)]);
 
-        // Starting, then the CR arrives: the card alone.
-        assert!(
-            apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)))
-                .events
-                .is_empty()
-        );
+        // Starting, with its CR: nothing yet.
+        apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)));
         let publication = apply_crs(
             &mut table,
             HashMap::from([("worker".to_string(), cached_worker(TEST_POD_UID))]),
         );
+        assert!(publication.events.is_empty());
+
+        // Including starting model cards re-joins the worker: the card alone.
+        let publication = include_starting_model_cards(&mut table);
         assert_eq!(record_changes(&publication), ["+model"]);
         assert_eq!(upserted(&publication), (0, 1, 0, 0));
+        let publication = include_starting_model_cards(&mut table);
+        assert!(publication.events.is_empty());
+        assert!(publication.state_changes.is_empty());
 
         // Ready: the rest, and the card is neither removed nor added again.
         let publication = apply_readiness(&mut table, readiness(ready(1, TEST_POD_UID)));
@@ -711,6 +775,7 @@ mod tests {
     #[test]
     fn ready_pod_that_terminates_removes_every_record() {
         let mut table = JoinTable::new();
+        include_starting_model_cards(&mut table);
         apply_readiness(
             &mut table,
             HashMap::from([("worker".to_string(), ready(1, TEST_POD_UID))]),
@@ -730,6 +795,7 @@ mod tests {
     #[test]
     fn starting_pod_needs_the_cr_of_its_own_incarnation() {
         let mut table = JoinTable::new();
+        include_starting_model_cards(&mut table);
         apply_readiness(
             &mut table,
             HashMap::from([("worker".to_string(), starting(1, "U2"))]),
