@@ -12,7 +12,9 @@ use crate::error::invalid_argument;
 
 mod endpoint;
 mod json;
+mod packed_ids;
 mod pool;
+mod prompt_codec;
 mod status;
 
 #[cfg(feature = "tonic-v14")]
@@ -27,6 +29,15 @@ pub mod v14 {
 
     // Keep connection policy identical across Tonic versions.
     include!("transport/pool.rs");
+
+    // The generate codec for this tonic and prost.
+    mod prompt_codec {
+        use prost_v14 as prost;
+        use tonic_v14 as tonic;
+
+        include!("transport/prompt_codec.rs");
+    }
+    pub use prompt_codec::{PromptField, encode_prompt_request, generate_stream};
 }
 
 pub use endpoint::{GrpcEndpoint, HttpEndpoint};
@@ -36,6 +47,7 @@ pub use json::{json_to_struct_v14, struct_to_json_v14};
 pub use pool::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, format_error_chain, startup_deadline,
 };
+pub use prompt_codec::{PromptField, encode_prompt_request, generate_stream};
 pub use status::{
     cancelled, is_broken_stream, protocol_error, status_to_dynamo, stream_status_to_dynamo,
 };

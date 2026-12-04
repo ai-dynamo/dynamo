@@ -474,7 +474,7 @@ impl LLMEngine for SglangEngine {
                 request.stop_conditions.min_tokens,
             );
         }
-        let mut grpc_client = listener.pool.stream_client();
+        let channel = listener.pool.stream_channel();
 
         let prompt_tokens = request.token_ids.len() as u32;
         let return_tokens_as_ids = request
@@ -507,7 +507,7 @@ impl LLMEngine for SglangEngine {
                 biased;
                 _ = &mut request_cancellation => None,
                 _ = &mut shutdown_cancellation => None,
-                response = grpc_client.generate(grpc_request) => Some(response),
+                response = client::generate(channel, grpc_request) => Some(response),
             };
             let Some(opened) = opened else {
                 yield Ok(LLMEngineOutput::cancelled().with_usage(usage(prompt_tokens, 0)));

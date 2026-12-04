@@ -21,6 +21,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 ## v1.8.0 - Upcoming
 
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Anthropic Messages API enablement options** ([#20025](https://github.com/ai-dynamo/dynamo/pull/20025)). The frontend serves the Anthropic Messages API by default for chat models. The `DYN_ENABLE_ANTHROPIC_API` environment variable, `--enable-anthropic-api` and `--no-enable-anthropic-api` flags, and `EntrypointArgs(enable_anthropic_api=...)` Python keyword are accepted for compatibility but have no effect in v1.8. Setting `DYN_ENABLE_ANTHROPIC_API=0` no longer disables the API. These options warn on use and are scheduled for removal in v1.9.
+
+  > **Migrate:** Unset `DYN_ENABLE_ANTHROPIC_API` and remove the flags or keyword from launch commands and Python callers. No replacement setting is needed.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend rejects `--router-policy-config` combined with a `--router-mode` other than `kv`.** A policy file now selects each role's worker-selection policy without `--router-mode kv`. Previously, a policy file passed with `round-robin`, `random`, `least-loaded`, `direct`, or `device-aware-weighted` was silently ignored, and so was a policy file passed with no `--router-mode`: that frontend ran `round-robin` and now routes by the file. `--router-mode kv` still works, with or without a policy file.
 
   > **Migrate:** If you pass a policy file with a `--router-mode` other than `kv`, remove one of the two. If you set `--router-policy-config` or `DYN_ROUTER_POLICY_CONFIG` with no `--router-mode` and want to keep `round-robin`, remove the file. `--router-mode kv --router-policy-config <file>` can drop `--router-mode kv`.
@@ -348,6 +352,10 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Workers answer HTTP 400 when an engine re-tokenizes a media prompt differently from the frontend** ([#19903](https://github.com/ai-dynamo/dynamo/pull/19903)). For some requests with media, TensorRT-LLM, SGLang, and vLLM tokenize the prompt's text again instead of running the frontend's token IDs. When that turns a control-token spelling that the frontend encoded as ordinary text into the control token, the worker answers HTTP 400 instead of running the changed prompt; a streaming request gets the error as an event after HTTP 200 unless `DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS` is set. Text-only requests are not affected. A media request whose token IDs the engine keeps is served as before, unless on SGLang or vLLM its text spells the model's media placeholder or another token the processor adds around media.
 
   > **Migrate:** Remove the control-token spelling from the request text, or send the request without media. `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0` on the frontend turns the frontend's handling off and this response with it. Workers read the same variable from their own environment: set to `0` on a worker, it skips the worker's comparison.
+
+<span className="dynref-badge dynref-badge--red">Removed</span> **Removed the C bindings crate `libdynamo_llm` (`lib/bindings/c`)**, which built `libdynamo_llm_capi` and the `llm_engine.h` header. Its only consumer was the Go endpoint picker, which the Rust endpoint picker replaced. The crate was never published to a registry, and no current image ships the library.
+
+  > **Migrate:** None in this repository. To publish KV cache events from a worker, use the Python bindings or the Rust crates directly.
 
 <a id="v170"></a>
 

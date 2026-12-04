@@ -1030,3 +1030,43 @@ fn handoff_names_rank_only_when_prefill_named_it() {
         "disagg_prefill_dp_rank must be a DP rank",
     );
 }
+
+#[test]
+fn the_prompt_codec_writes_the_message_prost_writes() {
+    use dynamo_backend_common::transport::v14::encode_prompt_request;
+    use pb::token_ids_or_list::Value;
+    use prost_v14::Message;
+
+    let input_ids = |value| Some(pb::TokenIdsOrList { value: Some(value) });
+    // `stream` (field 4) follows `input_ids` (field 3), so prost writes the prompt before it.
+    // The codec writes every other field, then the prompt, each as prost writes it.
+    let token_ids = pb::GenerateRequest {
+        input_ids: input_ids(Value::One(pb::TokenIds {
+            ids: vec![1, 300, 70_000, -1],
+        })),
+        stream: Some(true),
+        ..Default::default()
+    };
+    let rest = pb::GenerateRequest {
+        input_ids: None,
+        ..token_ids.clone()
+    };
+    let prompt = pb::GenerateRequest {
+        input_ids: token_ids.input_ids.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(token_ids.clone()),
+        [rest.encode_to_vec(), prompt.encode_to_vec()].concat()
+    );
+
+    // A batch of prompts is left to prost.
+    let batch = pb::GenerateRequest {
+        input_ids: input_ids(Value::Many(Default::default())),
+        ..token_ids
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(batch.clone()),
+        batch.encode_to_vec()
+    );
+}
