@@ -3286,6 +3286,7 @@ dependencies = [
  "dynamo-protocols",
  "dynamo-runtime",
  "futures",
+ "pep440_rs",
  "rand 0.9.4",
  "reqwest 0.12.28",
  "serde",

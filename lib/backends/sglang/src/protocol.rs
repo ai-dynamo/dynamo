@@ -44,7 +44,6 @@ pub(crate) struct Target<'a> {
     pub prefill_rank: Option<u32>,
     /// Every DP rank of the deployment, at least one.
     pub global_dp_size: u32,
-    /// Whether this node's SGLang applies per-request video sampling.
     pub applies_video_sampling: bool,
 }
 

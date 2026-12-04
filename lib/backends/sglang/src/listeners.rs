@@ -42,7 +42,6 @@ pub(crate) struct Listener {
     pub native_http: Option<NativeHttp>,
     /// Its prefill bootstrap registry's port (its HTTP port).
     pub bootstrap_port: Option<u16>,
-    /// Whether its SGLang applies per-request video sampling.
     pub applies_video_sampling: bool,
 }
 
