@@ -193,7 +193,7 @@ jobs:
     name: ${{ inputs.test_type }} ${{ matrix.cuda_version == '' && 'cpu' || format('cuda{0}', matrix.cuda_version) }}, ${{ matrix.platform }}
     # Untrusted runs select a runner by scale set name: GPU when the caller asks for
     # GPU labels, CPU otherwise.
-    runs-on: ${{ inputs.untrusted == 'true' && (matrix.platform == 'amd64' && (inputs.amd_runner_labels != '' && 'stg-tester-untrusted-amd-gpu-v2' || 'stg-tester-untrusted-amd-v2') || 'stg-tester-untrusted-arm-v2') || (matrix.platform == 'amd64' && (inputs.amd_runner_labels != '' && fromJson(inputs.amd_runner_labels) || inputs.amd_runner) || 'prod-tester-arm-v2') }}
+    runs-on: ${{ inputs.untrusted == 'true' && (matrix.platform == 'amd64' && (inputs.amd_runner_labels != '' && (contains(inputs.amd_runner_labels, 'gpu-2') && 'stg-tester-untrusted-amd-gpu-2-v2' || 'stg-tester-untrusted-amd-gpu-v2') || 'stg-tester-untrusted-amd-v2') || 'stg-tester-untrusted-arm-v2') || (matrix.platform == 'amd64' && (inputs.amd_runner_labels != '' && fromJson(inputs.amd_runner_labels) || inputs.amd_runner) || 'prod-tester-arm-v2') }}
     container:
       # Match the AMD64 runner region. ARM and callers without regional labels
       # keep ECR_REGISTRY (west). The build publishes test tags to both regions.

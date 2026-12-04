@@ -914,14 +914,13 @@ jobs:
     name: vllm-runtime # This name overlaps with other vllm jobs to group them in the UI
     needs: [changed-files, vllm-build]
     if: |
-      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_multigpu_tests == 'true' &&
       (needs.changed-files.outputs.core == 'true' ||
        needs.changed-files.outputs.vllm == 'true' ||
        needs.changed-files.outputs.deploy == 'true')
-      )
     uses: $/.github/workflows/shared-test.yml
     with:
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       test_suite_name: vllm
       framework: vllm  # matches the framework passed to vllm-build
       test_type: 2-GPU Test
@@ -965,14 +964,13 @@ jobs:
     name: sglang-runtime # This name overlaps with other sglang jobs to group them in the UI
     needs: [changed-files, sglang-build]
     if: |
-      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_multigpu_tests == 'true' &&
       (needs.changed-files.outputs.core == 'true' ||
        needs.changed-files.outputs.sglang == 'true' ||
        needs.changed-files.outputs.deploy == 'true')
-      )
     uses: $/.github/workflows/shared-test.yml
     with:
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       test_suite_name: sglang
       framework: sglang  # matches the framework passed to sglang-build
       test_type: 2-GPU Test
@@ -1014,14 +1012,13 @@ jobs:
     name: trtllm-runtime # This name overlaps with other trtllm jobs to group them in the UI
     needs: [changed-files, trtllm-build]
     if: |
-      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_multigpu_tests == 'true' &&
       (needs.changed-files.outputs.core == 'true' ||
        needs.changed-files.outputs.trtllm == 'true' ||
        needs.changed-files.outputs.deploy == 'true')
-      )
     uses: $/.github/workflows/shared-test.yml
     with:
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       test_suite_name: trtllm
       framework: trtllm  # matches the framework passed to trtllm-build
       test_type: 2-GPU Test
