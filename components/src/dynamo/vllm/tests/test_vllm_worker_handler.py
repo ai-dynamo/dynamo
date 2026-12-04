@@ -1965,7 +1965,7 @@ async def test_prefill_mooncake_dp_sends_engine_id_of_the_rank_it_ran_on(
     # The real Mooncake module needs native deps; the protocol only calls this.
     leaf = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
     stub = ModuleType(leaf)
-    stub.get_mooncake_bootstrap_addr = lambda _cfg: ("10.0.0.5", 8998)
+    stub.get_mooncake_bootstrap_addr = lambda _cfg: ("192.0.2.1", 8998)
     monkeypatch.setitem(sys.modules, leaf, stub)
     handler = prefill_probe_handler
     handler.dp_range = (4, 4)
