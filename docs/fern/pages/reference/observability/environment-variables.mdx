@@ -10,7 +10,7 @@ frontend, router, or worker that should emit a signal. For local procedures, see
 [Observe a Local Deployment](../../cli/operations/observability.mdx) and
 [Observe a Local Deployment](../../cli/operations/observability.mdx#check-deployment-health).
 
-The canonical list of variable names lives in [`lib/runtime/src/config/environment_names.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/runtime/src/config/environment_names.rs), which groups them by area (logging, OTLP, system server, canary, request trace). The logging and OTLP variables are read in [`lib/runtime/src/logging.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/runtime/src/logging.rs) `setup_logging()`; the `DYN_SYSTEM_*` and health variables are read by the system-status server. The backend log-level variables (`VLLM_LOGGING_LEVEL`, `TLLM_LOG_LEVEL`) are read by the respective engines, not the Dynamo runtime.
+The canonical list of variable names lives in [`lib/env-names/src/lib.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/env-names/src/lib.rs), which groups them by area (logging, OTLP, system server, canary, request trace). The logging and OTLP variables are read in [`lib/runtime/src/logging.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/runtime/src/logging.rs) `setup_logging()`; the `DYN_SYSTEM_*` and health variables are read by the system-status server. The backend log-level variables (`VLLM_LOGGING_LEVEL`, `TLLM_LOG_LEVEL`) are read by the respective engines, not the Dynamo runtime.
 
 Every variable on this page is set the same way whether you run locally or on Kubernetes — the same name, only the value or convention differs. A few fields note an **Operator preset**: the value the Dynamo operator injects on Kubernetes, which your own configuration overrides. Kubernetes-only *metrics enablement* is controlled by CRD annotations and Helm values rather than environment variables — see [Operator Metrics](operator-metrics.mdx#kubernetes-enablement-knobs).
 
@@ -452,6 +452,10 @@ See [Measurement Protocol in the Self-Benchmark Artifact](forward-pass-metrics-t
 
 <ParamField path="DYN_REQUEST_TRACE_FILE_ROLL_LINES" type="integer">
   Optional gzip roll threshold in records.
+</ParamField>
+
+<ParamField path="DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS" type="integer">
+  Optional gzip roll threshold in seconds. A `jsonl_gz` segment that holds at least one record closes this long after its first record, checked once per `DYN_REQUEST_TRACE_FILE_FLUSH_INTERVAL_MS`. Unset or `0` disables it. See [Segment rolls](request-traces.mdx#segment-rolls).
 </ParamField>
 
 <ParamField path="DYN_REQUEST_TRACE_S3_BUCKET" type="string">
