@@ -596,30 +596,28 @@ impl HybridPrefixEvaluator {
         let view = &self.view;
         for (&worker, &blocks) in &raw.overlap_scores.scores {
             let bound = (blocks as usize).min(self.max_blocks);
-            // One probe of the registry per candidate. A worker it does not
-            // summarize is not one of its owners either: it is hybrid only if
-            // the view tracked it as one, and is then searched in full.
+            // One probe of the view's snapshot per candidate. A worker the
+            // snapshot lists is hybrid; any other is dense for this query.
             let read = view.worker_read(worker);
-            let (count, bit) = read.map_or((usize::MAX, u64::MAX), |read| {
-                (read.device_checkpoints, read.filter_bit)
-            });
             let state = self.workers.entry(worker).or_insert_with(|| match read {
                 Some(read) => DeviceWorkerState {
                     predicted_from: Some(read.predicted_from),
-                    ..DeviceWorkerState::new(read.is_hybrid)
+                    ..DeviceWorkerState::new(true)
                 },
-                None => DeviceWorkerState::new(view.is_hybrid(ResidencyOwner::worker(worker))),
+                None => DeviceWorkerState::new(false),
             });
-            if !state.is_hybrid {
+            // A state the query made earlier came from the same snapshot, so
+            // it agrees with this read.
+            let Some(read) = read else {
                 continue;
-            }
+            };
             state.checkpoint = Checkpoint::ZERO;
             state.resume_cap = Some(0);
             // A zero count is exact: no record credits the worker on Device.
-            if count > 0 && bound > 0 {
+            if read.device_checkpoints > 0 && bound > 0 {
                 pending.push(Pending {
                     worker,
-                    bit,
+                    bit: read.filter_bit,
                     bound: u32::try_from(bound).unwrap_or(u32::MAX),
                     resolved: None,
                     scored: None,

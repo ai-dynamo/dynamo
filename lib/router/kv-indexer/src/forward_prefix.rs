@@ -115,7 +115,6 @@ impl SlotBitmap {
 /// under concurrency.
 pub(crate) struct ForwardDeviceEvaluator<'a> {
     residency: &'a KvCacheGroupResidency,
-    view: Option<super::kv_cache_groups::KnownWorkerRead>,
     max_blocks: usize,
     /// Matched `(position, hash)` pairs in ascending one-based positions.
     chain: Vec<(usize, ExternalSequenceBlockHash)>,
@@ -127,7 +126,6 @@ impl<'a> ForwardDeviceEvaluator<'a> {
     pub(crate) fn new(residency: &'a KvCacheGroupResidency, max_blocks: Option<usize>) -> Self {
         Self {
             residency,
-            view: None,
             max_blocks: max_blocks.unwrap_or(usize::MAX),
             chain: Vec::new(),
             needs_checkpoints: true,
@@ -142,26 +140,6 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         if self.residency.has_held_device_checkpoints() {
             self.chain.reserve(blocks.min(self.max_blocks));
         }
-    }
-
-    fn start(&mut self) {
-        if self.view.is_none() {
-            self.view = Some(self.residency.known_worker_read());
-        }
-    }
-
-    /// Device checkpoint count and filter bit; `None` for a worker that is
-    /// not registered as hybrid now.
-    fn device_summary(&self, worker: WorkerWithDpRank) -> Option<(usize, u64)> {
-        self.view
-            .as_ref()
-            .and_then(|view| view.device_summary(worker))
-    }
-
-    /// Filter bit, without the checkpoint count; `None` for a worker that
-    /// is not registered as hybrid now.
-    fn filter_bit(&self, worker: WorkerWithDpRank) -> Option<u64> {
-        self.view.as_ref().and_then(|view| view.filter_bit(worker))
     }
 
     fn record_block(&mut self, position: usize, hash: ExternalSequenceBlockHash) {
@@ -318,6 +296,9 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         details: &mut MatchDetails,
     ) {
         self.emitted = true;
+        // The worker summaries are read here, like the checkpoints: a worker
+        // that registered during the walk is settled as hybrid.
+        let known = self.residency.known_worker_read();
         let limit = u32::try_from(self.max_blocks).unwrap_or(u32::MAX);
         // Candidates that need the general downward search.
         let mut pending: Vec<Pending> = Vec::new();
@@ -332,7 +313,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         // that its worker's checkpoint events write, and the search leaves
         // a worker without a checkpoint unresolved just the same.
         for (&worker, &blocks) in &details.overlap_scores.scores {
-            if let Some(bit) = self.filter_bit(worker) {
+            if let Some(bit) = known.filter_bit(worker) {
                 let bound = blocks.min(limit);
                 if bound == 0 || !recorded {
                     uncredited.push(worker);
@@ -412,7 +393,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
                 last_hashes.insert(worker, hash);
                 continue;
             }
-            match self.device_summary(worker) {
+            match known.device_summary(worker) {
                 // Not hybrid: the worker keeps what the tree gave it.
                 None => {
                     scores.insert(worker, raw_end);
@@ -462,7 +443,6 @@ impl<'a> ForwardDeviceEvaluator<'a> {
             scores.remove(&worker);
             last_hashes.remove(&worker);
         }
-        self.view = None;
     }
 
     pub(crate) fn finish(&mut self, details: &mut MatchDetails) {
@@ -475,7 +455,6 @@ impl<'a> ForwardDeviceEvaluator<'a> {
 impl MatchObserver for ForwardDeviceEvaluator<'_> {
     fn observe_edge(&mut self, edge: MatchEdge<'_>) {
         if edge.first_node {
-            self.start();
             self.chain.clear();
             // Nothing to record on a table that never held a Device
             // checkpoint. One load answers that, so the candidates are not
@@ -1234,7 +1213,6 @@ mod tests {
                     assert!(actual.overlap_scores.scores.is_empty());
                     assert!(actual.last_matched_hashes.is_empty());
                     assert!(actual.kv_transfer_candidates.is_none());
-                    assert!(forward.view.is_none());
                     assert!(forward.chain.is_empty());
                 }
             }
