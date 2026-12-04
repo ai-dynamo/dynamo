@@ -18,7 +18,7 @@ The Dynamo Frontend is the API gateway for serving LLM inference requests. It pr
 | OpenAI Models API (`/v1/models`) | ✅ Supported |
 | Image Generation (`/v1/images/generations`) | ✅ Supported |
 | Video Generation (`/v1/videos/generations`) | ✅ Supported |
-| Anthropic Messages API (`/v1/messages`) | 🧪 Experimental |
+| Anthropic Messages API (`/v1/messages`) | ✅ Supported |
 | KServe gRPC v2 API | ✅ Supported |
 | Streaming responses (SSE) | ✅ Supported |
 | Multi-model serving | ✅ Supported |
@@ -66,14 +66,15 @@ kind: DynamoGraphDeployment
 metadata:
   name: frontend-example
 spec:
-  graphs:
-    - name: frontend
+  services:
+    Frontend:
+      componentType: frontend
       replicas: 1
-      services:
-        - name: Frontend
-          image: nvcr.io/nvidia/dynamo/dynamo-vllm:latest
+      extraPodSpec:
+        mainContainer:
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
           command:
-            - python
+            - python3
             - -m
             - dynamo.frontend
             - --http-port

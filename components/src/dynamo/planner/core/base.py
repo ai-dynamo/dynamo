@@ -14,14 +14,16 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import threading
 import time
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Optional, Protocol
 
 import aiohttp.web
-from prometheus_client import start_http_server
+from prometheus_client import REGISTRY, start_http_server
 
+from dynamo.common.utils.prometheus import get_prometheus_typed
 from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.connectors.kubernetes import KubernetesConnector
@@ -39,6 +41,7 @@ from dynamo.planner.core.types import (
     EngineCapabilities,
     FpmObservations,
     PlannerEffects,
+    RetuneDecision,
     ScheduledTick,
     TickDiagnostics,
     TickInput,
@@ -51,6 +54,7 @@ from dynamo.planner.environment.state import DeploymentState
 from dynamo.planner.errors import DeploymentValidationError, GPUShapeUnavailableError
 from dynamo.planner.monitoring.diagnostics_recorder import DiagnosticsRecorder
 from dynamo.planner.monitoring.live_dashboard import start_live_dashboard
+from dynamo.planner.monitoring.planner_metrics import PREFIX as PLANNER_METRICS_PREFIX
 from dynamo.planner.monitoring.planner_metrics import PlannerPrometheusMetrics
 from dynamo.planner.offline.trace_data import extract_traffic_observations_from_trace
 from dynamo.planner.reconfiguration import (
@@ -115,7 +119,10 @@ class LiveRetuneHandle(Protocol):
     async def stop(self) -> None:
         ...
 
-    def on_effects(self, effects: PlannerEffects) -> None:
+    def on_effects(self, effects: PlannerEffects) -> Sequence[RetuneDecision]:
+        """Take the tick's decisions; return the ones it queued to persist.
+        The Planner fields of each apply once it is persisted
+        (``retune_decision_persisted``)."""
         ...
 
 
@@ -249,6 +256,9 @@ class NativePlannerBase:
         self._effect_admission_lock = asyncio.Lock()
         self._config_generation = 0
         self.reconfiguration = PlannerReconfiguration(self)
+        # Set while the planner's metrics are attached to the runtime's OTLP
+        # export; see _attach_metrics_export.
+        self._metrics_exported: Optional[threading.Event] = None
         self._effect_submission_task: Optional[asyncio.Task[None]] = None
         self._effect_submission_outcome_unknown: Optional[str] = None
         self._effect_submission_hold_logged = False
@@ -263,12 +273,15 @@ class NativePlannerBase:
         self._legacy_retune_task: Optional[asyncio.Task[None]] = None
         self._legacy_retune_cleanup: Optional[RetuneCleanupHandle] = None
         self._retune_lease_found = asyncio.Event()
+        # Background applications of live retune Planner changes.
+        self._retune_apply_tasks: set[asyncio.Task[None]] = set()
 
     async def _async_init(self) -> None:
         # Shutdown is safe for a partially initialized environment and is
         # required if initialize() created subscriptions before failing.
         self._environment_initialized = True
         try:
+            self._attach_metrics_export()
             await self.environment.initialize()
             self._validate_min_endpoint_budgets_at_startup()
 
@@ -319,6 +332,42 @@ class NativePlannerBase:
         except BaseException:
             await self._shutdown_runtime()
             raise
+
+    def _attach_metrics_export(self) -> None:
+        """Add the dynamo_planner_* families to the runtime's OTLP export.
+
+        Only a live planner with metric collection on: without a runtime there
+        is no exporter, and with port 0 the gauges are never written. The
+        planner's own port keeps serving them for scrapers, so they are not
+        added to the runtime's /metrics as well.
+        """
+        if self.runtime is None or self.prometheus_port == 0:
+            return
+
+        # The binding has no unregister, so detach is a flag the callback
+        # reads. The callback holds the flag, not the planner.
+        exported = threading.Event()
+        exported.set()
+
+        def collect_typed() -> list:
+            if not exported.is_set():
+                return []
+            # The planner collectors share the global registry with the
+            # python_* and process_* defaults; export only the planner's.
+            return get_prometheus_typed(
+                REGISTRY, metric_prefix_filters=[f"{PLANNER_METRICS_PREFIX}_"]
+            )
+
+        # Reserved, never served: like Triton's {namespace}.{server_id}._metrics.
+        metrics_endpoint = self.runtime.endpoint(f"{self.namespace}.Planner._metrics")
+        metrics_endpoint.metrics.register_prometheus_typed_callback(collect_typed)
+        self._metrics_exported = exported
+
+    def _detach_metrics_export(self) -> None:
+        exported = self._metrics_exported
+        self._metrics_exported = None
+        if exported is not None:
+            exported.clear()
 
     @property
     def may_hold_retune_lease(self) -> bool:
@@ -442,6 +491,12 @@ class NativePlannerBase:
         """Release initialized planner resources after normal or failed startup."""
 
         await self.reconfiguration.close()
+        self._detach_metrics_export()
+        applying = list(self._retune_apply_tasks)
+        for task in applying:
+            task.cancel()
+        if applying:
+            await asyncio.gather(*applying, return_exceptions=True)
 
         if not self._diagnostics_finalized:
             self._diagnostics_finalized = True
@@ -607,9 +662,63 @@ class NativePlannerBase:
         self._config_generation += 1
         self.prometheus_metrics.sla_target_ttft_ms.set(self.config.ttft_ms)
         self.prometheus_metrics.sla_target_itl_ms.set(self.config.itl_ms)
+        self._sync_fpm_max_age()
         logger.info(
             "Activated planner configuration revision %d", self._config_generation
         )
+
+    def _sync_fpm_max_age(self) -> None:
+        """Keep the live FPM freshness window at three load intervals after a
+        runtime change of ``load_adjustment_interval_seconds``; the
+        subscribers keep their samples."""
+        provider = getattr(self.environment, "fpm_provider", None)
+        setter = getattr(provider, "set_max_fpm_age_seconds", None)
+        if not callable(setter):
+            return
+        age = self.config.fpm_max_age_seconds
+        if getattr(provider, "max_fpm_age_seconds", None) != age:
+            setter(age)
+            logger.info("FPM freshness window is now %.1fs", age)
+
+    def retune_decision_persisted(self, decision: RetuneDecision) -> None:
+        """Apply a persisted live retune decision's Planner fields
+        (``LiveRetuneHost``).
+
+        In the background, through ``PlannerReconfiguration.apply_decision``,
+        the control API's two-phase path. The supervisor calls this only once
+        the decision is written under this process's term.
+        """
+
+        if decision.outcome != "applied" or not decision.planner_changes:
+            return
+        task = asyncio.create_task(
+            self._apply_retune_planner_changes(decision),
+            name=f"planner-retune-apply-{decision.decision_id}",
+        )
+        self._retune_apply_tasks.add(task)
+        task.add_done_callback(self._retune_apply_tasks.discard)
+
+    async def _apply_retune_planner_changes(self, decision: RetuneDecision) -> None:
+        changes = dict(decision.planner_changes)
+        try:
+            await self.reconfiguration.apply_decision(
+                changes, decision.predictor_warmup
+            )
+            logger.info(
+                "Retune %s applied planner changes %s",
+                decision.decision_id,
+                changes,
+            )
+        except Exception:
+            logger.exception(
+                "Retune %s could not apply planner changes %s; the Planner keeps "
+                "its configuration",
+                decision.decision_id,
+                changes,
+            )
+            controller = getattr(self._engine, "retune_controller", None)
+            if controller is not None:
+                controller.discard_planner_changes(changes)
 
     @asynccontextmanager
     async def _bounded_config_lock(self) -> AsyncIterator[None]:
@@ -882,10 +991,14 @@ class NativePlannerBase:
         worker_counts = None
         fpm_obs = None
         batch = None
+        request_flow = None
 
         if tick.need_traffic_metrics:
             if tick.use_full_traffic_metrics:
                 traffic = await self._collect_traffic()
+                # Flow of the window the pull covered, also without a traffic
+                # observation; the window ends at the time taken before the pull.
+                request_flow = self.environment.metrics_state().request_flow(now)
             else:
                 traffic = await self._collect_kv_hit_rate_observation(
                     tick.traffic_metrics_duration_s
@@ -924,6 +1037,7 @@ class NativePlannerBase:
             worker_counts=worker_counts,
             fpm_observations=fpm_obs,
             batch=batch,
+            request_flow=request_flow,
         )
 
     async def _observe_tick(
@@ -1283,8 +1397,9 @@ class NativePlannerBase:
             effects = await engine.tick(tick, tick_input)
         if self._live_retune is not None:
             # Retune decisions go to the live supervisor's outbox, which
-            # persists them before actuating routers; _apply_effects never
-            # sees router parameters.
+            # persists them before actuating routers and before calling back
+            # retune_decision_persisted for the Planner fields; _apply_effects
+            # never sees router parameters.
             try:
                 self._live_retune.on_effects(effects)
             except Exception:
@@ -1314,14 +1429,23 @@ class NativePlannerBase:
     async def run(self) -> None:
         engine = self._ensure_engine()
         next_tick = engine.initial_tick(time.time())
-        poll_interval = self.config.load_adjustment_interval_seconds / 10
-        gpu_shape_retry_interval = min(
-            max(poll_interval, _GPU_SHAPE_RETRY_MIN_SECONDS),
-            _GPU_SHAPE_RETRY_MAX_SECONDS,
-        )
+        tick_generation = self._config_generation
 
         try:
             while True:
+                if tick_generation != self._config_generation:
+                    # An activation since the pending tick was planned may
+                    # change which loops it runs and what it pulls.
+                    tick_generation = self._config_generation
+                    if isinstance(engine, ReconfigurableEngineProtocol):
+                        next_tick = engine.next_scheduled_tick()
+                # Read every iteration: a runtime reconfiguration may change
+                # the load interval.
+                poll_interval = self.config.load_adjustment_interval_seconds / 10
+                gpu_shape_retry_interval = min(
+                    max(poll_interval, _GPU_SHAPE_RETRY_MIN_SECONDS),
+                    _GPU_SHAPE_RETRY_MAX_SECONDS,
+                )
                 now = time.time()
                 if now < next_tick.at_s:
                     await asyncio.sleep(min(next_tick.at_s - now, poll_interval))
