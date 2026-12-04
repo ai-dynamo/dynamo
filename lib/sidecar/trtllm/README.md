@@ -29,7 +29,7 @@ supported, even when `--context-length` is supplied.
 > `nvcr.io/nvidia/tensorrt-llm/release:<version>.dev<date>` tags on
 > [NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/-).
 > The standalone launch and deployment examples use
-> `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4.dev202611130009`, which includes
+> `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`, which includes
 > image/video URL passthrough, audio input, native KVCM2 event streaming, OpenEngine routing load support,
 > and aggregated image-aware KV routing ([NVIDIA/TensorRT-LLM#21125](https://github.com/NVIDIA/TensorRT-LLM/pull/21125)).
 > For image encoder disaggregation (E+PD and E+P+D), see the
@@ -121,7 +121,7 @@ kubectl apply -f lib/sidecar/trtllm/deploy/agg.yaml -n <namespace>
 kubectl port-forward -n <namespace> svc/trtllm-sidecar-agg-frontend 8000:8000
 ```
 
-For KV routing, use `deploy/agg_kv_router.yaml` or `deploy/disagg_kv_router.yaml`. These examples pin matching Dynamo frontend and sidecar nightlies (`20261113-b43cd4a`) and `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4.dev202611130009` for the engine.
+For KV routing, use `deploy/agg_kv_router.yaml` or `deploy/disagg_kv_router.yaml`. These examples pin matching Dynamo frontend and sidecar nightlies (`20261113-b43cd4a`).
 
 Multinode deployments use complete `leader` and `worker` role PodTemplates. See
 [`multinode_tp.yaml`](deploy/multinode_tp.yaml), [`multinode_dp.yaml`](deploy/multinode_dp.yaml),
