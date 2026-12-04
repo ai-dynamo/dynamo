@@ -287,30 +287,6 @@ mod tests {
     use dynamo_model_card::local_model::LocalModelBuilder;
     use dynamo_runtime::{Runtime, distributed::DistributedConfig};
 
-    struct FindChatEngine {
-        found: tokio::sync::oneshot::Sender<String>,
-    }
-
-    #[async_trait]
-    impl FrontendInput for FindChatEngine {
-        fn name(&self) -> &'static str {
-            "find-chat-engine"
-        }
-
-        fn configure(&self, config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
-            TextInput {
-                single_prompt: None,
-            }
-            .configure(config, setup)
-        }
-
-        async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
-            let (service_name, _engine) = chat_engine(&host).await?;
-            let _ = self.found.send(service_name);
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     #[serial_test::serial(request_trace_lifecycle)]
     async fn the_text_input_finds_an_in_process_engine_under_its_service_name() {
@@ -319,28 +295,26 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let service_name = model.service_name().to_string();
+        // The two names differ, so the prompt is answered only if the host
+        // registered the engine under the service name.
+        assert_ne!(model.service_name(), model.display_name());
         let drt = DistributedRuntime::new(
             Runtime::from_current().unwrap(),
             DistributedConfig::process_local(),
         )
         .await
         .unwrap();
-        let (found, name) = tokio::sync::oneshot::channel();
 
-        run_frontend_input(
-            FindChatEngine { found },
+        // One prompt, so the input runs a single turn and never reads stdin.
+        run(
             drt,
+            Some("hello".to_string()),
             EngineConfig::InProcessText {
                 engine: make_echo_engine(),
                 model: Box::new(model),
             },
-            RouterPlugins::default(),
-            Vec::new(),
         )
         .await
         .unwrap();
-
-        assert_eq!(name.await.unwrap(), service_name);
     }
 }
