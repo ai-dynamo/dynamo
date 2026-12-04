@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::error::connection_timeout;
-use dynamo_sidecar_common::{
+use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
 };
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
@@ -16,13 +16,12 @@ use tonic::transport::Channel;
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
-pub(crate) use dynamo_sidecar_common::{
+pub(crate) use dynamo_backend_common::transport::{
     is_broken_stream, protocol_error, status_to_dynamo, stream_status_to_dynamo,
 };
 
 use crate::pb;
 use crate::pb::control_client::ControlClient;
-use crate::pb::inference_client::InferenceClient;
 
 /// Bound on a `Control` RPC or cleanup dispatch, so an unresponsive server
 /// cannot hang startup, cancellation, or rejection.
@@ -69,12 +68,6 @@ impl OpenEngineClient {
         self.pool.len()
     }
 
-    fn inference(&self) -> InferenceClient<Channel> {
-        InferenceClient::new(self.pool.next_channel())
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-    }
-
     fn control(&self) -> ControlClient<Channel> {
         ControlClient::new(self.pool.next_channel())
             .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
@@ -102,8 +95,7 @@ impl OpenEngineClient {
                 Err(_) => tracing::debug!(key, "dropping trace metadata that is not ASCII"),
             }
         }
-        self.inference()
-            .generate(request)
+        dynamo_trtllm::generate_stream(self.pool.next_channel(), request)
             .await
             .map(tonic::Response::into_inner)
     }

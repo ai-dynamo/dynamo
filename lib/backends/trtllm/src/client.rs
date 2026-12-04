@@ -13,10 +13,10 @@ use sha2::Sha256;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use dynamo_backend_common::error::connection_timeout;
-use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
-use dynamo_sidecar_common::{
+use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
 };
+use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use tonic::transport::Channel;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
@@ -24,12 +24,14 @@ use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
-pub(crate) use dynamo_sidecar_common::{cancelled, status_to_dynamo, stream_status_to_dynamo};
+pub(crate) use dynamo_backend_common::transport::{
+    cancelled, status_to_dynamo, stream_status_to_dynamo,
+};
 
+use crate::convert::TokenIdsPrompt;
 use crate::proto as pb;
 use crate::proto::control_client::ControlClient;
 use crate::proto::encoder_client::EncoderClient;
-use crate::proto::inference_client::InferenceClient;
 
 /// Deadline for the one-shot `Control.Abort`, so a connected-but-unresponsive
 /// server cannot hang cancellation. Startup is bounded by the operator's
@@ -38,6 +40,20 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const LOAD_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const ENCODER_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const ENCODER_RELEASE_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Open a `Generate` stream on `channel`: `InferenceClient::generate`, with the prompt's token
+/// ids written in one pass.
+pub async fn generate_stream(
+    channel: Channel,
+    request: tonic::Request<pb::GenerateRequest>,
+) -> Result<tonic::Response<tonic::Streaming<pb::GenerateResponse>>, tonic::Status> {
+    dynamo_backend_common::transport::generate_stream::<TokenIdsPrompt, _>(
+        channel,
+        request,
+        "/openengine.v1.Inference/Generate",
+    )
+    .await
+}
 
 /// Media modalities confirmed by both OpenEngine capability signals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,12 +146,6 @@ impl TrtllmClient {
         self.pool.next_channel()
     }
 
-    fn inference(&self) -> InferenceClient<Channel> {
-        InferenceClient::new(self.pool.next_channel())
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-    }
-
     fn encoder(&self) -> EncoderClient<Channel> {
         EncoderClient::new(self.pool.next_channel())
             // Leave room for the request ID and protobuf envelope, not image payloads.
@@ -208,8 +218,7 @@ impl TrtllmClient {
                     .map_err(|_| invalid_argument("invalid affinity signature"))?,
             );
         }
-        self.inference()
-            .generate(rpc)
+        generate_stream(self.pool.next_channel(), rpc)
             .await
             .map(tonic::Response::into_inner)
             .map_err(|status| stream_status_to_dynamo("Generate", status))
@@ -456,7 +465,7 @@ impl TrtllmClient {
                         && (matches!(
                             status.code(),
                             tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
-                        ) || dynamo_sidecar_common::is_broken_stream(&status)) =>
+                        ) || dynamo_backend_common::transport::is_broken_stream(&status)) =>
                 {
                     attempt += 1;
                     sleep_until((Instant::now() + ENCODER_RELEASE_RETRY_DELAY).min(deadline)).await;
@@ -515,7 +524,7 @@ fn is_terminal_discovery_error(status: &tonic::Status) -> bool {
 }
 
 pub(crate) fn protocol_error(message: impl Into<String>) -> DynamoError {
-    dynamo_sidecar_common::protocol_error("TensorRT-LLM", message)
+    dynamo_backend_common::transport::protocol_error("TensorRT-LLM", message)
 }
 
 /// Follows TensorRT-LLM's `liveness` gRPC health until TensorRT-LLM stops
