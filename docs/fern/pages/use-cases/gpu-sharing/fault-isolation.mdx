@@ -28,8 +28,9 @@ Two kinds of fault behave differently from the rest:
 - **Traps and breakpoints reach every model on the server.** A kernel that executes a trap instruction, such as `__trap()`, or a breakpoint makes the MPS server reset the GPU, with or without partitions. Traps are rare in serving, and usually come from a library rather than your own code. For example, the DeepEP kernels that exchange tokens between GPUs in an expert-parallel MoE model call `trap()` when a peer GPU doesn't respond in time, and the engine reports `unspecified launch failure`. With partitions, new clients also failed until the MPS control daemon was restarted.
 - **Device-side asserts stay with the model.** A failed `assert` in a kernel, such as the index check behind PyTorch's `device-side assert triggered` error, stopped only the model that asserted, in every configuration. That model still has to restart.
 
-> [!NOTE]
-> These results were measured on an RTX PRO 6000 Blackwell GPU with driver 615.71.09, in single-user MPS mode. Fault handling can differ between GPUs and drivers, so repeat the test on your hardware before you depend on it.
+<Note>
+These results were measured on an RTX PRO 6000 Blackwell GPU with driver 615.71.09, in single-user MPS mode. Fault handling can differ between GPUs and drivers, so repeat the test on your hardware before you depend on it.
+</Note>
 
 ## Plan for Faults
 

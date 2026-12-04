@@ -30,7 +30,7 @@ Run every step in one shell and from one directory. Later steps reuse the `CUDA_
 <Steps toc={true}>
 <Step title="Start MPS on one GPU" id="start-mps-on-one-gpu">
 
-Check that the driver has the MPS v3 interface. The help lists the `server` and `namespace` commands; if it doesn't, the driver is older than r615:
+Check that the driver has the [MPS v3 interface](https://docs.nvidia.com/deploy/mps/latest/mpsv3-interface.html). The help lists the `server` and `namespace` commands; if it doesn't, the driver is older than r615:
 
 ```bash
 nvidia-cuda-mps-control -p 3 -h
@@ -192,17 +192,19 @@ A share measured on an idle GPU is optimistic. When several models on a GPU are 
 
 A model needs enough memory for three things:
 
-- **Weights:** an 8B model needs about 16 GB.
+- **Weights:** Qwen3-4B's weights take 8 GB in BF16.
 - **Engine overhead:** the CUDA context, activations, and CUDA graphs. vLLM logs the memory it uses for each when it starts, so read them from `docker logs model-a`.
-- **KV cache:** enough for the concurrency and context length the model must serve. Size it from the model's KV bytes per token, multiplied by the tokens in flight at peak.
+- **KV cache:** enough for the concurrency and context length the model must serve. Size it from the model's KV bytes per token, multiplied by the tokens in flight at peak. A Qwen3-4B token takes 144 KiB: 36 layers × 8 KV heads × 128 dimensions × 2, for the key and the value, × 2 bytes.
 
-Round the total up, and record it as the model's memory request. The example on the rest of this page packs three models onto one 80 GB H100 GPU. The model names and sizes are illustrative:
+Round the total up, and record it as the model's memory request.
 
-| Model | Weights | Memory request |
-|---|---:|---:|
-| `chat-8b` | 16 GB | 32 GB |
-| `code-7b` | 14 GB | 24 GB |
-| `guard-1b` | 2 GB | 8 GB |
+The rest of this page packs three distinct models onto one RTX PRO 6000: `chat-4b`, `code-4b`, and `guard-4b`. Each is a full fine-tune of Qwen3-4B with its own weights, so all three run at the speeds you measure for `model_a`, and use the same memory beyond their KV cache: 8.2 to 8.5 GiB at every share, weights included, in the [measured curves](benchmark-gpu-fractions.mdx#measured-curves). Only their KV cache differs, with the requests each serves at once:
+
+| Model | Peak tokens in flight | Weights and overhead | KV cache | Memory request |
+|---|---:|---:|---:|---:|
+| `chat-4b` | 32,768 | 9.1 GB | 4.8 GB | 16 GB |
+| `code-4b` | 16,384 | 9.1 GB | 2.4 GB | 12 GB |
+| `guard-4b` | 4,096 | 9.1 GB | 0.6 GB | 10 GB |
 
 </Step>
 <Step title="Find each model's compute share" id="find-each-models-compute-share">
@@ -213,8 +215,7 @@ This method is for models with low request rates, where a request usually finish
 
 1. **Measure the forward-pass curves.** For each share on a grid, such as 0.10 to 0.75 of the GPU, measure with one request in flight:
    - the time to first token (TTFT), which is close to the time of one prefill pass at your input length;
-   - the inter-token latency (ITL), which is close to the time of one decode step;
-   - the memory the engine uses beyond its KV cache.
+   - the inter-token latency (ITL), which is close to the time of one decode step.
 
    Measure `model_a` with `vllm bench serve` at your input and output lengths. Each run adds a row to `curves.csv` with the share, the median TTFT, and the median ITL:
 
@@ -300,13 +301,13 @@ The targets decide how many models fit. For Qwen3-4B on one RTX PRO 6000 with 20
 
 At 0.1 req/s and a 20-second ceiling, it admits a share of 0.20 and rejects 0.15, so five models fit where an even split fits two. The **Sized shares** tab of [Benchmark GPU Fractions](benchmark-gpu-fractions.mdx) measures that packing under load.
 
-For the rest of this page, the example models have these shares:
+The three example models get different traffic, so their shares differ. With the [measured curves](benchmark-gpu-fractions.mdx#measured-curves) and `ITL_max` = 100 ms, the tool admits these shares:
 
-| Model | Compute share | Memory request |
-|---|---:|---:|
-| `chat-8b` | 0.5 | 32 GB |
-| `code-7b` | 0.3 | 24 GB |
-| `guard-1b` | 0.2 | 8 GB |
+| Model | `rps` | `TTFT_max` | Compute share | Memory request |
+|---|---:|---:|---:|---:|
+| `chat-4b` | 0.2 | 10 s | 0.60 | 16 GB |
+| `code-4b` | 0.1 | 20 s | 0.20 | 12 GB |
+| `guard-4b` | 0.05 | 10 s | 0.20 | 10 GB |
 
 </Step>
 <Step title="Pack models while both budgets hold" id="pack-models-while-both-budgets-hold">
@@ -316,22 +317,22 @@ Think of each GPU as two budgets, and pack models into it:
 - **Compute:** the shares on a GPU add up to at most 1.
 - **Memory:** the memory requests fit in the GPU's memory.
 
-A model fits on a GPU only when both budgets have room. The three example models use 0.5 + 0.3 + 0.2 = 1.0 of the compute and 32 + 24 + 8 = 64 GB of the 80 GB, so they fill one GPU's compute with 16 GB of memory to spare. A fourth model needs another GPU, however small it is.
+A model fits on a GPU only when both budgets have room. The three example models use 0.60 + 0.20 + 0.20 = 1.0 of the compute and 16 + 12 + 10 = 38 GB of the 96 GB, so they fill one GPU's compute with 58 GB of memory to spare. A fourth model needs another GPU, however small it is. Small models like these run out of compute first; larger models fill the memory budget sooner.
 
 </Step>
 <Step title="Compare with MIG profiles" id="compare-with-mig-profiles">
 
-MIG can also put several models on one GPU, but each model gets a fixed instance, rounded up to the next profile. Compare the GPU count both ways before you commit:
+MIG can also put several models on one GPU, but each model gets a fixed instance, rounded up to the next profile. Compare the GPU count both ways before you commit. The [MIG user guide](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/supported-mig-profiles.html) lists three instance sizes for the RTX PRO 6000 Blackwell: `1g.24gb`, `2g.48gb`, and `4g.96gb`, with a quarter, a half, and all of the GPU's SMs and memory. This comparison applies those profiles to the example models; it was not measured:
 
-![chat-8b needs 50% of the SMs and 32 GB, code-7b 30% and 24 GB, guard-1b 20% and 8 GB. With MPS, all three fit. With MIG, chat-8b gets a 4g.40gb instance and code-7b a 3g.40gb instance, which fills the GPU, so guard-1b needs another GPU.](../../../assets/img/gpu-sharing-mig-vs-mps.svg)
+![chat-4b needs 60% of the SMs and 16 GB, code-4b 20% and 12 GB, guard-4b 20% and 10 GB. With MPS, all three fit on one GPU. With MIG, chat-4b needs more than half the SMs, so it gets the whole-GPU 4g.96gb instance, and code-4b and guard-4b need another GPU.](../../../assets/img/gpu-sharing-mig-vs-mps.svg)
 
 | Model | Needs | GPU fractions share | Smallest MIG instance that fits |
 |---|---|---|---|
-| `chat-8b` | 50% of the SMs, 32 GB | 0.5, 32 GB | `4g.40gb`: 57% of the SMs, 40 GB |
-| `code-7b` | 30% of the SMs, 24 GB | 0.3, 24 GB | `3g.40gb`: 43% of the SMs, 40 GB. A `2g.20gb` has too little memory |
-| `guard-1b` | 20% of the SMs, 8 GB | 0.2, 8 GB | `2g.20gb`, but the GPU's 7 SM slices are already allocated |
+| `chat-4b` | 60% of the SMs, 16 GB | 0.60, 16 GB | `4g.96gb`: the whole GPU. A `2g.48gb` has only half the SMs |
+| `code-4b` | 20% of the SMs, 12 GB | 0.20, 12 GB | `1g.24gb`: 25% of the SMs, 24 GB, on a second GPU |
+| `guard-4b` | 20% of the SMs, 10 GB | 0.20, 10 GB | `1g.24gb`, on the same second GPU |
 
-With MIG, the first two models take the whole GPU, and the third needs another GPU. Across a cluster, rounding every model up to a profile strands capacity on every GPU.
+With MIG, `chat-4b` takes the whole GPU, and the other two need a second GPU, which they fill only halfway. Across a cluster, rounding every model up to a profile strands capacity on every GPU.
 
 </Step>
 <Step title="Stop MPS" id="stop-mps">

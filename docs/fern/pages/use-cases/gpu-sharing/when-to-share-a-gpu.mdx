@@ -7,7 +7,7 @@ subtitle: Check whether your models should share a GPU, and what to use instead 
 
 GPU fractions pays off for one kind of fleet: several **distinct** models that each leave a GPU mostly idle. For other fleets, a dedicated GPU, or a single engine serving many requests is the better choice. This page walks through three checks, in order. Each check either rules GPU fractions out, with the alternative to use, or moves you to the next.
 
-![Four questions in order. Keeps a whole GPU busy: dedicated GPUs. Copies or LoRA adapters of one model: one engine per base model. Needs hardware-based isolation: MIG. Performance over fault isolation: MPS v3 GPU fractions. Otherwise: time-slicing.](../../../assets/img/gpu-sharing-decision.svg)
+![Three checks in order. Copies or LoRA adapters of one model: one engine per base model. One tenant must not affect another: MIG or dedicated GPUs. Keeps a whole GPU busy: dedicated GPUs. Otherwise: MPS v3 GPU fractions.](../../../assets/img/gpu-sharing-decision.svg)
 
 <Steps toc={true}>
 <Step title="Check that the models are distinct" id="check-that-the-models-are-distinct">
@@ -16,7 +16,7 @@ GPU fractions pays off for one kind of fleet: several **distinct** models that e
 
 On every decode step, an engine reads its model's full weights from GPU memory, so at low and moderate load decode time is set mostly by memory bandwidth. Whether sharing helps depends on whether the models on the GPU have the same weights:
 
-- **Replicas of one model.** Two replicas on one GPU store the same weights twice and read them twice on every step. Choose serving one replica with batching to have better bandwidth and compute efficiency.
+- **Replicas of one model.** Two replicas on one GPU store the same weights twice and read them twice on every step. Serve one replica with batching instead: it reads the weights once per step for every request.
 - **Distinct models.** Two models with different weights can't share a batch, so no single engine can serve both. If each model alone uses a small part of a GPU, this is an ideal use of GPU fractions.
 
 Fine-tuned variants trained as LoRA adapters of one base model count as replicas here: they share the base weights.
@@ -36,7 +36,9 @@ GPU fractions caps each model's compute and memory, but the models on a GPU stil
 **If one tenant must not affect another,** because the tenants don't trust each other or a neighbor's crash or latency spike is unacceptable, use MIG or dedicated GPUs. Static SM partitions contain memory faults, but not traps, and not interference through memory bandwidth or the L2 cache; see [Fault Isolation](fault-isolation.mdx).
 
 </Step>
-<Step title="Match your workload" id="match-your-workload">
+<Step title="Check that the models are lightly loaded" id="check-that-the-models-are-lightly-loaded">
+
+A model that keeps a whole GPU busy on its own gains nothing from sharing, so give it a dedicated GPU.
 
 The models that are left are distinct, lightly loaded, and can tolerate a shared GPU. These workloads fit that description:
 
@@ -56,5 +58,5 @@ If your models pass all three checks, GPU fractions fits them. If they don't nee
 ## Next Steps
 
 - [Size Model's Share of a GPU](size-model-share.mdx): turn your latency targets and traffic into a compute share and a memory request for each model.
-- [Benchmark GPU Fractions](benchmark-gpu-fractions.mdx): measure what sharing costs, and make the case for GPU fractions in your own numbers.
+- [Benchmark GPU Fractions](benchmark-gpu-fractions.mdx): measure what sharing a GPU costs in throughput and latency.
 - [Overview](overview.mdx): how MPS, MIG, HAMi, and time-slicing differ.

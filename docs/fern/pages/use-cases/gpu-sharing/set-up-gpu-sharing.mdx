@@ -25,6 +25,106 @@ Three properties of v3 make this work. Each namespace has its own limits, so a m
 
 </details>
 
+## Check the Prerequisites
+
+Check that your nodes meet the requirements of the stack you plan to use before you install anything. Fixing a node that fails them can mean changing its driver or the GPU Operator, which restarts GPU pods.
+
+<Tabs>
+  <Tab title="GPU Fractions">
+
+    **On every GPU node:**
+
+    1. **NVIDIA driver r615 or newer (CUDA 13.4),** for MPS v3 namespaces. This is not the GPU Operator's default driver, so pin it. Check that every GPU reports `615` or newer:
+
+       ```bash title="Command"
+       nvidia-smi --query-gpu=driver_version --format=csv,noheader
+       ```
+
+       ```text title="Example output"
+       615.71.09
+       ```
+
+    2. **NVIDIA GPU Operator v26.7.1 or newer.** Its container toolkit turns the memory cap into a driver-enforced limit. Check that the `CHART` column shows `v26.7.1` or newer:
+
+       ```bash title="Command"
+       helm list -n gpu-operator --time-format 2006-01-02
+       ```
+
+       ```text title="Example output"
+       NAME          NAMESPACE     REVISION  UPDATED     STATUS    CHART                 APP VERSION
+       gpu-operator  gpu-operator  1         2026-11-20  deployed  gpu-operator-v26.7.1  v26.7.1
+       ```
+
+    3. **containerd 2.0 or newer with NRI enabled, or CRI-O with NRI.** `fractiond` is an NRI plugin. Without NRI, nothing is injected into containers. Check that the socket exists (`No such file or directory` means NRI is off):
+
+       ```bash title="Command"
+       sudo ls -l /var/run/nri/nri.sock
+       ```
+
+       ```text title="Example output"
+       srw-rw---- 1 root root 0 Nov 20 10:05 /var/run/nri/nri.sock
+       ```
+
+    4. **The `nvidia.com/gpu.present=true` and `nvidia.com/gpu.memory` node labels.** The node agents select GPU nodes by the first label, and the scheduler reads each GPU's memory from the second. GPU Feature Discovery, part of the GPU Operator, sets both. Check that every GPU node shows `true` and a memory size in MiB:
+
+       ```bash title="Command"
+       kubectl get nodes -L nvidia.com/gpu.present,nvidia.com/gpu.memory
+       ```
+
+       ```text title="Example output"
+       NAME         STATUS   ROLES    AGE   VERSION   GPU.PRESENT   GPU.MEMORY
+       gpu-node-1   Ready    <none>   14d   v1.33.4   true          97887
+       ```
+
+    5. **The `nvidia` RuntimeClass.** GPU pods and KAI's reservation pod need the driver libraries. Check that it exists:
+
+       ```bash title="Command"
+       kubectl get runtimeclass nvidia
+       ```
+
+       ```text title="Example output"
+       NAME     HANDLER   AGE
+       nvidia   nvidia    14d
+       ```
+
+    6. **`nvidia-fabricmanager`, on NVLink and NVSwitch systems such as HGX.** Required for multi-GPU nodes; match the driver branch. Check that it is active:
+
+       ```bash title="Command"
+       systemctl is-active nvidia-fabricmanager
+       ```
+
+       ```text title="Example output"
+       active
+       ```
+
+    With a GPU Operator-managed driver, pin the version when you install or upgrade the operator:
+
+    ```bash
+    helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
+    helm upgrade --install gpu-operator nvidia/gpu-operator \
+      -n gpu-operator --create-namespace \
+      --version v26.7.1 \
+      --set driver.version=615.71.09
+    ```
+
+    **On your build machine:** Docker with `buildx`, GNU `make`, `helm` 3.x or 4.x, `git`, Go on your `PATH`, and a container registry you can push to and your cluster can pull from.
+
+    **On your workstation:** `kubectl` and `helm`, with cluster-admin. The charts create CRDs, ClusterRoles, and PriorityClasses.
+
+  </Tab>
+  <Tab title="HAMi">
+
+    - **HAMi chart:** 2.11.0 or newer
+    - **Kubernetes:** 1.23 or newer
+    - **NVIDIA driver:** 440 or newer
+    - **NVIDIA Container Toolkit:** from the [GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/getting-started.html) v26.3.3, or installed on the host
+    - **Helm:** 3.0 or newer
+
+    The driver must also support the GPU and the workload's CUDA version. Follow [HAMi's NVIDIA node guide](https://project-hami.io/docs/installation/prerequisites) when the driver or Toolkit is installed on the host instead of by the GPU Operator.
+
+  </Tab>
+</Tabs>
+
 ## Prepare the Cluster
 
 These steps are the same for both stacks. The commands use the manifests and scripts in [`examples/gpu-sharing`](https://github.com/ai-dynamo/dynamo/tree/main/examples/gpu-sharing), and were written for an A100 40GB; the memory step in each tab shows what to change for other GPUs.
@@ -50,7 +150,7 @@ Install the Dynamo platform:
 common/install-dynamo-platform.sh
 ```
 
-The script installs the `dynamo-platform` Helm chart, version 1.4.2, into the `dynamo-system` namespace, with etcd and NATS. The DGDs in this guide use etcd for discovery: with the platform's default Kubernetes-based discovery, the `vllm-runtime:1.3.0` frontend never lists the model. For other ways to install the platform, see [Install Dynamo](../../kubernetes/installation/install-dynamo.md).
+The script installs the `dynamo-platform` Helm chart, version 1.4.2, into the `dynamo-system` namespace, with etcd and NATS. The DGDs in this guide pin `vllm-runtime:1.3.0`, the image the [benchmark](benchmark-gpu-fractions.mdx) was measured with, so your results compare with its numbers. They use etcd for discovery: with the platform's default Kubernetes-based discovery, the 1.3.0 frontend never lists the model. For other ways to install the platform, see [Install Dynamo](../../kubernetes/installation/install-dynamo.md).
 
 Download the model to the GPU node:
 
@@ -78,34 +178,6 @@ Pick the tab for the stack you plan to use.
     The two are a matched pair: the scheduler writes annotations that only this node agent reads. Build and install both from the commits above, and don't mix either with an upstream release.
 
     <Steps>
-    <Step title="Check the prerequisites" id="fractions-check-the-prerequisites">
-
-    **On every GPU node:**
-
-    | Requirement | Why | Check |
-    |---|---|---|
-    | NVIDIA driver r615 or newer (CUDA 13.4) | MPS v3 namespaces. This is not the GPU Operator's default driver, so pin it | `nvidia-smi --query-gpu=driver_version --format=csv,noheader` prints `615.x` or newer |
-    | NVIDIA GPU Operator v26.7.1 or newer | Its container toolkit turns the memory cap into a driver-enforced limit | `helm list -n gpu-operator` |
-    | containerd 2.0 or newer with NRI enabled, or CRI-O with NRI | `fractiond` is an NRI plugin. Without NRI, nothing is injected into containers | `ls -l /var/run/nri/nri.sock` shows the socket |
-    | `nvidia.com/gpu.present=true` and `nvidia.com/gpu.memory` node labels | The node agents select GPU nodes by the first label, and the scheduler reads each GPU's memory from the second. GPU Feature Discovery, part of the GPU Operator, sets both | `kubectl get nodes -L nvidia.com/gpu.present,nvidia.com/gpu.memory` |
-    | `nvidia` RuntimeClass | GPU pods and KAI's reservation pod need the driver libraries | `kubectl get runtimeclass nvidia` |
-    | `nvidia-fabricmanager`, on NVLink and NVSwitch systems such as HGX | Required for multi-GPU nodes; match the driver branch | `systemctl is-active nvidia-fabricmanager` |
-
-    With a GPU Operator-managed driver, pin the version when you install or upgrade the operator:
-
-    ```bash
-    helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
-    helm upgrade --install gpu-operator nvidia/gpu-operator \
-      -n gpu-operator --create-namespace \
-      --version v26.7.1 \
-      --set driver.version=615.71.09
-    ```
-
-    **On your build machine:** Docker with `buildx`, GNU `make`, `helm` 3.x or 4.x, `git`, Go on your `PATH`, and a container registry you can push to and your cluster can pull from.
-
-    **On your workstation:** `kubectl` and `helm`, with cluster-admin. The charts create CRDs, ClusterRoles, and PriorityClasses.
-
-    </Step>
     <Step title="Build and push the images" id="fractions-build-and-push-the-images">
 
     Set your registry and one tag for both builds. The tag names both commits, so the pairing is recorded. Every later step uses these variables:
@@ -463,17 +535,6 @@ Pick the tab for the stack you plan to use.
     [HAMi](https://project-hami.io/) is a [CNCF Incubating](https://www.cncf.io/projects/hami/) project. It can be deployed with its own scheduler or with Dynamic Resource Allocation (DRA). This tab uses the scheduler deployment, which installs the HAMi scheduler and device plugin. The device plugin registers each physical GPU as several vGPUs. A pod takes one by requesting `nvidia.com/gpu` together with a memory cap and a compute percentage, and [HAMi-core](https://project-hami.io/docs/key-features/device-resource-isolation) enforces both inside the container.
 
     <Steps>
-    <Step title="Check the prerequisites" id="hami-check-the-prerequisites">
-
-    - **HAMi chart:** 2.11.0 or newer
-    - **Kubernetes:** 1.23 or newer
-    - **NVIDIA driver:** 440 or newer
-    - **NVIDIA Container Toolkit:** from the [GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/getting-started.html) v26.3.3, or installed on the host
-    - **Helm:** 3.0 or newer
-
-    The driver must also support the GPU and the workload's CUDA version. Follow [HAMi's NVIDIA node guide](https://project-hami.io/docs/installation/prerequisites) when the driver or Toolkit is installed on the host instead of by the GPU Operator.
-
-    </Step>
     <Step title="Turn off the GPU Operator's device plugin" id="hami-turn-off-the-device-plugin">
 
     <Warning>

@@ -39,25 +39,25 @@ The published run served Qwen3-4B on one 8× A100 40GB node.
 
 In both shared configurations, each model gets half of the GPU's memory. In this run, HAMi capped memory only: both models shared all of the GPU's SMs, and the driver switched between them, so one model's work waited while the other's ran. Under GPU fractions, each model is capped at half the SMs, and both run at once. The cap limits a model's share; it does not reserve specific SMs.
 
-**Run the sweep**
+### Run the Sweep
 
 These steps reproduce the GPU fractions row. The baseline and HAMi rows have their own guides: [Deploy the Baseline Experiment](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/docs/deploy-baseline.md) and [Deploy the KAI + HAMi Experiment](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/docs/deploy-kai-hami.md).
 
-You need the GPU fractions cluster from [Set Up GPU Sharing on Kubernetes](set-up-gpu-sharing.mdx), with one node of eight A100 40GB GPUs and no other GPU work on it, and a second node with 16 free CPUs and 32 GiB of memory for the load generator. Run the commands from `examples/gpu-sharing`, with `GPU_NODE` set.
+You need the GPU fractions cluster from [Set Up GPU Sharing on Kubernetes](set-up-gpu-sharing.mdx), with one node of eight A100 40GB GPUs and no other GPU work on it, and a second node with 16 free CPUs and 32 GiB of memory for the load generator. Run the commands from `examples/gpu-sharing`, with `GPU_NODE` and `NAMESPACE` set as in Set Up GPU Sharing on Kubernetes.
 
 <Steps>
 <Step title="Deploy all sixteen models" id="deploy-all-sixteen-models">
 
 ```bash
 NODE_NAME="$GPU_NODE" kai-gpu-fractions/gen-dgds.sh | kubectl apply -f -
-kubectl get dgd -n default      # wait until all 16 DGDs are Ready
+kubectl get dgd -n "$NAMESPACE"   # wait until all 16 DGDs are Ready
 ```
 
 Confirm that each GPU hosts exactly two workers:
 
 ```bash
-for p in $(kubectl get pods -n default -l experiment.nvidia.com/role=worker -o name); do
-  kubectl exec -n default "${p#pod/}" -- env | grep NVIDIA_VISIBLE
+for p in $(kubectl get pods -n "$NAMESPACE" -l experiment.nvidia.com/role=worker -o name); do
+  kubectl exec -n "$NAMESPACE" "${p#pod/}" -- env | grep NVIDIA_VISIBLE
 done | sort | uniq -c
 ```
 
@@ -76,12 +76,12 @@ kubectl exec aiperf-client -- bash /work/common/setup-aiperf.sh
 ```
 
 </Step>
-<Step title="Run the sweep" id="run-the-sweep">
+<Step title="Start the sweep" id="start-the-sweep">
 
 Start the sweep as a detached process, so it keeps running if your `kubectl exec` session drops, then follow its log. The command first removes the completion marker from any earlier run:
 
 ```bash
-kubectl exec aiperf-client -- bash -c \
+kubectl exec aiperf-client -- env NAMESPACE="$NAMESPACE" bash -c \
   'cd /work && rm -f sweep.exit && setsid bash -c "ENDPOINT_MODE=dns NUM_MODELS=16 RESULTS_DIR=/work/results \
      bash common/run-sweep.sh kai-fractions-16x-sweep > sweep.log 2>&1; echo \$? > sweep.exit" \
    < /dev/null > /dev/null 2>&1 &'
@@ -107,7 +107,7 @@ Results land in `results/kai-fractions-16x-sweep/c<N>/worker-NN/`, one directory
 
 To benchmark your own models, deploy them with their own shares and run the same sweep with `NUM_MODELS` and `NAME_PREFIX` set to match your DGDs, `SERVED_MODEL` set to the model name the frontends serve, and `TOKENIZER` set to its Hugging Face tokenizer, with `TOKENIZER_REVISION` to pin a revision. All five default to the Qwen3-4B setup above. The sweep loads every model at once, which is how each model's share should be measured.
 
-**Throughput**
+### Throughput
 
 Concurrency, `c`, is the number of requests each model has in flight. A shared GPU hosts two models, so HAMi and GPU fractions at `c=1` place the same two requests on each GPU as the baseline at `c=2`. The first column, **Requests resident/GPU**, is that shared quantity, so each row compares the three configurations under the same load on the hardware.
 
@@ -147,7 +147,7 @@ Sharing a GPU between two distinct models always costs throughput. GPU fractions
 
 </details>
 
-**Cost per 1M output tokens**
+### Cost per 1M Output Tokens
 
 This table compares the cost of serving 16 models when each model receives the same traffic. Serving 16 models with one model per GPU requires leasing two 8× A100 nodes, while GPU fractions serves all 16 on one node. The baseline is extrapolated from the 8-model run by doubling its throughput. Both configurations are priced at a normalized \$1.00 per node-hour; multiply the \$/1M columns by your node-hour price to get your cost. The percentage column does not depend on the price.
 
@@ -185,7 +185,7 @@ This table compares total node output throughput (tok/s) with every configuratio
 
 The even split gives each model half of a GPU. This tab repeats the experiment on one GPU, but sizes each model's share from its latency targets with the procedure in [Size Model's Share of a GPU](size-model-share.mdx). With the same model and prompt shape, the sized packing fits five models on the GPU where the even split fits two, every model still meets its targets, and serving each model's traffic costs 60% less.
 
-**Setup**
+### Setup
 
 All runs use one NVIDIA RTX PRO 6000 Blackwell Workstation Edition (188 SMs, 96 GiB) under KAI-Scheduler with GPU fractions in `sm-sharing` mode, the stack from [Set Up GPU Sharing on Kubernetes](set-up-gpu-sharing.mdx). Each model is served by one Dynamo frontend and one aggregated vLLM worker.
 
@@ -198,7 +198,7 @@ All runs use one NVIDIA RTX PRO 6000 Blackwell Workstation Edition (188 SMs, 96 
 
 Each model's memory request is its measured runtime overhead plus the KV cache its traffic needs, so memory is not the limit in any packed configuration.
 
-**How the shares were chosen**
+### How the Shares Were Chosen
 
 The shares come from the procedure in [Size Model's Share of a GPU](size-model-share.mdx): measure the forward-pass curves once, admit each share that passes the ITL, load, and violation checks, and take the smallest admitted share. The targets are `rps` (requests per second) = 0.1 per model, `TTFT_max` = 20 s, and `ITL_max` = 100 ms. At these targets the procedure admits share 0.20 and rejects 0.15, so it packs five models, and a sixth does not fit.
 
@@ -241,7 +241,7 @@ Overpack's predicted worst-model TTFT p99 is 16.4 s, under the 20-second target,
 
 ITL and load are not what limit the packing. Every share from 0.10 up passes both. The limit is the violation check, and it is set by prefill. At share 0.15 a 2048-token prefill takes 415 ms, half again as long as the 269 ms it takes at 0.20, because prefill time does not fall between shares 0.10 and 0.15 (see [Measured Curves](#measured-curves)). Each request queued ahead adds a full prefill to a new request's TTFT, so the longer prefill both raises the load and lowers the number of queued requests that still fit within 20 seconds. Together, those cut the average time to the first TTFT violation from 13 hours to 39 minutes, below the one-hour requirement.
 
-**Targets under Poisson load**
+### Targets Under Poisson Load
 
 Each model receives its own Poisson stream at 0.1 req/s, all models at once, for 30 minutes (60 minutes for overpack) after a 5-minute lead-in. TTFT met is the fraction of requests with TTFT at or under 20 s. Predicted values come from the same procedure that chose the shares.
 
@@ -267,7 +267,7 @@ The packing procedure is deliberately pessimistic, and the measurements agree. I
 
 Overpack still met its TTFT target on every request, which a single run can show even for a rejected share. As described in [Why the Sixth Model Does Not Fit](#why-the-sixth-model-does-not-fit), a violation is expected about once every 39 minutes on average, but the timing is random, and the 60-minute overpack run happened to have none: no request exceeded 9 s, and the measured tail is about half the predicted tail. The procedure is conservative, so some capacity goes unused at these targets. Even so, the requirement is `avg_first_sla_violation`, the average time to a violation, not one clean run, and share 0.15 does not meet it.
 
-**Cost per 1M output tokens at fixed traffic per model**
+### Cost per 1M Output Tokens at Fixed Traffic per Model
 
 When each model's traffic is set by its users, not by how fast the GPU can serve it, every configuration produces the same output tokens per model. Cost then depends only on how many models share each GPU. This table prices one model's traffic at 0.1 req/s with 256 output tokens per request, or 92,160 output tokens per hour, at a normalized \$1.00 per GPU-hour. Multiply the \$/1M column by your GPU-hour price to get your cost; the percentage columns do not depend on the price.
 
@@ -280,7 +280,7 @@ When each model's traffic is set by its users, not by how fast the GPU can serve
 
 Thirty models is the smallest fleet that every configuration packs into whole GPUs. At these targets the optimal packing serves the same traffic as the naive packing on 40% of the GPUs. Overpack is cheaper still, but it does not meet the requirements, so the optimal packing is the cheapest configuration that does.
 
-**Throughput across concurrency**
+### Throughput Across Concurrency
 
 This part repeats the A100 benchmark's closed-loop measurement on each configuration: every model holds `c` requests in flight, for `c` from 1 to 32. Each point has 90 seconds of unmeasured load (240 seconds for the first point of a configuration), then a 120-second measured window with every model loaded throughout. Throughput counts each output token that arrived inside the window.
 
@@ -334,7 +334,7 @@ In the green region above the dashed line, a packed GPU produces more output tok
 
 </details>
 
-**Cost per 1M output tokens across concurrency**
+### Cost per 1M Output Tokens Across Concurrency
 
 This table prices the closed-loop runs for a fleet of 30 models, each holding the same concurrency: 30 GPUs for the baseline, 15 for naive, 6 for optimal, and 5 for overpack. As above, GPUs are priced at a normalized \$1.00 per GPU-hour. Every GPU in a configuration carries the same packing, so \$/1M is the GPU-hour price divided by one GPU's output tokens per hour, scaled to one million tokens. Only output tokens are counted.
 
@@ -371,7 +371,15 @@ As concurrency rises, each packed GPU fills up, and splitting it into smaller sh
 
 Read across a row to confirm that latency meets your requirements, then use the **% of Baseline** columns to decide whether giving up that share of throughput is worth the GPUs you save.
 
-### How Each Table Holds Load Equal
+### Latency Tradeoffs
+
+**TTFT p50** and **ITL p50** are per-request medians. Sharing always costs latency, because each model runs on only part of the GPU. Treat these columns as a check that latency is still acceptable for your service. In the A100 benchmark, GPU fractions matches or beats HAMi on ITL in every row, and its ITL stays under 30 ms throughout.
+
+A smaller share decodes more slowly. In the sized-shares benchmark, a model on 0.20 of the GPU had a median ITL of 25.1 ms at one request per model, compared with 7.0 ms on a whole GPU. This is by design: the sizing procedure picks the smallest share that still meets each model's latency targets, so each model is only as slow as its targets allow. In the closed-loop sweep, the optimal packing stayed under the 100 ms ITL target up to 16 requests per model, and reached it only at 32, far above the 0.1 req/s the targets were set for.
+
+### Throughput Tradeoffs
+
+**tok/s per GPU** is output tokens per second per GPU, summed across all models on that GPU. The absolute values depend on the model, GPU, and prompt shape, so they do not carry over to your workload.
 
 The tables hold load equal in three ways, and each answers a different question:
 
@@ -381,41 +389,17 @@ The tables hold load equal in three ways, and each answers a different question:
 
 Choose the table that matches how your traffic arrives.
 
-### Latency Columns
-
-**TTFT p50** and **ITL p50** are per-request medians. Sharing always costs latency, because each model runs on only part of the GPU. Treat these columns as a check that latency is still acceptable for your service. In the A100 benchmark, GPU fractions matches or beats HAMi on ITL in every row, and ITL stays under 30 ms throughout.
-
-### Throughput and Percentage Columns
-
-**tok/s per GPU** is output tokens per second per GPU, summed across all models on that GPU. The absolute values depend on the model, GPU, and prompt shape, so they do not carry over to your workload.
-
-**% of Baseline** answers the deployment question directly: when you put several models on one GPU instead of giving each its own, how much of that GPU's throughput do you keep? Base decisions on the percentage columns for three reasons:
-
-1. **They cancel out the setup.** Model size, GPU type, and sequence lengths shift every configuration together. A ratio against a dedicated baseline at the same load isolates the cost of sharing, which makes it the number most likely to transfer to your workload.
-2. **They feed a GPU-count decision, once you hold each model's load fixed.** The percentage columns compare one GPU with one GPU at the same requests per GPU. To decide whether to pack two models onto one GPU, compare at the same requests per model instead: the shared GPU against the two dedicated GPUs the models would otherwise use. In the A100 benchmark, one shared GPU delivered 64.8% of what two dedicated GPUs delivered at one request per model, and 54.0% at 16 requests per model. In exchange, every pair of models frees a GPU, and the cost table shows when that trade pays: 22.9% cheaper per output token at one request per model, and no cheaper at 32. In that benchmark, 16 models run on 8 GPUs instead of 16.
-3. **They separate how the GPU is shared from the fact that it is shared.** HAMi and GPU fractions both pay the cost of splitting a GPU. The 15 to 19 point gap between them in the A100 benchmark is the gain from limiting each model's share of compute with MPS instead of time-slicing it. Under time-slicing, one model's kernels wait behind the other's. With MPS limits, both models' kernels can run at the same time. The limit caps a model's share of SMs but does not guarantee that its kernels start immediately when its neighbor is busy.
-
-### Why Sharing Costs Throughput
-
 Each decode step reads the model's full weights from GPU memory, and at low load that read dominates the step time. One model serving two requests reads its weights once per step for both. Two models serving one request each read two sets of weights, which roughly doubles the memory traffic for the same output. At low load this duplication dominates, and in the A100 benchmark GPU fractions keeps about 63% of dedicated throughput.
 
 As load rises, each step does more compute per weight read, so the duplicated reads matter less. GPU fractions climbs to about 88% of dedicated throughput at 32 requests per GPU.
 
-### Latency Is the Price of a Smaller Share
+### Make a Decision
 
-Every model on a share of 0.20 decodes more slowly than a model on a whole GPU: in the sized-shares benchmark, ITL p50 rises from 7.0 ms to 25.1 ms at one request per model. The packing procedure accounts for this. The share it picks is the smallest at which the targets still hold, so the latency each model pays is the latency its targets allow, and no more. In the closed-loop sweep, the optimal packing stays under the 100 ms ITL target up to 16 requests per model and reaches it at 32. That is past the load the targets were set for.
+Make a decision based on the **% of Baseline** columns, which answer: when you put several models on one GPU instead of giving each its own, how much of that GPU's throughput do you keep? They are the right basis for three reasons:
 
-## Make the Case
-
-When you propose GPU fractions, or argue against it, frame it around how many GPUs your models need, and what the shared GPUs cost in latency and isolation. In your own numbers:
-
-> We serve N distinct models. Each uses a small part of a GPU, so one GPU per model leaves most of N GPUs idle. GPU fractions packs them onto M GPUs, each model capped at the share of compute and memory it needs, and each still meets its latency targets in our measurements. Unlike MIG, each model gets exactly its share, so fewer GPUs are needed, and one model can be resized without disturbing the others. In the A100 benchmark on this page, sixteen models ran on eight GPUs instead of sixteen, at 22.9% lower cost per output token than one model per GPU at one request per model.
-
-Back each claim with a measurement from your own models: the share each needs to meet its targets, measured next to a busy neighbor, and the GPU count before and after. [Size Model's Share of a GPU](size-model-share.mdx) and the method on this page produce those numbers.
-
-## Summary
-
-Sharing a GPU between distinct models always costs throughput, and it pays off when each model alone would leave its GPU mostly idle. An even split of an A100 kept 60.4% to 87.9% of a dedicated GPU's throughput and cut the cost per token by up to 22.9% at light load. Sizing each share from its targets goes further: on one RTX PRO 6000, at 0.1 req/s per model with a 20-second TTFT target, it fits five models where an even split fits two. All five met their targets on every request, and the cost of serving each model's traffic fell by 60% compared with the even split and by 80% compared with one model per GPU. When models are instead driven to high concurrency, the configurations converge in cost, and smaller shares begin to cost throughput.
+1. **They cancel out the setup.** Model size, GPU type, and sequence lengths shift every configuration together. A ratio against a dedicated baseline at the same load isolates the cost of sharing, which makes it the number most likely to transfer to your workload.
+2. **They feed a GPU-count decision, once you hold each model's load fixed.** The percentage columns compare one GPU with one GPU at the same requests per GPU. To decide whether to pack two models onto one GPU, compare at the same requests per model instead: the shared GPU against the two dedicated GPUs the models would otherwise use. In the A100 benchmark, one shared GPU delivered 64.8% of what two dedicated GPUs delivered at one request per model, and 54.0% at 16 requests per model. In exchange, every pair of models frees a GPU, and the cost table shows when that trade pays: 22.9% cheaper per output token at one request per model, and no cheaper at 32. In that benchmark, 16 models run on 8 GPUs instead of 16.
+3. **They separate how the GPU is shared from the fact that it is shared.** HAMi and GPU fractions both pay the cost of splitting a GPU. The 15 to 19 point gap between them in the A100 benchmark is the gain from limiting each model's share of compute with MPS instead of time-slicing it. Under time-slicing, one model's kernels wait behind the other's. With MPS limits, both models' kernels can run at the same time. The limit caps a model's share of SMs but does not guarantee that its kernels start immediately when its neighbor is busy.
 
 ## Next Steps
 

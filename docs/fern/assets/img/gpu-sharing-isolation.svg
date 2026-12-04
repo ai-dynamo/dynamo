@@ -62,7 +62,7 @@
   <text x="415.0" y="321.0" font-size="13" font-weight="700" fill="#5A6270" text-anchor="middle">shared</text>
   <text x="306.0" y="364.0" font-size="13" font-weight="700" fill="#5A6270" text-anchor="start">Faults</text>
   <text x="524.0" y="364.0" font-size="14" font-weight="700" fill="#3B6B00" text-anchor="end">Separate</text>
-  <rect x="556.0" y="62.0" width="250.0" height="318.0" fill="#F5FAEC" rx="12" stroke="#76B900" stroke-width="2"/>
+  <rect x="556.0" y="62.0" width="250.0" height="318.0" fill="#FFFFFF" rx="12" stroke="#D1D5DB" stroke-width="2"/>
   <text x="572.0" y="94.0" font-size="20" font-weight="700" fill="#1A1A1A" text-anchor="start">MPS</text>
   <text x="572.0" y="124.0" font-size="13" font-weight="700" fill="#5A6270" text-anchor="start">SMs</text>
   <text x="790.0" y="124.0" font-size="12" font-weight="400" fill="#5A6270" text-anchor="end">time →</text>
