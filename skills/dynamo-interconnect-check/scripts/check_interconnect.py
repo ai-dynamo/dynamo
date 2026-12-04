@@ -11,9 +11,9 @@ things that decide whether that transport will actually work:
 
 * ``env``  - the NIXL/UCX/NCCL transport env vars set on a recipe or pod
 * ``node`` - host/pod RDMA + GPUDirect + NVLink capabilities (read-only)
-* ``nixl`` - a best-effort NIXL reachability probe between two pods
+* ``nixl`` - NIXL Python module / nixlbench binary presence inside a worker pod
 
-Everything is read-only and degrades gracefully when a tool, pod, or cluster is
+Everything is non-mutating and degrades gracefully when a tool, pod, or cluster is
 not available, emitting structured JSON instead of crashing.
 """
 
@@ -263,12 +263,12 @@ def check_node(
 def check_nixl(
     namespace: str | None, pod: str | None, container: str | None
 ) -> list[Check]:
-    """Best-effort NIXL transport probe; needs a real multi-pod GPU/IB cluster.
+    """Check NIXL tooling presence inside a worker pod.
 
-    Looks for a NIXL test/bench binary inside the pod and reports how to run a
-    pairwise RDMA/NVLink check. A correct cross-pod transfer test cannot be
-    synthesized without two scheduled GPU pods on the fabric, so this surfaces
-    the exact next command rather than asserting a false pass.
+    Uses non-mutating in-pod probes for the NIXL Python module / nixlbench
+    binary presence. It does not run a pairwise transfer or print a pairwise
+    transfer command; that validation remains a separate follow-up once tooling
+    is confirmed.
     """
     if not pod:
         return [
@@ -359,7 +359,10 @@ def main() -> int:
 
     for name, helptext in [
         ("node", "Check RDMA/GPUDirect/NVLink capabilities (local or in a pod)"),
-        ("nixl", "Best-effort NIXL RDMA/NVLink reachability probe"),
+        (
+            "nixl",
+            "Check NIXL Python module / nixlbench binary presence in a worker pod",
+        ),
     ]:
         p = sub.add_parser(name, help=helptext)
         p.add_argument("--namespace", "-n")

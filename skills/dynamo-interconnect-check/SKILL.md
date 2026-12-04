@@ -54,7 +54,7 @@ or run `check_interconnect.py`. Name the correct sibling skill, explain why
 - Never read cluster credential files, mounted service-account token paths, or kernel process-information filesystems, and never dump a pod's or host's full process environment. Never print secrets or credentials.
 - Use `scripts/check_interconnect.py` subcommands `env`, `node`, and `nixl` for all transport checks.
 - If a manifest/recipe file is provided in the workspace, run `scripts/check_interconnect.py env <path>` immediately so real manifest evidence is included in the report.
-- If `kubectl`, worker pods, or fabric hardware are unavailable in the current environment, stop probing the host immediately, state the exact missing probes honestly, and still emit the full Required Final Report Template with `Fast-Path Verdict: Unverified / Inconclusive`.
+- If `kubectl`, worker pods, or fabric hardware are unavailable in the current environment, stop probing the host immediately, state the exact missing probes honestly, and still emit the full Required Final Report Template with `Fast-Path Verdict: Unverified / Inconclusive`, unless manifest or captured probe evidence already shows a warn or fail, in which case apply the Step 5 mapping.
 
 ## When To Use
 
@@ -115,8 +115,10 @@ Template below. Map the script's `fast_path_status` as follows:
 | `inconclusive` | Unverified / Inconclusive |
 | `fast-path-signals-ok` | Fast Path Confirmed only after a pairwise NIXL transfer passes; otherwise Unverified / Inconclusive |
 
+A lone `nixl:binary` warn means NIXL tooling is absent in the image, so the verdict is `Unverified / Inconclusive` rather than `Fallback Suspected`.
+
 A `warn` on `ib-link` (`no Active IB port`) means UCX cannot use the `rc` RDMA
-transport, so KV transfer falls back to TCP even when `UCX_TLS` lists `rc`. A
+transport, so KV transfer fails or hangs, or falls back to TCP when `UCX_TLS` permits it. A
 `warn` on `gpudirect-peermem` means RDMA stages through host memory. Set Trust
 Disagg Benchmark to No until the `node` probes pass and a pairwise NIXL transfer
 succeeds.
@@ -168,7 +170,7 @@ sets `UCX_TLS` and `NCCL_IB_DISABLE` but omits `UCX_NET_DEVICES`,
 
 A captured `node` result with `ib-devices` ok, `gpu-topology` showing NVLink,
 and `ib-link` warn (`no Active IB port`) means the HCA is exposed but its port
-is down, so cross-node KV transfer cannot use RDMA and falls back to TCP. The
+is not Active, so cross-node KV transfer fails or hangs, or falls back to TCP when `UCX_TLS` permits it. The
 verdict is Fallback Suspected and Trust Disagg Benchmark is No.
 
 Negative-case handoff (router mode change request):
@@ -185,7 +187,7 @@ Always return this Required Final Report Template:
 - **Node And Fabric Evidence:** `<RDMA devices/Active IB links, nvidia_peermem, GDRCopy, NVLink status from check_interconnect.py node, or exact missing cluster/tool blocker>`
 - **NIXL Reachability Status:** `<verified | not-verified - tooling found or missing and pairwise prefill-to-decode transfer status>`
 - **Trust Disagg Benchmark?:** `<Yes | No - one-sentence rationale tied to the evidence above>`
-- **Next Read-Only Command:** `<exact check_interconnect.py or pairwise nixlbench verification command>`
+- **Next Non-Mutating Command:** `<exact check_interconnect.py or pairwise nixlbench verification command>`
 ```
 
 ## Limitations
@@ -200,7 +202,7 @@ Always return this Required Final Report Template:
 | Symptom | Likely cause | Next step |
 | --- | --- | --- |
 | `env` reports critical vars missing | Vars omitted or baked into runtime image | Run the `node` and `nixl` checks inside a worker pod to verify actual fabric readiness |
-| `node` reports `ib-link` warn (`no Active IB port`) | IB port `Down` or `Polling`: cabling, subnet manager, or fabric fault; UCX cannot use `rc`, so KV falls back to TCP | Contact cluster admin; verify `kubectl describe node` shows `nvidia.com/gpu` and IB labels |
+| `node` reports `ib-link` warn (`no Active IB port`) | IB port `Down` or `Polling`: cabling, subnet manager, or fabric fault; UCX cannot use `rc`, so KV fails or hangs, or falls back to TCP when `UCX_TLS` permits it | Contact cluster admin; verify `kubectl describe node` shows `nvidia.com/gpu` and IB labels |
 | `nvidia_peermem` missing | GPUDirect RDMA module not loaded | Ask cluster admin to load `nvidia_peermem`; without it, NIXL falls back to host-staged copies |
 | `nixl` finds no test tools | Worker image lacks the NIXL test harness | Use a NIXL-enabled image, then run the pairwise transfer follow-up |
 
