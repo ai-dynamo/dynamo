@@ -249,7 +249,8 @@ class RouterArgGroup(ArgGroup):
                 env_var="DYN_ROUTER_MIN_INITIAL_WORKERS",
                 default=0,
                 help=(
-                    "Minimum number of workers required before router startup continues. "
+                    "Minimum number of discovered workers required before router startup "
+                    "continues. A worker that is registered but unready counts. "
                     "This is exported as DYN_ROUTER_MIN_INITIAL_WORKERS so the generic "
                     "push-router path and the KV router's config-ready worker gate share "
                     "the same startup threshold. Set to 0 to disable the startup wait."

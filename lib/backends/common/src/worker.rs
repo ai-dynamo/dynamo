@@ -898,7 +898,9 @@ impl Worker {
             );
             // Namespace control routes under `/engine/control/<name>` so they
             // share the `/engine/{*path}` route without colliding with updates.
-            registry.register(&format!("control/{control_name}"), callback);
+            registry
+                .register(&format!("control/{control_name}"), callback)
+                .map_err(refused_engine_route)?;
         }
         tracing::info!(control_count, "registered engine management controls");
         Ok(())
@@ -939,7 +941,9 @@ impl Worker {
                 self.engine_route_shutdown.clone(),
             );
             // Namespace update routes under `/engine/update/<name>`.
-            registry.register(&format!("update/{update_name}"), callback);
+            registry
+                .register(&format!("update/{update_name}"), callback)
+                .map_err(refused_engine_route)?;
         }
         tracing::info!(update_count, "registered engine management updates");
         Ok(())
@@ -962,15 +966,22 @@ impl Worker {
     ///
     /// Unlike engine-advertised updates, this mutates the worker's discovery
     /// metadata and therefore applies uniformly to every engine implementation.
-    fn register_model_taint_update_route(&self, endpoint: &dynamo_runtime::component::Endpoint) {
-        endpoint.drt().engine_routes().register(
-            MODEL_TAINT_UPDATE_ROUTE,
-            model_taint_update_callback(
-                endpoint.clone(),
-                self.engine_route_lifecycle.clone(),
-                self.engine_route_shutdown.clone(),
-            ),
-        );
+    fn register_model_taint_update_route(
+        &self,
+        endpoint: &dynamo_runtime::component::Endpoint,
+    ) -> Result<(), DynamoError> {
+        endpoint
+            .drt()
+            .engine_routes()
+            .register(
+                MODEL_TAINT_UPDATE_ROUTE,
+                model_taint_update_callback(
+                    endpoint.clone(),
+                    self.engine_route_lifecycle.clone(),
+                    self.engine_route_shutdown.clone(),
+                ),
+            )
+            .map_err(refused_engine_route)
     }
 
     /// Full graceful-shutdown orchestrator: discovery unregister →
@@ -1118,7 +1129,7 @@ impl Worker {
 
         self.register_engine_controls(&endpoint).await?;
         self.register_engine_updates(&endpoint).await?;
-        self.register_model_taint_update_route(&endpoint);
+        self.register_model_taint_update_route(&endpoint)?;
 
         let served = resolve_served_name(&self.config, engine_config)
             .unwrap_or_else(|| engine_config.model.clone());
@@ -2044,6 +2055,14 @@ fn wrap_engine_control_callback(
 }
 
 /// Convenience shorthand for `DynamoError::builder().error_type(..).message(..).build()`.
+/// The runtime refused an engine route name.
+fn refused_engine_route(error: anyhow::Error) -> DynamoError {
+    err(
+        ErrorType::Backend(BackendError::InvalidArgument),
+        error.to_string(),
+    )
+}
+
 fn err(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
     DynamoError::builder()
         .error_type(error_type)
@@ -4190,7 +4209,9 @@ mod handoff_and_lifecycle_tests {
             .register_engine_updates(&endpoint)
             .await
             .expect("update registration should succeed");
-        worker.register_model_taint_update_route(&endpoint);
+        worker
+            .register_model_taint_update_route(&endpoint)
+            .expect("taint route registration should succeed");
 
         let recorded = log.lock().unwrap().clone();
         assert_eq!(
@@ -4946,7 +4967,9 @@ mod handoff_and_lifecycle_tests {
             .unwrap();
 
         let worker = Worker::new(Arc::new(DefaultsEngine), WorkerConfig::default());
-        worker.register_model_taint_update_route(&endpoint);
+        worker
+            .register_model_taint_update_route(&endpoint)
+            .expect("taint route registration should succeed");
         worker.activate_engine_routes().await;
         let callback = endpoint
             .drt()

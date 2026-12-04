@@ -66,6 +66,24 @@ pub enum CompareAndPutOutcome {
     Conflict,
 }
 
+/// One item of [`Client::kv_compare_and_put_all`]: put `value` at `key` if it holds `expected`.
+#[derive(Debug, Copy, Clone)]
+pub struct CompareAndPut<'a> {
+    pub key: &'a str,
+    pub expected: &'a [u8],
+    pub value: &'a [u8],
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum CompareAndPutAllOutcome {
+    /// Every key was replaced.
+    Updated,
+    /// The item at this index has no key in etcd. Nothing was written.
+    Missing(usize),
+    /// A key no longer holds its expected value. Nothing was written.
+    Conflict,
+}
+
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "etcd::Client primary_lease={}", self.primary_lease)
@@ -448,6 +466,56 @@ impl Client {
                 anyhow::bail!("Unable to compare and replace key. Check etcd server status")
             }
         }
+    }
+
+    /// Replace several existing values in one transaction.
+    ///
+    /// Every key is put, with the lease it already has, only if none of them changed after
+    /// it was read. A missing or changed key writes nothing. etcd limits the operations in a
+    /// transaction (`--max-txn-ops`, 128 by default); a larger set is refused by the server.
+    pub async fn kv_compare_and_put_all(
+        &self,
+        items: &[CompareAndPut<'_>],
+    ) -> Result<CompareAndPutAllOutcome> {
+        let mut compares = Vec::with_capacity(items.len());
+        let mut puts = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let current = self
+                .connector
+                .get_client()
+                .kv_client()
+                .get(item.key, None)
+                .await?;
+            let Some(current) = current.kvs().first() else {
+                return Ok(CompareAndPutAllOutcome::Missing(index));
+            };
+            if current.value() != item.expected {
+                return Ok(CompareAndPutAllOutcome::Conflict);
+            }
+            compares.push(Compare::mod_revision(
+                item.key,
+                CompareOp::Equal,
+                current.mod_revision(),
+            ));
+            puts.push(TxnOp::put(
+                item.key,
+                item.value.to_vec(),
+                Some(PutOptions::new().with_lease(current.lease())),
+            ));
+        }
+        if puts.is_empty() {
+            return Ok(CompareAndPutAllOutcome::Updated);
+        }
+
+        let txn = Txn::new().when(compares).and_then(puts);
+        let result = self.connector.get_client().kv_client().txn(txn).await?;
+        // A key was changed or deleted between its read and the transaction. The caller reads
+        // again, and a deleted key is then reported as missing.
+        Ok(if result.succeeded() {
+            CompareAndPutAllOutcome::Updated
+        } else {
+            CompareAndPutAllOutcome::Conflict
+        })
     }
 
     pub async fn kv_get(

@@ -242,6 +242,7 @@ impl EndpointConfigBuilder {
         // consistent registration/discovery across the system.
         let discovery = endpoint.drt().discovery();
 
+        // Registers unready while the worker waits to be marked ready.
         let discovery_spec = crate::discovery::DiscoverySpec::Endpoint {
             namespace: endpoint_id.namespace.clone(),
             component: endpoint_id.component.clone(),
@@ -251,8 +252,13 @@ impl EndpointConfigBuilder {
             request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
             ready: true,
         };
+        let registered = endpoint
+            .drt()
+            .start_unready()
+            .register_endpoint(discovery.as_ref(), discovery_spec)
+            .await;
 
-        let discovery_instance = match discovery.register(discovery_spec).await {
+        let discovery_instance = match registered {
             Ok(instance) => instance,
             Err(e) => {
                 tracing::error!(
@@ -448,6 +454,8 @@ impl Endpoint {
         // Get the transport type for the endpoint
         let transport = build_transport_type(self, &endpoint_id, instance_id).await?;
 
+        let discovery = drt.discovery();
+        // Registers unready while the worker waits to be marked ready.
         let spec = crate::discovery::DiscoverySpec::Endpoint {
             namespace: endpoint_id.namespace,
             component: endpoint_id.component,
@@ -457,9 +465,11 @@ impl Endpoint {
             request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
             ready: true,
         };
-
-        let discovery = drt.discovery();
-        if let Err(e) = discovery.register(spec).await {
+        let registered = drt
+            .start_unready()
+            .register_endpoint(discovery.as_ref(), spec)
+            .await;
+        if let Err(e) = registered {
             let endpoint_id = self.id();
             tracing::error!(
                 %endpoint_id,

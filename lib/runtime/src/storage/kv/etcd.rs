@@ -10,7 +10,7 @@ use async_stream::stream;
 use async_trait::async_trait;
 use etcd_client::PutOptions;
 
-use super::{Bucket, Key, KeyValue, Store, StoreError, StoreOutcome, WatchEvent};
+use super::{Bucket, Key, KeyValue, Replacement, Store, StoreError, StoreOutcome, WatchEvent};
 
 #[derive(Clone)]
 pub struct EtcdStore {
@@ -102,6 +102,34 @@ impl Bucket for EtcdBucket {
             etcd::CompareAndPutOutcome::Updated => Ok(StoreOutcome::Created(0)),
             etcd::CompareAndPutOutcome::Missing => Err(StoreError::MissingKey(key.to_string())),
             etcd::CompareAndPutOutcome::Conflict => Err(StoreError::Retry),
+        }
+    }
+
+    async fn compare_and_replace_all(&self, items: Vec<Replacement>) -> Result<(), StoreError> {
+        let keys: Vec<String> = items
+            .iter()
+            .map(|item| make_key(&self.bucket_name, &item.key))
+            .collect();
+        let puts: Vec<_> = keys
+            .iter()
+            .zip(&items)
+            .map(|(key, item)| etcd::CompareAndPut {
+                key,
+                expected: &item.expected,
+                value: &item.value,
+            })
+            .collect();
+        match self
+            .client
+            .kv_compare_and_put_all(&puts)
+            .await
+            .map_err(|error| StoreError::EtcdError(error.to_string()))?
+        {
+            etcd::CompareAndPutAllOutcome::Updated => Ok(()),
+            etcd::CompareAndPutAllOutcome::Missing(index) => {
+                Err(StoreError::MissingKey(items[index].key.to_string()))
+            }
+            etcd::CompareAndPutAllOutcome::Conflict => Err(StoreError::Retry),
         }
     }
 
@@ -336,6 +364,71 @@ mod concurrent_create_tests {
                     .unwrap();
             let storage = crate::storage::kv::Manager::etcd(etcd_client);
             test_concurrent_create(&storage).await.unwrap();
+        });
+    }
+
+    /// One transaction replaces several keys or none, and each key keeps the lease it had,
+    /// including a lease that is not this client's.
+    #[test]
+    fn replacing_several_keys_is_one_transaction_that_keeps_each_lease() {
+        let rt = Runtime::single_threaded().unwrap();
+        let rt_clone = rt.clone();
+
+        rt_clone.primary().block_on(async move {
+            let etcd_client =
+                etcd_transport::Client::new(etcd_transport::ClientOptions::default(), rt)
+                    .await
+                    .unwrap();
+            let other_client = etcd_transport::Client::new(
+                etcd_transport::ClientOptions::default(),
+                Runtime::from_current().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_ne!(etcd_client.lease_id(), other_client.lease_id());
+            let storage = crate::storage::kv::Manager::etcd(etcd_client.clone());
+            let bucket_name = format!("test_replace_all_{}", uuid::Uuid::new_v4());
+            let bucket = storage
+                .get_or_create_bucket(&bucket_name, None)
+                .await
+                .unwrap();
+            crate::storage::kv::check_compare_and_replace_all(bucket.as_ref()).await;
+
+            let own = Key::new("own".to_string());
+            let other = Key::new("other".to_string());
+            bucket.insert(&own, "old".into(), 0).await.unwrap();
+            other_client
+                .kv_put(make_key(&bucket_name, &other), "old", None)
+                .await
+                .unwrap();
+            bucket
+                .compare_and_replace_all(vec![
+                    Replacement {
+                        key: own.clone(),
+                        expected: "old".into(),
+                        value: "new".into(),
+                    },
+                    Replacement {
+                        key: other.clone(),
+                        expected: "old".into(),
+                        value: "new".into(),
+                    },
+                ])
+                .await
+                .unwrap();
+
+            for (key, lease) in [
+                (&own, etcd_client.lease_id() as i64),
+                (&other, other_client.lease_id() as i64),
+            ] {
+                let stored = etcd_client
+                    .kv_get(make_key(&bucket_name, key), None)
+                    .await
+                    .unwrap();
+                assert_eq!(stored[0].value(), b"new");
+                assert_eq!(stored[0].lease(), lease, "{key} changed its lease");
+                bucket.delete(key).await.unwrap();
+            }
         });
     }
 

@@ -255,6 +255,7 @@ class CounterWorkerProcess:
         router_mode: str = "device-aware-weighted",
         initial_taints: tuple[tuple[str, ...], tuple[str, ...]] | None = None,
         system_ports: tuple[int, int] | None = None,
+        worker_env: tuple[dict[str, str], dict[str, str]] | None = None,
     ):
         if initial_taints is not None and len(initial_taints) != 2:
             raise ValueError(
@@ -274,6 +275,7 @@ class CounterWorkerProcess:
         self._router_mode = router_mode
         self._initial_taints = initial_taints or ((), ())
         self._system_ports = system_ports
+        self._worker_env = worker_env or ({}, {})
         self._cpu_count_file: Optional[str] = None
         self._gpu_count_file: Optional[str] = None
         self._cpu_proc: Optional[ManagedProcess] = None
@@ -318,6 +320,7 @@ class CounterWorkerProcess:
         self, worker_index: int
     ) -> tuple[dict[str, str], list[int], list[str]]:
         env = os.environ.copy()
+        env.update(self._worker_env[worker_index])
         if self._system_ports is None:
             return env, [], []
 
@@ -1884,6 +1887,341 @@ def test_update_model_taints_replaces_worker_routing_constraints(
             store_backend="etcd",
             request_plane=request_plane,
             router_mode="kv",
+            min_initial_workers=workers.num_workers,
+        ):
+            asyncio.run(run_test(workers))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("router_mode", ["round-robin", "random", "least-loaded", "kv"])
+@pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
+@pytest.mark.parametrize("event_plane", ["zmq"], indirect=True)
+@pytest.mark.parametrize("num_system_ports", [2], indirect=True)
+def test_unready_worker_takes_only_named_requests_until_marked_ready(
+    request,
+    runtime_services_dynamic_ports,
+    dynamo_dynamic_ports,
+    request_plane,
+    event_plane,
+    num_system_ports,
+    router_mode,
+):
+    """A worker started with DYN_START_UNREADY is discovered, serves only a request that names
+    it, and joins automatic routing once it is marked ready through its own admin API.
+    """
+    assert event_plane == "zmq"
+    assert num_system_ports == 2
+    unready_system_port, ready_system_port = dynamo_dynamic_ports.system_ports
+    unready_url = f"http://127.0.0.1:{unready_system_port}"
+    ready_url = f"http://127.0.0.1:{ready_system_port}"
+    # Report health from the generate endpoint, as a deployed worker does, so that starting
+    # unready is the only reason a worker is not ready.
+    endpoint_health = {"DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS": '["generate"]'}
+
+    def read_count(path: str) -> int:
+        try:
+            value = Path(path).read_text().strip()
+            return int(value) if value else 0
+        except (OSError, ValueError):
+            return 0
+
+    def payload(prompt: str, nvext: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = {
+            **COUNTER_TEST_PAYLOAD,
+            "stream": False,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if nvext is not None:
+            body["nvext"] = nvext
+        return body
+
+    async def run_test(workers: CounterWorkerProcess) -> None:
+        frontend_url = f"http://127.0.0.1:{dynamo_dynamic_ports.frontend_port}"
+        chat_url = f"{frontend_url}/v1/chat/completions"
+        unready_count = workers.cpu_count_file
+        ready_count = workers.gpu_count_file
+
+        await wait_for_frontend_ready(
+            frontend_url=frontend_url,
+            expected_num_workers=workers.num_workers,
+            timeout=60,
+            test_payload=payload("readiness"),
+            engine_workers=workers,
+            store_backend="etcd",
+            request_plane=request_plane,
+        )
+
+        client_timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+
+            async def get_json(url: str) -> tuple[int, dict[str, Any]]:
+                async with session.get(url) as response:
+                    return response.status, await response.json(content_type=None)
+
+            async def post_json(
+                url: str, body: dict[str, Any]
+            ) -> tuple[int, dict[str, Any]]:
+                async with session.post(url, json=body) as response:
+                    return response.status, await response.json(content_type=None)
+
+            async def chat(body: dict[str, Any]) -> None:
+                async with session.post(chat_url, json=body) as response:
+                    assert response.status == 200, await response.text()
+
+            # The unready worker is not ready, names the cause, and stays alive. The other
+            # worker is ready.
+            status, health = await get_json(f"{unready_url}/health")
+            assert status == 503, health
+            assert health["reason"] == "start_unready", health
+            status, _ = await get_json(f"{unready_url}/live")
+            assert status == 200
+            status, health = await get_json(f"{ready_url}/health")
+            assert status == 200, health
+            assert "reason" not in health, health
+
+            # A call that names another worker changes nothing, and its response names the
+            # worker that is here.
+            status, body = await post_json(
+                f"{unready_url}/engine/ready", {"worker_id": "0"}
+            )
+            assert status == 409, body
+            assert body["ready"] is False, body
+            unready_instance_id = int(body["worker_id"])
+
+            # The frontend discovered both workers, and knows which one is unready.
+            status, health = await get_json(f"{frontend_url}/health?instances=true")
+            assert status == 200, health
+            discovered = {
+                instance["instance_id"]: instance.get("ready", True)
+                for instance in health["instances"]
+                if instance["namespace"] == workers.namespace
+                and instance["endpoint"] == "generate"
+            }
+            assert len(discovered) == 2, health
+            assert discovered[unready_instance_id] is False, health
+            assert sorted(discovered.values()) == [False, True], health
+
+            # Ordinary traffic never lands on the unready worker.
+            assert read_count(unready_count) == 0
+            before_ready = read_count(ready_count)
+            for index in range(10):
+                await chat(payload(f"unpinned {index}"))
+            assert read_count(unready_count) == 0
+            assert read_count(ready_count) == before_ready + 10
+
+            # A request that names the unready worker reaches it, and does not make it ready.
+            await chat(
+                payload("pinned", nvext={"backend_instance_id": unready_instance_id})
+            )
+            assert read_count(unready_count) == 1
+            before_ready = read_count(ready_count)
+            for index in range(10):
+                await chat(payload(f"still unready {index}"))
+            assert read_count(unready_count) == 1
+            assert read_count(ready_count) == before_ready + 10
+
+            # Mark the worker ready. Frontends see the record change and route to the worker.
+            status, body = await post_json(
+                f"{unready_url}/engine/ready", {"worker_id": str(unready_instance_id)}
+            )
+            assert status == 200, body
+            assert body == {"worker_id": str(unready_instance_id), "ready": True}
+            deadline = asyncio.get_running_loop().time() + 30
+            index = 0
+            while read_count(unready_count) < 2:
+                assert (
+                    asyncio.get_running_loop().time() < deadline
+                ), "the worker that was marked ready took no unpinned request within 30s"
+                await chat(payload(f"ready {index}"))
+                index += 1
+                await asyncio.sleep(0.05)
+
+            # The worker reports ready, and repeating the call changes nothing.
+            status, health = await get_json(f"{unready_url}/health")
+            assert status == 200, health
+            assert "reason" not in health, health
+            status, body = await post_json(
+                f"{unready_url}/engine/ready", {"worker_id": unready_instance_id}
+            )
+            assert status == 200, body
+            assert body == {"worker_id": str(unready_instance_id), "ready": True}
+
+    with CounterWorkerProcess(
+        request,
+        request_plane=request_plane,
+        router_mode=router_mode,
+        system_ports=(unready_system_port, ready_system_port),
+        worker_env=(
+            {**endpoint_health, "DYN_START_UNREADY": "true"},
+            endpoint_health,
+        ),
+    ) as workers:
+        with FrontendRouterProcess(
+            request=request,
+            block_size=BLOCK_SIZE,
+            frontend_port=dynamo_dynamic_ports.frontend_port,
+            namespace=workers.namespace,
+            store_backend="etcd",
+            request_plane=request_plane,
+            router_mode=router_mode,
+            min_initial_workers=workers.num_workers,
+        ):
+            asyncio.run(run_test(workers))
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("router_mode", ["round-robin", "kv"])
+@pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
+@pytest.mark.parametrize("event_plane", ["zmq"], indirect=True)
+@pytest.mark.parametrize("num_system_ports", [2], indirect=True)
+def test_model_with_only_unready_workers_serves_only_named_requests(
+    request,
+    runtime_services_dynamic_ports,
+    dynamo_dynamic_ports,
+    request_plane,
+    event_plane,
+    num_system_ports,
+    router_mode,
+):
+    """A model whose workers are all unready is not listed and refuses ordinary requests, but
+    its pipeline is built: a request that names a worker is served. Marking one worker ready
+    makes the model serve ordinary requests on that worker.
+    """
+    assert event_plane == "zmq"
+    assert num_system_ports == 2
+    first_system_port, second_system_port = dynamo_dynamic_ports.system_ports
+    first_url = f"http://127.0.0.1:{first_system_port}"
+    unready_env = {
+        "DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS": '["generate"]',
+        "DYN_START_UNREADY": "true",
+    }
+
+    def read_count(path: str) -> int:
+        try:
+            value = Path(path).read_text().strip()
+            return int(value) if value else 0
+        except (OSError, ValueError):
+            return 0
+
+    def payload(nvext: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = {**COUNTER_TEST_PAYLOAD, "stream": False}
+        if nvext is not None:
+            body["nvext"] = nvext
+        return body
+
+    async def run_test(workers: CounterWorkerProcess) -> None:
+        frontend_url = f"http://127.0.0.1:{dynamo_dynamic_ports.frontend_port}"
+        chat_url = f"{frontend_url}/v1/chat/completions"
+        first_count = workers.cpu_count_file
+        second_count = workers.gpu_count_file
+        loop = asyncio.get_running_loop()
+
+        client_timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+
+            async def get_json(url: str) -> tuple[int, dict[str, Any]]:
+                async with session.get(url) as response:
+                    return response.status, await response.json(content_type=None)
+
+            async def chat_status(body: dict[str, Any]) -> int:
+                async with session.post(chat_url, json=body) as response:
+                    await response.read()
+                    return response.status
+
+            async def listed_models() -> list[str]:
+                status, models = await get_json(f"{frontend_url}/v1/models")
+                assert status == 200, models
+                return [model["id"] for model in models["data"]]
+
+            async def poll_until(description: str, condition) -> None:
+                deadline = loop.time() + 60
+                while not await condition():
+                    assert (
+                        loop.time() < deadline
+                    ), f"timed out waiting for {description}"
+                    await asyncio.sleep(0.2)
+
+            # The frontend discovers both workers, both unready.
+            async def both_workers_discovered_unready() -> bool:
+                try:
+                    status, health = await get_json(
+                        f"{frontend_url}/health?instances=true"
+                    )
+                except aiohttp.ClientError:
+                    return False
+                ready = [
+                    instance.get("ready", True)
+                    for instance in health.get("instances", [])
+                    if instance["namespace"] == workers.namespace
+                    and instance["endpoint"] == "generate"
+                ]
+                return status == 200 and ready == [False, False]
+
+            await poll_until(
+                "the frontend to discover both unready workers",
+                both_workers_discovered_unready,
+            )
+            # A call that names another worker changes nothing, and tells which worker is here.
+            async with session.post(
+                f"{first_url}/engine/ready", json={"worker_id": "0"}
+            ) as response:
+                body = await response.json(content_type=None)
+                assert (response.status, body["ready"]) == (409, False), body
+            first_instance_id = int(body["worker_id"])
+            named = payload(nvext={"backend_instance_id": first_instance_id})
+
+            # The pipeline is built while every worker is unready: a named request is served.
+            async def named_request_served() -> bool:
+                return await chat_status(named) == 200
+
+            await poll_until(
+                "a request that names an unready worker to be served",
+                named_request_served,
+            )
+            served_while_unready = read_count(first_count)
+            assert served_while_unready >= 1
+            assert read_count(second_count) == 0
+
+            # The model takes no ordinary request and is not listed.
+            assert await chat_status(payload()) == 503
+            assert COUNTER_TEST_PAYLOAD["model"] not in await listed_models()
+            assert read_count(first_count) == served_while_unready
+            assert read_count(second_count) == 0
+
+            # Marking one worker ready makes the model serve ordinary requests, on that worker.
+            async with session.post(
+                f"{first_url}/engine/ready", json={"worker_id": str(first_instance_id)}
+            ) as response:
+                assert response.status == 200, await response.text()
+
+            async def ordinary_request_served() -> bool:
+                return await chat_status(payload()) == 200
+
+            await poll_until(
+                "the worker that was marked ready to take an ordinary request",
+                ordinary_request_served,
+            )
+            for _ in range(5):
+                assert await chat_status(payload()) == 200
+            assert read_count(first_count) >= served_while_unready + 6
+            assert read_count(second_count) == 0
+            assert COUNTER_TEST_PAYLOAD["model"] in await listed_models()
+
+    with CounterWorkerProcess(
+        request,
+        request_plane=request_plane,
+        router_mode=router_mode,
+        system_ports=(first_system_port, second_system_port),
+        worker_env=(unready_env, unready_env),
+    ) as workers:
+        with FrontendRouterProcess(
+            request=request,
+            block_size=BLOCK_SIZE,
+            frontend_port=dynamo_dynamic_ports.frontend_port,
+            namespace=workers.namespace,
+            store_backend="etcd",
+            request_plane=request_plane,
+            router_mode=router_mode,
             min_initial_workers=workers.num_workers,
         ):
             asyncio.run(run_test(workers))

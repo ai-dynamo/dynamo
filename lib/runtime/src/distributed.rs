@@ -182,6 +182,9 @@ pub struct DistributedRuntime {
     discovery_client: Arc<dyn discovery::Discovery>,
     endpoint_registrations: Arc<EndpointRegistrationManager>,
 
+    // Whether this worker started unready and still waits to be marked ready.
+    start_unready: Arc<crate::start_unready::StartUnready>,
+
     // Discovery metadata (only used for Kubernetes backend)
     // Shared with system status server to expose via /metadata endpoint
     discovery_metadata: Option<Arc<tokio::sync::RwLock<discovery::DiscoveryMetadata>>>,
@@ -299,6 +302,10 @@ impl DistributedRuntime {
             discovery_backend,
             DiscoveryBackend::KvStore(kv::Selector::Memory)
         );
+        let start_unready = Arc::new(crate::start_unready::StartUnready::from_env(
+            matches!(discovery_backend, DiscoveryBackend::Kubernetes),
+            config.system_server_enabled(),
+        )?);
         // Initialize discovery client based on backend configuration
         let (discovery_client, discovery_metadata) = match discovery_backend {
             DiscoveryBackend::Kubernetes => {
@@ -361,6 +368,7 @@ impl DistributedRuntime {
 
         let endpoint_registrations = EndpointRegistrationManager::new(
             discovery_client.clone(),
+            start_unready.clone(),
             runtime.secondary(),
             runtime.primary_token(),
         );
@@ -373,6 +381,7 @@ impl DistributedRuntime {
             system_status_server: Arc::new(OnceLock::new()),
             discovery_client,
             endpoint_registrations,
+            start_unready,
             discovery_metadata,
             process_local_discovery,
             component_registry,
@@ -521,8 +530,13 @@ impl DistributedRuntime {
                         .expect("System status server info should only be set once");
                     tracing::info!(%address, ?policy, "System HTTP listener started");
                 }
-                // Preserve ordinary workers' optional-HTTP failure behavior.
-                Err(error) if policy == system_status_server::SystemProbePolicy::Worker => {
+                // Preserve ordinary workers' optional-HTTP failure behavior. A worker that
+                // starts unready is the exception: without the server nothing could mark it
+                // ready.
+                Err(error)
+                    if policy == system_status_server::SystemProbePolicy::Worker
+                        && !distributed_runtime.is_start_unready() =>
+                {
                     tracing::error!(%error, "System status server startup failed");
                 }
                 Err(error) => return Err(error),
@@ -592,6 +606,56 @@ impl DistributedRuntime {
     /// receive distinct connection IDs.
     pub fn connection_id(&self) -> u64 {
         self.discovery_client.instance_id()
+    }
+
+    /// Whether this worker started unready and still waits to be marked ready.
+    /// See [`crate::start_unready`].
+    pub fn is_start_unready(&self) -> bool {
+        self.start_unready.is_unready()
+    }
+
+    /// Start this worker unready, as `DYN_START_UNREADY` does at startup. Call it before the
+    /// worker registers its endpoints.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn start_unready_for_test(&self) {
+        self.start_unready.set(true);
+    }
+
+    /// Mark this worker ready, on behalf of a controller that checked worker `worker_id`.
+    ///
+    /// The worker sets `ready` on its own discovery records in one step, so they keep their
+    /// lease and their other fields, and a call that fails changes none of them. Marking a
+    /// worker that is ready is a no-op. Nothing changes for a request that names another
+    /// worker (it was meant for the worker this process replaced), for a worker that is
+    /// shutting down or has registered no endpoint yet, or under Kubernetes discovery.
+    pub async fn mark_ready(
+        &self,
+        worker_id: u64,
+    ) -> Result<crate::start_unready::MarkReady, crate::start_unready::MarkReadyError> {
+        use crate::start_unready::MarkReadyError;
+
+        if self.start_unready.kubernetes_discovery() {
+            return Err(MarkReadyError::KubernetesDiscovery);
+        }
+        let current = self.connection_id();
+        if worker_id != current {
+            return Err(MarkReadyError::OtherWorker {
+                requested: worker_id,
+                current,
+            });
+        }
+        self.start_unready
+            .mark_ready(
+                || self.runtime.is_shutting_down(),
+                self.discovery_client.set_endpoint_ready(true),
+            )
+            .await
+    }
+
+    /// Whether this worker still waits to be marked ready. An endpoint registers through
+    /// [`crate::start_unready::StartUnready::register_endpoint`].
+    pub(crate) fn start_unready(&self) -> &crate::start_unready::StartUnready {
+        &self.start_unready
     }
 
     pub fn shutdown(&self) {

@@ -45,6 +45,19 @@ enum Handler {
     Http(EngineHttpCallback),
 }
 
+/// The engine route name the system status server keeps for itself: `POST /engine/ready`
+/// marks the worker ready (see [`crate::start_unready`]). A route registered under it would
+/// never be reached, so registering it is an error.
+pub const READY_ROUTE: &str = "ready";
+
+fn ensure_not_reserved(route: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        route != READY_ROUTE,
+        "engine route '{READY_ROUTE}' is reserved: POST /engine/{READY_ROUTE} marks the worker ready"
+    );
+    Ok(())
+}
+
 /// Registry for both legacy callbacks and method-aware handlers on `/engine/*`.
 #[derive(Clone, Default)]
 pub struct EngineRouteRegistry {
@@ -56,7 +69,9 @@ impl EngineRouteRegistry {
         Self::default()
     }
 
-    pub fn register(&self, route: &str, callback: EngineRouteCallback) {
+    /// Register a callback for `/engine/{route}`. The name [`READY_ROUTE`] is refused.
+    pub fn register(&self, route: &str, callback: EngineRouteCallback) -> anyhow::Result<()> {
+        ensure_not_reserved(route)?;
         if self
             .routes
             .write()
@@ -65,6 +80,7 @@ impl EngineRouteRegistry {
         {
             tracing::warn!(route, "Overwriting already-registered engine route");
         }
+        Ok(())
     }
 
     pub fn get(&self, route: &str) -> Option<EngineRouteCallback> {
@@ -78,8 +94,10 @@ impl EngineRouteRegistry {
         self.routes.read().keys().cloned().collect()
     }
 
-    /// Register a handler for `/engine/{name}/...` without changing legacy callbacks.
+    /// Register a handler for `/engine/{name}/...` without changing legacy callbacks. The
+    /// name [`READY_ROUTE`] is refused.
     pub fn register_http(&self, name: String, callback: EngineHttpCallback) -> anyhow::Result<()> {
+        ensure_not_reserved(&name)?;
         anyhow::ensure!(
             name.split('/').all(|segment| {
                 !segment.is_empty()
@@ -231,6 +249,41 @@ mod tests {
             .with_state(registry)
     }
 
+    /// The system status server answers `/engine/ready` itself, so a route with that exact
+    /// name would never be reached. Both registration paths refuse it and say why.
+    #[test]
+    fn the_ready_route_name_is_reserved() {
+        let registry = EngineRouteRegistry::new();
+        let legacy: EngineRouteCallback = Arc::new(|body| Box::pin(async move { Ok(body) }));
+        let http = || -> EngineHttpCallback {
+            Arc::new(|request| {
+                Box::pin(async move {
+                    Ok(EngineHttpResponse {
+                        status: 200,
+                        body: request.body,
+                    })
+                })
+            })
+        };
+
+        for error in [
+            registry.register(READY_ROUTE, legacy.clone()).unwrap_err(),
+            registry
+                .register_http(READY_ROUTE.to_string(), http())
+                .unwrap_err(),
+        ] {
+            let error = error.to_string();
+            assert!(error.contains("POST /engine/ready"), "{error}");
+        }
+        assert!(registry.routes().is_empty());
+
+        // Only the exact name is taken.
+        registry.register("ready/state", legacy).unwrap();
+        registry
+            .register_http("readiness".to_string(), http())
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn test_registry_basic() {
         let registry = EngineRouteRegistry::new();
@@ -239,7 +292,7 @@ mod tests {
         let callback: EngineRouteCallback =
             Arc::new(|body| Box::pin(async move { Ok(serde_json::json!({"echo": body})) }));
 
-        registry.register("test", callback);
+        registry.register("test", callback).unwrap();
 
         // Verify it's registered
         assert!(registry.get("test").is_some());
@@ -264,7 +317,7 @@ mod tests {
             })
         });
 
-        registry.register("process", callback);
+        registry.register("process", callback).unwrap();
 
         // Get and execute callback
         let cb = registry.get("process").unwrap();
@@ -279,7 +332,7 @@ mod tests {
 
         let callback: EngineRouteCallback =
             Arc::new(|_| Box::pin(async { Ok(serde_json::json!({"ok": true})) }));
-        registry.register("test", callback);
+        registry.register("test", callback).unwrap();
 
         // Clone the registry
         let cloned = registry.clone();
@@ -291,7 +344,7 @@ mod tests {
         // Register on clone
         let callback2: EngineRouteCallback =
             Arc::new(|_| Box::pin(async { Ok(serde_json::json!({"ok": false})) }));
-        cloned.register("test2", callback2);
+        cloned.register("test2", callback2).unwrap();
 
         // Original should also see it (they share the Arc)
         assert!(registry.get("test2").is_some());
@@ -407,7 +460,9 @@ mod tests {
     #[tokio::test]
     async fn legacy_payloads_are_not_interpreted_as_http_envelopes() {
         let registry = EngineRouteRegistry::new();
-        registry.register("legacy", Arc::new(|body| Box::pin(async move { Ok(body) })));
+        registry
+            .register("legacy", Arc::new(|body| Box::pin(async move { Ok(body) })))
+            .unwrap();
         let app = router(registry);
         let payload = json!({"status":418, "body":{"value":7}});
         let response = app

@@ -1067,6 +1067,12 @@ pub mod discovery {
 
     /// Kube discovery mode: "pod" (default) or "container" (each container registers independently)
     pub const DYN_KUBE_DISCOVERY_MODE: &str = "DYN_KUBE_DISCOVERY_MODE";
+
+    /// Start this worker unready (set to "1" or "true"). Its endpoint instances are
+    /// discovered, and only a request that names the worker reaches it, until a controller
+    /// marks the worker ready through `POST /engine/ready` on the system status server.
+    /// Needs a key-value discovery backend (etcd) and the system status server.
+    pub const DYN_START_UNREADY: &str = "DYN_START_UNREADY";
 }
 
 /// CUDA and GPU environment variables

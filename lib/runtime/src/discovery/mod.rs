@@ -1682,6 +1682,15 @@ pub trait Discovery: Send + Sync {
         anyhow::bail!("model taint updates are not supported by this discovery backend")
     }
 
+    /// Set `ready` on every endpoint instance this discovery client registered, and return
+    /// how many endpoint records it has. They change as one step: if the call fails, every
+    /// record keeps the readiness it had. Each record keeps its lease and its other fields,
+    /// and watchers see the change as an in-place update.
+    async fn set_endpoint_ready(&self, ready: bool) -> Result<usize> {
+        let _ = ready;
+        anyhow::bail!("marking a worker ready is not supported by this discovery backend")
+    }
+
     /// Unregisters an instance from the discovery plane
     async fn unregister(&self, instance: DiscoveryInstance) -> Result<()>;
 

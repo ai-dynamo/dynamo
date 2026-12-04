@@ -178,7 +178,8 @@ class DistributedRuntime:
 
         The async callback receives `method`, the relative `path`, and JSON
         `body` (None for an empty body), and returns `status` and JSON `body`.
-        Registration fails if the name is already registered. No authentication
+        Registration fails if the name is already registered, or is `ready`,
+        which the runtime keeps for `POST /engine/ready`. No authentication
         is added; callers must restrict access to the system listener.
         """
         ...
@@ -210,6 +211,9 @@ class DistributedRuntime:
         a dict that will be serialized as the JSON response.
 
         For GET requests or empty bodies, an empty dict {} is passed.
+
+        Raises an error for the route name `ready`, which the runtime keeps for
+        `POST /engine/ready`.
         """
         ...
 

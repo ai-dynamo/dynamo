@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use rand::Rng as _;
 use tokio::sync::broadcast;
 
-use super::{Bucket, Key, KeyValue, Store, StoreError, StoreOutcome, WatchEvent};
+use super::{Bucket, Key, KeyValue, Replacement, Store, StoreError, StoreOutcome, WatchEvent};
 
 pub(crate) const MEMORY_EVENT_BUFFER_CAPACITY: usize = 16_384;
 
@@ -184,6 +184,35 @@ impl Bucket for MemoryBucketRef {
         Ok(StoreOutcome::Created(next_revision))
     }
 
+    async fn compare_and_replace_all(&self, items: Vec<Replacement>) -> Result<(), StoreError> {
+        let mut locked_data = self.inner.data.lock();
+        let bucket = locked_data
+            .get_mut(&self.name)
+            .ok_or_else(|| StoreError::MissingBucket(self.name.to_string()))?;
+        // Check every item before the first write: the lock makes the two passes one step.
+        for item in &items {
+            let entry = bucket
+                .data
+                .get(&item.key.0)
+                .ok_or_else(|| StoreError::MissingKey(item.key.to_string()))?;
+            if entry.1 != item.expected {
+                return Err(StoreError::Retry);
+            }
+        }
+        for item in items {
+            let Some(entry) = bucket.data.get_mut(&item.key.0) else {
+                continue;
+            };
+            *entry = (entry.0.saturating_add(1).max(1), item.value.clone());
+            let _ = self.inner.change_sender.send(MemoryEvent::Put {
+                bucket: self.name.clone(),
+                key: item.key.to_string(),
+                value: item.value,
+            });
+        }
+        Ok(())
+    }
+
     async fn get(&self, key: &Key) -> Result<Option<bytes::Bytes>, StoreError> {
         let locked_data = self.inner.data.lock();
         let Some(bucket) = locked_data.get(&self.name) else {
@@ -296,6 +325,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::Barrier;
+
+    #[tokio::test]
+    async fn replacing_several_keys_writes_all_of_them_or_none() {
+        let store = MemoryStore::new();
+        let bucket = store.get_or_create_bucket("bucket", None).await.unwrap();
+        crate::storage::kv::check_compare_and_replace_all(&bucket).await;
+    }
 
     #[tokio::test]
     async fn delete_wins_race_with_compare_and_replace() {

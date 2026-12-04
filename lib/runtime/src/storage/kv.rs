@@ -524,6 +524,30 @@ pub trait Bucket: Send + Sync {
         value: bytes::Bytes,
     ) -> Result<StoreOutcome, StoreError>;
 
+    /// Replace several existing items as one atomic step.
+    ///
+    /// Every item is replaced only if every key still holds its `expected` value; otherwise
+    /// nothing is written. A missing key returns [`StoreError::MissingKey`] and a value
+    /// changed by another writer returns [`StoreError::Retry`]. A backend with leases keeps
+    /// the lease each key already has.
+    ///
+    /// The default replaces a single item with [`Bucket::compare_and_replace`] and rejects
+    /// more, for a backend without a multi-key transaction (NATS).
+    async fn compare_and_replace_all(&self, items: Vec<Replacement>) -> Result<(), StoreError> {
+        let mut items = items.into_iter();
+        let Some(item) = items.next() else {
+            return Ok(());
+        };
+        if items.next().is_some() {
+            return Err(StoreError::ProviderError(
+                "this store cannot replace several keys in one transaction".to_string(),
+            ));
+        }
+        self.compare_and_replace(&item.key, item.expected, item.value)
+            .await
+            .map(|_| ())
+    }
+
     /// Delete an item from the bucket
     /// The Key should be the name of the item, not including the bucket name.
     async fn delete(&self, key: &Key) -> Result<(), StoreError>;
@@ -563,6 +587,14 @@ pub trait Bucket: Send + Sync {
     ) -> Result<Pin<Box<dyn futures::Stream<Item = WatchEvent> + Send + '_>>, StoreError> {
         self.watch().await
     }
+}
+
+/// One item of [`Bucket::compare_and_replace_all`]: put `value` at `key` if it holds `expected`.
+#[derive(Debug, Clone)]
+pub struct Replacement {
+    pub key: Key,
+    pub expected: bytes::Bytes,
+    pub value: bytes::Bytes,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -622,6 +654,68 @@ pub enum StoreError {
 pub trait Versioned {
     fn revision(&self) -> u64;
     fn set_revision(&mut self, r: u64);
+}
+
+/// What [`Bucket::compare_and_replace_all`] guarantees, for the tests of each backend that
+/// implements it: a stale or missing item leaves every item as it was.
+#[cfg(test)]
+pub(crate) async fn check_compare_and_replace_all(bucket: &dyn Bucket) {
+    let unique = uuid::Uuid::new_v4();
+    let key = |name: &str| Key::new(format!("replace_all_{unique}_{name}"));
+    let (first, second, missing) = (key("first"), key("second"), key("missing"));
+    bucket.insert(&first, "first-old".into(), 0).await.unwrap();
+    bucket
+        .insert(&second, "second-old".into(), 0)
+        .await
+        .unwrap();
+    let replacement = |key: &Key, expected: &'static str, value: &'static str| Replacement {
+        key: key.clone(),
+        expected: expected.into(),
+        value: value.into(),
+    };
+    let stored = |key: &Key| {
+        let key = key.clone();
+        async move { bucket.get(&key).await.unwrap() }
+    };
+
+    // The second item is stale: the first, which matches, must not be written.
+    let stale = bucket
+        .compare_and_replace_all(vec![
+            replacement(&first, "first-old", "first-new"),
+            replacement(&second, "changed-by-another-writer", "second-new"),
+        ])
+        .await;
+    assert!(matches!(stale, Err(StoreError::Retry)), "{stale:?}");
+    assert_eq!(stored(&first).await.unwrap(), "first-old");
+    assert_eq!(stored(&second).await.unwrap(), "second-old");
+
+    // A missing key is not created, and the item before it is not written.
+    let absent = bucket
+        .compare_and_replace_all(vec![
+            replacement(&first, "first-old", "first-new"),
+            replacement(&missing, "missing-old", "missing-new"),
+        ])
+        .await;
+    assert!(
+        matches!(absent, Err(StoreError::MissingKey(_))),
+        "{absent:?}"
+    );
+    assert_eq!(stored(&first).await.unwrap(), "first-old");
+    assert_eq!(stored(&missing).await, None);
+
+    bucket
+        .compare_and_replace_all(vec![
+            replacement(&first, "first-old", "first-new"),
+            replacement(&second, "second-old", "second-new"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(stored(&first).await.unwrap(), "first-new");
+    assert_eq!(stored(&second).await.unwrap(), "second-new");
+    bucket.compare_and_replace_all(Vec::new()).await.unwrap();
+
+    bucket.delete(&first).await.unwrap();
+    bucket.delete(&second).await.unwrap();
 }
 
 #[cfg(test)]

@@ -497,6 +497,8 @@ navigation:
                         path: pages/developer-guide/knowledge-base/modular-components/router/routing-concepts.md
                       - page: Router Filtering
                         path: pages/developer-guide/knowledge-base/modular-components/router/worker-filtering.md
+                      - page: Unready Workers
+                        path: pages/developer-guide/knowledge-base/modular-components/router/unready-workers.md
                       - page: Deficit Round Robin
                         path: pages/developer-guide/knowledge-base/modular-components/router/deficit-round-robin.md
                   - section: Configure and Operate
