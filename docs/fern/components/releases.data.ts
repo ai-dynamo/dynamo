@@ -75,7 +75,7 @@ export const CURRENT_WHEEL = "1.7.0";
 
 export const MAIN_TOT: BackendPins = {
   sglang: "0.5.23",
-  trtllm: "1.4.0rc4",
+  trtllm: "1.4.0rc5",
   vllm: "0.34.0",
   nixlSglang: "1.5.2",
   nixlTrtllm: "1.5.2",
@@ -87,6 +87,7 @@ const GH = "https://github.com/ai-dynamo/dynamo/releases/tag/";
 export const RELEASES: Release[] = [
   {
     version: "v1.7.0",
+    notesHref: "/dynamo/dev/reference/releases/v1-7-0",
     date: "Nov 23, 2026",
     kind: "stable",
     github: `${GH}v1.7.0`,
@@ -1020,7 +1021,21 @@ export interface ModelEaBuild {
 
 const MODEL_COVERAGE: Coverage = { images: true, wheels: false, helm: false, crates: false };
 
+// The shared early access reference links to current dev recipes across versions.
 export const MODEL_EA_BUILDS: ModelEaBuild[] = [
+  {
+    model: "Kimi-K3",
+    tag: "1.7.0-kimi-k3-post.1",
+    releaseLine: "v1.7.0",
+    runtimes: ["sglang-runtime"],
+    shipped: "Dec 2, 2026",
+    gaPath: "dev-only",
+    gaLabel: "Dev-only",
+    statusLine: "Published multi-arch SGLang image (amd64 + arm64). The Kimi-K3 SGLang recipes on GB300 pin this image. GB200 stays on 1.5.0-kimi-k3-dev.1. No GitHub release is published yet.",
+    recipeLabel: "Kimi-K3 recipe",
+    recipeHref: "/dynamo/dev/recipes/kimi-k3",
+    coverage: MODEL_COVERAGE,
+  },
   {
     model: "Kimi-K3.1-Pro",
     tag: "1.7.0-kimi-k3.1-pro-dev.1",
@@ -1196,9 +1211,9 @@ export const MODEL_EA_BUILDS: ModelEaBuild[] = [
     releaseLine: "v1.5.1",
     runtimes: ["sglang-runtime"],
     shipped: "Oct 8, 2026",
-    gaPath: "dev-only",
-    gaLabel: "Dev-only",
-    statusLine: "Multi-arch SGLang image (amd64 + arm64). The Kimi-K3 SGLang recipes on GB300 pin it, while the GB200 SGLang recipes stay on 1.5.0-kimi-k3-dev.1.",
+    gaPath: "superseded",
+    gaLabel: "Superseded by 1.7.0-kimi-k3-post.1",
+    statusLine: "Historical multi-arch SGLang image (amd64 + arm64). The Kimi-K3 SGLang recipes on GB300 now pin 1.7.0-kimi-k3-post.1.",
     recipeLabel: "Kimi-K3 recipe",
     recipeHref: "/dynamo/dev/recipes/kimi-k3",
     github: `${GH}v1.5.1-kimi-k3-post.1`,
@@ -1240,7 +1255,7 @@ export const MODEL_EA_BUILDS: ModelEaBuild[] = [
     shipped: "Sep 9, 2026",
     gaPath: "dev-only",
     gaLabel: "Dev-only",
-    statusLine: "One tag on both runtimes: vLLM for H200, GB200, and GB300 and SGLang for GB200. SGLang on GB300 uses 1.5.1-kimi-k3-post.1.",
+    statusLine: "One tag on both runtimes: vLLM for H200, GB200, and GB300 and SGLang for GB200. SGLang on GB300 uses 1.7.0-kimi-k3-post.1.",
     recipeLabel: "Kimi-K3 recipe",
     recipeHref: "/dynamo/dev/recipes/kimi-k3",
     github: `${GH}v1.5.0-kimi-k3-dev.1`,
@@ -1558,7 +1573,7 @@ export const FEATURE_INTERACTIONS: BackendInteractions[] = [
       // SLA-Based Planner
       [{ status: "yes" }, { status: "yes" }, { status: "na" }],
       // Multimodal
-      [{ status: "yes", label: "Audio and video support", note: "Supports Qwen2-Audio experimentally and video input with frame sampling.", source: "/dynamo/dev/knowledge-base/modular-components/backends/v-llm/vllm-multimodal" }, { status: "yes", label: "Image-aware KV routing", note: "The Rust frontend supports models handled by `llm-multimodal`; the Python path delegates to vLLM's multimodal processor.", source: "/dynamo/dev/multimodal/multimodal-kv-routing" }, { status: "na" }, { status: "na" }],
+      [{ status: "yes", label: "Audio and video support", note: "Supports Qwen2-Audio experimentally and video input with frame sampling.", source: "/dynamo/dev/knowledge-base/modular-components/backends/v-llm/vllm-multimodal" }, { status: "yes", label: "Image-aware KV routing", note: "The Rust frontend supports a fixed list of model families; the Python path delegates to vLLM's multimodal processor.", source: "/dynamo/dev/multimodal/multimodal-kv-routing" }, { status: "na" }, { status: "na" }],
       // Request Migration
       [{ status: "yes" }, { status: "yes" }, { status: "yes" }, { status: "yes" }, { status: "na" }],
       // Request Cancellation
@@ -1744,6 +1759,7 @@ export interface ReleaseStats {
    published 930/603/896, missing in both directions, so it cannot be trusted
    to fill the rest. Leave them absent unless a method reproduces all three. */
 export const RELEASE_STATS: Record<string, ReleaseStats> = {
+  "v1.7.0": { prs: 763, contributors: 150, firstTimers: 38, breaking: 40, knownIssues: 25 },
   "v1.6.2": { breaking: 0, knownIssues: 0 },
   "v1.6.1": { breaking: 1, knownIssues: 0 },
   "v1.6.0": { prs: 654, contributors: 148, firstTimers: 45, breaking: 41, knownIssues: 15 },

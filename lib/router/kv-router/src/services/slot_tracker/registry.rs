@@ -299,7 +299,6 @@ impl SlotTrackerRegistry {
                 expected_output_tokens: None,
                 prefill_load_hint,
                 worker,
-                lora_name: None,
             },
             Instant::now(),
         )?;
@@ -524,7 +523,6 @@ mod tests {
                     prefill_load_hint: None,
                 },
                 router_id,
-                lora_name: None,
                 origin: Default::default(),
             },
         }

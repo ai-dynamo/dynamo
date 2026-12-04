@@ -12,7 +12,7 @@ REPO_ROOT="$(readlink -f "$SCRIPT_DIR/../../../..")"
 source "$SCRIPT_DIR/../../../common/gpu_utils.sh"
 source "$SCRIPT_DIR/../../../common/launch_utils.sh"
 
-MODEL_NAME="${MODEL_NAME:-$REPO_ROOT/lib/llm/tests/data/sample-models/TinyLlama_v1.1}"
+MODEL_NAME="${MODEL_NAME:-$REPO_ROOT/lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1}"
 NAMESPACE="${NAMESPACE:-dynamo}"
 ENCODE_COMPONENT="${ENCODE_COMPONENT:-sample-multimodal-encode}"
 PREFILL_COMPONENT="${PREFILL_COMPONENT:-sample-multimodal-prefill}"
