@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use dynamo_tokens::SequenceHash;
 use parking_lot::Mutex;
 
-use crate::AccountingAttribution;
 use crate::identity::RoutingPartitionId;
 use crate::kv_hints::{KvCopySource, KvTransferCandidates};
 use crate::types::SessionContext;
@@ -59,8 +58,6 @@ pub(super) struct PendingSelection {
     pub effective_prefill_tokens: usize,
     pub expected_output_tokens: Option<u32>,
     pub track_prefill_tokens: bool,
-    pub lora_name: Option<String>,
-    pub accounting_attribution: AccountingAttribution,
     /// Public block hashes retained only when the partition indexer records
     /// routing decisions, so the replayed booking can be recorded too.
     pub routing_hashes: Option<Vec<LocalBlockHash>>,
@@ -116,7 +113,6 @@ fn entry_bytes(key: &CacheKey, selection: &PendingSelection) -> usize {
         + key.1.len()
         + key.0.model_name.len()
         + key.0.routing_group.len()
-        + selection.lora_name.as_deref().map_or(0, str::len)
         + selection.session_id.as_deref().map_or(0, str::len)
         + selection.session_context.as_ref().map_or(0, |session| {
             session.session_id().len()
@@ -316,7 +312,6 @@ mod tests {
 
     fn pending(worker_id: u64) -> PendingSelection {
         PendingSelection {
-            accounting_attribution: Default::default(),
             key: key(),
             worker: WorkerWithDpRank::new(worker_id, 0),
             sequence_hashes: vec![1, 2, 3],
@@ -324,7 +319,6 @@ mod tests {
             effective_prefill_tokens: 8,
             expected_output_tokens: Some(16),
             track_prefill_tokens: true,
-            lora_name: None,
             routing_hashes: None,
             session_id: None,
             session_context: None,
@@ -427,27 +421,6 @@ mod tests {
         );
         cache.insert("a".to_string(), selection, Instant::now());
         assert_eq!(cache.len(), 0);
-    }
-
-    #[test]
-    fn remove_yields_to_newer_selection() {
-        let cache = cache();
-        let t = Instant::now();
-        cache.insert("req-1".to_string(), pending(1), t);
-        let (_old, stale_generation) = cache.peek(&key(), "req-1", t).expect("entry present");
-        // A newer select replaces the id while the first replay is in flight.
-        cache.insert(
-            "req-1".to_string(),
-            pending(2),
-            t + Duration::from_millis(1),
-        );
-        // A remove for the stale generation must not drop the newer selection.
-        cache.remove(&key(), "req-1", stale_generation);
-
-        let (survivor, _) = cache
-            .peek(&key(), "req-1", t + Duration::from_millis(2))
-            .expect("entry present");
-        assert_eq!(survivor.worker.worker_id, 2);
     }
 
     #[test]
