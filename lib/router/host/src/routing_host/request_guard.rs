@@ -6,11 +6,11 @@ use std::{collections::HashMap, sync::Arc};
 use prometheus::IntCounter;
 
 use crate::{
-    KvRouter,
+    AdmittedBooking, KvRouter,
+    lora_demand::LoraDemandLease,
     metrics::RouterRequestMetrics,
     prefill_router::BYPASS_REMOTE_PREFILL_ANNOTATION,
     request_lease::{RequestAttemptLease, RequestAttemptRelease},
-    routing_policy::AttemptLease,
 };
 use dynamo_admission::host::AbortCause;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
@@ -36,7 +36,7 @@ use dynamo_runtime::{
     pipeline::OccupancyReservation,
     protocols::annotated::Annotated,
 };
-use dynamo_scheduler::host::{BookingHandle, RequestLifecycle};
+use dynamo_scheduler::host::RequestLifecycle;
 use dynamo_session_affinity::host::AffinityLease;
 use dynamo_slot_tracker::host::DecodeProgressUpdate;
 
@@ -438,10 +438,10 @@ impl KvRequestCleanup {
         chooser: Arc<KvRouter>,
         context_id: String,
         worker: WorkerWithDpRank,
-        booking: Option<BookingHandle>,
+        booking: Option<AdmittedBooking>,
     ) -> Self {
-        let booking = booking.map(BookingHandle::commit);
-        let approximate_lru = booking.as_ref().and_then(|booking| {
+        let booking = booking.map(AdmittedBooking::commit);
+        let approximate_lru = booking.as_ref().and_then(|(booking, _)| {
             let registration = chooser.approximate_lru_rank_registration(worker)?;
             chooser.indexer().begin_approximate_lru_request(
                 worker,
@@ -449,10 +449,12 @@ impl KvRequestCleanup {
                 booking.attempt_id,
             )
         });
-        let lifecycle = booking.map(|booking| {
-            chooser
-                .request_lease_manager()
-                .register_local(booking, approximate_lru.clone())
+        let lifecycle = booking.map(|(booking, demand)| {
+            chooser.request_lease_manager().register_local_with_demand(
+                booking,
+                approximate_lru.clone(),
+                demand,
+            )
         });
         Self {
             chooser,
@@ -650,7 +652,7 @@ pub(super) struct RequestGuard {
     migration_state: Option<MigrationState>,
     kv_hit: Option<KvHitTracking>,
     affinity_lease: Option<AffinityLease>,
-    _attempt_lease: Option<AttemptLease>,
+    _attempt_lease: Option<LoraDemandLease>,
 }
 
 impl RequestGuard {
@@ -717,7 +719,7 @@ impl RequestGuard {
             migration_state: request
                 .migration_state
                 .clone()
-                .filter(|_| crate::routing_policy::execution_requirements(request).allows_replay),
+                .filter(|_| crate::lora_routing::allows_replay(request)),
             kv_hit,
             affinity_lease: None,
             _attempt_lease: None,
@@ -728,7 +730,7 @@ impl RequestGuard {
         request_metrics: Arc<RouterRequestMetrics>,
         worker_id: u64,
         occupancy_reservation: Option<OccupancyReservation>,
-        attempt_lease: Option<AttemptLease>,
+        attempt_lease: Option<LoraDemandLease>,
         request: &PreprocessedRequest,
     ) -> Self {
         request_metrics.requests_started_total.inc();
@@ -751,7 +753,7 @@ impl RequestGuard {
             migration_state: request
                 .migration_state
                 .clone()
-                .filter(|_| crate::routing_policy::execution_requirements(request).allows_replay),
+                .filter(|_| crate::lora_routing::allows_replay(request)),
             kv_hit: None,
             affinity_lease: None,
             _attempt_lease: attempt_lease,
