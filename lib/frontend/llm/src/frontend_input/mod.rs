@@ -38,6 +38,7 @@ use axum::Router;
 use dynamo_discovery::{ModelManager, ModelUpdate, ModelWatcher, engines::StreamingEngineAdapter};
 use dynamo_frontend_protocols::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+    OpenAIChatCompletionsStreamingEngine,
 };
 use dynamo_http_server::lifecycle::echo_request_id_header;
 use dynamo_http_server::server::{HttpServer, listen_socket_addr};
@@ -219,8 +220,8 @@ impl InputHost {
         self.models_are_discovered
     }
 
-    /// Wait until a chat model has a servable engine, and return its name. Host
-    /// drain or shutdown cancels the wait.
+    /// Wait until a chat model has a servable engine, and return its name and
+    /// that engine. Host drain or shutdown cancels the wait.
     ///
     /// There is no limit on how long the first matching model takes to appear: a
     /// worker can take many minutes to load. `servable_timeout` bounds only the
@@ -228,7 +229,7 @@ impl InputHost {
     pub(crate) async fn wait_for_chat_model(
         &self,
         servable_timeout: Duration,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<(String, OpenAIChatCompletionsStreamingEngine)> {
         let mut model_changes = self.frontend.model_changes();
         let drain = self.lifecycle().drain_token();
         // In a disaggregated deployment a model is listed before its prefill router
@@ -240,11 +241,13 @@ impl InputHost {
         loop {
             let catalog = self.catalog();
             let listed = catalog.list_chat_completions_models();
-            if let Some(name) = listed
-                .iter()
-                .find(|name| catalog.get_chat_completions_engine(name).is_ok())
-            {
-                return Ok(name.clone());
+            // Return the engine from this lookup: the model can leave the catalog
+            // before the caller looks it up again.
+            if let Some(found) = listed.iter().find_map(|name| {
+                let engine = catalog.get_chat_completions_engine(name).ok()?;
+                Some((name.clone(), engine))
+            }) {
+                return Ok(found);
             }
             let now = tokio::time::Instant::now();
             if !listed.is_empty() {

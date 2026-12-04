@@ -102,9 +102,8 @@ async fn chat_engine(
     }
 
     tracing::info!("Waiting for remote model..");
-    let service_name = host.wait_for_chat_model(ENGINE_READY_TIMEOUT).await?;
+    let (service_name, engine) = host.wait_for_chat_model(ENGINE_READY_TIMEOUT).await?;
     tracing::info!("Connected to {service_name}");
-    let engine = host.catalog().get_chat_completions_engine(&service_name)?;
     Ok((service_name, engine))
 }
 
