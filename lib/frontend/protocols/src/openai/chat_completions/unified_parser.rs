@@ -59,7 +59,8 @@ use crate::openai::GuidedToolConstraint;
 use dynamo_model_card::parser_family::{
     BEAM_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY, KIMI_K3_UNIFIED_FAMILY,
     MISTRAL_UNIFIED_FAMILY, MUSE_SPARK_UNIFIED_FAMILY, MUSE_UNIFIED_FAMILY,
-    NEMOTRON_V3_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY, configured_family,
+    NEMOTRON_V3_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY, SOLAR_OPEN2_UNIFIED_FAMILY,
+    configured_family,
 };
 #[cfg(test)]
 use dynamo_model_card::parser_family::{
@@ -1085,9 +1086,9 @@ fn detect_prefill_with(
                 (None, None) => UnifiedParserStartingState::Response,
             })
         }
-        "gemma4" => {
+        "gemma4" | SOLAR_OPEN2_UNIFIED_FAMILY => {
             let (opener, closer) = reasoning_marker_pair(family)
-                .expect("Gemma 4 has a configured reasoning marker pair");
+                .expect("Gemma 4 and Solar Open2 have a configured reasoning marker pair");
             Ok(infer_marker_prefill(content, opener, closer))
         }
         "kimi_k3" => Ok(
@@ -1149,6 +1150,7 @@ fn reasoning_marker_pair(family: &str) -> Option<(&'static str, &'static str)> {
         "qwen3" | "deepseek_v4" | "deepseek_v41" | "glm47" | "kimi_k2" | "nemotron_v3"
         | "hermes" => Some(("<think>", "</think>")),
         "gemma4" => Some(("<|channel>", "<channel|>")),
+        SOLAR_OPEN2_UNIFIED_FAMILY => Some(("<|think:start|>", "<|think:end|>")),
         _ => None,
     }
 }
@@ -1640,6 +1642,7 @@ fn native_family_marker(family: &str) -> Option<&'static str> {
         "kimi_k3" => Some("<|open|>call"),
         "muse_glimmer" | "muse_spark" => Some("<atem:invoke"),
         "beam" => Some("<|start|>assistant to="),
+        SOLAR_OPEN2_UNIFIED_FAMILY => Some("<|tool_call:start|>"),
         _ => None,
     }
 }
@@ -6520,6 +6523,14 @@ pub(crate) mod tests {
             "an apostrophe in prose must not hide a later control marker"
         );
         assert!(detect_prefill("unknown", "answer").is_err());
+        assert_eq!(
+            detect_prefill(SOLAR_OPEN2_UNIFIED_FAMILY, "reason<|think:end|>answer").unwrap(),
+            UnifiedParserStartingState::Reasoning
+        );
+        assert_eq!(
+            detect_prefill(SOLAR_OPEN2_UNIFIED_FAMILY, "answer").unwrap(),
+            UnifiedParserStartingState::None
+        );
     }
 
     #[test]
@@ -13772,7 +13783,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn all_family_native_calls() -> [(&'static str, &'static str); 10] {
+    fn all_family_native_calls() -> [(&'static str, &'static str); 11] {
         [
             (
                 "minimax_m3",
@@ -13813,6 +13824,10 @@ pub(crate) mod tests {
             (
                 "qwen3",
                 "<tool_call><function=get_weather><parameter=city>Tokyo</parameter></function></tool_call>",
+            ),
+            (
+                "solar_open2",
+                "<|tool_call:start|>get_weather\n<|tool_arg:start|>city<|tool_arg:value|>Tokyo<|tool_arg:end|>\n<|tool_call:end|>",
             ),
         ]
     }
@@ -14032,6 +14047,7 @@ pub(crate) mod tests {
                     "<|eom|>",
                     "<|start|>assistant to=user<|message|>answer<|eot|>",
                 ),
+                "solar_open2" => ("<|think:start|>", "<|think:end|>", "answer"),
                 _ => ("<think>", "</think>", "answer"),
             };
             for prefilling in [false, true] {
@@ -14355,10 +14371,14 @@ pub(crate) mod tests {
     fn all_registered_families_route_to_one_unified_owner() {
         for (family, _) in all_family_native_calls() {
             assert_eq!(configured_family(Some(family), Some(family)), Some(family));
-            assert!(
+            // Solar Open2's think and tool markers are ordinary tokens, so its
+            // parser keeps the default special-token skipping.
+            assert_eq!(
                 create_unified_parser_for_family(family, &[])
                     .unwrap()
-                    .preserve_special_tokens()
+                    .preserve_special_tokens(),
+                family != SOLAR_OPEN2_UNIFIED_FAMILY,
+                "{family}"
             );
         }
         assert_eq!(
