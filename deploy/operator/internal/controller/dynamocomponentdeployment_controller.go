@@ -297,10 +297,11 @@ type ComponentReconcileResult struct {
 }
 
 // recordReconcileError reports reconcileErr on the Available condition and clears
-// the component's GPU and runtime projections. replicaStatus, when non-nil, is
-// the status of a workload that synced for dcd's generation before the failure;
-// its replica counts and dcd's generation are written in the same status update
-// as Available=False, so observedGeneration never advances while a stale
+// the component's GPU and runtime projections. Ownership conflicts are reported
+// without advancing observedGeneration. Otherwise, when replicaStatus is non-nil,
+// it holds the status of a workload that synced for dcd's generation before the
+// failure; its replica counts and dcd's generation are written in the same status
+// update as Available=False, so observedGeneration never advances while a stale
 // Available=True is stored.
 func (r *DynamoComponentDeploymentReconciler) recordReconcileError(
 	ctx context.Context,
