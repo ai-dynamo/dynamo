@@ -7,6 +7,7 @@ use dynamo_runtime::engine::{AsyncEngine, ResponseStream, async_trait};
 use dynamo_runtime::error::{DynamoError, ErrorType};
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 use dynamo_runtime::protocols::annotated::Annotated;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -102,12 +103,7 @@ async fn typed_non_retryable_errors_and_attempt_exhaustion() {
         tokio::pin!(outgoing);
         assert!(
             session
-                .run(
-                    &mut incoming,
-                    &mut outgoing,
-                    &Mutex::new(None),
-                    configuration()
-                )
+                .run(&mut incoming, &mut outgoing, configuration())
                 .await
                 .is_err()
         );
@@ -128,12 +124,7 @@ async fn replacement_attempts_share_one_absolute_deadline() {
     tokio::pin!(outgoing);
     let started = Instant::now();
     let error = session
-        .run(
-            &mut incoming,
-            &mut outgoing,
-            &Mutex::new(None),
-            configuration(),
-        )
+        .run(&mut incoming, &mut outgoing, configuration())
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "realtime recovery timed out");
@@ -156,8 +147,7 @@ async fn client_close_and_shutdown_cancel_a_connecting_replacement() {
         let outgoing =
             futures::sink::unfold((), |(), _: Message| async { Ok::<_, axum::Error>(()) });
         tokio::pin!(outgoing);
-        let reason = Mutex::new(None);
-        let task = session.run(&mut incoming, &mut outgoing, &reason, configuration());
+        let task = session.run(&mut incoming, &mut outgoing, configuration());
         tokio::pin!(task);
         tokio::select! {
             _ = &mut task => panic!("session ended before reaching replacement"),
@@ -188,8 +178,7 @@ async fn blocked_socket_write_cannot_keep_a_disconnected_worker_running() {
         std::future::pending::<Result<(), axum::Error>>().await
     });
     tokio::pin!(outgoing);
-    let reason = Mutex::new(None);
-    let task = session.run(&mut incoming, &mut outgoing, &reason, configuration());
+    let task = session.run(&mut incoming, &mut outgoing, configuration());
     tokio::pin!(task);
     tokio::select! {
         _ = &mut task => panic!("session ended before writing"),
@@ -225,12 +214,7 @@ async fn client_write_error_does_not_retry_workers() {
     });
     tokio::pin!(outgoing);
     session
-        .run(
-            &mut incoming,
-            &mut outgoing,
-            &Mutex::new(None),
-            configuration(),
-        )
+        .run(&mut incoming, &mut outgoing, configuration())
         .await
         .unwrap();
     assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
@@ -370,9 +354,8 @@ async fn application_error_during_replay_preserves_input_and_the_client_session(
             Ok::<_, axum::Error>(())
         });
         tokio::pin!(outgoing);
-        let reason = Mutex::new(None);
         let started = Instant::now();
-        let run = session.run(&mut incoming, &mut outgoing, &reason, configuration());
+        let run = session.run(&mut incoming, &mut outgoing, configuration());
         let send_live = async {
             engine.replacing.notified().await;
             tx.send(Message::Text(

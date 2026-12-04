@@ -303,19 +303,16 @@ async fn serve_engines(
             format!("register the direct dispatch: {register_error}"),
         )
     })?;
-    let shutdown = drt.primary_token();
     for spec in specs {
-        let host = DirectEngineHost {
-            drt: drt.clone(),
+        let host = DirectLlmHost {
             instance_id: instance_id_for_url(&spec.url),
-            spec,
+            spec: spec.clone(),
             factory: factory.clone(),
             dispatch: dispatch.clone(),
-            shutdown_drain,
         };
-        dispatch
-            .supervisors
-            .spawn(host.supervise(shutdown.clone()).in_current_span());
+        dispatch.supervisors.spawn(
+            supervise_direct_engine(drt.clone(), spec, host, shutdown_drain).in_current_span(),
+        );
     }
     dispatch.supervisors.close();
     Ok(dispatch)
@@ -330,50 +327,61 @@ fn normalized_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
-/// One listed engine and everything needed to (re)register it.
-struct DirectEngineHost {
-    drt: DistributedRuntime,
+/// The backend-specific part of supervising one direct engine.
+#[async_trait]
+pub trait DirectEngineLifecycle: Send + Sync {
+    /// State of a single successful start, kept until the engine is withdrawn.
+    type Serving: Send + Sync;
+
+    /// Probe readiness and make the engine dispatchable. Return the endpoint
+    /// and model records in that order. Bound this operation and release any
+    /// partial state on error; the supervisor lets it finish even on shutdown.
+    async fn start(&self) -> Result<(Self::Serving, [DiscoveryInstance; 2]), ProbeError>;
+
+    /// Resolve when this particular engine stops serving.
+    async fn engine_lost(&self, serving: &Self::Serving) -> DynamoError;
+
+    /// Remove the engine from dispatch and release its resources.
+    async fn cleanup(&self, serving: Self::Serving);
+}
+
+struct DirectLlmHost {
     spec: DirectEngineSpec,
     instance_id: u64,
     factory: DirectEngineFactory,
     dispatch: Arc<DirectDispatch>,
-    /// How long the engine keeps serving once runtime shutdown starts.
-    shutdown_drain: Duration,
 }
 
-/// An engine that serves and the discovery records that publish it.
-struct HostedEngine {
+struct ServingLlm {
     engine: Arc<dyn LLMEngine>,
-    registered: Vec<DiscoveryInstance>,
     /// Cancelled as `engine.cleanup()` starts, so the adapter reports requests
     /// the engine ends during cleanup as `EngineShutdown`, which the frontend
     /// migrates; see `EngineAdapter::with_engine_cleanup`.
     engine_cleanup: CancellationToken,
 }
 
-impl DirectEngineHost {
-    /// Start the engine, make it dispatchable, then publish it. Nothing cancels
-    /// `engine.start()`: the `LLMEngine` contract makes `cleanup` safe only once
-    /// `start` has returned, and `Worker` never cancels it either.
-    async fn start(
-        &self,
-        engine: Arc<dyn LLMEngine>,
-        config: &WorkerConfig,
-    ) -> Result<HostedEngine, ProbeError> {
+#[async_trait]
+impl DirectEngineLifecycle for DirectLlmHost {
+    type Serving = ServingLlm;
+
+    async fn start(&self) -> Result<(ServingLlm, [DiscoveryInstance; 2]), ProbeError> {
+        let (engine, config) = (self.factory)(&self.spec)
+            .await
+            .map_err(ProbeError::NotServing)?;
         // As the sidecar `Worker` checks: the engines are `LLMEngine`s, and only
         // the token pipeline's requests have a direct dispatch to reach them.
         validate_llm_model_input(config.model_input).map_err(ProbeError::NotRegistered)?;
         let records = match engine.start(self.instance_id).await {
             Ok(engine_config) => self
-                .discovery_records(&engine, config, &engine_config)
+                .discovery_records(&engine, &config, &engine_config)
                 .await
                 .map_err(ProbeError::NotRegistered),
             Err(start_error) => Err(ProbeError::NotServing(start_error)),
         };
-        let (endpoint, model) = match records {
+        let records = match records {
             Ok(records) => records,
             Err(probe_error) => {
-                self.cleanup(&engine).await;
+                self.cleanup_engine(&engine).await;
                 return Err(probe_error);
             }
         };
@@ -387,138 +395,30 @@ impl DirectEngineHost {
             .adapters
             .write()
             .insert(self.instance_id, adapter);
-        let mut hosted = HostedEngine {
-            engine,
-            registered: Vec::with_capacity(2),
-            engine_cleanup,
-        };
-        // The endpoint first, so routers built when the model card appears
-        // already see the instance.
-        for record in [endpoint, model] {
-            match self.drt.discovery().register_instance(record).await {
-                Ok(registered) => hosted.registered.push(registered),
-                Err(register_error) => {
-                    self.stop(hosted).await;
-                    return Err(ProbeError::NotRegistered(error(
-                        ErrorType::Backend(BackendError::Unknown),
-                        format!("register engine {}: {register_error}", self.spec.url),
-                    )));
-                }
-            }
-        }
-        tracing::info!(
-            url = %self.spec.url,
-            instance_id = self.instance_id,
-            mode = ?config.disaggregation_mode,
-            "serving engine directly"
-        );
-        Ok(hosted)
+        Ok((
+            ServingLlm {
+                engine,
+                engine_cleanup,
+            },
+            records,
+        ))
     }
 
-    /// Withdraw the engine from discovery and dispatch, then release it.
-    async fn stop(&self, hosted: HostedEngine) {
-        for record in hosted.registered.into_iter().rev() {
-            if let Err(unregister_error) = self.drt.discovery().unregister(record).await {
-                tracing::warn!(url = %self.spec.url, %unregister_error, "engine unregistration failed");
-            }
-        }
+    async fn engine_lost(&self, serving: &ServingLlm) -> DynamoError {
+        serving.engine.engine_lost().await
+    }
+
+    async fn cleanup(&self, hosted: ServingLlm) {
         self.dispatch.adapters.write().remove(&self.instance_id);
         hosted.engine_cleanup.cancel();
-        self.cleanup(&hosted.engine).await;
+        self.cleanup_engine(&hosted.engine).await;
     }
+}
 
-    async fn cleanup(&self, engine: &Arc<dyn LLMEngine>) {
+impl DirectLlmHost {
+    async fn cleanup_engine(&self, engine: &Arc<dyn LLMEngine>) {
         if let Err(cleanup_error) = engine.cleanup().await {
             tracing::warn!(url = %self.spec.url, %cleanup_error, "engine cleanup failed");
-        }
-    }
-
-    /// Probe the engine until it serves, keep it published while it serves, and
-    /// when it stops, withdraw it and probe again. Probes back off from
-    /// `REPROBE_INITIAL_DELAY` to `REPROBE_MAX_DELAY`, and so do the returns of
-    /// an engine that is lost again soon after it registers. A probe's start runs
-    /// to completion even on shutdown. Stops probing, with an error, when this
-    /// frontend rejects the configuration of an engine it has built.
-    async fn supervise(self, shutdown: CancellationToken) {
-        let mut delay = REPROBE_INITIAL_DELAY;
-        loop {
-            let hosted = loop {
-                let probe = match (self.factory)(&self.spec).await {
-                    Ok((engine, config)) => self.start(engine, &config).await,
-                    Err(build_error) => Err(ProbeError::NotServing(build_error)),
-                };
-                match probe {
-                    Ok(hosted) => break hosted,
-                    Err(ProbeError::NotServing(probe_error)) => {
-                        tracing::warn!(
-                            url = %self.spec.url,
-                            %probe_error,
-                            retry_in = ?delay,
-                            "engine is not serving yet"
-                        );
-                    }
-                    Err(ProbeError::NotRegistered(rejected))
-                        if is_configuration_error(&rejected) =>
-                    {
-                        tracing::error!(
-                            url = %self.spec.url,
-                            %rejected,
-                            "engine configuration is rejected; no longer probing it"
-                        );
-                        return;
-                    }
-                    Err(ProbeError::NotRegistered(register_error)) => {
-                        tracing::warn!(
-                            url = %self.spec.url,
-                            %register_error,
-                            retry_in = ?delay,
-                            "engine serves but could not be registered"
-                        );
-                    }
-                }
-                tokio::select! {
-                    _ = shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                delay = (delay * 2).min(REPROBE_MAX_DELAY);
-            };
-
-            let serving_since = tokio::time::Instant::now();
-            let serving = hosted.engine.clone();
-            // One `engine_lost` future per hosted engine, as the trait describes.
-            let mut engine_lost = serving.engine_lost();
-            let lost = tokio::select! {
-                _ = shutdown.cancelled() => None,
-                lost = &mut engine_lost => Some(lost),
-            };
-            let Some(lost) = lost else {
-                // The same token starts the HTTP service's drain. The requests
-                // it has admitted, in flight here or still to be routed, need
-                // the engine until that drain ends; cleanup would fail them
-                // with no engine left to migrate to.
-                tokio::select! {
-                    _ = tokio::time::sleep(self.shutdown_drain) => {}
-                    _ = &mut engine_lost => {}
-                }
-                self.stop(hosted).await;
-                return;
-            };
-            tracing::warn!(
-                url = %self.spec.url,
-                reason = %lost,
-                "engine stopped serving; removed it from routing"
-            );
-            self.stop(hosted).await;
-            // An engine that registers and is lost straight away would otherwise
-            // take traffic and be withdrawn once a second, indefinitely.
-            if serving_since.elapsed() >= REPROBE_MAX_DELAY {
-                delay = REPROBE_INITIAL_DELAY;
-            }
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(delay) => {}
-            }
-            delay = (delay * 2).min(REPROBE_MAX_DELAY);
         }
     }
 
@@ -529,7 +429,7 @@ impl DirectEngineHost {
         engine: &Arc<dyn LLMEngine>,
         config: &WorkerConfig,
         engine_config: &EngineConfig,
-    ) -> Result<(DiscoveryInstance, DiscoveryInstance), DynamoError> {
+    ) -> Result<[DiscoveryInstance; 2], DynamoError> {
         let mut config = config.clone();
         if config.model_name.is_empty() {
             config.model_name = engine_config.model.clone();
@@ -559,35 +459,148 @@ impl DirectEngineHost {
             .disaggregation_mode
             .registration_component(&config.component)
             .to_string();
-        let endpoint = DiscoveryInstance::Endpoint(Instance {
-            namespace: config.namespace.clone(),
-            component: component.clone(),
-            endpoint: config.endpoint.clone(),
-            instance_id: self.instance_id,
-            transport: TransportType::Direct(self.spec.url.clone()),
-            device_type: None,
-            request_plane_codec: None,
-        });
-        let model = model_card_instance(
+        self.spec.discovery_records(
+            self.instance_id,
             config.namespace,
             component,
             config.endpoint,
             &card,
-            self.instance_id,
         )
-        .map_err(|card_error| {
-            error(
-                ErrorType::Backend(BackendError::Unknown),
-                format!("model card: {card_error}"),
-            )
-        })?;
-        Ok((endpoint, model))
+    }
+}
+
+impl DirectEngineSpec {
+    /// Build the direct endpoint and model records consumed by the discovery watcher.
+    pub fn discovery_records(
+        &self,
+        instance_id: u64,
+        namespace: String,
+        component: String,
+        endpoint_name: String,
+        card: &dynamo_model_card::model_card::ModelDeploymentCard,
+    ) -> Result<[DiscoveryInstance; 2], DynamoError> {
+        let endpoint = DiscoveryInstance::Endpoint(Instance {
+            namespace: namespace.clone(),
+            component: component.clone(),
+            endpoint: endpoint_name.clone(),
+            instance_id,
+            transport: TransportType::Direct(self.url.clone()),
+            device_type: None,
+            request_plane_codec: None,
+        });
+        let model = model_card_instance(namespace, component, endpoint_name, card, instance_id)
+            .map_err(|card_error| {
+                error(
+                    ErrorType::Backend(BackendError::Unknown),
+                    format!("model card: {card_error}"),
+                )
+            })?;
+        Ok([endpoint, model])
+    }
+}
+
+/// Publish an engine in the frontend's process-local discovery while it serves,
+/// withdraw it on loss, and retry with backoff. On shutdown keep serving
+/// requests admitted during the HTTP drain.
+pub async fn supervise_direct_engine(
+    drt: DistributedRuntime,
+    spec: DirectEngineSpec,
+    lifecycle: impl DirectEngineLifecycle,
+    shutdown_drain: Duration,
+) {
+    let shutdown = drt.primary_token();
+    // An OpenPI policy URL can include a signed query string.
+    let url = spec
+        .url
+        .split_once('?')
+        .map_or(spec.url.as_str(), |(path, _)| path);
+    let mut delay = REPROBE_INITIAL_DELAY;
+    loop {
+        match start_and_register(&drt, &lifecycle).await {
+            Ok((serving, registered)) => {
+                tracing::info!(
+                    url,
+                    instance_id = registered[0].instance_id(),
+                    "serving engine directly"
+                );
+                let serving_since = tokio::time::Instant::now();
+                let lost = {
+                    let mut engine_lost = lifecycle.engine_lost(&serving);
+                    tokio::select! {
+                        lost = &mut engine_lost => Some(lost),
+                        _ = shutdown.cancelled() => {
+                            // Keep the admitted requests' engine until the HTTP drain ends.
+                            tokio::select! {
+                                _ = tokio::time::sleep(shutdown_drain) => {}
+                                _ = &mut engine_lost => {}
+                            }
+                            None
+                        }
+                    }
+                };
+                unregister_direct_records(&drt, registered).await;
+                lifecycle.cleanup(serving).await;
+                let Some(reason) = lost else { return };
+                tracing::warn!(url, %reason, "engine stopped serving; removed it from routing");
+                // A flapping engine must not reset its backoff on every successful start.
+                if serving_since.elapsed() >= REPROBE_MAX_DELAY {
+                    delay = REPROBE_INITIAL_DELAY;
+                }
+            }
+            Err(ProbeError::NotServing(probe_error)) => {
+                tracing::warn!(url, %probe_error, retry_in = ?delay, "engine is not serving yet");
+            }
+            Err(ProbeError::NotRegistered(rejected)) if is_configuration_error(&rejected) => {
+                tracing::error!(url, %rejected, "engine configuration is rejected; no longer probing it");
+                return;
+            }
+            Err(ProbeError::NotRegistered(register_error)) => {
+                tracing::warn!(url, %register_error, retry_in = ?delay, "engine serves but could not be registered");
+            }
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(REPROBE_MAX_DELAY);
+    }
+}
+
+/// Publish the endpoint before its model card. Roll back partial publication.
+async fn start_and_register<L: DirectEngineLifecycle>(
+    drt: &DistributedRuntime,
+    lifecycle: &L,
+) -> Result<(L::Serving, Vec<DiscoveryInstance>), ProbeError> {
+    let (serving, records) = lifecycle.start().await?;
+    let mut registered = Vec::with_capacity(records.len());
+    for record in records {
+        match drt.discovery().register_instance(record).await {
+            Ok(instance) => registered.push(instance),
+            Err(cause) => {
+                unregister_direct_records(drt, registered).await;
+                lifecycle.cleanup(serving).await;
+                return Err(ProbeError::NotRegistered(error(
+                    ErrorType::Backend(BackendError::Unknown),
+                    format!("register direct engine: {cause}"),
+                )));
+            }
+        }
+    }
+    Ok((serving, registered))
+}
+
+async fn unregister_direct_records(drt: &DistributedRuntime, registered: Vec<DiscoveryInstance>) {
+    for record in registered.into_iter().rev() {
+        if let Err(error) = drt.discovery().unregister(record).await {
+            tracing::warn!(%error, "could not withdraw direct engine record");
+        }
     }
 }
 
 /// Why a probe did not leave its engine serving. An engine that was started
 /// is released either way.
-enum ProbeError {
+#[derive(Debug)]
+pub enum ProbeError {
     /// The engine could not be built, or `engine.start()` failed: it does not
     /// serve yet.
     NotServing(DynamoError),
