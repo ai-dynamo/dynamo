@@ -105,6 +105,7 @@ dynamo-global-discovery-client = { path = "lib/global/discovery-client", version
 dynamo-llm = { path = "lib/frontend/llm", version = "1.8.0", default-features = false }
 dynamo-lora = { path = "lib/lora", version = "1.8.0" }
 dynamo-sglang = { path = "lib/backends/sglang", version = "1.8.0" }
+dynamo-sglang-mocker = { path = "lib/mocker/servers/sglang", version = "1.8.0" }
 dynamo-vllm = { path = "lib/backends/vllm", version = "1.8.0" }
 dynamo-trtllm = { path = "lib/backends/trtllm", version = "1.8.0" }
 dynamo-lpx = { path = "lib/backends/lpx", version = "1.8.0" }
