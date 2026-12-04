@@ -949,35 +949,83 @@ async def test_engine_data_uses_effective_engine_prompt(
 
 
 @pytest.mark.asyncio
-async def test_tito_images_take_the_multimodal_path():
+@pytest.mark.parametrize("uuid_only", [False, True])
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_tito_images_take_the_multimodal_path(rejected, uuid_only):
     from vllm.multimodal.inputs import PlaceholderRange
 
     handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
-    tito = {"sampling_params": {"max_tokens": 2}, "return_token_ids": True}
+    # The rejected case renders only because max_tokens is omitted.
+    tito = {"sampling_params": {}, "return_token_ids": not rejected}
     request = {
         "token_ids": [1, 99, 2],
         "multi_modal_data": {"image_url": [{"Url": "data:image/png;base64,AAAA"}]},
         "extra_args": {"vllm_tito": tito},
     }
-    prompt = {"multi_modal_data": {"image": ["loaded-image"]}}
+    # A UUID-only slot has no data; vLLM resolves it from its sender cache.
+    images = [None, "loaded-image"] if uuid_only else ["loaded-image"]
+    prompt = {"multi_modal_data": {"image": images}}
     prepare_input = handler._multimodal_request_processor.prepare_input = AsyncMock(
         return_value=PreparedMultimodalInput(request, None, None, prompt)
     )
     placeholders = {"image": [PlaceholderRange(offset=1, length=3)]}
-    rendered = {"type": "multimodal", "mm_placeholders": placeholders}
+    rendered = {
+        "type": "multimodal",
+        "prompt_token_ids": [1, 7, 7, 7, 2],
+        "mm_hashes": {"image": ["seen-hash", "image-hash"][-len(images) :]},
+        "mm_placeholders": placeholders,
+    }
+    renderer = SimpleNamespace(
+        render_cmpl_async=AsyncMock(return_value=[rendered]),
+        queue_mm_cache_invalidations=MagicMock(),
+    )
     handler.engine_client = SimpleNamespace(
-        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=1)),
-        renderer=SimpleNamespace(render_cmpl_async=AsyncMock(return_value=[rendered])),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=1),
+            model_config=SimpleNamespace(
+                max_model_len=16,
+                is_encoder_decoder=False,
+                generation_config="vllm",
+                override_generation_config={},
+            ),
+        ),
+        renderer=renderer,
     )
     handler._resolve_lora_request = MagicMock(return_value=None)
     handler._abort_monitor = MagicMock(return_value=nullcontext())
+    seen_max_tokens = []
 
-    async def generate_tokens(*args, **kwargs):
+    async def generate_tokens(prompt, sampling_params, *args, **kwargs):
+        seen_max_tokens.append(sampling_params.max_tokens)
+        if rejected:
+            # e.g. LoRA admission refused after the render.
+            raise InvalidArgument("rejected before the engine")
         yield {"token_ids": [11]}
         yield {"token_ids": [12], "finish_reason": "stop"}
 
     handler.generate_tokens = generate_tokens
-    chunks = [c async for c in handler._generate_token_mode(request, MagicMock(), "r")]
+    gen = handler._generate_token_mode(request, MagicMock(), "r")
+
+    # The default max_tokens counts the expanded image tokens: 16 - 5.
+    if rejected:
+        with pytest.raises(InvalidArgument):
+            [c async for c in gen]
+    else:
+        chunks = [c async for c in gen]
+    assert seen_max_tokens == [11]
+    # A rejected request must not leave its images marked as sent in vLLM's
+    # sender cache. Without a UUID-only image the render never writes to it.
+    # With one, only the image sent with data is invalidated, so the UUID
+    # stays reusable.
+    renderer.render_cmpl_async.assert_awaited_once_with(
+        [prompt], skip_mm_cache=not uuid_only
+    )
+    if rejected and uuid_only:
+        renderer.queue_mm_cache_invalidations.assert_called_once_with(["image-hash"])
+    else:
+        renderer.queue_mm_cache_invalidations.assert_not_called()
+    if rejected:
+        return
 
     # The token-only TITO prompt would drop the images.
     prepare_input.assert_awaited_once()

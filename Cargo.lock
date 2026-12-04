@@ -4384,6 +4384,7 @@ dependencies = [
  "prost-types 0.14.6",
  "serde",
  "serde_json",
+ "temp-env",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -4392,7 +4393,6 @@ dependencies = [
  "tonic-health 0.14.6",
  "tracing",
  "vllm-proto",
- "xxhash-rust",
 ]
 
 [[package]]

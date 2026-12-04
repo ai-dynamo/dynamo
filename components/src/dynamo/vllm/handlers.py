@@ -42,6 +42,7 @@ from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput
 from vllm.renderers.embed_utils import safe_load_prompt_embeds
+from vllm.renderers.inputs.preprocess import extract_prompt_len
 from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
@@ -119,6 +120,7 @@ from .constants import MX_LOAD_FORMATS, DisaggregationMode, EmbeddingTransferMod
 from .dp_topology import get_dp_range_for_worker
 from .engine_generate import (
     adapt_engine_generate_request,
+    default_max_tokens,
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
     response_mm_placeholders,
@@ -4202,10 +4204,40 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         return_token_ids = (
             engine_generate_input is not None and engine_generate_input.return_token_ids
         )
-        if return_token_ids and prompt.get("multi_modal_data"):
-            # Expand the images to return their token positions in the prompt.
-            # This caches the images, so only do it once all checks passed.
-            (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+        resolve_max_tokens = (
+            engine_generate_input is not None
+            and engine_generate_input.max_tokens_after_render
+        )
+        # Keep this the only render call site, so every rendered prompt gets the
+        # same checks before it reaches the engine.
+        newly_sent_mm_hashes: list[str] = []
+        mm_data = prompt.get("multi_modal_data")
+        if (return_token_ids or resolve_max_tokens) and mm_data:
+            # Expand the images for their token positions and the default
+            # max_tokens. LoRA admission can still reject or delay the request,
+            # so skip the sender cache: it must not mark images as sent before
+            # the engine has them. The rendered prompt carries the image data.
+            # Only the sender cache can resolve a UUID-only image, so a request
+            # with one renders through it, and the images it sends with data
+            # are invalidated if the engine never runs it.
+            mm_items = {
+                modality: items if isinstance(items, list) else [items]
+                for modality, items in mm_data.items()
+            }
+            uuid_only = any(
+                item is None for items in mm_items.values() for item in items
+            )
+            (prompt,) = await self.engine_client.renderer.render_cmpl_async(
+                [prompt], skip_mm_cache=not uuid_only
+            )
+            if uuid_only:
+                newly_sent_mm_hashes = [
+                    mm_hash
+                    for modality, hashes in prompt["mm_hashes"].items()
+                    for mm_hash, item in zip(hashes, mm_items.get(modality, []))
+                    if item is not None
+                ]
+        engine_output_seen = False
 
         with (
             closing(artifact_session) if artifact_session is not None else nullcontext()
@@ -4232,6 +4264,13 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
+                    if resolve_max_tokens:
+                        vllm_config = self.engine_client.vllm_config
+                        sampling_params.max_tokens = default_max_tokens(
+                            vllm_config,
+                            self.default_sampling_params,
+                            extract_prompt_len(vllm_config.model_config, prompt),
+                        )
                     async for tok in self.generate_tokens(
                         prompt,
                         sampling_params,
@@ -4256,6 +4295,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
                     ):
+                        engine_output_seen = True
                         if artifact_forced_logprobs:
                             if client_logprob_width is None:
                                 tok = {
@@ -4292,6 +4332,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     self.runtime.shutdown()
                     os._exit(1)
                 finally:
+                    if newly_sent_mm_hashes and not engine_output_seen:
+                        # The engine may lack these images; resend them next time.
+                        self.engine_client.renderer.queue_mm_cache_invalidations(
+                            newly_sent_mm_hashes
+                        )
                     if artifact_session is not None:
                         artifact_session.close()
 

@@ -41,7 +41,6 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
-xxhash-rust = { workspace = true }
 
 prost-types-v14 = { workspace = true }
 tonic-v14 = { workspace = true }
@@ -53,4 +52,5 @@ prost-v14 = { workspace = true }
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-router-protocol = { workspace = true }
 tempfile = { workspace = true }
+temp-env = "0.3.6"
 tokio-stream = { workspace = true, features = ["net"] }
