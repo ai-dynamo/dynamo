@@ -39,6 +39,7 @@ from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
 from dynamo.llm.exceptions import InvalidArgument
+from dynamo.sglang.swa_window_events import SWA_WINDOW_EVENTS_OPTION
 
 try:
     from sglang.srt.parser.template_detection import detect_reasoning_pattern
@@ -698,8 +699,6 @@ def _kv_events_config_has_format() -> bool:
 def kv_events_config_supports_swa_window_events() -> bool:
     """Whether the installed SGLang can publish sliding-window resume points."""
     from sglang.srt.disaggregation.kv_events import KVEventsConfig
-
-    from dynamo.sglang.swa_window_events import SWA_WINDOW_EVENTS_OPTION
 
     return SWA_WINDOW_EVENTS_OPTION in KVEventsConfig.model_fields
 
