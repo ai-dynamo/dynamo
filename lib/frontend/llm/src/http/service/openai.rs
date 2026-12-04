@@ -57,6 +57,7 @@ use super::{
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
+use dynamo_discovery::types::Annotated;
 use dynamo_discovery::{CommittedCatalog, WorkerSet, lora::catalog};
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
@@ -94,7 +95,6 @@ use dynamo_frontend_protocols::openai::{
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
-use dynamo_frontend_protocols::types::Annotated;
 use dynamo_frontend_protocols::unified::UnifiedRequest;
 use dynamo_frontend_protocols::worker::lora_errors;
 use dynamo_frontend_protocols::worker::unique_json::UniqueJsonValue;
@@ -4463,7 +4463,7 @@ fn finalize_choice_assemblies(
 /// re-aggregates the ordinary deltas, which continue through `EventConverter`
 /// untouched.
 fn streaming_tool_dispatch_events(
-    response: &dynamo_frontend_protocols::types::Annotated<NvCreateChatCompletionStreamResponse>,
+    response: &dynamo_discovery::types::Annotated<NvCreateChatCompletionStreamResponse>,
     assemblies: &mut ToolCallAssemblies,
     out: &mut Vec<Result<Event, axum::Error>>,
 ) {
@@ -4493,7 +4493,7 @@ fn streaming_tool_dispatch_events(
 /// The buffer is maintained across chunks by the caller (captured in the flat_map closure).
 /// Flushing also occurs when `finish_reason` is set, to handle max_tokens during reasoning.
 fn accumulate_reasoning_dispatch(
-    response: &dynamo_frontend_protocols::types::Annotated<NvCreateChatCompletionStreamResponse>,
+    response: &dynamo_discovery::types::Annotated<NvCreateChatCompletionStreamResponse>,
     buffers: &mut HashMap<u32, String>,
     out: &mut Vec<Result<Event, axum::Error>>,
 ) {
@@ -11638,7 +11638,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_error_event() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an error event
@@ -11670,7 +11670,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_typed_invalid_argument() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use futures::stream;
 
@@ -11726,7 +11726,7 @@ mod tests {
 
     #[tokio::test]
     async fn wire_roundtripped_transport_subtypes_keep_semantic_status() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, ErrorType};
         use futures::stream;
 
@@ -11788,7 +11788,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_preserves_timeout_outcome() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
         use futures::stream;
 
@@ -11963,7 +11963,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_json_error_and_code() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an error event with JSON payload containing error code in comment
@@ -11994,7 +11994,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_non_client_error_code() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // A backend asserting a non-4xx code (here 399) must not be able to
@@ -12025,7 +12025,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_503_preserves_status() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Backend 5xx status codes must round-trip so clients can distinguish
@@ -12063,7 +12063,7 @@ mod tests {
     /// point: the two lists must not drift apart again.
     #[tokio::test]
     async fn test_check_for_backend_error_matches_unary_triage() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         for (code, expected) in [
@@ -12105,7 +12105,7 @@ mod tests {
     /// and reports as an overload rather than by its registered reason.
     #[tokio::test]
     async fn test_check_for_backend_error_preserves_overload_status() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         let overload = overload_status_code();
@@ -12156,7 +12156,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_499_sanitizes_cancellation() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // 499 falls inside is_client_error(); ensure cancellation text from
@@ -12186,7 +12186,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_skips_leading_annotation_frames() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Streams prepend a request_id annotation before forwarding engine
@@ -12446,7 +12446,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_replays_leading_annotation_frames() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
@@ -12505,7 +12505,7 @@ mod tests {
     /// looks healthy.
     #[tokio::test]
     async fn test_check_for_backend_error_bounded_replays_annotations_after_window() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::StreamExt;
 
         let annotation = Annotated::<NvCreateChatCompletionStreamResponse>::from_annotation(
@@ -12574,7 +12574,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_normal_event() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
@@ -12620,7 +12620,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_empty_stream() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
         // Create an empty stream
@@ -12639,7 +12639,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_comment_but_no_event_type() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an event with comment but no event type and no data (error indicator)

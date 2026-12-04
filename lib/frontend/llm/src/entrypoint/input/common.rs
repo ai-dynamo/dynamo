@@ -4,7 +4,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use dynamo_frontend_protocols::types::{
+use dynamo_discovery::types::{
     Annotated,
     openai::completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
 };

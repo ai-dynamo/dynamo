@@ -174,7 +174,7 @@ mod tests {
     use super::*;
     use crate::http::service::service_v2::HttpService;
     use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
-    use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+    use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
     use dynamo_kv_router::config::KvRouterConfig;
     use dynamo_model_card::endpoint_type::EndpointType;
     use dynamo_model_card::router_config::RouterConfig;

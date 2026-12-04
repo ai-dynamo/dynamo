@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dynamo_frontend_protocols::types::openai::chat_completions::{
+use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
 use dynamo_kv_router::plugins::host::RouterPlugins;

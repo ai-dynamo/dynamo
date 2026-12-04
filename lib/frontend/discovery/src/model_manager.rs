@@ -36,8 +36,7 @@ use dynamo_runtime::{
     protocols::EndpointId,
 };
 
-use crate::{lora::host::LoraHost, shared_cache::HicacheSharedKvCache};
-use dynamo_frontend_protocols::types::{
+use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
@@ -50,6 +49,7 @@ use dynamo_frontend_protocols::types::{
         videos::OpenAIVideosStreamingEngine,
     },
 };
+use crate::{lora::host::LoraHost, shared_cache::HicacheSharedKvCache};
 use dynamo_lora::{LoraFilter, load_estimator::LoadEstimator};
 use dynamo_model_card::{
     local_model::runtime_config::{
@@ -5022,7 +5022,7 @@ mod tests {
     // one WorkerSet carries an actual serving engine.
 
     fn make_chat_engine()
-    -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
+    -> crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine {
         Arc::new(crate::engines::StreamingEngineAdapter::new(
             crate::engines::make_echo_engine(),
         ))

@@ -130,6 +130,8 @@ pub async fn run_input_with_plugins_and_extensions(
     plugins: RouterPlugins,
     frontend_route_extensions: Vec<FrontendRouteExtension>,
 ) -> anyhow::Result<()> {
+    // A bad or conflicting parser setting stops startup here, not a request later.
+    dynamo_frontend_protocols::parser_version::validate_parser_environment()?;
     if !matches!(&in_opt, Input::Http | Input::Grpc) && !frontend_route_extensions.is_empty() {
         anyhow::bail!(
             "frontend route extensions are only supported by inputs with an HTTP system listener"

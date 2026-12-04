@@ -35,11 +35,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
-use dynamo_discovery::{ModelManager, ModelUpdate, ModelWatcher, engines::StreamingEngineAdapter};
-use dynamo_frontend_protocols::types::openai::chat_completions::{
+use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
     OpenAIChatCompletionsStreamingEngine,
 };
+use dynamo_discovery::{ModelManager, ModelUpdate, ModelWatcher, engines::StreamingEngineAdapter};
 use dynamo_http_server::lifecycle::echo_request_id_header;
 use dynamo_http_server::server::{HttpServer, listen_socket_addr};
 use dynamo_kv_router::plugins::host::RouterPlugins;
