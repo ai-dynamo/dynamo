@@ -24,6 +24,8 @@ use dynamo_scheduler::host::{PrefillLoadEstimator, RouterConfigOverride, Routing
 use dynamo_worker_selection::host::ConditionalDisaggPolicy;
 use futures::{StreamExt, stream};
 
+use dynamo_model_card::local_model::runtime_config::NixlPushEndpoint;
+
 use crate::{
     RoutingHost, SelectionPolicySource,
     encoder_router::EncoderResultReleaseSupported,
@@ -132,9 +134,36 @@ pub enum PrefillError {
     NoDisaggregatedParams(String),
 }
 
+/// What decode needs in order to reach the prefill worker directly.
+///
+/// The variants differ in what the engine uses to rendezvous and in which field
+/// on the decode request carries it. The routing workflow around them -- select
+/// a prefill worker, dispatch both legs, pin decode to that worker -- is the
+/// same, which is why they share an outcome rather than a branch each.
+enum DisaggHandoff {
+    /// SGLang: both legs carry the same room and meet at prefill's bootstrap
+    /// server.
+    Bootstrap(BootstrapInfo),
+    /// vLLM `NixlPushConnector`: decode registers its blocks with the named
+    /// prefill engine, which WRITEs into them.
+    NixlPush(PrefillResult),
+}
+
+impl DisaggHandoff {
+    fn attach_to_decode(self, request: &mut PreprocessedRequest) {
+        match self {
+            Self::Bootstrap(info) => request.bootstrap_info = Some(info),
+            Self::NixlPush(result) => request.prefill_result = Some(result),
+        }
+    }
+}
+
 enum PrefillOutcome {
-    Bootstrap {
-        bootstrap_info: BootstrapInfo,
+    /// Decode can reach the prefill worker without the router relaying its
+    /// output. Reached either from discovery before prefill runs, or from the
+    /// prefill response afterwards -- the decode-side handling is identical.
+    Handoff {
+        handoff: DisaggHandoff,
         worker_id: u64,
         /// The decode engine's KV receiver needs the prefill DP rank up front;
         /// without it SGLang parks the request and asks the prefill bootstrap
@@ -162,12 +191,15 @@ fn into_decode_request(
     outcome: PrefillOutcome,
 ) -> PreprocessedRequest {
     match outcome {
-        PrefillOutcome::Bootstrap {
-            bootstrap_info,
+        PrefillOutcome::Handoff {
+            handoff,
             worker_id,
             prefill_dp_rank,
         } => {
-            req.bootstrap_info = Some(bootstrap_info);
+            // No `migration_link`: the prefill worker's `engine.generate`
+            // span is only reported on its response, which on the
+            // overlapped path has by design not arrived yet.
+            handoff.attach_to_decode(&mut req);
             let routing = req.routing_mut();
             routing.prefill_worker_id = Some(worker_id);
             routing.prefill_dp_rank = prefill_dp_rank;
@@ -215,10 +247,63 @@ fn extract_bootstrap_info(params: &serde_json::Value) -> Option<BootstrapInfo> {
     })
 }
 
+/// Build the decode leg's KV handoff from the coordinates a `NixlPushConnector`
+/// prefill worker published to discovery.
+///
+/// This is why push mode can overlap: the payload only names the prefill
+/// engine, and the rest -- which blocks, where they land -- is negotiated
+/// worker-to-worker over NIXL. Pull mode cannot, since its handoff carries
+/// `remote_block_ids`, which do not exist until prefill has run.
+///
+/// Both legs are dispatched under the frontend's context id, so `request_id`
+/// names the prefill-side request that decode echoes back in its heartbeats.
+fn nixl_push_handoff(endpoint: &NixlPushEndpoint, request_id: &str) -> PrefillResult {
+    PrefillResult {
+        disaggregated_params: serde_json::json!({
+            "kv_transfer_params": {
+                "do_remote_decode": false,
+                "do_remote_prefill": true,
+                "remote_engine_id": endpoint.engine_id,
+                "remote_request_id": request_id,
+                "remote_host": endpoint.host,
+                "remote_port": endpoint.port,
+                "tp_size": endpoint.tensor_parallel_size,
+                "pp_size": endpoint.pipeline_parallel_size,
+            }
+        }),
+        // Pull mode lifts this off the prefill response. Decode is dispatched
+        // before that response exists here, so cached-prompt-token reporting is
+        // unavailable in push mode -- the same trade the bootstrap path makes.
+        prompt_tokens_details: None,
+    }
+}
+
+/// Decide whether decode may be dispatched concurrently with prefill.
+///
+/// Overlapping means *synthesizing* the handoff rather than forwarding the
+/// prefill response, and the response is what carries `embedding_params` --
+/// multimodal metadata the decode worker requires, derived from prefill's own
+/// output and so unavailable before prefill runs. A multimodal request
+/// therefore takes the sequential path, where the real response is forwarded
+/// verbatim. Push mode still applies to it; only the overlap is given up.
+fn push_handoff_for(
+    request: &PreprocessedRequest,
+    nixl_push: Option<&NixlPushEndpoint>,
+    request_id: &str,
+) -> Option<PrefillResult> {
+    if request.multi_modal_data.is_some() {
+        return None;
+    }
+    nixl_push.map(|endpoint| nixl_push_handoff(endpoint, request_id))
+}
+
 struct PreparedPrefill {
     worker_id: u64,
     prefill_dp_rank: Option<u32>,
-    bootstrap_info: Option<BootstrapInfo>,
+    /// Set when the selected prefill worker advertised coordinates decode can
+    /// reach it by, which is what lets decode be dispatched without awaiting
+    /// prefill.
+    handoff: Option<DisaggHandoff>,
     topology_constraints: Option<RoutingConstraints>,
     /// Whether the selected worker advertises `DISAGG_PREFILL_CANCEL_ANYTIME_V1`.
     supports_cancel_anytime: bool,
@@ -633,6 +718,7 @@ impl PrefillRouter {
         request: &mut PreprocessedRequest,
         target: AffinityTarget,
         endpoint_id: &EndpointId,
+        request_id: &str,
     ) -> anyhow::Result<PreparedPrefill> {
         let AffinityTarget { worker_id, dp_rank } = target;
         let PrefillWorkerInfo {
@@ -642,6 +728,13 @@ impl PrefillRouter {
             kv_transfer_constraints,
         } = self.provider.prefill_worker_info(endpoint_id, worker_id)?;
 
+        let push_handoff = push_handoff_for(
+            request,
+            disaggregated_endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.nixl_push.as_ref()),
+            request_id,
+        );
         let bootstrap_info = disaggregated_endpoint.and_then(|endpoint| {
             let host = endpoint.bootstrap_host?;
             let port = endpoint.bootstrap_port?;
@@ -654,15 +747,28 @@ impl PrefillRouter {
                 handoff_id: Some(Uuid::new_v4()),
             })
         });
+        // Bootstrap wins when a worker somehow advertises both; the two belong
+        // to different backends, so no deployment produces both today.
+        let handoff = bootstrap_info
+            .map(DisaggHandoff::Bootstrap)
+            .or_else(|| push_handoff.map(DisaggHandoff::NixlPush));
+
         let routing = request.routing_mut();
         routing.prefill_worker_id = Some(worker_id);
         routing.prefill_dp_rank = dp_rank;
-        request.bootstrap_info = bootstrap_info.clone();
+        // Assigned unconditionally so a client-supplied value cannot survive
+        // into the prefill leg. Only the bootstrap rendezvous needs both legs
+        // to carry the payload -- push names an engine that already knows its
+        // own identity, so its prefill leg is dispatched unchanged.
+        request.bootstrap_info = match handoff.as_ref() {
+            Some(DisaggHandoff::Bootstrap(info)) => Some(info.clone()),
+            _ => None,
+        };
 
         Ok(PreparedPrefill {
             worker_id,
             prefill_dp_rank: dp_rank,
-            bootstrap_info,
+            handoff,
             topology_constraints: kv_transfer_constraints,
             supports_cancel_anytime,
         })
@@ -889,6 +995,9 @@ impl PrefillRouter {
         client: Arc<dyn AsyncEngineContext>,
     ) -> Result<PrefillDispatch<PreparedPrefill>> {
         let prefill_ctx = prefill_context.context();
+        // Both legs run under the frontend's context id, so this names the
+        // prefill-side request that a push-mode decode registers against.
+        let request_id = prefill_ctx.id().to_string();
         binding
             .router
             .select_and_dispatch_prefill(prefill_context, |request, target| {
@@ -903,8 +1012,12 @@ impl PrefillRouter {
                         ));
                     }
                 }
-                let prepared =
-                    self.prepare_prefill_dispatch(request, target, &binding.endpoint_id)?;
+                let prepared = self.prepare_prefill_dispatch(
+                    request,
+                    target,
+                    &binding.endpoint_id,
+                    &request_id,
+                )?;
                 if handoff != EncoderHandoff::MustConsume
                     && let Some(guard) = cancellation::arm_for(
                         prepared.supports_cancel_anytime,
@@ -935,11 +1048,14 @@ impl PrefillRouter {
             state.store_prefill_release(Box::new(booking));
         }
         let tracker = request.tracker.clone();
-        let (outcome, completion) = if let Some(bootstrap_info) = prepared.bootstrap_info {
+        let (outcome, completion) = if let Some(handoff) = prepared.handoff {
+            // Awaiting prefill here would defeat the point: decode must be in
+            // flight and holding allocated blocks for the prefill worker to
+            // have somewhere to send to the moment prefill lands.
             let completion = self.spawn_prefill_task(stream, tracker, prefill_phase_barrier);
             (
-                PrefillOutcome::Bootstrap {
-                    bootstrap_info,
+                PrefillOutcome::Handoff {
+                    handoff,
                     worker_id: prepared.worker_id,
                     prefill_dp_rank: prepared.prefill_dp_rank,
                 },
@@ -954,8 +1070,8 @@ impl PrefillRouter {
                     completion,
                 } => {
                     let outcome = match extract_bootstrap_info(&result.disaggregated_params) {
-                        Some(bootstrap_info) => PrefillOutcome::Bootstrap {
-                            bootstrap_info,
+                        Some(bootstrap_info) => PrefillOutcome::Handoff {
+                            handoff: DisaggHandoff::Bootstrap(bootstrap_info),
                             worker_id: prepared.worker_id,
                             prefill_dp_rank: prepared.prefill_dp_rank,
                         },
@@ -1027,7 +1143,7 @@ mod tests {
         request_state::tracker::RequestTracker,
         worker::{
             FinishReason,
-            preprocessor::{PreprocessedRequest, RoutingHints},
+            preprocessor::{MultimodalData, PreprocessedRequest, RoutingHints},
             timing::RoutingData,
         },
     };
@@ -1395,13 +1511,13 @@ mod tests {
     /// notices, because every routing-host test builds its own request.
     #[test]
     fn decode_leg_carries_the_staged_kv_cleanup_obligation() {
-        let bootstrap = PrefillOutcome::Bootstrap {
-            bootstrap_info: BootstrapInfo {
+        let bootstrap = PrefillOutcome::Handoff {
+            handoff: DisaggHandoff::Bootstrap(BootstrapInfo {
                 bootstrap_host: "prefill-0".to_string(),
                 bootstrap_port: 4242,
                 bootstrap_room: 7,
                 handoff_id: None,
-            },
+            }),
             worker_id: 11,
             prefill_dp_rank: Some(3),
         };
@@ -1934,5 +2050,135 @@ mod tests {
             "bootstrap_room": 1,
         });
         assert!(extract_bootstrap_info(&params).is_none());
+    }
+
+    fn push_endpoint() -> NixlPushEndpoint {
+        NixlPushEndpoint {
+            engine_id: "prefill-engine-001".to_string(),
+            host: "10.0.0.1".to_string(),
+            port: 5600,
+            tensor_parallel_size: 4,
+            pipeline_parallel_size: 2,
+        }
+    }
+
+    fn multimodal_request() -> PreprocessedRequest {
+        let mut request = inference_request();
+        let mut mm = HashMap::new();
+        mm.insert(
+            "image".to_string(),
+            vec![MultimodalData::RawUrl(
+                "https://example.invalid/a.png".to_string(),
+            )],
+        );
+        request.multi_modal_data = Some(mm);
+        request
+    }
+
+    /// Decode reads `embedding_params` off the forwarded prefill response, and
+    /// prefill only produces them by running. The overlapped path synthesizes
+    /// the handoff instead of forwarding it, so overlapping a multimodal
+    /// request strands decode without that metadata.
+    #[test]
+    fn multimodal_requests_do_not_take_the_overlapped_push_path() {
+        let endpoint = push_endpoint();
+
+        assert!(
+            push_handoff_for(&multimodal_request(), Some(&endpoint), "req-42").is_none(),
+            "multimodal request must fall back to the sequential handoff"
+        );
+    }
+
+    #[test]
+    fn text_requests_still_take_the_overlapped_push_path() {
+        let endpoint = push_endpoint();
+
+        let handoff = push_handoff_for(&inference_request(), Some(&endpoint), "req-42")
+            .expect("text request with advertised coordinates should overlap");
+        assert_eq!(
+            handoff.disaggregated_params["kv_transfer_params"]["remote_engine_id"],
+            "prefill-engine-001"
+        );
+    }
+
+    /// The variants share an outcome but not a destination: each engine reads
+    /// the handoff from a different field, so routing the payload to the wrong
+    /// one strands decode with no way to reach prefill.
+    #[test]
+    fn each_handoff_lands_on_the_field_its_engine_reads() {
+        let mut request = inference_request();
+        DisaggHandoff::NixlPush(nixl_push_handoff(&push_endpoint(), "req-42"))
+            .attach_to_decode(&mut request);
+        assert!(request.prefill_result.is_some());
+        assert!(request.bootstrap_info.is_none());
+
+        let mut request = inference_request();
+        DisaggHandoff::Bootstrap(BootstrapInfo::default()).attach_to_decode(&mut request);
+        assert!(request.bootstrap_info.is_some());
+        assert!(request.prefill_result.is_none());
+    }
+
+    /// Without advertised coordinates there is nothing to overlap with, and the
+    /// multimodal guard must not change that either way.
+    #[test]
+    fn no_advertised_coordinates_means_no_overlap() {
+        assert!(push_handoff_for(&inference_request(), None, "req-42").is_none());
+        assert!(push_handoff_for(&multimodal_request(), None, "req-42").is_none());
+    }
+
+    /// A wire contract with vLLM, not an internal detail. Asserted whole
+    /// because both presence and absence matter:
+    /// `NixlConnectorMetadata::add_new_req_to_recv` indexes these keys rather
+    /// than `.get()`-ing them, so a missing one kills the decode engine with a
+    /// `KeyError` mid-step; and `remote_block_ids` must stay absent, since
+    /// vLLM's push scheduler seeds it itself once decode has allocated.
+    #[test]
+    fn nixl_push_handoff_names_the_prefill_engine() {
+        let handoff = nixl_push_handoff(&push_endpoint(), "req-42");
+
+        assert_eq!(
+            handoff.disaggregated_params,
+            serde_json::json!({
+                "kv_transfer_params": {
+                    "do_remote_decode": false,
+                    "do_remote_prefill": true,
+                    "remote_engine_id": "prefill-engine-001",
+                    "remote_request_id": "req-42",
+                    "remote_host": "10.0.0.1",
+                    "remote_port": 5600,
+                    "tp_size": 4,
+                    "pp_size": 2,
+                }
+            })
+        );
+    }
+
+    /// Prefill has not run when this handoff is built, so there is no usage
+    /// report to carry -- the field must be absent rather than fabricated.
+    #[test]
+    fn nixl_push_handoff_has_no_prompt_token_details() {
+        assert!(
+            nixl_push_handoff(&push_endpoint(), "req-42")
+                .prompt_tokens_details
+                .is_none()
+        );
+    }
+
+    /// The decode leg of an overlapped push handoff must carry the same
+    /// cleanup obligation and prefill-worker pin as the bootstrap handoff.
+    #[test]
+    fn push_handoff_decode_leg_names_the_prefill_worker() {
+        let outcome = PrefillOutcome::Handoff {
+            handoff: DisaggHandoff::NixlPush(nixl_push_handoff(&push_endpoint(), "req-42")),
+            worker_id: 13,
+            prefill_dp_rank: None,
+        };
+        let decode = into_decode_request(inference_request(), outcome);
+        assert!(decode.staged_kv_cleanup);
+        assert_eq!(
+            decode.routing.as_ref().and_then(|r| r.prefill_worker_id),
+            Some(13)
+        );
+        assert!(decode.prefill_result.is_some());
     }
 }
