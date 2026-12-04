@@ -142,7 +142,9 @@ impl State {
 impl StateBuilder {
     pub fn build(self) -> Result<State, anyhow::Error> {
         let config = self.build_internal()?;
-        crate::http::service::metrics::install_nvtx_first_token_hook();
+        // A state built through this public builder may have no frontend core,
+        // which is what installs the hook for every other path.
+        crate::frontend_input::metrics_reg::install_nvtx_first_token_hook();
 
         Ok(State {
             manager: config
@@ -263,10 +265,6 @@ impl KserveTransport {
         request_template: Option<RequestTemplate>,
         grpc_tuning: GrpcTuningConfig,
     ) -> Self {
-        // `StateBuilder::build` installs this for the standalone service. A hosted
-        // transport builds its state here, and the host builds no HTTP state that
-        // would install it.
-        crate::http::service::metrics::install_nvtx_first_token_hook();
         let state = Arc::new(State {
             manager: frontend.catalog().clone(),
             metrics: frontend.request_metrics().clone(),

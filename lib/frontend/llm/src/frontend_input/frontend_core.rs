@@ -235,6 +235,9 @@ impl FrontendCore {
             )) as Arc<dyn Discovery>
         });
         let request_metrics = Arc::new(Metrics::new_with_prefix(config.metrics_prefix.clone()));
+        // Installed here, once for every transport, so that no input has to
+        // remember it: the hook belongs to the request metrics this core owns.
+        metrics_reg::install_nvtx_first_token_hook();
 
         let registry = Registry::new();
         metrics_reg::register_frontend_metrics_start_time_metric(&registry)?;

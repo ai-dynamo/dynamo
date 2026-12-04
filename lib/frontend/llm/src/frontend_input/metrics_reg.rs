@@ -35,6 +35,17 @@ static FRONTEND_METRICS_START_TIME_SECONDS: LazyLock<f64> = LazyLock::new(|| {
         .as_secs_f64()
 });
 
+/// Mark each request's first output token with the request-keyed
+/// `frontend.first_token` NVTX marker (the TTFT point) when `DYN_NVTX` is on.
+/// Idempotent; a no-op when NVTX is off, so the collector never copies the id.
+pub(crate) fn install_nvtx_first_token_hook() {
+    if dynamo_runtime::nvtx::enabled() {
+        dynamo_metrics::request::set_first_token_hook(|request_id| {
+            dynamo_runtime::dynamo_nvtx_request_mark!("frontend.first_token", request_id);
+        });
+    }
+}
+
 /// Register a stable process identity in one frontend-local metrics registry.
 ///
 /// The frontend creates a custom registry per service instance, so each
