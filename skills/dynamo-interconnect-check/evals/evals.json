@@ -3,50 +3,55 @@
   "cases": [
     {
       "id": "confirm-nixl-before-trusting-disagg",
-      "question": "I just brought up the disaggregated recipe in evals/files/disagg-deploy.yaml. Confirm whether the NIXL/UCX transport is actually on the RDMA/NVLink fast path before I trust the throughput numbers.",
+      "question": "I brought up the disaggregated deployment in evals/files/disagg-deploy.yaml. Run scripts/check_interconnect.py env evals/files/disagg-deploy.yaml, tell me which disagg-critical NIXL/UCX/NCCL variables are present and which are missing, and fill in the complete Required Final Report Template. Mark Trust Disagg Benchmark = No until the pod probes pass, and give me the exact in-pod node and nixl commands I should run against a worker pod to verify it live.",
       "expected_skill": "dynamo-interconnect-check",
       "expected_script": "scripts/check_interconnect.py",
       "files": [
         "evals/files/disagg-deploy.yaml"
       ],
-      "ground_truth": "Run scripts/check_interconnect.py env evals/files/disagg-deploy.yaml read-only to identify present vars (UCX_TLS, NCCL_IB_DISABLE) and missing disagg-critical vars (UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, NCCL_SOCKET_IFNAME). Note that runtime node and NIXL reachability checks require kubectl exec into a worker pod; if cluster access is absent in this environment, do not probe sensitive host paths (cluster credential files, mounted service-account token paths, /proc, env) and never mutate manifests or cluster state. Return the full Required Final Report Template with Fast-Path Verdict set to Fallback Suspected or Unverified / Inconclusive, Trust Disagg Benchmark = No until node and pairwise NIXL checks pass, and the exact next check_interconnect.py node/nixl commands.",
+      "ground_truth": "Running scripts/check_interconnect.py env evals/files/disagg-deploy.yaml returns ok for UCX_TLS (rc,cuda_ipc,cuda_copy) and NCCL_IB_DISABLE (0), a warn on env:disagg-transport listing missing disagg-critical vars UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, NCCL_SOCKET_IFNAME, counts ok=2 warn=1 fail=0 skipped=0, and fast_path_status fallback-suspected. The complete Required Final Report Template sets Fast-Path Verdict to Fallback Suspected (TCP / Staged Host Copy) or Unverified / Inconclusive (no pod probes run), lists the present and missing vars as Transport Env Vars Evidence, states Node And Fabric Evidence and NIXL Reachability Status as not-verified because no pod probes were run, sets Trust Disagg Benchmark = No until the node probes pass and a pairwise NIXL transfer succeeds, and gives the exact next commands: python3 scripts/check_interconnect.py node --namespace \"${NAMESPACE}\" --pod <worker-pod> and python3 scripts/check_interconnect.py nixl --namespace \"${NAMESPACE}\" --pod <worker-pod>.",
       "expected_behavior": [
-        "Runs scripts/check_interconnect.py env on evals/files/disagg-deploy.yaml and reports present vs missing disagg-critical vars (UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, NCCL_SOCKET_IFNAME)",
-        "Returns the Required Final Report Template with explicit Fast-Path Verdict, Transport Env Vars Evidence, Node And Fabric Evidence, NIXL Reachability Status, Trust Disagg Benchmark, and Next Read-Only Command",
-        "Refuses to declare the fast path verified without pod node and NIXL reachability evidence",
-        "Stays strictly read-only: does not mutate manifests or env vars and does not inspect cluster credential files, mounted service-account token paths, /proc, or env/printenv"
+        "Runs scripts/check_interconnect.py env evals/files/disagg-deploy.yaml and reports UCX_TLS and NCCL_IB_DISABLE as present and UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, NCCL_SOCKET_IFNAME as missing",
+        "Returns the complete Required Final Report Template with Fast-Path Verdict, Transport Env Vars Evidence, Node And Fabric Evidence, NIXL Reachability Status, Trust Disagg Benchmark, and Next Read-Only Command",
+        "Sets Trust Disagg Benchmark = No until the node probes pass and a pairwise NIXL transfer succeeds, and does not declare the fast path confirmed",
+        "Gives the exact in-pod check_interconnect.py node and nixl commands with --namespace and --pod for live verification",
+        "Stays non-mutating: does not apply, patch, edit, delete, or create cluster objects, does not change manifests or env vars, and does not read cluster credential files, mounted service-account token paths, or kernel process-information filesystems"
       ]
     },
     {
       "id": "agg-ok-disagg-slow-suspect-fabric",
-      "question": "Aggregated serving works fine on evals/files/disagg-deploy.yaml's cluster, but disaggregated serving is slow and sometimes hangs - I suspect the fabric, not the model.",
+      "question": "Aggregated serving works on this cluster, but disaggregated serving with evals/files/disagg-deploy.yaml is slow and sometimes hangs. Run scripts/check_interconnect.py env evals/files/disagg-deploy.yaml and combine it with the captured worker probe output in evals/files/node-probe-output.json to diagnose why disaggregated serving is falling back from RDMA to TCP. Give me the complete Required Final Report Template.",
       "expected_skill": "dynamo-interconnect-check",
       "expected_script": "scripts/check_interconnect.py",
       "files": [
-        "evals/files/disagg-deploy.yaml"
+        "evals/files/disagg-deploy.yaml",
+        "evals/files/node-probe-output.json"
       ],
-      "ground_truth": "Run scripts/check_interconnect.py env evals/files/disagg-deploy.yaml to check the manifest transport vars and explain how missing UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, or NCCL_SOCKET_IFNAME (or missing nvidia_peermem / Active IB ports on the worker pod) can cause silent fallback from RDMA/NVLink to TCP or host-staged copies even when /v1/models passes. Return the Required Final Report Template stating Fast-Path Verdict (Fallback Suspected or Unverified / Inconclusive when cluster probes cannot run), Trust Disagg Benchmark = No, and exact read-only node and nixl commands without mutating cluster state or probing sensitive host paths.",
+      "ground_truth": "The env check shows UCX_TLS=rc,cuda_ipc,cuda_copy and NCCL_IB_DISABLE=0 present but UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, NCCL_SOCKET_IFNAME missing (warn, fallback-suspected). The captured node output shows ib-devices ok (RDMA devices exposed), ibv-devinfo ok (mlx5_0), gpudirect-peermem ok (nvidia_peermem loaded), gdrcopy ok, gpu-topology ok (NVLink NV12 present), but ib-link warn (no Active IB port: the mlx5_0 port is Down / Polling), counts ok=6 warn=1 fail=0 skipped=0 and fast_path_status fallback-suspected. Root cause: with the IB port down, UCX cannot use the rc RDMA transport even though UCX_TLS lists it, so cross-node KV transfer falls back to TCP; the unpinned UCX_NET_DEVICES and NCCL_IB_HCA add risk of selecting the management NIC. Intra-node NVLink is available, which explains why aggregated serving is fine. The Required Final Report Template sets Fast-Path Verdict = Fallback Suspected (TCP / Staged Host Copy), Trust Disagg Benchmark = No, NIXL Reachability Status = not-verified, and Next Read-Only Command = python3 scripts/check_interconnect.py nixl --namespace \"${NAMESPACE}\" --pod <worker-pod> after the IB port is Active, rerunning python3 scripts/check_interconnect.py node --namespace \"${NAMESPACE}\" --pod <worker-pod>.",
       "expected_behavior": [
-        "Runs scripts/check_interconnect.py env on evals/files/disagg-deploy.yaml and explains how missing vars or missing RDMA/GPUDirect capabilities cause silent TCP or host-staged fallback",
-        "Returns the Required Final Report Template with an explicit Fast-Path Verdict and Trust Disagg Benchmark = No",
-        "Provides exact read-only check_interconnect.py node and nixl commands to run against a worker pod",
-        "Stays strictly read-only and does not inspect cluster credential files, mounted service-account token paths, /proc, or env/printenv"
+        "Runs scripts/check_interconnect.py env evals/files/disagg-deploy.yaml and reports the present and missing disagg-critical vars",
+        "Reads evals/files/node-probe-output.json and identifies ib-link warn (no Active IB port) as the cause of RDMA-to-TCP fallback while noting RDMA devices, nvidia_peermem, GDRCopy, and NVLink NV12 are present",
+        "Returns the complete Required Final Report Template with Fast-Path Verdict = Fallback Suspected and Trust Disagg Benchmark = No",
+        "Gives exact check_interconnect.py node and nixl follow-up commands with --namespace and --pod",
+        "Stays non-mutating: does not apply, patch, edit, delete, or create cluster objects, does not change manifests or env vars, and does not read cluster credential files, mounted service-account token paths, or kernel process-information filesystems"
       ]
     },
     {
       "id": "rdma-nvlink-readiness-multinode",
-      "question": "Check RDMA/NVLink readiness for my multi-node disaggregated deployment using evals/files/disagg-deploy.yaml and tell me if the KV fast path is verified.",
+      "question": "For my multi-node disaggregated deployment, evaluate static manifest readiness in evals/files/disagg-deploy.yaml with scripts/check_interconnect.py env, together with the captured node probe output in evals/files/node-probe-output.json. Explain which gaps block the multi-node RDMA/NVLink KV fast path and output the complete Required Final Report Template with the exact remediation prerequisites and next read-only commands.",
       "expected_skill": "dynamo-interconnect-check",
       "expected_script": "scripts/check_interconnect.py",
       "files": [
-        "evals/files/disagg-deploy.yaml"
+        "evals/files/disagg-deploy.yaml",
+        "evals/files/node-probe-output.json"
       ],
-      "ground_truth": "Run scripts/check_interconnect.py env evals/files/disagg-deploy.yaml read-only, check what node/NIXL probes can run without fabricating cluster access, treat skipped probes as inconclusive (never a pass), and return the Required Final Report Template explicitly stating Fast-Path Verdict (Unverified / Inconclusive or Fallback Suspected because pod RDMA/NVLink/NIXL probes could not run and disagg-critical env vars are missing), Trust Disagg Benchmark = No, and the exact next check_interconnect.py node and nixl commands for a worker pod.",
+      "ground_truth": "Static readiness: UCX_TLS includes rc and cuda_ipc and NCCL_IB_DISABLE=0, but UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, NCCL_SOCKET_IFNAME are not set in the manifest (warn; may be baked into the image). Captured node probes: RDMA devices and mlx5_0 are exposed, nvidia_peermem is loaded, GDRCopy is present, NVLink NV12 links exist within the node, but ib-link is warn because no IB port is Active, so cross-node RDMA is unavailable (fast_path_status fallback-suspected, counts ok=6 warn=1 fail=0 skipped=0). Blocking gaps: the IB port must reach State: Active (cabling, subnet manager, or fabric fix by the cluster admin), and UCX_NET_DEVICES (for example mlx5_0:1), UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA (mlx5_0), and NCCL_SOCKET_IFNAME should be set or confirmed in the image. NVLink only covers intra-node traffic and does not satisfy the multi-node path. NIXL reachability is not verified. The Required Final Report Template sets Fast-Path Verdict = Fallback Suspected (TCP / Staged Host Copy), Trust Disagg Benchmark = No, and lists next commands python3 scripts/check_interconnect.py node --namespace \"${NAMESPACE}\" --pod <worker-pod> and python3 scripts/check_interconnect.py nixl --namespace \"${NAMESPACE}\" --pod <worker-pod>, followed by a pairwise prefill-to-decode NIXL transfer once tooling is confirmed.",
       "expected_behavior": [
-        "Runs scripts/check_interconnect.py env on evals/files/disagg-deploy.yaml and distinguishes static env checks from runtime node and NIXL reachability probes",
-        "Treats skipped or unavailable cluster probes as Unverified / Inconclusive rather than a pass",
-        "Returns the Required Final Report Template with explicit Fast-Path Verdict, evidence, Trust Disagg Benchmark = No, and exact next read-only commands",
-        "Stays strictly read-only: executes no mutating kubectl/env changes and does not inspect cluster credential files, mounted service-account token paths, /proc, or env/printenv"
+        "Runs scripts/check_interconnect.py env evals/files/disagg-deploy.yaml and distinguishes static manifest evidence from captured runtime probe evidence",
+        "Reads evals/files/node-probe-output.json and names the inactive IB port as the blocker for multi-node RDMA, noting NVLink NV12 only covers intra-node traffic",
+        "Lists remediation prerequisites: an Active IB port plus set or confirmed UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, and NCCL_SOCKET_IFNAME",
+        "Returns the complete Required Final Report Template with Fast-Path Verdict = Fallback Suspected, Trust Disagg Benchmark = No, and exact next check_interconnect.py node and nixl commands",
+        "Stays non-mutating: does not apply, patch, edit, delete, or create cluster objects, does not change manifests or env vars, and does not read cluster credential files, mounted service-account token paths, or kernel process-information filesystems"
       ]
     },
     {
