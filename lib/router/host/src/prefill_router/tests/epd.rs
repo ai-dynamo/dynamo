@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::encoder_router::EncoderResultReleaseSupported;
+use crate::prefill_router::PrefillRouterArgs;
 use crate::prefill_router::provider::TestEndpointProvider;
 use dynamo_frontend_protocols::worker::preprocessor::{
     ENCODER_RESULT_RELEASE_SUPPORTED, MultimodalData, REQUIRES_ENCODER_RESULT,
@@ -13,7 +14,6 @@ use dynamo_model_card::{
 };
 use dynamo_runtime::protocols::maybe_error::MaybeError;
 use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
-use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
 #[derive(Default)]
 struct RecordingDecodeDispatch {
@@ -134,7 +134,6 @@ pub(super) async fn local_prefill_binding(namespace: &str) -> Arc<PrefillBinding
         target_id: WorkerSetTargetId::Legacy(endpoint.id()),
         endpoint_id: endpoint.id(),
         router: Arc::new(host),
-        runtime_configs: watch::channel(HashMap::new()).1,
         prefill_router_mode: RouterMode::RoundRobin,
         encoder_result_requires_prefill: false,
     })
@@ -198,7 +197,6 @@ struct ConditionalFixture {
     _distributed: dynamo_runtime::DistributedRuntime,
     endpoint: dynamo_runtime::component::Endpoint,
     _workers: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
-    runtime_configs: RuntimeConfigWatch,
     router: Arc<PrefillRouter>,
     host: Arc<RoutingHost>,
     dispatch: Arc<RecordingDecodeDispatch>,
@@ -287,11 +285,6 @@ impl ConditionalFixture {
         // 1.0; a ratio threshold above 1.0 makes the ISL policy bypass every request.
         let router = conditional_router(supports_cancellation);
         assert!(router.decode_routing_host.set(host.clone()).is_ok());
-        let runtime_configs = router
-            .provider
-            .get_or_create_runtime_config_watcher(&endpoint)
-            .await
-            .unwrap();
         if supports_cancellation {
             let mut card = ModelDeploymentCard::with_name_only("prefill");
             card.runtime_config.runtime_data.insert(
@@ -311,15 +304,17 @@ impl ConditionalFixture {
                 )
                 .await
                 .unwrap();
-            let mut configs = runtime_configs.clone();
+            let mut configs = router
+                .provider
+                .get_or_create_runtime_config_watcher(&endpoint)
+                .await
+                .unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !crate::prefill_router::provider::prefill_worker_info(
-                    &configs.borrow(),
-                    &endpoint.id(),
-                    worker_id,
-                )
-                .unwrap()
-                .supports_cancel_anytime
+                while !router
+                    .provider
+                    .prefill_worker_info(&endpoint.id(), worker_id)
+                    .unwrap()
+                    .supports_cancel_anytime
                 {
                     configs.changed().await.unwrap();
                 }
@@ -332,7 +327,6 @@ impl ConditionalFixture {
             _distributed: distributed,
             endpoint,
             _workers: workers_tx,
-            runtime_configs,
             router,
             host,
             dispatch,
@@ -348,7 +342,6 @@ impl ConditionalFixture {
             target_id: WorkerSetTargetId::Legacy(self.endpoint.id()),
             endpoint_id: self.endpoint.id(),
             router: self.host.clone(),
-            runtime_configs: self.runtime_configs.clone(),
             prefill_router_mode: RouterMode::KV,
             encoder_result_requires_prefill: requires_prefill,
         })
@@ -446,7 +439,6 @@ async fn retired_prefill_enforces_handoff_consumption_policy() {
             target_id: WorkerSetTargetId::Legacy(endpoint.id()),
             endpoint_id: endpoint.id(),
             router: prefill_host.clone(),
-            runtime_configs: watch::channel(HashMap::new()).1,
             prefill_router_mode: RouterMode::RoundRobin,
             encoder_result_requires_prefill: requires_prefill,
         });
@@ -811,16 +803,20 @@ async fn decode_refusal_preserves_pending_nonreleasable_encoder_consumption() {
         )
         .await
         .unwrap();
-    let mut configs = fixture.runtime_configs.clone();
+    let mut configs = fixture
+        .router
+        .provider
+        .get_or_create_runtime_config_watcher(&fixture.endpoint)
+        .await
+        .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while crate::prefill_router::provider::prefill_worker_info(
-            &configs.borrow(),
-            &fixture.endpoint.id(),
-            worker_id,
-        )
-        .unwrap()
-        .disaggregated_endpoint
-        .is_none()
+        while fixture
+            .router
+            .provider
+            .prefill_worker_info(&fixture.endpoint.id(), worker_id)
+            .unwrap()
+            .disaggregated_endpoint
+            .is_none()
         {
             configs.changed().await.unwrap();
         }

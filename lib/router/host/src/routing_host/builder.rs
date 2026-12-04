@@ -42,7 +42,8 @@ use dynamo_state_sync::load::RoutingLoadContext;
 type LlmPushRouter = PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>;
 
 /// A caller-supplied final hop in place of the default one.
-pub type LlmDispatch = Arc<dyn StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>>;
+pub(crate) type LlmDispatch =
+    Arc<dyn StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>>;
 
 /// Multimodal embedding-cache state for [`RouterMode::DeviceAwareWeighted`].
 pub type MultimodalCache = (
@@ -82,6 +83,7 @@ impl RoutingHost {
 }
 
 impl RoutingHostBuilder {
+    /// Set a hosted LoRA policy the caller built itself.
     pub fn lora_policy(mut self, policy: Option<Arc<LoraHostedPolicy>>) -> Self {
         self.lora_policy = policy;
         self
@@ -114,7 +116,11 @@ impl RoutingHostBuilder {
 
     /// Legacy local-demand LoRA selection for round-robin and random routing.
     /// This constructor does not start a peer demand feed.
-    pub fn lora(mut self, lora: impl Into<Option<(Arc<LoraFilter>, Arc<LoadEstimator>)>>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn lora(
+        mut self,
+        lora: impl Into<Option<(Arc<LoraFilter>, Arc<LoadEstimator>)>>,
+    ) -> Self {
         self.lora = lora.into();
         self
     }
@@ -122,7 +128,8 @@ impl RoutingHostBuilder {
     /// Send through `dispatch` instead of the default final hop. A host that does not
     /// send requests itself, such as a gateway endpoint picker, supplies the hop
     /// that records the selection and relays observed progress.
-    pub fn dispatch(mut self, dispatch: impl Into<Option<LlmDispatch>>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn dispatch(mut self, dispatch: impl Into<Option<LlmDispatch>>) -> Self {
         self.dispatch = dispatch.into();
         self
     }

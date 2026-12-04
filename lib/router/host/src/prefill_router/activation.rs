@@ -312,9 +312,9 @@ impl PrefillRouter {
         let endpoint_id = endpoint.id();
         let client = target.client(context.parent_token.clone()).await?;
 
-        // The hop reads the selected worker's runtime config from this watch on every
-        // request, so the binding keeps it alive for as long as it routes.
-        let runtime_configs = context
+        // Start runtime config watcher for this endpoint (needed for prefill_worker_info)
+        // This must be done before creating the router so bootstrap info is available
+        context
             .provider
             .get_or_create_runtime_config_watcher(endpoint)
             .await?;
@@ -436,7 +436,6 @@ impl PrefillRouter {
             target_id,
             endpoint_id,
             router,
-            runtime_configs,
             prefill_router_mode,
             encoder_result_requires_prefill: advertisement.encoder_result_requires_prefill,
         })

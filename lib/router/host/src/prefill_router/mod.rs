@@ -23,7 +23,7 @@ use dynamo_runtime::{
     protocols::{EndpointId, annotated::Annotated},
 };
 use dynamo_scheduler::host::{PrefillLoadEstimator, RouterConfigOverride, RoutingConstraints};
-use dynamo_state_sync::{load::LoadThresholdHandle, runtime_configs::RuntimeConfigWatch};
+use dynamo_state_sync::load::LoadThresholdHandle;
 use dynamo_worker_selection::host::ConditionalDisaggPolicy;
 use futures::{StreamExt, stream};
 
@@ -55,7 +55,7 @@ mod provider;
 mod query;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
-pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs};
+pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,8 +432,6 @@ struct PrefillBinding {
     target_id: WorkerSetTargetId,
     endpoint_id: EndpointId,
     router: Arc<RoutingHost>,
-    /// The prefill set's per-worker runtime configs, which the hop reads on each request.
-    runtime_configs: RuntimeConfigWatch,
     /// Resolved at activation from the prefill card. Lives here rather than on
     /// `PrefillRouter` because it is unknowable until a target is discovered,
     /// and changes when the binding is rebuilt.
@@ -761,19 +759,15 @@ impl PrefillRouter {
         &self,
         request: &mut PreprocessedRequest,
         target: AffinityTarget,
-        binding: &PrefillBinding,
+        endpoint_id: &EndpointId,
     ) -> anyhow::Result<PreparedPrefill> {
         let AffinityTarget { worker_id, dp_rank } = target;
-        let provider::PrefillWorkerInfo {
+        let PrefillWorkerInfo {
             disaggregated_endpoint,
             data_parallel_size,
             supports_cancel_anytime,
             kv_transfer_constraints,
-        } = provider::prefill_worker_info(
-            &binding.runtime_configs.borrow(),
-            &binding.endpoint_id,
-            worker_id,
-        )?;
+        } = self.provider.prefill_worker_info(endpoint_id, worker_id)?;
 
         let bootstrap_info = disaggregated_endpoint.and_then(|endpoint| {
             let host = endpoint.bootstrap_host?;
@@ -1036,7 +1030,8 @@ impl PrefillRouter {
                         ));
                     }
                 }
-                let prepared = self.prepare_prefill_dispatch(request, target, binding)?;
+                let prepared =
+                    self.prepare_prefill_dispatch(request, target, &binding.endpoint_id)?;
                 if handoff != EncoderHandoff::MustConsume
                     && let Some(guard) = cancellation::arm_for(
                         prepared.supports_cancel_anytime,

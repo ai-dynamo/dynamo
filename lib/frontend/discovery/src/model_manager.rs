@@ -60,7 +60,7 @@ use dynamo_model_card::{
     model_type::ModelType,
 };
 use dynamo_router_host::{
-    KvRouter, SelectionPolicySource,
+    KvRouter, KvRouterArgs, SelectionPolicySource,
     lora_demand::LoraDemand,
     lora_routing::LoraKvPolicy,
     prefill_router::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo},
@@ -2409,28 +2409,30 @@ impl ModelManager {
 
         let runtime_model_name = model_name.clone();
         let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
-            endpoint.clone(),
-            client,
-            workers_with_configs,
-            kv_source_membership,
-            kv_cache_block_size,
-            SelectionPolicySource::Prepared(policy),
-            kv_router_config,
-            prefill_load_estimator,
-            worker_role,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-            shared_cache,
-            lora_domain.map(|domain| {
+            KvRouterArgs::new(
+                endpoint.clone(),
+                client,
+                workers_with_configs,
+                kv_cache_block_size,
+                SelectionPolicySource::Prepared(policy),
+                metric_worker_type,
+            )
+            .with_kv_source_membership(kv_source_membership)
+            .with_kv_router_config(kv_router_config)
+            .with_prefill_load_estimator(prefill_load_estimator)
+            .with_worker_role(worker_role)
+            .with_model_name(model_name)
+            .with_is_eagle(is_eagle)
+            .with_shared_cache(shared_cache)
+            .with_admission_policy(lora_domain.map(|domain| {
                 LoraKvPolicy::kv(
                     domain.filter.clone(),
                     LoraHost::owns_demand(metric_worker_type).then(|| domain.demand.clone()),
                 )
-            }),
-            scheduler_load,
-            cancellation_token,
-            has_direct_kv_events,
+            }))
+            .with_scheduler_load(scheduler_load)
+            .with_parent_token(cancellation_token)
+            .with_direct_kv_events(has_direct_kv_events),
         )
         .await?;
 

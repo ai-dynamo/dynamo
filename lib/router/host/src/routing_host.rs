@@ -59,6 +59,7 @@ mod occupancy;
 mod request_guard;
 
 #[cfg(test)]
+#[cfg(test)]
 pub(crate) use builder::LlmDispatch;
 pub(crate) use builder::hosted_picker;
 pub use builder::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
