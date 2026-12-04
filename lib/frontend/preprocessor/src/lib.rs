@@ -4969,6 +4969,67 @@ impl OpenAIPreprocessor {
         Ok(())
     }
 
+    /// Exact routing for a prompt that already holds one placeholder token per
+    /// image, with the images as inline `data:` URLs in prompt order, as vLLM
+    /// Generate's `content_parts` send them. Returns the routing info and each
+    /// image's routing hash; the worker must take those hashes as the images'
+    /// cache identities for its KV events to match. `None` when exact routing
+    /// is unavailable, so the request keeps token-only routing.
+    pub fn data_url_image_routing(
+        &self,
+        token_ids: &[dynamo_frontend_protocols::TokenIdType],
+        data_urls: &[&str],
+    ) -> Option<(
+        dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo,
+        Vec<u64>,
+    )> {
+        #[cfg(not(feature = "mm-routing"))]
+        {
+            let _ = (token_ids, data_urls);
+            None
+        }
+        #[cfg(feature = "mm-routing")]
+        {
+            // The chat path prepends BOS to match the worker's rendered chat
+            // prompt. Generate runs the client's `token_ids`, and whether vLLM
+            // adds BOS to them is unverified, so these models fall back.
+            if self.routing_prepend_bos.is_some() {
+                tracing::debug!(
+                    target: "mm_routing",
+                    "routing-side BOS prepend is unsupported for data URL image routing; skipping MM routing info"
+                );
+                return None;
+            }
+            let mut entries = Vec::with_capacity(data_urls.len());
+            for url in data_urls {
+                let Some(rest) = url.strip_prefix("data:") else {
+                    tracing::debug!(
+                        target: "mm_routing",
+                        "image is not a data URL; skipping MM routing info"
+                    );
+                    return None;
+                };
+                match Self::data_url_image_dims(rest, self.routing_image_dimension_policy) {
+                    Ok((width, height)) => entries.push(MmRoutingEntry::Image {
+                        mm_hash: Self::hash_image_url(url),
+                        width,
+                        height,
+                    }),
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "mm_routing",
+                            %error,
+                            "failed to read data URL image dims; skipping MM routing info"
+                        );
+                        return None;
+                    }
+                }
+            }
+            let info = self.build_mm_exact_routing_info(&entries, token_ids, None)?;
+            Some((info, entries.iter().map(MmRoutingEntry::mm_hash).collect()))
+        }
+    }
+
     #[cfg(feature = "mm-routing")]
     fn build_mm_exact_routing_info(
         &self,
@@ -5400,20 +5461,7 @@ impl OpenAIPreprocessor {
         const DIM_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
         if let Some(rest) = url.strip_prefix("data:") {
-            let comma = rest
-                .find(',')
-                .ok_or_else(|| anyhow::anyhow!("malformed data URI: no comma"))?;
-            let prefix = &rest[..comma];
-            let payload = &rest[comma + 1..];
-            let bytes: Vec<u8> = if prefix.contains(";base64") {
-                use base64::Engine;
-                base64::engine::general_purpose::STANDARD
-                    .decode(payload)
-                    .map_err(|e| anyhow::anyhow!("data URI base64 decode: {}", e))?
-            } else {
-                payload.as_bytes().to_vec()
-            };
-            return Self::dimensions_from_image_bytes(&bytes, dimension_policy);
+            return Self::data_url_image_dims(rest, dimension_policy);
         }
 
         if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -5466,6 +5514,41 @@ impl OpenAIPreprocessor {
                 Err(e) => anyhow::bail!("image header parse failed after 64KB: {}", e),
             }
         }
+    }
+
+    /// Dimensions of an inline image, from the text after `data:`. Encoded
+    /// dimensions sit in the image header, so the first 64 KB (the remote
+    /// Range bound) are decoded first and the whole payload only when that
+    /// fails. EXIF orientation can sit anywhere, so that policy decodes it all.
+    #[cfg(feature = "mm-routing")]
+    fn data_url_image_dims(
+        rest: &str,
+        dimension_policy: RoutingImageDimensionPolicy,
+    ) -> Result<(u32, u32)> {
+        use base64::Engine;
+        // 64 KB of image bytes, in whole base64 quanta.
+        const HEADER_PREFIX_CHARS: usize = (64 * 1024usize).div_ceil(3) * 4;
+
+        let (prefix, payload) = rest
+            .split_once(',')
+            .ok_or_else(|| anyhow::anyhow!("malformed data URI: no comma"))?;
+        let payload = payload.as_bytes();
+        if !prefix.contains(";base64") {
+            return Self::dimensions_from_image_bytes(payload, dimension_policy);
+        }
+        let decode = |encoded: &[u8]| {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|e| anyhow::anyhow!("data URI base64 decode: {}", e))
+        };
+        if dimension_policy == RoutingImageDimensionPolicy::Encoded
+            && payload.len() > HEADER_PREFIX_CHARS
+            && let Ok(dims) = decode(&payload[..HEADER_PREFIX_CHARS])
+                .and_then(|bytes| Self::dimensions_from_image_bytes(&bytes, dimension_policy))
+        {
+            return Ok(dims);
+        }
+        Self::dimensions_from_image_bytes(&decode(payload)?, dimension_policy)
     }
 
     #[cfg(feature = "mm-routing")]
@@ -14652,6 +14735,70 @@ mod tests {
                 .build_mm_exact_routing_info(&image, &[7, 10, 10, 8], None)
                 .is_none(),
             "extra placeholder must fail closed at the production boundary"
+        );
+
+        // Generate's content_parts reach the same expansion through data URLs.
+        use base64::Engine;
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let url = format!("data:image/png;base64,{png}");
+        let n = preprocessor
+            .image_token_counter
+            .as_ref()
+            .unwrap()
+            .count_tokens(1, 1)
+            .unwrap();
+        let (info, mm_hashes) = preprocessor
+            .data_url_image_routing(&[7, 10, 8], &[&url])
+            .expect("data URL image routing");
+        let mm_hash = xxhash_rust::xxh3::xxh3_64(url.as_bytes());
+        assert_eq!(mm_hashes, [mm_hash]);
+        let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(mm_hash);
+        let mut expected = vec![7];
+        expected.extend(std::iter::repeat_n(fill, n));
+        expected.push(8);
+        assert_eq!(info.expanded_prompt_len, expected.len());
+        expected.resize(expected.len().div_ceil(16) * 16, 0);
+        assert_eq!(info.routing_token_ids, expected);
+
+        // Only the header is decoded: a payload whose tail is not base64 still
+        // yields its dimensions.
+        let mut bytes = base64::engine::general_purpose::STANDARD
+            .decode(png)
+            .unwrap();
+        bytes.resize(bytes.len() + 100_000, 0);
+        let long_url = format!(
+            "data:image/png;base64,{}!!!!",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        );
+        assert!(
+            preprocessor
+                .data_url_image_routing(&[7, 10, 8], &[&long_url])
+                .is_some()
+        );
+
+        for (name, token_ids, url) in [
+            (
+                "malformed data URL",
+                &[7, 10, 8][..],
+                "data:image/png;base64,!!",
+            ),
+            ("remote URL", &[7, 10, 8], "https://example.com/a.png"),
+            ("missing placeholder", &[7, 8], url.as_str()),
+            ("already expanded", &[7, 10, 10, 8], url.as_str()),
+        ] {
+            assert!(
+                preprocessor
+                    .data_url_image_routing(token_ids, &[url])
+                    .is_none(),
+                "{name}"
+            );
+        }
+        preprocessor.routing_prepend_bos = Some(1);
+        assert!(
+            preprocessor
+                .data_url_image_routing(&[7, 10, 8], &[&url])
+                .is_none(),
+            "BOS prepend is unverified for Generate"
         );
     }
 

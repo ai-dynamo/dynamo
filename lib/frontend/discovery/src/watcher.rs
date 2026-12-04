@@ -865,6 +865,7 @@ impl ModelWatcher {
                                 .expect("chat preprocessor requires runtime configurations"),
                         )?,
                     };
+                    worker_set.chat_preprocessor = Some(preprocessor.clone());
                     Some(
                         routing
                             .build_pipeline::<
