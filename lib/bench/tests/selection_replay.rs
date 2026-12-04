@@ -136,28 +136,28 @@ fn replays_every_request_through_the_frontend_lifecycle() {
 
 #[test]
 fn saturation_runs_on_while_the_router_queues() {
-    // Queue whenever every rank has prefill in flight, with few admission slots, so
-    // queued requests hold every slot while they wait on engine actions.
-    let corpus =
-        Arc::new(corpus::generate(Path::new(MOONCAKE_TRACE), &params(512, 32), 4).unwrap());
-    let result = replay(
-        &corpus,
-        Mode::Saturation {
-            admission_window: 4,
-        },
-        Some(0.0),
-    );
+    // Queue whenever every rank has prefill in flight, with fewer admission slots
+    // than the router parks requests. No warmup, so the lanes' first requests, four
+    // to a rank, are window requests.
+    let admission_window = 2;
+    let params = WorkloadParams {
+        warmup_ms: 0,
+        ..params(512, 32)
+    };
+    let corpus = Arc::new(corpus::generate(Path::new(MOONCAKE_TRACE), &params, 4).unwrap());
+    let result = replay(&corpus, Mode::Saturation { admission_window }, Some(0.0));
     assert_eq!(result.failed, 0, "{:?}", result.failure_samples);
     assert_eq!(result.admitted + result.rejected, result.window_requests);
-    // Queued admissions held every slot at least once, and trace time ran on.
-    assert!(result.stall_advances > 0, "the router never queued");
-    // With the router queueing and nothing of the bench's in flight, a stall does not
-    // wait the full timeout out.
+    // A parked request waits on an engine action, which only trace time brings, and
+    // trace time moves only as requests are issued. So parked requests hold no
+    // admission slot: requests were issued with a window's worth already parked.
+    let queued = result
+        .admissions_queued
+        .expect("window requests were issued");
     assert!(
-        result.stall_wait_ns < result.stall_advances * engine::STALL_NS,
-        "{} stalls waited {} ns",
-        result.stall_advances,
-        result.stall_wait_ns
+        queued.max >= admission_window as u64,
+        "at most {} requests were parked as one was issued",
+        queued.max
     );
 }
 
