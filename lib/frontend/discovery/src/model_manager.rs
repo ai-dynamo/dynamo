@@ -43,18 +43,16 @@ use crate::types::{
         audios::OpenAIAudiosStreamingEngine,
         chat_completions::OpenAIChatCompletionsStreamingEngine,
         classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
-        embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
-        images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
-        rerank::OpenAIRerankStreamingEngine, transcriptions::OpenAITranscriptionsStreamingEngine,
-        videos::OpenAIVideosStreamingEngine,
+        embeddings::OpenAIEmbeddingsStreamingEngine, images::OpenAIImagesStreamingEngine,
+        pooling::OpenAIPoolingStreamingEngine, rerank::OpenAIRerankStreamingEngine,
+        transcriptions::OpenAITranscriptionsStreamingEngine, videos::OpenAIVideosStreamingEngine,
     },
 };
 use crate::{lora::host::LoraHost, shared_cache::HicacheSharedKvCache};
-use dynamo_lora::{LoraFilter, load_estimator::LoadEstimator};
+use dynamo_lora::LoraFilter;
 use dynamo_model_card::{
     local_model::runtime_config::{
-        DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig,
-        VLLM_INFERENCE_V1_GENERATE_CAPABILITY, topology_taint,
+        DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig, topology_taint,
     },
     model_card::ModelDeploymentCard,
     model_type::ModelType,
@@ -301,7 +299,7 @@ impl ModelManager {
     // -- Model access --
 
     /// Get or create a Model for the given name.
-    pub fn get_or_create_model(&self, model_name: &str) -> Arc<Model> {
+    fn get_or_create_model(&self, model_name: &str) -> Arc<Model> {
         self.models
             .entry(model_name.to_string())
             .or_insert_with(|| Arc::new(Model::new(model_name.to_string())))
@@ -350,12 +348,6 @@ impl ModelManager {
             .collect::<Vec<_>>();
         views.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         views
-    }
-
-    fn get_model_internal(&self, model_name: &str) -> Option<Arc<Model>> {
-        self.models
-            .get(model_name)
-            .map(|entry| entry.value().clone())
     }
 
     /// Reject a local model registration that would claim an alias-reserved name.
@@ -427,6 +419,7 @@ impl ModelManager {
     /// Logs a warning and skips if a *different* primary already owns this name —
     /// this guards against operator misconfiguration where two unrelated models
     /// declare a colliding alias. The first claim wins; the second is rejected.
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_worker_set_arc(
         &self,
         model_name: &str,
@@ -514,22 +507,6 @@ impl ModelManager {
         }
     }
 
-    /// Remove a previously registered alias mapping once the alias has no WorkerSets.
-    pub fn unregister_alias_if_empty(&self, alias: &str, primary: &str) {
-        let _reservation = self.reservation_lock.lock();
-        if self
-            .models
-            .get(alias)
-            .is_some_and(|model| !model.is_empty())
-        {
-            return;
-        }
-
-        self.alias_to_primary
-            .remove_if(alias, |_, existing| existing == primary);
-        self.publish_catalog_locked();
-    }
-
     /// Return the primary (canonical) model name for `model`, resolving aliases.
     /// Returns `model` unchanged if it is not an alias.
     pub fn resolve_canonical_name(&self, model: &str) -> String {
@@ -539,14 +516,6 @@ impl ModelManager {
             .get(model)
             .cloned()
             .unwrap_or_else(|| model.to_string())
-    }
-
-    /// Whether `alias` is currently reserved as an alias of `primary`. Teardown
-    /// uses this to clean up only the alias names a deployment actually owns.
-    pub fn alias_belongs_to(&self, alias: &str, primary: &str) -> bool {
-        self.alias_to_primary
-            .get(alias)
-            .is_some_and(|owner| owner.value() == primary)
     }
 
     /// Remove a WorkerSet from a Model. Removes the Model if it becomes empty.
@@ -907,11 +876,6 @@ impl ModelManager {
             .collect()
     }
 
-    /// Return owned keys for cards in the published catalog.
-    pub fn get_model_card_keys(&self) -> Vec<String> {
-        self.catalog.load().cards.keys().cloned().collect()
-    }
-
     /// Compatibility path for explicit in-process callers. Discovery uses the atomic group
     /// lifecycle methods above and never publishes a card independently.
     pub fn save_model_card(&self, key: &str, card: ModelDeploymentCard) -> anyhow::Result<()> {
@@ -919,15 +883,6 @@ impl ModelManager {
         self.cards.insert(key.to_string(), Arc::new(card));
         self.publish_catalog_locked();
         Ok(())
-    }
-
-    /// Remove and return model card for this instance's key. We do this when the instance stops.
-    pub fn get_model_card(&self, key: &str) -> Option<ModelDeploymentCard> {
-        self.catalog
-            .load()
-            .cards
-            .get(key)
-            .map(|card| (**card).clone())
     }
 
     pub fn remove_model_card(&self, key: &str) -> Option<ModelDeploymentCard> {
@@ -941,33 +896,8 @@ impl ModelManager {
 
     // -- Engine accessors (delegate through Model → WorkerSet) --
 
-    /// Check if a decode model (chat or completions) is registered
-    pub fn has_decode_model(&self, model: &str) -> bool {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .is_some_and(|m| m.has_decode_engine())
-    }
-
-    /// Check if a prefill model is registered
-    pub fn has_prefill_model(&self, model: &str) -> bool {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .is_some_and(|m| m.has_prefill())
-    }
-
-    /// Check if any model (decode or prefill) is registered.
-    pub fn has_model_any(&self, model: &str) -> bool {
-        self.has_decode_model(model) || self.has_prefill_model(model)
-    }
-
     /// Check if any engine (chat, completions, embeddings, images, etc.) is
-    /// registered under this exact model name. Case-sensitive. Distinct from
-    /// [`has_model_any`](Self::has_model_any), which checks specifically for a
-    /// decode or prefill engine.
+    /// registered under this exact model name. Case-sensitive.
     pub fn has_registered_model(&self, model: &str) -> bool {
         self.catalog.load().models.contains_key(model)
     }
@@ -1080,72 +1010,12 @@ impl ModelManager {
             .collect()
     }
 
-    pub fn list_embeddings_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_embeddings_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub fn list_classify_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_classify_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub fn list_pooling_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_pooling_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub fn list_rerank_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_rerank_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
     pub fn list_tensor_models(&self) -> Vec<String> {
         self.catalog
             .load()
             .models
             .iter()
             .filter(|(_, model)| model.has_tensor_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub fn list_images_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_images_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub fn list_audios_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_audios_engine())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1160,36 +1030,6 @@ impl ModelManager {
             .collect()
     }
 
-    pub fn list_videos_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_videos_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub fn list_realtime_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_realtime_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub fn list_generate_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_generate_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
     /// List Generate models with an engine that advertises `capability`.
     pub fn list_generate_models_for_capability(&self, capability: &str) -> Vec<String> {
         self.catalog
@@ -1197,16 +1037,6 @@ impl ModelManager {
             .models
             .iter()
             .filter(|(_, model)| model.has_generate_engine_for_capability(capability))
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub fn list_prefill_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_prefill())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1284,18 +1114,6 @@ impl ModelManager {
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
             .get_rerank_engine()
-    }
-
-    pub fn get_completions_engine(
-        &self,
-        model: &str,
-    ) -> Result<OpenAICompletionsStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_completions_engine()
     }
 
     pub fn get_chat_completions_engine(
@@ -1396,31 +1214,6 @@ impl ModelManager {
             .get_realtime_engine()
     }
 
-    pub fn get_generate_engine(
-        &self,
-        model: &str,
-    ) -> Result<GenerateStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_generate_engine()
-    }
-    /// Get a Generate engine for `model` from a worker advertising `capability`.
-    pub fn get_generate_engine_for_capability(
-        &self,
-        model: &str,
-        capability: &str,
-    ) -> Result<GenerateStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_generate_engine_for_capability(capability)
-    }
-
     /// Select a Generate engine and its routing metadata from one worker set
     /// that advertises `capability`.
     pub fn get_generate_engine_for_capability_with_routing(
@@ -1469,43 +1262,6 @@ impl ModelManager {
     }
 
     // -- Combined engine + parsing options (atomically from one WorkerSet) --
-
-    pub fn get_chat_completions_engine_with_parsing(
-        &self,
-        model: &str,
-    ) -> Result<
-        (
-            OpenAIChatCompletionsStreamingEngine,
-            dynamo_frontend_protocols::openai::ParsingOptions,
-        ),
-        ModelManagerError,
-    > {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_parsing()
-    }
-
-    pub fn get_chat_completions_engine_with_parsing_for_capability(
-        &self,
-        model: &str,
-        capability: &str,
-    ) -> Result<
-        Option<(
-            OpenAIChatCompletionsStreamingEngine,
-            dynamo_frontend_protocols::openai::ParsingOptions,
-        )>,
-        ModelManagerError,
-    > {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_parsing_for_capability(capability)
-    }
 
     pub fn get_chat_completions_selection(
         &self,
@@ -1562,24 +1318,6 @@ impl ModelManager {
             .get_completions_engine_with_parsing()
     }
 
-    pub fn get_generate_engine_with_parsing(
-        &self,
-        model: &str,
-    ) -> Result<
-        (
-            GenerateStreamingEngine,
-            dynamo_frontend_protocols::openai::ParsingOptions,
-        ),
-        ModelManagerError,
-    > {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_generate_engine_with_parsing()
-    }
-
     // -- Convenience methods for in-process models (http.rs, grpc.rs) --
     // These create a WorkerSet with a default namespace for local models.
     // Synthetic in-process worker sets are always `Aggregated` (they own
@@ -1604,7 +1342,7 @@ impl ModelManager {
         card_checksum: &str,
         engine: OpenAIChatCompletionsStreamingEngine,
     ) -> Result<(), ModelManagerError> {
-        self.add_chat_completions_model_with_card(
+        self.add_chat_completions_model_with_card_inner(
             model,
             card_checksum,
             Self::aggregated_local_card(),
@@ -1618,7 +1356,18 @@ impl ModelManager {
     /// synthetic aggregated in-process worker.
     ///
     /// In-process inputs register the default card; Mistral v11+ needs discovered workers.
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_chat_completions_model_with_card(
+        &self,
+        model: &str,
+        card_checksum: &str,
+        card: ModelDeploymentCard,
+        engine: OpenAIChatCompletionsStreamingEngine,
+    ) -> Result<(), ModelManagerError> {
+        self.add_chat_completions_model_with_card_inner(model, card_checksum, card, engine)
+    }
+
+    fn add_chat_completions_model_with_card_inner(
         &self,
         model: &str,
         card_checksum: &str,
@@ -1667,30 +1416,7 @@ impl ModelManager {
         Ok(())
     }
 
-    pub fn add_embeddings_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: OpenAIEmbeddingsStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_embeddings_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_embeddings_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.embeddings_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_classify_model(
         &self,
         model: &str,
@@ -1715,6 +1441,7 @@ impl ModelManager {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_pooling_model(
         &self,
         model: &str,
@@ -1739,6 +1466,7 @@ impl ModelManager {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_rerank_model(
         &self,
         model: &str,
@@ -1786,6 +1514,7 @@ impl ModelManager {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_images_model(
         &self,
         model: &str,
@@ -1810,6 +1539,7 @@ impl ModelManager {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_videos_model(
         &self,
         model: &str,
@@ -1834,6 +1564,7 @@ impl ModelManager {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_audios_model(
         &self,
         model: &str,
@@ -1858,6 +1589,7 @@ impl ModelManager {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_transcriptions_model(
         &self,
         model: &str,
@@ -1882,6 +1614,7 @@ impl ModelManager {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_realtime_model(
         &self,
         model: &str,
@@ -1906,11 +1639,12 @@ impl ModelManager {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn add_generate_model(
         &self,
         model: &str,
         card_checksum: &str,
-        engine: GenerateStreamingEngine,
+        engine: crate::types::openai::generate::GenerateStreamingEngine,
     ) -> Result<(), ModelManagerError> {
         let _reservation = self.reservation_lock.lock();
         self.ensure_name_not_alias(model)?;
@@ -1921,7 +1655,8 @@ impl ModelManager {
         let namespace = format!("__local_generate_{}", model);
         let mut card = Self::aggregated_local_card();
         card.runtime_config.runtime_data.insert(
-            VLLM_INFERENCE_V1_GENERATE_CAPABILITY.to_string(),
+            dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY
+                .to_string(),
             serde_json::Value::Bool(true),
         );
         let mut ws = WorkerSet::new(namespace.clone(), card_checksum.to_string(), card);
@@ -1931,41 +1666,7 @@ impl ModelManager {
         Ok(())
     }
 
-    pub fn add_prefill_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_prefill() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_prefill_{}", model);
-        let mut card = ModelDeploymentCard::default();
-        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Prefill);
-        card.needs = vec![vec![
-            dynamo_router_protocol::worker_type::WorkerType::Decode,
-        ]];
-        let ws = WorkerSet::new(namespace.clone(), card_checksum.to_string(), card);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
     // -- Model removal --
-
-    /// Remove a model entirely (all its WorkerSets).
-    /// Returns the removed Model, or None if not found.
-    pub fn remove_model(&self, model: &str) -> Option<Arc<Model>> {
-        let _reservation = self.reservation_lock.lock();
-        let removed = self.models.remove(model).map(|(_, value)| value);
-        if removed.is_some() {
-            self.publish_catalog_locked();
-        }
-        removed
-    }
 
     // Per-type remove methods for in-process models (used by Python bindings).
     // These remove the specific synthetic WorkerSet created by the corresponding add_*_model method.
@@ -1986,69 +1687,6 @@ impl ModelManager {
 
     pub fn remove_tensor_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_tensor_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_embeddings_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_embeddings_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_classify_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_classify_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_pooling_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_pooling_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_rerank_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_rerank_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_images_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_images_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_videos_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_videos_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_realtime_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_realtime_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_transcriptions_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_transcriptions_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_generate_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_generate_{}", model);
         self.remove_worker_set(model, &namespace)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
@@ -2076,131 +1714,6 @@ impl ModelManager {
                 cache
             })
             .clone()
-    }
-
-    pub fn remove_hicache_caches(&self, namespace: &str, component: &str) {
-        let endpoint_ids = self
-            .hicache_caches
-            .iter()
-            .filter(|entry| {
-                entry.key().namespace == namespace && entry.key().component == component
-            })
-            .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
-
-        for endpoint_id in endpoint_ids {
-            if let Some((_, cache)) = self.hicache_caches.remove(&endpoint_id) {
-                cache.shutdown();
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn kv_chooser_for(
-        &self,
-        endpoint: &Endpoint,
-        kv_cache_block_size: u32,
-        kv_router_config: Option<KvRouterConfig>,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        metric_worker_type: &'static str,
-        model_name: Option<String>,
-        is_eagle: bool,
-    ) -> anyhow::Result<Arc<KvRouter>> {
-        self.kv_chooser_for_with_worker_role(
-            endpoint,
-            kv_cache_block_size,
-            kv_router_config,
-            prefill_load_estimator,
-            None,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn kv_chooser_for_with_worker_role(
-        &self,
-        endpoint: &Endpoint,
-        kv_cache_block_size: u32,
-        kv_router_config: Option<KvRouterConfig>,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        worker_role: Option<WorkerType>,
-        metric_worker_type: &'static str,
-        model_name: Option<String>,
-        is_eagle: bool,
-    ) -> anyhow::Result<Arc<KvRouter>> {
-        self.kv_chooser_for_with_policy(
-            endpoint,
-            kv_cache_block_size,
-            SelectionPolicySource::Registry,
-            kv_router_config,
-            prefill_load_estimator,
-            worker_role,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-        )
-        .await
-    }
-
-    /// Construct a KV chooser with a selector resolved by the router host at startup.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn kv_chooser_for_with_policy(
-        &self,
-        endpoint: &Endpoint,
-        kv_cache_block_size: u32,
-        policy: SelectionPolicySource,
-        kv_router_config: Option<KvRouterConfig>,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        worker_role: Option<WorkerType>,
-        metric_worker_type: &'static str,
-        model_name: Option<String>,
-        is_eagle: bool,
-    ) -> anyhow::Result<Arc<KvRouter>> {
-        let client = endpoint.client().await?;
-        let parent_token = endpoint.component().drt().child_token();
-        let scheduler_load =
-            dynamo_state_sync::load::SchedulerLoadSender::disabled(parent_token.child_token());
-        self.kv_chooser_for_with_policy_and_client(
-            client,
-            kv_cache_block_size,
-            policy,
-            kv_router_config,
-            prefill_load_estimator,
-            worker_role,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-            scheduler_load,
-            parent_token,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn managed_kv_router_for(
-        &self,
-        endpoint: &Endpoint,
-        kv_cache_block_size: u32,
-        kv_router_config: Option<KvRouterConfig>,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        metric_worker_type: &'static str,
-        model_name: Option<String>,
-        is_eagle: bool,
-    ) -> anyhow::Result<dynamo_router_host::ManagedKvRouter> {
-        self.managed_kv_router_for_with_worker_role(
-            endpoint,
-            kv_cache_block_size,
-            kv_router_config,
-            prefill_load_estimator,
-            None,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-        )
-        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2462,13 +1975,6 @@ impl ModelManager {
             .clone()
     }
 
-    pub fn lora_load_estimator_for(&self, endpoint_id: &EndpointId) -> Arc<LoadEstimator> {
-        self.lora.as_ref().map_or_else(
-            || Arc::new(LoadEstimator::new()),
-            |lora| lora.domain(endpoint_id).load_estimator.clone(),
-        )
-    }
-
     pub(crate) fn lora_demand_for(&self, endpoint_id: &EndpointId) -> Option<Arc<LoraDemand>> {
         self.lora
             .as_ref()
@@ -2525,7 +2031,7 @@ impl ModelManager {
     /// caller holds `reservation_lock`; target clearing is synchronous and
     /// happens before the catalog pointer is published.
     fn reconcile_discovery_topology(&self, model_name: &str, namespace: &str) {
-        let Some(model) = self.get_model_internal(model_name) else {
+        let Some(model) = self.get_model(model_name) else {
             return;
         };
         let worker_sets = model
@@ -2710,15 +2216,6 @@ impl ModelManager {
             }
         };
         coordinator.subscribe()
-    }
-
-    /// Whether any worker on this endpoint advertises a required KV-transfer topology policy.
-    pub fn has_kv_transfer_required_routing_policy(&self, endpoint_id: &EndpointId) -> bool {
-        let Some(rx) = self.runtime_configs.get(endpoint_id) else {
-            return false;
-        };
-        let configs = rx.borrow();
-        has_required_kv_transfer_policy(&configs)
     }
 
     /// What the prefill hop needs from a selected prefill worker's runtime config, in one read
@@ -3181,16 +2678,24 @@ mod tests {
                     (WORKER_TYPE_PREFILL, WorkerType::Prefill),
                     (WORKER_TYPE_DECODE, WorkerType::Decode),
                 ] {
+                    let client = endpoint.client().await.unwrap();
+                    let parent_token = endpoint.component().drt().child_token();
+                    let scheduler_load = dynamo_state_sync::load::SchedulerLoadSender::disabled(
+                        parent_token.child_token(),
+                    );
                     let router = manager
-                        .kv_chooser_for_with_worker_role(
-                            &endpoint,
+                        .kv_chooser_for_with_policy_and_client(
+                            client,
                             16,
+                            SelectionPolicySource::Registry,
                             Some(config.clone()),
                             None,
                             Some(role),
                             metric_type,
                             Some("lora-chooser-role".into()),
                             false,
+                            scheduler_load,
+                            parent_token,
                         )
                         .await
                         .unwrap();
@@ -3250,15 +2755,23 @@ mod tests {
             skip_initial_worker_wait: true,
             ..Default::default()
         };
+        let client = endpoint.client().await.unwrap();
+        let parent_token = endpoint.component().drt().child_token();
+        let scheduler_load =
+            dynamo_state_sync::load::SchedulerLoadSender::disabled(parent_token.child_token());
         let router = manager
-            .kv_chooser_for(
-                &endpoint,
+            .kv_chooser_for_with_policy_and_client(
+                client,
                 16,
+                SelectionPolicySource::Registry,
                 Some(config),
+                None,
                 None,
                 dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE,
                 Some("test-model".to_string()),
                 false,
+                scheduler_load,
+                parent_token,
             )
             .await
             .unwrap();
@@ -3637,8 +3150,9 @@ mod tests {
         assert!(tracker_a.is_loaded(&adapter.name, &worker));
         assert!(!tracker_b.is_loaded(&adapter.name, &worker));
 
-        let estimator_a = manager.lora_load_estimator_for(&endpoint_a);
-        let estimator_b = manager.lora_load_estimator_for(&endpoint_b);
+        let lora = manager.lora.as_ref().unwrap();
+        let estimator_a = lora.domain(&endpoint_a).load_estimator.clone();
+        let estimator_b = lora.domain(&endpoint_b).load_estimator.clone();
         estimator_a.increment_load(&adapter.name);
 
         assert_eq!(estimator_a.get_current_load().get(&adapter.name), Some(&1));
@@ -3690,32 +3204,6 @@ mod tests {
     }
 
     #[test]
-    fn kv_transfer_required_policy_presence_ignores_preferred_policy() {
-        let mm = ModelManager::new();
-        let endpoint_id = EndpointId::from("test.prefill.generate");
-
-        insert_runtime_configs(
-            &mm,
-            &endpoint_id,
-            HashMap::from([(
-                7,
-                topology_runtime_config(KvTransferEnforcement::Preferred, Some(0.85)),
-            )]),
-        );
-        assert!(!mm.has_kv_transfer_required_routing_policy(&endpoint_id));
-
-        insert_runtime_configs(
-            &mm,
-            &endpoint_id,
-            HashMap::from([(
-                7,
-                topology_runtime_config(KvTransferEnforcement::Required, None),
-            )]),
-        );
-        assert!(mm.has_kv_transfer_required_routing_policy(&endpoint_id));
-    }
-
-    #[test]
     fn kv_transfer_constraints_missing_selected_worker_fails_closed_for_required_policy() {
         let mm = ModelManager::new();
         let endpoint_id = EndpointId::from("test.prefill.generate");
@@ -3763,7 +3251,7 @@ mod tests {
         let model = mm.get_model("llama");
         assert!(model.is_some());
         let model = model.unwrap();
-        assert!(model.has_worker_set("ns1"));
+        assert!(model.get_worker_set("ns1").is_some());
         assert_eq!(model.worker_set_count(), 1);
     }
 
@@ -3800,8 +3288,8 @@ mod tests {
 
         // Model should still exist with ns2
         let model = mm.get_model("llama").unwrap();
-        assert!(!model.has_worker_set("ns1"));
-        assert!(model.has_worker_set("ns2"));
+        assert!(model.get_worker_set("ns1").is_none());
+        assert!(model.get_worker_set("ns2").is_some());
         assert_eq!(model.worker_set_count(), 1);
     }
 
@@ -3819,38 +3307,6 @@ mod tests {
 
         // Model should still exist (ns1 still there)
         assert!(mm.get_model("llama").is_some());
-    }
-
-    #[test]
-    fn remove_hicache_caches_cancels_only_the_removed_component() {
-        let manager = ModelManager::new();
-        let (_tx, runtime_configs) =
-            tokio::sync::watch::channel(HashMap::<WorkerId, ModelRuntimeConfig>::new());
-        let cancelled = tokio_util::sync::CancellationToken::new();
-        let retained = tokio_util::sync::CancellationToken::new();
-        manager.hicache_caches.insert(
-            EndpointId::from("ns.worker.generate"),
-            HicacheSharedKvCache::new_with_cancellation(runtime_configs.clone(), cancelled.clone()),
-        );
-        manager.hicache_caches.insert(
-            EndpointId::from("ns.other.generate"),
-            HicacheSharedKvCache::new_with_cancellation(runtime_configs, retained.clone()),
-        );
-
-        manager.remove_hicache_caches("ns", "worker");
-
-        assert!(cancelled.is_cancelled());
-        assert!(!retained.is_cancelled());
-        assert!(
-            !manager
-                .hicache_caches
-                .contains_key(&EndpointId::from("ns.worker.generate"))
-        );
-        assert!(
-            manager
-                .hicache_caches
-                .contains_key(&EndpointId::from("ns.other.generate"))
-        );
     }
 
     #[test]
@@ -3975,54 +3431,12 @@ mod tests {
     }
 
     #[test]
-    fn test_alias_belongs_to_identifies_owner() {
-        let mm = ModelManager::new();
-        assert!(mm.register_alias("chat", "llama"));
-
-        assert!(mm.alias_belongs_to("chat", "llama"));
-        // Not owned by a different primary, and a non-alias name is owned by nobody.
-        assert!(!mm.alias_belongs_to("chat", "other"));
-        assert!(!mm.alias_belongs_to("not-an-alias", "llama"));
-
-        // A live primary named "chat" (a different deployment) is not an alias of
-        // "llama" — so a "llama" teardown must not treat "chat" as its own.
-        let mm2 = ModelManager::new();
-        mm2.add_worker_set("chat", "ns1", make_worker_set("ns1", "abc"));
-        assert!(!mm2.alias_belongs_to("chat", "llama"));
-    }
-
-    #[test]
     fn test_primary_registration_succeeds_for_unreserved_name() {
         let mm = ModelManager::new();
         assert!(mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc")));
         assert!(mm.get_model("llama").is_some());
         // A second worker set for the same primary is fine (replicas share a name).
         assert!(mm.add_worker_set("llama", "ns2", make_worker_set("ns2", "abc")));
-    }
-
-    #[test]
-    fn test_unregister_alias_if_empty_keeps_mapping_with_remaining_worker_sets() {
-        let mm = ModelManager::new();
-        assert!(mm.register_alias("llama-alias", "llama"));
-
-        assert!(mm.add_worker_set_arc(
-            "llama-alias",
-            "ns1",
-            Arc::new(make_worker_set("ns1", "abc")),
-        ));
-        assert!(mm.add_worker_set_arc(
-            "llama-alias",
-            "ns2",
-            Arc::new(make_worker_set("ns2", "abc")),
-        ));
-
-        mm.remove_worker_set("llama-alias", "ns1");
-        mm.unregister_alias_if_empty("llama-alias", "llama");
-        assert_eq!(mm.resolve_canonical_name("llama-alias"), "llama");
-
-        mm.remove_worker_set("llama-alias", "ns2");
-        mm.unregister_alias_if_empty("llama-alias", "llama");
-        assert_eq!(mm.resolve_canonical_name("llama-alias"), "llama-alias");
     }
 
     #[test]
@@ -4038,17 +3452,6 @@ mod tests {
     fn test_remove_model_if_empty_noop_when_missing() {
         let mm = ModelManager::new();
         mm.remove_model_if_empty("nonexistent"); // Should not panic
-    }
-
-    #[test]
-    fn test_remove_model() {
-        let mm = ModelManager::new();
-        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
-        mm.add_worker_set("llama", "ns2", make_worker_set("ns2", "abc"));
-
-        let removed = mm.remove_model("llama");
-        assert!(removed.is_some());
-        assert!(mm.get_model("llama").is_none());
     }
 
     #[test]
@@ -4068,41 +3471,11 @@ mod tests {
 
         manager.add_worker_set("llama", "second", make_worker_set("second", "same"));
 
-        assert!(model.has_worker_set("second"));
+        assert!(model.get_worker_set("second").is_some());
         assert!(Arc::ptr_eq(&model, &manager.get_model("llama").unwrap()));
     }
 
     // -- Model listing and filtering tests --
-
-    #[test]
-    fn test_has_decode_model() {
-        let mm = ModelManager::new();
-
-        // No model → false
-        assert!(!mm.has_decode_model("llama"));
-
-        // Prefill-only set (no engines) → false
-        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
-        assert!(!mm.has_decode_model("llama"));
-    }
-
-    #[test]
-    fn test_has_prefill_model() {
-        let mm = ModelManager::new();
-
-        // Prefill set = no engines
-        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
-        assert!(mm.has_prefill_model("llama"));
-    }
-
-    #[test]
-    fn test_has_model_any() {
-        let mm = ModelManager::new();
-        assert!(!mm.has_model_any("llama"));
-
-        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
-        assert!(mm.has_model_any("llama")); // has prefill
-    }
 
     #[test]
     fn test_metric_model_for_resolves_to_sentinel_for_unknown() {
@@ -4155,11 +3528,14 @@ mod tests {
 
         mm.add_realtime_model("rt-echo", "0", engine.clone())
             .unwrap();
-        assert!(mm.list_realtime_models().contains(&"rt-echo".to_string()));
+        assert!(mm.has_registered_model("rt-echo"));
         assert!(mm.get_realtime_engine("rt-echo").is_ok());
 
-        mm.remove_realtime_model("rt-echo").unwrap();
-        assert!(!mm.list_realtime_models().contains(&"rt-echo".to_string()));
+        assert!(
+            mm.remove_worker_set("rt-echo", "__local_realtime_rt-echo")
+                .is_some()
+        );
+        assert!(!mm.has_registered_model("rt-echo"));
         assert!(matches!(
             mm.get_realtime_engine("rt-echo"),
             Err(ModelManagerError::ModelNotFound(_))
@@ -4185,18 +3561,6 @@ mod tests {
             mm.get_realtime_engine("does-not-exist"),
             Err(ModelManagerError::ModelNotFound(_))
         ));
-    }
-
-    #[test]
-    fn test_list_prefill_models() {
-        let mm = ModelManager::new();
-        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
-        mm.add_worker_set("gpt", "ns1", make_worker_set("ns1", "def"));
-
-        let prefill = mm.list_prefill_models();
-        assert_eq!(prefill.len(), 2);
-        assert!(prefill.contains(&"llama".to_string()));
-        assert!(prefill.contains(&"gpt".to_string()));
     }
 
     // -- Model card tests --
@@ -5200,12 +4564,15 @@ mod tests {
         assert!(mm.list_transcriptions_models().contains(&"stt".to_string()));
         assert!(mm.get_transcriptions_engine("stt").is_ok());
 
-        mm.remove_transcriptions_model("stt").unwrap();
+        assert!(
+            mm.remove_worker_set("stt", "__local_transcriptions_stt")
+                .is_some()
+        );
         assert!(!mm.list_transcriptions_models().contains(&"stt".to_string()));
-        assert!(matches!(
-            mm.remove_transcriptions_model("stt"),
-            Err(ModelManagerError::ModelNotFound(_))
-        ));
+        assert!(
+            mm.remove_worker_set("stt", "__local_transcriptions_stt")
+                .is_none()
+        );
     }
 
     /// Registers one model that occupies `model_type`. Returns false when this test has no
@@ -5217,7 +4584,14 @@ mod tests {
         } else if model_type == ModelType::Completions {
             manager.add_completions_model(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Embedding {
-            manager.add_embeddings_model(name, "ck", Arc::new(UncalledEngine))
+            let mut ws = WorkerSet::new(
+                format!("__local_embeddings_{name}"),
+                "ck".to_string(),
+                ModelManager::aggregated_local_card(),
+            );
+            ws.embeddings_engine = Some(Arc::new(UncalledEngine));
+            assert!(manager.add_worker_set(name, &format!("__local_embeddings_{name}"), ws));
+            Ok(())
         } else if model_type == ModelType::Images {
             manager.add_images_model(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Audios {

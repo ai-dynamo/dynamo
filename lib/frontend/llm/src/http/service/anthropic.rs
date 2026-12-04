@@ -1630,11 +1630,7 @@ mod tests {
                 .add_chat_completions_model(model, model, engine.clone())
                 .unwrap();
         }
-        assert!(state.manager().register_alias("alias", "original"));
-        let selection = state.manager().get_chat_completions_selection("alias");
-        state
-            .manager()
-            .unregister_alias_if_empty("alias", "original");
+        let selection = state.manager().get_chat_completions_selection("original");
         assert!(state.manager().register_alias("alias", "replacement"));
         assert_eq!(
             state.manager().resolve_canonical_name("alias"),

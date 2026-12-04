@@ -639,7 +639,9 @@ mod tests {
 
         // The watcher drops the model from the manager before it emits the removal,
         // so the frontend observes the post-removal catalog.
-        manager.remove_model("base-model-adapter");
+        manager
+            .remove_chat_completions_model("base-model-adapter")
+            .unwrap();
         update_http_endpoints(service.clone(), ModelUpdate::Removed(adapter_card)).unwrap();
         assert!(
             service.model_endpoint_enabled(EndpointType::Chat),
@@ -654,7 +656,7 @@ mod tests {
             "unloading one adapter must leave /v1/messages serving the base model"
         );
 
-        manager.remove_model("base-model");
+        manager.remove_chat_completions_model("base-model").unwrap();
         update_http_endpoints(service.clone(), ModelUpdate::Removed(base_card)).unwrap();
         assert!(
             !service.model_endpoint_enabled(EndpointType::Chat),

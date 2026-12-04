@@ -194,7 +194,7 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(name: String) -> Self {
+    pub(crate) fn new(name: String) -> Self {
         Self {
             name,
             worker_sets: ArcSwap::from_pointee(WorkerSetMap::new()),
@@ -210,12 +210,8 @@ impl Model {
         result
     }
 
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
     /// Add a WorkerSet to this model.
-    pub fn add_worker_set(&self, namespace: String, worker_set: Arc<WorkerSet>) {
+    pub(crate) fn add_worker_set(&self, namespace: String, worker_set: Arc<WorkerSet>) {
         tracing::info!(
             model = %self.name,
             namespace = %namespace,
@@ -226,16 +222,7 @@ impl Model {
         });
     }
 
-    /// Check whether a candidate checksum is compatible with an existing WorkerSet
-    /// identified by `ws_key`.
-    pub fn is_checksum_compatible(&self, ws_key: &str, candidate_checksum: &str) -> bool {
-        match self.worker_sets.load().get(ws_key) {
-            Some(existing_ws) => existing_ws.mdcsum() == candidate_checksum,
-            None => true,
-        }
-    }
-
-    pub fn remove_worker_set(&self, namespace: &str) -> Option<Arc<WorkerSet>> {
+    pub(crate) fn remove_worker_set(&self, namespace: &str) -> Option<Arc<WorkerSet>> {
         let (removed, remaining_sets) = self
             .update_worker_sets(|worker_sets| (worker_sets.remove(namespace), worker_sets.len()));
         if removed.is_some() {
@@ -249,19 +236,16 @@ impl Model {
         removed
     }
 
-    pub fn has_worker_set(&self, namespace: &str) -> bool {
-        self.worker_sets.load().contains_key(namespace)
-    }
-
-    pub fn get_worker_set(&self, namespace: &str) -> Option<Arc<WorkerSet>> {
+    pub(crate) fn get_worker_set(&self, namespace: &str) -> Option<Arc<WorkerSet>> {
         self.worker_sets.load().get(namespace).cloned()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.worker_sets.load().is_empty()
     }
 
-    pub fn worker_set_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn worker_set_count(&self) -> usize {
         self.worker_sets.load().len()
     }
 
@@ -285,20 +269,12 @@ impl Model {
         }
     }
 
-    /// Check if this model has any decode engine (chat or completions) across any WorkerSet.
-    pub fn has_decode_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_decode_engine())
-    }
-
     /// Largest log-probability count a request to this model may ask for: the
     /// smallest limit among the WorkerSets that receive the count (decode,
     /// and prefill, which gets the same request), so admission does not
     /// depend on where the request is routed. The OpenAI limit when the
     /// model has no such WorkerSet.
-    pub fn max_logprobs(&self) -> u8 {
+    pub(crate) fn max_logprobs(&self) -> u8 {
         self.worker_sets
             .load()
             .values()
@@ -306,14 +282,6 @@ impl Model {
             .map(|worker_set| worker_set.max_logprobs())
             .min()
             .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
-    }
-
-    /// Check if this model tracks prefill (any WorkerSet is a prefill set).
-    pub fn has_prefill(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.is_prefill_set())
     }
 
     /// Check if any WorkerSet has a chat engine.
@@ -421,14 +389,14 @@ impl Model {
     }
 
     /// Check whether a chat worker also advertises `capability`.
-    pub fn has_chat_engine_for_capability(&self, capability: &str) -> bool {
+    fn has_chat_engine_for_capability(&self, capability: &str) -> bool {
         self.worker_sets.load().values().any(|worker_set| {
             worker_set.has_chat_engine() && worker_set.supports_runtime_capability(capability)
         })
     }
 
     /// Check whether a Generate worker also advertises `capability`.
-    pub fn has_generate_engine_for_capability(&self, capability: &str) -> bool {
+    pub(crate) fn has_generate_engine_for_capability(&self, capability: &str) -> bool {
         self.worker_sets.load().values().any(|worker_set| {
             worker_set.has_generate_engine() && worker_set.supports_runtime_capability(capability)
         })
@@ -446,6 +414,7 @@ impl Model {
 
     /// Distinct namespaces represented by this model's WorkerSets, sorted.
     /// Each namespace identifies one deployment of the model.
+    #[cfg(any(test, feature = "testing"))]
     pub fn distinct_namespaces_sorted(&self) -> Vec<String> {
         Self::sorted_namespaces(&self.worker_sets.load())
             .into_iter()
@@ -500,7 +469,8 @@ impl Model {
     ///
     /// TODO(v1.5): Remove this branch with the legacy MDC topology shims after
     /// the v1.2 compatibility window expires.
-    pub fn is_workers_ready(&self, namespace: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_workers_ready(&self, namespace: &str) -> bool {
         self.namespace_ready(&self.worker_sets.load(), namespace)
     }
 
@@ -550,7 +520,7 @@ impl Model {
 
     /// Return the namespace identifier of the first ready set of workers (in
     /// sorted order), or `None` if none are ready.
-    pub fn first_ready_workers(&self) -> Option<String> {
+    fn first_ready_workers(&self) -> Option<String> {
         let worker_sets = self.worker_sets.load();
         Self::sorted_namespaces(&worker_sets)
             .into_iter()
@@ -682,7 +652,7 @@ impl Model {
     }
 
     /// Whether this model should be visible in /v1/models.
-    pub fn is_displayable(&self) -> bool {
+    pub(crate) fn is_displayable(&self) -> bool {
         let worker_sets = self.worker_sets.load();
         let any_set_has_engine = worker_sets
             .values()
@@ -698,43 +668,44 @@ impl Model {
 
     // -- Engine accessors: select a WorkerSet, return its engine --
 
-    pub fn get_chat_engine(
+    pub(crate) fn get_chat_engine(
         &self,
     ) -> Result<OpenAIChatCompletionsStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.chat_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_chat_engine()))
     }
 
-    pub fn get_completions_engine(
-        &self,
-    ) -> Result<OpenAICompletionsStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.completions_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_completions_engine()))
-    }
-
-    pub fn get_embeddings_engine(
+    pub(crate) fn get_embeddings_engine(
         &self,
     ) -> Result<OpenAIEmbeddingsStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.embeddings_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_embeddings_engine()))
     }
 
-    pub fn get_classify_engine(&self) -> Result<OpenAIClassifyStreamingEngine, ModelManagerError> {
+    pub(crate) fn get_classify_engine(
+        &self,
+    ) -> Result<OpenAIClassifyStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.classify_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_classify_engine()))
     }
 
-    pub fn get_pooling_engine(&self) -> Result<OpenAIPoolingStreamingEngine, ModelManagerError> {
+    pub(crate) fn get_pooling_engine(
+        &self,
+    ) -> Result<OpenAIPoolingStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.pooling_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_pooling_engine()))
     }
 
-    pub fn get_rerank_engine(&self) -> Result<OpenAIRerankStreamingEngine, ModelManagerError> {
+    pub(crate) fn get_rerank_engine(
+        &self,
+    ) -> Result<OpenAIRerankStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.rerank_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_rerank_engine()))
     }
 
-    pub fn get_images_engine(&self) -> Result<OpenAIImagesStreamingEngine, ModelManagerError> {
+    pub(crate) fn get_images_engine(
+        &self,
+    ) -> Result<OpenAIImagesStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.images_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_images_engine()))
     }
@@ -768,49 +739,37 @@ impl Model {
         Ok(selection)
     }
 
-    pub fn get_videos_engine(&self) -> Result<OpenAIVideosStreamingEngine, ModelManagerError> {
+    pub(crate) fn get_videos_engine(
+        &self,
+    ) -> Result<OpenAIVideosStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.videos_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_videos_engine()))
     }
 
-    pub fn get_audios_engine(&self) -> Result<OpenAIAudiosStreamingEngine, ModelManagerError> {
+    pub(crate) fn get_audios_engine(
+        &self,
+    ) -> Result<OpenAIAudiosStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.audios_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_audios_engine()))
     }
 
-    pub fn get_transcriptions_engine(
+    pub(crate) fn get_transcriptions_engine(
         &self,
     ) -> Result<OpenAITranscriptionsStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.transcriptions_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_transcriptions_engine()))
     }
 
-    pub fn get_tensor_engine(&self) -> Result<TensorStreamingEngine, ModelManagerError> {
+    pub(crate) fn get_tensor_engine(&self) -> Result<TensorStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.tensor_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_tensor_engine()))
     }
 
-    pub fn get_realtime_engine(&self) -> Result<RealtimeBidirectionalEngine, ModelManagerError> {
+    pub(crate) fn get_realtime_engine(
+        &self,
+    ) -> Result<RealtimeBidirectionalEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.realtime_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_realtime_engine()))
-    }
-
-    pub fn get_generate_engine(&self) -> Result<GenerateStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.generate_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_generate_engine()))
-    }
-    /// Get a Generate engine from a worker advertising `capability`.
-    pub fn get_generate_engine_for_capability(
-        &self,
-        capability: &str,
-    ) -> Result<GenerateStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|worker_set| {
-            worker_set
-                .supports_runtime_capability(capability)
-                .then(|| worker_set.generate_engine.clone())
-                .flatten()
-        })
-        .ok_or_else(|| self.engine_error(self.has_generate_engine_for_capability(capability)))
     }
 
     /// Select a generate engine and its routing metadata atomically from the
@@ -908,31 +867,6 @@ impl Model {
 
     // -- Combined engine + parsing options (atomically from one WorkerSet) --
 
-    pub fn get_chat_engine_with_parsing(
-        &self,
-    ) -> Result<(OpenAIChatCompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
-        self.get_chat_engine_with_input_policy()
-            .map(|(engine, parsing, _)| (engine, parsing))
-    }
-
-    pub(crate) fn get_chat_engine_with_input_policy(
-        &self,
-    ) -> Result<
-        (
-            OpenAIChatCompletionsStreamingEngine,
-            ParsingOptions,
-            ChatInputPolicy,
-        ),
-        ModelManagerError,
-    > {
-        self.select_worker_set_with(|ws| {
-            ws.chat_engine
-                .clone()
-                .map(|engine| (engine, ws.parsing_options(), ws.input_policy()))
-        })
-        .ok_or_else(|| self.engine_error(self.has_chat_engine()))
-    }
-
     /// Keep omission aligned with the selected deployment, including its media-processing peers.
     pub(crate) fn get_chat_engine_with_image_policy(
         &self,
@@ -977,19 +911,7 @@ impl Model {
         .ok_or_else(|| self.engine_error(capability.is_some() || self.has_chat_engine()))
     }
 
-    /// Select a chat engine from a WorkerSet that advertises `capability`.
-    /// `Ok(None)` means chat WorkerSets exist but none advertises it.
-    pub fn get_chat_engine_with_parsing_for_capability(
-        &self,
-        capability: &str,
-    ) -> Result<Option<(OpenAIChatCompletionsStreamingEngine, ParsingOptions)>, ModelManagerError>
-    {
-        Ok(self
-            .get_chat_engine_with_image_policy_for_capability(Some(capability))?
-            .map(|selection| (selection.engine, selection.parsing_options)))
-    }
-
-    pub fn get_completions_engine_with_parsing(
+    pub(crate) fn get_completions_engine_with_parsing(
         &self,
     ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
         self.select_worker_set_with(|ws| {
@@ -1000,23 +922,12 @@ impl Model {
         .ok_or_else(|| self.engine_error(self.has_completions_engine()))
     }
 
-    pub fn get_generate_engine_with_parsing(
-        &self,
-    ) -> Result<(GenerateStreamingEngine, ParsingOptions), ModelManagerError> {
-        self.select_worker_set_with(|ws| {
-            ws.generate_engine
-                .clone()
-                .map(|e| (e, ws.parsing_options()))
-        })
-        .ok_or_else(|| self.engine_error(self.has_generate_engine()))
-    }
-
     // -- Worker monitoring (aggregated across WorkerSets) --
 
     /// Get load threshold config from the first WorkerSet with a threshold handle,
     /// preferring an enabled one. When `config` is Some, updates every handle.
     /// WorkerSets may share a handle.
-    pub fn load_threshold_config(
+    pub(crate) fn load_threshold_config(
         &self,
         config: Option<&LoadThresholdConfig>,
     ) -> Option<LoadThresholdConfig> {
@@ -1046,7 +957,8 @@ impl Model {
     }
 
     /// Total worker count across all WorkerSets.
-    pub fn total_workers(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn total_workers(&self) -> usize {
         self.worker_sets
             .load()
             .values()
@@ -1337,7 +1249,7 @@ mod tests {
     #[test]
     fn test_model_new() {
         let model = Model::new("llama".to_string());
-        assert_eq!(model.name(), "llama");
+        assert_eq!(model.name, "llama");
         assert!(model.is_empty());
         assert_eq!(model.worker_set_count(), 0);
     }
@@ -1350,8 +1262,8 @@ mod tests {
         model.add_worker_set("ns1".to_string(), ws);
         assert!(!model.is_empty());
         assert_eq!(model.worker_set_count(), 1);
-        assert!(model.has_worker_set("ns1"));
-        assert!(!model.has_worker_set("ns2"));
+        assert!(model.get_worker_set("ns1").is_some());
+        assert!(model.get_worker_set("ns2").is_none());
 
         let removed = model.remove_worker_set("ns1");
         assert!(removed.is_some());
@@ -1371,10 +1283,10 @@ mod tests {
         model.remove_worker_set("ns1");
 
         assert_eq!(snapshot.worker_set_count(), 1);
-        assert!(snapshot.has_worker_set("ns1"));
-        assert!(!snapshot.has_worker_set("ns2"));
+        assert!(snapshot.get_worker_set("ns1").is_some());
+        assert!(snapshot.get_worker_set("ns2").is_none());
         assert_eq!(model.worker_set_count(), 1);
-        assert!(model.has_worker_set("ns2"));
+        assert!(model.get_worker_set("ns2").is_some());
     }
 
     #[test]
@@ -1397,13 +1309,13 @@ mod tests {
         model.add_worker_set("ns2".to_string(), make_worker_set("ns2", "abc"));
 
         assert_eq!(model.worker_set_count(), 2);
-        assert!(model.has_worker_set("ns1"));
-        assert!(model.has_worker_set("ns2"));
+        assert!(model.get_worker_set("ns1").is_some());
+        assert!(model.get_worker_set("ns2").is_some());
 
         model.remove_worker_set("ns1");
         assert_eq!(model.worker_set_count(), 1);
-        assert!(!model.has_worker_set("ns1"));
-        assert!(model.has_worker_set("ns2"));
+        assert!(model.get_worker_set("ns1").is_none());
+        assert!(model.get_worker_set("ns2").is_some());
     }
 
     #[test]
@@ -1414,59 +1326,8 @@ mod tests {
         model.add_worker_set("ns2".to_string(), make_worker_set("ns2", "def"));
 
         assert_eq!(model.worker_set_count(), 2);
-        assert!(model.has_worker_set("ns1"));
-        assert!(model.has_worker_set("ns2"));
-    }
-
-    #[test]
-    fn test_is_checksum_compatible_no_existing_worker_set() {
-        let model = Model::new("llama".to_string());
-        // No WorkerSet exists yet — any checksum is compatible
-        assert!(model.is_checksum_compatible("ns1", "abc"));
-        assert!(model.is_checksum_compatible("ns1", "xyz"));
-    }
-
-    #[test]
-    fn test_is_checksum_compatible_matching_checksum() {
-        let model = Model::new("llama".to_string());
-        model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-
-        // Same ws_key, same checksum → compatible
-        assert!(model.is_checksum_compatible("ns1", "abc"));
-    }
-
-    #[test]
-    fn test_is_checksum_compatible_mismatched_checksum() {
-        let model = Model::new("llama".to_string());
-        model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-
-        // Same ws_key, different checksum → incompatible
-        assert!(!model.is_checksum_compatible("ns1", "def"));
-    }
-
-    #[test]
-    fn test_is_checksum_compatible_different_ws_key() {
-        let model = Model::new("llama".to_string());
-        model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-
-        // Different ws_key — no existing WorkerSet for "ns2", so any checksum is fine
-        assert!(model.is_checksum_compatible("ns2", "def"));
-        assert!(model.is_checksum_compatible("ns2", "abc"));
-    }
-
-    #[test]
-    fn test_no_engines_means_prefill() {
-        let model = Model::new("llama".to_string());
-        model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-
-        // WorkerSets with no engines are treated as prefill sets
-        assert!(model.has_prefill());
-        assert!(!model.has_decode_engine());
-        assert!(!model.has_chat_engine());
-        assert!(!model.has_completions_engine());
-        assert!(!model.has_embeddings_engine());
-        assert!(!model.has_tensor_engine());
-        assert!(!model.has_images_engine());
+        assert!(model.get_worker_set("ns1").is_some());
+        assert!(model.get_worker_set("ns2").is_some());
     }
 
     #[test]
@@ -1475,12 +1336,11 @@ mod tests {
         model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
 
         assert!(model.get_chat_engine().is_err());
-        assert!(model.get_completions_engine().is_err());
+        assert!(model.get_completions_engine_with_parsing().is_err());
         assert!(model.get_embeddings_engine().is_err());
         assert!(model.get_images_engine().is_err());
         assert!(model.get_tensor_engine().is_err());
         assert!(model.get_realtime_engine().is_err());
-        assert!(model.get_generate_engine().is_err());
     }
 
     struct StubChatEngine;
@@ -1521,9 +1381,9 @@ mod tests {
         for native_active in [false, true] {
             standard_tx.send_replace(if native_active { vec![] } else { vec![1] });
             native_tx.send_replace(if native_active { vec![2] } else { vec![] });
-            let (engine, parsing, policy) = model.get_chat_engine_with_input_policy().unwrap();
+            let selection = model.get_chat_engine_with_image_policy().unwrap();
             assert!(Arc::ptr_eq(
-                &engine,
+                &selection.engine,
                 if native_active {
                     &native_engine
                 } else {
@@ -1531,7 +1391,7 @@ mod tests {
                 }
             ));
             assert_eq!(
-                policy,
+                selection.input_policy,
                 if native_active {
                     native_policy.clone()
                 } else {
@@ -1539,7 +1399,7 @@ mod tests {
                 }
             );
             assert_eq!(
-                parsing.tool_call_parser.as_deref(),
+                selection.parsing_options.tool_call_parser.as_deref(),
                 native_active.then_some("mistral")
             );
         }
@@ -1591,23 +1451,11 @@ mod tests {
         };
         let model = Model::new("custom".to_string());
         assert!(matches!(
-            model.get_chat_engine_with_parsing_for_capability(JSON_MULTIMODAL_CAPABILITY),
-            Err(ModelManagerError::ModelNotFound(_))
-        ));
-
-        assert!(matches!(
             model
                 .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY)),
             Err(ModelManagerError::ModelNotFound(_))
         ));
         model.add_worker_set("text".to_string(), chat_set("text", false));
-        assert!(
-            model
-                .get_chat_engine_with_parsing_for_capability(JSON_MULTIMODAL_CAPABILITY)
-                .unwrap()
-                .is_none()
-        );
-
         assert!(
             model
                 .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY))
@@ -1626,11 +1474,6 @@ mod tests {
         idle.chat_engine = Some(make_test_chat_engine());
         model.add_worker_set("idle".to_string(), Arc::new(idle));
         assert!(matches!(
-            model.get_chat_engine_with_parsing_for_capability(JSON_MULTIMODAL_CAPABILITY),
-            Err(ModelManagerError::ModelUnavailable(_))
-        ));
-
-        assert!(matches!(
             model
                 .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY)),
             Err(ModelManagerError::ModelUnavailable(_))
@@ -1639,11 +1482,6 @@ mod tests {
         let flagged_engine = flagged.chat_engine.clone().unwrap();
         model.add_worker_set("vllm".to_string(), flagged);
         for _ in 0..32 {
-            let (engine, _) = model
-                .get_chat_engine_with_parsing_for_capability(JSON_MULTIMODAL_CAPABILITY)
-                .unwrap()
-                .unwrap();
-            assert!(Arc::ptr_eq(&engine, &flagged_engine));
             let selected = model
                 .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY))
                 .unwrap()
@@ -2102,7 +1940,7 @@ mod tests {
 
         // WorkerSet exists but has 0 workers → selection filtered out → Err
         assert!(model.get_chat_engine().is_err());
-        assert!(model.get_completions_engine().is_err());
+        assert!(model.get_completions_engine_with_parsing().is_err());
     }
 
     #[test]

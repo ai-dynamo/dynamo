@@ -13,7 +13,6 @@ use std::sync::{
 use async_trait::async_trait;
 use dynamo_runtime::engine::{AsyncEngine, AsyncEngineContextProvider, Data};
 use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
-use dynamo_runtime::protocols::EndpointId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -189,14 +188,11 @@ pub struct WorkerSet {
     /// Full namespace (e.g., "ns-abc12345")
     namespace: String,
 
-    /// Exact serving pool identity. Discovery-backed WorkerSets always set
-    /// this; in-process models have no distributed endpoint.
-    endpoint_id: Option<EndpointId>,
-
     /// Admission and configuration exported through committed topology reconciliation.
     topology_target: Option<CommittedWorkerSetTarget>,
 
     /// MDC checksum for this set's configuration
+    #[cfg_attr(not(test), allow(dead_code))]
     mdcsum: String,
 
     /// The model deployment card used to build this set's pipeline
@@ -269,7 +265,6 @@ impl WorkerSet {
         let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
         Self {
             namespace,
-            endpoint_id: None,
             topology_target: None,
             mdcsum,
             card,
@@ -315,12 +310,7 @@ impl WorkerSet {
         &self.namespace
     }
 
-    pub fn endpoint_id(&self) -> Option<&EndpointId> {
-        self.endpoint_id.as_ref()
-    }
-
     pub(crate) fn set_topology_target(&mut self, target: CommittedWorkerSetTarget) {
-        self.endpoint_id = Some(target.endpoint.id());
         self.topology_target = Some(target);
     }
 
@@ -349,7 +339,8 @@ impl WorkerSet {
                 .is_none_or(|router| router.inspect_target(&target_allows_image_omission))
     }
 
-    pub fn mdcsum(&self) -> &str {
+    #[cfg(test)]
+    pub(crate) fn mdcsum(&self) -> &str {
         &self.mdcsum
     }
 
@@ -417,7 +408,7 @@ impl WorkerSet {
     }
 
     /// Whether this set has any decode engine (chat or completions)
-    pub fn has_decode_engine(&self) -> bool {
+    pub(crate) fn has_decode_engine(&self) -> bool {
         self.has_chat_engine() || self.has_completions_engine()
     }
 
@@ -441,7 +432,7 @@ impl WorkerSet {
     /// inference request. Single source of truth for the "is something attached
     /// that can serve a request?" question — keep the engine-kind list here so
     /// new modalities don't need to be added in multiple readiness predicates.
-    pub fn has_any_serving_engine(&self) -> bool {
+    pub(crate) fn has_any_serving_engine(&self) -> bool {
         self.has_chat_engine()
             || self.has_completions_engine()
             || self.has_embeddings_engine()
@@ -471,7 +462,7 @@ impl WorkerSet {
     /// field -- Encode workers don't expose a public OpenAI-shaped
     /// endpoint, so there is nothing to slot. The role itself is the
     /// contract.
-    pub fn is_encode_set(&self) -> bool {
+    fn is_encode_set(&self) -> bool {
         matches!(
             self.card.worker_type,
             Some(dynamo_router_protocol::worker_type::WorkerType::Encode),
@@ -481,7 +472,7 @@ impl WorkerSet {
     /// Whether this set tracks a prefill model (no engine, just
     /// lifecycle). Excludes Encode sets, which also lack engines but
     /// are not gated through PrefillRouter.
-    pub fn is_prefill_set(&self) -> bool {
+    pub(crate) fn is_prefill_set(&self) -> bool {
         !self.is_encode_set() && !self.has_any_serving_engine()
     }
 
@@ -697,7 +688,6 @@ impl WorkerSet {
         });
         let mut view = Self {
             namespace: self.namespace.clone(),
-            endpoint_id: self.endpoint_id.clone(),
             topology_target: self.topology_target.clone(),
             mdcsum: self.mdcsum.clone(),
             card,

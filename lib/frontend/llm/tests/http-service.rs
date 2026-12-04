@@ -4659,34 +4659,6 @@ impl ImageOmissionService {
     }
 }
 
-#[test]
-fn test_chat_engine_tuple_apis_stay_public() {
-    let manager = dynamo_discovery::ModelManager::new();
-    let card = ModelDeploymentCard::with_name_only("model");
-    let checksum = card.mdcsum().to_string();
-    manager
-        .add_chat_completions_model_with_card(
-            "model",
-            &checksum,
-            card,
-            Arc::new(NvExtCaptureEngine::default()),
-        )
-        .unwrap();
-    let (_, _): (
-        OpenAIChatCompletionsStreamingEngine,
-        dynamo_frontend_protocols::openai::ParsingOptions,
-    ) = manager
-        .get_chat_completions_engine_with_parsing("model")
-        .unwrap();
-    let unsupported: Option<(
-        OpenAIChatCompletionsStreamingEngine,
-        dynamo_frontend_protocols::openai::ParsingOptions,
-    )> = manager
-        .get_chat_completions_engine_with_parsing_for_capability("model", "unsupported")
-        .unwrap();
-    assert!(unsupported.is_none());
-}
-
 #[tokio::test]
 async fn test_image_omission_replaces_images_only_for_text_only_models() {
     let ImageOmissionService {

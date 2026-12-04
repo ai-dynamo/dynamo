@@ -2558,7 +2558,7 @@ mod tests {
             client.get(&ready_url).send().await.unwrap().status(),
             reqwest::StatusCode::SERVICE_UNAVAILABLE
         );
-        state.manager().remove_model(model_name);
+        state.manager().remove_worker_set(model_name, "test-ns");
         assert_eq!(
             client.get(&ready_url).send().await.unwrap().status(),
             reqwest::StatusCode::NOT_FOUND

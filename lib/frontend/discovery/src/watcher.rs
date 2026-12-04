@@ -2727,7 +2727,7 @@ mod tests {
         for alias in ["alias-a", "alias-b"] {
             wait_for_model(&manager, alias, Model::is_ready_to_serve).await;
         }
-        let mut names = manager.list_classify_models();
+        let mut names: Vec<_> = manager.model_display_names().into_iter().collect();
         names.sort();
         assert_eq!(names, ["alias-a", "alias-b"]);
         // Repeated round-robin calls expose an unfiltered shared endpoint pool.
@@ -2745,7 +2745,10 @@ mod tests {
         })
         .await
         .expect("removed alias must leave the catalog");
-        assert_eq!(manager.list_classify_models(), ["alias-b"]);
+        assert_eq!(
+            manager.model_display_names(),
+            std::collections::HashSet::from(["alias-b".to_string()])
+        );
         assert!(manager.get_classify_engine("alias-a").is_err());
         check_response(&manager, "alias-b").await;
         for (drt, serving, registration) in workers {
@@ -4280,14 +4283,16 @@ request_classifier:
 
         // Mirrors `handle_delete`, which drops the model from the manager
         // before computing the removal cards.
-        mm.remove_model("model-a");
+        mm.remove_worker_set("model-a", "__local_pooling_model-a");
+        mm.remove_worker_set("model-a", "__local_classify_model-a");
         assert!(
             removed_model_cards(&mm, &card).is_empty(),
             "removing model-a must emit no removal card while model-b is still registered"
         );
 
         // The last model of each type going away must still retract both.
-        mm.remove_model("model-b");
+        mm.remove_worker_set("model-b", "__local_pooling_model-b");
+        mm.remove_worker_set("model-b", "__local_classify_model-b");
         let removed = removed_model_cards(&mm, &card);
         assert_eq!(removed.len(), 2);
         assert!(
@@ -4667,8 +4672,8 @@ request_classifier:
                 assert!(model.has_chat_engine());
                 assert_eq!(model.has_completions_engine(), completions);
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
-                let (_, parsing_options) = model.get_chat_engine_with_parsing().unwrap();
-                assert!(parsing_options.output_parsed_by_chat_processor);
+                let selection = model.get_chat_engine_with_image_policy().unwrap();
+                assert!(selection.parsing_options.output_parsed_by_chat_processor);
             } else {
                 let error = prepared
                     .err()
