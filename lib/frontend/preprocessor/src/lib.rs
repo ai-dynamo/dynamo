@@ -1691,6 +1691,11 @@ impl ImageRoutingInputs<'_> {
         if data_urls.is_empty() || self.block_size == 0 || self.prepend_bos.is_some() {
             return None;
         }
+        // Kimi's structural-token span in worker KV events is unverified.
+        // Boundary blocks may need MM metadata this projection cannot supply.
+        if matches!(self.prompt_layout, RoutingImagePromptLayout::KimiK3 { .. }) {
+            return None;
+        }
         // vLLM merges adjacent placeholders into one object in its KV events.
         if token_ids
             .windows(2)
@@ -14895,6 +14900,41 @@ mod tests {
             GenerateImageRouting::try_new(&card, None)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn generate_image_routing_rejects_unverified_kimi_structural_spans() {
+        let model_dir = mm_routing::dmm::tests::kimi_k3_model_dir("kimi_k3");
+        let counter = mm_routing::image::ImageRoutingProcessor::try_new(
+            "moonshotai/Kimi-K3",
+            Some("kimi_k3"),
+            model_dir.path(),
+        )
+        .unwrap();
+        let routing = GenerateImageRouting {
+            tokenizer: Arc::new(RoutingTestTokenizer {
+                atomic_controls: true,
+                fail_plain_text: false,
+            }),
+            counter,
+            image_token_id: 163605,
+            prompt_layout: RoutingImagePromptLayout::KimiK3 {
+                media_begin: 163602,
+                media_content: 163603,
+                media_end: 163604,
+            },
+            context_length: 8192,
+            block_size: 16,
+            dimension_policy: RoutingImageDimensionPolicy::Encoded,
+        };
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        assert!(
+            routing
+                .data_url_image_routing(&[7, 163605, 8], &[url])
+                .is_none(),
+            "Generate must keep token-only routing without a verified worker span contract"
         );
     }
 
