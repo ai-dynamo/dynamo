@@ -264,7 +264,7 @@ fn media_input(
     })
 }
 
-const MEDIA_IO_KWARGS_FORMAT: &str = "SGLang's Generate RPC takes media_io_kwargs only as {\"video\": {...}} with fps (a number) and num_frames, min_frames and max_frames (integers)";
+const MEDIA_IO_KWARGS_FORMAT: &str = "SGLang's Generate RPC takes media_io_kwargs only as {\"video\": {...}} with fps (a number) and num_frames, min_frames, max_frames and max_tokens_per_frame (integers)";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,6 +285,7 @@ struct VideoSampling {
     num_frames: Option<i64>,
     min_frames: Option<i64>,
     max_frames: Option<i64>,
+    max_tokens_per_frame: Option<i64>,
 }
 
 impl VideoSampling {
@@ -298,6 +299,7 @@ impl VideoSampling {
             num_frames: self.num_frames,
             min_frames: self.min_frames,
             max_frames: self.max_frames,
+            max_tokens_per_frame: self.max_tokens_per_frame,
             ..Default::default()
         })
     }

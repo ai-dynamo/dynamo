@@ -604,12 +604,20 @@ fn video_sampling_becomes_hints_on_each_video() {
                 ..Default::default()
             },
         ),
+        (
+            json!({"video": {"max_tokens_per_frame": 64}}),
+            pb::MediaRef {
+                max_tokens_per_frame: Some(64),
+                ..Default::default()
+            },
+        ),
         // SGLang refuses these values; the sidecar passes them unchanged.
         (
-            json!({"video": {"fps": -1, "num_frames": 0}}),
+            json!({"video": {"fps": -1, "num_frames": 0, "max_tokens_per_frame": 0}}),
             pb::MediaRef {
                 fps: Some(-1.0),
                 num_frames: Some(0),
+                max_tokens_per_frame: Some(0),
                 ..Default::default()
             },
         ),
@@ -693,7 +701,7 @@ fn invalid_media_io_kwargs_are_refused_with_the_accepted_format() {
     for (kwargs, diagnostic) in [
         (
             json!({"video": {"strict": true}}),
-            "unknown field `strict`, expected one of `fps`, `num_frames`, `min_frames`, `max_frames`",
+            "unknown field `strict`, expected one of `fps`, `num_frames`, `min_frames`, `max_frames`, `max_tokens_per_frame`",
         ),
         (
             json!({"video": {"num_frames": "8"}}),
@@ -702,6 +710,10 @@ fn invalid_media_io_kwargs_are_refused_with_the_accepted_format() {
         (
             json!({"video": {"num_frames": 1.5}}),
             "invalid type: floating point `1.5`, expected i64",
+        ),
+        (
+            json!({"video": {"max_tokens_per_frame": "64"}}),
+            "invalid type: string \"64\", expected i64",
         ),
         (
             json!([]),
