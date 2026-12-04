@@ -41,14 +41,16 @@ pub(crate) fn live_check_router(
 ) -> (Vec<RouteDoc>, Router) {
     let live_path = path.unwrap_or_else(|| "/live".to_string());
     let docs = vec![RouteDoc::new(Method::GET, &live_path)];
+    // Shared through an `Arc`: axum clones the state for each probe, and a token
+    // clone and its drop each lock the token's mutex.
     let router = Router::new()
         .route(&live_path, get(live_handler))
-        .with_state(cancel_token);
+        .with_state(Arc::new(cancel_token));
     (docs, router)
 }
 
 async fn live_handler(
-    axum::extract::State(cancel_token): axum::extract::State<CancellationToken>,
+    axum::extract::State(cancel_token): axum::extract::State<Arc<CancellationToken>>,
 ) -> impl IntoResponse {
     if cancel_token.is_cancelled() {
         return (
