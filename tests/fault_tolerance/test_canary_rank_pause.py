@@ -161,16 +161,21 @@ def _chat_payload(model: str, stream: bool) -> dict[str, Any]:
 
 
 def _send_timing_out_requests(
-    url: str, model: str, stop: threading.Event, outcomes: list[str]
+    url: str, model: str, stop: threading.Event, outcomes: list[tuple[str, float]]
 ) -> None:
     """Start a streaming chat request every interval until `stop` is set.
 
     The engine is paused, so each request hits the client timeout and the
-    frontend cancels it upstream. Appends one outcome per request: `timeout`
-    (read timeout: the frontend took the request), `connect timeout`,
-    `completed`, `http <status>`, or the exception type.
+    frontend cancels it upstream. Appends one outcome per request, with the
+    monotonic time it ended: `timeout` (read timeout: the frontend took the
+    request), `connect timeout`, `completed`, `http <status>`, or the
+    exception type.
     """
     payload = _chat_payload(model, stream=True)
+
+    def record(outcome: str) -> None:
+        outcomes.append((outcome, time.monotonic()))
+
     while not stop.is_set():
         started = time.monotonic()
         try:
@@ -178,20 +183,18 @@ def _send_timing_out_requests(
                 url, json=payload, stream=True, timeout=CLIENT_TIMEOUT_S
             ) as resp:
                 if resp.status_code != 200:
-                    outcomes.append(f"http {resp.status_code}")
+                    record(f"http {resp.status_code}")
                 else:
                     for _ in resp.iter_lines():
                         pass
-                    outcomes.append("completed")
+                    record("completed")
         except requests.exceptions.ConnectTimeout:
-            outcomes.append("connect timeout")
+            record("connect timeout")
         except requests.exceptions.Timeout:
-            outcomes.append("timeout")
+            record("timeout")
         except requests.exceptions.ConnectionError as exc:
             # A read timeout while streaming the body surfaces as ConnectionError.
-            outcomes.append(
-                "timeout" if "timed out" in str(exc) else type(exc).__name__
-            )
+            record("timeout" if "timed out" in str(exc) else type(exc).__name__)
         stop.wait(max(0.0, CLIENT_TIMEOUT_INTERVAL_S - (time.monotonic() - started)))
 
 
@@ -283,7 +286,8 @@ def test_canary_detects_rank_pause(
         os.kill(rank_pid, signal.SIGSTOP)
         stop_traffic = threading.Event()
         traffic = None
-        outcomes: list[str] = []
+        outcomes: list[tuple[str, float]] = []
+        hold_start = hold_end = 0.0
         if scenario.client_timeouts:
             traffic = threading.Thread(
                 target=_send_timing_out_requests,
@@ -299,9 +303,11 @@ def test_canary_detects_rank_pause(
                 # Any reset marks the endpoint ready again, so a 503 from a
                 # canary already in flight at the pause would not last past
                 # the next cancellation unless cancellations stopped resetting.
+                hold_start = time.monotonic()
                 held = _held_statuses(
                     health_url, CLIENT_TIMEOUT_INTERVAL_S + CLIENT_TIMEOUT_S
                 )
+                hold_end = time.monotonic()
                 assert set(held) == {
                     503
                 }, f"[{scenario.label}] /health left 503 during client timeouts: {held}"
@@ -315,14 +321,21 @@ def test_canary_detects_rank_pause(
                 pass
 
         if scenario.client_timeouts:
-            logger.info("[%s] client request outcomes: %s", scenario.label, outcomes)
+            names = [outcome for outcome, _ in outcomes]
+            logger.info("[%s] client request outcomes: %s", scenario.label, names)
             # Requests started after the worker went unhealthy may be refused
             # with a 5xx; anything else means the cancel path was not exercised.
-            assert outcomes.count("timeout") >= 2, outcomes
+            assert names.count("timeout") >= 2, names
             unexpected = [
-                o for o in outcomes if o != "timeout" and not o.startswith("http 5")
+                o for o in names if o != "timeout" and not o.startswith("http 5")
             ]
-            assert not unexpected, f"unexpected request outcomes: {outcomes}"
+            assert not unexpected, f"unexpected request outcomes: {names}"
+            # The hold above proves nothing unless a request was cancelled
+            # while it ran.
+            assert any(
+                outcome == "timeout" and hold_start <= ended <= hold_end
+                for outcome, ended in outcomes
+            ), f"[{scenario.label}] no request timed out while /health was held"
 
         assert (
             _wait_for_status(health_url, 200, RESUME_RECOVER_BUDGET_S) == 200
