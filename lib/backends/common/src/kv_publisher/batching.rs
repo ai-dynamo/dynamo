@@ -40,26 +40,32 @@ impl<K: Eq> PlacementEventCoalescer<K> {
         self.pending.is_some() || self.recurrent_pending.is_some()
     }
 
-    /// Push one input and return up to three ready outputs in stream order.
+    /// Push one store or removal and return up to two ready outputs in
+    /// stream order.
     ///
     /// Attention and recurrent mutations commute; their pending runs are
     /// kept separate. Two outputs are possible when an incompatible or
-    /// oversized mutation follows a pending mutation in its lane. `Cleared`
-    /// flushes both lanes and then passes through as its own barrier, which
-    /// is the one case with three.
-    pub fn push(&mut self, key: K, event: PlacementEvent) -> [Option<PlacementEvent>; 3] {
-        if matches!(&event.event.data, KvCacheEventData::Cleared) {
-            return [self.flush(), self.flush(), Some(event)];
-        }
+    /// oversized mutation follows a pending mutation in its lane. A
+    /// `Cleared` is a barrier for both lanes and goes to [`Self::clear`].
+    pub fn push(&mut self, key: K, event: PlacementEvent) -> [Option<PlacementEvent>; 2] {
+        debug_assert!(
+            !matches!(&event.event.data, KvCacheEventData::Cleared),
+            "a Cleared goes to `clear`: it is a barrier for both lanes"
+        );
         let is_recurrent = event.placement.kv_cache_group.is_some();
         let lane = if is_recurrent {
             &mut self.recurrent_pending
         } else {
             &mut self.pending
         };
-        let [first, second] =
-            Self::push_lane(lane, self.max_batch_blocks, key, event, is_recurrent);
-        [first, second, None]
+        Self::push_lane(lane, self.max_batch_blocks, key, event, is_recurrent)
+    }
+
+    /// Pass a `Cleared` through as its own barrier: what is pending in
+    /// either lane goes out ahead of it. The one case with three outputs.
+    pub fn clear(&mut self, cleared: PlacementEvent) -> [Option<PlacementEvent>; 3] {
+        debug_assert!(matches!(&cleared.event.data, KvCacheEventData::Cleared));
+        [self.flush(), self.flush(), Some(cleared)]
     }
 
     fn push_lane(
@@ -322,12 +328,7 @@ mod tests {
             kind: KvCacheGroupKind::RecurrentCheckpoint,
         });
         let mut output = Vec::new();
-        for input in [
-            stored(None, 1),
-            recurrent,
-            stored(Some(1), 2),
-            event(KvCacheEventData::Cleared),
-        ] {
+        for input in [stored(None, 1), recurrent, stored(Some(1), 2)] {
             output.extend(
                 coalescer
                     .push(input.placement.clone(), input)
@@ -335,6 +336,13 @@ mod tests {
                     .flatten(),
             );
         }
+        assert!(output.is_empty());
+        output.extend(
+            coalescer
+                .clear(event(KvCacheEventData::Cleared))
+                .into_iter()
+                .flatten(),
+        );
         assert_eq!(output.len(), 3);
         assert!(
             matches!(&output[0].event.data, KvCacheEventData::Stored(data) if data.blocks.len() == 2)
@@ -398,19 +406,17 @@ mod tests {
     fn coalesces_legacy_mutations_and_keeps_clear_as_a_boundary() {
         let mut coalescer = PlacementEventCoalescer::new(128);
         let mut output = Vec::new();
-        for input in [
-            stored(None, 1),
-            stored(Some(1), 2),
-            removed(1),
-            removed(2),
-            event(KvCacheEventData::Cleared),
-        ] {
+        for input in [stored(None, 1), stored(Some(1), 2), removed(1), removed(2)] {
             let key = input.placement.clone();
             output.extend(coalescer.push(key, input).into_iter().flatten());
         }
-        while let Some(event) = coalescer.flush() {
-            output.push(event);
-        }
+        output.extend(
+            coalescer
+                .clear(event(KvCacheEventData::Cleared))
+                .into_iter()
+                .flatten(),
+        );
+        assert!(!coalescer.has_pending());
 
         assert_eq!(output.len(), 3);
         assert!(matches!(

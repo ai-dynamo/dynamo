@@ -1059,6 +1059,12 @@ struct OwnerPresence {
     predicted_from: Arc<AtomicUsize>,
 }
 
+// A bucket of `complete_checkpoints` is what an owner's own map stores per
+// checkpoint, on routers and on workers: nine bytes of data, sixteen with
+// padding. A router's table also lists the holders of each checkpoint, in
+// its checkpoint directory; a worker's table keeps no directory.
+const _: () = assert!(std::mem::size_of::<(u64, u8)>() == 16);
+
 impl OwnerPresence {
     /// Returns the checkpoint's new tier mask if the store changed it.
     fn store(&mut self, hash: u64, tier: StorageTier) -> Option<u8> {

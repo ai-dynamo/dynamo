@@ -2509,6 +2509,25 @@ fn declared_mamba_group_zero_removal_before_first_store_is_not_an_attention_remo
     );
 }
 
+/// An unlearned group 0 falls back to main attention only on a normalizer
+/// with no declared recurrent groups, as before the declaration existed.
+/// With a declaration, a group it does not name is still learned from its
+/// first store, so a removal ahead of that store is filtered.
+#[test]
+fn an_unlearned_group_zero_removal_is_admitted_only_without_a_declaration() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let removal = || -> RawKvEvent { from_slice(&block_removed_sequence(Some(0), None)).unwrap() };
+
+    let mut undeclared = ZmqEventNormalizer::new(2);
+    assert!(undeclared.preprocess_with_reason(removal(), worker).is_ok());
+
+    let mut declared = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![1, 2]));
+    assert_eq!(
+        declared.preprocess_with_reason(removal(), worker).err(),
+        Some(ZmqEventFilterReason::UnlearnedGroupIdx)
+    );
+}
+
 #[test]
 fn default_mode_filters_recurrent_groups_on_every_medium() {
     let worker = WorkerWithDpRank::new(7, 0);
