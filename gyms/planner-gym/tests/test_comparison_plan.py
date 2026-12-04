@@ -64,7 +64,13 @@ def campaign():
         RAYON_NUM_THREADS="2", TOKIO_WORKER_THREADS="2"
     )
     planner_configs = prepare.load_planner_configs(policy, ROOT / "configs/60traces")
-    return prepare.build_jobs(catalog, references, policy, planner_configs), policy
+    autoscaler_configs = prepare.load_autoscaler_configs(
+        policy, ROOT / "configs/60traces"
+    )
+    jobs = prepare.build_jobs(
+        catalog, references, policy, planner_configs, autoscaler_configs
+    )
+    return jobs, policy
 
 
 def test_selection_covers_all_six_planners_without_paid_jev(campaign):
@@ -872,7 +878,8 @@ def prepare_tiny_campaign(
     # The policy lives outside the case directory: the per-case file is
     # resolved against the policy file.
     policy = yaml.safe_load((ROOT / "configs/60traces/comparison.yaml").read_text())
-    policy.pop("dynamo_planner_config", None)
+    for key in ("dynamo_planner_config", "keda_config", "reactive_config"):
+        policy.pop(key, None)
     directory = tmp_path / f"policy-{name}"
     directory.mkdir()
     if planner_configs is not None:
@@ -1156,6 +1163,27 @@ def test_policy_with_a_per_case_file_needs_the_planner_configs(campaign):
         prepare.build_jobs(catalog, [], policy, None)
 
 
+def test_autoscaler_configs_can_be_left_out_when_the_policy_names_no_file(campaign):
+    _, policy = campaign
+    for key in ("keda_config", "reactive_config"):
+        policy.pop(key, None)
+    catalog = json.loads((ROOT / "configs/60traces/catalog.json").read_text())
+    references = [
+        {
+            "benchmark_id": c["case_id"],
+            "trace_sha256": c["trace_sha256"],
+            "peak_rss_gib": 3,
+            "simulation_wall_s": 60,
+        }
+        for c in catalog["cases"]
+    ]
+    planner_configs = prepare.load_planner_configs(policy, ROOT / "configs/60traces")
+    jobs = prepare.build_jobs(catalog, references, policy, planner_configs)
+    assert jobs == prepare.build_jobs(catalog, references, policy, planner_configs, {})
+    assert len(jobs) == 360
+    assert not any("autoscaler_config" in job for job in jobs)
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [
@@ -1434,6 +1462,9 @@ def test_autoscaler_file_is_loaded_like_the_planner_file(campaign, tmp_path, key
     message = f"{key}: .*link.json resolves outside the policy's directory"
     with pytest.raises(ValueError, match=message):
         prepare.load_autoscaler_configs({key: "link.json"}, tmp_path / "policy")
+    # Only ``key`` is named, so that its file is the one reported as missing.
+    for other in ("keda_config", "reactive_config"):
+        policy.pop(other, None)
     policy[key] = "by-case.json"
     message = f"names {key}: pass the result of load_autoscaler_configs as"
     for missing in (None, {}):

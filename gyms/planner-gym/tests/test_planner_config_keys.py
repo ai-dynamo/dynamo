@@ -126,7 +126,11 @@ def test_committed_per_case_settings_are_fields_of_this_planner(tmp_path):
         for case in catalog["cases"]
     ]
     jobs = prepare.build_jobs(
-        catalog, references, policy, prepare.load_planner_configs(policy, SOURCE)
+        catalog,
+        references,
+        policy,
+        prepare.load_planner_configs(policy, SOURCE),
+        prepare.load_autoscaler_configs(policy, SOURCE),
     )
     assert len(jobs) == 60
     trace = tmp_path / "tiny.jsonl"
