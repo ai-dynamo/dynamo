@@ -1005,6 +1005,10 @@ async def register_vllm_model(
     """
     runtime_config = ModelRuntimeConfig()
     publish_recurrent_kv_layout(runtime_config, vllm_config)
+    max_gpu_lora_count = _base_model_lora_capacity(config, model_type)
+    if max_gpu_lora_count is not None:
+        # Lazy engine reload requires a locally registered adapter path.
+        runtime_config.set_engine_specific("lora_requires_registration", "true")
     publish_json_multimodal_capability(
         runtime_config, model_input, worker_type, config.enable_multimodal
     )
@@ -1147,7 +1151,7 @@ async def register_vllm_model(
         # Advertise LoRA capacity on the BASE card so the frontend can place the first
         # adapter onto an idle worker. Decode, aggregated, and prefill workers all serve
         # lifecycle registration; embeddings and classify still do not.
-        max_gpu_lora_count=_base_model_lora_capacity(config, model_type),
+        max_gpu_lora_count=max_gpu_lora_count,
     )
 
 

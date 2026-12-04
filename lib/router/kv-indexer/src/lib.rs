@@ -62,6 +62,7 @@ mod compressed_radix;
 mod concurrent_radix_tree_compressed;
 mod config;
 pub mod cuckoo;
+mod edge_index;
 pub(crate) mod forward_prefix;
 pub mod host;
 pub(crate) mod hybrid_prefix;
