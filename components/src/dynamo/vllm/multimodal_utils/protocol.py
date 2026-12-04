@@ -153,14 +153,6 @@ class vLLMMultimodalRequest(vLLMGenerateRequest):
     # Opaque frontend-derived scope for encoded/decoded image caches.
     image_cache_scope: Optional[str] = None
 
-    def encode_payload(self) -> str:
-        # Older prefill workers also validate the encode reply. Echo the field
-        # when the sender supplied it, and omit it in both directions otherwise.
-        exclude = (
-            None if "sampling_params" in self.model_fields_set else {"sampling_params"}
-        )
-        return self.model_dump_json(exclude=exclude)
-
 
 class MyRequestOutput(BaseModel):
     """

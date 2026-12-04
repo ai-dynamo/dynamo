@@ -113,17 +113,11 @@ def test_multimodal_structured_sampling_roundtrip():
     assert structured._backend == "worker-local"
 
 
-@pytest.mark.parametrize("legacy_sender", [False, True])
-def test_encode_reply_preserves_sampling_field_presence(legacy_sender):
-    payload = {"request_id": "encode", "engine_prompt": {"prompt_token_ids": []}}
-    if legacy_sender:
-        payload["sampling_params"] = {"max_tokens": 8}
-    received = vLLMMultimodalRequest.model_validate_json(json.dumps(payload))
-    reply = json.loads(received.encode_payload())
-    assert ("sampling_params" in reply) == legacy_sender
-    if legacy_sender:
-        assert reply["sampling_params"]["max_tokens"] == 8
-    assert vLLMMultimodalRequest.model_validate(reply).request_id == "encode"
+def test_encode_request_defaults_sampling_params():
+    request = vLLMMultimodalRequest.model_validate(
+        {"request_id": "encode", "engine_prompt": {"prompt_token_ids": []}}
+    )
+    assert request.sampling_params == SamplingParams()
 
 
 def test_multimodal_rejects_conflicting_structured_constraints():
