@@ -689,7 +689,6 @@ pub(crate) fn frame_carries_output(codec: RequestPlanePayloadCodec, bytes: &[u8]
     Some(token || text())
 }
 
-/// The value at string `key` of a decoded map.
 fn map_value<'a>(value: &'a rmpv::Value, key: &str) -> Option<&'a rmpv::Value> {
     value
         .as_map()?

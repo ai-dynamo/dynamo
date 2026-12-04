@@ -166,7 +166,8 @@ def _send_timing_out_requests(
     """Start a streaming chat request every interval until `stop` is set.
 
     The engine is paused, so each request hits the client timeout and the
-    frontend cancels it upstream. Appends one outcome per request: `timeout`,
+    frontend cancels it upstream. Appends one outcome per request: `timeout`
+    (read timeout: the frontend took the request), `connect timeout`,
     `completed`, `http <status>`, or the exception type.
     """
     payload = _chat_payload(model, stream=True)
@@ -182,6 +183,8 @@ def _send_timing_out_requests(
                     for _ in resp.iter_lines():
                         pass
                     outcomes.append("completed")
+        except requests.exceptions.ConnectTimeout:
+            outcomes.append("connect timeout")
         except requests.exceptions.Timeout:
             outcomes.append("timeout")
         except requests.exceptions.ConnectionError as exc:
@@ -190,6 +193,16 @@ def _send_timing_out_requests(
                 "timeout" if "timed out" in str(exc) else type(exc).__name__
             )
         stop.wait(max(0.0, CLIENT_TIMEOUT_INTERVAL_S - (time.monotonic() - started)))
+
+
+def _held_statuses(url: str, hold_s: float) -> list[int]:
+    """Sample `url`'s health status for `hold_s` seconds."""
+    statuses = []
+    deadline = time.monotonic() + hold_s
+    while time.monotonic() < deadline:
+        statuses.append(_health_status(url))
+        time.sleep(0.5)
+    return statuses
 
 
 def _wait_for_status(url: str, target: int, deadline_s: float) -> int:
@@ -282,6 +295,16 @@ def test_canary_detects_rank_pause(
             assert (
                 _wait_for_status(health_url, 503, PAUSE_DETECT_BUDGET_S) == 503
             ), f"[{scenario.label}] canary did not flip /health to 503"
+            if scenario.client_timeouts:
+                # Any reset marks the endpoint ready again, so a 503 from a
+                # canary already in flight at the pause would not last past
+                # the next cancellation unless cancellations stopped resetting.
+                held = _held_statuses(
+                    health_url, CLIENT_TIMEOUT_INTERVAL_S + CLIENT_TIMEOUT_S
+                )
+                assert set(held) == {
+                    503
+                }, f"[{scenario.label}] /health left 503 during client timeouts: {held}"
         finally:
             stop_traffic.set()
             if traffic is not None:
