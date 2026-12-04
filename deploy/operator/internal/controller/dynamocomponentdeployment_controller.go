@@ -378,17 +378,15 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 		&deployment.Spec.Template.Spec,
 		deployment.Spec.Template.Annotations,
 	))
-	gpuShape, err := dynamo.ResolveGPUShape(
+	gpuShapeStatus, err := r.resolveGPUShapeStatus(
 		ctx,
-		r.Client,
-		dynamoComponentDeployment.Namespace,
-		&dynamoComponentDeployment.Spec.DynamoComponentDeploymentSharedSpec,
+		dynamoComponentDeployment,
 		[]dynamo.PodSpecMultiplicity{{PodSpec: &deployment.Spec.Template.Spec, Count: 1}},
+		deployment.Spec.Replicas,
 	)
 	if err != nil {
 		return ComponentReconcileResult{}, fmt.Errorf("resolve Deployment GPU shape: %w", err)
 	}
-	gpuShapeStatus := &gpuShape
 
 	if ready {
 		return ComponentReconcileResult{
@@ -422,6 +420,26 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 		serviceReplicaStatus: serviceReplicaStatus,
 		gpuShape:             gpuShapeStatus,
 	}, nil
+}
+
+// resolveGPUShapeStatus resolves the GPU shape reported in the component status. A workload
+// scaled to 0 runs no pods, so a ResourceClaimTemplate deleted while it scaled down (a GitOps
+// prune in the same sync as a worker rolling update) leaves the shape unset instead of failing
+// the reconcile; otherwise the replica counts the rolling update waits on would never update.
+func (r *DynamoComponentDeploymentReconciler) resolveGPUShapeStatus(
+	ctx context.Context,
+	dcd *nvidiacomv1beta1.DynamoComponentDeployment,
+	podSpecs []dynamo.PodSpecMultiplicity,
+	desiredReplicas *int32,
+) (*dynamo.GPUShape, error) {
+	shape, err := dynamo.ResolveGPUShape(ctx, r.Client, dcd.Namespace, &dcd.Spec.DynamoComponentDeploymentSharedSpec, podSpecs)
+	if err != nil {
+		if desiredReplicas != nil && *desiredReplicas == 0 && k8serrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &shape, nil
 }
 
 // reconcileLeaderWorkerSetResources syncs the selected LWS and removes unused controlled
@@ -463,20 +481,18 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 		lwsObj.Spec.LeaderWorkerTemplate.LeaderTemplate.Annotations,
 	))
 	groupSize := dynamoComponentDeployment.GetNumberOfNodes()
-	gpuShape, err := dynamo.ResolveGPUShape(
+	gpuShapeStatus, err := r.resolveGPUShapeStatus(
 		ctx,
-		r.Client,
-		dynamoComponentDeployment.Namespace,
-		&dynamoComponentDeployment.Spec.DynamoComponentDeploymentSharedSpec,
+		dynamoComponentDeployment,
 		[]dynamo.PodSpecMultiplicity{
 			{PodSpec: &lwsObj.Spec.LeaderWorkerTemplate.LeaderTemplate.Spec, Count: 1},
 			{PodSpec: &lwsObj.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec, Count: groupSize - 1},
 		},
+		lwsObj.Spec.Replicas,
 	)
 	if err != nil {
 		return ComponentReconcileResult{}, fmt.Errorf("resolve LeaderWorkerSet GPU shape: %w", err)
 	}
-	gpuShapeStatus := &gpuShape
 	if IsLeaderWorkerSetReady(lwsObj) {
 		return ComponentReconcileResult{
 			modified:             leaderWorkerSetModified,
