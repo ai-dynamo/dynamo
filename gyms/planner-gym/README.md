@@ -299,55 +299,73 @@ objective.
 
 ### Current standings
 
-The runs of Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive were
-replayed on 2026-11-23 and 2026-11-24 on the plan of the
-`efficiency-plus3-20261106` campaign. Dynamo-planner's 60 runs were replayed on
-2026-12-01 and 2026-12-02 (UTC) on the same plan, each trace with its own
-planner configuration ([how they reproduce](docs/reproducibility.md)).
-These tables are the `all` rows of
-[leaderboard-summary.csv](leaderboards/60traces/leaderboard-summary.csv).
+The runs of Dynamo-Agent, Static, KEDA and Reactive were replayed on
+2026-11-23 and 2026-11-24 on the plan of the `efficiency-plus3-20261106`
+campaign. Dynamo-planner's 60 runs were replayed on 2026-12-01 and 2026-12-02
+(UTC) on the same plan, each trace with its own planner configuration
+([how they reproduce](docs/reproducibility.md)). Dynamo-MPC's 60 runs were
+replayed on 2026-12-04 (UTC) on this tree, each trace with its own settings
+([per-trace settings](docs/mpc.md#per-trace-settings-for-the-60-traces)).
 Every planner completed all 30 traces of each topology.
 
-The saved results were run on an earlier simulator build than the one Dynamo
-pins now, and the current one scores the same replays differently. They are to
-be replaced by a campaign on this tree
+These tables rank the six planners on the runs of
+[aggregated-runs.csv](leaderboards/60traces/aggregated-runs.csv) and
+[disaggregated-runs.csv](leaderboards/60traces/disaggregated-runs.csv), with
+Dynamo-MPC's runs taken from
+[dynamo-mpc-per-trace-runs.csv](leaderboards/60traces/dynamo-mpc-per-trace-runs.csv).
+The report pages and
+[leaderboard-summary.csv](leaderboards/60traces/leaderboard-summary.csv) still
+hold Dynamo-MPC's earlier runs, one configuration on all 60 traces, with a
+mean rank of 3.200 on aggregated and 2.817 on disaggregated serving. The pages
+are built from each run's result file and telemetry, and only the summary
+metrics of the new runs were kept.
+
+The rows are not like for like yet. The results of the other five planners
+were run on an earlier simulator build than the one Dynamo pins now, and the
+current one scores the same replays differently
 ([what the saved results were run on](docs/reproducibility.md#what-the-saved-results-were-run-on)).
+Dynamo-MPC's runs are on the current build and its corrected controller; on
+the 15 disaggregated HT traces their goodput per GPU is 0.77 times that of its
+earlier runs. All results are to be replaced by a campaign on this tree.
 
-Dynamo-planner's configuration for a trace was selected on that trace, by the
-score that ranks it, so its ranks are in-sample. The other five planners run one
-configuration on all 60 traces. The
+The configuration of Dynamo-planner and of Dynamo-MPC for a trace was selected
+on that trace, by the score that ranks it, so their ranks are in-sample. The
+other four planners run one configuration on all 60 traces. The
 [per-case record](leaderboards/60traces/per-case-planner-config/README.md)
-lists every configuration, how it was selected, and Dynamo-planner's ranks with
-one configuration per topology and with no knob set.
+lists every configuration of Dynamo-planner, how it was selected, and
+Dynamo-planner's ranks with one configuration per topology and with no knob
+set. [Dynamo-MPC's guide](docs/mpc.md#per-trace-settings-for-the-60-traces)
+describes how its settings were selected.
 
-**To do: optimize every planner per trace.** Only Dynamo-planner runs a
-configuration optimized for each trace so far; the 60 configurations are in
-[dynamo-planner-config.json](configs/60traces/dynamo-planner-config.json).
-Dynamo-MPC, Dynamo-Agent, KEDA and Reactive need the same per-trace
-optimization before the comparison is like for like. Static keeps the original
-fleet and has nothing to tune.
+**To do: optimize every planner per trace.** Dynamo-planner and Dynamo-MPC run
+a configuration optimized for each trace:
+[dynamo-planner-config.json](configs/60traces/dynamo-planner-config.json) and
+[dynamo-mpc-config.json](configs/60traces/dynamo-mpc-config.json).
+Dynamo-Agent, KEDA and Reactive need the same per-trace optimization before
+the comparison is like for like. Static keeps the original fleet and has
+nothing to tune.
 
 #### Aggregated serving, 30 traces
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Dynamo-planner | 1.483 | 19.50 | 66.49% | 18,487.6 |
-| 2 | Dynamo-Agent | 3.000 | 2.00 | 58.26% | 20,011.3 |
-| 3 | Dynamo-MPC | 3.200 | 3.50 | 57.43% | 18,821.9 |
-| 4 | Static | 3.383 | 3.00 | 63.93% | 27,718.9 |
-| 5 | KEDA | 4.833 | 0.00 | 28.46% | 13,084.4 |
-| 6 | Reactive | 5.100 | 2.00 | 21.26% | 10,952.0 |
+| 1 | Dynamo-planner | 1.483 | 19.00 | 66.49% | 18,487.6 |
+| 2 | Dynamo-MPC | 2.933 | 4.00 | 61.78% | 20,737.7 |
+| 3 | Dynamo-Agent | 3.133 | 2.00 | 58.26% | 20,011.3 |
+| 4 | Static | 3.417 | 3.00 | 63.93% | 27,718.9 |
+| 5 | KEDA | 4.900 | 0.00 | 28.46% | 13,084.4 |
+| 6 | Reactive | 5.133 | 2.00 | 21.26% | 10,952.0 |
 
 #### Disaggregated serving, 30 traces
 
 | Position | Planner | Mean rank ↓ | Wins ↑ | Mean good rate ↑ | Simulated GPU-hours |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | Dynamo-planner | 1.367 | 19.00 | 77.86% | 18,141.6 |
-| 2 | Dynamo-MPC | 2.817 | 7.00 | 76.93% | 18,787.5 |
-| 3 | Static | 3.717 | 3.00 | 65.53% | 23,897.4 |
-| 4 | Dynamo-Agent | 3.867 | 1.00 | 79.78% | 23,525.8 |
-| 5 | Reactive | 4.300 | 0.00 | 61.60% | 19,162.5 |
-| 6 | KEDA | 4.933 | 0.00 | 64.09% | 21,337.6 |
+| 1 | Dynamo-planner | 1.133 | 26.00 | 77.86% | 18,141.6 |
+| 2 | Dynamo-MPC | 3.400 | 0.00 | 77.37% | 22,051.7 |
+| 3 | Dynamo-Agent | 3.700 | 1.00 | 79.78% | 23,525.8 |
+| 4 | Static | 3.733 | 3.00 | 65.53% | 23,897.4 |
+| 5 | Reactive | 4.200 | 0.00 | 61.60% | 19,162.5 |
+| 6 | KEDA | 4.833 | 0.00 | 64.09% | 21,337.6 |
 
 The same data without a browser:
 

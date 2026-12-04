@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import sys
 import textwrap
 import types
@@ -124,6 +125,29 @@ def _sim_autoscalers(path: Path) -> tuple[SimAutoscalerConfig, ...]:
 # --------------------------------------------------------------------------- #
 # Match Config
 # --------------------------------------------------------------------------- #
+
+
+def test_per_case_settings_of_the_60_traces_resolve(tmp_path: Path):
+    """Each entry of the benchmark's per-case file is a valid MPC ``config``."""
+    source = ARENA_ROOT / "configs" / "60traces"
+    document = json.loads((source / "dynamo-mpc-config.json").read_text())
+    catalog = json.loads((source / "catalog.json").read_text())
+    assert document["schema_version"] == 1
+    assert list(document["cases"]) == [case["case_id"] for case in catalog["cases"]]
+    # Cases share settings, so each distinct mapping is resolved once.
+    distinct = sorted(
+        {json.dumps(entry, sort_keys=True) for entry in document["cases"].values()}
+    )
+    for index, text in enumerate(distinct):
+        settings = json.loads(text)
+        config = yaml.safe_load(MPC_EXAMPLE.read_text())
+        config["backend"]["planner_config"] = str(PLANNER_CONFIG)
+        entry = next(a for a in config["backend"]["autoscalers"] if a["type"] == "mpc")
+        entry["config"].update(settings)
+        path = tmp_path / f"match-{index}.yaml"
+        path.write_text(yaml.safe_dump(config))
+        mpc = next(a for a in _sim_autoscalers(path) if a.type == "mpc")
+        assert {key: mpc.config[key] for key in settings} == settings
 
 
 def test_mpc_defaults_resolve_forward_model_from_backend(tmp_path: Path):

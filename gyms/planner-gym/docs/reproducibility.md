@@ -14,6 +14,12 @@ maximum. The fixed Static fleet does not grow. The planner names are the
 leaderboard's; the saved records keep the labels they ran with (`Dynamo`,
 `cloudAI-MPC`, `KnowLine-31B`).
 
+Dynamo-MPC's row in the README's
+[current standings](../README.md#current-standings) is not one of the saved
+results. It comes from later runs on this tree, each trace with its own
+settings ([Dynamo-MPC's guide](mpc.md#per-trace-settings-for-the-60-traces)).
+The report pages keep its saved results.
+
 ## What the saved results were run on
 
 The saved results were run on the development branch of this benchmark, before

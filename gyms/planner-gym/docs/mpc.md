@@ -191,6 +191,55 @@ sets the budget per case: the original Static GPU allocation plus three times
 the largest worker's GPU cost, which gives ceilings of 36, 40, 104, 136 or 152
 GPUs.
 
+## Per-trace settings for the 60 traces
+
+[dynamo-mpc-config.json](../configs/60traces/dynamo-mpc-config.json) holds
+Dynamo-MPC's settings for each case of the
+[60-trace benchmark](comparison-60.md): the keys that case adds to the `config`
+of its `type: mpc` autoscaler. An empty entry adds none and leaves the defaults
+above. 34 cases have settings of their own and 26 keep the defaults. Only
+existing settings were searched: `scale_up_penalty`, `scale_down_penalty`,
+`horizon`, `poll_interval_s`, `rho_window_s`, `rho_min` and
+`reactive_queue_threshold`.
+
+The settings of a case were selected on that same case, by goodput per GPU,
+so its score with them is in-sample. The search was small and had two rounds,
+both on the simulator release Dynamo pins:
+
+1. Before the per-pool corrections, 20 cases ran 48 settings (the defaults
+   among them), three ran 29 to 43, 35 ran three to five, and two ran the
+   defaults alone.
+2. With the corrections of the prefill pool and of the latency calibration in
+   place, 38 cases ran their best setting of the first round again beside the
+   defaults. A case keeps that setting where it scored more than 1% above the
+   defaults.
+
+Each case was then replayed once with its entry on this tree, on 2026-12-04
+(UTC).
+[dynamo-mpc-per-trace-runs.csv](../leaderboards/60traces/dynamo-mpc-per-trace-runs.csv)
+has the settings and the metrics of the 60 runs. They are Dynamo-MPC's row in
+the [current standings](../README.md#current-standings).
+
+Against the defaults on every case, replayed on the same simulator release
+before the corrections, goodput per GPU is 1.18 times as high in the geometric
+mean over the 60 cases: 1.49 on A-HT, 1.11 on A-LC, 1.03 on D-HT and 1.12 on
+D-LC. Six disaggregated cases are more than 1% lower: `D-HT-S03` (0.71),
+`D-HT-S08` (0.72), `D-HT-L05` (0.83), `D-LC-L05` (0.87), `D-HT-S10` (0.92) and
+`D-HT-S04` (0.94). The corrections account for these six. With the same
+settings they change no aggregated case by more than 0.5% and lower goodput
+per GPU on the disaggregated ones, to 0.97 times on D-HT and 0.98 times on
+D-LC: the corrected prefill capacity is lower than the modelled one, so the
+controller holds more prefill workers. On D-HT the mean good rate rises from
+66.5% to 81.1% and the GPU-hours from 10,563 to 14,115.
+
+The report pages do not show these runs. The pages are built from each run's
+result file and telemetry, and only the summary metrics of these runs were
+kept, so the pages and their `inputs/` still hold Dynamo-MPC's earlier runs,
+which used the defaults on every case. Campaign preparation does not read the
+file either. To run a case with its entry, add the entry's keys to `config` of
+the `mpc` autoscaler in the job config that `scripts/prepare_comparison.py`
+writes for the case (`configs/<case>/mpc.yaml` in its output directory).
+
 ## Runtime requirement
 
 The controller requires five-second native telemetry

@@ -303,6 +303,13 @@ The current exporter and campaign scheduler call `scripts/audit_gpu_usage.py`.
 It checks resident GPUs from native telemetry, including active, starting and
 draining worker IDs, and publication requires its audit receipt.
 
+`dynamo-mpc-per-trace-runs.csv` is not an input of the pages. It holds the
+summary metrics of Dynamo-MPC's 60 runs with per-trace settings
+([Dynamo-MPC's guide](../../docs/mpc.md#per-trace-settings-for-the-60-traces)).
+The standings in the Planner Gym README rank the six planners with these runs
+in place of Dynamo-MPC's saved ones, and `test_mpc_per_trace.py` works those
+standings out again from this file and the two run tables.
+
 Run `python -m pytest -q test_leaderboards.py` for evidence and ranking checks,
 `python -m pytest -q test_engines.py` for the engine settings and the pages
 a build writes and removes, and `python -m pytest -q test_publish_latest.py`

@@ -104,9 +104,14 @@ The saved Dynamo-planner results were made with this file
 ([Dynamo-planner's row](reproducibility.md#dynamo-planners-row)). Remove the key
 to run Dynamo-planner with the gym's defaults in every case.
 
-To do: only Dynamo-planner has a per-case file. The other planners run one
-configuration on all 60 cases and need the same per-trace optimization
-([Current standings](../README.md#current-standings)).
+Dynamo-MPC has settings for each case as well, in
+[dynamo-mpc-config.json](../configs/60traces/dynamo-mpc-config.json)
+([how they were selected](mpc.md#per-trace-settings-for-the-60-traces)).
+Preparation does not read that file: the campaign runs Dynamo-MPC with one
+configuration on all 60 cases.
+
+To do: read Dynamo-MPC's file in preparation, and optimize Dynamo-Agent, KEDA
+and Reactive per trace ([Current standings](../README.md#current-standings)).
 
 ## KnowLine on a GPU cluster
 
