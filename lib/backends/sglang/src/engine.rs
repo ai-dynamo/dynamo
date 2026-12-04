@@ -378,6 +378,7 @@ impl LLMEngine for SglangEngine {
                     pool,
                     native_http,
                     bootstrap_port: *bootstrap_port,
+                    applies_video_sampling: info.applies_video_sampling,
                 }
             })
             .collect::<Vec<_>>();
@@ -455,6 +456,7 @@ impl LLMEngine for SglangEngine {
             bootstrap_port: listener.bootstrap_port,
             prefill_rank: dispatch.prefill_rank,
             global_dp_size: listeners.global_dp_size,
+            applies_video_sampling: listener.applies_video_sampling,
         };
         if let Some(native_request) =
             native_http::request(&request, dispatched.rid(), mode, target)?

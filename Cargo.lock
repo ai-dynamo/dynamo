@@ -3942,6 +3942,7 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-sglang-mocker",
  "futures",
+ "pep440_rs",
  "proptest",
  "prost 0.14.3",
  "rand 0.9.4",
