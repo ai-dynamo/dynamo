@@ -122,7 +122,9 @@ fn vllm_proto_events_convert_to_the_zmq_decoders_batch() {
             ..Default::default()
         }),
         event(pb::kv_cache_event::Event::AllBlocksCleared(
-            pb::AllBlocksCleared {},
+            pb::AllBlocksCleared {
+                medium: Some("GPU".to_string()),
+            },
         )),
     ]);
     assert_eq!(converted(batch(proto)), decoded(msgpack));

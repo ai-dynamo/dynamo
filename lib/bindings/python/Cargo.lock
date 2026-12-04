@@ -10443,7 +10443,7 @@ dependencies = [
 [[package]]
 name = "vllm-proto"
 version = "0.7.0"
-source = "git+https://github.com/vllm-project/vllm?rev=9ee2a58385840d2860afd6d3875aec51f306cd8d#9ee2a58385840d2860afd6d3875aec51f306cd8d"
+source = "git+https://github.com/JulienDarve/vllm?rev=06cb7c94fb42209524a15c92d96b152f4dc6f809#06cb7c94fb42209524a15c92d96b152f4dc6f809"
 dependencies = [
  "prost 0.14.4",
  "prost-types 0.14.4",

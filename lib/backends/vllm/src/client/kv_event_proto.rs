@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Converts a batch of vLLM's `KvEvents` stream into the batch the ZMQ
-//! decoder returns for the same events, through the decoder's own helpers.
+//! Converts the responses of vLLM's `KvEvents` service into the batches the
+//! ZMQ decoder returns for the same events, through the decoder's own helpers.
 
 use anyhow::{Context as _, Result, bail};
-use dynamo_backend_common::kv_events::KvBatch;
+use dynamo_backend_common::kv_events::{KvBatch, KvSnapshotItem};
 use dynamo_kv_events::zmq_wire::{
     BlockHashValue, ExtraKeyItem, KvCacheSpecKind, KvEventBatch, Locality, RawKvEvent,
     extra_keys_to_block_mm_infos, extra_keys_to_cache_namespace, mark_first_raw_key_block,
@@ -28,6 +28,21 @@ pub(crate) fn batch(batch: pb::KvEventBatch) -> KvBatch {
             data_parallel_rank: batch.data_parallel_rank.map(u32::cast_signed),
         },
     ))
+}
+
+/// The stores or the end of a snapshot response; `None` for a response without either.
+pub(crate) fn snapshot_item(response: pb::GetKvSnapshotResponse) -> Option<Result<KvSnapshotItem>> {
+    use pb::get_kv_snapshot_response::Item;
+    Some(match response.item? {
+        Item::Blocks(blocks) => {
+            let stores = blocks.stored.into_iter().map(block_stored);
+            stores.collect::<Result<_>>().map(KvSnapshotItem::Stores)
+        }
+        Item::End(end) => Ok(KvSnapshotItem::End {
+            next_sequence: end.next_sequence_number,
+            is_complete: end.complete,
+        }),
+    })
 }
 
 fn event(event: pb::KvCacheEvent) -> Result<RawKvEvent> {

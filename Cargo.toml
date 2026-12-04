@@ -277,8 +277,8 @@ prost-v14 = { package = "prost", version = "0.14.3" }
 prost-types-v14 = { package = "prost-types", version = "0.14.3" }
 tonic-v14 = { package = "tonic", version = "0.14.6" }
 tonic-health-v14 = { package = "tonic-health", version = "0.14.6" }
-# TODO: switch back to `version = "=0.7.0"` once vllm-proto 0.7.0 is published on crates.io.
-vllm-proto = { git = "https://github.com/vllm-project/vllm", rev = "9ee2a58385840d2860afd6d3875aec51f306cd8d" }
+# TODO: switch back to a released `vllm-proto` once `GetKvSnapshot` is merged and published.
+vllm-proto = { git = "https://github.com/JulienDarve/vllm", rev = "06cb7c94fb42209524a15c92d96b152f4dc6f809" }
 sglang-api-types = { version = "=0.1.1" }
 openengine = { version = "=0.2.2" }
 kube = { version = "2.0.1", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs", "runtime"] }

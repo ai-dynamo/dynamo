@@ -10,7 +10,7 @@ use dynamo_backend_common::kv_publisher::{KvEventPublisher, KvEventSourceConfig}
 use dynamo_backend_common::{
     GenerateContext, KvEventSource, LLMEngine, PreprocessedRequest, SamplingOptions, StopConditions,
 };
-use dynamo_kv_events::event::{KV_EVENT_SUBJECT, KvCacheEventData, RouterEvent};
+use dynamo_kv_events::event::{KV_EVENT_SUBJECT, KvCacheEvent, KvCacheEventData, RouterEvent};
 use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
 use dynamo_kv_indexer::host::{KvIndexerInterface, KvIndexerMetrics, LocalKvIndexer};
 use dynamo_runtime::distributed::DistributedConfig;
@@ -235,6 +235,116 @@ pub async fn check_kv_events_with_clear(
         .await
         .expect("the cache clear did not reach the router");
     }
+    engine.cleanup().await.unwrap();
+    relay.stop_and_wait().await.unwrap();
+    cancel.cancel();
+}
+
+/// A sidecar that starts next to an engine holding a prompt's blocks gives
+/// them to a router index without a new request, then follows the engine's
+/// stream. When that stream is lost, it clears the index and gives the
+/// engine's blocks again.
+#[allow(dead_code)]
+pub async fn check_kv_snapshot(engine: &impl LLMEngine, block_size: u32, drop_stream: &dyn Fn()) {
+    let prompt = vec![11, 22, 33, 44, 55, 66, 77, 88];
+    generate(engine, prompt.clone()).await;
+
+    let mut sources = engine.kv_event_sources().await.unwrap();
+    assert_eq!(sources.len(), 1);
+    let KvEventSource::Push { on_ready, dp_rank } = sources.remove(0) else {
+        panic!("expected a push KV event source");
+    };
+    assert_eq!(dp_rank, 0);
+
+    let drt = DistributedRuntime::new(
+        Runtime::from_current().unwrap(),
+        DistributedConfig::process_local(),
+    )
+    .await
+    .unwrap();
+    let endpoint = drt
+        .namespace("mocker-kv-test")
+        .unwrap()
+        .component("worker")
+        .unwrap()
+        .endpoint("generate");
+    let mut subscriber = EventSubscriber::for_endpoint(&endpoint, KV_EVENT_SUBJECT)
+        .await
+        .unwrap()
+        .typed::<Vec<RouterEvent>>();
+    let relay = Arc::new(
+        KvEventPublisher::new_with_local_indexer(endpoint, block_size, None, false, dp_rank, None)
+            .unwrap(),
+    );
+    // The snapshot is published once, so the subscription must be connected first.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            relay
+                .publish(KvCacheEvent {
+                    event_id: relay.next_event_id(),
+                    data: KvCacheEventData::Cleared,
+                    dp_rank: 0,
+                })
+                .unwrap();
+            if let Ok(Some(batch)) =
+                tokio::time::timeout(Duration::from_millis(50), subscriber.next()).await
+            {
+                batch.unwrap();
+                break;
+            }
+        }
+    })
+    .await
+    .expect("KV relay did not become ready");
+    on_ready(relay.clone()).unwrap();
+
+    let cancel = dynamo_runtime::CancellationToken::new();
+    let metrics = Arc::new(KvIndexerMetrics::new_unregistered());
+    let indexer = LocalKvIndexer::new(cancel.clone(), block_size, metrics, 100);
+    // Applies the sidecar's events until the index holds `tokens`, after a
+    // clear when `needs_clear`. Returns whether a clear arrived.
+    let mut index_holds = async |tokens: &[u32], needs_clear: bool| {
+        let expected_blocks = u32::try_from(tokens.len()).unwrap() / block_size;
+        let mut is_cleared = false;
+        loop {
+            let (_, events) = subscriber.next().await.unwrap().unwrap();
+            for event in events {
+                is_cleared |= matches!(event.event.data, KvCacheEventData::Cleared);
+                indexer.apply_event_with_buffer(event).await.unwrap();
+            }
+            let scores = indexer
+                .find_matches_for_request(tokens, None, None, None)
+                .await
+                .unwrap();
+            let is_held = scores
+                .scores
+                .values()
+                .any(|&blocks| blocks == expected_blocks);
+            if is_held && (is_cleared || !needs_clear) {
+                return is_cleared;
+            }
+        }
+    };
+    let deadline = Duration::from_secs(10);
+
+    tokio::time::timeout(deadline, index_holds(&prompt, false))
+        .await
+        .expect("the engine's blocks did not reach the router index");
+
+    // The stream continues the snapshot, so live stores reload nothing. A sidecar
+    // that expected another batch number would reload after the first of them.
+    for live_prompt in [[21, 22, 23, 24], [31, 32, 33, 34]] {
+        generate(engine, live_prompt.to_vec()).await;
+        let is_reloaded = tokio::time::timeout(deadline, index_holds(&live_prompt, false))
+            .await
+            .expect("a live store did not reach the router index");
+        assert!(!is_reloaded);
+    }
+
+    drop_stream();
+    tokio::time::timeout(deadline, index_holds(&prompt, true))
+        .await
+        .expect("the lost stream was not cleared and reloaded");
     engine.cleanup().await.unwrap();
     relay.stop_and_wait().await.unwrap();
     cancel.cancel();

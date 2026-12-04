@@ -1239,7 +1239,7 @@ impl LLMEngine for VllmEngine {
         if reported.iter().any(|source| source.transport == "grpc") {
             let grpc = sources_by_rank(&reported, "grpc", local_ranks)?
                 .into_keys()
-                .map(|rank| (rank, client.kv_event_subscription(rank)));
+                .map(|rank| (rank, client.kv_event_calls(rank)));
             if let Some(sources) =
                 grpc_kv_event_sources(grpc, image_token_id, self.cancel.child_token()).await?
             {
