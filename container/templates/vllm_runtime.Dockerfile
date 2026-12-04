@@ -69,6 +69,21 @@ ENV LD_LIBRARY_PATH=${NIXL_LIB_DIR}:${NIXL_PLUGIN_DIR}:/usr/local/ucx/lib:/usr/l
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 {% else %}
+{% if context.vllm[device_key].nixl_ref is defined %}
+# A vLLM image built without the KV connectors has no nixl-cu${CUDA_MAJOR}
+# wheel. Install the pinned release when the base image has none; a base image
+# that ships NIXL keeps its own copy. The meta package requires both CUDA
+# backends, so install the backend first and the meta package with --no-deps.
+ARG NIXL_REF
+RUN if python3 -c "from importlib.metadata import version; version('nixl-cu${CUDA_MAJOR}')" 2>/dev/null; then \
+        echo "The base image ships nixl-cu${CUDA_MAJOR}; nothing to install."; \
+    else \
+        echo "${NIXL_REF}" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "NIXL_REF must be a vX.Y.Z release tag; got '${NIXL_REF}'" >&2; exit 1; }; \
+        uv pip install --system --no-cache "nixl-cu${CUDA_MAJOR}==${NIXL_REF#v}" && \
+        uv pip install --system --no-cache --no-deps "nixl==${NIXL_REF#v}" && \
+        uv pip show --system nixl "nixl-cu${CUDA_MAJOR}" | grep -E '^(Name|Version)'; \
+    fi
+{% endif %}
 # Register the upstream nixl-cu${CUDA_MAJOR} wheel's libraries with the loader
 # and expose them at a stable prefix, so non-Python consumers (Rust nixl-sys)
 # use the same NIXL copy that Python imports.
