@@ -282,7 +282,7 @@ impl
                         dict.set_item("chat_template_tools", pythonize(py, tools.as_ref())?)?;
                     }
                     let positional_history = request
-                        .python_positional_tool_history(&runtime_config)
+                        .python_positional_tool_history(runtime_config.configured_parsers())
                         .map_err(|error| {
                             pyo3::exceptions::PyValueError::new_err(error.to_string())
                         })?;
@@ -295,7 +295,7 @@ impl
                     return Ok(object.unbind());
                 }
                 let value = request
-                    .python_chat_processor_request_json(&runtime_config)
+                    .python_chat_processor_request_json(runtime_config.configured_parsers())
                     .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
                 Ok(pythonize(py, &value)?.unbind())
             },
