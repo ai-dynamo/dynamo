@@ -104,7 +104,7 @@ fn validate_publication_capacity(expected_unique_blocks: usize) -> anyhow::Resul
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum PoolRelayError {
+pub(crate) enum PoolRelayError {
     #[error("Pool Relay is shutting down")]
     ShuttingDown,
     #[error("Pool Relay actor stopped before completing an accepted command")]
@@ -126,11 +126,16 @@ pub enum PoolRelayError {
     Publisher(String),
 }
 
+/// Producer tuning for the Relay's local KV index.
 #[derive(Debug, Clone)]
 pub struct PoolRelayProducerConfig {
+    /// Expected peak number of unique KV blocks; sizes the local CKF.
     pub expected_unique_blocks: usize,
+    /// Pending events that trigger a publication before the delay expires.
     pub publication_threshold: usize,
+    /// Longest delay before pending events are published, in milliseconds.
     pub publication_delay_ms: u64,
+    /// Time allowed for one worker recovery attempt, in milliseconds.
     pub recovery_attempt_timeout_ms: u64,
 }
 
@@ -145,16 +150,23 @@ impl Default for PoolRelayProducerConfig {
     }
 }
 
+/// Where a Relay learns the namespaces it supervises.
 #[derive(Debug, Clone)]
 pub enum PoolRelaySources {
+    /// Discover endpoints through Dynamo discovery.
     Discovery(PoolRelayDiscoveryConfig),
+    /// Read namespaces from a file that an operator manages.
     File(super::namespace_source::file::PoolRelaySourcesFile),
 }
 
+/// Everything a Relay needs to start.
 #[derive(Debug, Clone)]
 pub struct PoolRelayConfig {
+    /// Where the Relay learns the namespaces it supervises.
     pub sources: PoolRelaySources,
+    /// Tuning for the Relay's local KV index.
     pub producer: PoolRelayProducerConfig,
+    /// WAN transport tuning. `None` serves no gRPC publication stream.
     pub transport: Option<PoolRelayGrpcConfig>,
     /// Root of the Global Discovery Service to read the Global Router
     /// replicas from. `None` reads none.
@@ -195,6 +207,7 @@ struct ActorPublicationConfig {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Per-Relay diagnostics returned by [`PoolRelay::stats`].
 pub struct PoolRelayStats {
     pub(crate) identity: PoolRelayIdentityStats,
     pub(crate) endpoints: Vec<PoolRelayEndpointStats>,
@@ -203,6 +216,7 @@ pub struct PoolRelayStats {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Identity of the Relay runtime that produced the diagnostics.
 pub struct PoolRelayIdentityStats {
     pub(crate) cluster_id: String,
     pub(crate) drt_instance_id: u64,
@@ -212,6 +226,7 @@ pub struct PoolRelayIdentityStats {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Diagnostics for one serving endpoint and its local pool.
 pub struct PoolRelayEndpointStats {
     pub(crate) serving_endpoint: String,
     pub(crate) lifecycle: String,
@@ -231,6 +246,7 @@ pub struct PoolRelayEndpointStats {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Cache-domain identity of one endpoint pool.
 pub struct PoolRelayCacheDomainStats {
     pub(crate) model_artifact: String,
     pub(crate) kv_block_size: u32,
@@ -240,6 +256,7 @@ pub struct PoolRelayCacheDomainStats {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// One worker rank that contributes to a pool index.
 pub struct PoolRelayMemberStats {
     pub(crate) worker_id: WorkerId,
     pub(crate) dp_rank: DpRank,
@@ -249,6 +266,7 @@ pub struct PoolRelayMemberStats {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Aggregation statistics for one pool index.
 pub struct PoolRelayAggregationStats {
     pub(crate) members: Vec<PoolRelayMemberStats>,
     pub(crate) contribution_count: usize,
@@ -263,6 +281,7 @@ pub struct PoolRelayAggregationStats {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Publication counters for one pool index.
 pub struct PoolRelayPublicationStats {
     pub(crate) sequence: u64,
     pub(crate) pending_events: usize,
@@ -278,6 +297,7 @@ pub struct PoolRelayPublicationStats {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Default, Serialize)]
 #[non_exhaustive]
+/// Recovery counters for one endpoint pool.
 pub struct PoolRelayRecoveryStats {
     pub(crate) degraded_resets: u64,
     pub(crate) rebuild_count: u64,
@@ -293,6 +313,7 @@ pub struct PoolRelayRecoveryStats {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// Memory held by one pool index.
 pub struct PoolRelayMemoryStats {
     pub(crate) filter_bytes: usize,
     pub(crate) dirty_tracking_bytes: usize,
@@ -304,6 +325,7 @@ pub struct PoolRelayMemoryStats {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Default, Serialize)]
 #[non_exhaustive]
+/// Mailbox and lifecycle state of one pool actor.
 pub struct PoolRelayActorStats {
     pub(crate) mailbox_depth: usize,
     pub(crate) mailbox_capacity: usize,
@@ -316,19 +338,26 @@ pub struct PoolRelayActorStats {
     pub(crate) last_error: Option<String>,
 }
 
+/// A point-in-time health report for one Relay.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct PoolRelayHealth {
+    /// Revision and last error of the namespace source.
     pub sources: super::namespace_source::PoolRelaySourcesStatus,
     pub(crate) healthy: bool,
+    /// Whether the Relay has begun shutting down.
     pub shutting_down: bool,
+    /// Why the Relay host stopped, if it did.
     pub host_last_error: Option<String>,
     pub(crate) endpoint_count: usize,
     pub(crate) active_endpoint_count: usize,
     pub(crate) fenced_endpoint_count: usize,
+    /// Whether the WAN gRPC transport is enabled.
     pub wan_enabled: bool,
+    /// Whether the WAN gRPC server is accepting connections.
     pub wan_serving: bool,
     pub(crate) wan_bound_address: Option<String>,
+    /// Why the WAN gRPC server is not serving, if it is not.
     pub wan_last_error: Option<String>,
     pub(crate) global_discovery_enabled: bool,
     /// Why the Global Router list may be out of date. The Relay keeps the
@@ -345,6 +374,7 @@ pub struct PoolRelayHealth {
 #[cfg(feature = "ckf-diagnostics")]
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
+/// A pull-only image of one endpoint's local CKF.
 pub struct PoolRelayDiagnosticSnapshot {
     pub(crate) drt_instance_id: u64,
     pub(crate) relay_incarnation: u64,
@@ -667,6 +697,7 @@ pub struct PoolRelay {
 }
 
 impl PoolRelay {
+    /// Starts a Relay for `component` and returns once its host tasks are running.
     pub async fn start(
         component: Component,
         cluster_id: String,
@@ -917,8 +948,9 @@ impl PoolRelay {
         })
     }
 
+    /// Returns per-endpoint diagnostics for pull-only inspection.
     #[cfg(feature = "ckf-diagnostics")]
-    pub async fn stats(&self) -> Result<PoolRelayStats, PoolRelayError> {
+    pub async fn stats(&self) -> anyhow::Result<PoolRelayStats> {
         let statuses: Vec<_> = self
             .statuses
             .read()
@@ -942,11 +974,12 @@ impl PoolRelay {
         })
     }
 
+    /// Returns the local CKF image for one serving endpoint.
     #[cfg(feature = "ckf-diagnostics")]
     pub async fn diagnostic_snapshot(
         &self,
         endpoint: &EndpointId,
-    ) -> Result<PoolRelayDiagnosticSnapshot, PoolRelayError> {
+    ) -> anyhow::Result<PoolRelayDiagnosticSnapshot> {
         let status = self
             .statuses
             .read()
@@ -984,7 +1017,7 @@ impl PoolRelay {
     }
 
     /// Force every materialized endpoint to publish its pending cadence tail.
-    pub async fn flush(&self) -> Result<(), PoolRelayError> {
+    pub async fn flush(&self) -> anyhow::Result<()> {
         let statuses: Vec<_> = self.statuses.read().await.values().cloned().collect();
         for status in statuses {
             let handle = status.read().await.actor.clone();
@@ -995,6 +1028,7 @@ impl PoolRelay {
         Ok(())
     }
 
+    /// Returns the current health report.
     pub async fn health(&self) -> PoolRelayHealth {
         let statuses: Vec<_> = self.statuses.read().await.values().cloned().collect();
         let mut active_endpoint_count = 0;
@@ -1051,11 +1085,13 @@ impl PoolRelay {
         }
     }
 
+    /// Resolves when the Relay's host task has stopped.
     pub async fn wait_for_shutdown(&self) {
         self.supervisor_complete.cancelled().await;
     }
 
-    pub async fn shutdown(&self) -> Result<(), PoolRelayError> {
+    /// Stops the Relay and waits for its tasks to finish.
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
         self.cancel.cancel();
         if let Some(transport) = &self.transport {
             transport.shutdown().await;

@@ -19,8 +19,11 @@ use tokio_util::sync::CancellationToken;
 /// rather than arbitrated per namespace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PoolRelayDiscoveryConfig {
+    /// Namespaces to watch. Ignored when `watch_all` is set.
     pub namespaces: Vec<String>,
+    /// Endpoint name prefixes to include within the watched namespaces.
     pub endpoint_prefixes: Vec<String>,
+    /// Watch every namespace instead of an explicit list.
     pub watch_all: bool,
 }
 

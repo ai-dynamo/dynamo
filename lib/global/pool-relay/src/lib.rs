@@ -26,8 +26,7 @@ mod topology;
 pub mod wan;
 
 pub use host::{
-    PoolRelay, PoolRelayConfig, PoolRelayError, PoolRelayHealth, PoolRelayProducerConfig,
-    PoolRelaySources,
+    PoolRelay, PoolRelayConfig, PoolRelayHealth, PoolRelayProducerConfig, PoolRelaySources,
 };
 #[cfg(feature = "ckf-diagnostics")]
 pub use host::{

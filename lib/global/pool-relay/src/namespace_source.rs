@@ -53,8 +53,10 @@ pub(crate) trait NamespaceSource: Send {
     fn updates(self: Box<Self>, cancel: CancellationToken) -> NamespaceUpdates;
 }
 
+/// Revision and last error of the namespaces a Relay is watching.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct PoolRelaySourcesStatus {
     pub(crate) desired_revision: Option<String>,
     pub(crate) applied_revision: Option<String>,

@@ -14,9 +14,12 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_SOURCES_BYTES: u64 = 1024 * 1024;
 
+/// A file that lists the namespaces one Relay supervises.
 #[derive(Debug, Clone)]
 pub struct PoolRelaySourcesFile {
+    /// Path to the sources document.
     pub path: PathBuf,
+    /// Revision the document must carry, when the operator sets one.
     pub connection_revision: Option<String>,
 }
 

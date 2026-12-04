@@ -11,6 +11,7 @@ use super::super::{
 };
 use super::images::{FINGERPRINT_BITS, FORMAT_VERSION, MAX_BUCKET_COUNT, SLOTS_PER_BUCKET};
 
+/// A wire identity or envelope that the v1 contract rejects.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WireIdentityError {
     #[error("unsupported Relay protocol version {0}")]
@@ -158,13 +159,14 @@ impl<'a> TryFrom<&'a ProducerIdentity> for ProducerKey<'a> {
     }
 }
 
-pub fn validate_contract_marker(contract_marker: u32) -> Result<(), WireIdentityError> {
+pub(crate) fn validate_contract_marker(contract_marker: u32) -> Result<(), WireIdentityError> {
     if contract_marker != RELAY_CONTRACT_MARKER {
         return Err(WireIdentityError::ContractMarker(contract_marker));
     }
     Ok(())
 }
 
+/// Checks the v1 protocol version and contract marker.
 pub fn validate_protocol_envelope(
     protocol_version: u32,
     contract_marker: u32,
@@ -176,7 +178,7 @@ pub fn validate_protocol_envelope(
     Ok(())
 }
 
-pub fn validate_pool_id(pool_id: &KvPoolId) -> Result<(), WireIdentityError> {
+pub(crate) fn validate_pool_id(pool_id: &KvPoolId) -> Result<(), WireIdentityError> {
     if pool_id.identity_version != POOL_IDENTITY_VERSION {
         return Err(WireIdentityError::PoolIdentityVersion(
             pool_id.identity_version,
@@ -190,7 +192,7 @@ pub fn validate_pool_id(pool_id: &KvPoolId) -> Result<(), WireIdentityError> {
     validate_digest("routing scope", domain.routing_scope.as_ref())
 }
 
-pub fn validate_ckf_format(format: &CkfFormat) -> Result<(), WireIdentityError> {
+pub(crate) fn validate_ckf_format(format: &CkfFormat) -> Result<(), WireIdentityError> {
     for (field, value) in [
         ("format version", u64::from(format.format_version)),
         ("bucket count", format.bucket_count),
@@ -228,7 +230,9 @@ pub fn validate_ckf_format(format: &CkfFormat) -> Result<(), WireIdentityError> 
     Ok(())
 }
 
-pub fn validate_producer_identity(identity: &ProducerIdentity) -> Result<(), WireIdentityError> {
+pub(crate) fn validate_producer_identity(
+    identity: &ProducerIdentity,
+) -> Result<(), WireIdentityError> {
     validate_pool_id(
         identity
             .pool_id
@@ -246,12 +250,13 @@ pub fn validate_producer_identity(identity: &ProducerIdentity) -> Result<(), Wir
     )
 }
 
-pub fn validate_endpoint_id(endpoint: &DynamoEndpointId) -> Result<(), WireIdentityError> {
+pub(crate) fn validate_endpoint_id(endpoint: &DynamoEndpointId) -> Result<(), WireIdentityError> {
     validate_text("endpoint namespace", &endpoint.namespace)?;
     validate_text("endpoint component", &endpoint.component)?;
     validate_text("endpoint name", &endpoint.endpoint)
 }
 
+/// Rejects malformed or duplicate model registrations.
 pub fn validate_model_registration(
     registration: &ModelRegistration,
 ) -> Result<(), WireIdentityError> {
@@ -281,7 +286,9 @@ pub fn validate_model_registration(
     Ok(())
 }
 
-pub fn validate_query_semantics(semantics: &KvQuerySemantics) -> Result<(), WireIdentityError> {
+pub(crate) fn validate_query_semantics(
+    semantics: &KvQuerySemantics,
+) -> Result<(), WireIdentityError> {
     if semantics.kv_block_size == 0 {
         return Err(WireIdentityError::ZeroQueryBlockSize);
     }
@@ -293,6 +300,7 @@ pub fn validate_query_semantics(semantics: &KvQuerySemantics) -> Result<(), Wire
     Ok(())
 }
 
+/// Validates one pool descriptor's producer, endpoint, semantics, models, and roles.
 pub fn validate_pool_descriptor(descriptor: &KvPoolDescriptor) -> Result<(), WireIdentityError> {
     validate_producer_identity(
         descriptor
@@ -319,13 +327,14 @@ pub fn validate_pool_descriptor(descriptor: &KvPoolDescriptor) -> Result<(), Wir
     validate_worker_roles(&descriptor.pool_roles)
 }
 
-pub fn validate_worker_roles(roles: &[i32]) -> Result<(), WireIdentityError> {
+pub(crate) fn validate_worker_roles(roles: &[i32]) -> Result<(), WireIdentityError> {
     if roles.is_empty() {
         return Err(WireIdentityError::MissingWorkerRoles);
     }
     validate_role_set(roles)
 }
 
+/// Validates one serving-topology entry and its members.
 pub fn validate_topology_entry(entry: &TopologyEntry) -> Result<(), WireIdentityError> {
     validate_text("topology namespace", &entry.namespace)?;
     validate_text("topology canonical model ID", &entry.canonical_model_id)?;
