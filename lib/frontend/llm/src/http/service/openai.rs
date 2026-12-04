@@ -1551,6 +1551,9 @@ async fn handler_completions(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateCompletionRequest = parse_json_request("completions", &body)?;
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
@@ -3019,6 +3022,9 @@ async fn handler_chat_completions(
             return Err(error);
         }
     };
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
@@ -5385,6 +5391,9 @@ async fn handler_responses(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let body_value = normalize_responses_input("responses", &body)?;
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     let body_affinity =
         dynamo_frontend_protocols::openai::responses::request_compat::body_affinity(&body_value)
             .map(str::to_owned);
