@@ -95,21 +95,20 @@ pub fn hash_container_name(pod_name: &str, container_name: &str) -> u64 {
     KubeDiscoveryTarget::Container(pod_name.to_string(), container_name.to_string()).instance_id()
 }
 
-/// Extract (instance_id, cr_name, pod_uid) tuples from an EndpointSlice for ready endpoints.
+/// Extract (instance_id, cr_name, pod_uid, ready) tuples from an EndpointSlice: every ready
+/// endpoint, and every starting one (neither ready nor terminating) with `ready == false`.
 ///
 /// Skips endpoints without a pod UID in `target_ref.uid` — never falls back to name-only
 /// identity, which could match a new Pod incarnation to a previous one's metadata.
-pub(super) fn extract_endpoint_info(slice: &EndpointSlice) -> Vec<(u64, String, String)> {
+pub(super) fn extract_endpoint_info(slice: &EndpointSlice) -> Vec<(u64, String, String, bool)> {
     let mut result = Vec::new();
 
     for endpoint in &slice.endpoints {
-        let is_ready = endpoint
-            .conditions
-            .as_ref()
-            .and_then(|c| c.ready)
-            .unwrap_or(false);
+        let conditions = endpoint.conditions.as_ref();
+        let is_ready = conditions.and_then(|c| c.ready).unwrap_or(false);
+        let is_terminating = conditions.and_then(|c| c.terminating).unwrap_or(false);
 
-        if !is_ready {
+        if !is_ready && is_terminating {
             continue;
         }
 
@@ -135,10 +134,48 @@ pub(super) fn extract_endpoint_info(slice: &EndpointSlice) -> Vec<(u64, String, 
         };
 
         let target = KubeDiscoveryTarget::Pod(pod_name.to_string());
-        result.push((target.instance_id(), target.cr_name(), pod_uid));
+        result.push((target.instance_id(), target.cr_name(), pod_uid, is_ready));
     }
 
     result
+}
+
+/// An EndpointSlice named `name` that lists each `(pod_name, pod_uid, ready, terminating)`.
+#[cfg(test)]
+pub(super) fn test_slice(
+    name: &str,
+    endpoints: &[(&str, &str, Option<bool>, Option<bool>)],
+) -> EndpointSlice {
+    use k8s_openapi::api::core::v1::ObjectReference;
+    use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions};
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+    EndpointSlice {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            ..Default::default()
+        },
+        address_type: "IPv4".to_string(),
+        endpoints: endpoints
+            .iter()
+            .map(|(pod_name, pod_uid, ready, terminating)| Endpoint {
+                addresses: vec!["10.0.0.1".to_string()],
+                conditions: Some(EndpointConditions {
+                    ready: *ready,
+                    terminating: *terminating,
+                    ..Default::default()
+                }),
+                target_ref: Some(ObjectReference {
+                    kind: Some("Pod".to_string()),
+                    name: Some(pod_name.to_string()),
+                    uid: Some(pod_uid.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect(),
+        ports: None,
+    }
 }
 
 /// Extract (instance_id, cr_name, pod_uid) tuples from a Pod for each ready container.
@@ -288,6 +325,42 @@ mod tests {
         assert_eq!(e1.cr_name(), "worker-0-engine-1");
         assert_ne!(e0.instance_id(), e1.instance_id());
         assert_ne!(e0.instance_id(), hash_pod_name("worker-0"));
+    }
+
+    #[test]
+    fn extract_endpoint_info_lists_ready_and_starting_endpoints() {
+        let slice = test_slice(
+            "slice-a",
+            &[
+                ("ready", "U0", Some(true), Some(false)),
+                ("starting", "U1", Some(false), Some(false)),
+                ("unknown", "U2", None, None),
+                ("terminating", "U3", Some(false), Some(true)),
+                ("no-uid", "", Some(true), None),
+                ("ready-terminating", "U5", Some(true), Some(true)),
+            ],
+        );
+
+        let listed = |pod_name: &str, pod_uid: &str, ready: bool| {
+            (
+                hash_pod_name(pod_name),
+                pod_name.to_string(),
+                pod_uid.to_string(),
+                ready,
+            )
+        };
+        assert_eq!(
+            extract_endpoint_info(&slice),
+            vec![
+                listed("ready", "U0", true),
+                listed("starting", "U1", false),
+                // Missing conditions read as not ready and not terminating.
+                listed("unknown", "U2", false),
+                // A ready endpoint is listed even while terminating, as before starting
+                // endpoints were listed.
+                listed("ready-terminating", "U5", true),
+            ]
+        );
     }
 
     #[test]

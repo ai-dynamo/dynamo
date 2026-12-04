@@ -1846,7 +1846,7 @@ mod tests {
             .unwrap();
         let runtime_request = || {
             let mut req = request();
-            req.routing_mut().lora_resolution_version =
+            req.routing_mut().runtime_lora.lora_resolution_version =
                 Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION);
             req
         };

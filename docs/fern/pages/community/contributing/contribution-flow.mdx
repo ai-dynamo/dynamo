@@ -88,10 +88,9 @@ or multiple major components require a
     `copy-pr-bot` creates it after automatic CI approval or `/ok to test <sha>`.
     Retries for these workflows require approval for the current commit.
 
-    For fork PRs, GitHub can omit PR links for checks such as Pre Merge.
-    When those links are missing, the command cannot retry the checks.
-    Ask a maintainer to retry them through GitHub Actions.
-    Runs on approved `pull-request/<number>` branches remain eligible.
+    Fork PR checks remain eligible for `/rerun ci` without GitHub PR links.
+    Their commit, branch, and source repository must match the current PR.
+    No other open PR can come from the same branch.
 
     The bot reply reports the result for each workflow.
 
