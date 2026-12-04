@@ -103,6 +103,8 @@ aisim-core = { version = "=0.15.0-dev.202611230000000114" }
 # Local crates
 dynamo-runtime = { path = "lib/runtime", version = "1.8.0" }
 dynamo-global-discovery-client = { path = "lib/global/discovery-client", version = "1.8.0" }
+dynamo-global-view-broadcaster = { path = "lib/global/view-broadcaster", version = "1.8.0" }
+dynamo-global-view-receiver = { path = "lib/global/view-receiver", version = "1.8.0" }
 dynamo-llm = { path = "lib/frontend/llm", version = "1.8.0", default-features = false }
 dynamo-lora = { path = "lib/lora", version = "1.8.0" }
 dynamo-sglang = { path = "lib/backends/sglang", version = "1.8.0" }
