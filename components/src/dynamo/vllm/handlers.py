@@ -143,6 +143,7 @@ from .multimodal_utils.request_processor import (
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
 )
+from .prefill_progress import attach_booking
 from .state_agent import state_agent_settings
 
 configure_dynamo_logging()
@@ -4094,6 +4095,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             else -int(routing.get("priority", 0))
         )
 
+        attach_booking(sampling_params, request_id, routing)
         trace_headers = context.trace_headers()
         reasoning_ended, reasoning_parser_kwargs = _request_reasoning_metadata(request)
         session_id = session_id_from_request(request)
@@ -4325,6 +4327,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         previous_text_per_choice: dict[int, str] = {}
         first_token_output_seen = False
 
+        attach_booking(sampling_params, request_id, routing)
         trace_headers = context.trace_headers()
         session_id = session_id_from_request(request)
         kv_hints = _build_vllm_kv_hints(request)
@@ -4575,6 +4578,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
         priority = -int(routing.get("priority", 0))
 
+        attach_booking(sampling_params, request_id, routing)
         trace_headers = context.trace_headers()
         reasoning_ended, reasoning_parser_kwargs = _request_reasoning_metadata(request)
         session_id = session_id_from_request(request)

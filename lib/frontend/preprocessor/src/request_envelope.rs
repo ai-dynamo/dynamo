@@ -122,6 +122,7 @@ pub(super) fn routing_hints<R: NvExtProvider>(
     let hints = nvext.agent_hints.as_ref();
     let (priority_jump, strict_priority, priority) = routing_priorities(hints);
     Some(RoutingHints {
+        progress_booking: None,
         backend_instance_id: nvext.backend_instance_id,
         prefill_worker_id: nvext.prefill_worker_id,
         decode_worker_id: nvext.decode_worker_id,
@@ -387,7 +388,9 @@ impl RequestScope {
                     priority,
                     allowed_worker_ids,
                     routing_constraints,
-                } keep {}
+                } keep {
+                    progress_booking,
+                }
             );
         }
 

@@ -457,7 +457,8 @@ impl LoadEstimator {
                 ActiveSequenceEventData::Free => {
                     self.decrement_load(&lora_name);
                 }
-                ActiveSequenceEventData::MarkPrefillCompleted => {}
+                ActiveSequenceEventData::MarkPrefillCompleted
+                | ActiveSequenceEventData::PrefillProgress(_) => {}
             }
         }
     }

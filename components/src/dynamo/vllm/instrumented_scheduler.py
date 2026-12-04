@@ -169,6 +169,7 @@ from dynamo.vllm.benchmark_points import (
 from dynamo.vllm.kv_groups import kv_group_is_state as _kv_group_is_state
 from dynamo.vllm.kv_groups import kv_group_specs as _kv_group_specs
 from dynamo.vllm.kv_groups import kv_spec_is_state as _kv_spec_is_state
+from dynamo.vllm.prefill_progress import ConfirmedPrefill
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -2573,7 +2574,7 @@ class _FpmPublisherThread:
         start_paused: bool = False,
     ) -> None:
         """Bind the metrics socket and start publishing, optionally paused."""
-        self._queue: queue.Queue[ForwardPassMetrics | None] = queue.Queue(
+        self._queue: queue.Queue[ForwardPassMetrics | dict | None] = queue.Queue(
             maxsize=max_queue_size
         )
         self._seq = count()
@@ -2597,7 +2598,7 @@ class _FpmPublisherThread:
         )
         self._thread.start()
 
-    def publish(self, metrics: ForwardPassMetrics) -> None:
+    def publish(self, metrics: ForwardPassMetrics | dict) -> None:
         if not self._running or not self._publishing.is_set():
             return
         try:
@@ -2662,6 +2663,16 @@ class _FpmPublisherThread:
                         last_publish = time.monotonic()
                 continue
 
+            if isinstance(metrics, dict):
+                try:
+                    self._pub.send_multipart(
+                        (b"prefill-progress", b"", json.dumps(metrics).encode()),
+                        flags=zmq.NOBLOCK,
+                    )
+                except zmq.Again:
+                    pass
+                continue
+
             if self._send(metrics):
                 last_publish = time.monotonic()
 
@@ -2722,6 +2733,7 @@ class InstrumentedScheduler(AsyncScheduler):
         self._fpm_worker_id = os.environ.get(ENV_FPM_WORKER_ID, "")
         self._fpm_dp_rank = dp_rank
 
+        self._confirmed_prefill = ConfirmedPrefill()
         self._inflight_outputs: dict[int, SchedulerOutput] = {}
         self._heartbeat_queued = QueuedRequestMetrics()
         self._heartbeat_snapshot_time = float("-inf")
@@ -2859,6 +2871,8 @@ class InstrumentedScheduler(AsyncScheduler):
     ) -> SchedulerOutput:
         """Dispatch a step and track it until its matching output is processed."""
         self._mark_heartbeat_busy()
+        if hasattr(self, "_confirmed_prefill"):
+            self._confirmed_prefill.invalidate()
         output = super().schedule(throttle_prefills)
         if output.total_num_scheduled_tokens > 0:
             if self._bench_active:
@@ -2876,12 +2890,19 @@ class InstrumentedScheduler(AsyncScheduler):
         if not self._bench_active and output.total_num_scheduled_tokens > 0:
             # Retain the output so a missing completion cannot reuse its id.
             self._inflight_outputs[id(output)] = output
+        if not self._bench_active and hasattr(self, "_confirmed_prefill"):
+            progress = self._confirmed_prefill
+            progress.scheduled(output, self.requests)
+            if hasattr(output, "preempted_req_ids") and not output.preempted_req_ids:
+                progress.resume_snapshot()
         self._refresh_heartbeat_state()
         return output
 
     def add_request(self, request: Request) -> None:
         """Mark arrivals busy before vLLM changes its scheduling queues."""
         self._mark_heartbeat_busy()
+        if hasattr(self, "_confirmed_prefill"):
+            self._confirmed_prefill.invalidate()
         super().add_request(request)
         self._refresh_heartbeat_state(allow_snapshot=False)
 
@@ -2892,6 +2913,8 @@ class InstrumentedScheduler(AsyncScheduler):
     ) -> list[Request]:
         """Finish requests without forgetting batches still awaiting output."""
         self._mark_heartbeat_busy()
+        if hasattr(self, "_confirmed_prefill"):
+            self._confirmed_prefill.invalidate()
         aborted = super().finish_requests(request_ids, finished_status)
         self._refresh_heartbeat_state()
         return aborted
@@ -2949,6 +2972,8 @@ class InstrumentedScheduler(AsyncScheduler):
         if self._bench_synchronizer is not None:
             self._bench_synchronizer.close()
             self._bench_synchronizer = None
+        if hasattr(self, "_confirmed_prefill"):
+            self._confirmed_prefill.close()
         self._publisher.shutdown()
         super().shutdown()
 
@@ -2980,9 +3005,20 @@ class InstrumentedScheduler(AsyncScheduler):
             time.monotonic() if scheduler_output.total_num_scheduled_tokens > 0 else 0.0
         )
         self._mark_heartbeat_busy()
+        if hasattr(self, "_confirmed_prefill"):
+            self._confirmed_prefill.invalidate()
         result = super().update_from_output(scheduler_output, model_runner_output)
         if not self._bench_active:
             self._inflight_outputs.pop(id(scheduler_output), None)
+            if hasattr(self, "_confirmed_prefill"):
+                reports = self._confirmed_prefill.confirmed(
+                    scheduler_output,
+                    model_runner_output,
+                    self.requests,
+                    self._fpm_dp_rank,
+                )
+                if reports:
+                    self._publisher.publish(reports)
 
         if scheduler_output.total_num_scheduled_tokens > 0:
             t_sched = self._schedule_times.popleft() if self._schedule_times else 0.0

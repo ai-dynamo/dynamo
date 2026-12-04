@@ -263,7 +263,13 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         if origin == ActiveSequenceEventOrigin::Router && router_id == self.router_id {
             return;
         }
-        if !self.replica_sync && !matches!(data, ActiveSequenceEventData::MarkPrefillCompleted) {
+        if !self.replica_sync
+            && !matches!(
+                data,
+                ActiveSequenceEventData::MarkPrefillCompleted
+                    | ActiveSequenceEventData::PrefillProgress(_)
+            )
+        {
             return;
         }
         let can_defer_worker_event =
@@ -383,6 +389,64 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     return;
                 };
                 self.free_replica_booking(&request_id, current, decay_now, effects);
+            }
+            ActiveSequenceEventData::PrefillProgress(snapshot) => {
+                if origin != ActiveSequenceEventOrigin::Worker
+                    || snapshot.dp_rank != event_worker.dp_rank
+                {
+                    return;
+                }
+                let Some(membership) = self.prompt_registry.membership_epoch(event_worker) else {
+                    return;
+                };
+                let mut matched = FxHashMap::default();
+                for (id, owner, attempt, remaining) in &snapshot.attempts {
+                    if *owner != self.router_id {
+                        continue;
+                    }
+                    let Some((booking, None)) = self.request_index.booking_and_replica_router(id)
+                    else {
+                        continue;
+                    };
+                    if booking.worker != event_worker || booking.attempt_id.wire_value() != *attempt
+                    {
+                        continue;
+                    }
+                    if matched.insert(id, *remaining).is_some() {
+                        return;
+                    }
+                }
+                if matched.is_empty() {
+                    return;
+                }
+                // Start with the whole ledger. Unreported, unbooked and peer attempts
+                // cannot reduce any charge. Double-check the epoch across index reads.
+                let bound = {
+                    let table = self.workers.read();
+                    let Some(&idx) = table.index.get(&event_worker) else {
+                        return;
+                    };
+                    let Some(seq) = table.slots[idx].sequences.try_read() else {
+                        return;
+                    };
+                    let load = seq.worker_load_snapshot();
+                    if load.membership_epoch != membership {
+                        return;
+                    }
+                    let credit: usize = matched
+                        .iter()
+                        .map(|(id, remaining)| seq.booked_tokens(id).saturating_sub(*remaining))
+                        .sum();
+                    if credit == 0 {
+                        return;
+                    }
+                    load.prefill.prefill_full_tokens_sum.saturating_sub(credit)
+                };
+                if let Some(view) = crate::confirmed_progress::ValidatedSnapshot::from_worker(
+                    &snapshot, membership, bound,
+                ) {
+                    self.prompt_registry.record_progress(event_worker, view);
+                }
             }
             ActiveSequenceEventData::MarkPrefillCompleted => {
                 let found = self.request_index.booking_and_replica_router(&request_id);

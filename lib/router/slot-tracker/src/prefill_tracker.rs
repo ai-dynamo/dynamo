@@ -177,6 +177,12 @@ pub(super) struct PrefillLoadTracker {
 }
 
 impl PrefillLoadTracker {
+    pub(super) fn booked_tokens(&self, request_id: &str) -> usize {
+        self.prefills
+            .get(request_id)
+            .map_or(0, |entry| entry.load.initial_effective_prefill_tokens)
+    }
+
     pub(super) fn insert(
         &mut self,
         request_id: &RequestId,

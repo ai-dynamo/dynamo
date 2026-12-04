@@ -654,6 +654,17 @@ pub(super) struct RequestGuard {
 }
 
 impl RequestGuard {
+    pub(super) fn progress_booking(&self) -> Option<(u64, u64)> {
+        let RequestCleanup::Kv(cleanup) = &self.cleanup else {
+            return None;
+        };
+        let lease = cleanup.lifecycle()?;
+        Some((
+            cleanup.chooser.booking_router_id,
+            lease.booking().attempt_id.wire_value(),
+        ))
+    }
+
     pub(super) fn new_kv_with_cleanup(
         request_metrics: Arc<RouterRequestMetrics>,
         mut cleanup: KvRequestCleanup,
