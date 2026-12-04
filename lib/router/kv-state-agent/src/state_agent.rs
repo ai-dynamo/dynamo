@@ -645,6 +645,10 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         let mut coalescer = PlacementEventCoalescer::new(DEFAULT_MAX_BATCH_BLOCKS);
         let mut coalesced = Vec::with_capacity(placement_events.len());
         for placement_event in placement_events {
+            if matches!(placement_event.event.data, KvCacheEventData::Cleared) {
+                coalesced.extend(coalescer.clear(placement_event).into_iter().flatten());
+                continue;
+            }
             let exact_owner = match placement_event.placement.residency_domain {
                 ResidencyDomain::Worker => ResidencyOwner::Worker(attachment_worker),
                 ResidencyDomain::CacheOwner => {

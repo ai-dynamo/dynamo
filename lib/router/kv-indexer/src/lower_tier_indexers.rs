@@ -52,7 +52,7 @@ impl std::fmt::Debug for LowerTierIndexers {
 }
 
 impl LowerTierIndexers {
-    /// The checkpoint table, for lookups. An event, a clear or a removal
+    /// The checkpoint table, for dumps. An event, a clear or a removal
     /// changes it through the checkpoint lanes, not through this handle.
     pub fn group_residency(&self) -> &KvCacheGroupResidency {
         self.checkpoint_lanes.table()

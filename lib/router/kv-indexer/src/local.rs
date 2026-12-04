@@ -305,7 +305,6 @@ impl LocalKvIndexer {
             indexer,
             metrics,
             lower_tier_indexers: Arc::new(Mutex::new(HashMap::new())),
-            // Only dumps read a worker's own checkpoints.
             group_residency: Arc::new(KvCacheGroupResidency::new()),
             recovery: Arc::new(parking_lot::Mutex::new(RecoveryState::new(max_buffer_size))),
             #[cfg(test)]

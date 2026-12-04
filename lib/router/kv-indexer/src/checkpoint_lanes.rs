@@ -136,7 +136,7 @@ impl CheckpointLanes {
         }
     }
 
-    /// The table, for lookups. Its changes go through the lanes.
+    /// The table, for dumps. Its changes go through the lanes.
     pub(crate) fn table(&self) -> &KvCacheGroupResidency {
         &self.table
     }

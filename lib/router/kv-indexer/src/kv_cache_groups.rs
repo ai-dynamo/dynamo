@@ -55,6 +55,11 @@ struct OwnerPresence {
     is_retired: bool,
 }
 
+// A bucket of `complete_checkpoints` is all the table stores per (checkpoint,
+// owner), on routers and on workers: nine bytes of data, sixteen with
+// padding.
+const _: () = assert!(std::mem::size_of::<(u64, u8)>() == 16);
+
 impl OwnerPresence {
     /// Record the checkpoint on the tier. A repeat changes nothing.
     fn store(&mut self, hash: u64, tier: StorageTier) {
