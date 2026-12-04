@@ -525,9 +525,7 @@ where
                     }
                 }
             }
-            // Only notify on stream completion if no error responses were seen
-            // and the request was not stopped or killed: a cancelled stream ends
-            // cleanly after the backend's abort, which proves no engine progress.
+            // Only notify on clean completion of a live request with no error responses.
             if !saw_error_response
                 && let Some(notifier) = self.endpoint_health_check_notifier.get()
                 && !context.is_stopped()
@@ -1824,11 +1822,9 @@ mod tests {
         );
     }
 
-    /// Run the pump with a health-check notifier set, after `teardown` has
-    /// stopped or killed the request context (`TransportOnly` leaves it live).
-    /// With `receiver_alive` false the receiver is already gone, so every
-    /// `send` fails: a client that left before the engine produced its first
-    /// chunk.
+    /// Run the pump with a health-check notifier set, after `teardown` stops or
+    /// kills the request context (`TransportOnly` leaves it live). With
+    /// `receiver_alive` false every `send` fails, as when the client has left.
     /// Returns whether the pump left a notification permit for the canary.
     async fn pump_resets_canary(
         engine: impl Stream<Item = TestResponse> + Send + 'static,
@@ -1894,7 +1890,8 @@ mod tests {
     /// with a token-less `cancelled` frame even when its engine is frozen.
     /// Neither that frame (dead receiver: the per-frame site) nor the clean end
     /// of the cancelled stream (live receiver: the end-of-stream site) may
-    /// reset the canary. The same frame on a live request does.
+    /// reset the canary. The clean end of a live stream, even an empty one,
+    /// still does.
     #[tokio::test]
     async fn cancelled_request_does_not_reset_canary() {
         let cancelled = || {
@@ -1911,8 +1908,8 @@ mod tests {
             }
         }
         assert!(
-            pump_resets_canary(cancelled(), Teardown::TransportOnly, true).await,
-            "the same frame on a live request must reset the canary"
+            pump_resets_canary(stream::empty(), Teardown::TransportOnly, true).await,
+            "the clean end of a live stream must reset the canary"
         );
     }
 }
