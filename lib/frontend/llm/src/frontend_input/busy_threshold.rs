@@ -2,6 +2,44 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! HTTP endpoint for dynamically getting/setting the busy thresholds per model.
+//!
+//! The busy thresholds control when workers are marked as "busy" based on their
+//! KV cache block utilization and prefill token utilization. When all workers
+//! for a model exceed their thresholds, new requests are rejected with a 529
+//! response.
+//!
+//! ## Endpoints
+//!
+//! ### POST /busy_threshold
+//!
+//! Get or set a model's busy thresholds.
+//!
+//! **Set thresholds:**
+//! ```json
+//! // Request
+//! {"model": "llama-3-70b", "active_decode_blocks_threshold": 0.85, "active_prefill_tokens_threshold": 1000, "active_prefill_tokens_threshold_frac": 0.8}
+//! // Response
+//! {"model": "llama-3-70b", "active_decode_blocks_threshold": 0.85, "active_prefill_tokens_threshold": 1000, "active_prefill_tokens_threshold_frac": 0.8}
+//! ```
+//!
+//! **Get thresholds (omit thresholds):**
+//! ```json
+//! // Request
+//! {"model": "llama-3-70b"}
+//! // Response (if configured)
+//! {"model": "llama-3-70b", "active_decode_blocks_threshold": 0.85, "active_prefill_tokens_threshold": 1000, "active_prefill_tokens_threshold_frac": 0.8}
+//! // Response (if not configured)
+//! {"model": "llama-3-70b", "active_decode_blocks_threshold": null, "active_prefill_tokens_threshold": null, "active_prefill_tokens_threshold_frac": null}
+//! ```
+//!
+//! ### GET /busy_threshold
+//!
+//! List all configured busy thresholds.
+//!
+//! ```json
+//! // Response
+//! {"thresholds": [{"model": "llama-3-70b", "active_decode_blocks_threshold": 0.85, "active_prefill_tokens_threshold": 1000, "active_prefill_tokens_threshold_frac": 0.8}]}
+//! ```
 
 use super::route_doc::RouteDoc;
 use axum::{
