@@ -290,23 +290,11 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         # still the forward pass. Rank 1, which gets no frame while rank 0
         # does, keeps the publisher's heartbeat.
         complete.disable_idle_heartbeat()
-        complete.publish(
-            dp_rank=0,
-            scheduled_num_prefill_requests=0,
-            scheduled_sum_prefill_tokens=0,
-            scheduled_sum_prefill_kv_tokens=0,
-            scheduled_num_decode_requests=1,
-            scheduled_sum_decode_kv_tokens=200,
-            queued_num_prefill_requests=0,
-            queued_sum_prefill_tokens=0,
-            queued_num_decode_requests=0,
-            queued_sum_decode_kv_tokens=0,
-            wall_time_secs=0.01,
-            iteration_id=7,
-        )
+        _publish_pass(complete, 0, iteration_id=7)
+        subscriber = provider._decode_fpm_sub
 
         def latest_frame(rank):
-            snapshot = provider._decode_fpm_sub.get_recent_stats_with_health().snapshot
+            snapshot = subscriber.get_recent_stats_with_health().snapshot
             return decode_fpm(snapshot[(missing_worker_id, rank)])
 
         for _ in range(300):
@@ -320,6 +308,50 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         assert not latest_frame(0).is_idle()
         assert latest_frame(1).is_idle()
         assert latest_frame(1).counter_id > rank1_frames
+
+        # Rank 0 reports iteration 9 before rank 1 does, so the latest frames
+        # of the two ranks mix two iterations. The health snapshot, which is
+        # what the planner reads, stays on iteration 8 until rank 1 reports
+        # iteration 9 as well.
+        def iterations(snapshot):
+            return [
+                decode_fpm(snapshot[(missing_worker_id, rank)]).iteration_id
+                for rank in (0, 1)
+            ]
+
+        for rank in (0, 1):
+            _publish_pass(complete, rank, iteration_id=8)
+        _publish_pass(complete, 0, iteration_id=9)
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if iterations(subscriber.get_recent_stats()) == [9, 8]:
+                break
+        assert iterations(subscriber.get_recent_stats()) == [9, 8]
+        assert iterations(subscriber.get_recent_stats_with_health().snapshot) == [8, 8]
+        _publish_pass(complete, 1, iteration_id=9)
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            aligned = iterations(subscriber.get_recent_stats_with_health().snapshot)
+            if aligned == [9, 9]:
+                break
+        assert aligned == [9, 9]
+
+
+def _publish_pass(publisher, rank, *, iteration_id):
+    publisher.publish(
+        dp_rank=rank,
+        scheduled_num_prefill_requests=0,
+        scheduled_sum_prefill_tokens=0,
+        scheduled_sum_prefill_kv_tokens=0,
+        scheduled_num_decode_requests=1,
+        scheduled_sum_decode_kv_tokens=200,
+        queued_num_prefill_requests=0,
+        queued_sum_prefill_tokens=0,
+        queued_num_decode_requests=0,
+        queued_sum_decode_kv_tokens=0,
+        wall_time_secs=0.01,
+        iteration_id=iteration_id,
+    )
 
 
 def _publish_idle_fpm(publisher, rank):

@@ -27,7 +27,6 @@ pub use crate::conditional_disagg::{
 };
 pub use crate::error::WorkerSelectionPolicyError;
 pub use crate::hosted::{HostedSelectionRequest, HostedWorkerPicker};
-pub use crate::lora_filter::LoraWorkerFilter;
 pub use crate::policy::WorkerSelectionPolicy;
 pub use crate::runtime::RuntimePolicyError;
 pub use crate::selection_config::{SelectionConfig, SharedCacheType};

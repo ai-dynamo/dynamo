@@ -3,10 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Weak},
 };
 
 use arc_swap::ArcSwap;
@@ -17,7 +14,7 @@ use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
 use dynamo_metrics::load::ModelLoadView;
 #[cfg(test)]
 use dynamo_model_card::model_card::LoraInfo;
-use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
+use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::host::{PrefillLoadEstimator, RoutingConstraints};
 use tokio_util::sync::CancellationToken;
 
@@ -34,13 +31,12 @@ use dynamo_state_sync::{
 
 use dynamo_runtime::{
     component::{Client, Endpoint},
-    discovery::{Discovery, ModelCardInstanceId},
+    discovery::Discovery,
     prelude::DistributedRuntimeProvider,
     protocols::EndpointId,
 };
 
-use super::lora::LoadEstimatorSubscription;
-use crate::shared_cache::HicacheSharedKvCache;
+use crate::{lora::host::LoraHost, shared_cache::HicacheSharedKvCache};
 use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -54,11 +50,7 @@ use dynamo_frontend_protocols::types::{
         videos::OpenAIVideosStreamingEngine,
     },
 };
-use dynamo_lora::{
-    LoraFilter, LoraRoutingTable, LoraStateTracker,
-    load_estimator::LoadEstimator,
-    state_tracker::{LoraWorkerObservation, LoraWorkerProjection},
-};
+use dynamo_lora::{LoraFilter, load_estimator::LoadEstimator};
 use dynamo_model_card::{
     local_model::runtime_config::{
         DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig,
@@ -69,50 +61,13 @@ use dynamo_model_card::{
 };
 use dynamo_router_host::{
     KvRouter, SelectionPolicySource,
+    lora_demand::LoraDemand,
+    lora_routing::LoraKvPolicy,
     prefill_router::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo},
     worker_set_target::WorkerSetTarget,
 };
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_state_sync::indexer::KvEventSourceRequirement;
-
-struct LoraEndpointDomain {
-    routing_table: LoraRoutingTable,
-    state_tracker: LoraStateTracker,
-    load_estimator: Arc<LoadEstimator>,
-    filter: Arc<LoraFilter>,
-    controller_started: AtomicBool,
-    controller_cancel: parking_lot::Mutex<Option<tokio_util::sync::CancellationToken>>,
-}
-
-impl LoraEndpointDomain {
-    fn new() -> Self {
-        let routing_table = LoraRoutingTable::new();
-        let state_tracker = LoraStateTracker::new();
-        let filter = Arc::new(LoraFilter::new(
-            routing_table.clone(),
-            state_tracker.clone(),
-        ));
-        Self {
-            routing_table,
-            state_tracker,
-            load_estimator: Arc::new(LoadEstimator::new()),
-            filter,
-            controller_started: AtomicBool::new(false),
-            controller_cancel: parking_lot::Mutex::new(None),
-        }
-    }
-
-    fn shutdown(&self) {
-        if let Some(cancel) = self.controller_cancel.lock().take() {
-            cancel.cancel();
-        }
-        self.controller_started.store(false, Ordering::Release);
-        self.routing_table.clear();
-        self.load_estimator.reset();
-        self.state_tracker
-            .replace_endpoint_projection(HashMap::new());
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelManagerError {
@@ -134,24 +89,33 @@ pub enum ModelManagerError {
 pub const UNKNOWN_METRIC_MODEL: &str = "unknown_model";
 
 #[derive(Default)]
-struct CommittedCatalog {
-    models: Arc<HashMap<String, Arc<Model>>>,
+pub struct CommittedCatalog {
+    pub(crate) models: Arc<HashMap<String, Arc<Model>>>,
     cards: Arc<HashMap<String, Arc<ModelDeploymentCard>>>,
-    aliases: Arc<HashMap<String, String>>,
+    pub(crate) aliases: Arc<HashMap<String, String>>,
+    pub(crate) runtime_lora_groups: Option<Arc<HashSet<String>>>,
 }
 
-struct CommittedDiscoveryGroup {
+impl CommittedCatalog {
+    pub(crate) fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.aliases.get(name).map_or(name, String::as_str)
+    }
+
+    pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
+        self.models.get(self.canonical_name(name)).map(Arc::as_ref)
+    }
+}
+
+pub(crate) struct CommittedDiscoveryGroup {
     primary: String,
     namespace: String,
     worker_set_key: String,
     aliases: Vec<String>,
-    cards: HashMap<String, ModelDeploymentCard>,
-    adapters: HashMap<String, ModelDeploymentCard>,
+    pub(crate) cards: HashMap<String, ModelDeploymentCard>,
+    pub(crate) adapters: HashMap<String, ModelDeploymentCard>,
     representative: ModelDeploymentCard,
     worker_set: Arc<WorkerSet>,
 }
-
-type EndpointLoraProjection = HashMap<EndpointId, HashMap<WorkerWithDpRank, LoraWorkerProjection>>;
 
 pub(crate) struct RemovedDiscoveryGroup {
     pub(crate) representative: ModelDeploymentCard,
@@ -195,15 +159,7 @@ pub struct ModelManager {
     /// Weak ownership lets the discovery loop stop when its last consumer goes away.
     kv_source_memberships: DashMap<EndpointId, Weak<KvSourceMembershipCoordinator>>,
 
-    /// Exact endpoint → independent LoRA allocation and load domain.
-    lora_domains: DashMap<EndpointId, Arc<LoraEndpointDomain>>,
-    committed_lora_endpoints: parking_lot::Mutex<HashSet<EndpointId>>,
-    lora_enabled: bool,
-    /// Per-decode-endpoint LoRA load-feed subscription handles, so we start exactly one feed
-    /// per endpoint and can restart it if the previous one exited (avoids double counting on
-    /// rebuilds while keeping the feed durable).
-    lora_load_feeds: DashMap<String, tokio::task::JoinHandle<()>>,
-    lora_controller_cancel: parking_lot::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    lora: Option<LoraHost>,
 
     /// Alias → primary model name mapping. Used to normalize metrics labels.
     alias_to_primary: DashMap<String, String>,
@@ -282,6 +238,10 @@ impl ModelManager {
     }
 
     pub fn new() -> Self {
+        Self::new_with_lora(dynamo_lora::lora_serving_enabled())
+    }
+
+    fn new_with_lora(enabled: bool) -> Self {
         Self {
             router_policies: Default::default(),
             models: DashMap::new(),
@@ -292,17 +252,17 @@ impl ModelManager {
             runtime_configs: DashMap::new(),
             hicache_caches: DashMap::new(),
             kv_source_memberships: DashMap::new(),
-            lora_domains: DashMap::new(),
-            committed_lora_endpoints: parking_lot::Mutex::new(HashSet::new()),
-            lora_enabled: dynamo_lora::lora_serving_enabled(),
-            lora_load_feeds: DashMap::new(),
-            lora_controller_cancel: parking_lot::Mutex::new(None),
+            lora: enabled.then(LoraHost::default),
             alias_to_primary: DashMap::new(),
             reservation_lock: parking_lot::Mutex::new(()),
         }
     }
 
     fn publish_catalog_locked(&self) {
+        self.publish_catalog_with_lora_locked(self.catalog.load().runtime_lora_groups.clone());
+    }
+
+    fn publish_catalog_with_lora_locked(&self, runtime_lora_groups: Option<Arc<HashSet<String>>>) {
         let models = self
             .models
             .iter()
@@ -322,127 +282,19 @@ impl ModelManager {
             models: Arc::new(models),
             cards: Arc::new(cards),
             aliases: Arc::new(aliases),
+            runtime_lora_groups,
         }));
     }
 
-    fn lora_projection_locked(&self) -> EndpointLoraProjection {
-        let mut pending: HashMap<EndpointId, HashMap<WorkerWithDpRank, LoraWorkerObservation>> =
-            HashMap::new();
-        for group in self.discovery_groups.iter() {
-            for (key, card) in &group.cards {
-                let Ok(mcid) = ModelCardInstanceId::from_path(key) else {
-                    continue;
-                };
-                let endpoint_id = EndpointId {
-                    namespace: mcid.namespace.clone(),
-                    component: mcid.component.clone(),
-                    name: mcid.endpoint.clone(),
-                };
-                let worker = WorkerWithDpRank::new(mcid.instance_id, 0);
-                let worker_projection = pending
-                    .entry(endpoint_id)
-                    .or_default()
-                    .entry(worker)
-                    .or_default();
-                if let Some(capacity) = card.runtime_config.max_gpu_lora_count {
-                    worker_projection.base_capacities.push(capacity);
-                }
-                worker_projection.is_registration_required |= card
-                    .runtime_config
-                    .runtime_flag_enabled(dynamo_lora::LORA_REQUIRES_REGISTRATION);
-
-                for (adapter_key, adapter_card) in &group.adapters {
-                    let Ok(adapter_mcid) = ModelCardInstanceId::from_path(adapter_key) else {
-                        continue;
-                    };
-                    if adapter_mcid.namespace != mcid.namespace
-                        || adapter_mcid.component != mcid.component
-                        || adapter_mcid.endpoint != mcid.endpoint
-                        || adapter_mcid.instance_id != mcid.instance_id
-                    {
-                        continue;
-                    }
-                    if let Some(lora) = &adapter_card.lora {
-                        worker_projection
-                            .adapters
-                            .insert(lora.name.clone(), lora.clone());
-                    }
-                }
-            }
-        }
-
-        pending
-            .into_iter()
-            .map(|(endpoint_id, workers)| {
-                let workers = workers
-                    .into_iter()
-                    .filter_map(|(worker, projection)| {
-                        projection
-                            .into_projection(worker, &endpoint_id)
-                            .map(|projection| (worker, projection))
-                    })
-                    .collect();
-                (endpoint_id, workers)
-            })
-            .collect()
-    }
-
-    fn union_lora_projection(
-        before: &EndpointLoraProjection,
-        after: &EndpointLoraProjection,
-    ) -> EndpointLoraProjection {
-        let mut union = before.clone();
-        for (endpoint, workers) in after {
-            let endpoint_union = union.entry(endpoint.clone()).or_default();
-            for (worker, projection) in workers {
-                let Some(existing) = endpoint_union.get_mut(worker) else {
-                    endpoint_union.insert(*worker, projection.clone());
-                    continue;
-                };
-                existing.merge(projection);
-            }
-        }
-        union
-    }
-
-    fn publish_lora_projection_locked(&self, projection: EndpointLoraProjection) {
-        let mut endpoints = self.committed_lora_endpoints.lock();
-        let next_endpoints = projection.keys().cloned().collect::<HashSet<_>>();
-        for endpoint_id in endpoints.union(&next_endpoints) {
-            let workers = projection.get(endpoint_id).cloned().unwrap_or_default();
-            if let Some(domain) = self.lora_domains.get(endpoint_id) {
-                domain.state_tracker.replace_endpoint_projection(workers);
-            } else if !workers.is_empty() {
-                self.lora_domain(endpoint_id)
-                    .state_tracker
-                    .replace_endpoint_projection(workers);
-            }
-        }
-        *endpoints = next_endpoints;
-        drop(endpoints);
-        self.prune_idle_lora_domains();
-    }
-
-    fn prune_idle_lora_domains(&self) {
-        let committed = self.committed_lora_endpoints.lock().clone();
-        let removable = self
-            .lora_domains
-            .iter()
-            .filter_map(|entry| {
-                (!committed.contains(entry.key())
-                    && entry.state_tracker.is_empty()
-                    && Arc::strong_count(&entry.filter) == 1)
-                    .then(|| entry.key().clone())
-            })
-            .collect::<Vec<_>>();
-        for endpoint_id in removable {
-            let Some((_, domain)) = self.lora_domains.remove(&endpoint_id) else {
-                continue;
-            };
-            domain.shutdown();
-            if let Some((_, feed)) = self.lora_load_feeds.remove(&endpoint_id.to_string()) {
-                feed.abort();
-            }
+    fn publish_discovery_locked(&self, reconcile_topology: impl FnOnce()) {
+        let commit = |runtime_lora_groups| {
+            reconcile_topology();
+            self.publish_catalog_with_lora_locked(runtime_lora_groups);
+        };
+        if let Some(lora) = &self.lora {
+            lora.publish_discovery(&self.discovery_groups, |groups| commit(Some(groups)));
+        } else {
+            commit(None);
         }
     }
 
@@ -465,6 +317,11 @@ impl ModelManager {
 
     pub fn get_committed_model(&self, model_name: &str) -> Option<Arc<Model>> {
         self.catalog.load().models.get(model_name).cloned()
+    }
+
+    /// Pin one catalog generation across runtime-LoRA resolution and engine selection.
+    pub fn catalog_snapshot(&self) -> Arc<CommittedCatalog> {
+        self.catalog.load_full()
     }
 
     /// Committed primary models with their aliases, sorted by name.
@@ -737,7 +594,6 @@ impl ModelManager {
         let representative = representative.clone();
 
         let _reservation = self.reservation_lock.lock();
-        let lora_before = self.lora_projection_locked();
         anyhow::ensure!(
             !self.discovery_groups.contains_key(group_id),
             "discovery group {group_id:?} is already committed"
@@ -825,11 +681,9 @@ impl ModelManager {
                 worker_set,
             },
         );
-        let lora_after = self.lora_projection_locked();
-        self.publish_lora_projection_locked(Self::union_lora_projection(&lora_before, &lora_after));
-        self.reconcile_discovery_topology(&primary, &namespace);
-        self.publish_catalog_locked();
-        self.publish_lora_projection_locked(lora_after);
+        self.publish_discovery_locked(|| {
+            self.reconcile_discovery_topology(&primary, &namespace);
+        });
         Ok(())
     }
 
@@ -925,8 +779,6 @@ impl ModelManager {
                 )
             })
             .collect::<HashMap<_, _>>();
-        let lora_before = self.lora_projection_locked();
-
         if replacing_worker_set {
             let primary_model = self.get_or_create_model(&primary);
             if let Some(displaced_worker_set) = primary_model.get_worker_set(&worker_set_key) {
@@ -978,13 +830,11 @@ impl ModelManager {
             }
             self.remove_model_if_empty(name);
         }
-        let lora_after = self.lora_projection_locked();
-        self.publish_lora_projection_locked(Self::union_lora_projection(&lora_before, &lora_after));
-        if replacing_worker_set {
-            self.reconcile_discovery_topology(&primary, &namespace);
-        }
-        self.publish_catalog_locked();
-        self.publish_lora_projection_locked(lora_after);
+        self.publish_discovery_locked(|| {
+            if replacing_worker_set {
+                self.reconcile_discovery_topology(&primary, &namespace);
+            }
+        });
         Ok(())
     }
 
@@ -999,7 +849,6 @@ impl ModelManager {
     ///
     pub(crate) fn remove_discovery_group(&self, group_id: &str) -> Option<RemovedDiscoveryGroup> {
         let _reservation = self.reservation_lock.lock();
-        let lora_before = self.lora_projection_locked();
         let (_, group) = self.discovery_groups.remove(group_id)?;
         let representative = group.representative.clone();
         let topology_namespace = group.namespace.clone();
@@ -1041,11 +890,9 @@ impl ModelManager {
             representative,
             cards,
         };
-        let lora_after = self.lora_projection_locked();
-        self.publish_lora_projection_locked(Self::union_lora_projection(&lora_before, &lora_after));
-        self.reconcile_discovery_topology(&group.primary, &topology_namespace);
-        self.publish_catalog_locked();
-        self.publish_lora_projection_locked(lora_after);
+        self.publish_discovery_locked(|| {
+            self.reconcile_discovery_topology(&group.primary, &topology_namespace);
+        });
         Some(removed)
     }
 
@@ -2209,19 +2056,6 @@ impl ModelManager {
 
     // -- KV Router creation --
 
-    /// Whether to start the LoRA load-estimator feed for a KV router's metric worker type.
-    ///
-    /// The feed must run for the worker mode that carries the routable request load. In dynamo's
-    /// KV path that is `WORKER_TYPE_DECODE`, which the binding assigns to BOTH aggregated and
-    /// disaggregated-decode endpoints (any non-prefill endpoint that tracks active blocks; see
-    /// `create_kv_router_from_endpoint`). Only disaggregated PREFILL is excluded, so its transient
-    /// load does not double-count the decode component's active sequences. Returns false when LoRA
-    /// serving is disabled.
-    fn should_start_lora_load_feed(lora_enabled: bool, worker_type: &str) -> bool {
-        lora_enabled
-            && worker_type == dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
-    }
-
     fn hicache_cache_for(
         &self,
         endpoint: &Endpoint,
@@ -2500,7 +2334,7 @@ impl ModelManager {
             config.apply_policy_config().map_err(anyhow::Error::msg)?;
         }
         let endpoint = client.endpoint.clone();
-        let lora_domain = self.lora_domain(&endpoint.id());
+        let lora_domain = self.lora.as_ref().map(|lora| lora.domain(&endpoint.id()));
 
         // Get of create runtime config watcher for this endpoint
         let workers_with_configs = self.get_or_create_runtime_config_watcher(&endpoint).await?;
@@ -2588,8 +2422,11 @@ impl ModelManager {
             model_name,
             is_eagle,
             shared_cache,
-            self.lora_enabled.then(|| {
-                dynamo_router_host::lora_routing::LoraKvPolicy::kv(lora_domain.filter.clone())
+            lora_domain.map(|domain| {
+                LoraKvPolicy::kv(
+                    domain.filter.clone(),
+                    LoraHost::owns_demand(metric_worker_type).then(|| domain.demand.clone()),
+                )
             }),
             scheduler_load,
             cancellation_token,
@@ -2597,63 +2434,7 @@ impl ModelManager {
         )
         .await?;
 
-        // F2: feed the LoRA LoadEstimator in KV mode. Start exactly one active-sequence
-        // subscription per decode endpoint. WORKER_TYPE_DECODE is the routing path for BOTH
-        // aggregated and disaggregated-decode deployments: the binding maps any non-prefill,
-        // active-block-tracking endpoint to WORKER_TYPE_DECODE (see create_kv_router_from_endpoint
-        // in bindings/python/rust/llm/kv.rs), so aggregated KV feeds load here too. Only
-        // disaggregated PREFILL is excluded — its load is transient and would double-count the
-        // decode component's active sequences. Without this feed the estimator is never fed in KV
-        // mode and every LoRA stays "inactive" forever. (Edge case specific to the Python KV path:
-        // create_kv_router_from_endpoint infers WORKER_TYPE_PREFILL for a non-prefill endpoint when
-        // router_track_active_blocks=false, so that aggregated worker would skip this feed and KV
-        // routing is not load-aware — dynamic LoRA allocation then degrades to cold-start pins while
-        // the filter still routes by loaded worker. Constructors that pass WORKER_TYPE_DECODE
-        // directly, e.g. the watcher / C bindings, are unaffected.)
-        if Self::should_start_lora_load_feed(self.lora_enabled, metric_worker_type) {
-            let feed_key = endpoint.id().to_string();
-            // Start a feed if none runs for this endpoint yet, or restart it if the previous
-            // one exited (so a dead subscription does not permanently disable load tracking).
-            //
-            // Use the DashMap entry API so the check-and-insert is atomic per key: two
-            // concurrent `kv_chooser_for` calls for the same component otherwise both observe
-            // "no feed" and each spawn a subscription, double-counting active sequences.
-            // Holding the entry lock across the spawn serializes them — the loser sees the
-            // winner's live handle and skips.
-            let started = match self.lora_load_feeds.entry(feed_key) {
-                Entry::Occupied(mut entry) => {
-                    if entry.get().is_finished() {
-                        // Previous feed exited; replace it (aborting the dead handle is a no-op).
-                        let handle = self
-                            .lora_domain(&endpoint.id())
-                            .load_estimator
-                            .clone()
-                            .start_event_subscription(endpoint.clone());
-                        entry.insert(handle);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                Entry::Vacant(entry) => {
-                    let handle = self
-                        .lora_domain(&endpoint.id())
-                        .load_estimator
-                        .clone()
-                        .start_event_subscription(endpoint.clone());
-                    entry.insert(handle);
-                    true
-                }
-            };
-            if started {
-                tracing::info!(
-                    namespace = %endpoint.id().namespace,
-                    component = %endpoint.id().component,
-                    endpoint = %endpoint.id().name,
-                    "Started decode-side LoRA load feed (KV active-sequence subscription)"
-                );
-            }
-        }
+        self.start_lora_load_feed(endpoint.clone(), metric_worker_type);
 
         if let Some(model) = runtime_model_name {
             self.router_policies.register(
@@ -2668,65 +2449,46 @@ impl ModelManager {
 
     // ── LoRA allocation accessors ───────────────────────────────────────
 
-    fn lora_domain(&self, endpoint_id: &EndpointId) -> Arc<LoraEndpointDomain> {
-        let domain = self
-            .lora_domains
-            .entry(endpoint_id.clone())
-            .or_insert_with(|| Arc::new(LoraEndpointDomain::new()))
-            .clone();
-        self.ensure_lora_controller(endpoint_id, &domain);
-        domain
-    }
-
-    fn ensure_lora_controller(&self, endpoint_id: &EndpointId, domain: &Arc<LoraEndpointDomain>) {
-        let Some(cancel_token) = self.lora_controller_cancel.lock().clone() else {
-            return;
-        };
-        if domain.controller_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
-
-        let config = dynamo_lora::LoraAllocationConfig::from_env();
-        if !config.enabled {
-            return;
-        }
-        domain
-            .load_estimator
-            .set_config(dynamo_lora::LoadEstimatorConfig {
-                rate_window: std::time::Duration::from_secs(config.effective_rate_window_secs()),
-                buckets_per_second: config.buckets_per_second,
-                predictor_type: config.predictor_type,
-                ema_alpha: config.ema_alpha,
-            });
-        let domain_cancel = cancel_token.child_token();
-        *domain.controller_cancel.lock() = Some(domain_cancel.clone());
-        let _handle = dynamo_lora::LoraController::start_for_endpoint_with_metrics(
-            endpoint_id.clone(),
-            config,
-            domain.routing_table.clone(),
-            domain.state_tracker.clone(),
-            domain.load_estimator.clone(),
-            domain_cancel,
-            super::lora::controller_metrics(),
-        );
-    }
-
     #[cfg(test)]
-    pub(crate) fn lora_state_tracker_for(&self, endpoint_id: &EndpointId) -> LoraStateTracker {
-        self.lora_domain(endpoint_id).state_tracker.clone()
+    pub(crate) fn lora_state_tracker_for(
+        &self,
+        endpoint_id: &EndpointId,
+    ) -> dynamo_lora::LoraStateTracker {
+        self.lora
+            .as_ref()
+            .unwrap()
+            .domain(endpoint_id)
+            .state_tracker
+            .clone()
     }
 
     pub fn lora_load_estimator_for(&self, endpoint_id: &EndpointId) -> Arc<LoadEstimator> {
-        self.lora_domain(endpoint_id).load_estimator.clone()
+        self.lora.as_ref().map_or_else(
+            || Arc::new(LoadEstimator::new()),
+            |lora| lora.domain(endpoint_id).load_estimator.clone(),
+        )
+    }
+
+    pub(crate) fn lora_demand_for(&self, endpoint_id: &EndpointId) -> Option<Arc<LoraDemand>> {
+        self.lora
+            .as_ref()
+            .map(|lora| lora.domain(endpoint_id).demand.clone())
+    }
+
+    pub(crate) fn start_lora_load_feed(&self, endpoint: Endpoint, worker_type: &str) {
+        if let Some(lora) = &self.lora {
+            lora.start_load_feed(endpoint, worker_type);
+        }
     }
 
     pub fn lora_filter_for(&self, endpoint_id: &EndpointId) -> Option<Arc<LoraFilter>> {
-        self.lora_enabled
-            .then(|| self.lora_domain(endpoint_id).filter.clone())
+        self.lora
+            .as_ref()
+            .map(|lora| lora.domain(endpoint_id).filter.clone())
     }
 
     pub fn lora_enabled(&self) -> bool {
-        self.lora_enabled
+        self.lora.is_some()
     }
 
     /// Start the LoRA allocation controller background loop.
@@ -2734,9 +2496,8 @@ impl ModelManager {
         &self,
         cancel_token: tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
-        *self.lora_controller_cancel.lock() = Some(cancel_token.clone());
-        for entry in self.lora_domains.iter() {
-            self.ensure_lora_controller(entry.key(), entry.value());
+        if let Some(lora) = &self.lora {
+            lora.start_controllers(cancel_token.clone());
         }
         tokio::spawn(async move {
             cancel_token.cancelled().await;
@@ -3135,7 +2896,9 @@ mod tests {
     use dynamo_router_protocol::worker::WorkerWithDpRank;
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
-        discovery::{Discovery, DiscoverySpec, MockDiscovery, SharedMockRegistry},
+        discovery::{
+            Discovery, DiscoverySpec, MockDiscovery, ModelCardInstanceId, SharedMockRegistry,
+        },
         distributed::DistributedConfig,
         pipeline::{Error, ManyOut, RouterMode, SingleIn},
         transports::event_plane::EventScope,
@@ -3383,6 +3146,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kv_chooser_injects_shared_demand_only_for_decode_role() {
+        use dynamo_frontend_protocols::request_state::tracker::{
+            WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL,
+        };
+        use dynamo_runtime::config::environment_names::zmq_broker as broker;
+
+        temp_env::async_with_vars(
+            [
+                (broker::DYN_ZMQ_BROKER_URL, None::<&str>),
+                (broker::DYN_ZMQ_BROKER_ENABLED, None::<&str>),
+            ],
+            async {
+                let runtime = Runtime::from_current().unwrap();
+                let distributed =
+                    DistributedRuntime::new(runtime, DistributedConfig::process_local())
+                        .await
+                        .unwrap();
+                let endpoint = distributed
+                    .namespace(format!("lora-chooser-role-{}", uuid::Uuid::new_v4()))
+                    .unwrap()
+                    .component("workers")
+                    .unwrap()
+                    .endpoint("generate");
+                let manager = ModelManager::new_with_lora(true);
+                let config = KvRouterConfig {
+                    use_kv_events: false,
+                    router_replica_sync: false,
+                    skip_initial_worker_wait: true,
+                    ..Default::default()
+                };
+                let shared_demand = manager.lora_demand_for(&endpoint.id()).unwrap();
+                for (metric_type, role) in [
+                    (WORKER_TYPE_PREFILL, WorkerType::Prefill),
+                    (WORKER_TYPE_DECODE, WorkerType::Decode),
+                ] {
+                    let router = manager
+                        .kv_chooser_for_with_worker_role(
+                            &endpoint,
+                            16,
+                            Some(config.clone()),
+                            None,
+                            Some(role),
+                            metric_type,
+                            Some("lora-chooser-role".into()),
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    let demand = router.lora_demand_for_testing();
+                    if metric_type == WORKER_TYPE_PREFILL {
+                        assert!(demand.is_none(), "prefill policy must never own demand");
+                    } else {
+                        assert!(Arc::ptr_eq(demand.unwrap(), &shared_demand));
+                    }
+                }
+                assert_eq!(manager.lora.as_ref().unwrap().domain_count(), 1);
+                distributed.shutdown();
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn kv_chooser_ignores_stale_presence() {
         use dynamo_runtime::{component::TransportType, discovery::DiscoveryQuery};
 
@@ -3604,6 +3430,170 @@ mod tests {
     }
 
     #[test]
+    fn disabled_lora_skips_discovery_projection() {
+        let manager = Arc::new(ModelManager::new_with_lora(false));
+        assert!(manager.lora.is_none());
+        let mut base = ModelDeploymentCard::with_name_only("base");
+        base.runtime_config.max_gpu_lora_count = Some(4);
+        let instance = ModelCardInstanceId {
+            namespace: "namespace".into(),
+            component: "worker".into(),
+            endpoint: "generate".into(),
+            instance_id: 17,
+            model_suffix: None,
+        };
+        manager
+            .commit_discovery_group(
+                "disabled-lora",
+                "workers",
+                WorkerSet::new("deployment".into(), base.mdcsum().into(), base.clone()),
+                vec![(instance.to_path(), base)],
+                Vec::new(),
+            )
+            .unwrap();
+        let group = manager.discovery_groups.get_mut("disabled-lora").unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let projection_manager = manager.clone();
+        let scan = std::thread::spawn(move || {
+            projection_manager.publish_discovery_locked(|| sender.send(()).unwrap());
+        });
+        // A disabled feature must not touch the locked discovery shard.
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(1));
+        drop(group);
+        scan.join().unwrap();
+        result.unwrap();
+        assert!(!manager.lora_enabled());
+        assert!(
+            manager
+                .lora_filter_for(&EndpointId::from("namespace.worker.generate"))
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_runtime_source_uses_the_committed_advertisement_not_live_availability() {
+        use crate::lora::catalog::{chat_selection, has_chat_surface, resolve_model};
+        use dynamo_lora::runtime::{
+            RUNTIME_LORA_PROTOCOL_VERSION, RUNTIME_LORA_SCHEMES_RUNTIME_KEY,
+            RUNTIME_LORA_SUPPORT_RUNTIME_KEY, RUNTIME_LORA_VERSIONS_RUNTIME_KEY, RuntimeLoraConfig,
+            RuntimeLoraError,
+        };
+        use dynamo_model_card::model_type::ModelInput;
+        use dynamo_router_host::worker_set_target::CommittedWorkerSetTarget;
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let namespace = format!("lora-advertisement-{}", uuid::Uuid::new_v4());
+        let endpoint = drt
+            .namespace(&namespace)
+            .unwrap()
+            .component("worker")
+            .unwrap()
+            .endpoint("generate");
+        let manager = ModelManager::new_with_lora(true);
+        let mut base = ModelDeploymentCard::with_name_only("base");
+        base.model_type = ModelType::Chat;
+        base.model_input = ModelInput::Tokens;
+        let mut advertised = base.clone();
+        advertised.runtime_config.taints.insert(format!(
+            "dynamo.runtime-lora/v{RUNTIME_LORA_PROTOCOL_VERSION}"
+        ));
+        for (key, value) in [
+            (RUNTIME_LORA_SUPPORT_RUNTIME_KEY, serde_json::json!(true)),
+            (
+                RUNTIME_LORA_VERSIONS_RUNTIME_KEY,
+                serde_json::json!([RUNTIME_LORA_PROTOCOL_VERSION]),
+            ),
+            (
+                RUNTIME_LORA_SCHEMES_RUNTIME_KEY,
+                serde_json::json!(["custom"]),
+            ),
+        ] {
+            advertised
+                .runtime_config
+                .set_engine_specific(key, value)
+                .unwrap();
+        }
+        let member = |instance_id, card| {
+            (
+                ModelCardInstanceId {
+                    namespace: namespace.clone(),
+                    component: "worker".into(),
+                    endpoint: "generate".into(),
+                    instance_id,
+                    model_suffix: None,
+                }
+                .to_path(),
+                card,
+            )
+        };
+        let mut set = WorkerSet::new(namespace.clone(), "workers".into(), base.clone());
+        let (_availability, available_rx) = tokio::sync::watch::channel(vec![1, 2]);
+        let (_admission, admitted_rx) = tokio::sync::watch::channel(vec![1, 2]);
+        let (_configs, config_rx) = tokio::sync::watch::channel(HashMap::new());
+        set.set_instance_watcher(available_rx);
+        set.set_runtime_config_watcher(config_rx);
+        set.set_chat_engine(make_chat_engine());
+        set.set_topology_target(CommittedWorkerSetTarget {
+            endpoint,
+            group: "group".into(),
+            generation: 1,
+            card: Arc::new(base.clone()),
+            admitted_ids: admitted_rx,
+            excludes_images: false,
+        });
+        manager
+            .commit_discovery_group(
+                "group",
+                "workers",
+                set,
+                vec![member(1, base.clone())],
+                Vec::new(),
+            )
+            .unwrap();
+        let config = RuntimeLoraConfig { enabled: true };
+        let source = "opaque:adapter+revision?value=1";
+        let resolve =
+            |catalog: &CommittedCatalog| resolve_model(catalog, &config, source, has_chat_surface);
+        let before = manager.catalog_snapshot();
+        assert_eq!(resolve(&before), Err(RuntimeLoraError::BaseModelNotFound));
+        assert!(
+            resolve_model(&before, &config, "base|opaque:adapter", has_chat_surface)
+                .unwrap()
+                .is_some()
+        );
+
+        manager
+            .replace_discovery_group(
+                "group",
+                None,
+                vec![member(1, base.clone()), member(2, advertised)],
+                Vec::new(),
+            )
+            .unwrap();
+        let pinned = manager.catalog_snapshot();
+        let selection = resolve(&pinned).unwrap().unwrap();
+        assert_eq!(selection.source_uri.as_str(), source);
+        assert!(matches!(
+            chat_selection(&pinned, "base", None),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
+        assert_eq!(resolve(&before), Err(RuntimeLoraError::BaseModelNotFound));
+
+        manager
+            .replace_discovery_group("group", None, vec![member(1, base)], Vec::new())
+            .unwrap();
+        assert_eq!(
+            resolve(&manager.catalog_snapshot()),
+            Err(RuntimeLoraError::BaseModelNotFound)
+        );
+        assert!(resolve(&pinned).unwrap().is_some());
+        runtime.shutdown();
+    }
+
+    #[test]
     fn lora_load_feed_starts_for_aggregated_and_decode_not_prefill() {
         use dynamo_frontend_protocols::request_state::tracker::{
             WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL,
@@ -3613,20 +3603,17 @@ mod tests {
         // it), so the LoRA load feed must start for that worker type — otherwise the controller
         // would treat every adapter as inactive and never run dynamic allocation.
         assert!(
-            ModelManager::should_start_lora_load_feed(true, WORKER_TYPE_DECODE),
+            LoraHost::owns_demand(WORKER_TYPE_DECODE),
             "decode/aggregated KV must start the LoRA load feed"
         );
         // Disaggregated prefill load is fed via the decode component, so prefill must NOT start its
         // own feed (avoids double-counting active sequences).
         assert!(
-            !ModelManager::should_start_lora_load_feed(true, WORKER_TYPE_PREFILL),
+            !LoraHost::owns_demand(WORKER_TYPE_PREFILL),
             "prefill KV must not start its own LoRA load feed"
         );
         // LoRA serving disabled: never start the feed.
-        assert!(
-            !ModelManager::should_start_lora_load_feed(false, WORKER_TYPE_DECODE),
-            "no feed when LoRA serving is disabled"
-        );
+        assert!(ModelManager::new_with_lora(false).lora.is_none());
     }
 
     #[test]
@@ -3634,7 +3621,7 @@ mod tests {
         use dynamo_model_card::model_card::LoraInfo;
         use dynamo_router_protocol::worker::WorkerWithDpRank;
 
-        let manager = ModelManager::new();
+        let manager = ModelManager::new_with_lora(true);
         let endpoint_a = EndpointId::from("test.worker-a.generate");
         let endpoint_b = EndpointId::from("test.worker-b.generate");
         let worker = WorkerWithDpRank::new(7, 0);
@@ -4476,7 +4463,7 @@ mod tests {
 
     #[test]
     fn discovery_group_derives_adapter_model_and_lora_projection() {
-        let manager = ModelManager::new();
+        let manager = ModelManager::new_with_lora(true);
         let mut base = ModelDeploymentCard::with_name_only("base");
         base.runtime_config.max_gpu_lora_count = Some(6);
         let mut adapter = ModelDeploymentCard::with_name_only("adapter");
@@ -4536,18 +4523,20 @@ mod tests {
         let worker = WorkerWithDpRank::new(17, 0);
         assert!(tracker.is_loaded("adapter", &worker));
         assert_eq!(tracker.total_lora_slots(), 6);
+        assert_eq!(manager.lora.as_ref().unwrap().domain_count(), 1);
 
         manager.remove_discovery_group("adapter-group").unwrap();
         assert!(manager.get_model_cards().is_empty());
         assert!(manager.get_committed_model("adapter").is_none());
         assert!(tracker.is_empty());
+        assert_eq!(manager.lora.as_ref().unwrap().domain_count(), 0);
     }
 
     #[test]
     fn sidecar_unload_preserves_routing_to_registered_replicas() {
         use dynamo_lora::{LORA_REQUIRES_REGISTRATION, LoraAllocationConfig, LoraController};
 
-        let manager = ModelManager::new();
+        let manager = ModelManager::new_with_lora(true);
         let mut base = ModelDeploymentCard::with_name_only("base");
         base.runtime_config.max_gpu_lora_count = Some(4);
         base.runtime_config
@@ -4591,7 +4580,11 @@ mod tests {
                 adapters.clone(),
             )
             .unwrap();
-        let domain = manager.lora_domain(&EndpointId::from("namespace.worker.generate"));
+        let domain = manager
+            .lora
+            .as_ref()
+            .unwrap()
+            .domain(&EndpointId::from("namespace.worker.generate"));
         let mut controller = LoraController::new(
             LoraAllocationConfig::default(),
             domain.routing_table.clone(),

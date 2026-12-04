@@ -1655,6 +1655,11 @@ class FpmEventSubscriber:
         """
         Return the latest FPM bytes for every tracked (worker_id, dp_rank).
 
+        This is each rank's latest sample as it arrived: samples are not
+        filtered by age, and the DP ranks of a worker are not aligned to one
+        iteration, so two ranks can show different ``iteration_id`` values.
+        ``get_recent_stats_with_health()`` returns the aligned view.
+
         Cleanup of removed engines is handled by the MDC discovery watch
         task spawned by ``start_tracking()``.
 
@@ -1672,6 +1677,13 @@ class FpmEventSubscriber:
         Age is measured from local receive time, including idle heartbeats.
         The age limit is set by ``start_tracking()`` and changed by ``set_max_age()``.
         Missing ranks include discovered workers that have not published a sample.
+
+        The DP ranks of a worker can report an iteration at different moments.
+        When their latest samples carry different ``iteration_id`` values, the
+        snapshot holds, for every rank, the sample of the newest iteration that
+        all of them have reported. It holds each rank's latest sample when a
+        latest sample has no ``iteration_id``, or when no such iteration is
+        among the few most recent samples that are kept per rank.
         """
         ...
 
@@ -3195,6 +3207,8 @@ class EntrypointArgs:
         default_chat_template_kwargs: Optional[Mapping[str, Any]] = None,
         direct_backend: Optional[str] = None,
         engine_urls: Optional[List[str]] = None,
+        native_tool_call_parser: Optional[str] = None,
+        native_reasoning_parser: Optional[str] = None,
     ) -> None:
         """
         Create EntrypointArgs.
@@ -3243,6 +3257,8 @@ class EntrypointArgs:
                 engines listed in engine_urls instead of discovered workers
             engine_urls: Engine gRPC endpoints in --direct mode; each engine
                 reports its own role
+            native_tool_call_parser: Tool call parser override for the native chat processor
+            native_reasoning_parser: Reasoning parser override for the native chat processor
         """
         ...
 
