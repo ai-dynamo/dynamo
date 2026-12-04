@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::RouteDoc;
 
-const PATH: &str = "/v1/monitor_scores";
+pub(super) const PATH: &str = "/v1/monitor_scores";
 
 struct Scorers {
     endpoints: HashMap<String, Url>,

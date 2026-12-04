@@ -661,8 +661,15 @@ impl TraceParent {
 /// (via `request_span=trace` directive in `filters()`). This ensures request context
 /// (request_id, model, trace_id) is always available on log events.
 pub fn make_inference_request_span<B>(req: &Request<B>) -> Span {
+    make_inference_request_span_with_uri(req, req.uri())
+}
+
+/// Create the same span using the supplied URI for its log field.
+pub fn make_inference_request_span_with_uri<B>(
+    req: &Request<B>,
+    uri: impl std::fmt::Display,
+) -> Span {
     let method = req.method();
-    let uri = req.uri();
     let version = format!("{:?}", req.version());
     let (trace_parent, otel_context) = extract_trace_parent(req.headers());
 
@@ -739,8 +746,12 @@ pub fn current_span_request_id() -> Option<String> {
 /// span target `request_span` is always-on via a `request_span=trace` directive;
 /// system spans are not, keeping high-frequency polling endpoints quiet.
 pub fn make_system_request_span<B>(req: &Request<B>) -> Span {
+    make_system_request_span_with_uri(req, req.uri())
+}
+
+/// Create the same span using the supplied URI for its log field.
+pub fn make_system_request_span_with_uri<B>(req: &Request<B>, uri: impl std::fmt::Display) -> Span {
     let method = req.method();
-    let uri = req.uri();
     let version = format!("{:?}", req.version());
     let (trace_parent, otel_context) = extract_trace_parent(req.headers());
 

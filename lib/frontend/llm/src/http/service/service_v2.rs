@@ -38,7 +38,10 @@ use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::config::environment_names::llm as env_llm;
 use dynamo_runtime::discovery::Discovery;
-use dynamo_runtime::logging::{make_inference_request_span, make_system_request_span};
+use dynamo_runtime::logging::{
+    make_inference_request_span, make_inference_request_span_with_uri, make_system_request_span,
+    make_system_request_span_with_uri,
+};
 use dynamo_runtime::metrics::{
     frontend_perf::ensure_frontend_perf_metrics_registered_prometheus,
     request_plane::ensure_request_plane_metrics_registered_prometheus,
@@ -55,6 +58,23 @@ use dynamo_frontend_protocols::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VA
 use dynamo_model_card::frontend_config::{
     ChatTemplateDefaults, FrontendApiConfig, MediaRejectionConfig, MetricsConfig,
 };
+
+// The score lookup query contains the client handle, including on an unconfigured frontend.
+fn frontend_trace_uri(uri: &axum::http::Uri) -> &dyn std::fmt::Display {
+    if uri.path().trim_end_matches('/') == super::monitor_scores::PATH {
+        &super::monitor_scores::PATH
+    } else {
+        uri
+    }
+}
+
+fn public_system_span(req: &axum::extract::Request) -> tracing::Span {
+    make_system_request_span_with_uri(req, frontend_trace_uri(req.uri()))
+}
+
+fn unmatched_span(req: &axum::extract::Request) -> tracing::Span {
+    make_inference_request_span_with_uri(req, frontend_trace_uri(req.uri()))
+}
 
 /// State used to select the error format for unmatched routes.
 #[derive(Clone)]
@@ -1577,7 +1597,7 @@ impl HttpServiceConfigBuilder {
 
         system_router = system_router.layer(
             TraceLayer::new_for_http()
-                .make_span_with(make_system_request_span)
+                .make_span_with(public_system_span)
                 .on_response(on_response),
         );
 
@@ -1599,7 +1619,7 @@ impl HttpServiceConfigBuilder {
                 // Use the inference span maker so 404s retain method, URI, and request ID
                 // at the default log level.
                 TraceLayer::new_for_http()
-                    .make_span_with(make_inference_request_span)
+                    .make_span_with(unmatched_span)
                     .on_response(on_response),
             );
         let router = router.fallback_service(unmatched_router);
@@ -1848,6 +1868,36 @@ mod tests {
     use std::sync::Arc;
     use tempfile::NamedTempFile;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn monitor_scores_handle_is_omitted_from_request_spans() {
+        let _interest = crate::test_utils::tracing_interest_guard();
+        let mut capture = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+            .with_writer(capture.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let request = |uri| axum::http::Request::get(uri).body(Body::empty()).unwrap();
+            let lookup = request("/v1/monitor_scores?owner=private-owner&rid=private-rid");
+            public_system_span(&lookup);
+            unmatched_span(&lookup);
+            public_system_span(&request("/metrics?format=prometheus"));
+        });
+
+        capture.rewind().unwrap();
+        let mut logs = String::new();
+        capture.read_to_string(&mut logs).unwrap();
+        assert_eq!(logs.matches("uri=/v1/monitor_scores").count(), 2, "{logs}");
+        assert!(
+            !logs.contains("private-owner") && !logs.contains("private-rid"),
+            "{logs}"
+        );
+        assert!(logs.contains("uri=/metrics?format=prometheus"), "{logs}");
+    }
 
     #[test]
     fn bounded_systemone_limit_accepts_operator_increases_and_warns_when_clamped() {
