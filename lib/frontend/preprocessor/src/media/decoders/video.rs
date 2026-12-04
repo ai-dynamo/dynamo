@@ -437,6 +437,12 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
     // endpoint allowance in case the decoder reaches EOF before that target.
     let earliest_final_time =
         (source_timing.duration_secs - 1.0 / source_fps - FRAME_TIME_BUFFER_SECS).max(0.0);
+    // When the stream declares its frame count, preserve enough frames to
+    // fill the request even if the duration pushes later targets past them.
+    // Streams without a count still sample by timestamp alone.
+    let mut skippable_frames = total_frames
+        .checked_sub(requested_frames)
+        .unwrap_or(u64::MAX);
     let mut final_candidate = None;
     let mut receive_frames = |decoder: &mut ffmpeg_next::decoder::Video,
                               target_index: &mut usize,
@@ -470,7 +476,11 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
                 Some(timestamp) => timestamp - source_timing.start_time_secs,
                 None => continue,
             };
-            if !at_eof && timestamp < target_times[*target_index].as_secs() as f64 {
+            if !at_eof
+                && skippable_frames > 0
+                && timestamp < target_times[*target_index].as_secs() as f64
+            {
+                skippable_frames -= 1;
                 if target_times.len() > 1
                     && *target_index + 1 == target_times.len()
                     && timestamp >= earliest_final_time
@@ -838,24 +848,33 @@ mod tests {
         // The stream duration ends at tick 86 instead of the nominal tick 80.
         let bytes =
             include_bytes!("../../../../llm/tests/data/media/vp9_800fps_long_final_sample.mp4");
-        let decoder = VideoDecoder {
-            num_frames: Some(3),
-            strict: true,
-            ..Default::default()
-        };
-        let decoded = decoder
-            .decode(EncodedMediaData::from_bytes(bytes.to_vec()))
-            .unwrap();
-        assert_eq!(decoded.tensor_info.shape, [3, 16, 16, 3]);
-        let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata else {
-            panic!("expected video metadata");
-        };
-        let ticks: Vec<_> = metadata
-            .sampled_timestamps
-            .iter()
-            .map(|t| (t * 8000.0).round() as u64)
-            .collect();
-        assert_eq!(ticks, [0, 40, 70]);
+        for (count, expected) in [
+            (3, &[0, 40, 70][..]),
+            (7, &[0, 10, 30, 40, 50, 60, 70]),
+            (8, &[0, 10, 20, 30, 40, 50, 60, 70]),
+        ] {
+            for strict in [true, false] {
+                let decoder = VideoDecoder {
+                    num_frames: Some(count),
+                    strict,
+                    ..Default::default()
+                };
+                let decoded = decoder
+                    .decode(EncodedMediaData::from_bytes(bytes.to_vec()))
+                    .unwrap();
+                assert_eq!(decoded.tensor_info.shape, [count as usize, 16, 16, 3]);
+                let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata
+                else {
+                    panic!("expected video metadata");
+                };
+                let ticks: Vec<_> = metadata
+                    .sampled_timestamps
+                    .iter()
+                    .map(|t| (t * 8000.0).round() as u64)
+                    .collect();
+                assert_eq!(ticks, expected);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
