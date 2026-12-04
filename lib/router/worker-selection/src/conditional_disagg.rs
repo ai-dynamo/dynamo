@@ -405,9 +405,11 @@ mod tests {
     #[tokio::test]
     async fn boundary_eff_isl_equals_threshold_does_not_bypass() {
         let policy = IslBoundingPolicy::new(true, 2048, 0.99);
+        // 1000 cached blocks of 64 leave exactly 2048 new tokens, at a ratio far below 0.99, so
+        // only the threshold comparison can refuse the bypass.
         assert!(
             !policy
-                .should_bypass_remote_prefill(input_from_blocks(2048, 0, 64))
+                .should_bypass_remote_prefill(input_from_blocks(66_048, 1000, 64))
                 .await
         );
     }

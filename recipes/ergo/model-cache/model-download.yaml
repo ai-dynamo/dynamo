@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Download Job for the Ergo recipes. It downloads the public Hugging Face repositories Amazon-FMR/Ergo-mxfp8 and
+# Amazon-FMR/Ergo-dspark (about 1.1 TB, no token needed) into two directories on the shared-model-cache PVC:
+#   ergo/Ergo-mxfp8_hf/   target model, MXFP8, HF layout (65 shards, 1087 GiB)
+#   ergo/dspark_hf/       DSpark draft model, HF layout
+# Apply model-cache.yaml first.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-model-download
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: model-download
+          image: python:3.12-slim
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              pip install --no-cache-dir huggingface_hub==1.16.4
+              DEST=/shared-model-cache/ergo
+              have() { [ -n "$(ls -A "$DEST/$1" 2>/dev/null)" ]; }
+              mkdir -p "$DEST/.download"
+              # Each directory is downloaded aside and published with one rename, so a restart never exposes
+              # partial weights and a retry keeps what is already published.
+              fetch() {
+                if have "$2"; then
+                  echo "$2 is already present, keeping it"
+                  return
+                fi
+                rm -rf "$DEST/.download/$2"
+                hf download "$1" --local-dir "$DEST/.download/$2"
+                rm -rf "$DEST/.download/$2/.cache" "${DEST:?}/$2"
+                mv "$DEST/.download/$2" "$DEST/$2"
+              }
+              fetch "$MODEL_REPO" Ergo-mxfp8_hf
+              fetch "$DRAFT_REPO" dspark_hf
+              rm -rf "$DEST/.download"
+              ls "$DEST/Ergo-mxfp8_hf" | head -n 5
+              echo "Ergo weights are present in $DEST"
+          env:
+            - name: MODEL_REPO
+              value: Amazon-FMR/Ergo-mxfp8
+            - name: DRAFT_REPO
+              value: Amazon-FMR/Ergo-dspark
+            - name: HF_XET_HIGH_PERFORMANCE
+              value: "1"
+          resources:
+            requests:
+              cpu: "8"
+              memory: 16Gi
+          volumeMounts:
+            - name: shared-model-cache
+              mountPath: /shared-model-cache
+      volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache

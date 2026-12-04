@@ -43,7 +43,7 @@ body:not(:has(#recipe-framework-vllm:checked):has(#recipe-sku-b200-certified:che
 
 Each target below is a Dynamo + vLLM or TensorRT-LLM deployment of NVIDIA Nemotron 3.5 Super VL, a multimodal MoE model serving up to 1M-token context. Pick your framework, GPU architecture, and serving topology. Every command on this page updates to match.
 
-The **B200 Certified** targets use only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.7.0, and NIM Factory certified both of them. Commercial support covers the enterprise images, not the recipe or configurations derived from it; see [Scope Boundaries](../../enterprise/scope-boundaries.mdx).
+The **B200 Certified** targets use only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.7.1, and NIM Factory certified both of them. Commercial support covers the enterprise images, not the recipe or configurations derived from it; see [Scope Boundaries](../../enterprise/scope-boundaries.mdx).
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
@@ -145,14 +145,14 @@ The **B200 Certified** targets use only [Dynamo Enterprise Support](../../enterp
 <span><b>GPUs</b> 4x B200 (4 workers)</span>
 <span><b>Parallelism</b> TP1 per worker</span>
 <span><b>Speculative decoding</b> MTP5</span>
-<span><b>Images</b> vllm-runtime-enterprise:1.7.0, dynamo-frontend-enterprise:1.7.0</span>
+<span><b>Images</b> vllm-runtime-enterprise:1.7.1, dynamo-frontend-enterprise:1.7.1</span>
 </div>
 
 <div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="b200-certified" data-variant="disagg">
 <span><b>GPUs</b> 5x B200 (3P2D)</span>
 <span><b>Parallelism</b> TP1 per worker</span>
 <span><b>Speculative decoding</b> MTP5</span>
-<span><b>Images</b> vllm-runtime-enterprise:1.7.0, dynamo-frontend-enterprise:1.7.0</span>
+<span><b>Images</b> vllm-runtime-enterprise:1.7.1, dynamo-frontend-enterprise:1.7.1</span>
 </div>
 
 <div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb200" data-variant="agg">
@@ -265,7 +265,7 @@ The **B200 Certified** targets use only [Dynamo Enterprise Support](../../enterp
 
 <div data-recipe-framework="vllm" data-sku="b200-certified" data-variant="agg">
 
-- A Kubernetes cluster with the Dynamo platform 1.7.0 installed from the enterprise Helm chart and 4 B200 GPUs available. See [Install](../../enterprise/install.mdx).
+- A Kubernetes cluster with the Dynamo platform 1.7.1 installed from the enterprise Helm chart and 4 B200 GPUs available. See [Install](../../enterprise/install.mdx).
 - A Hugging Face token with access to the checkpoint `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`.
 - Room for 16 CPUs and 16 GiB of memory for the frontend pod, and 16 CPUs, 328 GiB of memory, and 128 GiB of ephemeral storage per worker pod.
 
@@ -273,7 +273,7 @@ The **B200 Certified** targets use only [Dynamo Enterprise Support](../../enterp
 
 <div data-recipe-framework="vllm" data-sku="b200-certified" data-variant="disagg">
 
-- A Kubernetes cluster with the Dynamo platform 1.7.0 installed from the enterprise Helm chart and 5 B200 GPUs available. See [Install](../../enterprise/install.mdx).
+- A Kubernetes cluster with the Dynamo platform 1.7.1 installed from the enterprise Helm chart and 5 B200 GPUs available. See [Install](../../enterprise/install.mdx).
 - A Hugging Face token with access to the checkpoint `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`.
 - Room for 16 CPUs and 16 GiB of memory for the frontend pod, and 16 CPUs, 328 GiB of memory, and 128 GiB of ephemeral storage per worker pod.
 - An RDMA device plugin that exposes `rdma/shared_hca`.
@@ -620,8 +620,8 @@ The benchmark replays the Weka-format agentic trace described in [perf/README.md
 <tr data-highlight-target="vllm-h200-disagg"><td>SWEBench-Pro</td><td>Disaggregated (1P1D)</td><td>vLLM</td><td>H200</td><td>16</td><td>361</td><td>61.6</td><td>1,870</td></tr>
 <tr data-highlight-target="vllm-b200-agg"><td>SWEBench-Pro</td><td>Aggregated (4 workers)</td><td>vLLM</td><td>B200</td><td>128</td><td>1,378.9</td><td>68.86</td><td>396</td></tr>
 <tr data-highlight-target="vllm-b200-disagg"><td>SWEBench-Pro</td><td>Disaggregated (3P2D)</td><td>vLLM</td><td>B200</td><td>128</td><td>1,050.44</td><td>60.84</td><td>1,073</td></tr>
-<tr data-highlight-target="vllm-b200-certified-agg"><td>SWEBench-Pro</td><td>Aggregated (4 workers)</td><td>vLLM</td><td>B200 Certified</td><td>128</td><td>1,411.0</td><td>74.75</td><td>369</td></tr>
-<tr data-highlight-target="vllm-b200-certified-disagg"><td>SWEBench-Pro</td><td>Disaggregated (3P2D)</td><td>vLLM</td><td>B200 Certified</td><td>128</td><td>1,163.6</td><td>82.73</td><td>990</td></tr>
+<tr data-highlight-target="vllm-b200-certified-agg"><td>SWEBench-Pro</td><td>Aggregated (4 workers)</td><td>vLLM</td><td>B200 Certified</td><td>128</td><td>1,429.0</td><td>74.02</td><td>371</td></tr>
+<tr data-highlight-target="vllm-b200-certified-disagg"><td>SWEBench-Pro</td><td>Disaggregated (3P2D)</td><td>vLLM</td><td>B200 Certified</td><td>128</td><td>1,147.5</td><td>75.20</td><td>938</td></tr>
 <tr data-highlight-target="vllm-gb200-agg"><td>SWEBench-Pro</td><td>Aggregated (4 workers)</td><td>vLLM</td><td>GB200</td><td>128</td><td>1,503.57</td><td>76.15</td><td>403</td></tr>
 <tr data-highlight-target="vllm-gb200-disagg"><td>SWEBench-Pro</td><td>Disaggregated (3P2D)</td><td>vLLM</td><td>GB200</td><td>128</td><td>1,269.93</td><td>82.09</td><td>836</td></tr>
 <tr data-highlight-target="vllm-b300-agg"><td>SWEBench-Pro</td><td>Aggregated (4 workers)</td><td>vLLM</td><td>B300</td><td>128</td><td>1,536</td><td>78.5</td><td>438</td></tr>
@@ -638,7 +638,7 @@ The benchmark replays the Weka-format agentic trace described in [perf/README.md
 
 The vLLM disaggregated results for B200, GB200, B300, and GB300 were measured before [PR #17977](https://github.com/ai-dynamo/dynamo/pull/17977) removed the decode CPU KV cache.
 
-The B200 Certified rows come from NIM Factory release candidate `01M7PXDSP2S8A2X2EPVD8Z200M` on the 1.7.0 enterprise images. They replay the text-only SWE-bench Pro trace with a synthetic MTP acceptance length of 4.06 and five draft tokens; the manifests default to natural acceptance, and the synthetic setting is a commented line. The runs did not set `--mm-ipc-gpu-memory-gb`, matching the manifests. There are no performance results for image and video requests.
+The B200 Certified rows come from NIM Factory performance release candidate `01M8W8AD7X903XW1X18844NHN8` on the 1.7.1 enterprise runtime image. They replay the text-only SWE-bench Pro trace with a synthetic MTP acceptance length of 4.06 and five draft tokens; the manifests default to natural acceptance, and the synthetic setting is a commented line. The runs did not set the multimodal options that the manifests enable, such as `--mm-ipc-gpu-memory-gb`; to reproduce the results, remove them as the [Reproducing the Benchmark Results](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/nemotron-3.5-super-vl-120b-a12b/README.md#reproducing-the-benchmark-results) section describes. There are no performance results for image and video requests.
 
 The VR200 rows replay SWE-bench Pro agentic multi-turn traces. Throughput is raw output tokens.
 Each VR200 row is the highest output per GPU with at least 50 output tokens/s per user (P50) and TTFT P50 under 5 s.
@@ -685,11 +685,24 @@ GPU counts below use the standalone manifests. P counts prefill workers. D count
 
 The B200 Certified targets differ from the open-source B200 targets as follows. The [certified recipe README](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/nemotron-3.5-super-vl-120b-a12b/README.md) has the details.
 
-- They use the 1.7.0 enterprise images, which publish on NGC with the Dynamo 1.7.0 release.
+- They use the 1.7.1 enterprise images, which publish on NGC with the Dynamo 1.7.1 release.
 - Each worker downloads the checkpoint into an `emptyDir` volume, in place of the `shared-model-cache` PVC. To download it once and reuse it across pods, mount the PVC instead; see [Shared Model Cache](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/nemotron-3.5-super-vl-120b-a12b/README.md#shared-model-cache).
-- To serve image or video requests, add `--mm-ipc-gpu-memory-gb 10` to every worker and raise the request size limits; see [Multimodal Workloads](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/nemotron-3.5-super-vl-120b-a12b/README.md#multimodal-workloads). NIM Factory image and video accuracy testing, in release candidate `01M7QFWA5YFWDAQ7TBP7AHQSF0`, used these settings.
-- To serve video on the disaggregated target, also raise `DYN_TCP_REQUEST_TIMEOUT` to 120 s and the NIXL KV lease (`kv_lease_duration`) to 2400 s; the same README section shows how. With the defaults, large videos time out on the way to prefill, and decode can read KV after prefill has released it.
+- The manifests enable image and video serving: `--mm-ipc-gpu-memory-gb 10` on every worker and raised request size limits; see [Multimodal Workloads](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/nemotron-3.5-super-vl-120b-a12b/README.md#multimodal-workloads). NIM Factory image and video accuracy testing, in release candidate `01M8WBJRV721MCHKQ62H86CP4H`, used these settings.
+- The disaggregated manifest also sets `DYN_TCP_REQUEST_TIMEOUT` to 120 s and the NIXL KV lease (`kv_lease_duration`) to 2400 s for video. With the defaults, large videos time out on the way to prefill, and decode can read KV after prefill has released it.
 - The disaggregated prefill workers offload KV cache to CPU, 200 GB per worker, and the decode workers use `NixlConnector` alone.
+
+### Certified Accuracy
+
+NIM Factory measured accuracy on the 1.7.1 enterprise runtime image with the multimodal settings enabled and real MTP rejection sampling. The reference is the NVFP4 model card.
+
+| Benchmark | Model card | Aggregated | Disaggregated |
+|-----------|-----------:|-----------:|--------------:|
+| GPQA Diamond, pass@1 | 89.9 | 89.52 | 89.33 |
+| OCRBench v2, English | 68.34 | 68.98 | 68.43 |
+| OCRBench v2, Chinese | 59.03 | 59.02 | 60.41 |
+| Video-MME v2, relevance linear score | 32.54 | 34.97 | 33.07 |
+
+GPQA Diamond is within about one standard deviation of the model card on both topologies. The aggregated first run scored 89.14, and a rerun scored 89.52. Video-MME v2 on the disaggregated topology scored 31.65 on the first run and 33.07 on a rerun; the table shows the rerun. The results come from release candidate `01M8WBJRV721MCHKQ62H86CP4H`, with reruns `01M8WRVZJ57DWMZ8DFX39DD6S2` (OCRBench v2, aggregated), `01M8WSFZBWTPJS2ZC1C766K56G` (GPQA Diamond, aggregated) and `01M8WTAQSB0TJD8DS74WEM4NBS` (Video-MME v2, disaggregated).
 
 ## Source
 
