@@ -85,8 +85,10 @@ def response_mm_placeholders(prompt: Any) -> dict[str, list[dict]] | None:
     placeholders = placeholder_ranges_from_engine_input(prompt)
     if placeholders is None:
         return None
+    # Later vLLM adds an optional ``is_embed`` mask to a range. Leave unset
+    # fields out, so a range without a mask reads the same on every vLLM.
     return {
-        modality: [r.model_dump() for r in ranges]
+        modality: [r.model_dump(exclude_none=True) for r in ranges]
         for modality, ranges in placeholders.items()
     }
 

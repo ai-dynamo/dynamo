@@ -450,6 +450,17 @@ def map_finish_reason(
     return mapped
 
 
+def _output_processor_stats_off() -> dict[str, bool]:
+    """The ``OutputProcessor`` keyword that turns its statistics off.
+
+    vLLM up to 0.34 names it ``log_stats``; later vLLM renamed it to
+    ``collect_stats``. Both are required keyword-only arguments.
+    """
+    parameters = inspect.signature(OutputProcessor.__init__).parameters
+    name = "collect_stats" if "collect_stats" in parameters else "log_stats"
+    return {name: False}
+
+
 def _runtime_config_context_length(mdc: ModelDeploymentCard) -> int | None:
     runtime_config = mdc.runtime_config()
     if not isinstance(runtime_config, dict):
@@ -1817,8 +1828,8 @@ class EngineFactory:
 
         output_processor = OutputProcessor(
             tokenizer,
-            log_stats=False,
             stream_interval=stream_interval,
+            **_output_processor_stats_off(),
         )
         logger.info("vLLM OutputProcessor stream_interval=%d", stream_interval)
 
