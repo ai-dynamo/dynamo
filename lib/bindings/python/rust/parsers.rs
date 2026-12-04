@@ -4,7 +4,7 @@
 use dynamo_model_card::parser_family::unified_family_names;
 use dynamo_parsers::reasoning::get_available_reasoning_parsers;
 use dynamo_parsers::tool_calling::parsers::get_available_tool_parsers;
-use dynamo_preprocessor::structural_tag_parser_names;
+use dynamo_preprocessor::structural_tag::structural_tag_parser_names;
 use pyo3::prelude::*;
 
 /// Expose unified families and aliases in both selector lists, including families

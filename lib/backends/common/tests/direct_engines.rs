@@ -16,7 +16,7 @@ use dynamo_backend_common::direct::{
 use dynamo_backend_common::testing::{FakeEngine, FakeEngineState as EngineState};
 use dynamo_backend_common::{LLMEngine, LLMEngineOutput, PreprocessedRequest, WorkerConfig};
 use dynamo_discovery::{ModelManager, ModelWatcher};
-use dynamo_frontend_protocols::types::openai::chat_completions::{
+use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
 use dynamo_metrics::request::Metrics;
@@ -32,7 +32,7 @@ use futures::{FutureExt, StreamExt};
 
 const MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+    "/../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
 );
 // Dialed on loopback, so the loopback KV publisher one test gives `A` is
 // subscribed to as it is reported.

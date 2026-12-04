@@ -541,6 +541,9 @@ jobs:
     - name: Run kv-router adapter feature tests
       # No workspace member enables the http adapter, so these tests run only here.
       run: cargo test --locked -p dynamo-kv-router --features http,ingest-zmq,replica-sync-zmq,peer-recovery,metrics --lib --tests
+    - name: Run direct-engine hosting tests
+      # The test target needs the testing feature for the explicit shutdown drain.
+      run: cargo test --locked -p dynamo-backend-common --features testing --test direct_engines
     - name: Run canonical replay feature tests
       run: |
         cargo test --locked -p dynamo-bench --features replay-bench \
@@ -572,7 +575,7 @@ jobs:
         cargo test --locked --no-default-features -p dynamo-bench \
           --features selection-replay --test selection_replay
 
-        cargo test --locked -p dynamo-llm --no-default-features \
+        cargo test --locked -p dynamo-bench --no-default-features \
           --features kv-router-stress --bench kv_router_bench --no-run
     - name: Run NVTX feature tests
       # Only this step and "Lint the NVTX feature" turn on the nvtx feature here.
@@ -650,7 +653,7 @@ jobs:
         lint_bench dc-ckf-relay --bench dc_ckf_relay_bench
         lint_bench selection-replay --bench selection_replay_bench --test selection_replay
 
-        cargo clippy --locked --no-deps -p dynamo-llm --no-default-features \
+        cargo clippy --locked --no-deps -p dynamo-bench --no-default-features \
           --features kv-router-stress --bench kv_router_bench -- -D warnings
     - name: Install and Run cargo-machete
       working-directory: ${{ matrix.dir }}

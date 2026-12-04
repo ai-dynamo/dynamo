@@ -34,7 +34,6 @@ areas:
   - lib/lora/
   - lib/frontend/preprocessor/src/lib.rs
   - lib/frontend/preprocessor/src/
-  - lib/frontend/preprocessor/src/tools/
   - lib/frontend/protocols/
   - lib/frontend/protocols/src/lib.rs
   - lib/frontend/protocols/src/
@@ -43,8 +42,7 @@ areas:
   - lib/frontend/protocols/src/worker/
   - lib/frontend/protocols/src/openai.rs
   - lib/frontend/protocols/src/openai/
-  - lib/model-card/src/parser_family.rs
-  - lib/model-card/src/tensor_model.rs
+  - lib/model-card-types/
   - lib/frontend/preprocessor/tests/test_reasoning_parser.rs
   - lib/frontend/preprocessor/tests/test_streaming_tool_parsers.rs
   - tests/frontend/
@@ -247,7 +245,6 @@ areas:
   - lib/frontend/preprocessor/
   - lib/frontend/preprocessor/src/backend.rs
   - lib/router/state-sync/
-  - lib/frontend/llm/benches/
   - lib/frontend/llm/src/bin/
   - lib/frontend/discovery/
   - lib/model-card/src/local_model/

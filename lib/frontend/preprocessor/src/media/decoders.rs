@@ -7,15 +7,16 @@ use serde::{Deserialize, Serialize};
 use super::common::EncodedMediaData;
 use super::rdma::DecodedMediaData;
 use dynamo_model_card::media_config::MediaDecoder;
-pub mod image;
+pub(crate) mod image;
 #[cfg(feature = "media-ffmpeg")]
-pub mod video;
+pub(crate) mod video;
 
-pub use image::ImageMetadata;
+pub(crate) use image::ImageMetadata;
 #[cfg(feature = "media-ffmpeg")]
-pub use video::VideoMetadata;
+pub(crate) use video::VideoMetadata;
 
 #[async_trait::async_trait]
+/// Decodes encoded media into a tensor plus its metadata.
 pub trait Decoder: Clone + Send + 'static {
     fn decode(&self, data: EncodedMediaData) -> Result<DecodedMediaData>;
 
@@ -52,7 +53,7 @@ pub(crate) fn warn_if_unavailable_backends(decoder: &MediaDecoder) {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum DecodedMediaMetadata {
+pub(crate) enum DecodedMediaMetadata {
     Image(ImageMetadata),
     #[cfg(feature = "media-ffmpeg")]
     Video(VideoMetadata),

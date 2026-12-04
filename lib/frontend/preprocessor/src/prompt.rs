@@ -31,7 +31,6 @@ use dynamo_model_card::model_card::{
     ModelDeploymentCard, PromptFormatterArtifact, TekkenMetadata, TokenizerKind,
 };
 
-pub use dynamo_frontend_protocols::openai::responses::is_kimi_k3_prompt_hint;
 pub(crate) use dynamo_frontend_protocols::openai::responses::{
     PromptToolHistory, ToolResultIndices,
 };
@@ -43,6 +42,7 @@ pub(crate) use dynamo_frontend_protocols::openai::responses::{
 /// Opaque JSON: the frontend only interprets it when it owns decoding, so options
 /// belonging to the worker pass through untouched.
 pub trait MediaRequestExt {
+    /// Media IO options attached to the request, when present.
     fn media_io_kwargs(&self) -> Option<&serde_json::Value>;
 }
 
@@ -458,12 +458,12 @@ const CONTINUE_FINAL_MESSAGE_NOT_FOUND: &str =
 pub(crate) const CONTINUE_FINAL_MESSAGE_TAG: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
 
 pub(crate) struct FinalMessageTags {
-    pub start: String,
-    pub end: String,
+    pub(crate) start: String,
+    pub(crate) end: String,
 }
 
 impl FinalMessageTags {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
         Self {
             start: format!("DYNAMO_FINAL_MESSAGE_{id}_BEGIN"),

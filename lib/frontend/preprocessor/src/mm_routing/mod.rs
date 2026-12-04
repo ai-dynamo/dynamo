@@ -9,9 +9,10 @@
 #![cfg_attr(not(feature = "media-ffmpeg"), allow(dead_code))]
 
 mod config;
-pub(super) mod dmm;
+pub(crate) mod dmm;
+/// Per-family image token counting and routing prompt layout.
 pub mod image;
-pub(super) mod nemotron;
+pub(crate) mod nemotron;
 mod qwen3;
 
 use std::{path::Path, sync::Arc};
@@ -51,17 +52,17 @@ pub(crate) enum QwenVideoRunlessBoundaryHash {
 /// Engine-independent Qwen video prompt-expansion behavior used internally.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct QwenVideoProcessorContract {
-    pub placeholder_target: QwenVideoPlaceholderTarget,
-    pub resize_mode: QwenVideoResizeMode,
-    pub runless_boundary_hash: QwenVideoRunlessBoundaryHash,
-    pub sglang_preprocess: Option<SglangQwenVideoPreprocessContract>,
+    pub(crate) placeholder_target: QwenVideoPlaceholderTarget,
+    pub(crate) resize_mode: QwenVideoResizeMode,
+    pub(crate) runless_boundary_hash: QwenVideoRunlessBoundaryHash,
+    pub(crate) sglang_preprocess: Option<SglangQwenVideoPreprocessContract>,
 }
 
 /// Qwen video contract accepted only under the vLLM runtime key.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
 pub(crate) struct VllmQwenVideoProcessorContract {
-    pub placeholder_target: QwenVideoPlaceholderTarget,
-    pub resize_mode: QwenVideoResizeMode,
+    pub(crate) placeholder_target: QwenVideoPlaceholderTarget,
+    pub(crate) resize_mode: QwenVideoResizeMode,
     #[serde(default)]
     runless_boundary_hash: Option<QwenVideoRunlessBoundaryHash>,
     #[serde(default)]
@@ -95,10 +96,10 @@ impl TryFrom<VllmQwenVideoProcessorContract> for QwenVideoProcessorContract {
 /// Qwen video contract accepted only under the SGLang runtime key.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
 pub(crate) struct SglangQwenVideoProcessorContract {
-    pub placeholder_target: QwenVideoPlaceholderTarget,
-    pub resize_mode: QwenVideoResizeMode,
-    pub runless_boundary_hash: QwenVideoRunlessBoundaryHash,
-    pub sglang_preprocess: SglangQwenVideoPreprocessContract,
+    pub(crate) placeholder_target: QwenVideoPlaceholderTarget,
+    pub(crate) resize_mode: QwenVideoResizeMode,
+    pub(crate) runless_boundary_hash: QwenVideoRunlessBoundaryHash,
+    pub(crate) sglang_preprocess: SglangQwenVideoPreprocessContract,
 }
 
 impl TryFrom<SglangQwenVideoProcessorContract> for QwenVideoProcessorContract {
@@ -121,26 +122,26 @@ impl TryFrom<SglangQwenVideoProcessorContract> for QwenVideoProcessorContract {
 /// SGLang's Qwen video preprocessing stage before Transformers runs.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
 pub(crate) struct SglangQwenVideoPreprocessContract {
-    pub image_factor: usize,
-    pub video_min_pixels: usize,
-    pub video_max_pixels: usize,
-    pub video_total_pixels: usize,
-    pub frame_factor: usize,
-    pub fps: f64,
-    pub min_frames: usize,
-    pub max_frames: usize,
+    pub(crate) image_factor: usize,
+    pub(crate) video_min_pixels: usize,
+    pub(crate) video_max_pixels: usize,
+    pub(crate) video_total_pixels: usize,
+    pub(crate) frame_factor: usize,
+    pub(crate) fps: f64,
+    pub(crate) min_frames: usize,
+    pub(crate) max_frames: usize,
 }
 
 /// Worker-reported Nemotron video prompt-expansion behavior.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
 pub(crate) struct NemotronVideoProcessorContract {
-    pub video_pruning_rate: f64,
+    pub(crate) video_pruning_rate: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct VideoProcessorContracts {
-    pub qwen: Option<QwenVideoProcessorContract>,
-    pub nemotron: Option<NemotronVideoProcessorContract>,
+    pub(crate) qwen: Option<QwenVideoProcessorContract>,
+    pub(crate) nemotron: Option<NemotronVideoProcessorContract>,
 }
 
 /// How a worker represents multimodal identity in published KV-event blocks.
@@ -156,22 +157,22 @@ pub(crate) enum KvEventMmIdentity {
 
 /// Geometry and temporal metadata visible to a model's video processor.
 pub(crate) struct VideoRoutingInput<'a> {
-    pub frame_count: usize,
-    pub width: u32,
-    pub height: u32,
-    pub source_fps: f64,
-    pub sampled_timestamps: &'a [f64],
+    pub(crate) frame_count: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) source_fps: f64,
+    pub(crate) sampled_timestamps: &'a [f64],
 }
 
 pub(crate) struct VideoRoutingReplacement {
-    pub placeholder_token_id: TokenIdType,
+    pub(crate) placeholder_token_id: TokenIdType,
     /// Token ID passed to the worker KV-event normalizer for video runs.
     /// Nemotron uses the image placeholder for both modalities, so it keeps
     /// the worker's existing image-run normalization instead.
-    pub event_video_token_id: Option<TokenIdType>,
+    pub(crate) event_video_token_id: Option<TokenIdType>,
     /// Exact chat-template token sequence replaced by the model processor.
-    pub target_tokens: Vec<TokenIdType>,
-    pub replacement_tokens: Vec<TokenIdType>,
+    pub(crate) target_tokens: Vec<TokenIdType>,
+    pub(crate) replacement_tokens: Vec<TokenIdType>,
 }
 
 enum SupportedVideoModel {

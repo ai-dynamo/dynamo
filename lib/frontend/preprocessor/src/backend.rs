@@ -53,16 +53,17 @@ use dynamo_protocols::types::StopReason;
 use dynamo_tokenizers::{DecodeStream, Tokenizer};
 
 /// Represents the output stream from the execution engine
-pub type ExecutionOutputStream = Annotated<LLMEngineOutput>;
+pub(crate) type ExecutionOutputStream = Annotated<LLMEngineOutput>;
 
 /// Context for executing LLM inference, engine consumes backend input and produces execution output stream
 pub type ExecutionContext = ServerStreamingEngine<PreprocessedRequest, ExecutionOutputStream>;
 
-/// Backend handles resource management and orchestrates LLM execution
-#[allow(dead_code)]
+/// Backend handles resource management and orchestrates LLM execution.
 pub struct Backend {
-    pub tokenizer: Option<Tokenizer>, // Handles token encoding/decoding
-    validate_engine_decode: bool,     // Enable validation of engine decoding
+    /// Tokenizer used for engine requests that carry token ids.
+    tokenizer: Option<Tokenizer>,
+    /// Enable validation of engine decoding.
+    validate_engine_decode: bool,
 }
 
 /// Whether the engine still needs telling to stop: every requested choice has
@@ -90,7 +91,6 @@ fn needs_engine_stop(
 
 /// Internal state for managing token decoding and stream processing
 /// Supports n>1 (multiple choices) by maintaining per-choice decoders.
-#[allow(dead_code)]
 struct DecoderState<S> {
     stream: S,
     decoders: HashMap<u32, Decoder>,
@@ -213,6 +213,7 @@ impl DecoderParams {
 }
 
 impl Backend {
+    /// Build a backend from a tokenizer alone.
     pub fn from_tokenizer(tokenizer: Tokenizer) -> Arc<Self> {
         Arc::new(Self {
             tokenizer: Some(tokenizer),
@@ -220,6 +221,7 @@ impl Backend {
         })
     }
 
+    /// Build a backend from the model deployment card's tokenizer.
     pub fn from_mdc(mdc: &ModelDeploymentCard) -> Arc<Self> {
         match mdc.tokenizer() {
             Ok(tokenizer) => Self::from_tokenizer(tokenizer),
@@ -795,7 +797,6 @@ impl
 /// The [`Decoder`] object could be a member of either the internal LLM engine or part of the
 /// postprocessor. If in the postprocessor, should be minimally in the same process or at very minimum
 /// on the same physical machine connected by an IPC.
-#[allow(dead_code)]
 pub struct Decoder {
     tokenizer: Option<Tokenizer>,
     decode_stream: DecodeStream,
@@ -856,14 +857,21 @@ pub struct Decoder {
     kmp_pi_scratch: Vec<usize>,
 }
 
-#[allow(dead_code)]
+/// Why the decoder ended the stream.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StopTrigger {
+    /// The request's `max_tokens` limit was reached.
     MaxTokensLimit,
+    /// A stop token hidden from the client was generated.
     HiddenStopTokenDetected(TokenIdType),
+    /// A stop token chosen by the caller was generated.
     UserStopTokenDetected(TokenIdType),
+    /// A stop token visible in the output was generated.
     VisibleStopTokenDetected(TokenIdType),
+    /// A stop sequence hidden from the client matched.
     HiddenStopSequenceDetected(String),
+    /// A stop sequence visible in the output matched.
     VisibleStopSequenceDetected(String),
 }
 
@@ -882,6 +890,7 @@ impl StopTrigger {
     }
 }
 
+/// Result of decoding one token.
 pub struct StepResult {
     /// This step's own decoded text, independent of any stop-sequence withholding.
     /// `SeqResult.tokens[i]` must equal the text of `token_ids[i]` so that consumers
@@ -895,6 +904,7 @@ pub struct StepResult {
     /// carry more than one prior step's worth of text on the step that releases a withheld
     /// backlog.
     pub released_text: Option<String>,
+    /// Why decoding stopped at this step, when it did.
     pub stop_trigger: Option<StopTrigger>,
 }
 
@@ -916,14 +926,16 @@ impl StepResult {
     }
 }
 
-/// Result of processing a sequence of tokens
+/// Result of processing a sequence of tokens.
 pub struct SeqResult {
-    pub tokens: Vec<Option<String>>,       // Individual decoded tokens
-    pub text: Option<String>,              // Combined decoded text
-    pub stop_trigger: Option<StopTrigger>, // Reason for stopping generation, if any
+    /// One entry per input token: the token's own decoded text, if requested.
+    pub tokens: Vec<Option<String>>,
+    /// Combined decoded text produced by the sequence.
+    pub text: Option<String>,
+    /// Why decoding stopped during the sequence, if it did.
+    pub stop_trigger: Option<StopTrigger>,
 }
 
-#[allow(dead_code)]
 impl Decoder {
     /// Creates a decoder around an already-initialized stream.
     ///
@@ -1379,6 +1391,7 @@ impl Decoder {
         }
     }
 
+    /// Decode a run of token ids as one step.
     pub fn process_token_ids(&mut self, token_ids: &[TokenIdType]) -> Result<SeqResult> {
         self.process_token_ids_with_token_text(token_ids, true)
     }
@@ -3314,5 +3327,31 @@ mod tests {
             vec![FinishReason::Error("worker failed".to_string())],
             "the worker's error must survive a local EOS stop in the same chunk: {outputs:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod backend_from_mdc_tests {
+    use super::Backend;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
+
+    #[test]
+    fn test_sequence_factory() {
+        let mdc = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/TinyLlama_v1.1",
+            None,
+        )
+        .unwrap();
+
+        let operator = Backend::from_mdc(&mdc);
+        let tokenizer = operator.tokenizer.as_ref().unwrap();
+
+        let mut decode_stream = tokenizer.decode_stream(&[], false);
+        let output = decode_stream.step(1).unwrap();
+        assert_eq!(output, Some("<s>".to_string()));
+
+        let mut decode_stream = tokenizer.decode_stream(&[], true);
+        let output = decode_stream.step(1).unwrap();
+        assert_eq!(output, None);
     }
 }
