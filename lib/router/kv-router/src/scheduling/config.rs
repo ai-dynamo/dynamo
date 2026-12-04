@@ -978,6 +978,8 @@ impl KvRouterConfig {
             WorkerType::Prefill => selected.prefill,
             WorkerType::Decode => selected.decode,
             WorkerType::Encode => selected.encode,
+            // A draft worker takes no requests, so it has no selection policy.
+            WorkerType::Draft => None,
         }
         .map(|selection| selection.label().to_owned()))
     }

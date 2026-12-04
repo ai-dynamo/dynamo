@@ -296,6 +296,22 @@ impl FromStr for TokenizerBackend {
     }
 }
 
+/// `runtime_data` key under which a draft worker publishes its [`DraftEndpoint`].
+pub const DRAFT_ENDPOINT_RUNTIME_KEY: &str = "draft_endpoint";
+
+/// Where a speculative decoding verifier reaches a draft worker.
+///
+/// A draft worker takes no requests from the frontend. The frontend's draft
+/// router selects one for a request and sends these endpoints to the verifier,
+/// which opens the draft session itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftEndpoint {
+    /// `host:port` on which the draft accepts a verifier's sessions.
+    pub session_endpoint: String,
+    /// `host:port` of the draft's token transport.
+    pub transport_endpoint: String,
+}
+
 /// NIXL side-channel coordinates published by a prefill worker running vLLM's
 /// push-mode KV connector (`NixlPushConnector`).
 ///
@@ -901,6 +917,11 @@ impl ModelRuntimeConfig {
         self.runtime_data
             .insert(key.to_string(), serde_json::to_value(value)?);
         Ok(())
+    }
+
+    /// The endpoints a draft worker published, or `None` for another worker.
+    pub fn draft_endpoint(&self) -> anyhow::Result<Option<DraftEndpoint>> {
+        self.get_engine_specific(DRAFT_ENDPOINT_RUNTIME_KEY)
     }
 
     pub fn get_engine_specific<T: DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {

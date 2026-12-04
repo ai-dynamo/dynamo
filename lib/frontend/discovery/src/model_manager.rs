@@ -2822,7 +2822,7 @@ impl ModelManager {
             );
             let routing_enabled = match worker_set.card().worker_type {
                 Some(WorkerType::Decode) => capable_prefill && decode_consumers.len() == 1,
-                Some(WorkerType::Prefill) => false,
+                Some(WorkerType::Prefill | WorkerType::Draft) => false,
                 Some(WorkerType::Aggregated | WorkerType::Encode) | None => {
                     Self::supports_encoder_result_handoff(worker_set.card())
                 }
@@ -4685,6 +4685,7 @@ mod tests {
             WorkerType::Decode => vec![vec![WorkerType::Prefill]],
             WorkerType::Encode => vec![vec![WorkerType::Prefill]],
             WorkerType::Aggregated => Vec::new(),
+            WorkerType::Draft => vec![vec![WorkerType::Decode], vec![WorkerType::Aggregated]],
         };
         if role == WorkerType::Prefill {
             card.runtime_config
@@ -4885,7 +4886,7 @@ mod tests {
                     WorkerType::Prefill => prefill_endpoint.clone(),
                     WorkerType::Encode => encode_endpoint.clone(),
                     WorkerType::Decode => decode_endpoint.clone(),
-                    WorkerType::Aggregated => unreachable!(),
+                    WorkerType::Aggregated | WorkerType::Draft => unreachable!(),
                 };
                 let (worker_set, prefill, encoder) =
                     topology_worker_set(manager.clone(), topology_card(role), endpoint);

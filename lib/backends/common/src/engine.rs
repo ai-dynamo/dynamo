@@ -20,7 +20,9 @@ use futures::stream::BoxStream;
 use tokio::sync::watch;
 
 use crate::error::DynamoError;
-pub use dynamo_model_card::local_model::runtime_config::NixlPushEndpoint;
+pub use dynamo_model_card::local_model::runtime_config::{
+    DRAFT_ENDPOINT_RUNTIME_KEY, DraftEndpoint, NixlPushEndpoint,
+};
 
 pub use crate::first_token::FirstTokenNotifier;
 pub use crate::kv_publisher::KvEventPublisher;
@@ -201,6 +203,16 @@ pub struct EngineConfig {
 ///   5. `cleanup()` — called once on shutdown, release all resources.
 #[async_trait]
 pub trait LLMEngine: Send + Sync + 'static {
+    /// Whether this engine is the draft of a speculative decoding verifier.
+    ///
+    /// `Worker` refuses `DisaggregationMode::Draft` for an engine that does
+    /// not say so. A draft engine takes no requests; its `start()` returns
+    /// the endpoints that a verifier connects to, in
+    /// [`EngineConfig::runtime_data`].
+    fn serves_draft_role(&self) -> bool {
+        false
+    }
+
     /// Start the engine and return registration metadata.
     ///
     /// After this returns, the engine MUST be ready to accept `generate()`

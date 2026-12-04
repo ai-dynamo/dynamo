@@ -9,10 +9,14 @@
 //! connects the engine once the shared sidecar runner has started probes and
 //! connected the runtime. When one engine spans several Pods, only the sidecar
 //! on rank 0 serves; the others stand by.
+//!
+//! With `--disaggregation-mode draft` the sidecar hosts
+//! [`dynamo_lpx::DraftEngine`] instead: it registers the engine as the draft
+//! of a speculative decoding verifier and connects to no OpenEngine server.
 
 use std::num::NonZeroU32;
 
-use dynamo_lpx::LpxEngine;
+use dynamo_lpx::{DraftEngine, LpxEngine};
 use dynamo_sidecar_common::SidecarStartupError;
 
 use args::Args;
@@ -34,6 +38,11 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     // depends on the serving configuration.
     if let Some(rank) = NonZeroU32::new(args.node_rank) {
         return run_standby(rank);
+    }
+    if let Some(options) = args.draft_options() {
+        options.validate()?;
+        let runtime = options.worker.runtime.clone();
+        return dynamo_sidecar_common::run((runtime, async move { DraftEngine::new(options) }));
     }
     let options = args.engine_options();
     options.validate()?;

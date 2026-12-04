@@ -59,8 +59,14 @@ pub fn evaluate_readiness(units: &[ReadinessUnit]) -> ReadinessEval {
     let mut has_live_worker = false;
     let mut live_units_by_type = std::collections::HashMap::new();
 
+    // A draft worker takes no requests, and a verifier serves without one, so
+    // drafts neither make a namespace ready nor hold it back.
+    let units = units
+        .iter()
+        .filter(|unit| unit.worker_type != Some(WorkerType::Draft));
+
     // First pass: which worker types have a live worker (+ legacy detection).
-    for unit in units {
+    for unit in units.clone() {
         if unit.live_count > 0 {
             has_live_worker = true;
         }
@@ -219,6 +225,34 @@ mod tests {
         ]);
         assert!(!evaluation.ready);
         assert_eq!(evaluation.missing, HashSet::from([WorkerType::Encode]),);
+    }
+
+    #[test]
+    fn drafts_neither_make_a_namespace_ready_nor_hold_it_back() {
+        let draft = |live_count| {
+            unit(
+                Some(WorkerType::Draft),
+                live_count,
+                vec![vec![WorkerType::Decode], vec![WorkerType::Aggregated]],
+            )
+        };
+        let verifier = unit(Some(WorkerType::Aggregated), 1, vec![]);
+
+        // A verifier serves with a dead draft, and with two draft units.
+        for drafts in [vec![draft(0)], vec![draft(1), draft(1)]] {
+            let mut units = vec![verifier.clone()];
+            units.extend(drafts);
+            let evaluation = evaluate_readiness(&units);
+            assert!(evaluation.ready);
+            assert_eq!(evaluation.present, HashSet::from([WorkerType::Aggregated]));
+            assert!(evaluation.missing.is_empty());
+            assert!(evaluation.ambiguous.is_empty());
+        }
+
+        // A draft alone serves nothing, and does not ask for a verifier.
+        let evaluation = evaluate_readiness(&[draft(1)]);
+        assert!(!evaluation.ready);
+        assert!(evaluation.missing.is_empty());
     }
 
     #[test]

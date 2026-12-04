@@ -351,7 +351,8 @@ impl RoleHintPolicies {
 
 fn role_index(worker_type: WorkerType) -> usize {
     match worker_type {
-        WorkerType::Aggregated => 0,
+        // A draft worker takes no requests; no router resolves hint policies for it.
+        WorkerType::Aggregated | WorkerType::Draft => 0,
         WorkerType::Prefill => 1,
         WorkerType::Decode => 2,
         WorkerType::Encode => 3,

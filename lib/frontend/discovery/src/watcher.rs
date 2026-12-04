@@ -535,12 +535,14 @@ impl ModelWatcher {
         // A surface-less Encode worker is reached only through EncoderRouter.
         // Register it for serving readiness, publish its endpoint to any
         // waiting token pipeline, and do not build a public OpenAI surface.
-        if effective_worker_type(card.worker_type, card.model_type) == WorkerType::Encode
+        // A Draft worker is the same: it takes no requests.
+        let worker_type = effective_worker_type(card.worker_type, card.model_type);
+        if matches!(worker_type, WorkerType::Encode | WorkerType::Draft)
             && card.model_type.is_empty()
         {
             if card.model_input != ModelInput::Tokens {
                 anyhow::bail!(
-                    "Encode workers must use ModelInput::Tokens, got {}",
+                    "{worker_type} workers must use ModelInput::Tokens, got {}",
                     card.model_input.as_str()
                 );
             }
@@ -1594,10 +1596,10 @@ fn validate_card_shape(card: &ModelDeploymentCard) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    if worker_type == WorkerType::Encode && card.model_type.is_empty() {
+    if matches!(worker_type, WorkerType::Encode | WorkerType::Draft) && card.model_type.is_empty() {
         anyhow::ensure!(
             card.model_input == ModelInput::Tokens,
-            "surface-less encode workers must use token input"
+            "surface-less {worker_type} workers must use token input"
         );
         return Ok(());
     }

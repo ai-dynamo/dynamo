@@ -250,7 +250,8 @@ impl RouterPluginRegistry {
         );
         Ok(Some(Arc::new(move |context| {
             let selected = match context.worker_type() {
-                WorkerType::Aggregated => &aggregated,
+                // A draft worker takes no requests; no router asks for its policy.
+                WorkerType::Aggregated | WorkerType::Draft => &aggregated,
                 WorkerType::Prefill => &prefill,
                 WorkerType::Decode => &decode,
                 WorkerType::Encode => &encode,
@@ -461,6 +462,8 @@ impl crate::plugins::host::RouterPluginRegistryHostExt for RouterPluginRegistry 
             WorkerType::Prefill => selected.prefill,
             WorkerType::Decode => selected.decode,
             WorkerType::Encode => selected.encode,
+            // A draft worker takes no requests, so it has no selection policy.
+            WorkerType::Draft => None,
         };
         let policy_config = config.worker_selection_config().map_err(|source| {
             selection_error(WorkerSelectionPolicyConfigError::Config { source })

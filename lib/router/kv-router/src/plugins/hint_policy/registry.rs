@@ -207,6 +207,8 @@ impl HintPolicyRegistry {
                 WorkerType::Prefill => &selected.prefill,
                 WorkerType::Decode => &selected.decode,
                 WorkerType::Encode => &selected.encode,
+                // Not in `WORKER_TYPES`: a draft worker takes no requests.
+                WorkerType::Draft => &None,
             };
             let host = host_type(worker_selection, selection.as_ref());
             roles.push(

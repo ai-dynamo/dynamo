@@ -133,7 +133,7 @@ pub(crate) fn build_generate_request(
             .take()
             .and_then(decode_leg_kv_hint)
             .map(kv_hint_to_proto),
-        DisaggregationMode::Encode => None,
+        DisaggregationMode::Encode | DisaggregationMode::Draft => None,
     };
 
     let has_raw_media = request_has_raw_media(&request);
@@ -379,7 +379,7 @@ pub(crate) fn data_parallel_rank(
     mode: DisaggregationMode,
 ) -> Option<u32> {
     request.routing.as_ref().and_then(|routing| match mode {
-        DisaggregationMode::Encode => None,
+        DisaggregationMode::Encode | DisaggregationMode::Draft => None,
         DisaggregationMode::Prefill => routing.prefill_dp_rank.or(routing.dp_rank),
         DisaggregationMode::Aggregated | DisaggregationMode::Decode => routing.dp_rank,
     })
@@ -1270,7 +1270,7 @@ fn build_kv_parameters(
             stringify_remote_port(&mut params);
             Some(params)
         }
-        DisaggregationMode::Encode => None,
+        DisaggregationMode::Encode | DisaggregationMode::Draft => None,
     };
 
     let ec_transfer_params = match mode {
@@ -1285,7 +1285,7 @@ fn build_kv_parameters(
                 ));
             }
         },
-        DisaggregationMode::Encode => None,
+        DisaggregationMode::Encode | DisaggregationMode::Draft => None,
     };
 
     Ok(pb::KvCacheParameters {

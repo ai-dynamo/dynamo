@@ -440,6 +440,13 @@ impl EngineKind {
     fn is_raw(&self) -> bool {
         matches!(self, EngineKind::Raw(_))
     }
+
+    fn serves_draft_role(&self) -> bool {
+        match self {
+            EngineKind::Llm(engine) => engine.serves_draft_role(),
+            EngineKind::Raw(_) => false,
+        }
+    }
 }
 
 /// Runtime host for an engine (an [`LLMEngine`] or a [`RawEngine`]).
@@ -553,6 +560,7 @@ impl Worker {
         // a listener task just to get an InvalidArgument error.
         validate_model_input(self.config.model_input, &self.engine)?;
         validate_route_to_encoder(&self.config)?;
+        validate_draft_role(&self.config, &self.engine)?;
 
         // Install the OS signal handlers synchronously, before spawning
         // anything, so a SIGTERM delivered between this point and the
@@ -602,6 +610,7 @@ impl Worker {
     ) -> Result<(), DynamoError> {
         validate_model_input(self.config.model_input, &self.engine)?;
         validate_route_to_encoder(&self.config)?;
+        validate_draft_role(&self.config, &self.engine)?;
         self.run_with_shutdown(drt.runtime().clone(), Some(drt), shutdown)
             .await
     }
@@ -1156,7 +1165,9 @@ impl Worker {
                     DisaggregationMode::Prefill => LifecycleOperationRole::Prefill,
                     DisaggregationMode::Decode => LifecycleOperationRole::Decode,
                     DisaggregationMode::Encode => LifecycleOperationRole::Encode,
-                    DisaggregationMode::Aggregated => LifecycleOperationRole::Worker,
+                    DisaggregationMode::Aggregated | DisaggregationMode::Draft => {
+                        LifecycleOperationRole::Worker
+                    }
                 };
                 // Network requests are admitted through this worker's gate
                 // before they reach the engine, sized by the model card it
@@ -2083,7 +2094,9 @@ pub(crate) fn resolve_model_type(config: &WorkerConfig) -> Result<ModelType, Dyn
     if config.disaggregation_mode.is_prefill() {
         return Ok(ModelType::Prefill);
     }
-    if config.disaggregation_mode.is_encode() {
+    // A draft worker has no public surface either; `WorkerType::Draft`
+    // carries its role, and the frontend's draft router reaches it.
+    if config.disaggregation_mode.is_encode() || config.disaggregation_mode.is_draft() {
         return Ok(ModelType::empty());
     }
     parse_endpoint_types(&config.endpoint_types)
@@ -2127,6 +2140,11 @@ pub(crate) fn resolve_worker_type_and_needs(
                 vec![WorkerType::Aggregated],
             ],
         ),
+        // A draft needs a verifier, which is a decode or an aggregated worker.
+        DisaggregationMode::Draft => (
+            WorkerType::Draft,
+            vec![vec![WorkerType::Decode], vec![WorkerType::Aggregated]],
+        ),
     }
 }
 
@@ -2142,16 +2160,18 @@ fn validate_route_to_encoder(config: &WorkerConfig) -> Result<(), DynamoError> {
     }
     match config.disaggregation_mode {
         DisaggregationMode::Aggregated | DisaggregationMode::Prefill => Ok(()),
-        DisaggregationMode::Decode | DisaggregationMode::Encode => Err(err(
-            ErrorType::Backend(BackendError::InvalidArgument),
-            format!(
-                "--route-to-encoder is meaningful only for --disaggregation-mode \
+        DisaggregationMode::Decode | DisaggregationMode::Encode | DisaggregationMode::Draft => {
+            Err(err(
+                ErrorType::Backend(BackendError::InvalidArgument),
+                format!(
+                    "--route-to-encoder is meaningful only for --disaggregation-mode \
                  agg|prefill; got '{}'. Decode workers consume KV cache from a \
                  Prefill peer (encoder dependency propagates transitively through \
                  Prefill); Encode workers are the producer of the encoder result.",
-                config.disaggregation_mode
-            ),
-        )),
+                    config.disaggregation_mode
+                ),
+            ))
+        }
     }
 }
 
@@ -2212,6 +2232,27 @@ pub(crate) fn validate_llm_model_input(model_input: ModelInput) -> Result<(), Dy
 
 /// Check `model_input` matches the engine modality: [`LLMEngine`] needs
 /// `Tokens`; [`RawEngine`] needs `Text`/`Tensor` (no tokenizer stage).
+/// The draft role is an engine's own: the engine publishes the endpoints that
+/// a verifier connects to, and takes no requests. An engine that serves
+/// inference cannot take the role, and a draft engine has no other.
+fn validate_draft_role(config: &WorkerConfig, engine: &EngineKind) -> Result<(), DynamoError> {
+    let is_draft = config.disaggregation_mode.is_draft();
+    if is_draft == engine.serves_draft_role() {
+        return Ok(());
+    }
+    Err(err(
+        ErrorType::Backend(BackendError::InvalidArgument),
+        if is_draft {
+            "--disaggregation-mode draft needs an engine that serves the draft role".to_string()
+        } else {
+            format!(
+                "a draft engine needs --disaggregation-mode draft; got '{}'",
+                config.disaggregation_mode
+            )
+        },
+    ))
+}
+
 fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<(), DynamoError> {
     match engine {
         EngineKind::Llm(_) => validate_llm_model_input(model_input),

@@ -361,6 +361,7 @@ impl Process {
             DisaggregationMode::Prefill => "prefill",
             DisaggregationMode::Decode => "decode",
             DisaggregationMode::Encode => "encode",
+            DisaggregationMode::Draft => "draft",
         };
         // Several children can share a role, so number their logs.
         static SPAWNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

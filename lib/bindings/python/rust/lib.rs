@@ -981,7 +981,9 @@ fn register_model<'p>(
         WorkerType::Prefill => rs::telemetry::LifecycleOperationRole::Prefill,
         WorkerType::Decode => rs::telemetry::LifecycleOperationRole::Decode,
         WorkerType::Encode => rs::telemetry::LifecycleOperationRole::Encode,
-        WorkerType::Aggregated => rs::telemetry::LifecycleOperationRole::Worker,
+        WorkerType::Aggregated | WorkerType::Draft => {
+            rs::telemetry::LifecycleOperationRole::Worker
+        }
     };
     // The gate of the worker this endpoint serves for, created by its first
     // registration with its metrics exposed on the endpoint's component. It
@@ -1510,6 +1512,7 @@ pub enum WorkerType {
     Decode = 2,
     Encode = 3,
     Aggregated = 4,
+    Draft = 5,
 }
 
 #[pymethods]
@@ -1520,6 +1523,7 @@ impl WorkerType {
             WorkerType::Decode => "decode",
             WorkerType::Encode => "encode",
             WorkerType::Aggregated => "aggregated",
+            WorkerType::Draft => "draft",
         }
     }
 
@@ -1535,6 +1539,7 @@ impl From<WorkerType> for dynamo_router_protocol::worker_type::WorkerType {
             WorkerType::Decode => dynamo_router_protocol::worker_type::WorkerType::Decode,
             WorkerType::Encode => dynamo_router_protocol::worker_type::WorkerType::Encode,
             WorkerType::Aggregated => dynamo_router_protocol::worker_type::WorkerType::Aggregated,
+            WorkerType::Draft => dynamo_router_protocol::worker_type::WorkerType::Draft,
         }
     }
 }
@@ -1546,6 +1551,7 @@ impl From<dynamo_router_protocol::worker_type::WorkerType> for WorkerType {
             dynamo_router_protocol::worker_type::WorkerType::Decode => WorkerType::Decode,
             dynamo_router_protocol::worker_type::WorkerType::Encode => WorkerType::Encode,
             dynamo_router_protocol::worker_type::WorkerType::Aggregated => WorkerType::Aggregated,
+            dynamo_router_protocol::worker_type::WorkerType::Draft => WorkerType::Draft,
         }
     }
 }

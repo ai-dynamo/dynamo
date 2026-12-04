@@ -2295,6 +2295,7 @@ class WorkerType:
     Decode: "WorkerType"
     Encode: "WorkerType"
     Aggregated: "WorkerType"
+    Draft: "WorkerType"
 
     def __str__(self) -> str: ...
     def __repr__(self) -> str: ...

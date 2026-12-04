@@ -40,7 +40,8 @@ impl RouterLoadSource {
     pub const fn from_worker_type(worker_type: WorkerType) -> Self {
         match worker_type {
             WorkerType::Decode => Self::Decode,
-            WorkerType::Aggregated => Self::Aggregated,
+            // A draft worker takes no requests; no router books load on it.
+            WorkerType::Aggregated | WorkerType::Draft => Self::Aggregated,
             WorkerType::Prefill => Self::Prefill,
             WorkerType::Encode => Self::Encode,
         }

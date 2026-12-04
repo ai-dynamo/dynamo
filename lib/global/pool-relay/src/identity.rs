@@ -291,7 +291,9 @@ impl WorkerRole {
             Some(WorkerType::Decode) => Self::Decode,
             Some(WorkerType::Encode) => Self::Encode,
             Some(WorkerType::Aggregated) => Self::Aggregated,
-            None => Self::Legacy,
+            // TODO: The relay protocol has no draft role. A draft worker serves no requests,
+            // so the relay reports its endpoint without a role.
+            Some(WorkerType::Draft) | None => Self::Legacy,
         }
     }
 

@@ -66,6 +66,8 @@ impl WorkerSelectionConfig {
             WorkerType::Prefill => self.prefill(),
             WorkerType::Decode => self.decode(),
             WorkerType::Encode => self.encode(),
+            // A draft worker takes no requests, so it has no selection entry.
+            WorkerType::Draft => None,
         }
         .and_then(WorkerSelectionPolicySelection::hints)
     }

@@ -44,6 +44,13 @@ pub enum DisaggregationMode {
     /// topology needs `[[Prefill, Decode], [Aggregated]]`. Does not advertise
     /// a local KV indexer.
     Encode,
+    /// Worker is the draft model of a speculative decoding verifier. It takes
+    /// no requests: the frontend's draft router selects one for a request and
+    /// names it to the verifier. Registered as `WorkerType::Draft` with no
+    /// public surface. Only an engine that
+    /// [serves the draft role](crate::LLMEngine::serves_draft_role) accepts
+    /// this mode.
+    Draft,
 }
 
 impl DisaggregationMode {
@@ -55,17 +62,19 @@ impl DisaggregationMode {
             Self::Prefill => "prefill",
             Self::Decode => "decode",
             Self::Encode => "encode",
+            Self::Draft => "draft",
         }
     }
 
     /// Discovery component a worker of this role registers under, so the
     /// frontend can route the disaggregated prefill/decode handoff separately.
-    /// Prefill registers as `prefill`, Encode as `encode`, and decode and
-    /// aggregated share `backend`.
+    /// Prefill registers as `prefill`, Encode as `encode`, Draft as `draft`,
+    /// and decode and aggregated share `backend`.
     pub fn discovery_component(&self) -> &'static str {
         match self {
             Self::Prefill => "prefill",
             Self::Encode => "encode",
+            Self::Draft => "draft",
             Self::Aggregated | Self::Decode => "backend",
         }
     }
@@ -94,6 +103,11 @@ impl DisaggregationMode {
     pub fn is_encode(&self) -> bool {
         matches!(self, Self::Encode)
     }
+
+    /// `true` when this worker is the draft of a speculative decoding verifier.
+    pub fn is_draft(&self) -> bool {
+        matches!(self, Self::Draft)
+    }
 }
 
 impl fmt::Display for DisaggregationMode {
@@ -114,10 +128,11 @@ impl FromStr for DisaggregationMode {
             "prefill" => Ok(Self::Prefill),
             "decode" => Ok(Self::Decode),
             "encode" => Ok(Self::Encode),
+            "draft" => Ok(Self::Draft),
             other => Err(DynamoError::builder()
                 .error_type(ErrorType::Backend(BackendError::InvalidArgument))
                 .message(format!(
-                    "unknown disaggregation mode '{other}' (expected one of: agg, prefill, decode, encode)"
+                    "unknown disaggregation mode '{other}' (expected one of: agg, prefill, decode, encode, draft)"
                 ))
                 .build()),
         }

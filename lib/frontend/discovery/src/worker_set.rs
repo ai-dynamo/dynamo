@@ -472,11 +472,21 @@ impl WorkerSet {
         )
     }
 
+    /// Whether this set tracks the draft workers of a speculative decoding
+    /// verifier. Role-based, as `is_encode_set` is: a draft worker takes no
+    /// requests, so its set has no engine.
+    pub fn is_draft_set(&self) -> bool {
+        matches!(
+            self.card.worker_type,
+            Some(dynamo_router_protocol::worker_type::WorkerType::Draft),
+        )
+    }
+
     /// Whether this set tracks a prefill model (no engine, just
-    /// lifecycle). Excludes Encode sets, which also lack engines but
-    /// are not gated through PrefillRouter.
+    /// lifecycle). Excludes Encode and Draft sets, which also lack engines
+    /// but are not gated through PrefillRouter.
     pub fn is_prefill_set(&self) -> bool {
-        !self.is_encode_set() && !self.has_any_serving_engine()
+        !self.is_encode_set() && !self.is_draft_set() && !self.has_any_serving_engine()
     }
 
     /// The cohort's policy replaces the representative card's own list.

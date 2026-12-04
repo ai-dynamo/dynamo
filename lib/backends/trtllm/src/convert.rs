@@ -88,7 +88,9 @@ pub(crate) fn build_generate_request_with_routing(
             }),
             None => None,
         },
-        DisaggregationMode::Aggregated | DisaggregationMode::Encode => None,
+        DisaggregationMode::Aggregated | DisaggregationMode::Encode | DisaggregationMode::Draft => {
+            None
+        }
     };
     let guided = guided_decoding(&request)?;
     let session_id = request

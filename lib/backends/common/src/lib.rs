@@ -52,14 +52,15 @@ pub use args::CommonArgs;
 pub use disagg::DisaggregationMode;
 pub use dynamo_model_card::model_type::ModelInput;
 pub use engine::{
-    AsyncEngineContext, BootstrapInfo, CompletionUsage, ComponentSnapshot, EngineConfig,
-    FinishReason, FirstTokenNotifier, GenerateContext, GuidedDecodingOptions, HEALTH_CHECK_KEY,
-    KV_HINT_TRANSFER_CAPABILITY_KEY, KvEventPublisher, KvEventSource, KvHint, KvHintAction,
-    KvSourceLocationsPayload, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration,
-    LogProbs, Metrics, MetricsBindings, MetricsCtx, MultimodalData, MultimodalItemRef,
-    NixlPushEndpoint, OnPublisherReady, OnSnapshotPublisherReady, OutputOptions, PrefillResult,
-    PreprocessedRequest, PromptTokensDetails, RawEngine, SamplingOptions, StopConditions,
-    StopReason, TopLogprob, TopLogprobs, chunk, usage,
+    AsyncEngineContext, BootstrapInfo, CompletionUsage, ComponentSnapshot,
+    DRAFT_ENDPOINT_RUNTIME_KEY, DraftEndpoint, EngineConfig, FinishReason, FirstTokenNotifier,
+    GenerateContext, GuidedDecodingOptions, HEALTH_CHECK_KEY, KV_HINT_TRANSFER_CAPABILITY_KEY,
+    KvEventPublisher, KvEventSource, KvHint, KvHintAction, KvSourceLocationsPayload, LLMEngine,
+    LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, LogProbs, Metrics, MetricsBindings,
+    MetricsCtx, MultimodalData, MultimodalItemRef, NixlPushEndpoint, OnPublisherReady,
+    OnSnapshotPublisherReady, OutputOptions, PrefillResult, PreprocessedRequest,
+    PromptTokensDetails, RawEngine, SamplingOptions, StopConditions, StopReason, TopLogprob,
+    TopLogprobs, chunk, usage,
 };
 pub use error::{BackendError, DynamoError, ErrorType};
 pub use metrics::{ComponentGauges, EngineMetrics, LifecycleGauges};

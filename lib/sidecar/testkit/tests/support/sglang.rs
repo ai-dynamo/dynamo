@@ -171,6 +171,7 @@ impl Fixture {
                     DisaggregationMode::Prefill => ServerMode::Prefill,
                     DisaggregationMode::Decode => ServerMode::Decode,
                     DisaggregationMode::Encode => panic!("Mocker does not support encode mode"),
+                    DisaggregationMode::Draft => panic!("Mocker does not support draft mode"),
                 },
                 dp_rank: node.dp_rank,
                 dp_size: node.dp_size.unwrap_or(node.dp_rank + node.listeners),

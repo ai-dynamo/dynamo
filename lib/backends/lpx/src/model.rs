@@ -230,9 +230,11 @@ pub(crate) fn expected_role(mode: DisaggregationMode) -> Result<pb::EngineRole, 
     match mode {
         DisaggregationMode::Aggregated => Ok(pb::EngineRole::Aggregated),
         DisaggregationMode::Decode => Ok(pb::EngineRole::Decode),
-        DisaggregationMode::Prefill | DisaggregationMode::Encode => Err(invalid_argument(format!(
-            "the LPX sidecar does not serve --disaggregation-mode {mode}"
-        ))),
+        DisaggregationMode::Prefill | DisaggregationMode::Encode | DisaggregationMode::Draft => {
+            Err(invalid_argument(format!(
+                "the LPX sidecar does not serve --disaggregation-mode {mode}"
+            )))
+        }
     }
 }
 

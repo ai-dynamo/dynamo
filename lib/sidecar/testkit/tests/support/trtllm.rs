@@ -206,6 +206,7 @@ impl SidecarFixture for Fixture {
                     DisaggregationMode::Prefill => ServerMode::Prefill,
                     DisaggregationMode::Decode => ServerMode::Decode,
                     DisaggregationMode::Encode => ServerMode::Aggregated,
+                    DisaggregationMode::Draft => panic!("Mocker does not support draft mode"),
                 },
                 ..Default::default()
             },

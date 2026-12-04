@@ -1499,6 +1499,7 @@ impl ModelDeploymentCard {
                     Some(dynamo_router_protocol::worker_type::WorkerType::Decode) => bytes_to_hash.push(2),
                     Some(dynamo_router_protocol::worker_type::WorkerType::Encode) => bytes_to_hash.push(3),
                     Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated) => bytes_to_hash.push(4),
+                    Some(dynamo_router_protocol::worker_type::WorkerType::Draft) => bytes_to_hash.push(5),
                 }
                 // needs is DNF: hash length(outer) || for each alt { length(inner) || each variant }
                 bytes_to_hash.extend((self.needs.len() as u32).to_be_bytes());
@@ -1510,6 +1511,7 @@ impl ModelDeploymentCard {
                             dynamo_router_protocol::worker_type::WorkerType::Decode => 2,
                             dynamo_router_protocol::worker_type::WorkerType::Encode => 3,
                             dynamo_router_protocol::worker_type::WorkerType::Aggregated => 4,
+                            dynamo_router_protocol::worker_type::WorkerType::Draft => 5,
                         };
                         bytes_to_hash.push(v);
                     }

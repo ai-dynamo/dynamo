@@ -4,8 +4,10 @@
 //! Canonical worker roles used by routing hosts and worker-selection policies.
 //!
 //! Each worker has exactly one role. `Aggregated` handles prefill and decode in one process;
-//! `Prefill`, `Decode`, and `Encode` identify one stage in a disaggregated topology. Roles are
-//! orthogonal to the model's public API surface.
+//! `Prefill`, `Decode`, and `Encode` identify one stage in a disaggregated topology. `Draft`
+//! is the draft model of a speculative decoding verifier: the frontend selects one for a
+//! request and names it to the verifier, but sends it no request. Roles are orthogonal to the
+//! model's public API surface.
 
 use std::fmt;
 use std::str::FromStr;
@@ -20,6 +22,7 @@ pub enum WorkerType {
     Decode,
     Encode,
     Aggregated,
+    Draft,
 }
 
 impl WorkerType {
@@ -30,7 +33,14 @@ impl WorkerType {
             Self::Decode => "decode",
             Self::Encode => "encode",
             Self::Aggregated => "aggregated",
+            Self::Draft => "draft",
         }
+    }
+
+    /// Whether the frontend sends requests to workers of this role. A draft worker is only
+    /// named to the verifier that the request goes to.
+    pub const fn takes_requests(&self) -> bool {
+        !matches!(self, Self::Draft)
     }
 
     /// Pool label expected by Dynamo's built-in worker selector.
@@ -40,7 +50,7 @@ impl WorkerType {
     pub const fn default_selector_label(&self) -> &'static str {
         match self {
             Self::Prefill => "prefill",
-            Self::Decode | Self::Encode | Self::Aggregated => "decode",
+            Self::Decode | Self::Encode | Self::Aggregated | Self::Draft => "decode",
         }
     }
 }
@@ -74,6 +84,7 @@ impl FromStr for WorkerType {
             "decode" => Ok(Self::Decode),
             "encode" => Ok(Self::Encode),
             "aggregated" => Ok(Self::Aggregated),
+            "draft" => Ok(Self::Draft),
             _ => Err(ParseWorkerTypeError {
                 token: s.to_string(),
             }),
