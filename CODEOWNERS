@@ -207,7 +207,6 @@
 /tests/parity/                                                                                          @ai-dynamo/dynamo-runtime-codeowners
 /lib/env-names/                                                                                         @ai-dynamo/dynamo-runtime-codeowners
 /lib/telemetry/                                                                                         @ai-dynamo/dynamo-runtime-codeowners
-/lib/bindings/c/                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /lib/model-card/                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /tests/CLAUDE.md                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /tests/README.md                                                                                        @ai-dynamo/dynamo-runtime-codeowners
@@ -333,6 +332,7 @@
 /SECURITY.md                                                                                            @ai-dynamo/dynamo-process-codeowners
 /CONTRIBUTING.md                                                                                        @ai-dynamo/dynamo-process-codeowners
 /CONTRIBUTORS.md                                                                                        @ai-dynamo/dynamo-process-codeowners
+/contributors.yaml                                                                                      @ai-dynamo/dynamo-process-codeowners
 /CODE_OF_CONDUCT.md                                                                                     @ai-dynamo/dynamo-process-codeowners
 
 # === operator  (@ai-dynamo/dynamo-operator-codeowners) ===

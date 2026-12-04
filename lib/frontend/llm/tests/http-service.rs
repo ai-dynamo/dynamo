@@ -1689,7 +1689,6 @@ async fn test_concurrent_requests_with_shared_client_request_id() {
         .port(port)
         .enable_chat_endpoints(true)
         .enable_responses_endpoints(true)
-        .enable_anthropic_endpoints(true)
         .build()
         .unwrap();
     let state = service.state_clone();
@@ -2382,7 +2381,6 @@ async fn start_anthropic_first_event_service(
     let service = HttpService::builder()
         .port(port)
         .enable_chat_endpoints(true)
-        .enable_anthropic_endpoints(true)
         .streaming_backend_error_check(BackendErrorCheck::UntilFirstEvent)
         .build()
         .unwrap();
@@ -3533,6 +3531,81 @@ impl
     }
 }
 
+#[tokio::test]
+async fn test_completion_stop_token_overflow_is_metered() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_cmpl_endpoints(true)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let card = ModelDeploymentCard::with_name_only("foo");
+    state
+        .manager()
+        .add_completions_model("foo", card.mdcsum(), Arc::new(AlwaysFailEngine {}))
+        .unwrap();
+    let metrics = state.metrics_clone();
+    let registry = Registry::new();
+    metrics.register(&registry).unwrap();
+
+    let cancel = CancellationToken::new();
+    let task = service.spawn_with_listener(cancel.clone(), listener).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    for streaming in [false, true] {
+        for (index, prompt) in [serde_json::json!("hi"), serde_json::json!(["hi", "bye"])]
+            .into_iter()
+            .enumerate()
+        {
+            let response = client
+                .post(format!("http://localhost:{port}/v1/completions"))
+                .json(&serde_json::json!({
+                    "model": "foo",
+                    "prompt": prompt,
+                    "stream": streaming,
+                    "stop": (0..20).collect::<Vec<u32>>(),
+                    "stop_token_ids": (100..120).collect::<Vec<u32>>()
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("Maximum of 32 stop token IDs allowed, got 40")
+            );
+            compare_counter(
+                &metrics,
+                "foo",
+                &Endpoint::Completions,
+                &if streaming {
+                    RequestType::Stream
+                } else {
+                    RequestType::Unary
+                },
+                &Status::Error,
+                &ErrorType::Validation,
+                (index + 1) as u64,
+            );
+        }
+    }
+
+    cancel.cancel();
+    timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// A request rejected by handler-local validation must still be counted in
 /// `requests_total` with `error_type=validation`, like `chat_completions`.
 /// Validating before the inflight guard would drop these 400s from metrics
@@ -4388,7 +4461,6 @@ async fn check_reject_media_openai(status: StatusCode) {
 async fn check_reject_media_anthropic(status: StatusCode) {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
-        .enable_anthropic_endpoints(true)
         .media_rejection(
             dynamo_model_card::frontend_config::MediaRejectionConfig::new(true, status.as_u16())
                 .unwrap(),
@@ -4619,7 +4691,6 @@ impl ImageOmissionService {
             .host("127.0.0.1")
             .enable_chat_endpoints(true)
             .enable_responses_endpoints(true)
-            .enable_anthropic_endpoints(true)
             .build()
             .unwrap();
         let state = service.state_clone();

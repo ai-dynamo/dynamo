@@ -142,9 +142,9 @@ impl RoutingHost {
         // the first stage that can spend it.
         let budget = CleanupBudget::default();
         let staged_kv = StagedKv::for_request(request.content());
-        check_candidate_policy(request.content(), self.candidate_policy.is_some())?;
+        check_candidate_policy(request.content(), self.lora.is_some())?;
         let candidate = self
-            .candidate_policy
+            .lora
             .as_ref()
             .map(|policy| {
                 policy.select(
@@ -164,7 +164,7 @@ impl RoutingHost {
             ),
             None => (None, None, None),
         };
-        if let (Some(target), Some(policy)) = (candidate_target, self.candidate_policy.as_ref()) {
+        if let (Some(target), Some(policy)) = (candidate_target, self.lora.as_ref()) {
             policy.check_selected(
                 request.content(),
                 target,
@@ -321,7 +321,7 @@ impl RoutingHost {
                     initial_worker,
                     candidate_fallback.as_ref(),
                     |request, worker_id| {
-                        if let Some(policy) = self.candidate_policy.as_ref() {
+                        if let Some(policy) = self.lora.as_ref() {
                             policy.check_selected(
                                 request,
                                 worker_id,

@@ -235,10 +235,35 @@ impl SanitizedError {
     }
 }
 
+/// Classify the HTTP status carried by a worker's legacy exception envelope.
+pub fn error_class_for_http_status(code: u16) -> crate::ErrorClass {
+    use crate::ErrorClass;
+    match code {
+        400 => ErrorClass::InvalidRequest,
+        401 => ErrorClass::Unauthenticated,
+        403 => ErrorClass::PermissionDenied,
+        404 => ErrorClass::NotFound,
+        408 | 504 => ErrorClass::DeadlineExceeded,
+        409 => ErrorClass::Conflict,
+        413 | 431 => ErrorClass::PayloadTooLarge,
+        415 => ErrorClass::UnsupportedMedia,
+        429 => ErrorClass::RateLimited,
+        499 => ErrorClass::Cancelled,
+        501 => ErrorClass::NotImplemented,
+        502 => ErrorClass::BackendProtocol,
+        503 => ErrorClass::Unavailable,
+        529 => ErrorClass::CapacityExhausted,
+        402 | 405..=407 | 410..=412 | 414 | 416..=428 | 430 | 432..=498 => {
+            ErrorClass::InvalidRequest
+        }
+        _ => ErrorClass::Internal,
+    }
+}
+
 /// Whether a worker-asserted 5xx keeps its own status on the wire.
 ///
-/// Only 503 and the configured overload code (`DYN_HTTP_OVERLOAD_STATUS_CODE`,
-/// 529 by default) do. Dynamo already generates and documents both, so
+/// Only 503, 504, and the configured overload code (`DYN_HTTP_OVERLOAD_STATUS_CODE`,
+/// 529 by default) do. Dynamo already generates and documents these, so
 /// forwarding them tells a client nothing it could not already receive; any
 /// other 5xx becomes a 500. Reading the overload code from the env rather than
 /// hard-coding 529 keeps one overload status whether the signal came from the
@@ -248,7 +273,10 @@ impl SanitizedError {
 /// against another replica is
 /// <https://github.com/ai-dynamo/dynamo/issues/12383>.
 fn keeps_retry_semantics(status: StatusCode, overload: StatusCode) -> bool {
-    status == StatusCode::SERVICE_UNAVAILABLE || status == overload
+    matches!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    ) || status == overload
 }
 
 /// What to do with a status a backend worker asserted for itself.
@@ -266,7 +294,7 @@ pub enum BackendStatusAction {
 impl BackendStatusAction {
     /// Triage a worker-asserted status on top of
     /// [`SanitizedError::for_backend_status`]. A 5xx keeps its status only when
-    /// it is 503 or the configured overload status; any other 5xx is coerced
+    /// it is 503, 504, or the configured overload status; any other 5xx is coerced
     /// to 500.
     ///
     /// `DYN_HTTP_OVERLOAD_STATUS_CODE` is not restricted to 5xx, so a configured non-5xx overload code
@@ -617,7 +645,11 @@ mod tests {
     #[test]
     fn triage_keeps_only_retry_bearing_5xx_on_the_status_line() {
         let overload = StatusCode::from_u16(529).unwrap();
-        for status in [StatusCode::SERVICE_UNAVAILABLE, overload] {
+        for status in [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+            overload,
+        ] {
             assert_eq!(
                 BackendStatusAction::triage_with(status, overload),
                 BackendStatusAction::Sanitize(SanitizedError::PreserveServerError(status)),
@@ -629,7 +661,7 @@ mod tests {
     #[test]
     fn triage_coerces_other_5xx_and_reports_the_asserted_status() {
         let overload = StatusCode::from_u16(529).unwrap();
-        for code in [500u16, 501, 502, 504, 507, 599] {
+        for code in [500u16, 501, 502, 507, 599] {
             let status = StatusCode::from_u16(code).unwrap();
             assert_eq!(
                 BackendStatusAction::triage_with(status, overload),

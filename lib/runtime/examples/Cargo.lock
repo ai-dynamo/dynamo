@@ -823,6 +823,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-router-protocol"
+version = "1.8.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "dynamo-runtime"
 version = "1.8.0"
 dependencies = [
@@ -845,6 +854,7 @@ dependencies = [
  "dynamo-env-names",
  "dynamo-error",
  "dynamo-metrics",
+ "dynamo-router-protocol",
  "dynamo-truthy",
  "educe",
  "either",
