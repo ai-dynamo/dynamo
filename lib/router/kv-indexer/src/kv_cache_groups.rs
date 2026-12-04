@@ -42,14 +42,17 @@ fn tier_index(tier: StorageTier) -> usize {
     }
 }
 
-fn tier_bit(tier: StorageTier) -> u8 {
+/// One bit per storage tier.
+type TierMask = u8;
+
+fn tier_bit(tier: StorageTier) -> TierMask {
     1 << tier_index(tier)
 }
 
 #[derive(Debug, Default)]
 struct OwnerPresence {
-    /// The owner's complete checkpoints: hash to one bit per storage tier.
-    complete_checkpoints: FxHashMap<u64, u8>,
+    /// The owner's complete checkpoints: hash to the tiers that hold it.
+    complete_checkpoints: FxHashMap<u64, TierMask>,
     /// Set by the owner's removal. An event that still reaches this
     /// registration is dropped, and a dump leaves the owner out.
     is_retired: bool,
@@ -58,7 +61,7 @@ struct OwnerPresence {
 // A bucket of `complete_checkpoints` is all the table stores per (checkpoint,
 // owner), on routers and on workers: nine bytes of data, sixteen with
 // padding.
-const _: () = assert!(std::mem::size_of::<(u64, u8)>() == 16);
+const _: () = assert!(std::mem::size_of::<(u64, TierMask)>() == 16);
 
 impl OwnerPresence {
     /// Record the checkpoint on the tier. A repeat changes nothing.
@@ -343,7 +346,7 @@ impl KvCacheGroupResidency {
             // the owner's events wait for: one allocation, sized up front,
             // and sixteen bytes per checkpoint. The per-tier blocks and the
             // events are built once the lock is released.
-            let checkpoints: Vec<(u64, u8)> = {
+            let checkpoints: Vec<(u64, TierMask)> = {
                 let state = state.read();
                 if state.is_retired {
                     continue;
