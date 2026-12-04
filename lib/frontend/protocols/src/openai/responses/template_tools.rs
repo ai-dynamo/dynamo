@@ -181,18 +181,21 @@ pub(super) fn callable_tool_locations(
     for entry in tools {
         match &entry.tool.inner {
             Tool::Namespace(namespace) => {
-                locations.extend(namespace.tools.iter().enumerate().filter_map(
-                    |(index, member)| {
-                        included(Some(namespace.name.as_str()), namespace_member_name(member)).then(
-                            || {
-                                entry.members.get(index).copied().unwrap_or(ToolLocation {
-                                    member: Some(index),
-                                    ..entry.location
-                                })
-                            },
-                        )
-                    },
-                ));
+                locations.extend(
+                    namespace
+                        .tools
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, member)| {
+                            included(Some(namespace.name.as_str()), namespace_member_name(member))
+                        })
+                        .map(|(index, _)| {
+                            entry.members.get(index).copied().unwrap_or(ToolLocation {
+                                member: Some(index),
+                                ..entry.location
+                            })
+                        }),
+                );
             }
             Tool::Function(tool) if included(None, &tool.name) => locations.push(entry.location),
             Tool::Custom(tool) if included(None, &tool.name) => locations.push(entry.location),
