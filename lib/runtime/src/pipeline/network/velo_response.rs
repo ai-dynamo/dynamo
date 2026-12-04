@@ -633,12 +633,12 @@ impl VeloResponseService {
                     biased;
                     _ = done.cancelled() => return,
                     _ = context.killed(), if !defer_cancellation_until_prologue => {
-                        tracing::debug!(context_id = %context.id(), "Cancelling Velo response stream");
+                        tracing::debug!(control_msg = %"Kill", context_id = %context.id(), "issued control message");
                         controller.cancel(); return;
                     }
                     _ = tx.closed() => return,
                     _ = context.stopped(), if !stopped && !defer_cancellation_until_prologue => {
-                        tracing::debug!(context_id = %context.id(), "Stopping Velo response generation");
+                        tracing::debug!(control_msg = %"Stop", context_id = %context.id(), "issued control message");
                         controller.request_stop(); stopped = true;
                     }
                     first = anchor.next_bytes() => break first,
@@ -702,11 +702,11 @@ impl VeloResponseService {
                     biased;
                     _ = done.cancelled() => return,
                     _ = context.killed() => {
-                        tracing::debug!(context_id = %context.id(), "Cancelling Velo response stream");
+                        tracing::debug!(control_msg = %"Kill", context_id = %context.id(), "issued control message");
                         controller.cancel(); return;
                     }
                     _ = context.stopped(), if !stopped => {
-                        tracing::debug!(context_id = %context.id(), "Stopping Velo response generation");
+                        tracing::debug!(control_msg = %"Stop", context_id = %context.id(), "issued control message");
                         controller.request_stop(); stopped = true;
                     }
                 }
