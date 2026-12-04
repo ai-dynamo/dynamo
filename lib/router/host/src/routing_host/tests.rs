@@ -3122,6 +3122,275 @@ async fn router_with_config_classifier_and_policy(
 
 #[tokio::test]
 #[serial_test::serial]
+async fn kv_reaches_an_unready_worker_only_through_a_caller_pin() {
+    const READY: u64 = 7;
+    const UNREADY: u64 = 8;
+
+    let workers = HashMap::from([
+        (READY, ModelRuntimeConfig::default()),
+        (UNREADY, ModelRuntimeConfig::default()),
+    ]);
+    let (router, runtime) =
+        router_with_worker_configs(Some(Duration::from_secs(10)), workers).await;
+    router
+        .inner
+        .client
+        .override_discovered_instances_with_unready(vec![READY, UNREADY], vec![UNREADY]);
+    let budget = CleanupBudget::default();
+    // A request that names no worker and may use `worker` alone.
+    let only_allowed = |worker: u64| {
+        let mut request = request();
+        request.routing_mut().allowed_worker_ids = Some(HashSet::from([worker]));
+        request
+    };
+
+    for (field, phase) in [
+        ("backend_instance_id", RequestPhase::Aggregated),
+        ("decode_worker_id", RequestPhase::Decode),
+        ("prefill_worker_id", RequestPhase::Prefill),
+    ] {
+        for _ in 0..16 {
+            let (selection, _) = router
+                .select_with_affinity(&Context::new(request()), phase, true, &budget)
+                .await
+                .unwrap();
+            assert_eq!(selection.worker.worker_id, READY, "{phase:?}");
+        }
+        // Allowed to use the unready worker alone, a request that does not name it has no
+        // worker to go to. The scheduler's choice between the two workers plays no part.
+        assert!(
+            router
+                .select_with_affinity(&Context::new(only_allowed(UNREADY)), phase, true, &budget)
+                .await
+                .is_err(),
+            "{phase:?}: an unready worker was eligible for a request that does not name it"
+        );
+
+        let mut pinned = request();
+        pinned.routing = Some(serde_json::from_value(serde_json::json!({field: UNREADY})).unwrap());
+        let (selection, _) = router
+            .select_with_affinity(&Context::new(pinned), phase, true, &budget)
+            .await
+            .unwrap();
+        assert_eq!(selection.worker.worker_id, UNREADY, "{phase:?}");
+
+        // A session bound to it is automatic selection: the binding is dropped and the
+        // request is placed on a routable worker, whether the binding names the worker
+        // alone or an exact rank, and whether the request is a query or a dispatch.
+        for (label, target) in [
+            ("worker", AffinityTarget::worker(UNREADY)),
+            ("rank", AffinityTarget::new(UNREADY, Some(0))),
+        ] {
+            for is_query_only in [true, false] {
+                let session =
+                    SessionAffinityId::new(format!("unready-{field}-{label}-{is_query_only}"));
+                bind_affinity_target(&router, &session, target).await;
+                let mut bound = Context::new(request());
+                bound.insert(SESSION_AFFINITY_CONTEXT_KEY, session);
+                let (selection, _hold) = router
+                    .select_with_affinity(&bound, phase, is_query_only, &budget)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    selection.worker.worker_id, READY,
+                    "{phase:?} {label} query={is_query_only}"
+                );
+
+                // A caller that names the worker keeps it through a session bound to it.
+                // Under a worker-only binding the scheduler chooses the rank, so no pin
+                // carries the caller's choice to admission.
+                let session =
+                    SessionAffinityId::new(format!("named-{field}-{label}-{is_query_only}"));
+                bind_affinity_target(&router, &session, target).await;
+                let mut named = request();
+                named.routing =
+                    Some(serde_json::from_value(serde_json::json!({field: UNREADY})).unwrap());
+                let mut named = Context::new(named);
+                named.insert(SESSION_AFFINITY_CONTEXT_KEY, session);
+                let (selection, _hold) = router
+                    .select_with_affinity(&named, phase, is_query_only, &budget)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("{phase:?} {label} query={is_query_only}: {error:#}")
+                    });
+                assert_eq!(
+                    selection.worker.worker_id, UNREADY,
+                    "{phase:?} {label} query={is_query_only}"
+                );
+            }
+        }
+    }
+
+    router
+        .inner
+        .client
+        .override_discovered_instances_with_unready(vec![READY, UNREADY], vec![]);
+    // The worker has turned ready. The same request now goes to it.
+    let (selection, _) = router
+        .select_with_affinity(
+            &Context::new(only_allowed(UNREADY)),
+            RequestPhase::Aggregated,
+            true,
+            &budget,
+        )
+        .await
+        .expect("the worker that turned ready took no automatic request");
+    assert_eq!(selection.worker.worker_id, UNREADY);
+
+    drop(router);
+    runtime.shutdown();
+}
+
+/// A KV request that names a worker which discovery lists and local fault detection has
+/// inhibited fails as one the caller can retry. Selection alone reports no endpoint for that
+/// worker, or an adapter conflict when a runtime LoRA request has another worker in service.
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_request_naming_an_inhibited_worker_is_refused_as_unreachable() {
+    const NAMED: u64 = 7;
+    const OTHER: u64 = 8;
+
+    let workers = HashMap::from([
+        (NAMED, ModelRuntimeConfig::default()),
+        (OTHER, ModelRuntimeConfig::default()),
+    ]);
+    let (router, runtime) =
+        router_with_worker_configs(Some(Duration::from_secs(10)), workers).await;
+    router
+        .inner
+        .client
+        .override_discovered_instances_with_unready(vec![NAMED, OTHER], vec![]);
+    let budget = CleanupBudget::default();
+    let named = || {
+        let mut request = request();
+        request.routing_mut().backend_instance_id = Some(NAMED);
+        Context::new(request)
+    };
+    let unreachable = |error: Error, case: &str| {
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::CannotConnect], &[]),
+            "{case}: {error:#}"
+        );
+    };
+    let (selection, _) = router
+        .select_with_affinity(&named(), RequestPhase::Aggregated, true, &budget)
+        .await
+        .unwrap();
+    assert_eq!(selection.worker.worker_id, NAMED);
+
+    router.inner.client.report_instance_down(NAMED);
+    assert!(router.inner.client.is_instance_discovered(NAMED));
+    for is_query_only in [true, false] {
+        match router
+            .select_with_affinity(&named(), RequestPhase::Aggregated, is_query_only, &budget)
+            .await
+        {
+            Ok(_) => panic!("query={is_query_only}: an inhibited worker was selected"),
+            Err(error) => unreachable(error, "select"),
+        }
+    }
+    match router
+        .preview_kv_route(&named(), RequestPhase::Aggregated)
+        .await
+    {
+        Ok(_) => panic!("an inhibited worker was previewed"),
+        Err(error) => unreachable(error, "preview"),
+    }
+    // A request that names no worker goes to the worker in service.
+    let (selection, _) = router
+        .select_with_affinity(
+            &Context::new(request()),
+            RequestPhase::Aggregated,
+            true,
+            &budget,
+        )
+        .await
+        .unwrap();
+    assert_eq!(selection.worker.worker_id, OTHER);
+    drop(router);
+    runtime.shutdown();
+
+    // The same request with a runtime LoRA adapter, and another worker that serves it.
+    let RuntimeLoraRouter {
+        router,
+        gate,
+        input,
+        runtime,
+        ..
+    } = runtime_lora_router("inhibited-runtime-lora-pin", false).await;
+    gate.resume();
+    router
+        .inner
+        .client
+        .override_discovered_instances_with_unready(vec![101, 202], vec![]);
+    let preview = || {
+        let mut input = input.clone();
+        input.routing_mut().backend_instance_id = Some(101);
+        let router = router.clone();
+        async move {
+            router
+                .preview_kv_route(&Context::new(input), RequestPhase::Aggregated)
+                .await
+                .map(|preview| preview.signals.worker.worker_id)
+        }
+    };
+    assert_eq!(preview().await.unwrap(), 101);
+    router.inner.client.report_instance_down(101);
+    match preview().await {
+        Ok(worker) => panic!("runtime LoRA: inhibited worker 101 was bypassed for {worker}"),
+        Err(error) => unreachable(error, "runtime LoRA"),
+    }
+    drop(router);
+    runtime.shutdown();
+}
+
+/// A route preview pins its worker for the booking that follows. That pin is the router's
+/// own choice, so a worker unready after the preview takes the booking only when the caller
+/// named it.
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_preview_reaches_a_worker_unready_since_only_for_a_caller_that_names_it() {
+    let (router, dispatch, worker, runtime) =
+        router_with_recorded_dispatch("kv-preview-then-unready").await;
+
+    for is_named in [false, true] {
+        router
+            .inner
+            .client
+            .override_discovered_instances_with_unready(vec![worker], vec![]);
+        let mut input = request();
+        if is_named {
+            input.routing_mut().decode_worker_id = Some(worker);
+        }
+        let input = Context::new(input);
+        let preview = router
+            .preview_kv_route(&input, RequestPhase::Decode)
+            .await
+            .unwrap();
+        assert_eq!(preview.signals.worker.worker_id, worker);
+
+        router
+            .inner
+            .client
+            .override_discovered_instances_with_unready(vec![worker], vec![worker]);
+        let plan = router.plan_kv_route_from_preview(&input, preview).await;
+        assert_eq!(plan.is_ok(), is_named, "named={is_named}");
+        if let Ok(plan) = plan {
+            router.dispatch_kv_plan(input, plan).await.unwrap();
+        }
+        assert_eq!(
+            *dispatch.worker_ids.lock().unwrap(),
+            if is_named { vec![worker] } else { vec![] },
+            "named={is_named}"
+        );
+    }
+
+    drop(router);
+    runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn aggregated_prompt_logprobs_deny_cache_credit_in_selection_and_booking() {
     let (host, runtime) = router_with_config(
         None,
@@ -4057,27 +4326,49 @@ impl RequestClassifier for PausingClassifier {
     }
 }
 
-#[tokio::test]
-#[serial_test::serial]
-async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
+/// A KV router over runtime-LoRA workers that all advertise the `custom` resolver, with a
+/// dispatch recorder and a request for a runtime adapter. The gate starts paused.
+struct RuntimeLoraRouter {
+    router: Arc<RoutingHost>,
+    dispatch: Arc<PendingThenCompletedDispatch>,
+    workers: Vec<u64>,
+    /// The runtime config every worker starts with.
+    capable: ModelRuntimeConfig,
+    configs_tx: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
+    gate: Arc<PausingGate>,
+    input: PreprocessedRequest,
+    runtime: Runtime,
+}
+
+/// `is_registered` gives the router one worker behind a live endpoint, so a dispatch reaches
+/// the recorder. Otherwise the workers are 101 and 202, with no endpoint behind either.
+async fn runtime_lora_router(namespace: &str, is_registered: bool) -> RuntimeLoraRouter {
     let runtime = Runtime::from_current().unwrap();
     let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
         .await
         .unwrap();
     let endpoint = distributed
-        .namespace("queued-runtime-lora".to_string())
+        .namespace(namespace.to_string())
         .unwrap()
         .component("workers".to_string())
         .unwrap()
         .endpoint("generate".to_string());
-    let monitor = tokio_util::sync::CancellationToken::new();
-    let client = endpoint
-        .client_with_cancellation(monitor.clone())
-        .await
-        .unwrap();
-    monitor.cancel();
-    client.override_discovered_instances(vec![101, 202]);
-    client.override_instance_avail(vec![101, 202]);
+    let (client, workers) = if is_registered {
+        let client = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let worker = client.wait_for_instances().await.unwrap()[0].id();
+        (client, vec![worker])
+    } else {
+        let monitor = tokio_util::sync::CancellationToken::new();
+        let client = endpoint
+            .client_with_cancellation(monitor.clone())
+            .await
+            .unwrap();
+        monitor.cancel();
+        client.override_discovered_instances(vec![101, 202]);
+        client.override_instance_avail(vec![101, 202]);
+        (client, vec![101, 202])
+    };
     let mut capable = ModelRuntimeConfig::default();
     capable.taints.insert("dynamo.runtime-lora/v2".into());
     capable
@@ -4089,12 +4380,15 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
     capable
         .set_engine_specific("runtime_lora_schemes", vec!["custom"])
         .unwrap();
-    let initial = HashMap::from([(101, capable.clone()), (202, capable.clone())]);
-    let (configs_tx, configs_rx) = watch::channel(initial.clone());
+    let initial = workers
+        .iter()
+        .map(|worker| (*worker, capable.clone()))
+        .collect::<HashMap<_, _>>();
+    let (configs_tx, configs_rx) = watch::channel(initial);
     let tracker = LoraStateTracker::new();
-    for worker in [101, 202] {
+    for worker in &workers {
         tracker.handle_mdc_addition(
-            WorkerWithDpRank::new(worker, 0),
+            WorkerWithDpRank::new(*worker, 0),
             &dynamo_lora::LoraInfo {
                 name: "adapter".into(),
                 max_gpu_lora_count: Some(2),
@@ -4105,7 +4399,6 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
     // The request waits in the queue at the gate, so the class must queue for the gate to be
     // asked; a hold is announced on `checked`, and `resume` lets the head go.
     let gate = PausingGate::paused();
-    let checked = Arc::clone(&gate.checked);
     let chooser = temp_env::async_with_vars(
         [
             ("DYN_LORA_ENABLED", Some("true")),
@@ -4148,11 +4441,13 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
             .await
             .unwrap(),
     );
-    router
-        .inner
-        .client
-        .override_discovered_instances(vec![101, 202]);
-    router.inner.client.override_instance_avail(vec![101, 202]);
+    if !is_registered {
+        router
+            .inner
+            .client
+            .override_discovered_instances(workers.clone());
+        router.inner.client.override_instance_avail(workers.clone());
+    }
     let mut input = request();
     input.routing = Some(RoutingHints {
         lora_name: Some(dynamo_lora::runtime::adapter_key(
@@ -4166,6 +4461,33 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
         lora_resolution_version: Some(2),
         ..Default::default()
     });
+    RuntimeLoraRouter {
+        router,
+        dispatch,
+        workers,
+        capable,
+        configs_tx,
+        gate,
+        input,
+        runtime,
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
+    let RuntimeLoraRouter {
+        router,
+        dispatch,
+        capable,
+        configs_tx,
+        gate,
+        input,
+        runtime,
+        ..
+    } = runtime_lora_router("queued-runtime-lora", false).await;
+    let initial = HashMap::from([(101, capable.clone()), (202, capable.clone())]);
+    let checked = Arc::clone(&gate.checked);
 
     for field in [
         "supports_runtime_lora_resolution",
@@ -7227,4 +7549,125 @@ worker_selection:
         &[WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode],
     )
     .unwrap();
+}
+
+/// An unready worker is live for a runtime-LoRA check only when the caller names it. One that
+/// advertises another resolver would otherwise fail the resolver check for the workers in
+/// service, at placement and again at the recheck after selection.
+#[tokio::test]
+#[serial_test::serial]
+async fn runtime_lora_counts_an_unready_worker_only_for_the_caller_that_names_it() {
+    let RuntimeLoraRouter {
+        router,
+        capable,
+        configs_tx,
+        gate,
+        input,
+        runtime,
+        ..
+    } = runtime_lora_router("unready-runtime-lora-resolver", false).await;
+    gate.resume();
+    router
+        .inner
+        .client
+        .override_discovered_instances_with_unready(vec![101, 202], vec![202]);
+    let preview = |pin: Option<u64>| {
+        let mut input = input.clone();
+        input.routing_mut().backend_instance_id = pin;
+        let router = router.clone();
+        async move {
+            router
+                .preview_kv_route(&Context::new(input), RequestPhase::Aggregated)
+                .await
+                .map(|preview| preview.signals.worker.worker_id)
+        }
+    };
+
+    for (pin, expected) in [(None, 101), (Some(101), 101), (Some(202), 202)] {
+        assert_eq!(preview(pin).await.unwrap(), expected, "pin={pin:?}");
+    }
+
+    let mut other = capable.clone();
+    other
+        .set_engine_specific("runtime_lora_schemes", vec!["different"])
+        .unwrap();
+    configs_tx
+        .send(HashMap::from([(101, capable), (202, other)]))
+        .unwrap();
+    for pin in [None, Some(101)] {
+        let selected = preview(pin)
+            .await
+            .unwrap_or_else(|error| panic!("pin={pin:?}: {error:#}"));
+        assert_eq!(selected, 101, "pin={pin:?}");
+    }
+    // The caller that names the unready worker brings it into the check, and its resolver
+    // no longer matches.
+    let error = preview(Some(202))
+        .await
+        .expect_err("a pin to a worker with another resolver was accepted");
+    assert!(
+        match_error_chain(error.as_ref(), &[ErrorType::Unavailable], &[])
+            && error
+                .to_string()
+                .contains("runtime_lora_capability_unavailable"),
+        "{error:#}"
+    );
+
+    drop(router);
+    runtime.shutdown();
+}
+
+/// The recheck before the send applies readiness as well: a worker that turns unready after the booking
+/// receives the request only when the caller named it.
+#[tokio::test]
+#[serial_test::serial]
+async fn runtime_lora_recheck_refuses_a_worker_unready_after_booking() {
+    let RuntimeLoraRouter {
+        router,
+        dispatch,
+        workers,
+        gate,
+        input,
+        runtime,
+        ..
+    } = runtime_lora_router("unready-runtime-lora-after-booking", true).await;
+    gate.resume();
+    let worker = workers[0];
+
+    for is_named in [false, true] {
+        router
+            .inner
+            .client
+            .override_discovered_instances_with_unready(vec![worker], vec![]);
+        let mut input = input.clone();
+        if is_named {
+            input.routing_mut().backend_instance_id = Some(worker);
+        }
+        let input = Context::new(input);
+        let plan = router
+            .plan_kv_route(
+                &input,
+                RequestPhase::Aggregated,
+                None,
+                CleanupBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.worker().worker_id, worker);
+
+        router
+            .inner
+            .client
+            .override_discovered_instances_with_unready(vec![worker], vec![worker]);
+        let response = router.dispatch_kv_plan(input, plan).await;
+        assert_eq!(response.is_ok(), is_named, "named={is_named}");
+        assert_eq!(
+            *dispatch.worker_ids.lock().unwrap(),
+            if is_named { vec![worker] } else { vec![] },
+            "named={is_named}"
+        );
+    }
+
+    drop(router);
+    runtime.shutdown();
 }

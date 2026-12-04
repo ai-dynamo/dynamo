@@ -938,7 +938,13 @@ impl KvRouter {
         let workers_for_availability = workers_with_configs.clone();
         let policy_for_availability = admission_policy.clone();
         let available_worker_provider: WorkerAvailabilityProvider = Arc::new(move |request| {
-            let available = client_for_availability.available_instance_ids();
+            // An unready worker is available only to the request whose caller names it, and
+            // it alone is added: its unready peers stay out. A pin is no evidence that the
+            // caller named a worker: a route preview and a session binding pin workers the
+            // caller never named, and a caller's worker-only choice can reach here unpinned.
+            // Every other request shares the routable set.
+            let available =
+                client_for_availability.available_instance_ids_for(request.named_worker);
             match policy_for_availability.as_ref() {
                 Some(policy) => {
                     policy.refresh_admission(request, available, &workers_for_availability)
@@ -1301,7 +1307,8 @@ impl KvRouter {
     /// Returns the full match details for the selected worker.
     ///
     /// When `pinned_worker` is Some, scheduling and queueing are constrained to
-    /// that exact worker/rank.
+    /// that exact worker/rank. The pin counts as the caller naming that worker, so it
+    /// reaches an unready one.
     ///
     /// When `allowed_worker_ids` is Some, only workers in that set are considered for selection.
     #[allow(clippy::too_many_arguments)]
@@ -1390,6 +1397,7 @@ impl KvRouter {
             expected_output_tokens,
             None,
             pinned_worker,
+            pinned_worker.map(|worker| worker.worker_id),
             allowed_worker_ids,
             routing_constraints,
             FindBestMatchAdmission::WithAdmission,
@@ -1417,6 +1425,7 @@ impl KvRouter {
         expected_output_tokens: Option<u32>,
         affinity_target: Option<dynamo_session_affinity::host::WorkerAffinityTarget>,
         pinned_worker: Option<WorkerWithDpRank>,
+        named_worker: Option<WorkerId>,
         allowed_worker_ids: Option<HashSet<WorkerId>>,
         routing_constraints: RoutingConstraints,
         admission: FindBestMatchAdmission,
@@ -1476,6 +1485,7 @@ impl KvRouter {
                     session: SessionBinding::None,
                     affinity_target,
                     pinned_worker,
+                    named_worker,
                     allowed_worker_ids,
                     routing_constraints,
                     admission: core_admission,
@@ -2988,6 +2998,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     RoutingConstraints::default(),
                     admission,
                     Default::default(),
@@ -3175,6 +3186,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     RoutingConstraints::default(),
                     FindBestMatchAdmission::WithAdmission,
                     Default::default(),
@@ -3318,6 +3330,7 @@ mod tests {
                 None,
                 0.0,
                 0,
+                None,
                 None,
                 None,
                 None,

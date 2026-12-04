@@ -913,6 +913,12 @@ impl Client {
         self.routing_instances.load().is_unready(instance_id)
     }
 
+    /// The sorted IDs the latest discovery snapshot marks as unready: one snapshot for a caller
+    /// that checks many instances, where [`Self::is_instance_unready`] reads one per call.
+    pub fn unready_instance_ids(&self) -> Arc<[u64]> {
+        Arc::clone(&self.routing_instances.snapshot().unready_ids)
+    }
+
     /// Routable instance ids excluding those currently flagged overloaded — the set used
     /// for load-aware (random / round-robin) worker selection.
     pub fn instance_ids_free(&self) -> Vec<u64> {
@@ -1170,6 +1176,35 @@ impl Client {
     /// worker is unready.
     pub fn available_instance_ids(&self) -> Option<Arc<HashSet<u64>>> {
         self.routing_instances.available_ids()
+    }
+
+    /// Workers eligible for the selection of one request: the routable ones, and `named` too
+    /// when the caller of the request names that worker and it is unready.
+    ///
+    /// The worker's readiness and the returned IDs come from one routing snapshot, so a
+    /// worker that turns ready or unready between two reads cannot fall out of both. A
+    /// request that names no worker, or a routable one, shares the routable set without a
+    /// copy. A request that names an unready worker gets its own set, with that worker
+    /// added and none of its unready peers.
+    ///
+    /// `None` and `Some(empty)` mean the same as for [`Self::available_instance_ids`].
+    pub fn available_instance_ids_for(&self, named: Option<u64>) -> Option<Arc<HashSet<u64>>> {
+        let snapshot = self.routing_instances.snapshot();
+        let available = snapshot.available_ids()?;
+        match named {
+            Some(worker_id)
+                if snapshot.is_unready(worker_id)
+                    && snapshot
+                        .dispatchable_ids()
+                        .binary_search(&worker_id)
+                        .is_ok() =>
+            {
+                let mut with_named = HashSet::clone(&available);
+                with_named.insert(worker_id);
+                Some(Arc::new(with_named))
+            }
+            _ => Some(available),
+        }
     }
 
     /// Monitor the key-value instance source and update instance_avail.
@@ -2751,6 +2786,7 @@ mod tests {
 
         assert!(client.is_instance_discovered(worker_id));
         assert!(client.is_instance_unready(worker_id));
+        assert_eq!(*client.unready_instance_ids(), [worker_id]);
         assert_eq!(client.instance_ids_dispatchable(), vec![worker_id]);
         assert!(client.instance_ids_avail().is_empty());
         assert!(client.instance_ids_free().is_empty());
@@ -2774,6 +2810,60 @@ mod tests {
             )
             .await
             .is_err()
+        );
+
+        rt.shutdown();
+    }
+
+    /// The set a request is selected from adds the unready worker that its caller names, and
+    /// no other. The readiness and the IDs come from one snapshot.
+    #[tokio::test]
+    async fn only_the_named_unready_worker_joins_the_available_ids() {
+        // See `an_instance_that_turns_ready_becomes_routable` for the setup.
+        const TEST_RECONCILE_INTERVAL: Duration = Duration::from_secs(3600);
+
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_named_unready_available_ids".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        let client = Client::with_reconcile_interval(endpoint.clone(), TEST_RECONCILE_INTERVAL)
+            .await
+            .unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        client.wait_for_routable_instances().await.unwrap();
+
+        client.override_discovered_instances_with_unready(vec![1, 2, 3], vec![2, 3]);
+        let routable = client.available_instance_ids().unwrap();
+        assert_eq!(*routable, HashSet::from([1]));
+
+        // No name, a routable worker and an unknown worker share the routable set.
+        for named in [None, Some(1), Some(9)] {
+            let available = client.available_instance_ids_for(named).unwrap();
+            assert!(Arc::ptr_eq(&available, &routable), "named={named:?}");
+        }
+
+        // An unready worker joins the set of the request that names it. Its unready peer
+        // does not.
+        assert_eq!(
+            *client.available_instance_ids_for(Some(2)).unwrap(),
+            HashSet::from([1, 2])
+        );
+        assert_eq!(
+            *client.available_instance_ids_for(Some(3)).unwrap(),
+            HashSet::from([1, 3])
+        );
+
+        // An unready worker that local fault detection has inhibited stays out.
+        client.report_instance_down(2);
+        assert_eq!(
+            *client.available_instance_ids_for(Some(2)).unwrap(),
+            HashSet::from([1])
         );
 
         rt.shutdown();
@@ -2820,6 +2910,7 @@ mod tests {
         assert_eq!(client.instance_ids_avail(), vec![1, 2]);
         assert_eq!(client.instance_ids_free(), vec![1, 2]);
         assert!(!client.is_instance_unready(2));
+        assert!(client.unready_instance_ids().is_empty());
 
         rt.shutdown();
     }

@@ -584,6 +584,7 @@ mod tests {
             session_context: None,
             affinity_target: None,
             pinned_worker: None,
+            named_worker: None,
             allowed_worker_ids: None,
             routing_constraints: crate::protocols::RoutingConstraints::default(),
             shared_cache_hits: None,
@@ -888,6 +889,7 @@ mod tests {
             session_context: None,
             affinity_target: None,
             pinned_worker: None,
+            named_worker: None,
             allowed_worker_ids: None,
             routing_constraints: crate::protocols::RoutingConstraints {
                 required_taints: HashSet::from(["mdc-b".to_string()]),
@@ -962,6 +964,7 @@ mod tests {
                 session_context: None,
                 affinity_target: None,
                 pinned_worker: None,
+                named_worker: None,
                 allowed_worker_ids: None,
                 routing_constraints: crate::protocols::RoutingConstraints {
                     required_taints: HashSet::from([required_taint.clone()]),
@@ -1033,6 +1036,7 @@ mod tests {
             session_context: None,
             affinity_target: None,
             pinned_worker: None,
+            named_worker: None,
             allowed_worker_ids: None,
             routing_constraints: crate::protocols::RoutingConstraints {
                 required_taints: HashSet::new(),
@@ -1100,6 +1104,7 @@ mod tests {
             session_context: None,
             affinity_target: None,
             pinned_worker: None,
+            named_worker: None,
             allowed_worker_ids: None,
             routing_constraints: crate::protocols::RoutingConstraints {
                 required_taints: HashSet::new(),
@@ -1173,6 +1178,7 @@ mod tests {
             session_context: None,
             affinity_target: None,
             pinned_worker: None,
+            named_worker: None,
             allowed_worker_ids: None,
             routing_constraints: crate::protocols::RoutingConstraints::default(),
             shared_cache_hits: None,
@@ -1457,6 +1463,7 @@ mod tests {
             session_context: None,
             affinity_target: None,
             pinned_worker: None,
+            named_worker: None,
             allowed_worker_ids: None,
             routing_constraints: crate::protocols::RoutingConstraints::default(),
             shared_cache_hits: None,

@@ -307,6 +307,7 @@ fn lease_operation<'a>(
         session: SessionBinding::None,
         affinity_target: None,
         pinned_worker: None,
+        named_worker: None,
         allowed_worker_ids: None,
         routing_constraints: RoutingConstraints::default(),
         admission: SelectionAdmission::Lease {
