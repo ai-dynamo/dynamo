@@ -258,7 +258,6 @@ def test_expected_itl_is_the_mean_over_counted_passes_not_sampled_ones():
 
     expected = model.get_scheduled_decode_itl(QUERY, expected=True)
 
-    # The mean inter-token latency over those 40 passes.
     actual_mean_s = (30 * 0.010 + 10 * 0.045) / 40
     assert expected == pytest.approx(actual_mean_s, rel=1e-9)
 

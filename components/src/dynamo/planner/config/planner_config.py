@@ -2127,9 +2127,10 @@ class PlannerConfig(BaseModel):
             "(1 - s) * T_decode_only + s * T_mixed, where s is the share of "
             "decode passes that carried prefill, from the pass counts by kind "
             "that engines report in their forward pass metrics over recent "
-            "load ticks. It falls back to 'worst_case' without counts, for "
-            "example for SGLang workers, and for workers with several "
-            "data-parallel ranks."
+            "load ticks. Workers without counts, such as SGLang workers, and "
+            "workers with several data-parallel ranks add no counts. The pool "
+            "falls back to 'worst_case' while no counted decode pass is in its "
+            "window, so a pool of only such workers always gets 'worst_case'."
         ),
     )
     load_scale_cooldown_seconds: float = Field(

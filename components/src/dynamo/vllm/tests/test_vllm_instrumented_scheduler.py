@@ -1669,6 +1669,8 @@ def test_fpm_publisher_drops_benchmark_metrics_until_resumed():
         False,
     )
     publisher._queue = instrumented_scheduler_module.queue.Queue()
+    publisher._decode_only_passes = 0
+    publisher._mixed_passes = 0
     metrics = instrumented_scheduler_module.ForwardPassMetrics()
 
     publisher.publish(metrics)
@@ -1676,7 +1678,7 @@ def test_fpm_publisher_drops_benchmark_metrics_until_resumed():
 
     publisher.resume()
     publisher.publish(metrics)
-    assert publisher._queue.get_nowait() is metrics
+    assert publisher._queue.get_nowait()[0] is metrics
 
 
 def _recv_fpm_until(sub, predicate, timeout_s: float = 10.0):
@@ -1754,6 +1756,7 @@ def heartbeat_scheduler(monkeypatch):
     publisher._seq = count()
     publisher._decode_only_passes = 0
     publisher._mixed_passes = 0
+    publisher._sent_totals = (0, 0)
     publisher._worker_id = "w"
     publisher._dp_rank = 0
     publisher._pub = MagicMock()
@@ -1869,7 +1872,7 @@ def test_fpm_frames_carry_cumulative_passes_by_kind(heartbeat_scheduler):
     )
     prefill_only = scheduled(num_prefill_requests=1, sum_prefill_tokens=512)
     for kind in (decode_only, mixed, prefill_only, decode_only):
-        stub._publisher._queue.put(
+        stub._publisher.publish(
             instrumented_scheduler_module.ForwardPassMetrics(
                 worker_id="w", wall_time=0.01, scheduled_requests=kind
             )
@@ -1885,6 +1888,38 @@ def test_fpm_frames_carry_cumulative_passes_by_kind(heartbeat_scheduler):
         (2, 1),
     ]
     assert frames[-1].wall_time == 0.0
+
+
+def test_fpm_pass_dropped_on_a_full_queue_is_in_the_next_totals(
+    heartbeat_scheduler,
+):
+    """A pass whose frame a full queue drops still counts in later frames."""
+    stub, _, heartbeat = heartbeat_scheduler
+    publisher = stub._publisher
+    publisher._queue = instrumented_scheduler_module.queue.Queue(maxsize=1)
+    scheduled = instrumented_scheduler_module.ScheduledRequestMetrics
+    mixed = instrumented_scheduler_module.ForwardPassMetrics(
+        worker_id="w",
+        wall_time=0.01,
+        scheduled_requests=scheduled(sum_prefill_tokens=512, num_decode_requests=3),
+    )
+    decode_only = instrumented_scheduler_module.ForwardPassMetrics(
+        worker_id="w",
+        wall_time=0.01,
+        scheduled_requests=scheduled(num_decode_requests=4),
+    )
+
+    publisher.publish(decode_only)
+    publisher.publish(mixed)  # dropped: the queue is full
+    assert heartbeat()[0].num_mixed_passes == 0
+    publisher.publish(decode_only)
+
+    frames = heartbeat()
+
+    assert [(f.num_decode_only_passes, f.num_mixed_passes) for f in frames] == [
+        (2, 1),
+        (2, 1),
+    ]
 
 
 def test_long_pass_without_waiting_never_emits_idle(heartbeat_scheduler):

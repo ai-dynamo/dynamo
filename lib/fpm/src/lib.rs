@@ -443,8 +443,6 @@ struct RankStamper {
 }
 
 impl RankStamper {
-    /// Number `snapshot`, count it if it is a completed decode pass, and
-    /// attach the totals so far.
     fn stamp(
         &mut self,
         snapshot: ForwardPassSnapshot,

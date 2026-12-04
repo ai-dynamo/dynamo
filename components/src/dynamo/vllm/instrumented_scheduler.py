@@ -2573,13 +2573,17 @@ class _FpmPublisherThread:
         start_paused: bool = False,
     ) -> None:
         """Bind the metrics socket and start publishing, optionally paused."""
-        self._queue: queue.Queue[ForwardPassMetrics | None] = queue.Queue(
-            maxsize=max_queue_size
-        )
+        # Each frame is queued with the pass totals that include it.
+        self._queue: queue.Queue[
+            tuple[ForwardPassMetrics, tuple[int, int]] | None
+        ] = queue.Queue(maxsize=max_queue_size)
         self._seq = count()
-        # Cumulative completed passes by kind, stamped on every frame.
+        # Cumulative completed passes by kind, counted by the scheduler thread
+        # in publish().
         self._decode_only_passes = 0
         self._mixed_passes = 0
+        # Totals of the last frame sent; heartbeats repeat them.
+        self._sent_totals = (0, 0)
         self._worker_id = worker_id
         self._dp_rank = dp_rank
         self._publishing = threading.Event()
@@ -2603,8 +2607,18 @@ class _FpmPublisherThread:
     def publish(self, metrics: ForwardPassMetrics) -> None:
         if not self._running or not self._publishing.is_set():
             return
+        # Count before queueing, so a frame dropped on a full queue, or later
+        # by ZMQ, is still in the totals of the next frame sent.
+        scheduled = metrics.scheduled_requests
+        if metrics.wall_time > 0 and scheduled.num_decode_requests > 0:
+            if scheduled.sum_prefill_tokens > 0:
+                self._mixed_passes += 1
+            else:
+                self._decode_only_passes += 1
         try:
-            self._queue.put_nowait(metrics)
+            self._queue.put_nowait(
+                (metrics, (self._decode_only_passes, self._mixed_passes))
+            )
         except queue.Full:
             pass
 
@@ -2644,8 +2658,8 @@ class _FpmPublisherThread:
             if not self._publishing.wait(timeout=self.HEARTBEAT_INTERVAL):
                 continue
             try:
-                metrics = self._queue.get(timeout=self.HEARTBEAT_INTERVAL)
-                if metrics is None:
+                item = self._queue.get(timeout=self.HEARTBEAT_INTERVAL)
+                if item is None:
                     break
             except queue.Empty:
                 if time.monotonic() - last_publish < self.HEARTBEAT_INTERVAL:
@@ -2661,30 +2675,23 @@ class _FpmPublisherThread:
                     )
                     if active and metrics.is_idle():
                         continue
-                    if self._send(metrics):
+                    if self._send(metrics, self._sent_totals):
                         last_publish = time.monotonic()
                 continue
 
-            if self._send(metrics):
+            if self._send(*item):
                 last_publish = time.monotonic()
 
-    def _send(self, metrics: ForwardPassMetrics) -> bool:
+    def _send(self, metrics: ForwardPassMetrics, totals: tuple[int, int]) -> bool:
         """Serialize and send one frame, returning whether it reached ZMQ."""
-        # Count before sending, so a frame ZMQ drops is still in the next frame's
-        # totals; frames dropped on a full queue in publish() are not counted.
-        scheduled = metrics.scheduled_requests
-        if metrics.wall_time > 0 and scheduled.num_decode_requests > 0:
-            if scheduled.sum_prefill_tokens > 0:
-                self._mixed_passes += 1
-            else:
-                self._decode_only_passes += 1
+        self._sent_totals = totals
         try:
             seq = next(self._seq)
             metrics = msgspec.structs.replace(
                 metrics,
                 counter_id=seq,
-                num_decode_only_passes=self._decode_only_passes,
-                num_mixed_passes=self._mixed_passes,
+                num_decode_only_passes=totals[0],
+                num_mixed_passes=totals[1],
             )
             payload = encode(metrics)
             seq_bytes = seq.to_bytes(8, "big")
