@@ -331,11 +331,11 @@ mod tests {
     }
 
     fn has_checkpoint(lanes: &CheckpointLanes, worker: WorkerWithDpRank, hash: u64) -> bool {
-        let owner = ResidencyOwner::worker(worker);
-        let mut view = lanes.table().read_view();
-        view.track_owner(owner);
-        view.owners_at(ExternalSequenceBlockHash(hash), DEVICE)
-            .any(|known| known == owner)
+        lanes.table().holds(
+            ResidencyOwner::worker(worker),
+            ExternalSequenceBlockHash(hash),
+            DEVICE,
+        )
     }
 
     /// Queue an event that checkpoint presence consumes.

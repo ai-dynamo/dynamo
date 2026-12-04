@@ -1176,10 +1176,11 @@ mod tests {
             let Indexer::Single { lower_tier, .. } = indexer else {
                 panic!("single indexer");
             };
-            let mut view = lower_tier.group_residency().read_view();
-            view.track_owner(owner);
-            view.owners_at(ExternalSequenceBlockHash(hash), StorageTier::Device)
-                .any(|known| known == owner)
+            lower_tier.group_residency().holds(
+                owner,
+                ExternalSequenceBlockHash(hash),
+                StorageTier::Device,
+            )
         };
 
         // A tagged event is queued on the worker's checkpoint lane; the dump
@@ -1212,10 +1213,13 @@ mod tests {
     }
 
     /// A tagged event whose residency domain does not resolve is counted as
-    /// unsupported on the recovery ingest path. The checkpoint lanes do not
-    /// take it first and drop it uncounted.
+    /// unsupported: on the recovery ingest path, where the checkpoint lanes
+    /// do not take it first and drop it uncounted, and by a worker's own
+    /// index. Every indexer of the process counts into one total, so the two
+    /// cases run here one after the other: neither can pass on the other's
+    /// count.
     #[tokio::test]
-    async fn try_apply_event_counts_a_tagged_event_with_an_unresolved_domain() {
+    async fn a_tagged_event_with_an_unresolved_domain_is_counted() {
         use crate::prelude::{
             KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData, WireResidencyDomain,
         };
@@ -1240,14 +1244,26 @@ mod tests {
         tagged.residency_domain =
             WireResidencyDomain::Unknown("future_domain+kv_cache_group".into());
 
-        // Other tests count into the same total, so only its rise is checked.
+        // Other tests may count into the same total, so only its rise is
+        // checked, once per case.
         let before = crate::metrics::ignored_residency_events();
-        indexer.try_apply_event(tagged).await.unwrap();
-        assert!(crate::metrics::ignored_residency_events() > before);
+        indexer.try_apply_event(tagged.clone()).await.unwrap();
+        let after_router = crate::metrics::ignored_residency_events();
+        assert!(after_router > before);
         flush(&indexer).await;
         if let Indexer::Single { lower_tier, .. } = &indexer {
             assert!(!lower_tier.group_residency().is_active());
         }
+
+        let local = crate::LocalKvIndexer::new(
+            CancellationToken::new(),
+            4,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            16,
+        );
+        local.apply_event_with_buffer(tagged).await.unwrap();
+        assert!(crate::metrics::ignored_residency_events() > after_router);
+        assert!(local.dump_events().await.unwrap().is_empty());
     }
 
     /// Tagged events on the recovery ingest path go to recurrent presence,
@@ -1283,15 +1299,11 @@ mod tests {
         });
         indexer.try_apply_event(tagged).await.unwrap();
         flush(&indexer).await;
+        let owner = crate::prelude::ResidencyOwner::worker(worker);
         if let Indexer::Single { lower_tier, .. } = &indexer {
-            assert!(lower_tier.group_residency().is_active());
-            let mut view = lower_tier.group_residency().read_view();
-            let owner = crate::prelude::ResidencyOwner::worker(worker);
-            view.track_owner(owner);
-            assert!(
-                view.owners_at(ExternalSequenceBlockHash(77), StorageTier::Device)
-                    .any(|known| known == owner)
-            );
+            let table = lower_tier.group_residency();
+            assert!(table.is_active());
+            assert!(table.holds(owner, ExternalSequenceBlockHash(77), StorageTier::Device));
         }
         // The attention tree never saw the hash.
         let scores = indexer
@@ -1305,14 +1317,9 @@ mod tests {
             .await
             .unwrap();
         if let Indexer::Single { lower_tier, .. } = &indexer {
-            assert!(lower_tier.group_residency().is_active());
-            let mut view = lower_tier.group_residency().read_view();
-            let owner = crate::prelude::ResidencyOwner::worker(worker);
-            view.track_owner(owner);
-            assert!(
-                view.owners_at(ExternalSequenceBlockHash(77), StorageTier::Device)
-                    .all(|known| known != owner)
-            );
+            let table = lower_tier.group_residency();
+            assert!(table.is_active());
+            assert!(!table.holds(owner, ExternalSequenceBlockHash(77), StorageTier::Device));
         }
     }
 
