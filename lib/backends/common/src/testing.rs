@@ -24,6 +24,10 @@
 //!
 //! Gated behind the `testing` cargo feature; intended for `[dev-dependencies]`.
 
+pub mod fake_engine;
+
+pub use fake_engine::{FakeEngine, FakeEngineState};
+
 use std::sync::Arc;
 use std::time::Duration;
 

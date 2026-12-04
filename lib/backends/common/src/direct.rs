@@ -748,139 +748,16 @@ mod tests {
     use dynamo_runtime::Runtime;
     use dynamo_runtime::discovery::DiscoveryQuery;
     use dynamo_runtime::distributed::DistributedConfig;
-    use futures::stream::BoxStream;
     use futures::{FutureExt, StreamExt};
-    use tokio::sync::Notify;
 
     use super::*;
-    use crate::engine::{GenerateContext, LlmRegistration, chunk};
+    use crate::testing::{FakeEngine, FakeEngineState as EngineState};
 
     const MODEL: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
     );
     const A: &str = "http://127.0.0.1:30001";
-    /// Tokens per KV block, as the engines report it.
-    const BLOCK_SIZE: usize = 16;
-
-    /// What the test controls about one listed engine, across incarnations.
-    #[derive(Default)]
-    struct EngineState {
-        up: AtomicBool,
-        lost: Notify,
-        cleanups: AtomicUsize,
-        starts: AtomicUsize,
-        /// Advertise an in-process KV-event source, which a frontend rejects.
-        kv_push: AtomicBool,
-        /// The ZMQ KV-event publisher to advertise, if any.
-        kv_events: Option<String>,
-        /// When each `start` was called.
-        started_at: parking_lot::Mutex<Vec<tokio::time::Instant>>,
-        /// Report the engine lost as soon as it registers.
-        flaps: AtomicBool,
-        /// Fail every request before its response stream, as an engine that
-        /// cannot be reached does.
-        refuses: AtomicBool,
-        /// Never open a response stream.
-        stalls: AtomicBool,
-    }
-
-    /// One incarnation of a listed engine: answers every request with one token.
-    struct FakeEngine {
-        state: Arc<EngineState>,
-    }
-
-    fn fake_factory(state: &Arc<EngineState>, config: WorkerConfig) -> DirectEngineFactory {
-        let state = state.clone();
-        Arc::new(move |_: &DirectEngineSpec| {
-            let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine {
-                state: state.clone(),
-            });
-            futures::future::ready(Ok((engine, config.clone()))).boxed()
-        })
-    }
-
-    #[async_trait]
-    impl LLMEngine for FakeEngine {
-        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            self.state.starts.fetch_add(1, Ordering::SeqCst);
-            self.state
-                .started_at
-                .lock()
-                .push(tokio::time::Instant::now());
-            if !self.state.up.load(Ordering::SeqCst) {
-                return Err(error(
-                    ErrorType::Backend(BackendError::CannotConnect),
-                    "engine is down",
-                ));
-            }
-            Ok(EngineConfig {
-                model: MODEL.to_string(),
-                served_model_name: Some("direct-test-model".to_string()),
-                llm: Some(LlmRegistration {
-                    kv_cache_block_size: Some(BLOCK_SIZE as u32),
-                    context_length: Some(4096),
-                    ..LlmRegistration::default()
-                }),
-                ..EngineConfig::default()
-            })
-        }
-
-        async fn generate(
-            &self,
-            _request: PreprocessedRequest,
-            _ctx: GenerateContext,
-        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
-            if self.state.refuses.load(Ordering::SeqCst) {
-                return Err(error(
-                    ErrorType::Backend(BackendError::CannotConnect),
-                    "engine is unreachable",
-                ));
-            }
-            if self.state.stalls.load(Ordering::SeqCst) {
-                std::future::pending::<()>().await;
-            }
-            Ok(futures::stream::iter([Ok(chunk::token(1)), Ok(LLMEngineOutput::stop())]).boxed())
-        }
-
-        async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
-            if self.state.kv_push.load(Ordering::SeqCst) {
-                return Ok(vec![KvEventSource::Push {
-                    on_ready: Box::new(|_| Ok(())),
-                    dp_rank: 0,
-                }]);
-            }
-            Ok(self
-                .state
-                .kv_events
-                .iter()
-                .map(|endpoint| KvEventSource::Zmq {
-                    endpoint: endpoint.clone(),
-                    topic: String::new(),
-                    dp_rank: 0,
-                    image_token_id: None,
-                    heartbeat_timeout: None,
-                    idempotent_stores: false,
-                })
-                .collect())
-        }
-
-        async fn engine_lost(&self) -> DynamoError {
-            if !self.state.flaps.load(Ordering::SeqCst) {
-                self.state.lost.notified().await;
-            }
-            error(
-                ErrorType::Backend(BackendError::EngineShutdown),
-                "engine stopped",
-            )
-        }
-
-        async fn cleanup(&self) -> Result<(), DynamoError> {
-            self.state.cleanups.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn an_engine_lost_soon_after_it_registers_keeps_backing_off() {
         let drt = DistributedRuntime::new(
@@ -891,6 +768,7 @@ mod tests {
         .unwrap();
         // `A` starts and registers, then reports itself lost straight away.
         let state = Arc::new(EngineState {
+            model: MODEL.to_string(),
             up: AtomicBool::new(true),
             flaps: AtomicBool::new(true),
             ..EngineState::default()
@@ -951,6 +829,7 @@ mod tests {
         .unwrap();
         // `A` starts, but advertises KV events a frontend cannot subscribe to.
         let state = Arc::new(EngineState {
+            model: MODEL.to_string(),
             up: AtomicBool::new(true),
             kv_push: AtomicBool::new(true),
             ..EngineState::default()
@@ -982,6 +861,7 @@ mod tests {
         // `A` advertises KV events a frontend cannot subscribe to, which a
         // frontend that routes by KV events rejects.
         let state = Arc::new(EngineState {
+            model: MODEL.to_string(),
             up: AtomicBool::new(true),
             kv_push: AtomicBool::new(true),
             ..EngineState::default()
@@ -1070,11 +950,17 @@ mod tests {
         drt.shutdown();
     }
 
+    fn fake_factory(state: &Arc<EngineState>, config: WorkerConfig) -> DirectEngineFactory {
+        let state = state.clone();
+        Arc::new(move |_: &DirectEngineSpec| {
+            let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine::new(state.clone()));
+            futures::future::ready(Ok((engine, config.clone()))).boxed()
+        })
+    }
+
     /// A dispatch that hosts one engine, and a request routed to that engine.
     fn dispatch_to(state: EngineState) -> (DirectDispatch, AddressedRequest<PreprocessedRequest>) {
-        let engine = Arc::new(FakeEngine {
-            state: Arc::new(state),
-        });
+        let engine = Arc::new(FakeEngine::new(Arc::new(state)));
         let dispatch = DirectDispatch::default();
         dispatch.adapters.write().insert(
             instance_id_for_url(A),
@@ -1103,6 +989,7 @@ mod tests {
     #[tokio::test]
     async fn a_failure_before_the_response_stream_reports_the_engine_down() {
         let (dispatch, request) = dispatch_to(EngineState {
+            model: MODEL.to_string(),
             refuses: AtomicBool::new(true),
             ..EngineState::default()
         });
@@ -1131,6 +1018,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_request_that_fails_before_its_stream_ends_without_an_error() {
         let (dispatch, request) = dispatch_to(EngineState {
+            model: MODEL.to_string(),
             refuses: AtomicBool::new(true),
             ..EngineState::default()
         });
@@ -1147,6 +1035,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_engine_that_does_not_open_its_stream_times_out() {
         let (dispatch, request) = dispatch_to(EngineState {
+            model: MODEL.to_string(),
             stalls: AtomicBool::new(true),
             ..EngineState::default()
         });
@@ -1304,6 +1193,7 @@ mod tests {
         .await
         .unwrap();
         let state = Arc::new(EngineState {
+            model: MODEL.to_string(),
             up: AtomicBool::new(true),
             kv_events: Some("tcp://127.0.0.1:5557".to_string()),
             ..EngineState::default()

@@ -6,18 +6,15 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineSpec, instance_id_for_url,
     serve_direct_engines_with_shutdown_drain,
 };
-use dynamo_backend_common::{
-    BackendError, DynamoError, EngineConfig, ErrorType, GenerateContext, KvEventSource, LLMEngine,
-    LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig, chunk,
-};
+use dynamo_backend_common::testing::{FakeEngine, FakeEngineState as EngineState};
+use dynamo_backend_common::{LLMEngine, LLMEngineOutput, PreprocessedRequest, WorkerConfig};
 use dynamo_discovery::{ModelManager, ModelWatcher};
 use dynamo_frontend_protocols::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
@@ -31,9 +28,7 @@ use dynamo_runtime::pipeline::Context;
 use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::protocols::maybe_error::MaybeError;
 use dynamo_runtime::{DistributedRuntime, Runtime};
-use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
-use tokio::sync::Notify;
 
 const MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -48,129 +43,6 @@ const B: &str = "http://127.0.0.1:30002";
 const SHUTDOWN_DRAIN: Duration = Duration::from_millis(200);
 /// Tokens per KV block, as the engines report it.
 const BLOCK_SIZE: usize = 16;
-
-fn error(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
-    DynamoError::builder()
-        .error_type(error_type)
-        .message(message)
-        .build()
-}
-
-/// What the test controls about one listed engine, across incarnations.
-#[derive(Default)]
-struct EngineState {
-    up: AtomicBool,
-    served: AtomicUsize,
-    lost: Notify,
-    /// Signalled by `cleanup`, which ends a held request as cancelled.
-    cleaned: Notify,
-    /// Signalled by the test to complete a held request.
-    released: Notify,
-    /// The ZMQ KV-event publisher the engine advertises, if any.
-    kv_events: Option<String>,
-    cleanups: AtomicUsize,
-    /// Calls to `start`. While `start_hangs` is set, a start returns only
-    /// once `start_released` is notified.
-    starts: AtomicUsize,
-    start_hangs: AtomicBool,
-    start_released: Notify,
-    /// The prompt tokens of the last request served.
-    prompt: parking_lot::Mutex<Vec<u32>>,
-    /// The most prompt tokens the router took as cached here for a request.
-    cached_tokens: AtomicUsize,
-}
-
-/// One incarnation of a listed engine: answers every request with one token.
-/// `hold_next`, shared by every engine, makes the next request wait until its
-/// engine is cleaned up, which ends it as cancelled, or until the test releases
-/// it, which completes it; the engine that holds it is posted to `held`.
-struct FakeEngine {
-    state: Arc<EngineState>,
-    hold_next: Arc<AtomicBool>,
-    held: Arc<parking_lot::Mutex<Option<Arc<EngineState>>>>,
-}
-
-#[async_trait]
-impl LLMEngine for FakeEngine {
-    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-        self.state.starts.fetch_add(1, Ordering::SeqCst);
-        if self.state.start_hangs.load(Ordering::SeqCst) {
-            self.state.start_released.notified().await;
-        }
-        if !self.state.up.load(Ordering::SeqCst) {
-            return Err(error(
-                ErrorType::Backend(BackendError::CannotConnect),
-                "engine is down",
-            ));
-        }
-        Ok(EngineConfig {
-            model: MODEL.to_string(),
-            served_model_name: Some("direct-test-model".to_string()),
-            llm: Some(LlmRegistration {
-                kv_cache_block_size: Some(BLOCK_SIZE as u32),
-                context_length: Some(4096),
-                ..LlmRegistration::default()
-            }),
-            ..EngineConfig::default()
-        })
-    }
-
-    async fn generate(
-        &self,
-        request: PreprocessedRequest,
-        _ctx: GenerateContext,
-    ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
-        if self.hold_next.swap(false, Ordering::SeqCst) {
-            *self.held.lock() = Some(self.state.clone());
-            let state = self.state.clone();
-            return Ok(futures::stream::once(async move {
-                tokio::select! {
-                    _ = state.cleaned.notified() => Ok(LLMEngineOutput::cancelled()),
-                    _ = state.released.notified() => {
-                        Ok(LLMEngineOutput::stop().with_tokens(vec![1]))
-                    }
-                }
-            })
-            .boxed());
-        }
-        self.state.served.fetch_add(1, Ordering::SeqCst);
-        if let Some(cached) = request.tracker.as_ref().and_then(|t| t.cached_tokens()) {
-            self.state.cached_tokens.fetch_max(cached, Ordering::SeqCst);
-        }
-        *self.state.prompt.lock() = request.token_ids.to_vec();
-        Ok(futures::stream::iter([Ok(chunk::token(1)), Ok(LLMEngineOutput::stop())]).boxed())
-    }
-
-    async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
-        Ok(self
-            .state
-            .kv_events
-            .iter()
-            .map(|endpoint| KvEventSource::Zmq {
-                endpoint: endpoint.clone(),
-                topic: String::new(),
-                dp_rank: 0,
-                image_token_id: None,
-                heartbeat_timeout: None,
-                idempotent_stores: false,
-            })
-            .collect())
-    }
-
-    async fn engine_lost(&self) -> DynamoError {
-        self.state.lost.notified().await;
-        error(
-            ErrorType::Backend(BackendError::EngineShutdown),
-            "engine stopped",
-        )
-    }
-
-    async fn cleanup(&self) -> Result<(), DynamoError> {
-        self.state.cleanups.fetch_add(1, Ordering::SeqCst);
-        self.state.cleaned.notify_one();
-        Ok(())
-    }
-}
 
 /// A frontend serving engines `A` and `B` directly, built the way the HTTP
 /// frontend builds a dynamic one.
@@ -217,6 +89,7 @@ impl Frontend {
             .into_iter()
             .map(|url| {
                 let state = Arc::new(EngineState {
+                    model: MODEL.to_string(),
                     kv_events: (url == A).then(|| a_kv_events.clone()).flatten(),
                     ..EngineState::default()
                 });
