@@ -31,8 +31,9 @@ selectors, configures profiling with Nsight's Dynamo helper or its own profile c
 CLI, and checks completeness. It does not wrap or replace `nsight_operator_dynamo.py` or `nsight_operator.py`.
 
 Read `docs/fern/pages/kubernetes/operations/nsight-operator-profiling.mdx` when available for the full label table,
-settings, and pitfalls. For an offline plan, use the supplied DGD and pod-label evidence, write the commands for
-later execution, and mark live readiness, capture, and reports as unverified.
+settings, and pitfalls. For catalog installs outside the repository, use
+https://docs.nvidia.com/dynamo/latest/observability/nsight-profiling. For an offline plan, use the supplied DGD and
+pod-label evidence, write the commands for later execution, and mark live readiness, capture, and reports as unverified.
 
 ## Prerequisites
 
@@ -165,7 +166,8 @@ Only pods created after the config exists are profiled.
 - Derive the expected pods from the DGD and the selectors
   (`kubectl --context <context> -n <namespace> get pods -l ...`), never from the agents that happened to register.
 - If auto-provisioning is bringing up the namespace's first gateway, poll `get nsightgateways` as in step 1 within
-  the readiness timeout. Once the gateway appears, configure the CLI as in step 1. Then
+  the same bounded wait as pod readiness; if no gateway appears, stop and report. Once the gateway appears, configure
+  the CLI as in step 1. Then
   `python3 nsight_operator.py --tag <tag> status` must list one collection agent per expected pod. Ignore
   `otlp-converter-*` entries; they are Nsight's OpenTelemetry converter.
 - If a pod is missing, follow Nsight's sidecar injection checks, check the pod's init containers and its
@@ -210,10 +212,10 @@ heavy analysis where the reports are, not on shared login hosts.
 ## Examples
 
 One complete run with Nsight's Dynamo helper, for the frontend and aggregated workers of a test DGD on a namespace with
-auto-provisioning and in-cluster storage. Set `CONTEXT` and `NAMESPACE` to the test context and namespace, and replace
+auto-provisioning and in-cluster storage. Set `CONTEXT` to `<context>` and `NAMESPACE` to `<namespace>`, and replace
 `<dgd>` with the DGD name. Ask the user before step 3 recreates pods.
 
-```bash
+```text
 # Inputs: the test context and namespace, the DGD name, and a 30-second warm-up before a 60-second window.
 CONTEXT="${CONTEXT:?set the test kube context}"
 NAMESPACE="${NAMESPACE:?set the test namespace}"
@@ -309,6 +311,7 @@ python3 nsight_operator_dynamo.py -n "${NAMESPACE}" unconfigure
 ## References
 
 - `docs/fern/pages/kubernetes/operations/nsight-operator-profiling.mdx`: the helper, template, labels, settings, and
-  pitfalls.
+  pitfalls. For catalog installs outside the repository, use
+  https://docs.nvidia.com/dynamo/latest/observability/nsight-profiling.
 - [Nsight Operator documentation](https://docs.nvidia.com/nsight-operator/), including the multitenant quickstart and
   the CLI reference.
