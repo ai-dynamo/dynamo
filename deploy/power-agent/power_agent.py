@@ -14,14 +14,12 @@ Runs as a privileged DaemonSet (hostPID: true) on each GPU node. Every 15s:
      (nvmlDeviceSetPowerManagementLimit) or DCGM (dcgmConfigSet).
 
 Scope is opt-in: the agent only ever caps a GPU whose pod carries the
-dynamo.nvidia.com/gpu-power-limit annotation. For a runtime-managed DGD cap,
-the power controller copies the desired value from the worker configuration
-to the live Pod after creation. The agent reads the live annotation regardless
-of how it arrived. A GPU running
-only unannotated pods — a non-Dynamo workload, or a Dynamo worker not yet
-annotated — that the agent never capped is left at its hardware default and
-untouched. If the agent had previously capped that GPU and the opted-in pod is
-now gone (a non-managed workload reuses it, or the pod was deleted), the cap is
+dynamo.nvidia.com/gpu-power-limit annotation. The annotation can come from a
+pod template or the DGD power controller, which reads experimental.power and
+patches live workers. The agent reads it directly from the pod. If a GPU runs
+only unannotated pods and the agent has never capped it, the agent leaves the
+current cap unchanged. If the agent had previously capped that GPU and the
+opted-in pod is now gone (a non-managed workload reuses it, or the pod was deleted), the cap is
 released back to default so it does not strand on the new tenant. See
 ``_build_uid_to_annotation`` and ``_release_managed_gpu``.
 

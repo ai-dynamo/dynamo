@@ -341,9 +341,7 @@ type ServiceReplicaStatus struct {
 	// +optional
 	RuntimeComponentName string `json:"runtimeComponentName,omitempty"`
 
-	// GPUPowerLimitWatts is the configured per-GPU power limit in watts. For
-	// live-managed DGD caps it reports the desired value, independently of
-	// annotation propagation and hardware enforcement.
+	// GPUPowerLimitWatts is the per-GPU power limit from workload template annotations, when present.
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	GPUPowerLimitWatts *int64 `json:"gpuPowerLimitWatts,omitempty"`

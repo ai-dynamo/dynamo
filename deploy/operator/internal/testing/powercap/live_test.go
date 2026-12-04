@@ -64,7 +64,7 @@ func testLivePowerCaps(t *testing.T, provider string) {
 		enableGrove = consts.KubeLabelValueTrue
 	}
 	probe := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"/bin/true"}}}, PeriodSeconds: 1}
-	dgd := &v1beta1.DynamoGraphDeployment{ObjectMeta: metav1.ObjectMeta{GenerateName: "live-power-" + provider + "-", Namespace: namespace, Annotations: map[string]string{consts.KubeAnnotationEnableGrove: enableGrove}}, Spec: v1beta1.DynamoGraphDeploymentSpec{BackendFramework: "vllm", Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{ComponentName: "worker", ComponentType: "worker", RuntimeVersionOverride: "1.6.0", Replicas: new(int32(2)), PodTemplate: &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{consts.KubeAnnotationGPUPowerLimit: "300"}}, Spec: corev1.PodSpec{TerminationGracePeriodSeconds: new(int64(1)), Containers: []corev1.Container{{Name: "main", Image: "busybox:1.37", Command: []string{"/bin/sh", "-c"}, Args: []string{"sleep 3600"}, StartupProbe: probe.DeepCopy(), LivenessProbe: probe.DeepCopy(), ReadinessProbe: probe.DeepCopy()}}}}}}}}
+	dgd := &v1beta1.DynamoGraphDeployment{ObjectMeta: metav1.ObjectMeta{GenerateName: "live-power-" + provider + "-", Namespace: namespace, Annotations: map[string]string{consts.KubeAnnotationEnableGrove: enableGrove}}, Spec: v1beta1.DynamoGraphDeploymentSpec{BackendFramework: "vllm", Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{ComponentName: "worker", ComponentType: "worker", RuntimeVersionOverride: "1.6.0", Replicas: new(int32(2)), Experimental: &v1beta1.ExperimentalSpec{Power: &v1beta1.PowerSpec{LimitWattsPerGPU: 300}}, PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{TerminationGracePeriodSeconds: new(int64(1)), Containers: []corev1.Container{{Name: "main", Image: "busybox:1.37", Command: []string{"/bin/sh", "-c"}, Args: []string{"sleep 3600"}, StartupProbe: probe.DeepCopy(), LivenessProbe: probe.DeepCopy(), ReadinessProbe: probe.DeepCopy()}}}}}}}}
 	require.NoError(t, c.Create(ctx, dgd))
 	t.Cleanup(func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
@@ -121,7 +121,9 @@ func testLivePowerCaps(t *testing.T, provider string) {
 	const finalCap = "340"
 	for _, cap := range []string{"350", "325", finalCap} {
 		previous := dgd.DeepCopy()
-		dgd.Spec.Components[0].PodTemplate.Annotations[capKey] = cap
+		watts, err := strconv.ParseInt(cap, 10, 32)
+		require.NoError(t, err)
+		dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = int32(watts)
 		require.NoError(t, c.Patch(ctx, dgd, client.MergeFrom(previous)))
 		pods = waitForPowerCaps(t, ctx, c, dgd, cap)
 		for _, pod := range pods {
@@ -224,7 +226,7 @@ func testLivePowerCaps(t *testing.T, provider string) {
 	before := dgd.DeepCopy()
 	const nextImage = "busybox:1.36"
 	dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Image = nextImage
-	dgd.Spec.Components[0].PodTemplate.Annotations[capKey] = "325"
+	dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 325
 	require.NoError(t, c.Patch(ctx, dgd, client.MergeFrom(before)))
 	require.NoError(t, wait.PollUntilContextTimeout(ctx, 200*time.Millisecond, 60*time.Second, true, func(ctx context.Context) (bool, error) {
 		current := &corev1.PodList{}
@@ -285,8 +287,6 @@ func requireNoWorkerReplacement(t *testing.T, ctx context.Context, c client.Clie
 
 func waitForPowerCaps(t *testing.T, ctx context.Context, c client.Client, dgd *v1beta1.DynamoGraphDeployment, cap string) []corev1.Pod {
 	t.Helper()
-	watts, err := strconv.ParseInt(cap, 10, 64)
-	require.NoError(t, err)
 	var matching []corev1.Pod
 	require.NoError(t, wait.PollUntilContextTimeout(ctx, 200*time.Millisecond, 60*time.Second, true, func(ctx context.Context) (bool, error) {
 		pods := &corev1.PodList{}
@@ -315,10 +315,6 @@ func waitForPowerCaps(t *testing.T, ctx context.Context, c client.Client, dgd *v
 		}
 		condition := meta.FindStatusCondition(current.Status.Conditions, "PowerCapPropagationReady")
 		if condition == nil || condition.Status != metav1.ConditionTrue || condition.ObservedGeneration != current.Generation {
-			return false, nil
-		}
-		reported := current.Status.Components["worker"].GPUPowerLimitWatts
-		if reported == nil || *reported != watts {
 			return false, nil
 		}
 		matching = pods.Items

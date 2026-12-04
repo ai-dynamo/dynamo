@@ -39,27 +39,6 @@ spec:
 
 The DCD spec contains `backendFramework`, general environment defaults in `env`, and the [shared component spec](#shared-component-spec) inlined at the same level.
 
-For DGD-managed workers, set `dynamo.nvidia.com/gpu-power-limit` in the worker's
-`podTemplate.metadata.annotations` to a positive integer in watts per GPU.
-On Grove and the single-node component pathway, you can edit an existing
-value at runtime. Live edits require a graph without Planner, LPX, or a cap
-in `spec.annotations` or in a v1alpha1 service's `annotations`. Admission
-rejects adding or removing the component annotation. GPU allocation remains
-immutable.
-
-The power controller reads the desired cap from the DGD and applies it to
-live worker Pod annotations, including eligible Pods from both generations
-during a rollout. Generated worker templates omit the managed cap. A cap
-edit alone preserves the worker identity and Pod template. An image edit
-still rolls workers normally, including when you edit the cap at the same
-time. Standalone DCDs continue to use their own configuration.
-
-New and replacement Pods start without the managed annotation. They can
-begin using the GPU or serving before Power Agent applies the cap. The DGD's
-`gpuPowerLimitWatts` reports the requested cap and `PowerCapPropagationReady`
-reports annotation convergence. Use a separate mechanism when a power budget
-must hold before startup.
-
 <ParamField path="backendFramework" type="string">
   Inference backend framework for this component. Drives backend-specific defaults the operator injects into the `spec.podTemplate.spec.containers[name=main]` container.
 
@@ -484,6 +463,14 @@ Nested struct types referenced by the fields above, broken out here to keep the 
 ### ExperimentalSpec
 
 Groups opt-in preview features for a component. Referenced by `experimental`. Nested types (`GMSClientPodSpec`, `ComponentCheckpointJobConfig`, `DynamoCheckpointIdentity`) are expanded inline under the field that references them.
+
+<ParamField path="power" type="PowerSpec">
+  Configures a runtime GPU power limit for a worker embedded in a DGD. Standalone DCDs reject this field. See [Runtime GPU power limits](dynamo-graph-deployment.mdx#runtime-gpu-power-limits) for examples, supported deployment paths, and annotation conflicts.
+
+  <ParamField path="limitWattsPerGPU" type="integer">
+    Requested power limit in watts per GPU. Required when `power` is set. Minimum `1`.
+  </ParamField>
+</ParamField>
 
 <Warning>
   These preview features can change or disappear between `v1beta1` releases without a name-preserving graduation path. They are excluded from the `v1beta1` deprecation policy — do not rely on them for production workloads.

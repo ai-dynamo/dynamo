@@ -66,6 +66,7 @@ type dynamoGraphDeploymentValidation struct {
 }
 
 type dynamoGraphDeploymentSpecValidationOptions struct {
+	alphaServices           map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec
 	pcsName                 string
 	generation              int64
 	workloadProvider        string
@@ -103,11 +104,11 @@ func (v *DynamoGraphDeploymentValidator) validate(
 		ratchetRuntimeVersion: ratchetRuntimeVersion,
 	}
 
-	allErrs := validation.validateDynamoGraphDeployment(deployment, oldDeployment)
 	alpha, err := alphaDynamoGraphDeploymentForValidation(deployment)
 	if err != nil {
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
 	}
+	allErrs := validation.validateDynamoGraphDeployment(deployment, oldDeployment, alpha.Spec.Services)
 
 	// Alpha source lists retain their complete ordered old values for ratcheting.
 	var oldAlpha *nvidiacomv1alpha1.DynamoGraphDeployment
@@ -204,6 +205,7 @@ func (v *DynamoGraphDeploymentValidator) ValidateTerminatingUpdate(
 func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	oldDGD *nvidiacomv1beta1.DynamoGraphDeployment,
+	alphaServices map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 	allErrs = append(allErrs, v.validateObjectMeta(
@@ -256,6 +258,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 		)
 	}
 	specOpts := dynamoGraphDeploymentSpecValidationOptions{
+		alphaServices:           alphaServices,
 		generation:              dgd.Generation,
 		workloadProvider:        workloadProvider,
 		componentFrameworks:     componentFrameworks,
@@ -502,6 +505,35 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 
 		// Phase-1 power accounting reads scalar GPU resources and cannot account for DRA devices.
 		allErrs = append(allErrs, v.validateDGDComponentPowerAnnotation(component, componentPath)...)
+
+		// Runtime power is compatible only with its own annotation writer and serving pathways.
+		if component.Experimental != nil && component.Experimental.Power != nil {
+			powerPath := componentPath.Child("experimental", "power")
+			if !dynamo.IsWorkerComponent(string(component.ComponentType)) {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits require a worker, prefill, or decode component; LPX is outside this scope"))
+			}
+			if plannerCount > 0 {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits are unsupported with Planner, which reads power limits at startup"))
+			}
+			if opts.workloadProvider == consts.WorkloadProviderDisaggregatedSet ||
+				(opts.workloadProvider == consts.WorkloadProviderComponent && component.IsMultinode()) {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits are outside the validated scope for the selected workload provider and component topology"))
+			}
+			if _, exists := dgdPowerLimit(component); exists {
+				source := componentPath.Child("podTemplate", "metadata", "annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+				allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with "+source.String()))
+			}
+			if _, exists := spec.Annotations[consts.KubeAnnotationGPUPowerLimit]; exists {
+				source := fldPath.Child("annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+				allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with "+source.String()))
+			}
+			if service := opts.alphaServices[component.ComponentName]; service != nil {
+				if _, exists := service.Annotations[consts.KubeAnnotationGPUPowerLimit]; exists {
+					source := fldPath.Child("services").Key(component.ComponentName).Child("annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+					allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with preserved v1alpha1 "+source.String()))
+				}
+			}
+		}
 
 		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
@@ -850,7 +882,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentUpdate(
 		&newDGD.Spec,
 		&oldDGD.Spec,
 		field.NewPath("spec"),
-		livePowerCapUpdateDetail(newDGD, oldDGD),
 	)...)
 	if oldDGD.Status.RollingUpdate != nil {
 		phase := oldDGD.Status.RollingUpdate.Phase
@@ -928,7 +959,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 	newSpec *nvidiacomv1beta1.DynamoGraphDeploymentSpec,
 	oldSpec *nvidiacomv1beta1.DynamoGraphDeploymentSpec,
 	fldPath *field.Path,
-	capUpdateDetail string,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 
@@ -998,7 +1028,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpecUpdat
 			newComponent,
 			oldComponent,
 			componentsPath.Index(i),
-			capUpdateDetail,
 		)...)
 	}
 
@@ -1043,31 +1072,27 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSharedSpe
 	newComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
 	oldComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
 	fldPath *field.Path,
-	capUpdateDetail string,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 	newPowerLimit, newHasPowerLimit := dgdPowerLimit(newComponent)
 	oldPowerLimit, oldHasPowerLimit := dgdPowerLimit(oldComponent)
 
-	// Allow only existing worker cap values within the supported graph boundary.
-	annotationPath := fldPath.Child("podTemplate", "metadata", "annotations").Key(consts.KubeAnnotationGPUPowerLimit)
-	if newHasPowerLimit != oldHasPowerLimit {
+	// Reject transitions into, out of, or within the power-annotation contract.
+	if newHasPowerLimit != oldHasPowerLimit ||
+		(newHasPowerLimit && newPowerLimit != oldPowerLimit) {
 		var invalidValue any
 		if newHasPowerLimit {
 			invalidValue = newPowerLimit
 		}
-		allErrs = append(allErrs, field.Invalid(annotationPath, invalidValue, apivalidation.FieldImmutableErrorMsg))
-	} else if newHasPowerLimit && newPowerLimit != oldPowerLimit {
-		switch {
-		case !dynamo.IsWorkerComponent(string(oldComponent.ComponentType)) || !dynamo.IsWorkerComponent(string(newComponent.ComponentType)):
-			allErrs = append(allErrs, field.Invalid(annotationPath, newPowerLimit, apivalidation.FieldImmutableErrorMsg))
-		case capUpdateDetail != "":
-			allErrs = append(allErrs, field.Invalid(annotationPath, newPowerLimit, capUpdateDetail))
-		}
+		allErrs = append(allErrs, field.Invalid(
+			fldPath.Child("podTemplate", "metadata", "annotations").Key(consts.KubeAnnotationGPUPowerLimit),
+			invalidValue,
+			apivalidation.FieldImmutableErrorMsg,
+		))
 	}
 
 	if oldHasPowerLimit {
-		// GPU allocation changes require worker replacement, independently of live cap propagation.
+		// Keep the Planner's cached main-container GPU input stable.
 		newNumberOfGPUs := effectiveNumberOfGPUsV1Beta1(newComponent, fldPath)
 		oldNumberOfGPUs := effectiveNumberOfGPUsV1Beta1(oldComponent, fldPath)
 		if !newNumberOfGPUs.equal(oldNumberOfGPUs) {
@@ -1079,7 +1104,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSharedSpe
 			return allErrs
 		}
 
-		// Auxiliary GPU allocation changes also require worker replacement.
+		// Keep auxiliary-container GPU allocations used by the cached per-replica cost stable.
 		newPodGPUs, newErr := effectivePodGPUCountV1Beta1(v.ctx, newComponent, fldPath)
 		oldPodGPUs, oldErr := effectivePodGPUCountV1Beta1(v.ctx, oldComponent, fldPath)
 		if newErr == nil && oldErr == nil && !newPodGPUs.equal(oldPodGPUs) {

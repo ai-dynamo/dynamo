@@ -180,10 +180,7 @@ spec:
                           - type
                         x-kubernetes-list-type: map
                       gpuPowerLimitWatts:
-                        description: |-
-                          gpuPowerLimitWatts is the configured per-GPU power limit in watts. For
-                          live-managed DGD caps it reports the desired value, independently of
-                          annotation propagation and hardware enforcement.
+                        description: gpuPowerLimitWatts is the per-GPU power limit from workload template annotations, when present.
                         format: int64
                         minimum: 1
                         type: integer

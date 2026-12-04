@@ -36,9 +36,9 @@ func testDGD(namespace, provider string) *v1beta1.DynamoGraphDeployment {
 			BackendFramework: "vllm",
 			Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
 				ComponentName: "worker", ComponentType: consts.ComponentTypeWorker, Replicas: new(int32(1)),
+				Experimental: &v1beta1.ExperimentalSpec{Power: &v1beta1.PowerSpec{LimitWattsPerGPU: 300}},
 				PodTemplate: &corev1.PodTemplateSpec{
-					Annotations: map[string]string{consts.KubeAnnotationGPUPowerLimit: "300"},
-					Spec:        corev1.PodSpec{Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "example/engine:1.6.0"}}},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "example/engine:1.6.0"}}},
 				},
 			}},
 		},
@@ -79,7 +79,7 @@ func TestPropagate(t *testing.T) {
 			t.Run(provider+"/"+scenario, func(t *testing.T) {
 				t.Log("Observe labeled workers after a cap edit to 350 W")
 				dgd := testDGD("default", provider)
-				dgd.Spec.Components[0].PodTemplate.Annotations[consts.KubeAnnotationGPUPowerLimit] = "350"
+				dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 350
 				pod := testWorkerPod(dgd, provider)
 				switch scenario {
 				case "matching":
@@ -202,7 +202,7 @@ func TestPropagateOverlappingWorkerGenerations(t *testing.T) {
 	newPod.Status.Phase = corev1.PodPending
 	const capKey = consts.KubeAnnotationGPUPowerLimit
 	delete(newPod.Annotations, capKey)
-	dgd.Spec.Components[0].PodTemplate.Annotations[capKey] = "350"
+	dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 350
 	c := testClient(t).WithObjects(dgd, oldPod, newPod).Build()
 	r := &reconciler{client: c}
 
@@ -225,7 +225,7 @@ func TestPropagateMixedPodOutcomes(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			t.Log("Observe several labeled workers whose repairs end differently in one pass")
 			dgd := testDGD("default", "component")
-			dgd.Spec.Components[0].PodTemplate.Annotations[consts.KubeAnnotationGPUPowerLimit] = "350"
+			dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 350
 			conflicting := testWorkerPod(dgd, "component")
 			denied := conflicting.DeepCopy()
 			denied.Name, denied.UID = "denied-pod", "denied-uid"
@@ -263,7 +263,7 @@ func TestPropagateFailureMessageIgnoresListOrder(t *testing.T) {
 		t.Run(fmt.Sprintf("reversed=%t", reversed), func(t *testing.T) {
 			t.Log("Two labeled workers are both denied with errors that name the Pod")
 			dgd := testDGD("default", "component")
-			dgd.Spec.Components[0].PodTemplate.Annotations[consts.KubeAnnotationGPUPowerLimit] = "350"
+			dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 350
 			first := testWorkerPod(dgd, "component")
 			first.Name, first.UID = "a-pod", "a-uid"
 			second := first.DeepCopy()
@@ -298,8 +298,8 @@ func TestPropagateMultipleCaps(t *testing.T) {
 	dgd := testDGD("default", "component")
 	other := *dgd.Spec.Components[0].DeepCopy()
 	other.ComponentName = "second"
-	other.PodTemplate.Annotations[consts.KubeAnnotationGPUPowerLimit] = "325"
-	dgd.Spec.Components[0].PodTemplate.Annotations[consts.KubeAnnotationGPUPowerLimit] = "350"
+	other.Experimental.Power.LimitWattsPerGPU = 325
+	dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 350
 	dgd.Spec.Components = append(dgd.Spec.Components, other)
 	pod := testWorkerPod(dgd, "component")
 	second := pod.DeepCopy()

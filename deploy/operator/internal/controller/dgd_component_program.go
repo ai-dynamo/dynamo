@@ -157,7 +157,6 @@ func (p *componentProgram) Reconcile(
 			return programResult, fmt.Errorf("failed to reconcile scaling adapters: %w", err)
 		}
 	}
-	applyDesiredPowerCaps(result.ComponentStatus, req.DGD)
 	programResult.applyReconcileResult(req.DGD.Generation, result)
 	programResult.applyRetuneStatus(req.DGD, result.RetuneTargetsAcknowledged)
 	return programResult, nil

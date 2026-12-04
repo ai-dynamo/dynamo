@@ -83,11 +83,12 @@ func TestControllerRepairsLabeledWorkerPods(t *testing.T) {
 	startPowerController(t, env, env.Namespace())
 	dgd := testDGD(env.Namespace(), "component")
 	dgd.UID, dgd.Generation = "", 0
-	dgd.Spec.Components[0].PodTemplate.Annotations[consts.KubeAnnotationGPUPowerLimit] = "350"
+	dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 350
 	require.NoError(t, c.Create(t.Context(), dgd))
 
-	t.Log("A labeled worker Pod created from the retained 300 W template is repaired by its create event")
+	t.Log("A newly created worker Pod receives a cap even when its template has none")
 	retained := testPod(dgd, "retained")
+	delete(retained.Annotations, consts.KubeAnnotationGPUPowerLimit)
 	require.NoError(t, c.Create(t.Context(), retained))
 	require.Eventually(t, func() bool { return podCapIs(c, retained, "350") }, waitTimeout, waitInterval)
 	require.Eventually(t, func() bool {
@@ -110,6 +111,20 @@ func TestControllerRepairsLabeledWorkerPods(t *testing.T) {
 	moved.Labels[consts.KubeLabelDynamoComponent] = "worker"
 	require.NoError(t, c.Update(t.Context(), moved))
 	require.Eventually(t, func() bool { return podCapIs(c, moved, "350") }, waitTimeout, waitInterval)
+
+	t.Log("Remove the final runtime limit and check that existing pods retain their annotation")
+	key := client.ObjectKeyFromObject(dgd)
+	require.NoError(t, c.Get(t.Context(), key, dgd))
+	before := dgd.DeepCopy()
+	dgd.Spec.Components[0].Experimental = nil
+	require.NoError(t, c.Patch(t.Context(), dgd, client.MergeFrom(before)))
+	require.Eventually(t, func() bool {
+		current := &v1beta1.DynamoGraphDeployment{}
+		return c.Get(t.Context(), key, current) == nil && meta.FindStatusCondition(current.Status.Conditions, ConditionType) == nil
+	}, waitTimeout, waitInterval)
+	require.True(t, podCapIs(c, retained, "350"))
+	require.True(t, podCapIs(c, replacement, "350"))
+	require.True(t, podCapIs(c, moved, "350"))
 }
 
 func TestControllerPropagatesDuringGroveUpdate(t *testing.T) {
@@ -128,7 +143,7 @@ func TestControllerPropagatesDuringGroveUpdate(t *testing.T) {
 	t.Log("Change the desired cap during the update and observe delivery without a PodCliqueSet status event")
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(dgd), dgd))
 	before := dgd.DeepCopy()
-	dgd.Spec.Components[0].PodTemplate.Annotations[consts.KubeAnnotationGPUPowerLimit] = "350"
+	dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 350
 	require.NoError(t, c.Patch(t.Context(), dgd, client.MergeFrom(before)))
 	require.Eventually(t, func() bool {
 		reason, present, err := conditionReason(c, dgd)
@@ -145,7 +160,7 @@ func TestControllerIgnoresFilteredNamespace(t *testing.T) {
 	startPowerController(t, env, "another-operator-namespace")
 	dgd := testDGD(env.Namespace(), "component")
 	dgd.UID, dgd.Generation = "", 0
-	dgd.Spec.Components[0].PodTemplate.Annotations[consts.KubeAnnotationGPUPowerLimit] = "350"
+	dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 350
 	require.NoError(t, c.Create(t.Context(), dgd))
 	pod := testPod(dgd, "worker")
 	require.NoError(t, c.Create(t.Context(), pod))
@@ -192,7 +207,7 @@ func TestReconcileReturnsAPIErrors(t *testing.T) {
 			c := env.Client()
 			dgd := testDGD(env.Namespace(), "component")
 			dgd.UID, dgd.Generation = "", 0
-			dgd.Spec.Components[0].PodTemplate.Annotations[consts.KubeAnnotationGPUPowerLimit] = "350"
+			dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 350
 			require.NoError(t, c.Create(t.Context(), dgd))
 			watchClient, err := client.NewWithWatch(env.RESTConfig(), client.Options{Scheme: c.Scheme()})
 			require.NoError(t, err)
@@ -292,7 +307,7 @@ func TestReconcileRemovesConditionWithStaleCache(t *testing.T) {
 	c := env.Client()
 	dgd := testDGD(env.Namespace(), "component")
 	dgd.UID, dgd.Generation = "", 0
-	delete(dgd.Spec.Components[0].PodTemplate.Annotations, consts.KubeAnnotationGPUPowerLimit)
+	dgd.Spec.Components[0].Experimental = nil
 	require.NoError(t, c.Create(t.Context(), dgd))
 	cached := dgd.DeepCopy()
 	key := client.ObjectKeyFromObject(dgd)

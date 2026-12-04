@@ -200,6 +200,10 @@ func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeploymentS
 
 	// Entering the semantic contract does not grandfather an ineligible legacy list.
 	var allErrs field.ErrorList
+	if spec.Experimental != nil && spec.Experimental.Power != nil {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "power"), "runtime power limits are supported only on DynamoGraphDeployment components"))
+	}
+
 	if orderedEnvironment {
 		var oldEnv []corev1.EnvVar
 		if oldSpec != nil && oldOrderedEnvironment {

@@ -5,11 +5,8 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -84,8 +81,11 @@ func powerCapTestOwners(dgd *v1beta1.DynamoGraphDeployment, provider string) ([]
 func TestPowerCapComponentRolloutSupersedesRestart(t *testing.T) {
 	for _, active := range []bool{false, true} {
 		t.Run(fmt.Sprintf("active=%t", active), func(t *testing.T) {
-			t.Log("An ordinary image change with an unchanged cap starts rollout before committing restart state")
+			t.Log("An image and runtime power edit start one rollout before committing restart state")
 			dgd := powerCapTestDGD(t, "component")
+			worker := &dgd.Spec.Components[0]
+			delete(worker.PodTemplate.Annotations, consts.KubeAnnotationGPUPowerLimit)
+			worker.Experimental = &v1beta1.ExperimentalSpec{Power: &v1beta1.PowerSpec{LimitWattsPerGPU: 300}}
 			hash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
 			require.NoError(t, err)
 			dgd.Annotations[consts.AnnotationCurrentWorkerHashV2] = hash
@@ -97,7 +97,8 @@ func TestPowerCapComponentRolloutSupersedesRestart(t *testing.T) {
 			if active {
 				dgd.Status.Restart = &v1beta1.RestartStatus{ObservedID: "restart-1", Phase: v1beta1.RestartPhaseRestarting, InProgress: []string{"worker"}}
 			}
-			dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Image = "different:v2"
+			worker.PodTemplate.Spec.Containers[0].Image = "different:v2"
+			worker.Experimental.Power.LimitWattsPerGPU = 350
 			scheme := powerCapTestScheme(t)
 			require.NoError(t, rbacv1.AddToScheme(scheme))
 			c := powerCapTestClient(scheme).WithObjects(dgd, dcd).WithStatusSubresource(dgd).Build()
@@ -164,6 +165,9 @@ func TestPowerCapProgramsPassThroughPropagationCondition(t *testing.T) {
 				switch scenario {
 				case "success", "absent":
 					require.NoError(t, err)
+					if provider == "grove" {
+						require.Equal(t, new(int64(350)), result.Status.Components["worker"].GPUPowerLimitWatts)
+					}
 				case "terminal":
 					require.True(t, errors.Is(err, reconcile.TerminalError(nil)))
 				default:
@@ -181,123 +185,6 @@ func TestPowerCapProgramsPassThroughPropagationCondition(t *testing.T) {
 	}
 }
 
-func TestPowerCapUpgradeUsesNormalWorkerRollout(t *testing.T) {
-	for _, provider := range []string{consts.WorkloadProviderComponent, consts.WorkloadProviderGrove} {
-		for _, source := range []string{"beta", "alpha"} {
-			for _, legacy := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%s/legacy=%t", provider, source, legacy), func(t *testing.T) {
-					t.Log("Start from a DGD and worker resources rendered by the pre-change operator")
-					data, err := os.ReadFile(filepath.Join("testdata", "power-cap-upgrade", provider+"-"+source+".json"))
-					require.NoError(t, err)
-					var old struct {
-						DGD *v1beta1.DynamoGraphDeployment
-						DCD *v1beta1.DynamoComponentDeployment
-						PCS *grovev1alpha1.PodCliqueSet
-					}
-					require.NoError(t, json.Unmarshal(data, &old))
-					dgd := old.DGD
-					dgd.UID, dgd.Generation = "upgraded-graph", 1
-					const capKey = consts.KubeAnnotationGPUPowerLimit
-					oldHash := dgd.Annotations[consts.AnnotationCurrentWorkerHashV2]
-					require.NotEmpty(t, oldHash)
-					if legacy {
-						// The same stored generation can have an opaque v1 identity and no v2 record.
-						dgd.Annotations[consts.AnnotationCurrentWorkerHash] = oldHash
-						delete(dgd.Annotations, consts.AnnotationCurrentWorkerHashV2)
-					}
-					newHash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
-					require.NoError(t, err)
-					require.NotEqual(t, oldHash, newHash)
-					scheme := powerCapTestScheme(t)
-					require.NoError(t, rbacv1.AddToScheme(scheme))
-					builder := powerCapTestClient(scheme).WithStatusSubresource(dgd, &v1beta1.DynamoComponentDeployment{}).WithObjects(dgd)
-					owner := *metav1.NewControllerRef(dgd, v1beta1.DynamoGraphDeploymentGVK)
-					if provider == consts.WorkloadProviderComponent {
-						require.Equal(t, "300", old.DCD.Spec.PodTemplate.Annotations[capKey])
-						old.DCD.OwnerReferences = []metav1.OwnerReference{owner}
-						builder.WithObjects(old.DCD)
-					} else {
-						require.Equal(t, "300", old.PCS.Spec.Template.Cliques[0].Annotations[capKey])
-						old.PCS.OwnerReferences = []metav1.OwnerReference{owner}
-						funcs := groveScaleInterceptor(interceptor.Funcs{}, nil)
-						scaleUpdate := funcs.SubResourceUpdate
-						funcs.SubResourceUpdate = func(ctx context.Context, kube client.Client, subresource string, object client.Object, options ...client.SubResourceUpdateOption) error {
-							if subresource == "status" {
-								return kube.Status().Update(ctx, object, options...)
-							}
-							return scaleUpdate(ctx, kube, subresource, object, options...)
-						}
-						builder.WithObjects(old.PCS).WithRESTMapper(groveScaleRESTMapper()).WithInterceptorFuncs(funcs)
-					}
-					c := builder.Build()
-					config := &configv1alpha1.OperatorConfiguration{}
-					config.Namespace.Restricted = dgd.Namespace
-					root := &DynamoGraphDeploymentReconciler{
-						Client: c, Config: config, RuntimeConfig: &commoncontroller.RuntimeConfig{Gate: features.Gates{Grove: true}},
-						DockerSecretRetriever: &mockDockerSecretRetriever{GetSecretsFunc: func(string, string) ([]string, error) { return nil, nil }},
-					}
-					var program workloadProgram = root.newComponentProgram()
-					if provider == consts.WorkloadProviderGrove {
-						program = root.newGroveProgram()
-					}
-
-					t.Log("Reconcile the upgrade and inspect the ordinary provider rollout inputs")
-					result, err := program.Reconcile(t.Context(), workloadProgramRequest{DGD: dgd})
-					require.NoError(t, err)
-					var workloadKey client.ObjectKey
-					var deploymentTemplate *corev1.PodTemplateSpec
-					var groveTemplate *grovev1alpha1.PodCliqueSetTemplateSpec
-					if old.DCD != nil {
-						hash := newHash
-						if legacy {
-							// The existing v1 DCD keeps its name and its changed Deployment template rolls in place.
-							hash = oldHash
-						} else {
-							require.True(t, rollingUpdateInProgress(result.Status.RollingUpdate))
-						}
-						dcd := &v1beta1.DynamoComponentDeployment{}
-						workloadKey = client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.GetDCDResourceName(dgd, "worker", hash)}
-						require.NoError(t, c.Get(t.Context(), workloadKey, dcd))
-						require.NotContains(t, dcd.Spec.PodTemplate.Annotations, capKey)
-						deploymentTemplate = dcd.Spec.PodTemplate.DeepCopy()
-						dcd.Status.Component = &v1beta1.ComponentReplicaStatus{}
-						require.NoError(t, c.Status().Update(t.Context(), dcd))
-					} else {
-						pcs := &grovev1alpha1.PodCliqueSet{}
-						workloadKey = client.ObjectKeyFromObject(old.PCS)
-						require.NoError(t, c.Get(t.Context(), workloadKey, pcs))
-						require.NotContains(t, pcs.Spec.Template.Cliques[0].Annotations, capKey)
-						require.Equal(t, newHash, pcs.Spec.Template.Cliques[0].Labels[consts.KubeLabelDynamoWorkerHash])
-						groveTemplate = pcs.Spec.Template.DeepCopy()
-					}
-
-					t.Log("After upgrade lowering, a cap-only edit keeps the same worker identity")
-					require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(dgd), dgd))
-					dgd.Status = result.Status
-					require.NoError(t, c.Status().Update(t.Context(), dgd))
-					dgd.Spec.Components[0].PodTemplate.Annotations[capKey] = "350"
-					require.NoError(t, c.Update(t.Context(), dgd))
-					result, err = program.Reconcile(t.Context(), workloadProgramRequest{DGD: dgd})
-					require.NoError(t, err)
-					desiredWatts := result.Status.Components["worker"].GPUPowerLimitWatts
-					require.NotNil(t, desiredWatts)
-					require.Equal(t, int64(350), *desiredWatts)
-					require.Equal(t, newHash, betaDGDWorkersSpecHash(t, dgd))
-					if old.DCD != nil {
-						dcd := &v1beta1.DynamoComponentDeployment{}
-						require.NoError(t, c.Get(t.Context(), workloadKey, dcd))
-						require.Equal(t, deploymentTemplate, dcd.Spec.PodTemplate)
-					} else {
-						pcs := &grovev1alpha1.PodCliqueSet{}
-						require.NoError(t, c.Get(t.Context(), workloadKey, pcs))
-						require.Equal(t, groveTemplate, &pcs.Spec.Template)
-					}
-				})
-			}
-		}
-	}
-}
-
 func TestPowerCapEditDoesNotRecaptureCheckpoint(t *testing.T) {
 	t.Log("Capture an automatic checkpoint for a capped worker")
 	ctx := context.Background()
@@ -306,7 +193,6 @@ func TestPowerCapEditDoesNotRecaptureCheckpoint(t *testing.T) {
 		Config:        &configv1alpha1.OperatorConfiguration{},
 		RuntimeConfig: &commoncontroller.RuntimeConfig{Gate: features.Gates{Checkpoint: true}},
 	}
-	const capKey = consts.KubeAnnotationGPUPowerLimit
 	dgd := &v1beta1.DynamoGraphDeployment{
 		Name:        "test-dgd",
 		Namespace:   "default",
@@ -318,15 +204,14 @@ func TestPowerCapEditDoesNotRecaptureCheckpoint(t *testing.T) {
 				ComponentName: "worker",
 				ComponentType: v1beta1.ComponentTypeWorker,
 				PodTemplate: &corev1.PodTemplateSpec{
-					Annotations: map[string]string{capKey: "300"},
 					Spec: corev1.PodSpec{
 						Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "worker:latest"}},
 					},
 				},
-				Experimental: &v1beta1.ExperimentalSpec{Checkpoint: &v1beta1.ComponentCheckpointConfig{
-					Enabled: true,
-					Mode:    v1beta1.CheckpointModeAuto,
-				}},
+				Experimental: &v1beta1.ExperimentalSpec{
+					Power:      &v1beta1.PowerSpec{LimitWattsPerGPU: 300},
+					Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true, Mode: v1beta1.CheckpointModeAuto},
+				},
 			}},
 		},
 	}
@@ -340,7 +225,7 @@ func TestPowerCapEditDoesNotRecaptureCheckpoint(t *testing.T) {
 	job := jobs.Items[0].DeepCopy()
 
 	t.Log("A cap edit keeps the worker hash and does not start another capture")
-	dgd.Spec.Components[0].PodTemplate.Annotations[capKey] = "350"
+	dgd.Spec.Components[0].Experimental.Power.LimitWattsPerGPU = 350
 	require.Equal(t, workerHash, betaDGDWorkersSpecHash(t, dgd))
 	_, err = newTestDGDCheckpointsReconciler(reconciler).Reconcile(ctx, dgd)
 	require.NoError(t, err)
