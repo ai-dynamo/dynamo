@@ -67,8 +67,8 @@ $ kubectl get dynamographdeployment -n dynamo-demo -o wide
 RETURN_CODE=0
 
 STDOUT
-NAME       READY   STATUS            AGE
-qwen-agg   False   ReconcileFailed   18m
+NAME       READY   BACKEND   AGE
+qwen-agg   False   vllm      18m
 
 STDERR
 
@@ -103,12 +103,10 @@ Namespace:    dynamo-demo
 API Version:  nvidia.com/v1alpha1
 Kind:         DynamoGraphDeployment
 Spec:
+  Backend Framework:  vllm
   Pvcs:
-    Create:              true
-    Name:                qwen-agg-cache
-    Size:                100Gi
-    Storage Class:       fast-ssd
-    Volume Access Mode:  ReadWriteOnce
+    Create:  false
+    Name:    qwen-agg-cache
   Services:
     Frontend:
       Replicas:  1
@@ -118,16 +116,14 @@ Spec:
         Mount Point:  /cache
         Name:         qwen-agg-cache
 Status:
-  Observed Generation:  1
   Conditions:
-    Type:     Ready
-    Status:   False
-    Reason:   ReconcileFailed
-    Message:  Invalid spec: spec.pvcs[0].storageClass "fast-ssd" not found
-Events:
-  Type     Reason          Age                From             Message
-  ----     ------          ----               ----             -------
-  Warning  ReconcileError  3m (x6 over 18m)   dynamo-operator  Invalid spec: spec.pvcs[0].storageClass "fast-ssd" not found
+    Message:              failed to reconcile top-level PVCs: legacy top-level PVC "qwen-agg-cache" does not exist and create is not enabled: persistentvolumeclaims "qwen-agg-cache" not found
+    Observed Generation:  1
+    Reason:               failed_to_reconcile_the_resources
+    Status:               False
+    Type:                 Ready
+  State:  failed
+Events:   <none>
 
 STDERR
 
@@ -137,7 +133,6 @@ $ kubectl get events -n dynamo-demo --sort-by=.lastTimestamp
 RETURN_CODE=0
 
 STDOUT
-LAST SEEN   TYPE      REASON           OBJECT                           MESSAGE
-3m          Warning   ReconcileError   dynamographdeployment/qwen-agg   Invalid spec: spec.pvcs[0].storageClass "fast-ssd" not found
+No resources found in dynamo-demo namespace.
 
 STDERR

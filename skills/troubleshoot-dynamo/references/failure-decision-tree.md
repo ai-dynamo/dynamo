@@ -96,16 +96,16 @@ Next action: select a recipe sized for the available GPU SKU and count, or adjus
 Signals:
 
 - manifest applied but zero pods appear in `pods.txt`
-- `dgd.txt` or `describe_dgd.txt` reports `Ready=False`, `ReconcileFailed`, or `ReconcileError` events
+- `dgd.txt` reports `READY=False` (columns `NAME`, `READY`, `BACKEND`, `AGE`) or `describe_dgd.txt` reports `Status.State: failed` / `Ready=False` with a snake_case condition reason (for example, `failed_to_reconcile_the_resources`, `some_resources_are_not_ready`, `insufficient_capacity`, or `pods_not_ready`)
 - `dgd.txt` returns a non-zero `RETURN_CODE` with `STDERR` reporting that the `dynamographdeployment` resource type / CRD is missing
 
 Diagnostic checks:
 
-- Inspect `dgd.txt` (`RETURN_CODE`, `STDOUT`, and `STDERR`) to check whether the `DynamoGraphDeployment` CRD exists and inspect top-level `READY` and `STATUS`.
-- Inspect `describe_dgd.txt` (collected when `--deployment-name` is supplied) and `events.txt` for `Status.Conditions` (`Ready=False`), validation errors, and `ReconcileError` events (for example, an invalid `spec.pvcs[].storageClass`).
+- Inspect `dgd.txt` (`RETURN_CODE`, `STDOUT`, and `STDERR`) to check whether the `DynamoGraphDeployment` CRD exists and inspect its print columns (`NAME`, `READY`, `BACKEND`, `AGE`).
+- Inspect `describe_dgd.txt` (collected when `--deployment-name` is supplied) and `events.txt` for `Status.State`, `Status.Conditions` (`Ready=False` with snake_case `Reason` such as `failed_to_reconcile_the_resources` or `some_resources_are_not_ready`), and the condition `Message` (for example, a legacy top-level PVC with `create: false` whose referenced PVC does not exist in the namespace).
 - Note that the collector only reads the target namespace and does not collect `dynamo-system` operator pods or cluster-wide CRDs. When `dgd.txt` indicates a missing CRD or zero status updates with no operator events, give a user-run read-only **Next Command** to check operator health and CRDs (for example, `kubectl get pods -n dynamo-system` and `kubectl get crd dynamographdeployments.nvidia.com`).
 
-Next action: fix the invalid `DynamoGraphDeployment` spec field (for example, patch `spec.pvcs[].storageClass` to an available storage class) when the operator reports a spec validation error, or have the user install or restore the Dynamo Kubernetes Platform operator if the CRD or controller is missing.
+Next action: fix the failing `DynamoGraphDeployment` reference or prerequisite reported in the `Ready=False` condition message (for example, point a legacy `spec.pvcs[]` entry with `create: false` to an existing `Bound` PVC in the namespace, or create the referenced PVC / enable `create: true` with `size`, `storageClass`, and `volumeAccessMode`), or have the user install or restore the Dynamo Kubernetes Platform operator if the CRD or controller is missing.
 
 ## frontend/router
 

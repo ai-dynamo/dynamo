@@ -56,8 +56,8 @@ $ kubectl get dynamographdeployment -n dynamo-demo -o wide
 RETURN_CODE=0
 
 STDOUT
-NAME               READY   STATUS      AGE
-qwen-vllm-disagg   False   Degraded    9m
+NAME               READY   BACKEND   AGE
+qwen-vllm-disagg   False   vllm      9m
 
 STDERR
 

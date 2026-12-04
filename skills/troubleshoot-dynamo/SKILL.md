@@ -70,9 +70,11 @@ sole Kubernetes collection path:
 python3 scripts/collect_dynamo_debug_bundle.py --namespace "${NAMESPACE}" --deployment-name "${DEPLOYMENT_NAME}"
 ```
 
-Omit `--deployment-name` for namespace-wide triage; leave `--outdir` unset so
-the collector writes into its default private temporary directory. Do not
-collect Kubernetes secrets. Do not print Hugging Face tokens.
+Pass `--deployment-name` to add `describe_dgd.txt` (omit it when no single
+`DynamoGraphDeployment` is targeted), and pass `--selector` to narrow pod
+descriptions and container log collection to matching pods. Leave `--outdir`
+unset so the collector writes into its default private temporary directory. Do
+not collect Kubernetes secrets. Do not print Hugging Face tokens.
 
 ### 2. Classify The Failure
 
@@ -159,7 +161,7 @@ command in **Next Command**):
 
 - Read-only. Never mutates the cluster; remediation commands are proposed for user review, not executed.
 - Never collects Kubernetes secrets or prints Hugging Face tokens; auth failures may need user-side verification of secret existence and key names.
-- Bundle size grows with deployment size; on very large namespaces, scope with `--deployment-name`.
+- Bundle size grows with deployment size; `--deployment-name` adds `describe_dgd.txt` while `--selector` narrows pod and container log collection on very large namespaces.
 - Does not validate disaggregated transport on healthy deployments - use `dynamo-interconnect-check` for that.
 
 ## Troubleshooting

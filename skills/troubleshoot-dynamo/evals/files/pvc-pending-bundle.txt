@@ -110,7 +110,7 @@ Containers:
   model-download:
     Image:        nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.0.0
     Environment:
-      HF_TOKEN:   <set to the key 'HF_TOKEN' in secret 'hf-token-secret'>  Optional: false
+      HF_TOKEN: <redacted>
     Mounts:
       /model-cache from model-cache (rw)
 Volumes:
