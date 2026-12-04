@@ -6755,12 +6755,17 @@ impl OpenAIPreprocessor {
                             return None;
                         }
                         let tail = output.text.as_deref()?.strip_prefix("<think>")?;
-                        let first_id = *output.token_ids.first()?;
-                        let starts_with_opener = match self.think_opener.as_ref()? {
-                            ThinkOpener::Id(id) => first_id == *id,
-                            ThinkOpener::Decode(tokenizer) => tokenizer
-                                .decode(&[first_id], false)
-                                .is_ok_and(|text| String::from(text) == "<think>"),
+                        let starts_with_opener = match self.think_opener.as_ref() {
+                            Some(ThinkOpener::Id(id)) => output.token_ids.first() == Some(id),
+                            Some(ThinkOpener::Decode(tokenizer)) => {
+                                let first_id = *output.token_ids.first()?;
+                                tokenizer
+                                    .decode(&[first_id], false)
+                                    .is_ok_and(|text| String::from(text) == "<think>")
+                            }
+                            // With no opener configured, use per-token text, which exists only
+                            // when logprobs are requested.
+                            None => output.tokens.first()?.as_deref() == Some("<think>"),
                         };
                         starts_with_opener.then(|| Box::from(tail))
                     });
