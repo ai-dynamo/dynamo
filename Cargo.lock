@@ -2373,9 +2373,9 @@ dependencies = [
  "parking_lot",
  "prometheus",
  "prost 0.13.5",
- "prost 0.14.3",
+ "prost 0.14.6",
  "prost-types 0.13.5",
- "prost-types 0.14.3",
+ "prost-types 0.14.6",
  "reqwest 0.12.28",
  "rmp-serde",
  "rstest 0.18.2",
@@ -3226,9 +3226,7 @@ dependencies = [
  "dynamo-error",
  "dynamo-router-protocol",
  "dynamo-scheduler",
- "dynamo-slot-tracker",
  "dynamo-truthy",
- "dynamo-worker-selection",
  "futures",
  "hf-hub",
  "mockito",
@@ -3259,12 +3257,12 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-trtllm",
  "futures",
- "prost-types 0.13.5",
+ "prost-types 0.14.6",
  "serde_json",
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tonic 0.13.1",
+ "tonic 0.14.6",
  "tracing",
  "tracing-subscriber",
 ]
@@ -3584,6 +3582,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
+ "dynamo-lora",
  "dynamo-memory",
  "dynamo-metrics",
  "dynamo-model-card",
@@ -3699,6 +3698,7 @@ dependencies = [
  "arc-swap",
  "async-stream",
  "async-trait",
+ "dashmap",
  "dynamo-admission",
  "dynamo-error",
  "dynamo-frontend-protocols",
@@ -3723,6 +3723,7 @@ dependencies = [
  "dynamo-tokenizers",
  "dynamo-worker-selection",
  "futures",
+ "lru",
  "parking_lot",
  "prometheus",
  "rand 0.9.4",
@@ -3943,7 +3944,7 @@ dependencies = [
  "dynamo-sglang-mocker",
  "futures",
  "proptest",
- "prost 0.14.3",
+ "prost 0.14.6",
  "rand 0.9.4",
  "reqwest 0.12.28",
  "serde",
@@ -4038,16 +4039,14 @@ dependencies = [
  "dynamo-vllm-sidecar",
  "futures",
  "libc",
- "prost-types 0.14.3",
+ "prost-types 0.14.6",
  "reqwest 0.12.28",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tonic 0.13.1",
  "tonic 0.14.6",
- "tonic-health 0.13.1",
  "tonic-health 0.14.6",
 ]
 
@@ -4285,17 +4284,17 @@ dependencies = [
  "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
- "prost 0.13.5",
- "prost-types 0.13.5",
+ "openengine",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tonic 0.13.1",
- "tonic-build 0.13.1",
- "tonic-health 0.13.1",
+ "tonic 0.14.6",
+ "tonic-health 0.14.6",
  "tracing",
 ]
 
@@ -4311,12 +4310,12 @@ dependencies = [
  "dynamo-mocker",
  "dynamo-trtllm",
  "futures",
- "prost-types 0.13.5",
+ "prost-types 0.14.6",
  "serde_json",
  "tokio",
  "tokio-stream",
- "tonic 0.13.1",
- "tonic-health 0.13.1",
+ "tonic 0.14.6",
+ "tonic-health 0.14.6",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -4365,8 +4364,8 @@ dependencies = [
  "dynamo-runtime",
  "futures",
  "pep440_rs",
- "prost 0.14.3",
- "prost-types 0.14.3",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
  "serde",
  "serde_json",
  "tempfile",
@@ -4395,7 +4394,7 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-vllm",
  "futures",
- "prost-types 0.14.3",
+ "prost-types 0.14.6",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4598,7 +4597,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8acfe553027cd07fc5fafa81a84f19a7a87eaffaccd2162b6db05e8d6ce98084"
 dependencies = [
  "http 1.4.1",
- "prost 0.14.3",
+ "prost 0.14.6",
  "tokio",
  "tokio-stream",
  "tonic 0.14.6",
@@ -5244,8 +5243,8 @@ dependencies = [
  "opentelemetry_sdk",
  "percent-encoding",
  "pin-project",
- "prost 0.14.3",
- "prost-types 0.14.3",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
  "reqwest 0.13.4",
  "rustc_version",
  "serde",
@@ -5351,8 +5350,8 @@ dependencies = [
  "md5",
  "percent-encoding",
  "pin-project",
- "prost 0.14.3",
- "prost-types 0.14.3",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
  "serde",
  "serde_json",
  "serde_with",
@@ -6988,9 +6987,9 @@ dependencies = [
 
 [[package]]
 name = "modelexpress-client"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d5ea46d6a1be36ff6d52ab9ac1f08ed90c52342d697d2c349c5c5ca9881bfa8"
+checksum = "308b80a5b7794a4d79d46ecd5255450e63e250bcdd982156b5551ba4e2dec279"
 dependencies = [
  "anyhow",
  "clap",
@@ -7009,9 +7008,9 @@ dependencies = [
 
 [[package]]
 name = "modelexpress-common"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19ac9f6a3c3fb57a33c5478c9487d1eb274fd88fc6a6c955dd84db368f3ba0d"
+checksum = "a6789ce0386972f806b2e51ff821236b45ef5686df533a1dacdf870b345a24d7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7802,6 +7801,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "openengine"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a31b0c0fcca20bde425054d970aa7aab56e220894ca144a434e64e4f95d3258"
+dependencies = [
+ "prost 0.14.6",
+ "prost-types 0.14.6",
+ "serde_json",
+ "tonic 0.14.6",
+ "tonic-prost",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7857,7 +7869,7 @@ dependencies = [
  "opentelemetry-http",
  "opentelemetry-proto",
  "opentelemetry_sdk",
- "prost 0.14.3",
+ "prost 0.14.6",
  "reqwest 0.12.28",
  "thiserror 2.0.18",
  "tokio",
@@ -7873,7 +7885,7 @@ checksum = "a7175df06de5eaee9909d4805a3d07e28bb752c34cab57fa9cff549da596b30f"
 dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
- "prost 0.14.3",
+ "prost 0.14.6",
  "tonic 0.14.6",
  "tonic-prost",
 ]
@@ -8491,12 +8503,12 @@ dependencies = [
 
 [[package]]
 name = "prost"
-version = "0.14.3"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2ea70524a2f82d518bce41317d0fae74151505651af45faf1ffbd6fd33f0568"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
 dependencies = [
  "bytes",
- "prost-derive 0.14.3",
+ "prost-derive 0.14.6",
 ]
 
 [[package]]
@@ -8531,8 +8543,8 @@ dependencies = [
  "multimap",
  "petgraph 0.8.3",
  "prettyplease",
- "prost 0.14.3",
- "prost-types 0.14.3",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
  "pulldown-cmark",
  "pulldown-cmark-to-cmark",
  "regex",
@@ -8555,12 +8567,12 @@ dependencies = [
 
 [[package]]
 name = "prost-derive"
-version = "0.14.3"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27c6023962132f4b30eb4c172c91ce92d933da334c59c23cddee82358ddafb0b"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -8575,8 +8587,8 @@ dependencies = [
  "base64 0.22.1",
  "logos 0.16.1",
  "miette",
- "prost 0.14.3",
- "prost-types 0.14.3",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
  "serde",
  "serde-value",
 ]
@@ -8592,11 +8604,11 @@ dependencies = [
 
 [[package]]
 name = "prost-types"
-version = "0.14.3"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8991c4cbdb8bc5b11f0b074ffe286c30e523de90fee5ba8132f1399f23cb3dd7"
+checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
 dependencies = [
- "prost 0.14.3",
+ "prost 0.14.6",
 ]
 
 [[package]]
@@ -8627,9 +8639,9 @@ checksum = "4f25a07a73c6717f0b9bbbd685918f5df9815f7efba450b83d9c9dea41f0e3a1"
 dependencies = [
  "bytes",
  "miette",
- "prost 0.14.3",
+ "prost 0.14.6",
  "prost-reflect",
- "prost-types 0.14.3",
+ "prost-types 0.14.6",
  "protox-parse",
  "thiserror 2.0.18",
 ]
@@ -8642,7 +8654,7 @@ checksum = "072eee358134396a4643dff81cfff1c255c9fbd3fb296be14bdb6a26f9156366"
 dependencies = [
  "logos 0.15.1",
  "miette",
- "prost-types 0.14.3",
+ "prost-types 0.14.6",
  "thiserror 2.0.18",
 ]
 
@@ -9433,9 +9445,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.45"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -9951,7 +9963,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "445ae1031a16227c066c3e9dfb338407bed4d62994d0637c8b2fae05fa993344"
 dependencies = [
  "bytes",
- "prost 0.14.3",
+ "prost 0.14.6",
  "serde",
  "serde_json",
  "tonic 0.14.6",
@@ -10985,7 +10997,7 @@ version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fcfab99db777fba2802f0dfa861d1628d1ae916fb199d29819941f139ae85082"
 dependencies = [
- "prost 0.14.3",
+ "prost 0.14.6",
  "tokio",
  "tokio-stream",
  "tonic 0.14.6",
@@ -10999,7 +11011,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "50849f68853be452acf590cde0b146665b8d507b3b8af17261df47e02c209ea0"
 dependencies = [
  "bytes",
- "prost 0.14.3",
+ "prost 0.14.6",
  "tonic 0.14.6",
 ]
 
@@ -11012,7 +11024,7 @@ dependencies = [
  "prettyplease",
  "proc-macro2",
  "prost-build 0.14.3",
- "prost-types 0.14.3",
+ "prost-types 0.14.6",
  "quote",
  "syn 2.0.117",
  "tempfile",
@@ -11727,8 +11739,8 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "556c39cab83e7b52b85503df323ea8bcc8a65a217be9bd4219d8d831ae20d31b"
 dependencies = [
- "prost 0.14.3",
- "prost-types 0.14.3",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
  "protox",
  "tonic 0.14.6",
  "tonic-prost",

@@ -23,8 +23,8 @@ use dynamo_router_protocol::worker::DEFAULT_MAX_BATCHED_TOKENS;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_scheduler::host::{
-    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostEligibility, HostHints, HostLoad,
-    HostReplication, HostTelemetry, KvEventIngress, KvIndexSource, NonMaxOverlapSelectionObserver,
+    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostHints, HostLoad, HostReplication,
+    HostTelemetry, KvEventIngress, KvIndexSource, NonMaxOverlapSelectionObserver,
     OverloadedWorkerProvider, PrefillLoadEstimator, RejectThresholdsProvider, SelectionHost,
     SelectionOperation, SelectionOutcome, SelectionPartition, SelectionRun, SelectionScheduler,
     WorkerAvailabilityProvider, WorkerCatalogSource, WorkerConfigLike, WorkerRequest,
@@ -42,36 +42,35 @@ use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
 /// Inputs the embedded backend needs from the router at construction.
 pub(crate) struct EmbeddedSelectionArgs {
-    pub(crate) kv_router_config: KvRouterConfig,
-    pub(crate) worker_role: Option<WorkerType>,
-    pub(crate) metric_worker_type: &'static str,
-    pub(crate) model_name: Option<String>,
-    pub(crate) block_size: u32,
-    pub(crate) is_eagle: bool,
-    pub(crate) prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-    pub(crate) overloaded_worker_provider: OverloadedWorkerProvider,
+    pub kv_router_config: KvRouterConfig,
+    pub worker_role: Option<WorkerType>,
+    pub metric_worker_type: &'static str,
+    pub model_name: Option<String>,
+    pub block_size: u32,
+    pub is_eagle: bool,
+    pub prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+    pub overloaded_worker_provider: OverloadedWorkerProvider,
     /// Live busy thresholds the queue applies at selection.
-    pub(crate) reject_thresholds: Option<RejectThresholdsProvider>,
-    pub(crate) available_worker_provider: WorkerAvailabilityProvider,
-    pub(crate) registration_availability_provider: RegistrationAvailabilityProvider,
-    pub(crate) shared_cache: Option<Arc<dyn dynamo_scheduler::host::SharedKvCache>>,
-    pub(crate) lora_worker_filter: Option<Arc<dyn dynamo_worker_selection::host::LoraWorkerFilter>>,
+    pub reject_thresholds: Option<RejectThresholdsProvider>,
+    pub available_worker_provider: WorkerAvailabilityProvider,
+    pub registration_availability_provider: RegistrationAvailabilityProvider,
+    pub shared_cache: Option<Arc<dyn dynamo_scheduler::host::SharedKvCache>>,
     /// Builds and feeds the router's index from the runtime; the partition
     /// takes its index from it.
-    pub(crate) ingress: Arc<dyn KvEventIngress>,
+    pub ingress: Arc<dyn KvEventIngress>,
     /// Scheduler-owned load snapshots for the worker monitor's overload
     /// detection.
-    pub(crate) scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
+    pub scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
     /// Endpoint whose event plane carries replica sync when
     /// `router_replica_sync` is set.
-    pub(crate) endpoint: dynamo_runtime::component::Endpoint,
+    pub endpoint: dynamo_runtime::component::Endpoint,
     /// This router replica's id (ignored on receipt of its own events).
-    pub(crate) router_id: u64,
+    pub router_id: u64,
     /// Builds the partition's worker-selection policy (see
     /// `SelectionPolicySource::resolve`).
-    pub(crate) policy_factory: WorkerSelectionPolicyFactory,
+    pub policy_factory: WorkerSelectionPolicyFactory,
     /// The partition's hint policies, resolved from router configuration.
-    pub(crate) hint_policies: dynamo_kv_router::plugins::host::HintPolicyFactory,
+    pub hint_policies: dynamo_kv_router::plugins::host::HintPolicyFactory,
 }
 
 fn record_queue_rejection(
@@ -283,9 +282,6 @@ impl EmbeddedSelection {
                 shared: args.shared_cache,
                 index: KvIndexSource::Owned(args.ingress),
             },
-            eligibility: HostEligibility {
-                lora_worker_filter: args.lora_worker_filter,
-            },
             telemetry: HostTelemetry {
                 scheduler_load: Some(Arc::new(SenderLoadSink {
                     sender: args.scheduler_load,
@@ -415,18 +411,18 @@ impl EmbeddedSelection {
         self.partition.key()
     }
 
-    /// Run one selection through the shared core.
-    pub(crate) async fn run_selection(
+    pub(crate) async fn run_selection_with_refresh(
         &self,
         operation: SelectionOperation<'_>,
         allow_cache_credit: bool,
+        refresh: Option<dynamo_scheduler::host::RequestEligibilityRefresh>,
     ) -> SelectionRun {
         // Keep the selection state out of the frontend's nested request future.
-        let run = Box::pin(
-            self.service
-                .core()
-                .run_selection_with_cache_credit(operation, allow_cache_credit),
-        )
+        let run = Box::pin(self.service.core().run_selection_with_refresh(
+            operation,
+            allow_cache_credit,
+            refresh,
+        ))
         .await;
         self.observe_queue(match &run.result {
             Ok(SelectionOutcome::QueueRejected { rejection }) => Some(rejection),

@@ -16,8 +16,8 @@ pub mod pending;
 pub mod types;
 
 pub use core::{
-    HostCache, HostEligibility, HostLoad, HostReplication, HostTelemetry, KvIndexSource,
-    SelectionCore, SelectionHost, SelectionPartition, SelectionScheduler,
+    HostCache, HostLoad, HostReplication, HostTelemetry, KvIndexSource, SelectionCore,
+    SelectionHost, SelectionPartition, SelectionScheduler,
 };
 pub use error::SelectionError;
 pub use ingress::KvEventIngress;

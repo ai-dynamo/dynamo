@@ -12,8 +12,6 @@
 //! what they need from above. This crate depends on `dynamo-state-sync`, which keeps the state it
 //! reads up to date, and never on `dynamo-llm`.
 
-#![warn(missing_docs)]
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -52,8 +50,8 @@ use dynamo_runtime::{
 };
 use dynamo_scheduler::host::{
     BookingHandle, CacheHitEstimates, CacheHitWeights, KvSchedulerError, OverlapAnalysis,
-    OverlapScoresResponse, OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator,
-    PromptView, RejectThresholdsProvider, RouterConfigOverride, RoutingConstraints, Selected,
+    OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator, PromptView,
+    RejectThresholdsProvider, RouterConfigOverride, RoutingConstraints, Selected,
     SelectionAdmission, SelectionError, SelectionOperation, SelectionOutcome, SelectionRun,
     SessionBinding, SharedKvCache, TrackingHashAlgorithm, TrackingHashContext, TrackingHashScope,
     WorkerAvailabilityProvider, WorkerConfigLike, WorkerInfoExt,
@@ -62,12 +60,16 @@ use dynamo_scheduler::host::{
 use dynamo_slot_tracker::host::{PrefillLoadHint, SchedulerBookingDescriptor};
 use dynamo_worker_selection::host::SelectionConfig;
 
+pub use dynamo_scheduler::host::OverlapScoresResponse;
+
 pub(crate) mod embedded;
-pub(crate) mod encoder_router;
+pub mod encoder_router;
+pub mod lora_demand;
+#[cfg(test)]
+mod lora_demand_tests;
 mod managed;
 pub mod metrics;
 pub mod plugins;
-/// The optional prefill hop in front of decode.
 pub mod prefill_router;
 mod request_lease;
 pub mod role_routing;
@@ -76,13 +78,9 @@ pub(crate) use routing_host::hosted_picker;
 pub(crate) use routing_host::hosted_request;
 pub mod worker_set_target;
 
-/// The hosted candidate and KV admission policies of LoRA routing.
 pub mod lora_routing;
-/// The pipeline operator that retries a failed request on another worker.
 pub mod migration;
-mod routing_policy;
 mod scheduler_load;
-/// Session affinity: pinning or preferring a session's worker.
 pub mod session_affinity;
 
 // Only the tracing guard of the shared test helpers is used here.
@@ -94,10 +92,10 @@ mod test_utils;
 pub use encoder_router::EncoderRouter;
 pub use managed::ManagedKvRouter;
 pub use prefill_router::PrefillRouter;
-#[cfg(test)]
-pub(crate) use routing_host::LlmDispatch;
 pub use routing_host::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
-pub use routing_host::{KvPushRouter, MultimodalCache, RoutingHost, RoutingHostBuilder};
+pub use routing_host::{
+    KvPushRouter, LlmDispatch, MultimodalCache, RoutingHost, RoutingHostBuilder,
+};
 
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_router_protocol::worker_type::WorkerType;
@@ -127,7 +125,7 @@ pub enum SelectionPolicySource {
 impl SelectionPolicySource {
     /// Resolve to the factory the partition will call. The label argument is retained for
     /// compatibility; the factory receives the typed worker role.
-    pub(crate) fn resolve(
+    pub fn resolve(
         &self,
         config: &KvRouterConfig,
         worker_type: WorkerType,
@@ -243,7 +241,7 @@ impl PreparedSelectionPolicy {
     }
 
     /// The optional worker inputs the prepared instance consumes.
-    pub(crate) fn inputs(&self) -> WorkerInputs {
+    pub fn inputs(&self) -> WorkerInputs {
         self.inputs
     }
 
@@ -254,7 +252,7 @@ impl PreparedSelectionPolicy {
     }
 
     /// The resolved hint policies the router's partitions run.
-    pub(crate) fn hint_policies(&self) -> &HintPolicyFactory {
+    pub fn hint_policies(&self) -> &HintPolicyFactory {
         &self.hint_policies
     }
 }
@@ -451,32 +449,19 @@ pub(crate) fn to_worker_selection_session_context(
     .with_agent_headers(agent_headers.clone())
 }
 
-/// What a selection produced: a worker and its cache overlap, or a queue rejection.
 pub enum FindBestMatchOutcome {
-    /// A worker was selected.
     Routed {
-        /// The selected worker and its data-parallel rank.
         worker: WorkerWithDpRank,
-        /// The number of whole blocks shared with the worker's cache.
         overlap_blocks: u32,
-        /// The overlap in blocks after the policy's weighting.
         effective_overlap_blocks: f64,
-        /// The number of prompt tokens the overlap covers.
         cached_tokens: usize,
-        /// The selected worker's raw cached tokens, if known.
         selected_raw_cached_tokens: Option<usize>,
-        /// The best raw cached tokens of any eligible worker, if known.
         max_raw_cached_tokens: Option<usize>,
-        /// The decode blocks the policy expects this request to add.
         potential_decode_blocks: u64,
-        /// The prompt's block hashes, when the caller asked for them.
         routing_hashes: Option<RoutingDecisionHashes>,
-        /// The KV hint the request carried, if any.
         kv_hint: Option<KvHint>,
     },
-    /// The scheduler's queue declined the request.
     QueueRejected {
-        /// Why the queue declined it.
         rejection: dynamo_admission::host::QueueRejection,
     },
 }
@@ -493,7 +478,7 @@ pub(crate) enum FindBestMatchAdmission {
 #[doc(hidden)]
 pub struct AdmittedFindBestMatchOutcome {
     pub(crate) outcome: FindBestMatchOutcome,
-    pub(crate) booking: Option<BookingHandle>,
+    pub(crate) booking: Option<AdmittedBooking>,
     /// The selected worker's scheduler-load snapshot; set only by advisory
     /// probes (`FindBestMatchAdmission::WithoutAdmission`), which never book.
     pub(crate) advisory_load: Option<dynamo_scheduler::host::AdvisoryWorkerLoad>,
@@ -503,18 +488,41 @@ pub struct AdmittedFindBestMatchOutcome {
 
 impl AdmittedFindBestMatchOutcome {
     #[doc(hidden)]
-    pub fn into_parts(self) -> (FindBestMatchOutcome, Option<BookingHandle>) {
+    pub fn into_parts(self) -> (FindBestMatchOutcome, Option<AdmittedBooking>) {
         (self.outcome, self.booking)
+    }
+}
+
+/// Keeps feature-owned demand attached to its scheduler booking until enrollment.
+#[doc(hidden)]
+pub struct AdmittedBooking {
+    handle: BookingHandle,
+    demand: Option<crate::lora_demand::LoraDemandLease>,
+}
+
+impl AdmittedBooking {
+    pub(crate) fn commit(
+        self,
+    ) -> (
+        SchedulerBookingDescriptor,
+        Option<crate::lora_demand::LoraDemandLease>,
+    ) {
+        (self.handle.commit(), self.demand)
+    }
+
+    pub(crate) async fn release(self) -> Result<(), SequenceError> {
+        drop(self.demand);
+        self.handle.release().await
     }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct WorkerCacheHitEstimate {
-    pub(crate) effective_overlap_blocks: f64,
+    pub effective_overlap_blocks: f64,
 }
 
 impl WorkerCacheHitEstimate {
-    pub(crate) fn rounded_overlap_blocks(self) -> u32 {
+    pub fn rounded_overlap_blocks(self) -> u32 {
         self.effective_overlap_blocks.round() as u32
     }
 }
@@ -664,7 +672,7 @@ impl dynamo_scheduler::host::KvEventIngress for DirectKvIngress {
 /// A KvRouter only decides which worker you should use. It doesn't send you there.
 /// TODO: Rename this to indicate it only selects a worker, it does not route.
 pub struct KvRouter {
-    pub(crate) admission_policy: Option<Arc<dyn crate::routing_policy::KvAdmissionPolicy>>,
+    pub(crate) admission_policy: Option<Arc<crate::lora_routing::LoraKvPolicy>>,
     indexer: Indexer,
     selection: embedded::EmbeddedSelection,
     required_worker_inputs: dynamo_kv_router::plugins::worker_selection::WorkerInputs,
@@ -703,147 +711,51 @@ fn resolve_tracking_model_name(
     Ok(model_name.unwrap_or_default().to_owned())
 }
 
-/// Everything [`KvRouter::new_with_worker_role_and_scheduler_load`] needs to build a router.
-///
-/// Build one with [`KvRouterArgs::new`], then set the optional parts with the
-/// `with_*` methods.
-pub struct KvRouterArgs {
-    endpoint: Endpoint,
-    client: Client,
-    workers_with_configs: RuntimeConfigWatch,
-    kv_source_membership: Option<KvSourceMembershipWatch>,
-    block_size: u32,
-    policy: SelectionPolicySource,
-    kv_router_config: Option<KvRouterConfig>,
-    prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-    worker_role: Option<WorkerType>,
-    metric_worker_type: &'static str,
-    model_name: Option<String>,
-    is_eagle: bool,
-    shared_cache: Option<Arc<dyn SharedKvCache>>,
-    admission_policy: Option<Arc<dyn crate::routing_policy::KvAdmissionPolicy>>,
-    scheduler_load: SchedulerLoadSender,
-    parent_token: CancellationToken,
-    has_direct_kv_events: bool,
-}
+impl KvRouter {
+    #[cfg(feature = "testing")]
+    pub fn lora_demand_for_testing(&self) -> Option<&Arc<crate::lora_demand::LoraDemand>> {
+        self.admission_policy
+            .as_ref()
+            .expect("test router must have a LoRA admission policy")
+            .demand()
+    }
 
-impl KvRouterArgs {
-    /// The required parts: the endpoint and its client, the watch of its workers'
-    /// runtime configs, the engine's block size, the selection policy source and
-    /// the Prometheus label for the worker role.
-    ///
-    /// Everything else keeps its default, including no KV event-source
-    /// membership, the default router configuration, and no worker role.
-    pub fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new(
         endpoint: Endpoint,
         client: Client,
         workers_with_configs: RuntimeConfigWatch,
+        kv_source_membership: Option<KvSourceMembershipWatch>,
         block_size: u32,
         policy: SelectionPolicySource,
+        kv_router_config: Option<KvRouterConfig>,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
         metric_worker_type: &'static str,
-    ) -> Self {
-        let parent_token = endpoint.component().drt().child_token();
-        let scheduler_load = SchedulerLoadSender::disabled(parent_token.child_token());
-        Self {
+        model_name: Option<String>,
+        is_eagle: bool,
+        shared_cache: Option<Arc<dyn SharedKvCache>>,
+        lora_filter: Option<Arc<dynamo_lora::LoraFilter>>,
+    ) -> Result<Self> {
+        Self::new_with_worker_role(
             endpoint,
             client,
             workers_with_configs,
-            kv_source_membership: None,
+            kv_source_membership,
             block_size,
             policy,
-            kv_router_config: None,
-            prefill_load_estimator: None,
-            worker_role: None,
+            kv_router_config,
+            prefill_load_estimator,
+            None,
             metric_worker_type,
-            model_name: None,
-            is_eagle: false,
-            shared_cache: None,
-            admission_policy: None,
-            scheduler_load,
-            parent_token,
-            has_direct_kv_events: false,
-        }
+            model_name,
+            is_eagle,
+            shared_cache,
+            lora_filter,
+        )
+        .await
     }
 
-    /// The endpoint's KV event-source membership, when it has one.
-    pub fn with_kv_source_membership(
-        mut self,
-        membership: Option<KvSourceMembershipWatch>,
-    ) -> Self {
-        self.kv_source_membership = membership;
-        self
-    }
-
-    /// Router tuning; the default configuration when `None`.
-    pub fn with_kv_router_config(mut self, config: Option<KvRouterConfig>) -> Self {
-        self.kv_router_config = config;
-        self
-    }
-
-    /// Sets the estimator of the load a prefill worker already carries.
-    pub fn with_prefill_load_estimator(
-        mut self,
-        estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-    ) -> Self {
-        self.prefill_load_estimator = estimator;
-        self
-    }
-
-    /// Sets the role of the workers this router selects among.
-    pub fn with_worker_role(mut self, worker_role: Option<WorkerType>) -> Self {
-        self.worker_role = worker_role;
-        self
-    }
-
-    /// Sets the model name this router serves.
-    pub fn with_model_name(mut self, model_name: Option<String>) -> Self {
-        self.model_name = model_name;
-        self
-    }
-
-    /// Says whether the workers run EAGLE speculative decoding.
-    pub fn with_is_eagle(mut self, is_eagle: bool) -> Self {
-        self.is_eagle = is_eagle;
-        self
-    }
-
-    /// Sets an external shared KV cache the workers also read from.
-    pub fn with_shared_cache(mut self, shared_cache: Option<Arc<dyn SharedKvCache>>) -> Self {
-        self.shared_cache = shared_cache;
-        self
-    }
-
-    /// Sets an admission policy that can narrow this router's candidates.
-    pub fn with_admission_policy(
-        mut self,
-        policy: Option<Arc<dyn crate::routing_policy::KvAdmissionPolicy>>,
-    ) -> Self {
-        self.admission_policy = policy;
-        self
-    }
-
-    /// Sets where this router publishes its scheduler load.
-    pub fn with_scheduler_load(mut self, scheduler_load: SchedulerLoadSender) -> Self {
-        self.scheduler_load = scheduler_load;
-        self
-    }
-
-    /// Sets the token that cancels the router's background tasks.
-    pub fn with_parent_token(mut self, parent_token: CancellationToken) -> Self {
-        self.parent_token = parent_token;
-        self
-    }
-
-    /// Says whether the frontend dials the engines' KV event sockets directly.
-    pub fn with_direct_kv_events(mut self, has_direct_kv_events: bool) -> Self {
-        self.has_direct_kv_events = has_direct_kv_events;
-        self
-    }
-}
-
-impl KvRouter {
     #[allow(clippy::too_many_arguments)]
-    /// Build a router for workers whose role is `worker_role`; `None` means aggregated.
     pub async fn new_with_worker_role(
         endpoint: Endpoint,
         client: Client,
@@ -860,31 +772,10 @@ impl KvRouter {
         shared_cache: Option<Arc<dyn SharedKvCache>>,
         lora_filter: Option<Arc<dynamo_lora::LoraFilter>>,
     ) -> Result<Self> {
-        Self::new_with_worker_role_and_scheduler_load(
-            KvRouterArgs::new(
-                endpoint,
-                client,
-                workers_with_configs,
-                block_size,
-                policy,
-                metric_worker_type,
-            )
-            .with_kv_source_membership(kv_source_membership)
-            .with_kv_router_config(kv_router_config)
-            .with_prefill_load_estimator(prefill_load_estimator)
-            .with_worker_role(worker_role)
-            .with_model_name(model_name)
-            .with_is_eagle(is_eagle)
-            .with_shared_cache(shared_cache)
-            .with_admission_policy(lora_filter.map(crate::lora_routing::LoraKvPolicy::kv))
-            .with_direct_kv_events(false),
-        )
-        .await
-    }
+        let parent_token = endpoint.component().drt().child_token();
+        let scheduler_load = SchedulerLoadSender::disabled(parent_token.child_token());
 
-    /// Build a router from a full argument set, including its scheduler-load publisher.
-    pub async fn new_with_worker_role_and_scheduler_load(args: KvRouterArgs) -> Result<Self> {
-        let KvRouterArgs {
+        Self::new_with_worker_role_and_scheduler_load(
             endpoint,
             client,
             workers_with_configs,
@@ -898,11 +789,34 @@ impl KvRouter {
             model_name,
             is_eagle,
             shared_cache,
-            admission_policy,
+            lora_filter.map(|filter| crate::lora_routing::LoraKvPolicy::kv(filter, None)),
             scheduler_load,
             parent_token,
-            has_direct_kv_events,
-        } = args;
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_worker_role_and_scheduler_load(
+        endpoint: Endpoint,
+        client: Client,
+        workers_with_configs: RuntimeConfigWatch,
+        kv_source_membership: Option<KvSourceMembershipWatch>,
+        block_size: u32,
+        policy: SelectionPolicySource,
+        kv_router_config: Option<KvRouterConfig>,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        worker_role: Option<WorkerType>,
+        metric_worker_type: &'static str,
+        model_name: Option<String>,
+        is_eagle: bool,
+        shared_cache: Option<Arc<dyn SharedKvCache>>,
+        admission_policy: Option<Arc<crate::lora_routing::LoraKvPolicy>>,
+        scheduler_load: SchedulerLoadSender,
+        parent_token: CancellationToken,
+        has_direct_kv_events: bool,
+    ) -> Result<Self> {
         let mut kv_router_config = kv_router_config.unwrap_or_default();
         kv_router_config
             .apply_policy_config()
@@ -1054,17 +968,8 @@ impl KvRouter {
             Arc::new(move || client_for_registration.available_instance_ids());
 
         let client_for_availability = client.clone();
-        let workers_for_availability = workers_with_configs.clone();
-        let policy_for_availability = admission_policy.clone();
-        let available_worker_provider: WorkerAvailabilityProvider = Arc::new(move |request| {
-            let available = client_for_availability.available_instance_ids();
-            match policy_for_availability.as_ref() {
-                Some(policy) => {
-                    policy.refresh_admission(request, available, &workers_for_availability)
-                }
-                None => available,
-            }
-        });
+        let available_worker_provider: WorkerAvailabilityProvider =
+            Arc::new(move || client_for_availability.available_instance_ids());
 
         let request_leases =
             request_lease::RequestLeaseManager::new(cancellation_token.child_token());
@@ -1082,8 +987,6 @@ impl KvRouter {
                 available_worker_provider,
                 registration_availability_provider,
                 shared_cache: shared_cache.clone(),
-                // The availability provider refreshes LoRA eligibility at admission.
-                lora_worker_filter: None,
                 ingress,
                 scheduler_load,
                 endpoint: endpoint.clone(),
@@ -1135,11 +1038,15 @@ impl KvRouter {
         })
     }
 
+    /// Attach a request classifier before placing this router into service.
+    /// Classifier lifecycles belong to decode/aggregated routing; prefill hops bypass them.
+    pub fn with_request_classifier(self, classifier: impl RequestClassifier) -> Result<Self> {
+        self.install_request_classifier(Box::new(classifier))?;
+        Ok(self)
+    }
+
     /// Attach a catalog-created request classifier before placing this router into service.
-    pub(crate) fn install_request_classifier(
-        &self,
-        classifier: Box<dyn RequestClassifier>,
-    ) -> Result<()> {
+    pub fn install_request_classifier(&self, classifier: Box<dyn RequestClassifier>) -> Result<()> {
         if !self
             .selection
             .scheduler()
@@ -1152,7 +1059,7 @@ impl KvRouter {
     }
 
     /// Cached per-rank capacity and registration state for this router's classifier.
-    pub(crate) fn request_classifier_context(&self) -> RequestClassifierContext {
+    pub fn request_classifier_context(&self) -> RequestClassifierContext {
         let workers = self.workers_with_configs.clone();
         RequestClassifierContext::new(self.block_size, move || {
             workers
@@ -1178,7 +1085,6 @@ impl KvRouter {
             .begin_request_lifecycle(request_id)
     }
 
-    /// Keep `task_guard` alive for as long as the router's background tasks run.
     pub fn set_teardown_task_guard(
         &mut self,
         task_guard: dynamo_runtime::engine::EngineContextGuard,
@@ -1194,27 +1100,24 @@ impl KvRouter {
         &self.client
     }
 
-    pub(crate) fn indexer(&self) -> &Indexer {
+    pub fn indexer(&self) -> &Indexer {
         &self.indexer
     }
 
-    /// The router tuning this router was built with.
     pub fn kv_router_config(&self) -> &KvRouterConfig {
         &self.kv_router_config
     }
 
-    /// The scheduler's runtime policy control for this router.
     pub fn policy_control(&self) -> &Arc<dynamo_scheduler::host::RuntimePolicyControl> {
         self.selection.scheduler().policy_control()
     }
 
-    pub(crate) fn required_worker_inputs(
+    pub fn required_worker_inputs(
         &self,
     ) -> dynamo_kv_router::plugins::worker_selection::WorkerInputs {
         self.required_worker_inputs
     }
 
-    /// Whether the workers run EAGLE speculative decoding.
     pub fn is_eagle(&self) -> bool {
         self.is_eagle
     }
@@ -1302,8 +1205,7 @@ impl KvRouter {
         cache_hit_for_worker(cache_hit_estimates, worker)
     }
 
-    /// Record that `worker` served `tokens_with_hashes`, for the indexer's cache view.
-    pub(crate) async fn record_routing_decision(
+    pub async fn record_routing_decision(
         &self,
         mut tokens_with_hashes: TokensWithHashes,
         worker: WorkerWithDpRank,
@@ -1340,11 +1242,11 @@ impl KvRouter {
     #[doc(hidden)]
     pub async fn enroll_public_request_attempt(
         &self,
-        booking: BookingHandle,
+        booking: AdmittedBooking,
         routing_decision: Option<TokensWithHashes>,
     ) -> Result<(), KvRouterError> {
         // Nothing awaits between taking the booking over and registering it.
-        let booking = booking.commit();
+        let (booking, demand) = booking.commit();
         let worker = booking.worker;
         let lru_registration = self.approximate_lru_rank_registration(worker);
         let approximate_lru = lru_registration.and_then(|registration| {
@@ -1354,9 +1256,11 @@ impl KvRouter {
                 booking.attempt_id,
             )
         });
-        let enrollment = self
-            .request_leases
-            .register_detached(booking, approximate_lru.clone());
+        let enrollment = self.request_leases.register_detached_with_demand(
+            booking,
+            approximate_lru.clone(),
+            demand,
+        );
 
         let Some(mut tokens_with_hashes) = routing_decision else {
             enrollment.commit();
@@ -1513,7 +1417,7 @@ impl KvRouter {
             allowed_worker_ids,
             routing_constraints,
             FindBestMatchAdmission::WithAdmission,
-            Default::default(),
+            None,
             false,
         )
         .await
@@ -1540,7 +1444,7 @@ impl KvRouter {
         allowed_worker_ids: Option<HashSet<WorkerId>>,
         routing_constraints: RoutingConstraints,
         admission: FindBestMatchAdmission,
-        accounting_attribution: dynamo_scheduler::host::AccountingAttribution,
+        lora_policy: Option<dynamo_lora::policy::RequestPolicy>,
         needs_uncached_prefill: bool,
     ) -> anyhow::Result<AdmittedFindBestMatchOutcome> {
         let start = Instant::now();
@@ -1567,14 +1471,22 @@ impl KvRouter {
                 request_id: context_id.map(str::to_string),
             },
         };
+        let refresh = self.admission_policy.as_ref().and_then(|policy| {
+            policy.eligibility_refresh(
+                lora_policy.unwrap_or_else(|| dynamo_lora::policy::RequestPolicy::new(None)),
+                lora_name.clone(),
+                allowed_worker_ids.clone().map(Arc::new),
+                pinned_worker.map(|worker| worker.worker_id),
+                self.workers_with_configs.clone(),
+            )
+        });
         let SelectionRun {
             result: outcome,
             lookup,
         } = self
             .selection
-            .run_selection(
+            .run_selection_with_refresh(
                 SelectionOperation {
-                    accounting_attribution,
                     key: self.selection.partition_key().clone(),
                     prompt: PromptView {
                         token_ids: Some(tokens),
@@ -1605,6 +1517,7 @@ impl KvRouter {
                     replay_id: None,
                 },
                 !needs_uncached_prefill,
+                refresh,
             )
             .await;
         if lookup.is_some_and(|lookup| lookup.shared_cache_error)
@@ -1644,6 +1557,15 @@ impl KvRouter {
         if update_states && is_admitted_routing && booking.is_none() {
             anyhow::bail!("booked selection returned no booking handle");
         }
+        // The wrapper owns demand even if an awaited indexing update is cancelled.
+        let booking = booking.map(|handle| AdmittedBooking {
+            handle,
+            demand: self
+                .admission_policy
+                .as_ref()
+                .zip(lora_name)
+                .and_then(|(policy, name)| policy.begin_demand(name, lora_policy)),
+        });
         // Publish the selection trace here, on the routing task and before any
         // awaited bookkeeping (the session prefix refresh below can be cancelled),
         // so every caller of this method (routing hosts, prefill reservations, the
@@ -1772,7 +1694,6 @@ impl KvRouter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Book `worker` for a request the caller tracks by id, outside the selection queue.
     pub async fn add_request(
         &self,
         request_id: String,
@@ -1819,7 +1740,6 @@ impl KvRouter {
                 expected_output_tokens,
                 prefill_load_hint,
                 worker,
-                lora_name,
             })
             .await;
         let attempt_id = match admission {
@@ -1829,19 +1749,24 @@ impl KvRouter {
                 return;
             }
         };
+        let demand = self
+            .admission_policy
+            .as_ref()
+            .zip(lora_name)
+            .and_then(|(policy, name)| policy.begin_demand(name, None));
         self.request_leases
-            .register_detached(
+            .register_detached_with_demand(
                 SchedulerBookingDescriptor {
                     request_id,
                     worker,
                     attempt_id,
                 },
                 None,
+                demand,
             )
             .commit();
     }
 
-    /// Mark a tracked request's prefill as complete, keeping its booking alive.
     pub async fn mark_prefill_completed(&self, request_id: &str) -> Result<(), SequenceError> {
         self.selection
             .scheduler()
@@ -1851,7 +1776,6 @@ impl KvRouter {
         Ok(())
     }
 
-    /// Release a tracked request's booking.
     pub async fn free(&self, request_id: &str) -> Result<(), SequenceError> {
         if self.request_leases.finish_request(request_id).await {
             return Ok(());
@@ -1859,7 +1783,6 @@ impl KvRouter {
         self.selection.scheduler().free(request_id).await
     }
 
-    /// Build a session-affinity coordinator with this router's settings.
     pub fn affinity_coordinator(
         &self,
         ttl: std::time::Duration,
@@ -1884,7 +1807,7 @@ impl KvRouter {
     }
 
     /// Number of requests currently parked in the scheduler queue.
-    pub(crate) fn pending_count(&self) -> usize {
+    pub fn pending_count(&self) -> usize {
         self.selection.scheduler().pending_count()
     }
 
@@ -1927,12 +1850,12 @@ impl KvRouter {
 
     /// Get the worker type for this router ("prefill" or "decode").
     /// Used for Prometheus metric labeling.
-    pub(crate) fn worker_type(&self) -> &'static str {
+    pub fn worker_type(&self) -> &'static str {
         self.selection.worker_type()
     }
 
     /// Return the worker's unique global DP rank when it owns exactly one rank.
-    pub(crate) fn unique_dp_rank_for_worker(&self, worker_id: WorkerId) -> Option<u32> {
+    pub fn unique_dp_rank_for_worker(&self, worker_id: WorkerId) -> Option<u32> {
         let configs = self.workers_with_configs.borrow();
         let config = configs.get(&worker_id)?;
         (config.data_parallel_size == 1).then_some(config.data_parallel_start_rank)
@@ -1951,7 +1874,6 @@ impl KvRouter {
             .await
     }
 
-    /// The engine's KV-cache block size.
     pub fn block_size(&self) -> u32 {
         self.block_size
     }
@@ -2826,6 +2748,120 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn lora_demand_follows_public_booking_ownership_without_replica_sync() {
+        use crate::lora_demand::LoraDemand;
+        use dynamo_lora::{LoadEstimator, LoraFilter, LoraRoutingTable, LoraStateTracker};
+
+        let mut router = tracked_router("lora-demand-public-paths").await;
+        assert!(!router.kv_router_config.router_replica_sync);
+        let demand = LoraDemand::new(Arc::new(LoadEstimator::new()));
+        let tracker = LoraStateTracker::new();
+        tracker.handle_mdc_addition(
+            WorkerWithDpRank::new(0, 0),
+            &dynamo_model_card::model_card::LoraInfo {
+                name: "dyn-lora-legacy-alias".into(),
+                max_gpu_lora_count: Some(4),
+            },
+        );
+        router.admission_policy = Some(crate::lora_routing::LoraKvPolicy::kv(
+            Arc::new(LoraFilter::new(LoraRoutingTable::new(), tracker)),
+            Some(demand.clone()),
+        ));
+        async fn select(
+            router: &KvRouter,
+            id: &str,
+            tracked: bool,
+        ) -> AdmittedFindBestMatchOutcome {
+            router
+                .find_best_match_details_with_policy_class_admitted(
+                    Some(id),
+                    &[1, 2],
+                    None,
+                    None,
+                    tracked,
+                    false,
+                    Some("dyn-lora-legacy-alias".into()),
+                    None,
+                    0.0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    RoutingConstraints::default(),
+                )
+                .await
+                .unwrap()
+        }
+        let query = select(&router, "query", false).await;
+        assert!(query.booking.is_none());
+        assert!(demand.estimator.get_raw_arrival_counts().is_empty());
+
+        let abandoned = select(&router, "abandoned", true).await;
+        assert_eq!(
+            demand.estimator.get_inflight_counts()["dyn-lora-legacy-alias"],
+            1
+        );
+        drop(abandoned);
+        assert!(demand.estimator.get_inflight_counts().is_empty());
+
+        let (_, booking) = select(&router, "enrolled", true).await.into_parts();
+        router
+            .enroll_public_request_attempt(booking.unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            demand.estimator.get_inflight_counts()["dyn-lora-legacy-alias"],
+            1
+        );
+        router.free("enrolled").await.unwrap();
+        assert!(demand.estimator.get_inflight_counts().is_empty());
+
+        router
+            .add_request(
+                "explicit".into(),
+                &[1, 2],
+                None,
+                0,
+                None,
+                WorkerWithDpRank::new(0, 0),
+                Some("dyn-lora-legacy-alias".into()),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            demand.estimator.get_inflight_counts()["dyn-lora-legacy-alias"],
+            1
+        );
+        router.free("explicit").await.unwrap();
+        assert!(demand.estimator.get_inflight_counts().is_empty());
+        assert_eq!(
+            demand.estimator.get_raw_arrival_counts()["dyn-lora-legacy-alias"],
+            3
+        );
+        for name in ["unregistered", "dyn-lora-runtime-key"] {
+            router
+                .add_request(
+                    name.into(),
+                    &[1, 2],
+                    None,
+                    0,
+                    None,
+                    WorkerWithDpRank::new(0, 0),
+                    Some(name.into()),
+                    None,
+                    None,
+                )
+                .await;
+            router.free(name).await.unwrap();
+            assert!(!demand.estimator.get_raw_arrival_counts().contains_key(name));
+        }
+        router.cancellation_token.cancel();
+    }
+
     #[rstest::rstest]
     #[case::single(1)]
     #[case::concurrent(4)]
@@ -2837,22 +2873,27 @@ mod tests {
         let (_tx, workers) = watch::channel(HashMap::from([(7, ModelRuntimeConfig::default())]));
         let parent_token = component.drt().child_token();
         let router = KvRouter::new_with_worker_role_and_scheduler_load(
-            KvRouterArgs::new(
-                endpoint,
-                client,
-                workers,
-                2,
-                SelectionPolicySource::Registry,
-                "decode",
-            )
-            .with_kv_router_config(Some(KvRouterConfig {
+            endpoint,
+            client,
+            workers,
+            None,
+            2,
+            SelectionPolicySource::Registry,
+            Some(KvRouterConfig {
                 router_event_threads: threads,
                 skip_initial_worker_wait: true,
                 ..Default::default()
-            }))
-            .with_scheduler_load(SchedulerLoadSender::disabled(parent_token.child_token()))
-            .with_parent_token(parent_token)
-            .with_direct_kv_events(true),
+            }),
+            None,
+            None,
+            "decode",
+            None,
+            false,
+            None,
+            None,
+            SchedulerLoadSender::disabled(parent_token.child_token()),
+            parent_token,
+            true,
         )
         .await
         .unwrap();
@@ -2877,24 +2918,27 @@ mod tests {
         let (_tx, workers) = watch::channel(HashMap::from([(7, ModelRuntimeConfig::default())]));
         let parent_token = component.drt().child_token();
         let rejected = KvRouter::new_with_worker_role_and_scheduler_load(
-            KvRouterArgs::new(
-                endpoint,
-                client,
-                workers,
-                2,
-                fixed_policy(None, WorkerWithDpRank::from_worker_id(7)),
-                "decode",
-            )
-            .with_kv_router_config(Some(KvRouterConfig {
+            endpoint,
+            client,
+            workers,
+            None,
+            2,
+            fixed_policy(None, WorkerWithDpRank::from_worker_id(7)),
+            Some(KvRouterConfig {
                 serve_indexer: true,
                 skip_initial_worker_wait: true,
                 ..Default::default()
-            }))
-            .with_worker_role(Some(WorkerType::Decode))
-            .with_model_name(Some("served-model".to_string()))
-            .with_scheduler_load(SchedulerLoadSender::disabled(parent_token.child_token()))
-            .with_parent_token(parent_token)
-            .with_direct_kv_events(true),
+            }),
+            None,
+            Some(WorkerType::Decode),
+            "decode",
+            Some("served-model".to_string()),
+            false,
+            None,
+            None,
+            SchedulerLoadSender::disabled(parent_token.child_token()),
+            parent_token,
+            true,
         )
         .await
         .err()
@@ -2921,24 +2965,28 @@ mod tests {
             .kv_cache_events_applied
             .with_label_values(&[METRIC_EVENT_STORED, dynamo_kv_indexer::METRIC_STATUS_OK]);
         let router = KvRouter::new_with_worker_role_and_scheduler_load(
-            KvRouterArgs::new(
-                endpoint,
-                client,
-                workers,
-                2,
-                fixed_policy(None, WorkerWithDpRank::from_worker_id(7)),
-                "decode",
-            )
-            .with_kv_router_config(Some(KvRouterConfig {
+            endpoint,
+            client,
+            workers,
+            None,
+            2,
+            fixed_policy(None, WorkerWithDpRank::from_worker_id(7)),
+            Some(KvRouterConfig {
                 enable_session_prefix_index: true,
                 router_event_threads: threads,
                 skip_initial_worker_wait: true,
                 ..Default::default()
-            }))
-            .with_worker_role(Some(WorkerType::Decode))
-            .with_scheduler_load(SchedulerLoadSender::disabled(parent_token.child_token()))
-            .with_parent_token(parent_token)
-            .with_direct_kv_events(true),
+            }),
+            None,
+            Some(WorkerType::Decode),
+            "decode",
+            None,
+            false,
+            None,
+            None,
+            SchedulerLoadSender::disabled(parent_token.child_token()),
+            parent_token,
+            true,
         )
         .await
         .unwrap();
@@ -3303,7 +3351,7 @@ mod tests {
             // Keep the booking: later rows are scored against its load.
             let booking = admitted
                 .booking
-                .map(BookingHandle::commit)
+                .map(|booking| booking.commit().0)
                 .expect("tracked selection carries its booking handle");
             assert_eq!(booking.request_id, context_id);
         }
@@ -3342,7 +3390,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker,
-                    lora_name: None,
                 })
                 .await
                 .expect("booking");
@@ -3552,7 +3599,7 @@ mod tests {
                 .map(|id| (id, ModelRuntimeConfig::default()))
                 .collect(),
         );
-        let router = KvRouter::new_with_worker_role(
+        let router = KvRouter::new(
             endpoint,
             client,
             workers,
@@ -3568,7 +3615,6 @@ mod tests {
                 router_queue_threshold: Some(0.0),
                 ..Default::default()
             }),
-            None,
             None,
             "decode",
             None,

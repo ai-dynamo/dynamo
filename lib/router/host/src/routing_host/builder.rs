@@ -31,8 +31,8 @@ use dynamo_worker_selection::host::{HostedWorkerPicker, SelectionConfig};
 
 use super::{HostedOccupancy, RoutingHost, RoutingPolicy};
 use crate::{
-    KvRouter, metrics::RouterRequestMetrics, routing_policy::HostedCandidatePolicy,
-    session_affinity::AffinityCoordinator,
+    KvRouter, lora_demand::LoraDemand, lora_routing::LoraHostedPolicy,
+    metrics::RouterRequestMetrics, session_affinity::AffinityCoordinator,
 };
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
@@ -58,7 +58,7 @@ pub struct RoutingHostBuilder {
     load_context: Option<Arc<RoutingLoadContext>>,
     affinity: Option<AffinityCoordinator>,
     lora: Option<(Arc<LoraFilter>, Arc<LoadEstimator>)>,
-    candidate_policy: Option<Arc<dyn HostedCandidatePolicy>>,
+    lora_policy: Option<Arc<LoraHostedPolicy>>,
     dispatch: Option<LlmDispatch>,
     multimodal_cache: Option<MultimodalCache>,
 }
@@ -74,7 +74,7 @@ impl RoutingHost {
             load_context: None,
             affinity: None,
             lora: None,
-            candidate_policy: None,
+            lora_policy: None,
             dispatch: None,
             multimodal_cache: None,
         }
@@ -82,9 +82,8 @@ impl RoutingHost {
 }
 
 impl RoutingHostBuilder {
-    /// Set the hosted candidate policy that can choose a worker before dispatch.
-    pub fn candidate_policy(mut self, policy: Option<Arc<dyn HostedCandidatePolicy>>) -> Self {
-        self.candidate_policy = policy;
+    pub fn lora_policy(mut self, policy: Option<Arc<LoraHostedPolicy>>) -> Self {
+        self.lora_policy = policy;
         self
     }
 
@@ -113,12 +112,9 @@ impl RoutingHostBuilder {
         self
     }
 
-    /// LoRA-aware selection for the round-robin and random modes.
-    #[cfg(test)]
-    pub(crate) fn lora(
-        mut self,
-        lora: impl Into<Option<(Arc<LoraFilter>, Arc<LoadEstimator>)>>,
-    ) -> Self {
+    /// Legacy local-demand LoRA selection for round-robin and random routing.
+    /// This constructor does not start a peer demand feed.
+    pub fn lora(mut self, lora: impl Into<Option<(Arc<LoraFilter>, Arc<LoadEstimator>)>>) -> Self {
         self.lora = lora.into();
         self
     }
@@ -126,8 +122,7 @@ impl RoutingHostBuilder {
     /// Send through `dispatch` instead of the default final hop. A host that does not
     /// send requests itself, such as a gateway endpoint picker, supplies the hop
     /// that records the selection and relays observed progress.
-    #[cfg(test)]
-    pub(crate) fn dispatch(mut self, dispatch: impl Into<Option<LlmDispatch>>) -> Self {
+    pub fn dispatch(mut self, dispatch: impl Into<Option<LlmDispatch>>) -> Self {
         self.dispatch = dispatch.into();
         self
     }
@@ -148,16 +143,16 @@ impl RoutingHostBuilder {
             load_context,
             affinity,
             lora,
-            candidate_policy,
+            lora_policy,
             dispatch,
             multimodal_cache,
         } = self;
-        let candidate_policy = match (candidate_policy, lora) {
+        let lora = match (lora_policy, lora) {
             (Some(policy), _) => Some(policy),
             (None, Some((filter, estimator))) => {
                 Some(crate::lora_routing::LoraHostedPolicy::hosted(
                     filter,
-                    estimator,
+                    LoraDemand::new(estimator),
                     router_mode,
                     None,
                 )?)
@@ -169,7 +164,7 @@ impl RoutingHostBuilder {
             kv_router,
             load_context,
             affinity.is_some(),
-            candidate_policy,
+            lora,
         )?;
         let (multimodal_cache_indexer, multimodal_cache_key_extractor) = multimodal_cache
             .map_or((None, None), |(indexer, extractor)| {
@@ -200,7 +195,7 @@ enum PolicyInputs {
     Builtin {
         policy: RoutingPolicy,
         load_context: Arc<RoutingLoadContext>,
-        candidate_policy: Option<Arc<dyn HostedCandidatePolicy>>,
+        lora: Option<Arc<LoraHostedPolicy>>,
     },
 }
 
@@ -210,11 +205,11 @@ impl PolicyInputs {
         kv_router: Option<Arc<KvRouter>>,
         load_context: Option<Arc<RoutingLoadContext>>,
         has_affinity: bool,
-        candidate_policy: Option<Arc<dyn HostedCandidatePolicy>>,
+        lora: Option<Arc<LoraHostedPolicy>>,
     ) -> anyhow::Result<Self> {
         match (router_mode, kv_router) {
             (RouterMode::KV, Some(kv_router)) => {
-                if candidate_policy.is_some() {
+                if lora.is_some() {
                     anyhow::bail!("KV candidate policy is supplied by its KvRouter");
                 }
                 Ok(Self::Kv {
@@ -227,15 +222,13 @@ impl PolicyInputs {
                 anyhow::bail!("a KvRouter is only used with RouterMode::KV, not {mode:?}")
             }
             (mode, None) => {
-                if candidate_policy.is_some()
-                    && !matches!(mode, RouterMode::RoundRobin | RouterMode::Random)
-                {
+                if lora.is_some() && !matches!(mode, RouterMode::RoundRobin | RouterMode::Random) {
                     anyhow::bail!("candidate policy is unsupported with {mode:?} routing");
                 }
                 let Some(load_context) = load_context else {
                     anyhow::bail!("{mode:?} routing requires a RoutingLoadContext");
                 };
-                if has_affinity && candidate_policy.is_some() {
+                if has_affinity && lora.is_some() {
                     anyhow::bail!("session affinity and LoRA filtering cannot both be enabled");
                 }
                 let policy = match mode {
@@ -246,7 +239,7 @@ impl PolicyInputs {
                 Ok(Self::Builtin {
                     policy,
                     load_context,
-                    candidate_policy,
+                    lora,
                 })
             }
         }
@@ -356,14 +349,14 @@ fn assemble(
                 session_affinity_mode,
                 affinity,
                 hosted_occupancy: None,
-                candidate_policy: None,
+                lora: None,
                 routing_context: load_context,
             })
         }
         PolicyInputs::Builtin {
             policy,
             load_context,
-            candidate_policy,
+            lora,
         } => {
             let hosted_occupancy = matches!(
                 &policy,
@@ -381,7 +374,7 @@ fn assemble(
                 session_affinity_mode,
                 affinity,
                 hosted_occupancy,
-                candidate_policy,
+                lora,
                 routing_context: Some(load_context),
             })
         }
@@ -394,7 +387,7 @@ mod policy_input_tests {
     use dynamo_lora::{LoraRoutingTable, LoraStateTracker};
 
     #[test]
-    fn candidate_policy_requires_supported_hosted_mode() {
+    fn lora_policy_requires_supported_hosted_mode() {
         for mode in [
             RouterMode::Direct,
             RouterMode::LeastLoaded,
@@ -405,7 +398,7 @@ mod policy_input_tests {
                     LoraRoutingTable::new(),
                     LoraStateTracker::new(),
                 )),
-                Arc::new(LoadEstimator::new()),
+                LoraDemand::new(Arc::new(LoadEstimator::new())),
                 RouterMode::RoundRobin,
                 None,
             )
@@ -426,7 +419,7 @@ mod policy_input_tests {
                     LoraRoutingTable::new(),
                     LoraStateTracker::new(),
                 )),
-                Arc::new(LoadEstimator::new()),
+                LoraDemand::new(Arc::new(LoadEstimator::new())),
                 RouterMode::RoundRobin,
                 None,
             )
