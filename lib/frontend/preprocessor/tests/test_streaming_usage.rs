@@ -1125,11 +1125,7 @@ async fn test_multimodal_counts_on_every_metrics_frame() {
         false,
         false,
         None,
-        MultimodalCounts {
-            image: 2,
-            video: 1,
-            audio: 0,
-        },
+        MultimodalCounts::new(2, 1, 0),
     );
     let chunks: Vec<_> = transformed_stream.collect().await;
 

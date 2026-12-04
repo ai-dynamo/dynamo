@@ -17,15 +17,23 @@ pub const IMAGE_FETCH_NOT_FOUND_MESSAGE: &str = "Image download returned HTTP 40
 use anyhow::{Context, Result};
 use dynamo_protocols::types::ChatCompletionRequestMessageContentPartImage;
 
+/// Encoded media bytes with their transfer encoding.
 pub use common::EncodedMediaData;
+/// Decodes encoded media into tensors and metadata.
 pub use decoders::Decoder;
-pub use loader::{MediaFetcherPolicy, MediaLoader, max_data_url_bytes};
+#[cfg(feature = "mm-routing")]
+pub(crate) use loader::MediaFetcherPolicy;
+pub(crate) use loader::MediaLoader;
+/// Largest data URL, in bytes, that the media loader accepts.
+pub use loader::max_data_url_bytes;
 #[cfg(feature = "mm-routing")]
 pub(crate) use loader::{is_policy_rejection, map_fetch_error};
 
-pub use rdma::{DecodedMediaData, RdmaMediaDataDescriptor, get_nixl_agent, get_nixl_metadata};
+/// Decoded media bytes and metadata ready for RDMA transfer.
+pub use rdma::DecodedMediaData;
 
 #[doc(hidden)]
+/// Whether the optional libjpeg-turbo decoder is available.
 pub fn libjpeg_turbo_available() -> bool {
     jpeg_turbo::available()
 }

@@ -237,6 +237,7 @@ impl ImageRoutingProcessor {
         }
     }
 
+    /// The model id this processor was built for.
     pub fn model_id(&self) -> &str {
         &self.model_id
     }

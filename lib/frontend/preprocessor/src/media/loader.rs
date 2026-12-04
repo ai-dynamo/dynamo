@@ -443,6 +443,7 @@ impl LoaderCache {
         }
     }
 
+    #[cfg(all(test, feature = "testing-nixl"))]
     fn len(&self) -> usize {
         self.lru.len()
     }
@@ -545,8 +546,8 @@ impl MediaLoader {
     /// Test-only constructor that lets a unit test build a `MediaLoader` with
     /// an explicit byte budget (bypassing the env-var read in `new`).
     /// Pass 0 to disable.
-    #[cfg(test)]
-    pub fn with_cache_budget_bytes(
+    #[cfg(all(test, feature = "testing-nixl"))]
+    pub(crate) fn with_cache_budget_bytes(
         media_decoder: MediaDecoder,
         media_fetcher: Option<MediaFetcher>,
         budget_bytes: u64,
@@ -560,12 +561,14 @@ impl MediaLoader {
         Ok(loader)
     }
 
-    /// Number of entries currently held in the cache (test/observability helper).
-    pub fn cache_len(&self) -> usize {
+    /// Number of entries currently held in the cache.
+    #[cfg(all(test, feature = "testing-nixl"))]
+    pub(crate) fn cache_len(&self) -> usize {
         self.cache.as_ref().map(|c| c.lock().len()).unwrap_or(0)
     }
 
-    pub async fn fetch_and_decode_media_part(
+    #[cfg(test)]
+    pub(crate) async fn fetch_and_decode_media_part(
         &self,
         oai_content_part: &ChatCompletionRequestUserMessageContentPart,
         media_io_kwargs: Option<&MediaDecoder>,

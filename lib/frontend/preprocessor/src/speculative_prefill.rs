@@ -117,7 +117,8 @@ pub(crate) struct SpeculativePrefillRequest {
 }
 
 impl SpeculativePrefillRequest {
-    pub fn new(messages: Vec<ChatCompletionRequestMessage>) -> Self {
+    #[cfg(test)]
+    fn new(messages: Vec<ChatCompletionRequestMessage>) -> Self {
         Self {
             messages,
             ..Default::default()

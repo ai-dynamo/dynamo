@@ -9,9 +9,10 @@
 #![cfg_attr(not(feature = "media-ffmpeg"), allow(dead_code))]
 
 mod config;
-pub(super) mod dmm;
+pub(crate) mod dmm;
+/// Per-family image token counting and routing prompt layout.
 pub mod image;
-pub(super) mod nemotron;
+pub(crate) mod nemotron;
 mod qwen3;
 
 use std::{path::Path, sync::Arc};

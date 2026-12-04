@@ -43,6 +43,7 @@ pub struct RequestEnvelope {
 }
 
 impl RequestEnvelope {
+    /// Build the envelope from the model deployment card's identity and limits.
     pub fn from_card(card: &ModelDeploymentCard) -> Self {
         let token_budget = card
             .runtime_config

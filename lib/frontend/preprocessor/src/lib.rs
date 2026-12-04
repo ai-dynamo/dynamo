@@ -8,26 +8,31 @@
 
 pub mod backend;
 mod edit;
+/// Loading, decoding, and RDMA transport of request media.
 pub mod media;
 pub(crate) mod mistral_grammar;
 #[cfg(feature = "mm-routing")]
+/// Multimodal-aware KV routing helpers.
 pub mod mm_routing;
 
 #[cfg(all(test, feature = "mm-routing"))]
 mod glm5_next_tests;
+/// Applies per-request tool-call parsing options to a request.
 pub mod parsing_options;
+/// Prompt rendering and request media access.
 pub mod prompt;
+/// Per-request context shared by the preprocessor and the HTTP layer.
 pub mod request_envelope;
+/// Carries request metrics through the request context.
 pub mod request_metrics;
-pub mod speculative_prefill;
+pub(crate) mod speculative_prefill;
+/// Builds structural tags (grammar constraints) for guided decoding.
 pub mod structural_tag;
-pub use structural_tag::structural_tag_parser_names;
-pub mod tool_choice;
-pub mod tools;
-
 #[cfg(test)]
 #[path = "../../../runtime/src/test_utils.rs"]
 mod test_utils;
+/// Resolves tool choice into guided decoding constraints.
+pub mod tool_choice;
 
 use anyhow::Context;
 use anyhow::{Result, bail};
@@ -138,6 +143,7 @@ fn into_token_ids(encoding: Encoding) -> Vec<TokenIdType> {
     }
 }
 
+/// Error: a System One prompt uses more tokens than the remaining prompt budget.
 #[derive(Debug, thiserror::Error)]
 #[error("prompt has {tokens} tokens but the remaining System One prompt limit is {limit}")]
 pub struct SystemOnePromptTooLong {
@@ -145,6 +151,7 @@ pub struct SystemOnePromptTooLong {
     pub(crate) limit: usize,
 }
 
+/// Error: the prompt needs more encoded text bytes than the remaining validation budget.
 #[derive(Debug, thiserror::Error)]
 #[error("prompt validation needs {bytes} encoded text bytes; the remaining limit is {limit}")]
 pub struct SystemOneEncodingTooLarge {
@@ -152,10 +159,15 @@ pub struct SystemOneEncodingTooLarge {
     pub(crate) limit: usize,
 }
 
+/// Error: the model is not usable for System One requests.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct SystemOneModelIncompatible(pub &'static str);
+pub struct SystemOneModelIncompatible(
+    /// Client-safe reason the model is incompatible.
+    pub &'static str,
+);
 
+/// Error: the tokenizer cannot tell this request's candidate labels apart.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "model tokenizer supports only the first {validated_candidates} of {requested_candidates} candidate labels for this request as distinct single tokens at the answer position; reduce candidates or select another model"
@@ -643,8 +655,9 @@ mod embedding_base64_transport_tests {
     }
 }
 
-pub const ANNOTATION_FORMATTED_PROMPT: &str = "formatted_prompt";
-pub const ANNOTATION_TOKEN_IDS: &str = "token_ids";
+pub(crate) const ANNOTATION_FORMATTED_PROMPT: &str = "formatted_prompt";
+pub(crate) const ANNOTATION_TOKEN_IDS: &str = "token_ids";
+/// Runtime-config key holding the model's default thinking mode.
 pub const DEFAULT_THINKING_MODE_RUNTIME_KEY: &str = "default_thinking_mode";
 
 /// Drain a standalone router's forwarded `routing_data` onto this request's tracker so the
@@ -1596,12 +1609,21 @@ struct MediaFetchTask<'a> {
 /// Derived from `multi_modal_data`, so independent of the `mm-routing` feature.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MultimodalCounts {
-    pub image: usize,
-    pub video: usize,
-    pub audio: usize,
+    pub(crate) image: usize,
+    pub(crate) video: usize,
+    pub(crate) audio: usize,
 }
 
 impl MultimodalCounts {
+    /// Build the per-request media counts reported on the metrics annotation.
+    pub fn new(image: usize, video: usize, audio: usize) -> Self {
+        Self {
+            image,
+            video,
+            audio,
+        }
+    }
+
     /// Count `image_url` / `video_url` / `audio_url` parts (vec length per modality).
     fn from_preprocessed(request: &PreprocessedRequest) -> Self {
         let count = |key: &str| {
@@ -1734,7 +1756,9 @@ static DIM_FETCH_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
             .expect("dim-fetch http client construction failed")
     });
 
+/// Context key that keeps an omitted `max_tokens` absent instead of defaulting it.
 pub const PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY: &str = "dynamo.llm.preserve_omitted_max_tokens";
+/// Context key carrying the request's tool-call parsing options.
 pub const REQUEST_PARSING_OPTIONS_CONTEXT_KEY: &str = "dynamo.llm.request_parsing_options";
 
 const EMBEDDING_ADD_SPECIAL_TOKENS_ENV: &str = "DYN_EMBEDDING_TOKENIZATION_ADD_SPECIAL_TOKENS";
@@ -1849,8 +1873,10 @@ fn custom_transport_error(message: &'static str) -> anyhow::Error {
         .into()
 }
 
+/// Client-facing message for workers that cannot serve custom JSON multimodal content.
 pub const CUSTOM_CONTENT_UNSUPPORTED: &str = "Selected workers do not support custom JSON multimodal content; use an aggregated Python vLLM worker with --enable-multimodal";
 
+/// Whether the request carries custom JSON multimodal content parts.
 pub fn has_custom_content(request: &impl OAIChatLikeRequest) -> bool {
     request
         .typed_messages()
@@ -2094,6 +2120,8 @@ impl EmbeddingTokenizerState {
     }
 }
 
+/// Converts OpenAI requests into engine requests and engine token streams
+/// back into OpenAI responses.
 pub struct OpenAIPreprocessor {
     envelope: RequestEnvelope,
     /// Vocabulary ID of a standalone reasoning opener, when the model has one.
@@ -2173,6 +2201,7 @@ pub struct OpenAIPreprocessor {
     routing_prepend_bos: Option<dynamo_frontend_protocols::TokenIdType>,
 }
 
+/// Context key carrying the LoRA adapter name selected for a request.
 pub const LORA_NAME_CONTEXT_KEY: &str = "discovery.lora_name";
 
 /// Exclusive bound for client token ids: the larger of the model's vocab size
@@ -2935,11 +2964,13 @@ impl OpenAIPreprocessor {
             .is_some_and(|effort| effort != "none")
     }
 
+    /// Build a chat preprocessor, using the card's own tokenizer and prompt formatter.
     pub fn new(mdc: ModelDeploymentCard) -> Result<Arc<Self>> {
         let tokenizer = mdc.tokenizer()?;
         Self::new_with_model_formatter(mdc, tokenizer, None, None)
     }
 
+    /// Build a chat preprocessor from a card and an already-loaded tokenizer.
     pub fn new_with_model_formatter(
         mdc: ModelDeploymentCard,
         tokenizer: dynamo_tokenizers::Tokenizer,
@@ -2979,6 +3010,7 @@ impl OpenAIPreprocessor {
         )
     }
 
+    /// Build the preprocessor used by the legacy completions pipeline.
     pub fn new_for_completions(
         mdc: ModelDeploymentCard,
         tokenizer: dynamo_tokenizers::Tokenizer,
@@ -2995,6 +3027,7 @@ impl OpenAIPreprocessor {
         )
     }
 
+    /// Build a chat preprocessor from explicit prompt formatter and tokenizer parts.
     pub fn new_with_parts(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
@@ -4059,6 +4092,9 @@ impl OpenAIPreprocessor {
         invalid_argument_error(message)
     }
 
+    /// Render the request's prompt with the model's chat template.
+    ///
+    /// Returns `None` for token-input requests, which have no template to apply.
     pub fn apply_template<
         R: OAIChatLikeRequest
             + AnnotationsProvider
@@ -6402,6 +6438,8 @@ impl OpenAIPreprocessor {
         })
     }
 
+    /// Turn the backend's response stream into the OpenAI response stream,
+    /// running the reasoning and tool-call parsers and folding in usage data.
     pub fn transform_postprocessor_stream<S, Resp>(
         stream: S,
         generator: Box<dyn DeltaGeneratorExt<Resp>>,
@@ -10330,10 +10368,15 @@ pub mod test_fixtures {
             .unwrap()
     }
 
+    /// Engine that replays a canned tool-call body through the real preprocessor.
     pub struct UnifiedReplayEngine {
+        /// Preprocessor the HTTP tests drive.
         pub preprocessor: Arc<OpenAIPreprocessor>,
+        /// Native body the fake model would have produced.
         pub native: String,
+        /// JSON arguments the fake model would have produced.
         pub arguments: String,
+        /// Gate each replay stage on a permit so tests can pause the stream.
         pub release: Option<Arc<tokio::sync::Semaphore>>,
     }
 
@@ -20683,13 +20726,23 @@ mod tests {
             let limit = 1024 * 1024;
             let mut builder = PreprocessedRequest::builder();
             preprocessor
-                .gather_multi_modal_data_with_image_tokens(&request_with_data_url(limit), &mut builder, None, &[])
+                .gather_multi_modal_data_with_image_tokens(
+                    &request_with_data_url(limit),
+                    &mut builder,
+                    None,
+                    &[],
+                )
                 .await
                 .expect("a data: URL at the cap is accepted");
 
             let mut builder = PreprocessedRequest::builder();
             let error = preprocessor
-                .gather_multi_modal_data_with_image_tokens(&request_with_data_url(limit + 1), &mut builder, None, &[])
+                .gather_multi_modal_data_with_image_tokens(
+                    &request_with_data_url(limit + 1),
+                    &mut builder,
+                    None,
+                    &[],
+                )
                 .await
                 .expect_err("a data: URL over the cap is rejected");
             let dynamo_error = error

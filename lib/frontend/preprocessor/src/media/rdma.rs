@@ -41,6 +41,7 @@ pub(crate) struct MediaTensorInfo {
 
 // Decoded media data (image RGB, video frames pixels, ...)
 #[derive(Debug)]
+/// Decoded media bytes and metadata ready for RDMA transfer.
 pub struct DecodedMediaData {
     pub(crate) data: SystemStorage,
     pub(crate) tensor_info: MediaTensorInfo,
@@ -350,7 +351,10 @@ impl DecodedMediaData {
         self.content_hash = content_hash_for_storage(&self.tensor_info, &self.data, hash_video);
     }
 
-    pub(crate) fn into_rdma_descriptor(self, nixl_agent: &NixlAgent) -> Result<RdmaMediaDataDescriptor> {
+    pub(crate) fn into_rdma_descriptor(
+        self,
+        nixl_agent: &NixlAgent,
+    ) -> Result<RdmaMediaDataDescriptor> {
         let source_storage = self.data;
         let content_hash = self.content_hash.map(|hash| format!("{hash:016x}"));
         let registered = nixl::register_with_nixl(source_storage, nixl_agent, None)

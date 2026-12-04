@@ -6,12 +6,14 @@ use base64::{Engine as _, engine::general_purpose};
 
 // Raw encoded media data (.png, .mp4, ...), optionally b64-encoded
 #[derive(Debug)]
+/// Encoded media bytes together with the encoding they are in.
 pub struct EncodedMediaData {
     pub(crate) bytes: Vec<u8>,
     pub(crate) b64_encoded: bool,
 }
 
 impl EncodedMediaData {
+    /// Wrap already-encoded bytes (an image or video file) for decoding.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
             bytes,

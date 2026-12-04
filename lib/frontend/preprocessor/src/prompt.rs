@@ -31,7 +31,6 @@ use dynamo_model_card::model_card::{
     ModelDeploymentCard, PromptFormatterArtifact, TekkenMetadata, TokenizerKind,
 };
 
-pub use dynamo_frontend_protocols::openai::responses::is_kimi_k3_prompt_hint;
 pub(crate) use dynamo_frontend_protocols::openai::responses::{
     PromptToolHistory, ToolResultIndices,
 };
@@ -42,7 +41,9 @@ pub(crate) use dynamo_frontend_protocols::openai::responses::{
 ///
 /// Opaque JSON: the frontend only interprets it when it owns decoding, so options
 /// belonging to the worker pass through untouched.
+/// Per-request media IO options that the renderer must not see.
 pub trait MediaRequestExt {
+    /// Media IO options attached to the request, when present.
     fn media_io_kwargs(&self) -> Option<&serde_json::Value>;
 }
 
