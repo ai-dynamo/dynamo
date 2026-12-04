@@ -23,7 +23,6 @@ use dynamo_kv_router::config::{
     KvRouterConfig as RsKvRouterConfig, apply_deprecated_overlap_score_weight_override,
 };
 use dynamo_llm::entrypoint::EngineConfig as RsEngineConfig;
-use dynamo_llm::entrypoint::HttpFrontend;
 use dynamo_llm::entrypoint::input::Input;
 use dynamo_mocker_engine::make_mocker_engine;
 use dynamo_model_card::frontend_config::{
@@ -1072,19 +1071,11 @@ pub fn run_input<'p>(
     )
     .map_err(PyValueError::new_err)?;
     crate::future_into_py(py, async move {
-        if matches!(&input_enum, Input::Http) {
-            HttpFrontend::default()
-                .frontend_route_extensions(frontend_route_extensions)
-                .plugins(plugins)
-                .run(distributed_runtime.inner.clone(), engine_config.inner)
-                .await
-                .map_err(to_pyerr)?;
-            return Ok(());
-        }
-        dynamo_llm::entrypoint::input::run_input_with_frontend_route_extensions(
+        dynamo_llm::entrypoint::input::run_input_with_plugins_and_extensions(
             distributed_runtime.inner.clone(),
             input_enum,
             engine_config.inner,
+            plugins,
             frontend_route_extensions,
         )
         .await
@@ -1102,8 +1093,8 @@ fn validate_router_plugin_input(
         if !is_kv_routing {
             return Err("linked router plugins require --router-mode kv");
         }
-        if !matches!(input, Input::Http) {
-            return Err("linked router plugins require HTTP frontend input");
+        if matches!(input, Input::Endpoint(_)) {
+            return Err("linked router plugins require a frontend input");
         }
     }
     Ok(())
@@ -1166,13 +1157,18 @@ mod plugin_input_tests {
         let plugins = RouterPlugins::default()
             .with_worker_selection(dynamo_router_policies::default_factory());
         assert!(validate_router_plugin_input(&plugins, &Input::Http, true).is_ok());
+        assert!(validate_router_plugin_input(&plugins, &Input::Grpc, true).is_ok());
         assert_eq!(
             validate_router_plugin_input(&plugins, &Input::Http, false),
             Err("linked router plugins require --router-mode kv")
         );
         assert_eq!(
-            validate_router_plugin_input(&plugins, &Input::Grpc, true),
-            Err("linked router plugins require HTTP frontend input")
+            validate_router_plugin_input(
+                &plugins,
+                &Input::Endpoint("dyn://ns.comp.ep".to_string()),
+                true,
+            ),
+            Err("linked router plugins require a frontend input")
         );
     }
 }

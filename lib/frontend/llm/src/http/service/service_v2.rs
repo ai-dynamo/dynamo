@@ -3,50 +3,47 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env::var;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::http::{Response, Version, header};
+use axum::http::{Version, header};
 use axum::response::IntoResponse;
 
 use super::RouteDoc;
 use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
 };
-use super::metrics;
-use super::metrics::{register_frontend_metrics_start_time_metric, register_model_ready_metric};
-use super::worker_metrics::register_worker_metrics;
+use crate::frontend_input::{
+    FrontendCore, FrontendCoreConfig, FrontendHandle, SystemRoutes, admin_api_enabled_from_env,
+    default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
+    spawn_admin_listener, spawn_rl_listener, system_trace_layer,
+};
 use anyhow::Result;
 use derive_builder::Builder;
 use dynamo_discovery::ModelManager;
-use dynamo_discovery::lora::register_lora_allocation_metrics;
 use dynamo_http_server::lifecycle::{
     InflightPermit, ServiceObserver, ServiceStage, echo_request_id_header, track_inflight_response,
 };
 use dynamo_http_server::server::{HttpServer, HttpServerConfig, listen_socket_addr};
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::endpoint_type::EndpointType;
+use dynamo_model_card::model_type::ModelType;
 use dynamo_model_card::reasoning_field::ReasoningField;
 use dynamo_model_card::request_template::RequestTemplate;
-use dynamo_router_host::metrics::{RoutingOverheadMetrics, register_router_queue_metrics};
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::config::environment_names::llm as env_llm;
 use dynamo_runtime::discovery::Discovery;
-use dynamo_runtime::logging::{make_inference_request_span, make_system_request_span};
-use dynamo_runtime::metrics::{
-    frontend_perf::ensure_frontend_perf_metrics_registered_prometheus,
-    request_plane::ensure_request_plane_metrics_registered_prometheus,
-    tokio_perf::{ensure_tokio_perf_metrics_registered_prometheus, tokio_metrics_and_canary_loop},
-    transport_metrics::ensure_transport_metrics_registered_prometheus,
-};
+use dynamo_runtime::logging::make_inference_request_span;
+use dynamo_runtime::metrics::tokio_perf::tokio_metrics_and_canary_loop;
 use std::net::SocketAddr;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
@@ -252,11 +249,7 @@ fn bounded_systemone_limit(env_name: &'static str, default: usize, maximum: usiz
 }
 
 /// Typed config needed only to construct HTTP shared state.
-///
-/// `MetricsConfig` initializes the per-service metrics object, while
-/// `FrontendApiConfig` is retained in `State` for route and handler decisions.
 struct StateConfig {
-    metrics_config: MetricsConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
     anthropic_api_enabled: bool,
@@ -482,22 +475,17 @@ impl StateFlags {
 }
 
 impl State {
-    fn new(
-        manager: Arc<ModelManager>,
-        discovery_client: Arc<dyn Discovery>,
-        cancel_token: CancellationToken,
-        config: StateConfig,
-    ) -> Self {
+    fn from_frontend(frontend: &FrontendHandle, config: StateConfig) -> Self {
         let systemone_max_inflight_branches = bounded_systemone_limit(
             env_llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             DEFAULT_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             MAX_SYSTEMONE_INFLIGHT_BRANCHES,
         );
         Self {
-            manager,
-            metrics: Arc::new(Metrics::new_with_prefix(config.metrics_config.prefix())),
-            discovery_client,
-            service_observer: Arc::new(ServiceObserver::default()),
+            manager: frontend.catalog().clone(),
+            metrics: frontend.request_metrics().clone(),
+            discovery_client: frontend.discovery().clone(),
+            service_observer: frontend.lifecycle().observer().clone(),
             nvext_enabled: config.nvext_enabled,
             flags: StateFlags {
                 chat_endpoints_enabled: AtomicBool::new(false),
@@ -517,7 +505,7 @@ impl State {
                 systemone_endpoints_enabled: AtomicBool::new(false),
                 batch_endpoints_enabled: AtomicBool::new(false),
             },
-            cancel_token,
+            cancel_token: frontend.cancel_token().clone(),
             frontend_api_config: config.frontend_api_config,
             responses_api_enabled: config.responses_api_enabled,
             anthropic_api_enabled: config.anthropic_api_enabled,
@@ -755,7 +743,7 @@ pub struct HttpService {
     tls_key_path: Option<PathBuf>,
     tls_client_ca_cert_path: Option<PathBuf>,
     route_docs: Vec<RouteDoc>,
-    /// Worker capabilities accepted by the mounted engine-native Generate routes.
+    #[cfg(test)]
     generate_engine_capabilities: Vec<&'static str>,
     /// RL worker discovery router, served on a dedicated port when enabled.
     rl_router: Option<axum::Router>,
@@ -763,10 +751,44 @@ pub struct HttpService {
     /// Admin routes, served on their own listener when enabled.
     admin: Option<AdminListener>,
     frontend_load_target: Option<FrontendLoadTarget>,
-    /// The registry the HTTP service's own metrics are registered into.
-    prometheus_registry: prometheus::Registry,
-    /// Keeps `prometheus_registry` attached to the DRT's metrics tree while any clone of this service lives.
-    _drt_metrics_attachment: Option<Arc<dynamo_runtime::metrics::AttachedPrometheusRegistry>>,
+    /// Shared frontend state (metrics registry, DRT metrics attachment,
+    /// lifecycle, and catalog) created for standalone use.
+    frontend: Arc<FrontendHandle>,
+}
+
+/// Lean HTTP transport constructed by a frontend host.
+///
+/// The host owns TLS setup, metrics registration, the model catalog, load
+/// publishing, admin and RL listeners, and two-phase graceful drain.
+#[derive(Clone)]
+pub(crate) struct HostedHttpService {
+    state: Arc<State>,
+    router: axum::Router,
+    port: u16,
+    host: String,
+    tls: Option<TlsAcceptor>,
+    route_docs: Vec<RouteDoc>,
+}
+
+impl HostedHttpService {
+    pub(crate) fn route_docs(&self) -> &[RouteDoc] {
+        &self.route_docs
+    }
+
+    pub(crate) fn sync_model_endpoints(&self, served: &mut ModelType) -> Result<()> {
+        sync_model_endpoints_for_state(&self.state, served)
+    }
+
+    pub(crate) fn enable_in_process_model_endpoints(&self) -> Result<()> {
+        enable_in_process_endpoints_for_state(&self.state)
+    }
+
+    pub(crate) async fn run(self, shutdown: impl Future<Output = Duration>) -> Result<()> {
+        let server =
+            HttpServer::prepare_with_tls(self.router, &self.host, self.port, self.tls, None)
+                .await?;
+        server.serve_with_shutdown(shutdown).await
+    }
 }
 
 /// Admin routes and the address they are served on.
@@ -923,24 +945,6 @@ pub struct HttpServiceConfig {
     streaming_backend_error_check: BackendErrorCheck,
 }
 
-fn default_rl_port() -> u16 {
-    std::env::var("DYN_RL_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8001)
-}
-
-fn default_admin_host() -> String {
-    std::env::var(env_llm::DYN_FRONTEND_ADMIN_HOST).unwrap_or_else(|_| "127.0.0.1".to_string())
-}
-
-fn default_admin_port() -> u16 {
-    std::env::var(env_llm::DYN_FRONTEND_ADMIN_PORT)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8002)
-}
-
 impl HttpService {
     pub fn builder() -> HttpServiceConfigBuilder {
         HttpServiceConfigBuilder::default()
@@ -951,7 +955,7 @@ impl HttpService {
     /// `tests/http_metrics.rs`.
     #[doc(hidden)]
     pub fn prometheus_registry(&self) -> &prometheus::Registry {
-        &self.prometheus_registry
+        self.frontend.registry()
     }
 
     pub fn state_clone(&self) -> Arc<State> {
@@ -966,6 +970,12 @@ impl HttpService {
         self.state().manager()
     }
 
+    #[cfg(test)]
+    pub(crate) fn sync_model_endpoints(&self, served: &mut ModelType) -> Result<()> {
+        sync_model_endpoints_for_state(&self.state, served)
+    }
+
+    #[cfg(test)]
     pub(crate) fn generate_engine_capabilities(&self) -> Vec<&'static str> {
         self.generate_engine_capabilities.clone()
     }
@@ -1075,21 +1085,7 @@ impl HttpService {
         let Some(admin) = self.admin.clone() else {
             return Ok(());
         };
-        let listener = dynamo_http_server::server::bind_listener(admin.addr)
-            .map_err(|e| anyhow::anyhow!("Failed to bind admin listener on {}: {e}", admin.addr))?;
-        tracing::info!(address = %admin.addr, "Admin listener started");
-        let admin_cancel = cancel_token.child_token();
-        tokio::spawn(dynamo_http_server::server::serve(
-            listener,
-            tls,
-            admin.router,
-            dynamo_http_server::server::write_idle_timeout(),
-            async move {
-                admin_cancel.cancelled_owned().await;
-                Duration::ZERO
-            },
-        ));
-        Ok(())
+        spawn_admin_listener(admin.router, admin.addr, tls, cancel_token)
     }
 
     async fn spawn_rl_listener_if_configured(
@@ -1099,34 +1095,7 @@ impl HttpService {
         let Some(rl_router) = self.rl_router.clone() else {
             return Ok(());
         };
-        let rl_addr = listen_socket_addr(&self.host, self.rl_port)?;
-        // Bind eagerly and fail fast: when RL discovery is enabled, a bind failure
-        // should abort service startup rather than silently leave RL discovery
-        // unavailable while the main HTTP service keeps running.
-        let listener = tokio::net::TcpListener::bind(rl_addr).await.map_err(|e| {
-            tracing::error!(
-                address = %rl_addr,
-                error = %e,
-                "Failed to bind RL worker discovery listener"
-            );
-            anyhow::anyhow!("Failed to bind RL worker discovery listener on {rl_addr}: {e}")
-        })?;
-        tracing::info!(
-            address = %rl_addr,
-            "RL worker discovery listener started"
-        );
-        let rl_cancel = cancel_token.child_token();
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, rl_router)
-                .with_graceful_shutdown(async move {
-                    rl_cancel.cancelled_owned().await;
-                })
-                .await
-            {
-                tracing::error!("RL worker discovery listener error: {e}");
-            }
-        });
-        Ok(())
+        spawn_rl_listener(rl_router, &self.host, self.rl_port, cancel_token).await
     }
 
     /// Documentation of exposed HTTP endpoints
@@ -1160,14 +1129,8 @@ impl HttpService {
     }
 }
 
-/// Environment variable to set the metrics endpoint path (default: `/metrics`)
-static HTTP_SVC_METRICS_PATH_ENV: &str = "DYN_HTTP_SVC_METRICS_PATH";
 /// Environment variable to set the models endpoint path (default: `/v1/models`)
 static HTTP_SVC_MODELS_PATH_ENV: &str = "DYN_HTTP_SVC_MODELS_PATH";
-/// Environment variable to set the health endpoint path (default: `/health`)
-static HTTP_SVC_HEALTH_PATH_ENV: &str = "DYN_HTTP_SVC_HEALTH_PATH";
-/// Environment variable to set the live endpoint path (default: `/live`)
-static HTTP_SVC_LIVE_PATH_ENV: &str = "DYN_HTTP_SVC_LIVE_PATH";
 /// Environment variable to set the chat completions endpoint path (default: `/v1/chat/completions`)
 static HTTP_SVC_CHAT_PATH_ENV: &str = "DYN_HTTP_SVC_CHAT_PATH";
 /// Environment variable to set the completions endpoint path (default: `/v1/completions`)
@@ -1204,6 +1167,64 @@ pub(super) static SGLANG_ENABLE_GENERATE_ENV: &str = "DYN_SGLANG_ENABLE_GENERATE
 pub(super) static HTTP_SVC_SGLANG_GENERATE_PATH_ENV: &str = "DYN_HTTP_SVC_SGLANG_GENERATE_PATH";
 /// Environment variable to set the System One endpoint path (default: `/v1/systemone`).
 pub(super) static HTTP_SVC_SYSTEMONE_PATH_ENV: &str = "DYN_HTTP_SVC_SYSTEMONE_PATH";
+/// The engine-native generate capabilities enabled by environment switches or
+/// `enable_engine_apis`.
+pub(crate) fn generate_engine_capabilities(enable_engine_apis: bool) -> Result<Vec<&'static str>> {
+    Ok(configured_generate_routes(enable_engine_apis)?
+        .iter()
+        .map(|(_, format)| format.capability())
+        .collect())
+}
+
+fn enable_endpoint_for_state(
+    state: &State,
+    endpoint_type: EndpointType,
+    enable: bool,
+) -> Result<()> {
+    if matches!(endpoint_type, EndpointType::Batch | EndpointType::SystemOne) {
+        anyhow::bail!(
+            "{} endpoint availability is fixed when the HTTP service is built",
+            endpoint_type.as_str()
+        );
+    }
+
+    state.flags.set(&endpoint_type, enable);
+    tracing::info!(
+        "{} endpoints {}",
+        endpoint_type.as_str(),
+        if enable { "enabled" } else { "disabled" }
+    );
+    Ok(())
+}
+
+fn sync_model_endpoints_for_state(state: &State, served: &mut ModelType) -> Result<()> {
+    let manager = state.manager();
+    let present = ModelType::all()
+        .units()
+        .into_iter()
+        .filter(|unit| manager.has_models_of_type(*unit))
+        .fold(ModelType::empty(), |present, unit| present | unit);
+    let wanted = present.as_endpoint_types();
+    let current = served.as_endpoint_types();
+    for endpoint_type in current.iter().filter(|e| !wanted.contains(e)) {
+        enable_endpoint_for_state(state, *endpoint_type, false)?;
+    }
+    for endpoint_type in wanted.iter().filter(|e| !current.contains(e)) {
+        enable_endpoint_for_state(state, *endpoint_type, true)?;
+    }
+    *served = present;
+    Ok(())
+}
+
+fn enable_in_process_endpoints_for_state(state: &State) -> Result<()> {
+    for endpoint_type in EndpointType::all() {
+        if !matches!(endpoint_type, EndpointType::Batch | EndpointType::SystemOne) {
+            enable_endpoint_for_state(state, endpoint_type, true)?;
+        }
+    }
+    Ok(())
+}
+
 /// Resolve legacy backend switches once; readiness and routing use the same formats.
 fn configured_generate_routes(
     enable_engine_apis: bool,
@@ -1279,6 +1300,15 @@ fn append_route_docs(
     Ok(())
 }
 
+struct BuiltHttpTransport {
+    state: Arc<State>,
+    router: axum::Router,
+    all_docs: Vec<RouteDoc>,
+    seen_route_docs: HashSet<(axum::http::Method, String)>,
+    #[cfg(test)]
+    generate_engine_capabilities: Vec<&'static str>,
+}
+
 impl HttpServiceConfigBuilder {
     pub fn add_frontend_route_extension<F>(mut self, extension: F) -> Self
     where
@@ -1297,41 +1327,130 @@ impl HttpServiceConfigBuilder {
         self
     }
 
+    /// Build a lean HTTP transport backed by a frontend host.
+    ///
+    /// The host owns TLS, metrics registration, the model catalog, admin and RL
+    /// listeners, frontend load publishing, and two-phase graceful drain.
+    pub(crate) fn build_hosted(
+        self,
+        frontend: Arc<FrontendHandle>,
+        tls: Option<TlsAcceptor>,
+        system_routes: SystemRoutes,
+    ) -> Result<HostedHttpService, anyhow::Error> {
+        let config: HttpServiceConfig = self.build_internal()?;
+        let built = Self::build_transport(&config, &frontend, system_routes)?;
+        Ok(HostedHttpService {
+            state: built.state,
+            router: built.router,
+            port: config.port,
+            host: config.host,
+            tls,
+            route_docs: built.all_docs,
+        })
+    }
+
     pub fn build(self) -> Result<HttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
+        let core = FrontendCore::new(FrontendCoreConfig {
+            metrics_prefix: config.metrics_config.prefix(),
+            cancel_token: config.cancel_token.clone(),
+            discovery: config.discovery.clone(),
+            runtime_metrics: config.drt_metrics.clone(),
+            router_id: config
+                .drt_discovery
+                .as_ref()
+                .map(|discovery| discovery.instance_id()),
+        })?;
+        let frontend = core.handle().clone();
+        let system_routes = frontend.build_system_routes(&config.frontend_route_extensions)?;
+        let mut built = Self::build_transport(&config, &frontend, system_routes)?;
+
+        // Admin routes are served on their own listener, so they are documented after the
+        // inference port's `/openapi.json` is built: `route_docs()` lists them, that spec does not.
+        // TODO: Add authentication to the admin listener.
+        let admin_api_enabled = config.enable_admin_api || admin_api_enabled_from_env();
+        let admin = if admin_api_enabled {
+            let mut admin_router = axum::Router::new();
+            for (route_docs, route) in frontend.admin_routes() {
+                append_route_docs(&mut built.all_docs, &mut built.seen_route_docs, route_docs)?;
+                admin_router = admin_router.merge(route);
+            }
+            Some(AdminListener {
+                router: system_trace_layer(admin_router),
+                addr: listen_socket_addr(&config.admin_host, config.admin_port)?,
+            })
+        } else {
+            None
+        };
+
+        let enable_rl_router = config.enable_rl || env_is_truthy("DYN_ENABLE_RL");
+        let rl_router = if enable_rl_router {
+            let Some(drt) = config.runtime.as_ref() else {
+                return Err(anyhow::anyhow!(
+                    "RL worker discovery was requested (DYN_ENABLE_RL=true \
+                     or enable_rl) but HttpServiceConfig.runtime is not set."
+                ));
+            };
+            let router = rl_routes(drt)?;
+            tracing::info!(
+                rl_port = config.rl_port,
+                "RL worker discovery enabled at /v1/rl/workers"
+            );
+            Some(router)
+        } else {
+            None
+        };
+
+        // Attach only once nothing above can fail, so a failed build leaves no
+        // registry behind on the DRT.
+        frontend.attach_to_runtime_metrics();
+
+        Ok(HttpService {
+            state: built.state,
+            router: built.router,
+            port: config.port,
+            host: config.host,
+            enable_tls: config.enable_tls,
+            tls_cert_path: config.tls_cert_path,
+            tls_key_path: config.tls_key_path,
+            tls_client_ca_cert_path: config.tls_client_ca_cert_path,
+            route_docs: built.all_docs,
+            #[cfg(test)]
+            generate_engine_capabilities: built.generate_engine_capabilities,
+            rl_router,
+            rl_port: config.rl_port,
+            admin,
+            frontend_load_target: config.runtime.map(|runtime| FrontendLoadTarget {
+                runtime,
+                namespace: crate::frontend_load::frontend_load_namespace(config.namespace),
+            }),
+            frontend,
+        })
+    }
+
+    fn build_transport(
+        config: &HttpServiceConfig,
+        frontend: &FrontendHandle,
+        embedded_system: SystemRoutes,
+    ) -> Result<BuiltHttpTransport, anyhow::Error> {
         super::image_edits::validate_config()?;
         LazyLock::force(&DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
-        let metrics_config = config.metrics_config.clone();
-        let model_ready_metrics_prefix = metrics_config.prefix();
         let frontend_api_config = config.frontend_api_config.clone();
         let anthropic_endpoints_enabled = config.enable_anthropic_endpoints;
         let systemone_enabled = frontend_api_config.systemone_enabled();
         let generate_routes = configured_generate_routes(config.enable_engine_apis)?;
+        #[cfg(test)]
         let generate_engine_capabilities = generate_routes
             .iter()
             .map(|(_, format)| format.capability())
             .collect::<Vec<_>>();
-        let model_manager = Arc::new(ModelManager::new());
-        let cancel_token = config.cancel_token.unwrap_or_default().child_token();
-        // Use the provided discovery client, or fall back to a no-op memory-backed one
-        // (for in-process modes that don't need discovery)
-        let discovery_client = config.discovery.unwrap_or_else(|| {
-            use dynamo_runtime::discovery::KVStoreDiscovery;
-            Arc::new(KVStoreDiscovery::new(
-                dynamo_runtime::storage::kv::Manager::memory(),
-                cancel_token.child_token(),
-            )) as Arc<dyn Discovery>
-        });
         // nvext is on by default; an env-truthy DISABLE var turns it off. The
         // builder flag can also force it off (e.g. tests), and wins.
         let nvext_enabled =
             config.enable_nvext && !env_is_truthy(env_llm::DYN_DISABLE_FRONTEND_NVEXT);
-        let state = Arc::new(State::new(
-            model_manager,
-            discovery_client,
-            cancel_token,
+        let state = Arc::new(State::from_frontend(
+            frontend,
             StateConfig {
-                metrics_config,
                 frontend_api_config,
                 responses_api_enabled: config.enable_responses_endpoints,
                 anthropic_api_enabled: anthropic_endpoints_enabled,
@@ -1367,70 +1486,12 @@ impl HttpServiceConfigBuilder {
             .set(&EndpointType::Generate, !generate_routes.is_empty());
         state.flags.set(&EndpointType::SystemOne, systemone_enabled);
 
-        // enable prometheus metrics
-        let registry = dynamo_metrics::request::Registry::new();
-        register_frontend_metrics_start_time_metric(&registry)?;
-        metrics::register_with_model_manager(
-            &state.metrics_clone(),
-            &registry,
-            state.manager_clone(),
-        )?;
-
-        // Readiness is evaluated from the live routing catalog at scrape time.
-        register_model_ready_metric(&registry, state.manager_clone(), model_ready_metrics_prefix)?;
-
-        register_worker_metrics(&registry, state.manager_clone())?;
-
-        // Register router queue metrics (pending requests per worker_type)
-        // These are updated by KvScheduler on enqueue/update/free
-        if let Err(e) = register_router_queue_metrics(&registry) {
-            tracing::warn!("Failed to register router queue metrics: {}", e);
-        }
-
-        if let Some(ref discovery) = config.drt_discovery {
-            let instance_id = discovery.instance_id();
-            if let Err(e) = RoutingOverheadMetrics::register(&registry, instance_id) {
-                tracing::warn!("Failed to register routing overhead metrics: {}", e);
-            }
-        }
-
-        if let Err(e) = ensure_request_plane_metrics_registered_prometheus(&registry) {
-            tracing::warn!("Failed to register request-plane metrics: {}", e);
-        }
-        if let Err(e) = ensure_frontend_perf_metrics_registered_prometheus(&registry) {
-            tracing::warn!("Failed to register frontend perf metrics: {}", e);
-        }
-        if let Err(e) = ensure_tokio_perf_metrics_registered_prometheus(&registry) {
-            tracing::warn!("Failed to register tokio perf metrics: {}", e);
-        }
-        if let Err(e) = ensure_transport_metrics_registered_prometheus(&registry) {
-            tracing::warn!("Failed to register transport metrics: {}", e);
-        }
-        if let Err(e) = register_lora_allocation_metrics(&registry) {
-            tracing::warn!("Failed to register LoRA allocation metrics: {}", e);
-        }
-
         let mut all_docs = Vec::new();
         let mut seen_route_docs = HashSet::new();
 
-        // Shared on_response callback for both system and inference routes
-        let on_response = |response: &Response<Body>, latency: Duration, _span: &tracing::Span| {
-            let status = response.status();
-            let latency_ms = latency.as_millis();
-            if status.is_server_error() || status.is_client_error() {
-                tracing::error!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");
-            } else {
-                tracing::info!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");
-            }
-        };
-
-        // System routes (health, metrics, models) — debug-level spans
+        // System routes (health, metrics, route extensions, models) — debug-level spans
         let mut system_routes = vec![
-            metrics::router(
-                registry.clone(),
-                var(HTTP_SVC_METRICS_PATH_ENV).ok(),
-                config.drt_metrics.clone(),
-            ),
+            (embedded_system.docs, embedded_system.router),
             if anthropic_endpoints_enabled {
                 super::anthropic::anthropic_models_router(
                     state.clone(),
@@ -1439,13 +1500,7 @@ impl HttpServiceConfigBuilder {
             } else {
                 super::openai::list_models_router(state.clone(), var(HTTP_SVC_MODELS_PATH_ENV).ok())
             },
-            super::health::health_check_router(state.clone(), var(HTTP_SVC_HEALTH_PATH_ENV).ok()),
-            super::health::live_check_router(state.clone(), var(HTTP_SVC_LIVE_PATH_ENV).ok()),
         ];
-        for extension in &config.frontend_route_extensions {
-            let route_set = extension(FrontendExtensionContext::new(state.clone()))?;
-            system_routes.push(route_set.into_parts());
-        }
         if let Some(gateway) = config.batch_gateway_url.as_deref() {
             system_routes.push(super::batch_proxy::router(
                 gateway,
@@ -1461,6 +1516,7 @@ impl HttpServiceConfigBuilder {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             system_router = system_router.merge(route);
         }
+
         // Inference routes (completions, chat, embeddings, etc.) — info-level spans
         let endpoint_routes = HttpServiceConfigBuilder::get_endpoints_router(
             state.clone(),
@@ -1496,7 +1552,7 @@ impl HttpServiceConfigBuilder {
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
                 .make_span_with(make_inference_request_span)
-                .on_response(on_response),
+                .on_response(log_http_response),
         );
         inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
             Arc::new(InferenceReadinessState {
@@ -1517,38 +1573,7 @@ impl HttpServiceConfigBuilder {
         );
         append_route_docs(&mut all_docs, &mut seen_route_docs, openapi_docs)?;
         system_router = system_router.merge(openapi_route);
-
-        // Admin routes are served on their own listener, so they are documented after the
-        // inference port's `/openapi.json` is built: `route_docs()` lists them, that spec does not.
-        // TODO: Add authentication to the admin listener.
-        let admin_api_enabled =
-            config.enable_admin_api || env_is_truthy(env_llm::DYN_ENABLE_FRONTEND_ADMIN_API);
-        let admin = if admin_api_enabled {
-            let mut admin_router = axum::Router::new();
-            for (route_docs, route) in [
-                super::router_policy::router_policy_router(state.manager_clone()),
-                super::busy_threshold::busy_threshold_router(state.clone(), None),
-            ] {
-                append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
-                admin_router = admin_router.merge(route);
-            }
-            Some(AdminListener {
-                router: admin_router.layer(
-                    TraceLayer::new_for_http()
-                        .make_span_with(make_system_request_span)
-                        .on_response(on_response),
-                ),
-                addr: listen_socket_addr(&config.admin_host, config.admin_port)?,
-            })
-        } else {
-            None
-        };
-
-        system_router = system_router.layer(
-            TraceLayer::new_for_http()
-                .make_span_with(make_system_request_span)
-                .on_response(on_response),
-        );
+        system_router = system_trace_layer(system_router);
 
         let router = system_router.merge(inference_router);
 
@@ -1569,64 +1594,20 @@ impl HttpServiceConfigBuilder {
                 // at the default log level.
                 TraceLayer::new_for_http()
                     .make_span_with(make_inference_request_span)
-                    .on_response(on_response),
+                    .on_response(log_http_response),
             );
         let router = router.fallback_service(unmatched_router);
 
         // Echo x-request-id from request to response headers for client correlation
         let router = router.layer(axum::middleware::from_fn(echo_request_id_header));
 
-        let enable_rl_router = config.enable_rl || env_is_truthy("DYN_ENABLE_RL");
-        let rl_router = if enable_rl_router {
-            let Some(drt) = config.runtime.as_ref() else {
-                return Err(anyhow::anyhow!(
-                    "RL worker discovery was requested (DYN_ENABLE_RL=true \
-                     or enable_rl) but HttpServiceConfig.runtime is not set."
-                ));
-            };
-            let router = super::openai::rl_router(Arc::new(drt.clone()))?;
-            tracing::info!(
-                rl_port = config.rl_port,
-                "RL worker discovery enabled at /v1/rl/workers"
-            );
-            Some(
-                router.layer(
-                    TraceLayer::new_for_http()
-                        .make_span_with(make_system_request_span)
-                        .on_response(on_response),
-                ),
-            )
-        } else {
-            None
-        };
-
-        // Attach only once nothing above can fail, so a failed build leaves no
-        // registry behind on the DRT.
-        let drt_metrics_attachment = config
-            .drt_metrics
-            .as_ref()
-            .map(|drt_metrics| Arc::new(drt_metrics.add_prometheus_registry(registry.clone())));
-
-        Ok(HttpService {
+        Ok(BuiltHttpTransport {
             state,
             router,
-            port: config.port,
-            host: config.host,
-            enable_tls: config.enable_tls,
-            tls_cert_path: config.tls_cert_path,
-            tls_key_path: config.tls_key_path,
-            tls_client_ca_cert_path: config.tls_client_ca_cert_path,
-            route_docs: all_docs,
+            all_docs,
+            seen_route_docs,
+            #[cfg(test)]
             generate_engine_capabilities,
-            rl_router,
-            rl_port: config.rl_port,
-            admin,
-            frontend_load_target: config.runtime.map(|runtime| FrontendLoadTarget {
-                runtime,
-                namespace: crate::frontend_load::frontend_load_namespace(config.namespace),
-            }),
-            prometheus_registry: registry,
-            _drt_metrics_attachment: drt_metrics_attachment,
         })
     }
 
@@ -1810,6 +1791,7 @@ impl HttpServiceConfigBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
     use dynamo_model_card::local_model::runtime_config::{
         SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
     };

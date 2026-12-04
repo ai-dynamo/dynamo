@@ -97,18 +97,43 @@ impl ServiceObserver {
         self.stage() == ServiceStage::Ready
     }
 
+    /// Return true once draining or stopping has begun.
+    pub fn is_draining_or_stopping(&self) -> bool {
+        matches!(
+            self.stage(),
+            ServiceStage::Draining | ServiceStage::Stopping
+        )
+    }
+
     /// Mark the frontend as draining.
     ///
     /// Draining makes readiness fail and causes request admission checks to
     /// reject new inference requests while existing response bodies continue.
+    /// Once entered, the stage cannot move back to `Ready`.
     pub fn start_draining(&self) {
-        tracing::info!(
-            previous_stage = ?self.stage(),
-            inflight_requests = self.inflight_count(),
-            "frontend service entering draining stage"
-        );
-        self.stage
-            .store(ServiceStage::Draining.as_u8(), Ordering::Release);
+        let mut current = self.stage.load(Ordering::Acquire);
+        loop {
+            let prev = ServiceStage::from_u8(current);
+            if matches!(prev, ServiceStage::Draining | ServiceStage::Stopping) {
+                return;
+            }
+            match self.stage.compare_exchange_weak(
+                current,
+                ServiceStage::Draining.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    tracing::info!(
+                        previous_stage = ?prev,
+                        inflight_requests = self.inflight_count(),
+                        "frontend service entering draining stage"
+                    );
+                    return;
+                }
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Mark the frontend as stopping.
@@ -116,13 +141,29 @@ impl ServiceObserver {
     /// Stopping is entered after inflight requests drain or the graceful
     /// shutdown timeout expires.
     pub fn start_stopping(&self) {
-        tracing::info!(
-            previous_stage = ?self.stage(),
-            inflight_requests = self.inflight_count(),
-            "frontend service entering stopping stage"
-        );
-        self.stage
-            .store(ServiceStage::Stopping.as_u8(), Ordering::Release);
+        let mut current = self.stage.load(Ordering::Acquire);
+        loop {
+            let prev = ServiceStage::from_u8(current);
+            if prev == ServiceStage::Stopping {
+                return;
+            }
+            match self.stage.compare_exchange_weak(
+                current,
+                ServiceStage::Stopping.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    tracing::info!(
+                        previous_stage = ?prev,
+                        inflight_requests = self.inflight_count(),
+                        "frontend service entering stopping stage"
+                    );
+                    return;
+                }
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Track one admitted inference response body.
@@ -180,7 +221,7 @@ impl Drop for InflightPermit {
             .inflight_inference
             .fetch_sub(1, Ordering::AcqRel)
             == 1
-            && self.observer.stage() != ServiceStage::Ready
+            && self.observer.is_draining_or_stopping()
         {
             self.observer.inflight_zero.notify_waiters();
         }
@@ -263,5 +304,24 @@ mod tests {
         assert_eq!(observer.inflight_count(), 1);
         drop(body);
         assert_eq!(observer.inflight_count(), 0);
+    }
+
+    #[test]
+    fn service_stage_transitions_are_monotonic_once_draining() {
+        let observer = ServiceObserver::default();
+        assert_eq!(observer.stage(), ServiceStage::Ready);
+        assert!(observer.is_ready());
+        assert!(!observer.is_draining_or_stopping());
+
+        observer.start_draining();
+        assert_eq!(observer.stage(), ServiceStage::Draining);
+        assert!(observer.is_draining_or_stopping());
+        assert!(!observer.is_ready());
+
+        // Stopping is final: a late drain request does not move the stage back.
+        observer.start_stopping();
+        assert_eq!(observer.stage(), ServiceStage::Stopping);
+        observer.start_draining();
+        assert_eq!(observer.stage(), ServiceStage::Stopping);
     }
 }

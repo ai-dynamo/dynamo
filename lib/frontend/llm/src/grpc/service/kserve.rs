@@ -4,10 +4,12 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::frontend_input::FrontendHandle;
 use crate::grpc::service::kserve::inference::DataType;
 use crate::grpc::service::kserve::inference::ModelInput;
 use crate::grpc::service::kserve::inference::ModelOutput;
 use crate::http::service::service_v2 as http_service;
+use dynamo_http_server::lifecycle::ServiceObserver;
 use dynamo_metrics::request::Metrics;
 
 use anyhow::Result;
@@ -152,20 +154,85 @@ impl StateBuilder {
     }
 }
 
+/// Pure KServe gRPC transport backed by a frontend host's catalog, metrics,
+/// and two-phase lifecycle observer (no embedded HTTP service).
 #[derive(Clone)]
-pub struct KserveService {
-    // The state we share with every request handler
+pub(crate) struct KserveTransport {
     state: Arc<State>,
-
-    // HTTP service for metrics endpoint
-    http_service: http_service::HttpService,
-
+    lifecycle: Arc<ServiceObserver>,
     port: u16,
     host: String,
     request_template: Option<RequestTemplate>,
-
-    // gRPC server tuning configuration
     grpc_tuning: GrpcTuningConfig,
+}
+
+impl KserveTransport {
+    pub(crate) fn new(
+        frontend: &FrontendHandle,
+        host: String,
+        port: u16,
+        request_template: Option<RequestTemplate>,
+        grpc_tuning: GrpcTuningConfig,
+    ) -> Self {
+        let state = Arc::new(State {
+            manager: frontend.catalog().clone(),
+            metrics: frontend.request_metrics().clone(),
+        });
+        Self {
+            state,
+            lifecycle: frontend.lifecycle().observer().clone(),
+            port,
+            host,
+            request_template,
+            grpc_tuning,
+        }
+    }
+
+    pub(crate) async fn run(&self, stop_token: CancellationToken) -> Result<()> {
+        let address = format!("{}:{}", self.host, self.port);
+        tracing::info!(address, "Starting KServe gRPC service on: {address}");
+
+        let tuning = &self.grpc_tuning;
+
+        // Log tuning settings if configured via environment variables
+        if tuning.initial_connection_window_size.is_some()
+            || tuning.initial_stream_window_size.is_some()
+        {
+            tracing::info!(
+                "gRPC tuning: connection_window={:?}, stream_window={:?}",
+                tuning.initial_connection_window_size,
+                tuning.initial_stream_window_size
+            );
+        }
+
+        let observer = stop_token.child_token();
+
+        // Build server - only override window sizes if set via env vars
+        let mut builder = Server::builder();
+
+        if let Some(size) = tuning.initial_connection_window_size {
+            builder = builder.initial_connection_window_size(size);
+        }
+        if let Some(size) = tuning.initial_stream_window_size {
+            builder = builder.initial_stream_window_size(size);
+        }
+
+        builder
+            .add_service(GrpcInferenceServiceServer::new(self.clone()))
+            .serve_with_shutdown(address.parse()?, observer.cancelled_owned())
+            .await
+            .inspect_err(|_| stop_token.cancel())?;
+
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct KserveService {
+    transport: KserveTransport,
+
+    // HTTP service for metrics endpoint
+    http_service: http_service::HttpService,
 }
 
 #[derive(Clone, Builder)]
@@ -214,11 +281,11 @@ impl KserveService {
     }
 
     pub fn state_clone(&self) -> Arc<State> {
-        self.state.clone()
+        self.transport.state.clone()
     }
 
     pub fn state(&self) -> &State {
-        Arc::as_ref(&self.state)
+        Arc::as_ref(&self.transport.state)
     }
 
     pub fn model_manager(&self) -> &ModelManager {
@@ -235,41 +302,7 @@ impl KserveService {
     }
 
     pub async fn run(&self, cancel_token: CancellationToken) -> Result<()> {
-        let address = format!("{}:{}", self.host, self.port);
-        tracing::info!(address, "Starting KServe gRPC service on: {address}");
-
-        let tuning = &self.grpc_tuning;
-
-        // Log tuning settings if configured via environment variables
-        if tuning.initial_connection_window_size.is_some()
-            || tuning.initial_stream_window_size.is_some()
-        {
-            tracing::info!(
-                "gRPC tuning: connection_window={:?}, stream_window={:?}",
-                tuning.initial_connection_window_size,
-                tuning.initial_stream_window_size
-            );
-        }
-
-        let observer = cancel_token.child_token();
-
-        // Build server - only override window sizes if set via env vars
-        let mut builder = Server::builder();
-
-        if let Some(size) = tuning.initial_connection_window_size {
-            builder = builder.initial_connection_window_size(size);
-        }
-        if let Some(size) = tuning.initial_stream_window_size {
-            builder = builder.initial_stream_window_size(size);
-        }
-
-        builder
-            .add_service(GrpcInferenceServiceServer::new(self.clone()))
-            .serve_with_shutdown(address.parse()?, observer.cancelled_owned())
-            .await
-            .inspect_err(|_| cancel_token.cancel())?;
-
-        Ok(())
+        self.transport.run(cancel_token).await
     }
 }
 
@@ -306,21 +339,25 @@ impl KserveServiceConfigBuilder {
             .enable_anthropic_endpoints(false)
             .build()?;
 
-        // Share the HTTP service's model manager and metrics object with gRPC state
+        // Share the HTTP service's model manager, metrics, and lifecycle observer with gRPC state
         let state = Arc::new(
             State::builder()
                 .manager(http_service.state().manager_clone())
                 .metrics(http_service.state().metrics_clone())
                 .build()?,
         );
-
-        Ok(KserveService {
+        let transport = KserveTransport {
             state,
-            http_service,
+            lifecycle: http_service.state().service_observer(),
             port: config.port,
             host: config.host,
             request_template: config.request_template,
             grpc_tuning: config.grpc_tuning,
+        };
+
+        Ok(KserveService {
+            transport,
+            http_service,
         })
     }
 
@@ -608,18 +645,29 @@ impl InferRequest {
 }
 
 #[tonic::async_trait]
-impl GrpcInferenceService for KserveService {
+impl GrpcInferenceService for KserveTransport {
     async fn model_infer(
         &self,
         request: Request<ModelInferRequest>,
     ) -> Result<Response<ModelInferResponse>, Status> {
+        if !self.lifecycle.is_ready() {
+            return Err(Status::unavailable("Service is not ready"));
+        }
+        let _permit = self.lifecycle.acquire_inflight();
+        if !self.lifecycle.is_ready() {
+            return Err(Status::unavailable("Service is not ready"));
+        }
+
         let (metadata, _extensions, request) = request.into_parts();
         let request_id = request.id.clone();
 
-        let infer_request =
-            InferRequest::from_model_infer(self.state(), request, self.request_template.as_ref())?;
+        let infer_request = InferRequest::from_model_infer(
+            Arc::as_ref(&self.state),
+            request,
+            self.request_template.as_ref(),
+        )?;
         let reply = infer_request
-            .unary_response(self.state_clone(), &metadata, request_id)
+            .unary_response(self.state.clone(), &metadata, request_id)
             .await?;
 
         Ok(Response::new(reply))
@@ -632,11 +680,20 @@ impl GrpcInferenceService for KserveService {
         &self,
         request: Request<tonic::Streaming<ModelInferRequest>>,
     ) -> Result<Response<Self::ModelStreamInferStream>, Status> {
+        if !self.lifecycle.is_ready() {
+            return Err(Status::unavailable("Service is not ready"));
+        }
+        let permit = self.lifecycle.acquire_inflight();
+        if !self.lifecycle.is_ready() {
+            return Err(Status::unavailable("Service is not ready"));
+        }
+
         let (metadata, _extensions, request_stream) = request.into_parts();
         let mut request_stream = request_stream;
-        let state = self.state_clone();
+        let state = self.state.clone();
         let template = self.request_template.clone();
         let output = async_stream::try_stream! {
+            let _permit = permit;
             // [gluo FIXME] should be able to demux request / response streaming
             // await requests in a separate task until cancellation / completion,
             // and passing AsyncEngineStream for each request to the response stream
@@ -930,11 +987,10 @@ impl GrpcInferenceService for KserveService {
         &self,
         _request: Request<inference::ServerReadyRequest>,
     ) -> Result<Response<inference::ServerReadyResponse>, Status> {
-        // Only report ready when at least one model has a WorkerSet that can
-        // actually serve an inference request — a registered ModelDeploymentCard
-        // is not enough (the WorkerSet is wired up afterwards).
+        // Only report ready when the frontend is admitting traffic and at least
+        // one model has a WorkerSet that can actually serve an inference request.
         Ok(Response::new(inference::ServerReadyResponse {
-            ready: self.state.manager().has_any_ready_model(),
+            ready: self.lifecycle.is_ready() && self.state.manager().has_any_ready_model(),
         }))
     }
 
@@ -949,6 +1005,68 @@ impl GrpcInferenceService for KserveService {
                 .manager()
                 .is_model_ready_to_serve(request_model_name),
         }))
+    }
+}
+
+#[tonic::async_trait]
+impl GrpcInferenceService for KserveService {
+    async fn model_infer(
+        &self,
+        request: Request<ModelInferRequest>,
+    ) -> Result<Response<ModelInferResponse>, Status> {
+        self.transport.model_infer(request).await
+    }
+
+    type ModelStreamInferStream =
+        Pin<Box<dyn Stream<Item = Result<ModelStreamInferResponse, Status>> + Send + 'static>>;
+
+    async fn model_stream_infer(
+        &self,
+        request: Request<tonic::Streaming<ModelInferRequest>>,
+    ) -> Result<Response<Self::ModelStreamInferStream>, Status> {
+        self.transport.model_stream_infer(request).await
+    }
+
+    async fn model_metadata(
+        &self,
+        request: Request<ModelMetadataRequest>,
+    ) -> Result<Response<ModelMetadataResponse>, Status> {
+        self.transport.model_metadata(request).await
+    }
+
+    async fn repository_index(
+        &self,
+        request: Request<RepositoryIndexRequest>,
+    ) -> Result<Response<RepositoryIndexResponse>, Status> {
+        self.transport.repository_index(request).await
+    }
+
+    async fn model_config(
+        &self,
+        request: Request<ModelConfigRequest>,
+    ) -> Result<Response<ModelConfigResponse>, Status> {
+        self.transport.model_config(request).await
+    }
+
+    async fn server_live(
+        &self,
+        request: Request<inference::ServerLiveRequest>,
+    ) -> Result<Response<inference::ServerLiveResponse>, Status> {
+        self.transport.server_live(request).await
+    }
+
+    async fn server_ready(
+        &self,
+        request: Request<inference::ServerReadyRequest>,
+    ) -> Result<Response<inference::ServerReadyResponse>, Status> {
+        self.transport.server_ready(request).await
+    }
+
+    async fn model_ready(
+        &self,
+        request: Request<inference::ModelReadyRequest>,
+    ) -> Result<Response<inference::ModelReadyResponse>, Status> {
+        self.transport.model_ready(request).await
     }
 }
 
@@ -998,6 +1116,36 @@ mod readiness_gate_tests {
     /// prefill peer reports NOT ready (even though an engine is attached), and
     /// flips to ready once the prefill peer joins the same namespace. Drives the
     /// real gRPC handlers end to end through `is_model_ready_to_serve`.
+    #[tokio::test]
+    async fn hosted_transport_rejects_inference_and_reports_not_ready_while_draining() {
+        let core = crate::frontend_input::FrontendCore::new(Default::default()).unwrap();
+        let transport = KserveTransport::new(
+            core.handle(),
+            "127.0.0.1".to_string(),
+            0,
+            None,
+            GrpcTuningConfig::default(),
+        );
+        core.lifecycle_controller().start_draining();
+
+        let ready = transport
+            .server_ready(Request::new(inference::ServerReadyRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+            .ready;
+        assert!(!ready, "server_ready must be false while draining");
+
+        let status = transport
+            .model_infer(Request::new(ModelInferRequest {
+                model_name: "any".to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+    }
+
     #[tokio::test]
     async fn model_ready_reflects_worker_set_completeness() {
         let svc = KserveService::builder().build().unwrap();
