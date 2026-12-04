@@ -158,11 +158,17 @@ impl DiscoveredModel {
             )));
         }
         match pb::KvTransferRole::try_from(self.server.kv_transfer_role) {
+            Ok(pb::KvTransferRole::Unspecified) => Err(client::protocol_error(
+                "vLLM does not report its KV-transfer role; use a server with vllm-proto 0.8.0 role discovery",
+            )),
             Ok(pb::KvTransferRole::None) => Ok(DisaggregationMode::Aggregated),
             Ok(pb::KvTransferRole::Producer) => Ok(DisaggregationMode::Prefill),
             Ok(pb::KvTransferRole::Consumer) => Ok(DisaggregationMode::Decode),
             Ok(pb::KvTransferRole::Both) => Err(client::invalid_argument(
                 "vLLM direct mode does not support `kv_both`; configure separate `kv_producer` prefill and `kv_consumer` decode instances",
+            )),
+            Ok(pb::KvTransferRole::Mixed) => Err(client::invalid_argument(
+                "vLLM direct mode requires every engine behind one URL to report the same KV-transfer role; use separate URLs for mixed roles",
             )),
             Err(role) => Err(client::protocol_error(format!(
                 "vLLM reports unknown KV-transfer role {role}"

@@ -114,6 +114,8 @@ pub(crate) fn sequence_response(
                 ec_transfer_params: None,
                 num_cached_tokens: None,
                 weight_versions: None,
+                kv_transfer_params_json: None,
+                ec_transfer_params_json: None,
             }),
             ..Default::default()
         }),
@@ -166,6 +168,8 @@ pub(crate) fn encode_response(
                 ec_transfer_params,
                 num_cached_tokens: None,
                 weight_versions: None,
+                kv_transfer_params_json: None,
+                ec_transfer_params_json: None,
             }),
             ..Default::default()
         }),
@@ -385,6 +389,7 @@ pub(crate) fn prompt_logprob_response(
                     .collect(),
             })
             .collect(),
+        ..Default::default()
     });
     response
 }

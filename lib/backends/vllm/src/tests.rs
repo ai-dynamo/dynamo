@@ -30,11 +30,12 @@ use tonic::{Request, Response, Status};
 use tonic_health::ServingStatus as HealthServingStatus;
 
 use crate::client::{CONTROL_SERVICE, INFERENCE_SERVICE, VllmClient};
+use crate::convert::{ec_transfer_params_json, kv_transfer_params_json};
 use crate::engine::{VllmEngine, VllmEngineOptions};
 use crate::model::DiscoveredModel;
 use crate::proto as pb;
 use crate::test_fixtures::*;
-use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
+use dynamo_backend_common::transport::json_to_struct_v14;
 
 #[derive(Clone, Default)]
 struct FakeVllm {
@@ -188,13 +189,7 @@ impl pb::inference_server::Inference for FakeVllm {
             .response
             .as_ref()
             .is_some_and(|response| response.prompt_logprobs);
-        let request_kv = request
-            .kv
-            .as_ref()
-            .and_then(|kv| kv.kv_transfer_params.clone())
-            .map(|value| struct_to_json_v14(value, "vLLM", "kv_transfer_params"))
-            .transpose()
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let request_kv = request.kv.as_ref().and_then(kv_transfer_params_json);
         let is_prefill = request_kv
             .as_ref()
             .and_then(|kv| kv.get("do_remote_decode"))
@@ -252,6 +247,7 @@ impl pb::inference_server::Inference for FakeVllm {
                 } else {
                     Vec::new()
                 },
+                ..Default::default()
             };
             yield pb::GenerateResponse {
                 prompt_info: Some(prompt_info),
@@ -943,7 +939,7 @@ async fn direct_mode_uses_reported_kv_transfer_role() {
 }
 
 #[tokio::test]
-async fn direct_mode_rejects_unreported_and_both_roles() {
+async fn direct_mode_rejects_unsupported_roles() {
     for (proto_version, role, expected) in [
         (
             "0.7.0",
@@ -952,8 +948,18 @@ async fn direct_mode_rejects_unreported_and_both_roles() {
         ),
         (
             pb::VERSION,
+            pb::KvTransferRole::Unspecified,
+            "does not report its KV-transfer role",
+        ),
+        (
+            pb::VERSION,
             pb::KvTransferRole::Both,
             "does not support `kv_both`",
+        ),
+        (
+            pb::VERSION,
+            pb::KvTransferRole::Mixed,
+            "use separate URLs for mixed roles",
         ),
     ] {
         let service = FakeVllm::default();
@@ -1743,7 +1749,7 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
                 .kv
                 .as_ref()
                 .expect("encode cache parameters")
-                .ec_transfer_params
+                .ec_transfer_params_encoding
                 .is_none()
         );
     }
@@ -1777,16 +1783,11 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
             .cloned()
             .expect("downstream request");
         assert_eq!(wire_media(&downstream_wire), expected_media, "{topology}");
-        let forwarded_ec = struct_to_json_v14(
-            downstream_wire
-                .kv
-                .as_ref()
-                .and_then(|kv| kv.ec_transfer_params.clone())
-                .expect("forwarded EC metadata"),
-            "vLLM",
-            "ec_transfer_params",
-        )
-        .expect("EC metadata JSON");
+        let forwarded_ec = downstream_wire
+            .kv
+            .as_ref()
+            .and_then(ec_transfer_params_json)
+            .expect("forwarded EC metadata");
         assert_eq!(forwarded_ec, expected_ec, "{topology}");
 
         if mode.is_prefill() {
@@ -1823,13 +1824,8 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
                 .expect("decode request");
             assert_eq!(wire_media(&decode_wire), expected_media);
             let decode_cache = decode_wire.kv.expect("decode cache parameters");
-            assert!(decode_cache.kv_transfer_params.is_some());
-            let decode_ec = struct_to_json_v14(
-                decode_cache.ec_transfer_params.expect("decode EC metadata"),
-                "vLLM",
-                "ec_transfer_params",
-            )
-            .expect("decode EC metadata JSON");
+            assert!(decode_cache.kv_transfer_params_encoding.is_some());
+            let decode_ec = ec_transfer_params_json(&decode_cache).expect("decode EC metadata");
             assert_eq!(decode_ec, expected_ec);
         }
     }
@@ -2635,12 +2631,7 @@ async fn prefill_decode_handoff_is_opaque_and_repeatable() {
 
         let requests = server.service.requests.lock().await;
         let decode_wire = requests.last().unwrap().kv.as_ref().unwrap();
-        let decoded = struct_to_json_v14(
-            decode_wire.kv_transfer_params.clone().unwrap(),
-            "vLLM",
-            "kv_transfer_params",
-        )
-        .unwrap();
+        let decoded = kv_transfer_params_json(decode_wire).unwrap();
         // Every field round-trips opaquely except remote_port, which the sidecar
         // stringifies so vLLM builds a valid NIXL side-channel URL (a protobuf
         // Struct number would reach the engine as `20097.0`).

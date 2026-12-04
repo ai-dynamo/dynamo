@@ -13,14 +13,15 @@ use dynamo_frontend_protocols::worker::{preprocessed_mm_identifier, preprocessed
 use serde::Deserialize;
 
 use crate::client;
+#[cfg(test)]
+use dynamo_backend_common::transport::json_to_struct_v14;
+use dynamo_backend_common::transport::struct_to_json_v14;
 use dynamo_backend_common::transport::v14::PromptField;
-use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
 
 /// Payload names and peer, used only to name the source in codec errors.
 const PEER: &str = "vLLM";
 const KV_TRANSFER_PARAMS: &str = "kv_transfer_params";
 const EC_TRANSFER_PARAMS: &str = "ec_transfer_params";
-const KV_HINT_PAYLOAD: &str = "kv_hints action payload";
 use crate::proto as pb;
 
 const VLLM_LOGPROB_FLOOR: f64 = -9999.0;
@@ -33,6 +34,30 @@ const AUDIO_URL_KEY: &str = "audio_url";
 const DYNAMO_CACHE_SALT_PREFIX: &str = "dynamo-cache-salt:";
 
 const MAX_PREPROCESSED_MM_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(test)]
+pub(crate) fn kv_transfer_params_json(kv: &pb::KvCacheParameters) -> Option<serde_json::Value> {
+    match kv.kv_transfer_params_encoding.as_ref()? {
+        pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(value) => {
+            Some(struct_to_json_v14(value.clone(), PEER, KV_TRANSFER_PARAMS).unwrap())
+        }
+        pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(value) => {
+            Some(serde_json::from_str(value).unwrap())
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn ec_transfer_params_json(kv: &pb::KvCacheParameters) -> Option<serde_json::Value> {
+    match kv.ec_transfer_params_encoding.as_ref()? {
+        pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(value) => {
+            Some(struct_to_json_v14(value.clone(), PEER, EC_TRANSFER_PARAMS).unwrap())
+        }
+        pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson(value) => {
+            Some(serde_json::from_str(value).unwrap())
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,14 +286,15 @@ pub(crate) fn build_generate_request(
             seed: sampling.seed,
         }),
         decoding: Some(pb::DecodingParameters {
-            presence_penalty: sampling.presence_penalty.unwrap_or(0.0),
-            frequency_penalty: sampling.frequency_penalty.unwrap_or(0.0),
+            presence_penalty: sampling.presence_penalty,
+            frequency_penalty: sampling.frequency_penalty,
             repetition_penalty: sampling.repetition_penalty.unwrap_or(0.0),
             logit_bias: sampling.logit_bias.unwrap_or_default(),
             allowed_token_ids,
             legacy_structured_output: None,
             structured_output: structured_output(sampling.guided_decoding)?,
             bad_words_token_ids,
+            repetition_detection: None,
         }),
         stopping: Some(pb::StoppingCriteria {
             max_new_tokens,
@@ -313,13 +339,6 @@ pub(crate) fn build_generate_request(
 /// Lowers the router's hint to vLLM's envelope. vLLM reads each action's
 /// payload by its type.
 ///
-/// The payload travels as a `google.protobuf.Struct`, whose numbers are
-/// doubles, so an integer above 2^53, such as a 64-bit block hash, cannot pass
-/// exactly. A hint is advisory, so such an action is dropped and the request
-/// runs without it.
-// TODO(karenc): Once vllm-proto ships vllm-project/vllm#71018, send each
-// payload as `payload_json` so u64 values such as block hashes pass exactly,
-// and stop dropping actions.
 fn kv_hint_to_proto(hint: KvHint) -> pb::KvHintsEnvelope {
     let KvHint {
         protocol_version,
@@ -328,7 +347,7 @@ fn kv_hint_to_proto(hint: KvHint) -> pb::KvHintsEnvelope {
     } = hint;
     let actions = actions
         .into_iter()
-        .filter_map(|action| {
+        .map(|action| {
             let KvHintAction {
                 action_id,
                 action_type,
@@ -336,20 +355,13 @@ fn kv_hint_to_proto(hint: KvHint) -> pb::KvHintsEnvelope {
                 payload,
             } = action;
             let payload = serde_json::Value::Object(payload.into_iter().collect());
-            match json_to_struct_v14(payload, KV_HINT_PAYLOAD) {
-                Ok(payload) => Some(pb::KvHintAction {
-                    action_id,
-                    action_type,
-                    action_version,
-                    payload: Some(payload),
-                }),
-                Err(error) => {
-                    tracing::warn!(
-                        %message_id, %action_id, %action_type, %error,
-                        "Dropping a KV hint action that vLLM gRPC cannot carry exactly"
-                    );
-                    None
-                }
+            pb::KvHintAction {
+                action_id,
+                action_type,
+                action_version,
+                payload_encoding: Some(pb::kv_hint_action::PayloadEncoding::PayloadJson(
+                    payload.to_string(),
+                )),
             }
         })
         .collect();
@@ -568,13 +580,16 @@ fn take_engine_reasoning_gate(
         })
         .transpose()?
         .and_then(|kwargs| kwargs.chat_template_kwargs)
-        .map(|kwargs| json_to_struct_v14(kwargs.into(), "chat_template_kwargs"))
-        .transpose()?;
+        .map(|kwargs| {
+            pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+                serde_json::Value::Object(kwargs).to_string(),
+            )
+        });
     Ok(
         (reasoning_ended.is_some() || chat_template_kwargs.is_some()).then_some(
             pb::EngineReasoningGate {
                 reasoning_ended,
-                chat_template_kwargs,
+                chat_template_kwargs_encoding: chat_template_kwargs,
             },
         ),
     )
@@ -1242,6 +1257,11 @@ fn build_kv_parameters(
                     )
                 })?
                 .disaggregated_params;
+            if !params.is_object() {
+                return Err(client::invalid_argument(
+                    "prefill_result KV payload must be a JSON object",
+                ));
+            }
             // The prefill handoff carries the NIXL side-channel port; normalize it
             // so vLLM builds a valid ZMQ URL (see stringify_remote_port).
             stringify_remote_port(&mut params);
@@ -1249,6 +1269,15 @@ fn build_kv_parameters(
         }
         DisaggregationMode::Encode => None,
     };
+
+    if kv_transfer_params
+        .as_ref()
+        .is_some_and(|value| !value.is_object())
+    {
+        return Err(client::invalid_argument(
+            "kv_transfer_params must be a JSON object",
+        ));
+    }
 
     let ec_transfer_params = match mode {
         DisaggregationMode::Aggregated
@@ -1270,12 +1299,16 @@ fn build_kv_parameters(
         cache_salt: cache_salt
             .map(|cache_salt| format!("{DYNAMO_CACHE_SALT_PREFIX}{cache_salt}"))
             .unwrap_or_default(),
-        kv_transfer_params: kv_transfer_params
-            .map(|value| json_to_struct_v14(value, KV_TRANSFER_PARAMS))
-            .transpose()?,
-        ec_transfer_params: ec_transfer_params
-            .map(|value| json_to_struct_v14(value, EC_TRANSFER_PARAMS))
-            .transpose()?,
+        kv_transfer_params_encoding: kv_transfer_params.map(|value| {
+            pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(
+                value.to_string(),
+            )
+        }),
+        ec_transfer_params_encoding: ec_transfer_params.map(|value| {
+            pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson(
+                value.to_string(),
+            )
+        }),
     })
 }
 
@@ -1547,6 +1580,7 @@ impl ResponseState {
             pb::finish_info::FinishReason::Aborted => {
                 dynamo_backend_common::FinishReason::Cancelled
             }
+            pb::finish_info::FinishReason::Repetition => dynamo_backend_common::FinishReason::Stop,
             pb::finish_info::FinishReason::NotFinished => {
                 return Err(client::protocol_error(
                     "terminal response has NOT_FINISHED finish reason",

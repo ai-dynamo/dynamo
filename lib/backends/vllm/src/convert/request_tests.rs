@@ -121,12 +121,7 @@ fn plugin_projects_kv_transfer() {
             "kv_transfer_params": {"remote_engine_id": "caller"}
         }));
         let wire = build_generate_request(request, "native".into(), mode).unwrap();
-        let kv = struct_to_json_v14(
-            wire.kv.unwrap().kv_transfer_params.unwrap(),
-            PEER,
-            KV_TRANSFER_PARAMS,
-        )
-        .unwrap();
+        let kv = kv_transfer_params_json(&wire.kv.unwrap()).unwrap();
         assert_eq!(kv["remote_engine_id"], "caller");
         if mode.is_prefill() {
             assert_eq!(kv["do_remote_decode"], true);
@@ -257,8 +252,8 @@ fn absent_and_explicit_zero_controls_preserve_native_sentinels() {
         assert_eq!(
             wire.decoding,
             Some(pb::DecodingParameters {
-                presence_penalty: 0.0,
-                frequency_penalty: 0.0,
+                presence_penalty: explicit.then_some(0.0),
+                frequency_penalty: explicit.then_some(0.0),
                 repetition_penalty: 0.0,
                 ..Default::default()
             })
@@ -387,12 +382,7 @@ fn native_handoff_ports_and_opaque_payloads_are_preserved() {
             )
             .unwrap();
             assert_eq!(
-                struct_to_json_v14(
-                    wire.kv.unwrap().kv_transfer_params.unwrap(),
-                    PEER,
-                    KV_TRANSFER_PARAMS
-                )
-                .unwrap(),
+                kv_transfer_params_json(&wire.kv.unwrap()).unwrap(),
                 expected_handoff
             );
         }
@@ -422,12 +412,7 @@ fn vllm_extensions_preserve_native_fields() {
     assert!(kv.bypass_prefix_cache);
     assert_eq!(kv.cache_salt, "dynamo-cache-salt:cache-salt");
     assert_eq!(
-        struct_to_json_v14(
-            kv.kv_transfer_params.clone().unwrap(),
-            PEER,
-            KV_TRANSFER_PARAMS
-        )
-        .unwrap(),
+        kv_transfer_params_json(kv).unwrap(),
         json!({"connector_data": {"values": [1, true, null]}})
     );
 }
@@ -572,8 +557,12 @@ fn reasoning_parser_kwargs_ignore_keys_the_gate_cannot_carry() {
         .engine_reasoning_gate
         .unwrap();
     assert_eq!(
-        gate.chat_template_kwargs.unwrap().fields["enable_thinking"].kind,
-        Some(prost_types_v14::value::Kind::BoolValue(false))
+        gate.chat_template_kwargs_encoding,
+        Some(
+            pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+                json!({"enable_thinking": false}).to_string()
+            )
+        )
     );
 }
 
@@ -740,12 +729,7 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
     let wire =
         build_generate_request(request, "decode".into(), DisaggregationMode::Decode).unwrap();
     assert_eq!(
-        struct_to_json_v14(
-            wire.kv.unwrap().kv_transfer_params.unwrap(),
-            PEER,
-            KV_TRANSFER_PARAMS
-        )
-        .unwrap(),
+        kv_transfer_params_json(&wire.kv.unwrap()).unwrap(),
         json!({"remote_engine_id": "prefill-0", "remote_host": "127.0.0.1", "remote_port": "20097", "remote_block_ids": [7, 8]}),
     );
     for value in [None, Some(json!([])), Some(json!("invalid"))] {
@@ -806,7 +790,7 @@ fn canonical_sampling_and_stopping_fields_are_preserved() {
             decoding.frequency_penalty,
             decoding.repetition_penalty
         ),
-        (0.3, 0.4, 1.1),
+        (Some(0.3), Some(0.4), 1.1),
     );
     let stopping = wire.stopping.unwrap();
     assert_eq!((stopping.max_new_tokens, stopping.min_new_tokens), (1, 1));
@@ -926,8 +910,8 @@ fn plugin_sampling_reaches_proto() {
         assert_eq!(sampling.min_p, Some(0.1));
         assert_eq!(sampling.seed, Some(123));
         let decoding = wire.decoding.expect("decoding");
-        assert_eq!(decoding.presence_penalty, 0.3);
-        assert_eq!(decoding.frequency_penalty, 0.4);
+        assert_eq!(decoding.presence_penalty, Some(0.3));
+        assert_eq!(decoding.frequency_penalty, Some(0.4));
         assert_eq!(decoding.repetition_penalty, 1.1);
         assert_eq!(wire.stopping.expect("stopping").stop_token_ids, vec![2]);
     }
@@ -1463,15 +1447,27 @@ fn kv_hints_reach_vllm_without_inexact_actions() {
     let hints = wire.kv_hints.expect("kv_hints");
     assert_eq!(hints.protocol_version, "0.1");
     assert_eq!(hints.message_id, "msg-123");
-    // a2's hash is above 2^53, which a Struct cannot hold exactly.
-    let [action] = hints.actions.as_slice() else {
-        panic!("expected only a1, got {:?}", hints.actions);
+    let [action, large_hash_action] = hints.actions.as_slice() else {
+        panic!("expected both actions, got {:?}", hints.actions);
     };
     assert_eq!(action.action_id, "a1");
     assert_eq!(action.action_type, "kv.fetch");
     assert_eq!(action.action_version, "1.0");
     assert_eq!(
-        struct_to_json_v14(action.payload.clone().unwrap(), PEER, KV_HINT_PAYLOAD).unwrap(),
+        match action.payload_encoding.as_ref().unwrap() {
+            pb::kv_hint_action::PayloadEncoding::PayloadJson(payload) =>
+                serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            other => panic!("unexpected payload encoding: {other:?}"),
+        },
         json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, 22]})
+    );
+    assert_eq!(large_hash_action.action_id, "a2");
+    assert_eq!(
+        match large_hash_action.payload_encoding.as_ref().unwrap() {
+            pb::kv_hint_action::PayloadEncoding::PayloadJson(payload) =>
+                serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            other => panic!("unexpected payload encoding: {other:?}"),
+        },
+        json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, (1_u64 << 63) + 1]})
     );
 }
