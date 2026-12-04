@@ -412,8 +412,8 @@ impl FrontendHandle {
 }
 
 /// Validate TLS configuration from `LocalModel` fail-fast (before discovery
-/// starts) and build one shared [`TlsAcceptor`] for all host and input
-/// listeners.
+/// starts) and build one shared [`TlsAcceptor`] for the listeners of an input
+/// that serves TLS. The host does not call this for any other input.
 pub(crate) fn build_host_tls(model: &LocalModel) -> anyhow::Result<Option<TlsAcceptor>> {
     match (
         model.tls_cert_path(),

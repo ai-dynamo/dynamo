@@ -283,7 +283,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 | KServe gRPC frontend, `--grpc-metrics-port` | Also answered `/v1/models` (an empty list), `/openapi.json`, and `/docs` | Serves `/health`, `/live`, `/metrics`, and any frontend route extensions |
 | KServe gRPC frontend, shutdown | Stopped accepting connections and waited for open streams | Reports not ready and rejects new inference RPCs while it drains, then stops |
 | HTTP frontend, which model routes are on | A route turned on when a registered model card named its model type | A route is on while a registered model has an engine for it |
-| A frontend given a TLS certificate or key path that does not exist | Failed after discovery had started | Fails before discovery, trace sinks, or any listener starts |
+| HTTP frontend given a TLS certificate or key path that does not exist | Failed after discovery had started | Fails before discovery, trace sinks, or any listener starts |
 
   > **Migrate:** A scraper or probe that read `/v1/models` on the KServe gRPC metrics port uses `/health` on that port. The TLS flags still apply to the HTTP frontend's own port only; the KServe gRPC metrics port stays plain HTTP.
 

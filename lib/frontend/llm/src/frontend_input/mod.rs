@@ -433,14 +433,24 @@ pub(crate) async fn run_frontend_input(
         &dynamo_router_host::EVERY_ROLE,
     )?;
 
+    let mut setup = InputSetup::default();
+    input.configure(model, &mut setup)?;
+
     // Fail-fast TLS validation before trace sinks, discovery, or listeners start.
-    let tls = self::frontend_core::build_host_tls(model)?;
+    // Only an input that serves the system routes on its own listener uses the
+    // TLS flags. Every other input ignores them, so their files are not read.
+    let tls = if matches!(setup.system_routes, SystemRoutesMode::Embedded) {
+        self::frontend_core::build_host_tls(model)?
+    } else {
+        None
+    };
 
     let active_input = dynamo_telemetry::request_trace::ActiveInput::register();
     crate::entrypoint::input::initialize_input(&runtime, &engine_config).await;
 
     let result = host_and_run(
         Box::new(input),
+        setup,
         &runtime,
         engine_config,
         plugins,
@@ -457,6 +467,7 @@ pub(crate) async fn run_frontend_input(
 
 async fn host_and_run(
     input: Box<dyn FrontendInput>,
+    setup: InputSetup,
     runtime: &DistributedRuntime,
     engine_config: EngineConfig,
     plugins: RouterPluginBuilder,
@@ -464,8 +475,6 @@ async fn host_and_run(
     caller_route_extensions: Vec<FrontendRouteExtension>,
 ) -> anyhow::Result<()> {
     let model = engine_config.local_model();
-    let mut setup = InputSetup::default();
-    input.configure(model, &mut setup)?;
 
     let all_extensions = caller_route_extensions;
     if matches!(setup.system_routes, SystemRoutesMode::None) && !all_extensions.is_empty() {
@@ -513,14 +522,12 @@ async fn host_and_run(
             admin_router = admin_router.merge(route);
         }
         // The admin listener shares the TLS of the listener the system routes are
-        // on: the input's own when it embeds them, none when the host serves them.
-        let admin_tls = matches!(setup.system_routes, SystemRoutesMode::Embedded)
-            .then(|| tls.clone())
-            .flatten();
+        // on: the input's own when it embeds them, none when the host serves them
+        // (`tls` is set only for an input that embeds them).
         spawn_admin_listener(
             system_trace_layer(admin_router),
             listen_socket_addr(&default_admin_host(), default_admin_port())?,
-            admin_tls,
+            tls.clone(),
             &background_cancel,
         )?;
     }
@@ -639,6 +646,9 @@ mod tests {
 
     struct ProbeInput {
         seen: tokio::sync::oneshot::Sender<std::collections::HashSet<String>>,
+        /// Serve the system routes on the input's own listener, which is what
+        /// makes the host apply the TLS flags.
+        embeds_system_routes: bool,
     }
 
     #[async_trait]
@@ -652,6 +662,9 @@ mod tests {
                 .disable_graceful_shutdown()
                 .disable_frontend_load_publishing()
                 .disable_rl_worker_discovery();
+            if self.embeds_system_routes {
+                setup.embed_system_routes();
+            }
             Ok(())
         }
 
@@ -680,7 +693,10 @@ mod tests {
         let (seen, models) = tokio::sync::oneshot::channel();
 
         run_frontend_input(
-            ProbeInput { seen },
+            ProbeInput {
+                seen,
+                embeds_system_routes: false,
+            },
             drt,
             EngineConfig::InProcessText {
                 engine: make_echo_engine(),
@@ -716,9 +732,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let (seen, _rx) = tokio::sync::oneshot::channel();
+        let (seen, mut input_ran) = tokio::sync::oneshot::channel();
         let err = run_frontend_input(
-            ProbeInput { seen },
+            ProbeInput {
+                seen,
+                embeds_system_routes: true,
+            },
             drt.clone(),
             EngineConfig::InProcessText {
                 engine: make_echo_engine(),
@@ -733,6 +752,51 @@ mod tests {
             err.to_string().contains("TLS certificate not found"),
             "{err:#}"
         );
+        assert_eq!(
+            input_ran.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+            "the input must not run when TLS validation fails"
+        );
         drt.shutdown();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn an_input_without_its_own_listener_ignores_the_tls_flags() {
+        let model = LocalModelBuilder::default()
+            .model_name(Some("tls-ignored".to_string()))
+            .tls_cert_path(Some(std::path::PathBuf::from("/nonexistent/cert.pem")))
+            .tls_key_path(Some(std::path::PathBuf::from("/nonexistent/key.pem")))
+            .build()
+            .await
+            .unwrap();
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let (seen, models) = tokio::sync::oneshot::channel();
+
+        run_frontend_input(
+            ProbeInput {
+                seen,
+                embeds_system_routes: false,
+            },
+            drt,
+            EngineConfig::InProcessText {
+                engine: make_echo_engine(),
+                model: Box::new(model),
+            },
+            RouterPlugins::default(),
+            Vec::new(),
+        )
+        .await
+        .expect("TLS files are read only for an input that serves TLS");
+
+        assert_eq!(
+            models.await.unwrap(),
+            std::collections::HashSet::from(["tls-ignored".to_string()])
+        );
     }
 }
