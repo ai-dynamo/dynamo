@@ -51,6 +51,10 @@ from dynamo.sglang.gateway import (
 )
 from dynamo.sglang.nixl_telemetry import scheduler_metrics_ipc_name
 from dynamo.sglang.state_agent import inventory_sources
+from dynamo.sglang.swa_window_events import (
+    SWA_WINDOW_GROUP_IDX,
+    swa_window_events_enabled,
+)
 
 
 def get_local_dp_rank_range(server_args) -> range:
@@ -401,6 +405,10 @@ class DynamoSglangPublisher:
         if inventory_sources(self.engine):
             # The versioned state agent consumes the mixed framework/KVCR
             # stream. The legacy normalizer rejects independently owned events.
+            if swa_window_events_enabled():
+                raise ValueError(
+                    "DYN_SGLANG_SWA_KV_EVENTS is not supported with the KV state agent"
+                )
             return []
         if self.dynamo_args.use_kv_events and not publishes_kv_events(self.server_args):
             logging.info(
@@ -422,6 +430,11 @@ class DynamoSglangPublisher:
             # and excludes the rest.
             # Accepted caller hashes also produce wide values on non-Kimi models.
             mm_routing = sglang_mm_routing_mode(self.engine, self.server_args)
+            # SGLang publishes sliding-window resume points as one cache group,
+            # which the publisher joins into checkpoints.
+            recurrent_groups = (
+                [SWA_WINDOW_GROUP_IDX] if swa_window_events_enabled() else None
+            )
 
             # Determine DP attention configuration
             dp_ranks = get_local_dp_rank_range(self.server_args)
@@ -461,6 +474,7 @@ class DynamoSglangPublisher:
                     engine_owned_mm_identity=mm_routing.engine_owned_mm_identity,
                     mm_request_cache_scope=mm_routing.request_cache_scope,
                     idempotent_stores=True,
+                    recurrent_groups=recurrent_groups,
                 )
                 self.kv_publishers.append(publisher)
 

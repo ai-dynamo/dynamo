@@ -694,6 +694,16 @@ def _kv_events_config_has_format() -> bool:
     return "format" in KVEventsConfig.model_fields
 
 
+@lru_cache(maxsize=1)
+def kv_events_config_supports_swa_window_events() -> bool:
+    """Whether the installed SGLang can publish sliding-window resume points."""
+    from sglang.srt.disaggregation.kv_events import KVEventsConfig
+
+    from dynamo.sglang.swa_window_events import SWA_WINDOW_EVENTS_OPTION
+
+    return SWA_WINDOW_EVENTS_OPTION in KVEventsConfig.model_fields
+
+
 def kv_events_config_with_dynamo_format(kv_events_config: str | None) -> str | None:
     """Publish enabled KV events in the "dynamo" format unless one is set.
 
