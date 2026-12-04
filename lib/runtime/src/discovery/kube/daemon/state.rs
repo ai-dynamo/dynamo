@@ -515,6 +515,7 @@ mod tests {
             metadata: Arc::new(metadata),
             uid: Some("C1".to_string()),
             owner_pod_uid: Some(owner_pod_uid.to_string()),
+            resource_version: None,
         }
     }
 
