@@ -21,10 +21,8 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
+use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
-use dynamo_frontend_protocols::types::generic::realtime::{
-    DynamoRealtimeClientEvent, RealtimeServerEvent,
-};
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 use dynamo_frontend_protocols::{
     openai::{
@@ -728,22 +726,25 @@ impl ModelWatcher {
                 // Fallback only: a prefill worker that declares its own
                 // `router_config` overrides this at activation time.
                 Some(PrefillRouter::new_with_selection_policy(
-                    None,
-                    self.manager.clone(),
-                    router_config.router_mode,
-                    card.runtime_config
-                        .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
-                    card.kv_cache_block_size,
-                    Some(prefill_config),
-                    self.plugins.selection_policy(),
-                    self.prefill_load_estimator.clone(),
-                    router_config.session_affinity_ttl_secs,
-                    router_config.session_affinity_mode,
-                    model_name.clone(),
-                    namespace.clone(),
-                    load_thresholds.clone(),
-                    cancellation.child_token(),
-                    Some(allocator_trim.clone()),
+                    dynamo_router_host::prefill_router::PrefillRouterArgs::new(
+                        self.manager.clone(),
+                        router_config.router_mode,
+                        card.kv_cache_block_size,
+                        model_name.clone(),
+                        namespace.clone(),
+                        load_thresholds.clone(),
+                        cancellation.child_token(),
+                    )
+                    .with_decode_supports_prefill_cancellation(
+                        card.runtime_config
+                            .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
+                    )
+                    .with_kv_router_config(Some(prefill_config))
+                    .with_selection_policy(self.plugins.selection_policy())
+                    .with_prefill_load_estimator(self.prefill_load_estimator.clone())
+                    .with_session_affinity_ttl_secs(router_config.session_affinity_ttl_secs)
+                    .with_session_affinity_mode(router_config.session_affinity_mode)
+                    .with_task_guard(Some(allocator_trim.clone())),
                 ))
             } else {
                 None
@@ -3833,7 +3834,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
         assert!(!spec.representative.card.is_systemone_serial_eligible());
@@ -3872,7 +3873,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
 
@@ -4485,7 +4486,7 @@ request_classifier:
 
     #[tokio::test]
     async fn parser_validation_respects_engine_factory_ownership() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+        use crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
         use std::sync::atomic::Ordering;
 
         const SCENARIO: &str = "DYNAMO_FACTORY_PARSER_SCENARIO";

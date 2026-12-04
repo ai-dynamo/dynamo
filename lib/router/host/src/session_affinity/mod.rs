@@ -14,7 +14,7 @@ use dynamo_session_affinity::host::{MAX_SESSION_AFFINITY_ENTRIES, SessionAffinit
 
 #[cfg(test)]
 pub(crate) use coordinator::to_table;
-pub use coordinator::{AffinityCoordinator, AffinityTarget, explicit_target};
+pub(crate) use coordinator::{AffinityCoordinator, AffinityTarget, explicit_target};
 pub(crate) use coordinator::{affinity_id, from_table, invalid_argument};
 pub(crate) use dynamo_session_affinity::host::{Hold, subagent_group_affinity_id};
 pub use dynamo_session_affinity::host::{MAX_SESSION_AFFINITY_TTL_SECS, SessionAffinityMode};
@@ -44,6 +44,7 @@ fn max_entries_from(raw: Result<String, VarError>) -> Result<usize, Error> {
     }
 }
 
+/// Create an affinity coordinator when `ttl` enables session affinity.
 pub async fn create_affinity_coordinator(
     ttl: Option<Duration>,
     mode: SessionAffinityMode,
