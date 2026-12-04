@@ -367,3 +367,154 @@ async fn allowlisted_call_dispatches_after_delayed_identity_and_complete_argumen
         ],
     );
 }
+
+fn tool_call(
+    index: u32,
+    id: Option<&str>,
+    name: Option<&str>,
+    arguments: Option<&str>,
+) -> NvCreateChatCompletionStreamResponse {
+    chunk(choice(
+        Some(vec![ChatCompletionMessageToolCallChunk {
+            index,
+            id: id.map(str::to_string),
+            r#type: Some(FunctionType::Function),
+            function: Some(FunctionCallStream {
+                name: name.map(str::to_string),
+                arguments: arguments.map(str::to_string),
+            }),
+            custom: None,
+        }]),
+        None,
+    ))
+}
+
+/// Stream `script` for a request with `parallel_tool_calls: false` and return
+/// the tool calls the client receives, as `index:id:name:arguments` per frame.
+async fn single_tool_wire_calls(script: Vec<NvCreateChatCompletionStreamResponse>) -> Vec<String> {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .host("127.0.0.1")
+        .enable_chat_endpoints(true)
+        .build()
+        .expect("failed to build HTTP service");
+    let card = ModelDeploymentCard::with_name_only(MODEL);
+    service
+        .model_manager()
+        .add_chat_completions_model(
+            MODEL,
+            card.mdcsum(),
+            Arc::new(ScriptedChatEngine::new([Ok(script
+                .into_iter()
+                .map(Annotated::from_data)
+                .collect())])),
+        )
+        .expect("failed to register scripted model");
+    let cancel = CancellationToken::new();
+    let task = service.spawn_with_listener(cancel.clone(), listener).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .no_proxy()
+        .build()
+        .expect("failed to build HTTP client");
+    let base_url = format!("http://127.0.0.1:{port}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client
+            .get(format!("{base_url}/health"))
+            .send()
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("HTTP service did not become ready");
+
+    let request = json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true,
+        "tools": [
+            {"type": "function", "function": {"name": "get_weather"}},
+            {"type": "function", "function": {"name": "get_time"}},
+        ],
+        "parallel_tool_calls": false,
+    });
+    let body = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .json(&request)
+        .send()
+        .await
+        .expect("streaming request failed")
+        .text()
+        .await
+        .expect("failed to read SSE body");
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+
+    let mut calls = Vec::new();
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let json: serde_json::Value = serde_json::from_str(data).expect("data frame is not JSON");
+        for call in json["choices"][0]["delta"]["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            calls.push(format!(
+                "{}:{}:{}:{}",
+                call["index"],
+                call["id"].as_str().unwrap_or("-"),
+                call["function"]["name"].as_str().unwrap_or("-"),
+                call["function"]["arguments"].as_str().unwrap_or("-"),
+            ));
+        }
+    }
+    calls
+}
+
+/// A call that never gets an id must not take the single slot from a
+/// complete later call (#16212).
+#[tokio::test]
+async fn single_tool_call_falls_back_to_a_complete_later_call() {
+    let calls = single_tool_wire_calls(vec![
+        tool_call(0, None, None, Some(r#"{"city":"SF"}"#)),
+        tool_call(1, Some("call_2"), Some("get_time"), Some(r#"{"tz":"PST"}"#)),
+        finish(FinishReason::ToolCalls),
+    ])
+    .await;
+    assert_eq!(calls, [r#"0:call_2:get_time:{"tz":"PST"}"#]);
+}
+
+#[tokio::test]
+async fn single_tool_call_forwards_a_complete_first_call() {
+    let calls = single_tool_wire_calls(vec![
+        tool_call(
+            0,
+            Some("call_1"),
+            Some("get_weather"),
+            Some(r#"{"city":"SF"}"#),
+        ),
+        tool_call(1, Some("call_2"), Some("get_time"), Some(r#"{"tz":"PST"}"#)),
+        finish(FinishReason::ToolCalls),
+    ])
+    .await;
+    assert_eq!(calls, [r#"0:call_1:get_weather:{"city":"SF"}"#]);
+}
+
+#[tokio::test]
+async fn single_tool_call_falls_back_when_the_stream_ends_without_a_finish_reason() {
+    let calls = single_tool_wire_calls(vec![
+        tool_call(0, Some("call_1"), None, Some("{}")),
+        tool_call(1, Some("call_2"), Some("get_time"), Some("{}")),
+    ])
+    .await;
+    assert_eq!(calls, ["0:call_2:get_time:{}"]);
+}

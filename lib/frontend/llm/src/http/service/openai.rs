@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Display,
     sync::{Arc, LazyLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -70,6 +70,7 @@ use dynamo_frontend_protocols::agents::{
 use dynamo_frontend_protocols::openai::chat_completions::{
     aggregator::ChatCompletionAggregator,
     allowed_tools::{AllowedToolsRequest, ToolAllowlist},
+    scrub_synthetic_chunk_metadata,
     tool_call_merge::{ToolCallMergeOutcome, merge_tool_call_chunk},
 };
 use dynamo_frontend_protocols::openai::{
@@ -117,6 +118,7 @@ use dynamo_preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
     RUNTIME_LORA_CONTEXT_KEY, decode_base64_to_floats,
 };
+use dynamo_protocols::types::ChatChoiceStream;
 use dynamo_protocols::types::ChatCompletionMessageContent;
 use dynamo_protocols::types::ChatCompletionMessageToolCallChunk;
 use dynamo_protocols::types::ChatCompletionStreamResponseDelta;
@@ -4463,6 +4465,147 @@ fn finalize_choice_assemblies(
     }
 }
 
+/// Streaming form of the `parallel_tool_calls: false` cap.
+///
+/// The lowest-index call keeps the single slot while its id or name can still
+/// arrive. Fragments are buffered until a call is selected; at the choice's
+/// finish reason or at stream end, the lowest-index call with a complete
+/// identity takes it. Only the selected call is forwarded, at outward index 0.
+#[derive(Default)]
+struct SingleToolCallFilter {
+    choices: HashMap<u32, SingleToolCallChoice>,
+    template: Option<NvCreateChatCompletionStreamResponse>,
+}
+
+#[derive(Default)]
+struct SingleToolCallChoice {
+    selected: Option<u32>,
+    candidates: BTreeMap<u32, SingleToolCallCandidate>,
+}
+
+#[derive(Default)]
+struct SingleToolCallCandidate {
+    has_id: bool,
+    has_name: bool,
+    fragments: Vec<ChatCompletionMessageToolCallChunk>,
+}
+
+impl SingleToolCallCandidate {
+    fn has_identity(&self) -> bool {
+        self.has_id && self.has_name
+    }
+}
+
+impl SingleToolCallChoice {
+    fn select(&self, terminal: bool) -> Option<u32> {
+        let (&first, candidate) = self.candidates.first_key_value()?;
+        if candidate.has_identity() {
+            return Some(first);
+        }
+        if !terminal {
+            return None;
+        }
+        self.candidates
+            .iter()
+            .find(|(_, candidate)| candidate.has_identity())
+            .map(|(&index, _)| index)
+    }
+}
+
+impl SingleToolCallFilter {
+    fn apply(&mut self, resp: &mut NvCreateChatCompletionStreamResponse) {
+        for choice in &mut resp.inner.choices {
+            let state = self.choices.entry(choice.index).or_default();
+            let mut forwarded = Vec::new();
+            for tool_call in choice.delta.tool_calls.take().into_iter().flatten() {
+                match state.selected {
+                    Some(selected) if selected == tool_call.index => forwarded.push(tool_call),
+                    Some(_) => {}
+                    None => {
+                        let candidate = state.candidates.entry(tool_call.index).or_default();
+                        candidate.has_id |= tool_call.id.as_ref().is_some_and(|id| !id.is_empty());
+                        candidate.has_name |= tool_call
+                            .function
+                            .as_ref()
+                            .and_then(|function| function.name.as_ref())
+                            .is_some_and(|name| !name.is_empty());
+                        candidate.fragments.push(tool_call);
+                    }
+                }
+            }
+
+            let terminal = choice.finish_reason.is_some();
+            if state.selected.is_none()
+                && let Some(selected) = state.select(terminal)
+            {
+                state.selected = Some(selected);
+                if let Some(candidate) = state.candidates.remove(&selected) {
+                    forwarded.extend(candidate.fragments);
+                }
+                state.candidates.clear();
+            }
+            if terminal {
+                state.candidates.clear();
+            }
+
+            for tool_call in &mut forwarded {
+                tool_call.index = 0;
+            }
+            choice.delta.tool_calls = (!forwarded.is_empty()).then_some(forwarded);
+        }
+
+        if self.template.is_none()
+            && self
+                .choices
+                .values()
+                .any(|state| !state.candidates.is_empty())
+        {
+            self.template = Some(resp.clone());
+        }
+    }
+
+    /// Publishes calls still buffered when the stream ends without a finish reason.
+    fn finish(&mut self) -> Vec<Annotated<NvCreateChatCompletionStreamResponse>> {
+        let Some(template) = self.template.take() else {
+            return Vec::new();
+        };
+        let mut indices: Vec<u32> = self.choices.keys().copied().collect();
+        indices.sort_unstable();
+        indices
+            .into_iter()
+            .filter_map(|choice_index| {
+                let state = self.choices.get_mut(&choice_index)?;
+                let selected = state.selected.is_none().then(|| state.select(true))??;
+                let mut fragments = state.candidates.remove(&selected)?.fragments;
+                state.selected = Some(selected);
+                state.candidates.clear();
+                for tool_call in &mut fragments {
+                    tool_call.index = 0;
+                }
+                let mut response = template.clone();
+                #[allow(deprecated)]
+                let choice = ChatChoiceStream {
+                    index: choice_index,
+                    delta: ChatCompletionStreamResponseDelta {
+                        role: None,
+                        content: None,
+                        tool_calls: Some(fragments),
+                        function_call: None,
+                        refusal: None,
+                        reasoning_content: None,
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                };
+                response.inner.choices = vec![choice];
+                let mut chunk = Annotated::from_data(response);
+                scrub_synthetic_chunk_metadata(&mut chunk);
+                Some(chunk)
+            })
+            .collect()
+    }
+}
+
 /// Emits `event: tool_call_dispatch` SSE events for tool calls assembled out of
 /// the streamed deltas, when `DYN_ENABLE_STREAMING_TOOL_DISPATCH` is enabled.
 ///
@@ -4905,6 +5048,8 @@ async fn chat_completions(
         // `(choice.index, tool_call_chunk.index)`. Dies with the HTTP stream.
         let mut tool_call_assemblies: ToolCallAssemblies = HashMap::new();
         let mut emitted_roles: HashSet<u32> = HashSet::new();
+        let mut single_tool_call_filter =
+            enforce_single_tool_call.then(SingleToolCallFilter::default);
         // Optionally prepend extra SSE events before each regular chunk:
         //   - `event: tool_call_dispatch`  — complete tool call detected early (tool dispatch)
         //   - `event: reasoning_dispatch`  — complete reasoning block (emitted once)
@@ -4931,19 +5076,10 @@ async fn chat_completions(
                 // borrowed classification before it becomes an SSE error string.
                 let response_error_type = response.error.as_ref().map(stream_error_type);
 
-                // When parallel_tool_calls is false, surface only the first tool call
-                // Keep index 0 and drop any higher indexes
-                if enforce_single_tool_call
+                if let Some(filter) = single_tool_call_filter.as_mut()
                     && let Some(data) = response.data.as_mut()
                 {
-                    for choice in data.inner.choices.iter_mut() {
-                        if let Some(tool_calls) = choice.delta.tool_calls.as_mut() {
-                            tool_calls.retain(|tc| tc.index == 0);
-                            if tool_calls.is_empty() {
-                                choice.delta.tool_calls = None;
-                            }
-                        }
-                    }
+                    filter.apply(data);
                 }
 
                 if let Some(data) = response.data.as_mut() {
@@ -5026,6 +5162,33 @@ async fn chat_completions(
                 events.reverse();
                 while let Some(event) = events.pop() {
                     yield event;
+                }
+            }
+
+            if producer_error_signal.error_type().is_none()
+                && let Some(filter) = single_tool_call_filter.as_mut()
+            {
+                for response in filter.finish() {
+                    events.clear();
+                    if tool_dispatch_enabled {
+                        streaming_tool_dispatch_events(
+                            &response,
+                            &mut tool_call_assemblies,
+                            &mut events,
+                        );
+                    }
+                    let sse_result = process_chat_response_using_event_converter_and_observe_metrics(
+                        EventConverter::from(response),
+                        &mut response_collector,
+                        &mut http_queue_guard,
+                        reasoning_field,
+                    );
+                    if let Ok(Some(ev)) = sse_result {
+                        events.push(Ok(ev));
+                    }
+                    for event in events.drain(..) {
+                        yield event;
+                    }
                 }
             }
         };
