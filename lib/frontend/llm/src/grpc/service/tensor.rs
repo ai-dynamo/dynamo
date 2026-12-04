@@ -96,6 +96,9 @@ pub async fn tensor_response_stream(
             dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                 Status::unavailable("model temporarily unavailable")
             }
+            dynamo_discovery::ModelManagerError::EndpointNotSupported(_, endpoint) => {
+                Status::invalid_argument(format!("model does not support {endpoint}"))
+            }
             _ => Status::not_found("model not found"),
         })?;
 
