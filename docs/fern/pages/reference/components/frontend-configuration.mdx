@@ -720,7 +720,7 @@ For guidance on choosing thresholds, see [Request Rejection](../../kubernetes/fa
 </ParamField>
 
 <ParamField path="--grpc-metrics-port" type="integer" default="8788">
-  HTTP metrics port for the gRPC service.
+  HTTP port for the gRPC service's system routes (`/health`, `/live`, `/metrics`). Only used with `--kserve-grpc-server`.
 
   Environment variable: `DYN_GRPC_METRICS_PORT`
 </ParamField>
