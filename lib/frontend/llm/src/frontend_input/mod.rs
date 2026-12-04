@@ -14,14 +14,18 @@
 //! depend on `frontend_input`, never the reverse.
 
 pub(crate) mod busy_threshold;
+mod engine_config;
 pub(crate) mod extension;
 mod frontend_core;
+pub(crate) mod frontend_load;
 pub(crate) mod health;
 pub(crate) mod metrics_reg;
+mod pipeline;
 pub(crate) mod route_doc;
 pub(crate) mod router_policy;
 pub(crate) mod worker_metrics;
 
+pub use self::engine_config::EngineConfig;
 pub(crate) use self::extension::FrontendRouteExtension;
 pub(crate) use self::frontend_core::{
     FrontendCore, FrontendCoreConfig, FrontendHandle, InputLifecycle, SystemRoutes,
@@ -52,8 +56,6 @@ use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_runtime::{CancellationToken, DistributedRuntime};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
-
-use crate::entrypoint::{EngineConfig, input::common};
 
 /// A frontend transport hosted by [`run_frontend_input`].
 #[async_trait]
@@ -378,14 +380,14 @@ async fn start_models(
             let name = in_process_name(model);
             let checksum = model.card().mdcsum();
             let tokenizer = model.card().tokenizer()?;
-            let chat_pipeline = common::build_pipeline::<
+            let chat_pipeline = pipeline::build_pipeline::<
                 NvCreateChatCompletionRequest,
                 NvCreateChatCompletionStreamResponse,
             >(model.card(), engine.clone(), tokenizer.clone())
             .await?;
             catalog.add_chat_completions_model(&name, checksum, chat_pipeline)?;
             let cmpl_pipeline =
-                common::build_completions_pipeline(model.card(), engine.clone(), tokenizer)?;
+                pipeline::build_completions_pipeline(model.card(), engine.clone(), tokenizer)?;
             catalog.add_completions_model(&name, checksum, cmpl_pipeline)?;
             Ok(false)
         }
@@ -450,7 +452,7 @@ pub(crate) async fn run_frontend_input(
     };
 
     let active_input = dynamo_telemetry::request_trace::ActiveInput::register();
-    crate::entrypoint::input::initialize_input(&runtime, &engine_config).await;
+    initialize_trace_sinks(&runtime, &engine_config).await;
 
     let result = host_and_run(
         Box::new(input),
@@ -563,9 +565,9 @@ async fn host_and_run(
 
     if setup.publish_frontend_load && dynamo_state_sync::load::serving_load_publishing_enabled() {
         let observer = frontend.lifecycle().observer().clone();
-        crate::frontend_load::start_frontend_load_publisher(
+        frontend_load::start_frontend_load_publisher(
             runtime.clone(),
-            crate::frontend_load::frontend_load_namespace(model.namespace().map(str::to_owned)),
+            frontend_load::frontend_load_namespace(model.namespace().map(str::to_owned)),
             core.catalog().clone(),
             frontend.request_metrics().clone(),
             move || observer.is_ready(),
@@ -646,6 +648,27 @@ async fn host_and_run(
     finish_ctrl.start_stopping();
     frontend.cancel_token().cancel();
     result
+}
+
+/// Starts the request trace sinks and tool event ingest. A failure is logged,
+/// not returned: a frontend serves without them.
+pub(crate) async fn initialize_trace_sinks(
+    drt: &dynamo_runtime::DistributedRuntime,
+    engine_config: &EngineConfig,
+) {
+    if let Err(e) =
+        dynamo_telemetry::request_trace::init_from_env_with_shutdown(drt.child_token()).await
+    {
+        tracing::warn!(error = %e, "Request trace initialization failed; continuing without trace sink");
+    }
+    if let Err(e) = dynamo_telemetry::request_trace::start_tool_event_ingest_from_policy(
+        drt.clone(),
+        engine_config.local_model(),
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "Request trace tool event ingest initialization failed; continuing without request trace tool events");
+    }
 }
 
 #[cfg(test)]

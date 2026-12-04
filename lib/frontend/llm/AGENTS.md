@@ -76,7 +76,7 @@ do not carry compatibility branches forward indefinitely.
 
 # Frontend Serving-Load Metrics
 
-The frontend's request metrics live in `dynamo-metrics`; their rules are in [`../../metrics/AGENTS.md`](../../metrics/AGENTS.md). This crate adapts model cards and discovery into those metrics (`frontend_input/metrics_reg.rs`) and publishes the frame they build for the Pool Relay's `SubscribeServingLoad` (`frontend_load.rs`).
+The frontend's request metrics live in `dynamo-metrics`; their rules are in [`../../metrics/AGENTS.md`](../../metrics/AGENTS.md). This crate adapts model cards and discovery into those metrics (`frontend_input/metrics_reg.rs`) and publishes the frame they build for the Pool Relay's `SubscribeServingLoad` (`frontend_input/frontend_load.rs`).
 
 ## Decision Cleanup Diagnostics
 

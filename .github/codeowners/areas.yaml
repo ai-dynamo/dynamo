@@ -1117,6 +1117,10 @@ shared:
   owners:
   - frontend
   - epp
+- glob: lib/frontend/llm/src/frontend_input/engine_config.rs
+  owners:
+  - frontend
+  - epp
 - glob: lib/model-card/src/router_config.rs
   owners:
   - runtime

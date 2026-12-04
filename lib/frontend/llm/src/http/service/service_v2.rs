@@ -949,7 +949,7 @@ pub struct HttpServiceConfig {
     runtime: Option<DistributedRuntime>,
 
     /// Exact Dynamo namespace the frontend was configured with (`--namespace`).
-    /// See [`frontend_load_namespace`](crate::frontend_load::frontend_load_namespace).
+    /// See [`frontend_load_namespace`](crate::frontend_input::frontend_load::frontend_load_namespace).
     #[builder(default = "None")]
     namespace: Option<String>,
 
@@ -1086,7 +1086,7 @@ impl HttpService {
             return;
         };
         let observer = self.state.service_observer();
-        crate::frontend_load::start_frontend_load_publisher(
+        crate::frontend_input::frontend_load::start_frontend_load_publisher(
             target.runtime.clone(),
             target.namespace.clone(),
             self.state.manager_clone(),
@@ -1433,7 +1433,9 @@ impl HttpServiceConfigBuilder {
             admin,
             frontend_load_target: config.runtime.map(|runtime| FrontendLoadTarget {
                 runtime,
-                namespace: crate::frontend_load::frontend_load_namespace(config.namespace),
+                namespace: crate::frontend_input::frontend_load::frontend_load_namespace(
+                    config.namespace,
+                ),
             }),
             frontend,
         })

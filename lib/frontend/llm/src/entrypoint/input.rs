@@ -13,7 +13,6 @@ use std::{
     str::FromStr,
 };
 
-pub(crate) mod common;
 pub mod endpoint;
 pub mod grpc;
 pub mod http;
@@ -149,7 +148,7 @@ pub async fn run_input_with_plugins_and_extensions(
     // HTTP, gRPC, and text run through the frontend host, which initializes the
     // trace sinks itself.
     if matches!(&in_opt, Input::Endpoint(_)) {
-        initialize_input(&drt, &engine_config).await;
+        crate::frontend_input::initialize_trace_sinks(&drt, &engine_config).await;
     }
 
     let result = match in_opt {
@@ -179,23 +178,4 @@ pub async fn run_input_with_plugins_and_extensions(
     active_input.release_and_drain().await;
 
     result
-}
-
-pub(crate) async fn initialize_input(
-    drt: &dynamo_runtime::DistributedRuntime,
-    engine_config: &super::EngineConfig,
-) {
-    if let Err(e) =
-        dynamo_telemetry::request_trace::init_from_env_with_shutdown(drt.child_token()).await
-    {
-        tracing::warn!(error = %e, "Request trace initialization failed; continuing without trace sink");
-    }
-    if let Err(e) = dynamo_telemetry::request_trace::start_tool_event_ingest_from_policy(
-        drt.clone(),
-        engine_config.local_model(),
-    )
-    .await
-    {
-        tracing::warn!(error = %e, "Request trace tool event ingest initialization failed; continuing without request trace tool events");
-    }
 }
