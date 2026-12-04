@@ -14,7 +14,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn get_test_data_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/deepseek-v3.2")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../llm/tests/data/deepseek-v3.2")
 }
 
 fn run_official_test(input_file: &str, output_file: &str) {

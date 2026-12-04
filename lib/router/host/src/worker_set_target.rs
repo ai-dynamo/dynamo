@@ -16,8 +16,11 @@ use tokio_util::sync::CancellationToken;
 
 /// Snapshot inspected while the router holds its target publication lock.
 pub enum RouterTargetState<'a> {
+    /// No target is set.
     Absent,
+    /// A target is set and its binding is still being built.
     Pending,
+    /// The target is active, with its worker set when one is published.
     Active(Option<&'a WorkerSetTarget>),
 }
 
@@ -25,10 +28,15 @@ pub enum RouterTargetState<'a> {
 /// when other cards share its endpoint or the endpoint is reused by a successor.
 #[derive(Clone)]
 pub struct CommittedWorkerSetTarget {
+    /// The endpoint whose workers the hop targets.
     pub endpoint: Endpoint,
+    /// The controller group this target was committed for.
     pub group: String,
+    /// The group's generation; a successor gets a new one.
     pub generation: u64,
+    /// The model card the group was committed with.
     pub card: Arc<ModelDeploymentCard>,
+    /// The worker ids currently admitted to the group.
     pub admitted_ids: watch::Receiver<Vec<u64>>,
     /// Every admitted worker advertised a text-only input contract.
     pub excludes_images: bool,
@@ -50,7 +58,9 @@ impl WorkerSetTargetId {
 }
 
 #[derive(Clone)]
+/// The worker set an encode or prefill hop targets.
 pub enum WorkerSetTarget {
+    /// A controller-committed group with its admission state.
     Committed(CommittedWorkerSetTarget),
     /// Explicit endpoint constructors predate controller-owned admission.
     Legacy(Endpoint),

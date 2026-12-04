@@ -18,10 +18,10 @@ use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, ErrorType, GenerateContext, KvEventSource, LLMEngine,
     LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig, chunk,
 };
-use dynamo_discovery::{ModelManager, ModelWatcher};
-use dynamo_frontend_protocols::types::openai::chat_completions::{
+use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
+use dynamo_discovery::{ModelManager, ModelWatcher};
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::router_config::RouterConfig;
 use dynamo_runtime::discovery::DiscoveryQuery;
@@ -37,7 +37,7 @@ use tokio::sync::Notify;
 
 const MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+    "/../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
 );
 // Dialed on loopback, so the loopback KV publisher one test gives `A` is
 // subscribed to as it is reported.

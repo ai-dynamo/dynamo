@@ -95,6 +95,7 @@ pub(crate) fn check_stage(request: &PreprocessedRequest, stage: Stage) -> Result
     Ok(())
 }
 
+/// The hosted (non-KV) candidate policy that keeps LoRA requests on workers that can serve them.
 pub struct LoraHostedPolicy {
     filter: Arc<LoraFilter>,
     demand: Arc<LoraDemand>,
@@ -102,6 +103,7 @@ pub struct LoraHostedPolicy {
     runtime_configs: Option<RuntimeConfigWatch>,
 }
 
+/// The KV admission policy that narrows candidates to workers that can serve the request's LoRA.
 pub struct LoraKvPolicy {
     filter: Arc<LoraFilter>,
     demand: Option<Arc<LoraDemand>>,
@@ -115,6 +117,7 @@ pub(crate) struct LoraCandidateSelection {
 }
 
 impl LoraKvPolicy {
+    /// Build a KV admission policy from the LoRA routing state in `filter`.
     pub fn kv(filter: Arc<LoraFilter>, demand: Option<Arc<LoraDemand>>) -> Arc<Self> {
         Arc::new(Self {
             filter,
@@ -146,6 +149,7 @@ impl LoraKvPolicy {
 }
 
 impl LoraHostedPolicy {
+    /// Build a hosted candidate policy for a round-robin or random router mode.
     pub fn hosted(
         filter: Arc<LoraFilter>,
         demand: Arc<LoraDemand>,

@@ -10,7 +10,7 @@
 //! The key feature is that tree construction uses the same hash computation as the frontend,
 //! ensuring that HTTP requests will match the pre-populated tree entries.
 //!
-//! Run with: cargo bench --package dynamo-llm --bench kv_router_bench --features kv-router-stress -- --help
+//! Run with: cargo bench --package dynamo-bench --bench kv_router_bench --features kv-router-stress -- --help
 
 use anyhow::{Context, Result};
 use bytes::Bytes;

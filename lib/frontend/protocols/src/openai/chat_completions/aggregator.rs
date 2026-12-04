@@ -20,9 +20,9 @@ use crate::{
     openai::ParsingOptions,
 };
 
+use crate::DataStream;
+use dynamo_error::DynamoError;
 use dynamo_protocols::types::ChatCompletionMessageContent;
-use dynamo_runtime::engine::DataStream;
-use dynamo_runtime::error::DynamoError;
 
 fn is_harmony_parser(parser: &str) -> bool {
     parser == "harmony"
@@ -93,7 +93,7 @@ async fn parse_complete_tool_output(
     {
         anyhow::bail!(
             "{}=2 was requested, but parser {parser:?} has no compatible v2 implementation",
-            dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION
+            dynamo_env_names::llm::DYN_PARSER_VERSION
         );
     }
     if constraint.installs_guided_json() {
@@ -702,7 +702,7 @@ impl DeltaAggregator {
         let is_mistral = super::unified_parser::selected_batch_family(
             parsing_options.tool_call_parser.as_deref(),
             parsing_options.reasoning_parser.as_deref(),
-        ) == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY);
+        ) == Some(dynamo_model_card_types::parser_family::MISTRAL_UNIFIED_FAMILY);
         for choice in aggregator.choices.values_mut() {
             if choice.tool_call_chunks.is_empty() {
                 continue;
@@ -759,7 +759,7 @@ impl DeltaAggregator {
         if reparse_text && selected_unified_family.is_none() {
             let version = super::tool_parser_v2::selected_version().map_err(|error| {
                 DynamoError::builder()
-                    .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
+                    .class(dynamo_error::ErrorClass::InvalidRequest)
                     .diagnostic(error.to_string())
                     .build()
             })?;
@@ -774,7 +774,7 @@ impl DeltaAggregator {
             )
             .map_err(|error| {
                 DynamoError::builder()
-                    .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
+                    .class(dynamo_error::ErrorClass::InvalidRequest)
                     .diagnostic(error.to_string())
                     .build()
             })?;
@@ -845,10 +845,11 @@ impl DeltaAggregator {
                         }
                     }
                     Err(error)
-                        if family == dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY =>
+                        if family
+                            == dynamo_model_card_types::parser_family::BEAM_UNIFIED_FAMILY =>
                     {
                         return Err(DynamoError::builder()
-                            .class(dynamo_runtime::error::ErrorClass::Internal)
+                            .class(dynamo_error::ErrorClass::Internal)
                             .diagnostic(format!("Invalid Beam tool output: {error}"))
                             .build());
                     }
@@ -1338,10 +1339,7 @@ mod tests {
     async fn v2_batch_parser_uses_request_tool_schema() {
         if crate::test_utils::run_isolated(
             concat!(module_path!(), "::v2_batch_parser_uses_request_tool_schema"),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -1385,10 +1383,7 @@ mod tests {
                 module_path!(),
                 "::glm47_v2_parse_complete_tool_output_covers_calls_text_guided_and_truncation"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -1513,10 +1508,7 @@ mod tests {
                 module_path!(),
                 "::glm47_v2_batch_aggregation_handles_reasoning_parallel_calls_and_truncation"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -2836,7 +2828,7 @@ mod tests {
             )
             .env(CHILD, "1")
             .env(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                dynamo_env_names::llm::DYN_PARSER_VERSION,
                 "2",
             )
             .output()
@@ -3219,10 +3211,7 @@ mod tests {
                 module_path!(),
                 "::mistral_parser_confirmed_call_with_invalid_json_survives_aggregation"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -3303,7 +3292,7 @@ mod tests {
                     None,
                     false,
                     dynamo_parsers_v2::UnifiedParserStartingState::Response,
-                    dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY,
+                    dynamo_model_card_types::parser_family::MISTRAL_UNIFIED_FAMILY,
                 );
 
                 let response = DeltaAggregator::apply_with_tool_terminal_policy(
@@ -3348,10 +3337,7 @@ mod tests {
                 module_path!(),
                 "::mistral_completed_call_exemption_does_not_apply_to_kimi_k2"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -3379,7 +3365,7 @@ mod tests {
             None,
             false,
             dynamo_parsers_v2::UnifiedParserStartingState::Response,
-            dynamo_model_card::parser_family::KIMI_K2_UNIFIED_FAMILY,
+            dynamo_model_card_types::parser_family::KIMI_K2_UNIFIED_FAMILY,
         )
         .collect::<Vec<_>>()
         .await;
@@ -4185,7 +4171,7 @@ mod tests {
                 )
                 .env(CHILD, version)
                 .env(
-                    dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                    dynamo_env_names::llm::DYN_PARSER_VERSION,
                     version,
                 )
                 .output()
@@ -4707,7 +4693,7 @@ mod tests {
 
     #[tokio::test]
     async fn preserves_typed_error_after_partial_output() {
-        use dynamo_runtime::error::{BackendError, ErrorType};
+        use dynamo_error::{BackendError, ErrorType};
 
         let partial = create_test_delta(
             0,
