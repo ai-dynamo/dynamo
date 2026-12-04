@@ -479,7 +479,7 @@ fn preprocessed_from_generate(
         anyhow::bail!("this model's workers do not support content_parts; upgrade them");
     }
     // `features` and `content_parts` are mutually exclusive, so at most one
-    // projects; LoRA requests were logged above.
+    // projects.
     let content_routing = if mm_routing.is_none() && worker.lora_name.is_none() {
         content_parts_image_routing(&token_ids, &content_parts, worker)
     } else {

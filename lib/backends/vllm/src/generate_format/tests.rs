@@ -775,7 +775,6 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
     let routed = project(&raw, &worker);
     let unrouted = project(&raw, &routing_metadata(4, false, None));
 
-    // The worker runs the same media and tokens.
     assert_eq!(routed.token_ids, unrouted.token_ids);
     assert_eq!(
         serde_json::to_value(&routed.multi_modal_data).unwrap(),
