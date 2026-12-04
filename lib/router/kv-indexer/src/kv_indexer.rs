@@ -796,12 +796,13 @@ impl KvIndexer {
     }
 
     /// Run an owned evidence collector on the indexer thread and return it with the matches.
+    /// The collector is boxed, so that this future and the reply carry a pointer to it.
     pub(crate) async fn find_match_details_with_observer<O: MatchObserver + 'static>(
         &self,
         sequence: Vec<LocalBlockHash>,
         retain_kv_transfer_chain: bool,
-        mut observer: O,
-    ) -> Result<(MatchDetails, O), KvRouterError> {
+        mut observer: Box<O>,
+    ) -> Result<(MatchDetails, Box<O>), KvRouterError> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.match_details_tx
             .send(MatchDetailsTask::Observed(Box::new(move |trie| {
@@ -809,7 +810,7 @@ impl KvIndexer {
                     sequence,
                     false,
                     retain_kv_transfer_chain,
-                    &mut observer,
+                    &mut *observer,
                 );
                 let _ = resp_tx.send((details, observer));
             })))

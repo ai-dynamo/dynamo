@@ -295,7 +295,7 @@ mod tests {
             .await
             .unwrap();
         let (details, observer) = indexer
-            .find_match_details_with_observer(query(), false, RecordingObserver::default())
+            .find_match_details_with_observer(query(), false, Box::<RecordingObserver>::default())
             .await
             .unwrap();
         assert_observed_prefix(&observer, &details);

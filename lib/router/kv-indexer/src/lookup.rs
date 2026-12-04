@@ -235,6 +235,16 @@ impl<'a> LookupPipeline<'a> {
             .filter(|residency| residency.is_active())
     }
 
+    /// The evaluator of a lookup that awaits. It is boxed: a lookup's future
+    /// is nested in every request's future, and it would hold the evaluator
+    /// by value once for each future that passes it on.
+    fn evaluator(
+        residency: &KvCacheGroupResidency,
+        max_blocks: Option<usize>,
+    ) -> Box<HybridPrefixEvaluator> {
+        Box::new(HybridPrefixEvaluator::new(residency, max_blocks))
+    }
+
     /// The request's block hashes when its device match includes
     /// predict-on-route scores, for crediting predicted checkpoints.
     fn predicted_request<'s>(
@@ -323,7 +333,7 @@ impl<'a> LookupPipeline<'a> {
             return Ok(details);
         }
         let mut details = if let Some(residency) = residency {
-            let mut evaluator = HybridPrefixEvaluator::new(residency, max_blocks);
+            let mut evaluator = Self::evaluator(residency, max_blocks);
             evaluator.reserve_blocks(sequence.as_slice().len());
             // After the walk the hashes are read by the side merge and, for
             // predicted checkpoints, by the evaluator. Without a side merge
@@ -410,7 +420,7 @@ impl<'a> LookupPipeline<'a> {
                     lower_tier: Default::default(),
                 });
             }
-            let mut evaluator = HybridPrefixEvaluator::new(residency, max_blocks);
+            let mut evaluator = Self::evaluator(residency, max_blocks);
             evaluator.reserve_blocks(sequence.as_slice().len());
             let (mut raw, mut evaluator) = self
                 .primary
@@ -568,8 +578,8 @@ impl<'a> PrimaryLookup<'a> {
         &self,
         sequence: HashInput<'_>,
         retain: bool,
-        mut evaluator: HybridPrefixEvaluator,
-    ) -> Result<(MatchDetails, HybridPrefixEvaluator), KvRouterError> {
+        mut evaluator: Box<HybridPrefixEvaluator>,
+    ) -> Result<(MatchDetails, Box<HybridPrefixEvaluator>), KvRouterError> {
         match self {
             Self::KvIndexer(primary) => {
                 // The evaluator crosses to the indexer's thread and back.
@@ -587,7 +597,7 @@ impl<'a> PrimaryLookup<'a> {
                     sequence.as_slice(),
                     false,
                     retain,
-                    &mut evaluator,
+                    &mut *evaluator,
                 );
                 Ok((details, evaluator))
             }
