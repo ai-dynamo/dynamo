@@ -23,8 +23,7 @@ use dynamo_runtime::protocols::annotated::Annotated;
 use futures::{FutureExt, StreamExt, channel::mpsc, stream};
 use serde_json::Value;
 
-#[path = "../../../runtime/src/test_utils.rs"]
-mod test_utils;
+use dynamo_runtime::test_utils;
 
 const REQUEST_JSON: &str = r#"{"messages":[{"role":"user","content":"What is the capital of Tuvalu?"}],"model":"Qwen/Qwen3-0.6B","max_completion_tokens":3000,"stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":false},"temperature":1.0,"top_p":1.0}"#;
 

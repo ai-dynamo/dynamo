@@ -20,6 +20,7 @@ use tonic::transport::{Channel, Endpoint};
 use crate::error::{cannot_connect, invalid_argument};
 use crate::transport::{GrpcEndpoint, GrpcTransportConfig};
 
+/// The largest gRPC message accepted or sent, 64 MiB.
 pub const DEFAULT_MAX_GRPC_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
 /// The `:authority` of requests over a Unix socket, which has no host of its
@@ -142,14 +143,17 @@ impl GrpcChannelPool {
         })
     }
 
+    /// The number of channels in the pool.
     pub fn len(&self) -> usize {
         self.channels.len()
     }
 
+    /// Whether the pool has no channels.
     pub fn is_empty(&self) -> bool {
         self.channels.is_empty()
     }
 
+    /// Return the next channel in round-robin order.
     pub fn next_channel(&self) -> Channel {
         let index = self.next.fetch_add(1, Ordering::Relaxed) % self.channels.len();
         self.channels[index].clone()

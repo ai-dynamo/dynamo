@@ -29,8 +29,7 @@ pub(crate) mod speculative_prefill;
 /// Builds structural tags (grammar constraints) for guided decoding.
 pub mod structural_tag;
 #[cfg(test)]
-#[path = "../../../runtime/src/test_utils.rs"]
-mod test_utils;
+use dynamo_runtime::test_utils;
 /// Resolves tool choice into guided decoding constraints.
 pub mod tool_choice;
 

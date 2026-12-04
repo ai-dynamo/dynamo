@@ -25,6 +25,7 @@ pub struct PlacementEventCoalescer<K> {
 }
 
 impl<K: Eq> PlacementEventCoalescer<K> {
+    /// Create a coalescer that closes a batch at `max_batch_blocks` blocks.
     pub fn new(max_batch_blocks: usize) -> Self {
         Self {
             pending: None,
@@ -73,6 +74,7 @@ impl<K: Eq> PlacementEventCoalescer<K> {
         [flushed, None]
     }
 
+    /// Emit the events buffered so far, if any.
     pub fn flush(&mut self) -> Option<PlacementEvent> {
         self.pending.take().map(|(_, event)| event)
     }

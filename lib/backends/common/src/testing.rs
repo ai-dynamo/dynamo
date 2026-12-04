@@ -24,6 +24,10 @@
 //!
 //! Gated behind the `testing` cargo feature; intended for `[dev-dependencies]`.
 
+pub mod fake_engine;
+
+pub use fake_engine::{FakeEngine, FakeEngineState};
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,19 +48,6 @@ const DEFAULT_CANCEL_DEADLINE: Duration = Duration::from_secs(2);
 /// Fresh, non-cancelled context suitable for a single `generate` call.
 pub fn mock_context() -> Arc<dyn AsyncEngineContext> {
     Context::<()>::new(()).context()
-}
-
-/// Context that auto-triggers `stop_generating()` after `after` has elapsed.
-///
-/// Must be called from within a running tokio runtime (uses `tokio::spawn`).
-pub fn cancelling_context(after: Duration) -> Arc<dyn AsyncEngineContext> {
-    let ctx = Context::<()>::new(()).context();
-    let ctx2 = ctx.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(after).await;
-        ctx2.stop_generating();
-    });
-    ctx
 }
 
 /// Which conformance check failed, and why.

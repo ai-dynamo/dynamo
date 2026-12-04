@@ -25,16 +25,19 @@ enum CacheDeltaAction {
     Removed,
 }
 
+/// Publishes multimodal embedding-cache deltas to the router.
 pub struct MultimodalEmbeddingCachePublisher {
     tx: OnceLock<mpsc::Sender<MultimodalEmbeddingCacheUpdate>>,
     cancellation_token: CancellationToken,
 }
 
 impl MultimodalEmbeddingCachePublisher {
+    /// Create a publisher that discovers its event endpoint on first use.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Publish added and removed cache keys for the router.
     pub fn publish_delta(&self, added_keys: Vec<String>, removed_keys: Vec<String>) -> Result<()> {
         if added_keys.is_empty() && removed_keys.is_empty() {
             return Ok(());
@@ -46,6 +49,7 @@ impl MultimodalEmbeddingCachePublisher {
         })
     }
 
+    /// Announce this publisher on `endpoint` and begin sending.
     pub async fn create_endpoint(&self, endpoint: Endpoint) -> Result<()> {
         if self.tx.get().is_some() {
             return Ok(());

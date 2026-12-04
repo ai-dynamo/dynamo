@@ -22,14 +22,11 @@ use tokio::sync::watch;
 use crate::error::DynamoError;
 
 pub use crate::first_token::FirstTokenNotifier;
-pub use crate::kv_publisher::KvEventPublisher;
-pub use dynamo_frontend_protocols::worker::llm_backend::{
-    LLMEngineOutput, LogProbs, TopLogprob, TopLogprobs,
-};
+pub(crate) use crate::kv_publisher::KvEventPublisher;
+pub use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, TopLogprob};
 pub use dynamo_frontend_protocols::worker::preprocessor::{
-    BootstrapInfo, KV_HINT_TRANSFER_CAPABILITY_KEY, KvHint, KvHintAction, KvSourceLocationsPayload,
-    MultimodalData, MultimodalDataMap, MultimodalItemRef, PrefillResult, PreprocessedRequest,
-    RoutingHints,
+    BootstrapInfo, KvHint, KvHintAction, MultimodalData, MultimodalItemRef, PrefillResult,
+    PreprocessedRequest, RoutingHints,
 };
 pub use dynamo_frontend_protocols::worker::{
     FinishReason, GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
@@ -46,6 +43,7 @@ pub struct GenerateContext {
 }
 
 impl GenerateContext {
+    /// Wrap a runtime request context, with the optional decode abort sender.
     pub fn new(
         inner: Arc<dyn AsyncEngineContext>,
         first_token: Option<watch::Sender<bool>>,
@@ -57,7 +55,7 @@ impl GenerateContext {
         }
     }
 
-    pub fn with_metadata(
+    pub(crate) fn with_metadata(
         inner: Arc<dyn AsyncEngineContext>,
         first_token: Option<watch::Sender<bool>>,
         metadata: BTreeMap<String, String>,
@@ -70,7 +68,7 @@ impl GenerateContext {
     }
 
     #[doc(hidden)]
-    pub fn with_first_token_notifier(
+    pub(crate) fn with_first_token_notifier(
         inner: Arc<dyn AsyncEngineContext>,
         first_token: Option<FirstTokenNotifier>,
         metadata: BTreeMap<String, String>,
@@ -97,19 +95,13 @@ impl GenerateContext {
         }
     }
 
-    /// Framework-internal compatibility accessor for the decode abort sender. Lifecycle-aware
-    /// bridges must clone [`Self::first_token_notifier`] so all actions share the same gate.
-    pub fn first_token_sender(&self) -> Option<&watch::Sender<bool>> {
-        self.first_token
-            .as_ref()
-            .and_then(FirstTokenNotifier::abort_sender)
-    }
-
     #[doc(hidden)]
+    /// The request's first-token notifier, when one is attached.
     pub fn first_token_notifier(&self) -> Option<&FirstTokenNotifier> {
         self.first_token.as_ref()
     }
 
+    /// Request metadata copied from the framework, such as trace identifiers.
     pub fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
     }
@@ -551,17 +543,6 @@ impl KvEventSource {
             KvEventSource::Zmq { dp_rank, .. } | KvEventSource::Push { dp_rank, .. } => *dp_rank,
         }
     }
-}
-
-/// Worker-level metrics snapshot consumed by the KV router.
-///
-/// `kv_used_blocks` is the primary load signal the router scores against.
-/// `Option` because the engine may not have a snapshot yet on the first few
-/// ticks after `start()`; `Worker` skips the publish call in that case.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Metrics {
-    /// Number of KV blocks currently occupied across all in-flight requests.
-    pub kv_used_blocks: Option<u64>,
 }
 
 /// Rich per-rank snapshot driving both the router-input signal and the

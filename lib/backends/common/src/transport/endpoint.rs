@@ -84,6 +84,7 @@ impl HttpEndpoint {
         endpoint
     }
 
+    /// The endpoint as written to clients.
     pub fn as_str(&self) -> &str {
         self.endpoint.as_str()
     }
@@ -105,6 +106,7 @@ pub struct GrpcEndpoint {
 }
 
 impl GrpcEndpoint {
+    /// Parse a gRPC endpoint from `raw`, naming it by `argument` on failure.
     pub fn parse(raw: &str, argument: &str) -> Result<Self, DynamoError> {
         let endpoint = raw.trim();
         if endpoint.is_empty() {
@@ -188,6 +190,7 @@ impl GrpcEndpoint {
         })
     }
 
+    /// The endpoint as written to clients.
     pub fn as_str(&self) -> &str {
         &self.endpoint
     }

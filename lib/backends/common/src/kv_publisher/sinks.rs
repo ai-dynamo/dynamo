@@ -12,6 +12,7 @@ use dynamo_kv_indexer::host::{KvRouterError, LocalKvIndexer};
 use dynamo_runtime::transports::event_plane::EventPublisher;
 use dynamo_scheduler::host::RouterEventSink;
 
+/// A router event sink that publishes on the event plane.
 pub struct EventPlanePublisher(pub EventPublisher);
 
 /// Bound normal event-plane batches while always allowing one complete event.
@@ -25,6 +26,7 @@ pub struct EventPlanePublisher(pub EventPublisher);
 pub(super) const MAX_EVENT_PLANE_KV_EVENTS_PER_BATCH: usize = 128;
 pub(super) const MAX_EVENT_PLANE_KV_EVENT_BATCH_BLOCKS: usize = 8_192;
 
+/// A sink that accepts batches of router placement events.
 pub trait RouterEventBatchSink: Send + Sync {
     fn publish_events(&self, events: &[RouterEvent]) -> impl Future<Output = Result<()>> + Send;
 }

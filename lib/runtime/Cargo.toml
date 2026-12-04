@@ -20,7 +20,7 @@ integration = []
 velo-ucx = ["velo/ucx"]
 testing-etcd = [] # Tests that require an active ETCD server
 # White-box helpers for cross-crate lifecycle tests. Never enabled by a normal build.
-testing = []
+testing = ["dep:tempfile"]
 tokio-console = ["dep:console-subscriber", "tokio/tracing"]
 compute-validation = [] # Enable validation and timing for compute macros
 tcp-low-latency = [] # Enable Linux-specific TCP optimizations (TCP_QUICKACK, SO_BUSY_POLL)
@@ -79,6 +79,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true }
+tempfile = { workspace = true, optional = true }
 tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }

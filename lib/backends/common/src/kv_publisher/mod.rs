@@ -36,18 +36,22 @@ use dynamo_runtime::traits::DistributedRuntimeProvider;
 
 use dynamo_state_sync::membership::KvEventSource as DiscoveredKvEventSource;
 
+/// Coalescing of placement events into batches.
 pub mod batching;
 mod event_processor;
+/// Metrics published by the KV event pipeline.
 pub mod metrics;
 mod multimodal_embedding_cache;
+/// Sinks that deliver router event batches.
 pub mod sinks;
 #[cfg(test)]
 mod tests;
 mod worker_metrics;
 mod worker_query_endpoint;
+/// The ZMQ listener that decodes engine KV events.
 pub mod zmq_listener;
 mod zmq_recovery;
-pub use zmq_recovery::{KvStreamCommand, KvStreamStatus, ZmqRecoveryConfig};
+pub use zmq_recovery::ZmqRecoveryConfig;
 
 use dynamo_kv_events::zmq_wire::EventDedupPolicy;
 #[cfg(test)]
@@ -57,16 +61,18 @@ use metrics::KvPublisherMetrics;
 pub use multimodal_embedding_cache::MultimodalEmbeddingCachePublisher;
 use sinks::EventPlanePublisher;
 pub use worker_metrics::WorkerMetricsPublisher;
+pub(crate) use worker_query_endpoint::start_worker_kv_query_endpoint;
 pub use worker_query_endpoint::{
-    KvStateAgentStatusCell, start_worker_kv_query_endpoint,
-    start_worker_kv_query_endpoint_with_status,
+    KvStateAgentStatusCell, start_worker_kv_query_endpoint_with_status,
 };
 use zmq_listener::start_zmq_listener;
 
 /// Events the worker-local KV indexer keeps for router queries (the most recent ones).
 pub const WORKER_KV_INDEXER_BUFFER_SIZE: usize = 1024;
 const MAX_BATCHING_TIMEOUT_MS: u64 = 15_000;
+/// The default window for coalescing placement events.
 pub const DEFAULT_BATCHING_TIMEOUT_MS: Option<u64> = None;
+/// The default maximum number of blocks in one event batch.
 pub const DEFAULT_MAX_BATCH_BLOCKS: usize = 128;
 
 /// Configure the source of KV events.
@@ -106,7 +112,6 @@ pub enum KvEventSourceConfig {
 enum KvEventSource {
     Zmq {
         listener_abort_handle: tokio::task::AbortHandle,
-        supervisor_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<bool>>>,
     },
 }
 
@@ -189,21 +194,19 @@ impl KvEventSource {
                             recovery,
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();
-                let supervisor_handle =
-                    component
-                        .drt()
-                        .runtime()
-                        .secondary()
-                        .spawn(supervise_zmq_listener(
-                            listener_handle,
-                            endpoint,
-                            topic,
-                            cancellation_token,
-                        ));
+                component
+                    .drt()
+                    .runtime()
+                    .secondary()
+                    .spawn(supervise_zmq_listener(
+                        listener_handle,
+                        endpoint,
+                        topic,
+                        cancellation_token,
+                    ));
 
                 Ok(KvEventSource::Zmq {
                     listener_abort_handle,
-                    supervisor_handle: parking_lot::Mutex::new(Some(supervisor_handle)),
                 })
             }
         }
@@ -218,21 +221,6 @@ impl KvEventSource {
                 listener_abort_handle.abort();
             }
         }
-    }
-
-    async fn stop_and_wait(&self) -> Result<()> {
-        self.shutdown();
-        match self {
-            Self::Zmq {
-                supervisor_handle, ..
-            } => {
-                let handle = supervisor_handle.lock().take();
-                if let Some(handle) = handle {
-                    handle.await?;
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -281,26 +269,11 @@ pub struct KvEventPublisher {
     next_event_id: Arc<AtomicU64>,
     /// Local pipeline initialization, independent of remote source activity.
     startup: Option<oneshot::Receiver<()>>,
-    /// Locked only because `stop_and_wait` runs through shared `Arc` handles.
     processor_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl KvEventPublisher {
-    pub fn new(
-        endpoint: Endpoint,
-        kv_block_size: u32,
-        source_config: Option<KvEventSourceConfig>,
-    ) -> Result<Self> {
-        Self::new_with_local_indexer(
-            endpoint,
-            kv_block_size,
-            source_config,
-            false,
-            0,
-            DEFAULT_BATCHING_TIMEOUT_MS,
-        )
-    }
-
+    /// Create a publisher that also maintains the local KV index.
     pub fn new_with_local_indexer(
         endpoint: Endpoint,
         kv_block_size: u32,
@@ -321,7 +294,7 @@ impl KvEventPublisher {
         )
     }
 
-    pub fn new_with_local_indexer_at(
+    pub(crate) fn new_with_local_indexer_at(
         endpoint: Endpoint,
         kv_state_endpoint: EndpointId,
         kv_block_size: u32,
@@ -342,29 +315,8 @@ impl KvEventPublisher {
         )
     }
 
-    pub fn new_with_local_indexer_and_worker_id(
-        endpoint: Endpoint,
-        worker_id: Option<WorkerId>,
-        kv_block_size: u32,
-        source_config: Option<KvEventSourceConfig>,
-        enable_local_indexer: bool,
-        dp_rank: DpRank,
-        batching_timeout_ms: Option<u64>,
-    ) -> Result<Self> {
-        let kv_state_endpoint = endpoint.id();
-        Self::new_with_local_indexer_and_worker_id_at(
-            endpoint,
-            kv_state_endpoint,
-            worker_id,
-            kv_block_size,
-            source_config,
-            enable_local_indexer,
-            dp_rank,
-            batching_timeout_ms,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
+    /// Create a local-index publisher for `worker_id` at a given event cursor.
     pub fn new_with_local_indexer_and_worker_id_at(
         endpoint: Endpoint,
         kv_state_endpoint: EndpointId,
@@ -621,6 +573,7 @@ impl KvEventPublisher {
         }
     }
 
+    /// Send one engine KV event; fails when the pipeline has stopped.
     pub fn publish(&self, event: KvCacheEvent) -> Result<(), mpsc::error::SendError<KvCacheEvent>> {
         self.send_singleton(PlacementEvent::local_gpu(self.worker_id, event))
     }
@@ -656,6 +609,7 @@ impl KvEventPublisher {
             })
     }
 
+    /// Send one engine KV event with its storage tier.
     pub fn publish_with_storage_tier(
         &self,
         event: KvCacheEvent,
@@ -730,14 +684,17 @@ impl KvEventPublisher {
             })
     }
 
+    /// The next event ID this publisher will assign.
     pub fn next_event_id(&self) -> u64 {
         self.next_event_id.fetch_add(1, Ordering::SeqCst)
     }
 
+    /// The KV block size this publisher was built with.
     pub fn kv_block_size(&self) -> u32 {
         self.kv_block_size
     }
 
+    /// Stop the publisher's source and background processing.
     pub fn shutdown(&mut self) {
         if !self.cancellation_token.is_cancelled() {
             self.cancellation_token.cancel();
@@ -746,19 +703,6 @@ impl KvEventPublisher {
         if let Some(source) = self.source.take() {
             source.shutdown();
         }
-    }
-
-    /// Retire the source before attaching a replacement engine's publishers.
-    pub async fn stop_and_wait(&self) -> Result<()> {
-        self.cancellation_token.cancel();
-        if let Some(source) = &self.source {
-            source.stop_and_wait().await?;
-        }
-        let handle = self.processor_handle.lock().take();
-        if let Some(handle) = handle {
-            handle.await?;
-        }
-        Ok(())
     }
 }
 

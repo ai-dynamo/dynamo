@@ -40,6 +40,7 @@ pub struct SnapshotPublisher {
 }
 
 impl SnapshotPublisher {
+    /// Build the publisher from the gauges and router publishers the worker declared.
     pub fn new(
         gauges: Arc<ComponentGauges>,
         router_publishers: HashMap<u32, Arc<WorkerMetricsPublisher>>,
@@ -69,13 +70,6 @@ impl SnapshotPublisher {
                 tracing::debug!(dp_rank, error = %e, "router signal publish failed");
             }
         }
-    }
-
-    /// Declared dp_ranks. Stable for the publisher's lifetime.
-    pub fn dp_ranks(&self) -> Vec<u32> {
-        let mut ranks: Vec<u32> = self.router_publishers.keys().copied().collect();
-        ranks.sort_unstable();
-        ranks
     }
 }
 

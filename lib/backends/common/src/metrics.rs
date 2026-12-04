@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! [`EngineMetrics`] — slim metrics-only handle for [`LLMEngine`](crate::LLMEngine) authors,
-//! plus [`LifecycleGauges`] — framework-owned gauges emitted independently
+//! plus `LifecycleGauges` — framework-owned gauges emitted independently
 //! of engine opt-in (cleanup_time, drain_time, model_load_time).
 //!
 //! `Worker` constructs an `EngineMetrics` from the endpoint's
@@ -44,7 +44,7 @@ impl EngineMetrics {
     }
 
     /// Wrap a hierarchy plus model identity from [`EngineConfig`].
-    pub fn with_engine_config<H>(hierarchy: H, engine_config: &EngineConfig) -> Self
+    pub(crate) fn with_engine_config<H>(hierarchy: H, engine_config: &EngineConfig) -> Self
     where
         H: MetricsHierarchy + 'static,
     {
@@ -110,7 +110,7 @@ fn gauge_err(name: &str, e: anyhow::Error) -> DynamoError {
 /// `/metrics` regardless of engine opt-in. The gauge names land in the
 /// `dynamo_component_*` namespace via the runtime's
 /// `build_component_metric_name`.
-pub struct LifecycleGauges {
+pub(crate) struct LifecycleGauges {
     cleanup_time_seconds: prometheus::Gauge,
     drain_time_seconds: prometheus::Gauge,
     #[allow(dead_code)]
@@ -121,7 +121,10 @@ impl LifecycleGauges {
     /// Construct + register the three lifecycle gauges. `model_load_time`
     /// is seeded with the measured `engine.start()` elapsed; cleanup and
     /// drain start at 0 and are populated during shutdown.
-    pub fn new(metrics: &EngineMetrics, model_load_time_seconds: f64) -> Result<Self, DynamoError> {
+    pub(crate) fn new(
+        metrics: &EngineMetrics,
+        model_load_time_seconds: f64,
+    ) -> Result<Self, DynamoError> {
         let labels = const_labels(metrics);
         let hierarchy = metrics.hierarchy().as_ref();
         let build = |name: &str, help: &str| {
@@ -152,13 +155,13 @@ impl LifecycleGauges {
 
     /// Record cleanup latency. `Worker` calls this exactly once during
     /// shutdown after `engine.cleanup()` returns.
-    pub fn observe_cleanup_time(&self, seconds: f64) {
+    pub(crate) fn observe_cleanup_time(&self, seconds: f64) {
         self.cleanup_time_seconds.set(seconds);
     }
 
     /// Record drain latency. `Worker` calls this exactly once during
     /// graceful shutdown after the `engine.is_quiescent()` drain loop returns.
-    pub fn observe_drain_time(&self, seconds: f64) {
+    pub(crate) fn observe_drain_time(&self, seconds: f64) {
         self.drain_time_seconds.set(seconds);
     }
 }
@@ -235,7 +238,7 @@ impl ComponentGauges {
     /// Apply a snapshot to the per-rank gauges. Atomic stores; safe to
     /// call concurrently from multiple engine threads as long as each
     /// targets a distinct `dp_rank`.
-    pub fn update(&self, snap: &crate::engine::ComponentSnapshot) {
+    pub(crate) fn update(&self, snap: &crate::engine::ComponentSnapshot) {
         let rank = snap.dp_rank.to_string();
         self.total_blocks
             .with_label_values(&[&rank])
@@ -263,6 +266,7 @@ pub struct TestHierarchy {
 
 #[cfg(any(test, feature = "testing"))]
 impl TestHierarchy {
+    /// Create an empty hierarchy for tests that need metric handles.
     pub fn new() -> Self {
         Self::default()
     }

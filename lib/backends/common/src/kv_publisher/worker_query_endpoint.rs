@@ -46,6 +46,7 @@ pub struct KvStateAgentStatusCell {
 }
 
 impl KvStateAgentStatusCell {
+    /// Create a status cell holding `status` and no outbound cursor.
     pub fn new(status: KvStateAgentStatus) -> Self {
         Self {
             outbound_cursor: AtomicU64::new(status.outbound_cursor),
@@ -53,6 +54,7 @@ impl KvStateAgentStatusCell {
         }
     }
 
+    /// Return the current status.
     pub fn load(&self) -> KvStateAgentStatus {
         let mut status = KvStateAgentStatus::clone(&self.snapshot.load());
         // Read after the snapshot: `store` advances the cursor before swapping,
@@ -61,6 +63,7 @@ impl KvStateAgentStatusCell {
         status
     }
 
+    /// Replace the status other processes read.
     pub fn store(&self, status: KvStateAgentStatus) {
         self.outbound_cursor
             .store(status.outbound_cursor, Ordering::Release);
@@ -68,11 +71,13 @@ impl KvStateAgentStatusCell {
     }
 
     #[inline]
+    /// Record the last outbound event cursor this worker has written.
     pub fn store_outbound_cursor(&self, cursor: u64) {
         self.outbound_cursor.store(cursor, Ordering::Release);
     }
 
     #[cfg(any(test, feature = "testing"))]
+    /// Return a stable snapshot of the status.
     pub fn snapshot(&self) -> Arc<KvStateAgentStatus> {
         self.snapshot.load_full()
     }
@@ -82,7 +87,7 @@ impl KvStateAgentStatusCell {
 // Compatibility with v1.2 Worker-only publishers during v1.4 rolling upgrades.
 // TODO(v1.5): Remove after v1.2 leaves N-2 and every caller supplies an
 // explicit state-agent status surface.
-pub async fn start_worker_kv_query_endpoint(
+pub(crate) async fn start_worker_kv_query_endpoint(
     component: Component,
     publisher_id: u64,
     worker_id: u64,
@@ -100,6 +105,7 @@ pub async fn start_worker_kv_query_endpoint(
     .await
 }
 
+/// Start the worker's KV query endpoint with an optional status cell.
 pub async fn start_worker_kv_query_endpoint_with_status(
     component: Component,
     publisher_id: u64,

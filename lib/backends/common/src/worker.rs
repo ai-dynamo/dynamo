@@ -93,13 +93,6 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    pub fn has_overrides(&self) -> bool {
-        self.discovery_backend.is_some()
-            || self.request_plane.is_some()
-            || self.response_plane.is_some()
-            || self.event_plane.is_some()
-    }
-
     /// Resolve transport settings without changing the process environment.
     pub fn to_distributed_config(
         &self,
@@ -126,7 +119,7 @@ impl RuntimeConfig {
 
     /// Apply each set field to the corresponding environment variable.
     /// Unset fields leave the existing environment value untouched.
-    pub fn apply_to_env(&self) {
+    pub(crate) fn apply_to_env(&self) {
         // SAFETY: set_var is unsafe in edition 2024 because it can race with
         // other threads reading the environment. We call it before any
         // runtime threads spawn, matching the convention used by

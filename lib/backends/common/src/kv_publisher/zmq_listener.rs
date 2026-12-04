@@ -21,6 +21,7 @@ use super::metrics::kv_publisher_metrics;
 use super::{PublisherInput, ZmqRecoveryConfig};
 use dynamo_runtime::transports::zmq::sockets::{connect_sub_socket, multipart_message};
 
+/// A decoded KV event batch and the source cursor it arrived at.
 pub struct DecodedZmqKvBatch {
     pub source_cursor: u64,
     pub batch: KvEventBatch,

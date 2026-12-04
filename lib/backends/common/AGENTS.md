@@ -472,10 +472,10 @@ is unset; see `lib/runtime/src/logging.rs`), these spans export
 as OTLP via the `tracing-opentelemetry` layer; otherwise they remain local.
 
 For **dynamic** span names — names computed at runtime, which `tracing::info_span!`
-can't handle — use `dynamo_backend_common::telemetry::start_span(name)`. It
-goes through OTel directly while still inheriting the bridged parent context;
-the returned `SpanGuard` closes on drop. Both paths land in the same trace
-tree.
+can't handle — start an OTel span from `tracing::Span::current().context()`
+(import `tracing_opentelemetry::OpenTelemetrySpanExt`) with a
+`tracing-opentelemetry` dependency of your own. It inherits the same bridged
+parent context, so both paths land in the same trace tree.
 
 Two patterns worth knowing:
 
@@ -517,6 +517,10 @@ async fn my_engine_satisfies_contract() {
 constructs one engine for the main lifecycle test and a second
 pristine engine for the "cleanup before start" check.
 
+The feature also provides `testing::FakeEngine`, an in-process `LLMEngine`
+with a public `FakeEngineState` tests steer: availability, KV event sources,
+held requests, loss, and start/cleanup counters.
+
 Encode-role engines call `run_encode_conformance`. It sends a multimodal
 request and checks the narrower handoff response contract: one terminal `Stop`
 chunk, no generated tokens, and an object-shaped `encoder_result`. Terminal
@@ -549,8 +553,7 @@ leaves `EngineConfig.llm` `None`; `generate()` yields a non-empty all-`Ok`
 stream; 8 interleaved calls complete; cancellation terminates the stream
 within the deadline; and `cleanup()` is idempotent + safe before start.
 
-Also available: `testing::mock_context()` and
-`testing::cancelling_context(after)` for hand-written tests.
+Also available: `testing::mock_context()` for hand-written tests.
 
 ## Key Files
 
@@ -562,7 +565,7 @@ Also available: `testing::mock_context()` and
 | `publisher.rs` | `setup_publishers` — constructs `KvEventPublisher`s + `SnapshotPublisher` from engine bindings; owned by `Worker` until shutdown. |
 | `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` lives here. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
-| `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
+| `run.rs` | `pub fn run(engine, config)` — the token-pipeline entry point used by per-backend `main.rs`. Raw media engines use `Worker::new_raw(engine, config).run(runtime).await` with a caller-built `Runtime`, or `run_with_drt` on a sidecar's connected runtime. Non-generic. |
 | `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value), its parser, and `resolve_structural_tag`. |
 | `args.rs` | `CommonArgs`, the worker command-line flags a backend binary flattens; `dynamo-sidecar-common`'s `SidecarArgs` flattens it for gRPC sidecars. |
 | `disagg.rs` | `DisaggregationMode` enum (`Aggregated` / `Prefill` / `Decode` / `Encode`) with `clap::ValueEnum` derive. `registration_component()` is the component a role registers under. |
