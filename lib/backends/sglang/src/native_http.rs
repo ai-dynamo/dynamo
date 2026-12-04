@@ -315,13 +315,8 @@ impl NativeHttp {
         }
     }
 
-    /// Refuses an engine started with `--language-only`. SGLang's Rust server,
-    /// through v1.0.0, ignores the flag and encodes images itself, so its
-    /// `--encoder-urls` are never called (sgl-project/sglang#48705). An
-    /// unreadable `/server_info` leaves the topology unknown, so startup goes
-    /// on with a warning.
-    // A sidecar that hands images to the encoder itself (ai-dynamo/dynamo#19246)
-    // is the supported way to run a language-only engine and skips this check.
+    /// Refuses a `--language-only` engine: SGLang's Rust server (through v1.0.0) never calls
+    /// its encoder (sgl-project/sglang#48705). Warns and continues if `/server_info` is unreadable.
     pub(crate) async fn refuse_language_only(&self, deadline: Instant) -> Result<(), DynamoError> {
         let endpoint = self.endpoint.with_path("/server_info");
         let info = async {
