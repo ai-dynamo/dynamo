@@ -100,7 +100,8 @@ are with the router: issued, not yet answered, and not parked in its queue. Trac
 time therefore advances only as fast as the router takes requests in. A request
 the router has parked waits on capacity, which only trace time frees, so it holds
 no slot and the requests behind it keep arriving, as in fixed mode.
-`admissions_queued` is the queue's depth as each window request was issued.
+`admissions_queued` is the queue's depth as each window request was issued; a
+busy router with nothing parked reads 1, the arrival its scheduler is taking in.
 Bookings in flight trail the trace's by the admissions not yet booked. Engine
 actions may trail a request's arrival by up to 10 ms of trace time, as a real
 router hears of them late. The result is booked requests per second,

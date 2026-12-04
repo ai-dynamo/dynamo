@@ -154,8 +154,9 @@ pub struct RunResult {
     /// Admissions waiting in the router through the window: queued, or not yet
     /// selected.
     pub admissions_waiting: Option<PercentileStats<u64>>,
-    /// Admissions parked in the router's queue as each window request was issued.
-    /// In saturation they hold no admission slot.
+    /// Admissions in the router's queue as each window request was issued. In
+    /// saturation they hold no admission slot. An arrival passes through the queue as
+    /// the scheduler takes it in, so a busy router with nothing parked reads 1.
     pub admissions_queued: Option<PercentileStats<u64>>,
     pub booked_at_end: u64,
     /// The index's applied events by `type/outcome` at the end of the run.
