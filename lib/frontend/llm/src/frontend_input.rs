@@ -1013,59 +1013,68 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(request_trace_lifecycle)]
     async fn the_host_holds_the_shutdown_token_until_an_in_flight_permit_is_dropped() {
-        let model = LocalModelBuilder::default()
-            .model_name(Some("busy".to_string()))
-            .build()
-            .await
-            .unwrap();
-        let drt = DistributedRuntime::new(
-            Runtime::from_current().unwrap(),
-            DistributedConfig::process_local(),
-        )
-        .await
-        .unwrap();
-        let (tokens, started) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        let frontend = tokio::spawn(run_frontend_input(
-            BusyInput {
-                tokens,
-                release: released,
-            },
-            drt.clone(),
-            EngineConfig::InProcessText {
-                engine: make_echo_engine(),
-                model: Box::new(model),
-            },
-            RouterPlugins::default(),
-            Vec::new(),
-        ));
-        let (drain, stop) = tokio::time::timeout(Duration::from_secs(5), started)
-            .await
-            .expect("the input must start")
-            .unwrap();
-
-        drt.shutdown();
-        tokio::time::timeout(Duration::from_secs(5), drain.cancelled())
-            .await
-            .expect("a runtime shutdown must start the drain");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), stop.cancelled())
+        use dynamo_runtime::config::environment_names::llm::DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS;
+        // The host reads its drain timeout from the environment. Pin it well above
+        // the time this test holds the permit, whatever the runner has set.
+        temp_env::async_with_vars(
+            [(DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("5"))],
+            async {
+                let model = LocalModelBuilder::default()
+                    .model_name(Some("busy".to_string()))
+                    .build()
+                    .await
+                    .unwrap();
+                let drt = DistributedRuntime::new(
+                    Runtime::from_current().unwrap(),
+                    DistributedConfig::process_local(),
+                )
                 .await
-                .is_err(),
-            "the shutdown token must wait for the in-flight permit"
-        );
+                .unwrap();
+                let (tokens, started) = tokio::sync::oneshot::channel();
+                let (release, released) = tokio::sync::oneshot::channel();
+                let frontend = tokio::spawn(run_frontend_input(
+                    BusyInput {
+                        tokens,
+                        release: released,
+                    },
+                    drt.clone(),
+                    EngineConfig::InProcessText {
+                        engine: make_echo_engine(),
+                        model: Box::new(model),
+                    },
+                    RouterPlugins::default(),
+                    Vec::new(),
+                ));
+                let (drain, stop) = tokio::time::timeout(Duration::from_secs(5), started)
+                    .await
+                    .expect("the input must start")
+                    .unwrap();
 
-        release.send(()).unwrap();
-        // Well inside the graceful shutdown timeout, so it is the dropped permit
-        // that ends the wait.
-        tokio::time::timeout(Duration::from_secs(2), stop.cancelled())
-            .await
-            .expect("the shutdown token must fire once the permit is dropped");
-        tokio::time::timeout(Duration::from_secs(10), frontend)
-            .await
-            .expect("the host must return once the input stops")
-            .unwrap()
-            .unwrap();
+                drt.shutdown();
+                tokio::time::timeout(Duration::from_secs(5), drain.cancelled())
+                    .await
+                    .expect("a runtime shutdown must start the drain");
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(300), stop.cancelled())
+                        .await
+                        .is_err(),
+                    "the shutdown token must wait for the in-flight permit"
+                );
+
+                release.send(()).unwrap();
+                // Well inside the graceful shutdown timeout, so it is the dropped permit
+                // that ends the wait.
+                tokio::time::timeout(Duration::from_secs(2), stop.cancelled())
+                    .await
+                    .expect("the shutdown token must fire once the permit is dropped");
+                tokio::time::timeout(Duration::from_secs(10), frontend)
+                    .await
+                    .expect("the host must return once the input stops")
+                    .unwrap()
+                    .unwrap();
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
