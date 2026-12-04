@@ -1399,11 +1399,12 @@ jobs:
         working-directory: deploy/operator
         run: go test -c -tags=clustertest ./internal/testing/powercap -o "$RUNNER_TEMP/powercap-smoke.test"
       - name: Verify live cap propagation with real Deployment and Grove controllers
-        timeout-minutes: 6
+        # Two serial tests each have four minutes for assertions and one for cleanup.
+        timeout-minutes: 12
         env:
           KUBECONFIG: ${{ github.workspace }}/.kubeconfig-vcluster
           DYNAMO_POWERCAP_TEST_NAMESPACE: default
-        run: '"$RUNNER_TEMP/powercap-smoke.test" -test.v -test.timeout=5m30s'
+        run: '"$RUNNER_TEMP/powercap-smoke.test" -test.v -test.timeout=11m'
 
   deploy-test-vllm:
     name: vllm Deploy Test

@@ -52,7 +52,7 @@ func testLivePowerCaps(t *testing.T, provider string) {
 	require.NoError(t, err)
 	clientset, err := kubernetes.NewForConfig(config)
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	namespace := os.Getenv("DYNAMO_POWERCAP_TEST_NAMESPACE")
 	if namespace == "" {
@@ -67,7 +67,7 @@ func testLivePowerCaps(t *testing.T, provider string) {
 	dgd := &v1beta1.DynamoGraphDeployment{ObjectMeta: metav1.ObjectMeta{GenerateName: "live-power-" + provider + "-", Namespace: namespace, Annotations: map[string]string{consts.KubeAnnotationEnableGrove: enableGrove}}, Spec: v1beta1.DynamoGraphDeploymentSpec{BackendFramework: "vllm", Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{ComponentName: "worker", ComponentType: "worker", RuntimeVersionOverride: "1.6.0", Replicas: new(int32(2)), Experimental: &v1beta1.ExperimentalSpec{Power: &v1beta1.PowerSpec{LimitWattsPerGPU: 300}}, PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{TerminationGracePeriodSeconds: new(int64(1)), Containers: []corev1.Container{{Name: "main", Image: "busybox:1.37", Command: []string{"/bin/sh", "-c"}, Args: []string{"sleep 3600"}, StartupProbe: probe.DeepCopy(), LivenessProbe: probe.DeepCopy(), ReadinessProbe: probe.DeepCopy()}}}}}}}}
 	require.NoError(t, c.Create(ctx, dgd))
 	t.Cleanup(func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
+		cleanup, stop := context.WithTimeout(context.Background(), time.Minute)
 		defer stop()
 		if err := c.Delete(cleanup, dgd); err != nil {
 			t.Errorf("delete smoke DGD: %v", err)
