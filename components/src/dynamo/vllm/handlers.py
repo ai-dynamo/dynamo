@@ -4210,15 +4210,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         )
         # Keep this the only render call site, so every rendered prompt gets the
         # same checks before it reaches the engine.
-        rendered_mm_hashes: list[str] = []
         if (return_token_ids or resolve_max_tokens) and prompt.get("multi_modal_data"):
             # Expand the images for their token positions and the default
-            # max_tokens. This caches the images, so run it after all checks.
-            (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
-            rendered_mm_hashes = [
-                mm_hash for hashes in prompt["mm_hashes"].values() for mm_hash in hashes
-            ]
-        engine_output_seen = False
+            # max_tokens. LoRA admission can still reject or delay the request,
+            # so skip the sender cache: it must not mark images as sent before
+            # the engine has them. The rendered prompt carries the image data.
+            (prompt,) = await self.engine_client.renderer.render_cmpl_async(
+                [prompt], skip_mm_cache=True
+            )
 
         with (
             closing(artifact_session) if artifact_session is not None else nullcontext()
@@ -4276,7 +4275,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
                     ):
-                        engine_output_seen = True
                         if artifact_forced_logprobs:
                             if client_logprob_width is None:
                                 tok = {
@@ -4313,12 +4311,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     self.runtime.shutdown()
                     os._exit(1)
                 finally:
-                    if rendered_mm_hashes and not engine_output_seen:
-                        # The render marked these images as sent in vLLM's sender cache,
-                        # but the engine may lack them; resend to avoid a cache miss.
-                        self.engine_client.renderer.queue_mm_cache_invalidations(
-                            rendered_mm_hashes
-                        )
                     if artifact_session is not None:
                         artifact_session.close()
 

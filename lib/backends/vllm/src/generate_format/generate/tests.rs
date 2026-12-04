@@ -1019,7 +1019,10 @@ fn content_parts_follow_the_chat_media_rules() {
             "mutually exclusive",
         ),
     ] {
-        let error = validate_content_parts(content_parts, extra).unwrap_err();
+        // Unset the limit so the default applies whatever the environment says.
+        let error = temp_env::with_var("DYN_MM_MAX_DATA_URL_MB", None::<&str>, || {
+            validate_content_parts(content_parts, extra).unwrap_err()
+        });
         assert!(
             error.contains(expected),
             "{error:?} should contain {expected:?}"

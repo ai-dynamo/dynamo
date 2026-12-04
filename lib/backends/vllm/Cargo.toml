@@ -52,4 +52,5 @@ prost-v14 = { workspace = true }
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-router-protocol = { workspace = true }
 tempfile = { workspace = true }
+temp-env = "0.3.6"
 tokio-stream = { workspace = true, features = ["net"] }

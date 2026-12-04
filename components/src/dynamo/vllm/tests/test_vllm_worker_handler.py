@@ -972,10 +972,7 @@ async def test_tito_images_take_the_multimodal_path(rejected):
         "mm_hashes": {"image": ["image-hash"]},
         "mm_placeholders": placeholders,
     }
-    renderer = SimpleNamespace(
-        render_cmpl_async=AsyncMock(return_value=[rendered]),
-        queue_mm_cache_invalidations=MagicMock(),
-    )
+    renderer = SimpleNamespace(render_cmpl_async=AsyncMock(return_value=[rendered]))
     handler.engine_client = SimpleNamespace(
         vllm_config=SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_seqs=1),
@@ -995,7 +992,7 @@ async def test_tito_images_take_the_multimodal_path(rejected):
     async def generate_tokens(prompt, sampling_params, *args, **kwargs):
         seen_max_tokens.append(sampling_params.max_tokens)
         if rejected:
-            # e.g. LoRA admission refused after the render cached the image.
+            # e.g. LoRA admission refused after the render.
             raise InvalidArgument("rejected before the engine")
         yield {"token_ids": [11]}
         yield {"token_ids": [12], "finish_reason": "stop"}
@@ -1007,12 +1004,14 @@ async def test_tito_images_take_the_multimodal_path(rejected):
     if rejected:
         with pytest.raises(InvalidArgument):
             [c async for c in gen]
-        assert seen_max_tokens == [11]
-        renderer.queue_mm_cache_invalidations.assert_called_once_with(["image-hash"])
-        return
-    chunks = [c async for c in gen]
+    else:
+        chunks = [c async for c in gen]
     assert seen_max_tokens == [11]
-    renderer.queue_mm_cache_invalidations.assert_not_called()
+    # A rejected request must not leave its images marked as sent in vLLM's
+    # sender cache, so the render never writes to it.
+    renderer.render_cmpl_async.assert_awaited_once_with([prompt], skip_mm_cache=True)
+    if rejected:
+        return
 
     # The token-only TITO prompt would drop the images.
     prepare_input.assert_awaited_once()
