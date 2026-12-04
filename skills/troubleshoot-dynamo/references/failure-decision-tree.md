@@ -5,166 +5,141 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: CC-BY-4.0
 -->
 
+Use this decision tree with the read-only bundle collected by
+`scripts/collect_dynamo_debug_bundle.py` (or a user-supplied bundle excerpt).
+Never run mutating cluster commands and never inspect Kubernetes `Secret`
+objects.
+
 ## Cluster Or Namespace
 
 Signals:
 
-- `kubectl config current-context` fails
-- namespace does not exist
-- no GPU nodes are visible
+- current Kubernetes context fails or API server is unreachable
+- target namespace does not exist
+- no GPU nodes are visible or nodes are `NotReady`
 
-Checks:
+Diagnostic checks:
 
-```bash
-kubectl config current-context
-kubectl get namespace "${NAMESPACE}"
-kubectl get nodes -o wide
-kubectl describe nodes | grep -A5 -E "nvidia.com/gpu|Capacity|Allocatable"
-```
+- Inspect `context.txt` and `namespace.txt` in the debug bundle (`kubectl config current-context` and `kubectl get namespace`) to confirm cluster reachability and namespace status.
+- Inspect `nodes.txt` (`kubectl get nodes -o wide`) to verify node readiness and `nvidia.com/gpu` capacity and allocatable counts.
 
-Next action: create namespace, switch context, or use a GPU-capable cluster.
+Next action: create the namespace, switch context, or target a GPU-capable cluster.
 
 ## Secret Or Model Access
 
 Signals:
 
 - model-download job exits quickly
-- logs show authentication, 401, 403, gated model, or missing token
-- manifest references `HF_TOKEN` but secret/key does not exist
+- logs show authentication errors, HTTP 401/403, gated model rejection, or missing token
+- pod events report missing secret or key references for `HF_TOKEN`
 
-Checks:
+Diagnostic checks:
 
-```bash
-kubectl get secret hf-token-secret -n "${NAMESPACE}"
-kubectl logs job/model-download -n "${NAMESPACE}" --tail=100
-```
+- Inspect pod and namespace events (`describe_pod_*.txt`, `events.txt`) for `FailedMount`, `CreateContainerConfigError`, or missing secret/key references without reading Kubernetes `Secret` objects.
+- Inspect model-download job container logs (`logs_*model-download*.txt`, including previous logs) for HTTP 401/403, gated-model access errors, or missing token messages.
 
-Next action: create or fix the HF secret. Never paste the token into manifests.
+Next action: have the operator verify secret existence and key names on their side and create or fix the HF secret. Never read secret values or paste tokens into manifests.
 
 ## PVC Or Storage Class
 
 Signals:
 
-- PVC is `Pending`
-- pod waits on volume mount
-- model-download pod cannot write model cache
+- PVC stays in `Pending` status
+- pod stays `Pending` waiting on an unbound volume claim
+- model-download pod cannot mount or write to the model cache
 
-Checks:
+Diagnostic checks:
 
-```bash
-kubectl get storageclass
-kubectl get pvc -n "${NAMESPACE}"
-kubectl describe pvc -n "${NAMESPACE}"
-```
+- Inspect `storageclass.txt` (`kubectl get storageclass`) to list available storage classes and identify the cluster default.
+- Inspect `pvc.txt` and `events.txt` (`kubectl get pvc`, `kubectl get events`) for `ProvisioningFailed`, missing `storageClassName`, or `FailedScheduling` unbound-PVC events.
 
-Next action: patch `storageClassName` in the recipe model-cache YAML and
-recreate the PVC/job if needed.
+Next action: patch `storageClassName` in the recipe model-cache manifest to an available storage class and recreate the unbound PVC/job if needed.
 
 ## Image Pull Or Runtime Image
 
 Signals:
 
-- `ImagePullBackOff`
-- `ErrImagePull`
-- auth errors against a private registry
-- backend binary missing at container start
+- `ImagePullBackOff` or `ErrImagePull`
+- authentication errors against a private container registry
+- backend binary or entrypoint missing at container start
 
-Checks:
+Diagnostic checks:
 
-```bash
-kubectl describe pod <pod> -n "${NAMESPACE}"
-kubectl get events -n "${NAMESPACE}" --sort-by=.lastTimestamp | tail -50
-```
+- Inspect `pods.txt` and `describe_pod_*.txt` for image pull errors, container exit codes, and entrypoint errors.
+- Inspect `events.txt` sorted by timestamp for registry authentication or image manifest errors.
 
-Next action: patch image tag, add image pull secret, or choose a recipe image
-that contains the requested backend.
+Next action: patch the image tag, configure an image pull secret, or select a recipe image that includes the requested backend.
 
 ## GPU Scheduling
 
 Signals:
 
-- pod is `Pending`
-- events mention insufficient `nvidia.com/gpu`
-- wrong node selector, taint, or toleration
+- pod stays `Pending`
+- scheduler events report insufficient `nvidia.com/gpu`
+- node selector, taint, or toleration mismatch
 
-Checks:
+Diagnostic checks:
 
-```bash
-kubectl describe pod <pod> -n "${NAMESPACE}"
-kubectl describe nodes | grep -A8 -E "nvidia.com/gpu|Taints|Allocatable"
-```
+- Inspect `describe_pod_*.txt` and `events.txt` for `FailedScheduling` messages naming GPU shortages, node selectors, or taints.
+- Compare pod GPU requests against `nvidia.com/gpu` allocatable counts, labels, and taints in `nodes.txt`.
 
-Next action: use the correct recipe for the available GPU SKU/count or adjust
-scheduling constraints only if the recipe remains valid.
+Next action: select a recipe sized for the available GPU SKU and count, or adjust scheduling constraints only if the recipe remains valid.
 
 ## DynamoGraphDeployment Or Operator
 
 Signals:
 
-- manifest applied but no pods appear
-- `DynamoGraphDeployment` has reconcile errors
-- CRD is missing
+- manifest applied but zero pods appear
+- `DynamoGraphDeployment` reports `Ready=False` or reconcile errors
+- Dynamo CRD or `dynamo-operator` controller pod is missing
 
-Checks:
+Diagnostic checks:
 
-```bash
-kubectl get dynamographdeployment -n "${NAMESPACE}"
-kubectl describe dynamographdeployment <name> -n "${NAMESPACE}"
-kubectl get crd | grep -i dynamo
-```
+- Inspect `dgd.txt` and `describe_dgd.txt` (`kubectl get dynamographdeployment`, `kubectl describe dynamographdeployment`) for status conditions (`Ready=False`), validation errors, and reconcile events.
+- Inspect `events.txt` and platform controller health for missing `DynamoGraphDeployment` CRDs or an absent `dynamo-operator` controller pod in `dynamo-system`.
 
-Next action: install/fix Dynamo Kubernetes Platform or repair invalid DGD YAML.
+Next action: install or restore the Dynamo Kubernetes Platform operator, or fix the invalid `DynamoGraphDeployment` spec.
 
 ## Frontend Or Router
 
 Signals:
 
-- frontend pod ready but `/v1/models` empty or 503
-- logs show no registered workers
-- KV mode enabled but workers do not publish events
+- frontend pod is in `CrashLoopBackOff` or cannot connect to NATS/etcd services
+- frontend pod is ready but `/v1/models` is empty or returns 503
+- logs show no registered workers, or KV mode is enabled while workers do not publish KV events
 
-Checks:
+Diagnostic checks:
 
-```bash
-kubectl logs <frontend-pod> -n "${NAMESPACE}" --tail=200
-kubectl get svc -n "${NAMESPACE}" | grep frontend
-```
+- Inspect `pods.txt`, `describe_pod_*.txt`, current container logs (`logs_*frontend*.txt`), and previous crash logs (`logs_previous_*frontend*.txt`) for exit codes, NATS/etcd connection refusals, or worker registration failures.
+- Inspect `services.txt` (`kubectl get svc`) to verify NATS, etcd, and frontend service names and ports match the frontend configuration.
 
-Next action: verify workers are ready and registered. For KV smoke tests without
-worker KV events, set `DYN_ROUTER_USE_KV_EVENTS=false`.
+Next action: fix misnamed or missing NATS/etcd service configuration, verify workers are ready and registered, or set `DYN_ROUTER_USE_KV_EVENTS=false` when workers do not publish KV events.
 
 ## Endpoint/API
 
 Signals:
 
-- port-forward succeeds but `/v1/models` fails
-- chat completion fails while models list works
+- port-forward succeeds but read-only `GET /v1/models` fails or returns no models
+- request failures occur after models appear in `GET /v1/models`
 
-Checks:
+Diagnostic checks:
 
-```bash
-curl http://127.0.0.1:8000/v1/models
-curl http://127.0.0.1:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"<model>","messages":[{"role":"user","content":"hello"}],"max_tokens":16}'
-```
+- Verify model registration with a read-only `GET /v1/models` status check against the forwarded frontend endpoint.
+- Inspect frontend and worker container logs (`logs_*.txt`) in the debug bundle for request-time routing, tokenization, or backend execution errors.
 
-Next action: check frontend and worker logs for request-time errors.
+Next action: resolve frontend and worker request-time errors before running any workload or benchmark.
 
 ## Benchmark/Perf Job
 
 Signals:
 
-- endpoint smoke test passes but `perf.yaml` job fails
-- benchmark cannot reach service
-- benchmark uses wrong model name or URL
+- endpoint health check passes but the `perf.yaml` job fails
+- benchmark pod cannot reach the frontend service
+- benchmark uses the wrong model name or target URL
 
-Checks:
+Diagnostic checks:
 
-```bash
-kubectl get jobs -n "${NAMESPACE}"
-kubectl logs job/<benchmark-job> -n "${NAMESPACE}" --tail=200
-```
+- Inspect `jobs.txt` and `describe_pod_*.txt` for job failure reasons and pod exit codes.
+- Inspect benchmark job logs (`logs_*.txt`) for connection errors, HTTP error codes, or model-name mismatches.
 
-Next action: fix benchmark URL/model/concurrency only after the endpoint smoke
-test passes.
+Next action: fix the benchmark URL, model name, or concurrency only after endpoint health checks pass.

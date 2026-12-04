@@ -1,0 +1,136 @@
+# Redacted Dynamo Debug Bundle Excerpt (Offline Fixture)
+# Collected by: scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-agg
+# Secrets and tokens redacted; cluster identifiers anonymized.
+
+=== context.txt ===
+$ kubectl config current-context
+
+RETURN_CODE=0
+
+STDOUT
+demo-cluster-redacted
+
+STDERR
+
+=== namespace.txt ===
+$ kubectl get namespace dynamo-demo -o yaml
+
+RETURN_CODE=0
+
+STDOUT
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dynamo-demo
+status:
+  phase: Active
+
+STDERR
+
+=== nodes.txt ===
+$ kubectl get nodes -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME          STATUS   ROLES    AGE   VERSION    GPU-ALLOCATABLE
+gpu-node-01   Ready    worker   42d   v1.31.4    nvidia.com/gpu=8
+gpu-node-02   Ready    worker   42d   v1.31.4    nvidia.com/gpu=8
+
+STDERR
+
+=== storageclass.txt ===
+$ kubectl get storageclass
+
+RETURN_CODE=0
+
+STDOUT
+NAME                   PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+local-nvme (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  42d
+
+STDERR
+
+=== pvc.txt ===
+$ kubectl get pvc -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME          STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+model-cache   Bound    pvc-01a2b3c4-d5e6-7890-abcd-ef1234567890   200Gi      RWO            local-nvme     3h
+
+STDERR
+
+=== dgd.txt ===
+$ kubectl get dynamographdeployment -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME       READY   STATUS            AGE
+qwen-agg   False   ReconcileFailed   18m
+
+STDERR
+
+=== pods.txt ===
+$ kubectl get pods -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+No resources found in dynamo-demo namespace.
+
+STDERR
+
+=== services.txt ===
+$ kubectl get svc -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+No resources found in dynamo-demo namespace.
+
+STDERR
+
+=== describe_dgd.txt ===
+$ kubectl describe dynamographdeployment qwen-agg -n dynamo-demo
+
+RETURN_CODE=0
+
+STDOUT
+Name:         qwen-agg
+Namespace:    dynamo-demo
+API Version:  nvidia.com/v1alpha1
+Kind:         DynamoGraphDeployment
+Spec:
+  Services:
+    Frontend:
+      Replicas: 1
+    VllmWorker:
+      Replicas: 1
+      VolumeClaim:
+        StorageClassName: fast-ssd
+Status:
+  Observed Generation: 1
+  Conditions:
+    Type:     Ready
+    Status:   False
+    Reason:   ReconcileFailed
+    Message:  Invalid spec: unknown storageClass / missing dynamo-operator controller pod in dynamo-system
+Events:
+  Type     Reason          Age                 From             Message
+  ----     ------          ----                ----             -------
+  Warning  ReconcileError  3m (x6 over 18m)    dynamo-operator  Invalid spec: unknown storageClass / missing dynamo-operator controller pod in dynamo-system
+
+STDERR
+
+=== events.txt ===
+$ kubectl get events -n dynamo-demo --sort-by=.lastTimestamp
+
+RETURN_CODE=0
+
+STDOUT
+LAST SEEN   TYPE      REASON           OBJECT                           MESSAGE
+3m          Warning   ReconcileError   dynamographdeployment/qwen-agg   Invalid spec: unknown storageClass / missing dynamo-operator controller pod in dynamo-system
+
+STDERR
