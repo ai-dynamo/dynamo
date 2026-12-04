@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import itertools
 
 import numpy as np
 import pytest
@@ -26,6 +27,7 @@ try:
         ResponseCreated,
         ResponseDone,
         SessionClosed,
+        SessionHeartbeatAck,
         TranscriptDelta,
     )
     from vllm_omni.engine.duplex.messages import DuplexSessionError
@@ -49,10 +51,12 @@ pytestmark = [
 ]
 
 MODEL_NAME = "omni-realtime-unit"
+# Response numbers, unique across the fake sessions of a test run.
+_RESPONSE_NUMBERS = itertools.count(1)
 
 
 class _FakeContext:
-    """Minimal Context stand-in; the handler only calls is_stopped()."""
+    """Minimal Context stand-in; the handler calls is_stopped() and id()."""
 
     def __init__(self, stopped: bool = False) -> None:
         self._stopped = stopped
@@ -60,14 +64,23 @@ class _FakeContext:
     def is_stopped(self) -> bool:
         return self._stopped
 
+    def id(self) -> str:
+        return "ctx-unit"
+
 
 class _FakeSession:
-    """Records commands; answers each commit with a canned response.
+    """Records commands; answers each commit like a vLLM-Omni 0.34 session.
 
     The response echoes the PCM16 appended since the last commit, split into
-    two audio deltas and preceded by a transcript delta. ``fail`` makes the
+    two audio deltas and preceded by a transcript delta. ``response.created``
+    is emitted while the commit is handled and the rest of the response a
+    moment later, so client events can arrive while it runs. ``fail`` makes the
     response end with ``status: failed`` after an engine error; ``hang`` leaves
     it in progress.
+
+    Like the engine, the session counts audio it sent as still playing until
+    ``ack_playback`` covers it, and drops input while it plays. A commit then
+    finds an empty buffer and gets ``input_audio_buffer_empty``.
     """
 
     def __init__(
@@ -79,7 +92,7 @@ class _FakeSession:
         self.commands: list[tuple] = []
         self.closed = False
         self._pending = b""
-        self._turns = 0
+        self._unacked_ms = 0
         self._events: asyncio.Queue = asyncio.Queue()
 
     async def update(self, session):
@@ -87,17 +100,30 @@ class _FakeSession:
 
     async def append_audio(self, audio, *, format, sample_rate_hz):
         self.commands.append(("append", format, sample_rate_hz))
-        self._pending += audio
+        if not self._unacked_ms:
+            self._pending += audio
 
     async def commit(self, *, create_response=None):
         self.commands.append(("commit", create_response))
         audio, self._pending = self._pending, b""
-        self._turns += 1
-        rid, item = f"resp_{self._turns}", f"item_{self._turns}"
         put = self._events.put_nowait
-        put(ResponseCreated(response_id=rid, response={"id": rid}))
-        if self.hang:
+        if not audio:
+            put(
+                ErrorEvent(
+                    code="input_audio_buffer_empty",
+                    message="input_audio_buffer.commit requires a non-empty "
+                    "input audio buffer.",
+                )
+            )
             return
+        number = next(_RESPONSE_NUMBERS)
+        rid, item = f"resp_{number}", f"item_{number}"
+        put(ResponseCreated(response_id=rid, response={"id": rid}))
+        if not self.hang:
+            asyncio.get_running_loop().call_later(0.01, self._respond, rid, item, audio)
+
+    def _respond(self, rid, item, audio):
+        put = self._events.put_nowait
         put(TranscriptDelta(response_id=rid, item_id=item, delta=self.text))
         if self.fail:
             put(ErrorEvent(code="internal_error", message="boom"))
@@ -112,8 +138,18 @@ class _FakeSession:
                     delta=base64.b64encode(chunk).decode(),
                 )
             )
+        # PCM16 at the model's 24 kHz output rate.
+        self._unacked_ms += len(audio) * 1000 // (2 * 24_000) or 1
         put(AudioDone(response_id=rid, item_id=item))
         put(ResponseDone(response_id=rid, response={"id": rid, "status": "completed"}))
+
+    async def ack_playback(self, played_ms, *, response_id=None, item_id=None):
+        self.commands.append(("ack_playback", played_ms))
+        self._unacked_ms = max(0, self._unacked_ms - played_ms)
+
+    async def heartbeat(self):
+        self.commands.append(("heartbeat",))
+        self._events.put_nowait(SessionHeartbeatAck())
 
     async def clear_input(self):
         self.commands.append(("clear",))
@@ -135,11 +171,23 @@ class _FakeSession:
                 return
 
 
-class _FakeEngine:
-    """Stands in for DuplexOmni: opens one ``_FakeSession`` per connection."""
+class _SessionLimits:
+    def __init__(self, max_sessions: int) -> None:
+        self.max_sessions = max_sessions
 
-    def __init__(self, open_error: Exception | None = None, **session_kwargs):
+
+class _FakeEngine:
+    """Stands in for DuplexOmni: opens a new ``_FakeSession`` per call."""
+
+    def __init__(
+        self,
+        open_error: Exception | None = None,
+        max_sessions: int | None = None,
+        **session_kwargs,
+    ):
         self.open_error = open_error
+        if max_sessions is not None:
+            self.duplex_session_config = _SessionLimits(max_sessions)
         self.session_kwargs = session_kwargs
         self.opened: list[dict] = []
         self.sessions: list[_FakeSession] = []
@@ -202,10 +250,12 @@ def test_full_turn_event_sequence():
     ]
     assert out[0]["session"]["model"] == MODEL_NAME
 
-    # The audio went in as 16 kHz PCM16 and the commit asked for a response.
+    # The audio went in as 16 kHz PCM16, the commit asked for a response, and
+    # the turn's session closed once it was answered.
     session = engine.sessions[0]
     assert ("append", "pcm16", INPUT_SAMPLE_RATE_HZ) in session.commands
     assert ("commit", True) in session.commands
+    assert session.closed
 
     # response ids are consistent across the turn's frames.
     response_id = out[1]["response"]["id"]
@@ -236,7 +286,7 @@ def test_unknown_client_events_are_ignored():
     out = asyncio.run(_drive(handler, events, _FakeContext()))
     # Only the session.updated echo; no turn started, no error frame.
     assert [e["type"] for e in out] == ["session.updated"]
-    assert [c[0] for c in engine.sessions[0].commands] == ["close"]
+    assert engine.opened == []
 
 
 def test_stopped_context_emits_no_turn():
@@ -263,22 +313,38 @@ def test_stopped_context_emits_no_turn():
 def test_session_output_modalities_forwarded_to_engine(session, default, expected):
     engine = _FakeEngine()
     handler = _make_handler(engine, default_output_modalities=default)
+    # A common OpenAI Realtime client default; server VAD must stay off.
+    vad = {"type": "server_vad"}
     events = [
-        {"type": "session.update", "session": session},
+        {
+            "type": "session.update",
+            "session": {
+                **session,
+                "turn_detection": vad,
+                "audio": {"input": {"format": "pcm16", "turn_detection": vad}},
+            },
+        },
         {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {
+            "type": "session.update",
+            "session": {"output_modalities": ["audio"], "turn_detection": vad},
+        },
         {"type": "input_audio_buffer.commit"},
-        {"type": "session.update", "session": {"output_modalities": ["audio"]}},
     ]
     asyncio.run(_drive(handler, events, _FakeContext()))
     assert len(engine.opened) == 1
     assert engine.opened[0].get("output_modalities") == expected
-    # A later session.update reaches the open session.
+    assert "turn_detection" not in engine.opened[0]
+    assert engine.opened[0]["audio"] == {"input": {"format": "pcm16"}}
+    # A later session.update reaches the open session, also without VAD.
     assert ("update", {"output_modalities": ["audio"]}) in engine.sessions[0].commands
 
 
 def test_turn_responses_forwarded_in_order():
-    # Two commits => two responses on one session, in commit order and never
-    # interleaved.
+    # Two commits => two responses, in commit order and never interleaved. The
+    # second turn is already sent while the first response runs. Each turn
+    # gets a fresh session, so no turn sees another's history, and the fake's
+    # unacknowledged-playback refusal never applies.
     engine = _FakeEngine()
     handler = _make_handler(engine)
     events = [
@@ -288,12 +354,18 @@ def test_turn_responses_forwarded_in_order():
         {"type": "input_audio_buffer.append", "audio": _audio_b64()},
         {"type": "input_audio_buffer.commit"},
     ]
-    out = asyncio.run(_drive(handler, events, _FakeContext()))
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
 
-    assert len(engine.opened) == 1  # both turns share one session
+    assert not [e for e in out if e["type"] == "error"], out
+    assert len(engine.opened) == 2
+    for session in engine.sessions:
+        assert [c for c in session.commands if c[0] == "commit"] == [("commit", True)]
+        assert session.closed
     created = [e["response"]["id"] for e in out if e["type"] == "response.created"]
     done = [e["response"]["id"] for e in out if e["type"] == "response.done"]
-    assert len(created) == 2 and len(set(created)) == 2, created
+    assert len(created) == 2, created
     assert created == done, (created, done)
 
     first_done = next(
@@ -382,21 +454,79 @@ def test_session_capacity_rejection_ends_the_connection():
     out = asyncio.run(
         asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
     )
-    assert len(out) == 1, out
-    assert out[0]["type"] == "error"
-    assert out[0]["error"]["code"] == "resource_exhausted"
+    assert [e["type"] for e in out] == ["session.updated", "error"], out
+    assert out[1]["error"]["code"] == "resource_exhausted"
+
+
+def test_connection_keeps_its_slot_between_turns():
+    # With one engine session slot, a second connection is refused even while
+    # the first is between turns (it has no engine session open then), and the
+    # slot is free again once the first connection ends.
+    engine = _FakeEngine(max_sessions=1)
+    handler = _make_handler(engine)
+    turn = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+
+    async def scenario():
+        first_answered = asyncio.Event()
+        second_refused = asyncio.Event()
+
+        async def first_stream():
+            for ev in turn:
+                yield ev
+            await first_answered.wait()
+            await second_refused.wait()
+            for ev in turn:
+                yield ev
+
+        async def first_connection():
+            out = []
+            async for event in handler.generate(first_stream(), _FakeContext()):
+                out.append(event)
+                if event["type"] == "response.done":
+                    first_answered.set()
+            return out
+
+        task = asyncio.create_task(first_connection())
+        await first_answered.wait()
+        refused = await _drive(handler, turn, _FakeContext())
+        second_refused.set()
+        first = await task
+        third = await _drive(handler, turn, _FakeContext())
+        return first, refused, third
+
+    first, refused, third = asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+    assert [e["type"] for e in first].count("response.done") == 2
+    assert [e["type"] for e in refused] == ["error"]
+    assert refused[0]["error"]["code"] == "resource_exhausted"
+    assert third[-1]["type"] == "response.done"
+    assert len(engine.opened) == 3
 
 
 def test_clear_discards_uncommitted_input():
+    # After the clear the commit finds no audio: the session refuses it with an
+    # error and no response, and the connection still ends.
     engine = _FakeEngine()
     handler = _make_handler(engine)
     events = [
         {"type": "input_audio_buffer.append", "audio": _audio_b64()},
         {"type": "input_audio_buffer.clear"},
+        {"type": "input_audio_buffer.commit"},
     ]
-    out = asyncio.run(_drive(handler, events, _FakeContext()))
-    assert out == []
-    assert [c[0] for c in engine.sessions[0].commands] == ["append", "clear", "close"]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert [e["type"] for e in out] == ["error"], out
+    assert out[0]["error"]["code"] == "input_audio_buffer_empty"
+    assert [c[0] for c in engine.sessions[0].commands] == [
+        "append",
+        "clear",
+        "commit",
+        "heartbeat",
+        "close",
+    ]
 
 
 def test_encode_model_audio_is_pcm16():

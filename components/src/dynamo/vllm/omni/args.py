@@ -99,7 +99,12 @@ class OmniArgGroup(ArgGroup):
             flag_name="--stage-configs-path",
             env_var="DYN_OMNI_STAGE_CONFIGS_PATH",
             default=None,
-            help="Path to vLLM-Omni stage configuration YAML file (optional).",
+            help=(
+                "Path to vLLM-Omni stage configuration YAML file (optional). "
+                "If omitted, vLLM-Omni uses the model's default profile; with "
+                "--realtime, the worker uses the model's duplex profile "
+                "(qwen3_omni_duplex_mrv2.yaml for Qwen3-Omni)."
+            ),
         )
 
         add_argument(
@@ -447,8 +452,9 @@ class OmniArgGroup(ArgGroup):
             default=False,
             help=(
                 "Serve a ModelType.Realtime bidirectional endpoint (OpenAI "
-                "Realtime API) backed by vLLM-Omni streaming generation, instead "
-                "of the unary multimodal endpoint."
+                "Realtime API) backed by vLLM-Omni duplex sessions, instead of "
+                "the unary multimodal endpoint. Needs a deploy profile with "
+                "session_mode: duplex."
             ),
         )
 

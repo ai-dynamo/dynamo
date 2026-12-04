@@ -20,9 +20,11 @@ import uvloop
 from vllm_omni.engine.duplex.events import (
     AudioDelta,
     AudioDone,
+    ErrorEvent,
     ResponseCreated,
     ResponseDone,
     SessionClosed,
+    SessionHeartbeatAck,
     TranscriptDelta,
 )
 
@@ -37,23 +39,39 @@ from tests.frontend.test_realtime_omni_bridge import (
 
 
 class _MockSession:
-    """Fake duplex session: answers each commit by echoing its audio back."""
+    """Fake duplex session: answers each commit by echoing its audio back.
+
+    Like a vLLM-Omni 0.34 session, it drops input while audio it sent is not
+    acknowledged with ``ack_playback``, so a later commit finds an empty buffer.
+    """
 
     def __init__(self) -> None:
         self.closed = False
         self._audio = bytearray()
         self._turns = 0
+        self._unacked = False
         self._events: asyncio.Queue = asyncio.Queue()
 
     async def update(self, session) -> None:
         pass
 
     async def append_audio(self, audio, *, format, sample_rate_hz) -> None:
-        self._audio += audio
+        if not self._unacked:
+            self._audio += audio
 
     async def commit(self, *, create_response=None) -> None:
+        if not self._audio:
+            self._events.put_nowait(
+                ErrorEvent(
+                    code="input_audio_buffer_empty",
+                    message="input_audio_buffer.commit requires a non-empty "
+                    "input audio buffer.",
+                )
+            )
+            return
         audio = base64.b64encode(bytes(self._audio)).decode()
         self._audio.clear()
+        self._unacked = True
         self._turns += 1
         rid, item = f"resp_mock_{self._turns}", f"item_mock_{self._turns}"
         for event in (
@@ -64,6 +82,12 @@ class _MockSession:
             ResponseDone(response_id=rid, response={"id": rid, "status": "completed"}),
         ):
             self._events.put_nowait(event)
+
+    async def ack_playback(self, played_ms, *, response_id=None, item_id=None) -> None:
+        self._unacked = False
+
+    async def heartbeat(self) -> None:
+        self._events.put_nowait(SessionHeartbeatAck())
 
     async def clear_input(self) -> None:
         self._audio.clear()
@@ -84,7 +108,7 @@ class _MockSession:
 
 
 class _MockDuplexOmni:
-    """Fake DuplexOmni: one echoing session per connection."""
+    """Fake DuplexOmni: a new echoing session per call."""
 
     async def open_session(self, config) -> _MockSession:
         return _MockSession()
