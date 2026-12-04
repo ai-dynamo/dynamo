@@ -53,7 +53,7 @@ fn preflight_selection_with_tokenizer(
     reasoning: Option<&str>,
     tokenizer: ByteTokenizer,
 ) -> SystemOneExecutionSelection {
-    let selection = selection(TestEngine::new(EngineBehavior::Success));
+    let mut selection = selection(TestEngine::new(EngineBehavior::Success));
     let mut card = selection.card.clone();
     card.runtime_config.context_length = Some(65_536);
     card.runtime_config.reasoning_parser = reasoning.map(str::to_owned);
@@ -62,11 +62,16 @@ fn preflight_selection_with_tokenizer(
     let preprocessor =
         OpenAIPreprocessor::new_with_parts(card.clone(), formatter, Arc::new(tokenizer).into())
             .unwrap();
-    SystemOneExecutionSelection {
-        card,
-        preprocessor,
-        ..selection
-    }
+    let dynamo_discovery::DecisionEngine::DynamoFrontend {
+        preprocessor: selected,
+        ..
+    } = &mut selection.engine
+    else {
+        panic!("expected frontend decision engine");
+    };
+    *selected = preprocessor;
+    selection.card = card;
+    selection
 }
 
 fn request_named(name: &str) -> dynamo_decisions::CanonicalRequest {

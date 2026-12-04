@@ -1529,17 +1529,28 @@ impl Metrics {
         input_tokens: usize,
         candidate_ids: usize,
     ) {
+        self.observe_systemone_admission(model, questions);
+        self.observe_systemone_tokens(model, input_tokens, candidate_ids);
+    }
+
+    pub fn observe_systemone_admission(&self, model: &str, questions: usize) {
+        self.systemone
+            .questions
+            .with_label_values(&[model])
+            .observe(questions as f64);
+        self.systemone
+            .admitted_branches
+            .with_label_values(&[model])
+            .inc_by(questions as u64);
+    }
+
+    pub fn observe_systemone_tokens(&self, model: &str, input_tokens: usize, candidate_ids: usize) {
         for (histogram, count) in [
-            (&self.systemone.questions, questions),
             (&self.systemone.input_tokens, input_tokens),
             (&self.systemone.candidate_ids, candidate_ids),
         ] {
             histogram.with_label_values(&[model]).observe(count as f64);
         }
-        self.systemone
-            .admitted_branches
-            .with_label_values(&[model])
-            .inc_by(questions as u64);
     }
 
     pub fn observe_systemone_branch(&self, model: &str, cached_tokens: usize) {

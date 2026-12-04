@@ -9,6 +9,7 @@
 //! on this crate.
 
 pub mod checked_file;
+pub mod decision;
 pub mod endpoint_type;
 pub mod frontend_config;
 pub mod hub;

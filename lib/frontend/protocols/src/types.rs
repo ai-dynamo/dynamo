@@ -180,6 +180,15 @@ pub mod openai {
     }
 }
 
+pub mod decision {
+    use super::Annotated;
+    use crate::worker::decision::{DecisionWorkerRequest, DecisionWorkerResponse};
+    use dynamo_runtime::pipeline::ServerStreamingEngine;
+
+    pub type DecisionWorkerStreamingEngine =
+        ServerStreamingEngine<DecisionWorkerRequest, Annotated<DecisionWorkerResponse>>;
+}
+
 pub mod generic {
     use super::*;
     use dynamo_runtime::pipeline::{

@@ -29,6 +29,7 @@ dynamo-runtime = { workspace = true }
 dynamo-scheduler = { workspace = true }
 
 # published
+dynamo-decisions = { workspace = true }
 dynamo-parsers = { workspace = true }
 dynamo-parsers-v2 = { workspace = true }
 dynamo-protocols = { workspace = true, features = ["protocol-schema"] }

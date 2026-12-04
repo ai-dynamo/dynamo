@@ -17,6 +17,7 @@ use super::ModelManagerError;
 use super::worker_set::WorkerSet;
 use crate::chat_input::ChatInputPolicy;
 use dynamo_frontend_protocols::openai::ParsingOptions;
+use dynamo_model_card::decision::{DecisionExecution, ScoringBackend};
 use dynamo_model_card::local_model::runtime_config::{
     VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY, VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
 };
@@ -26,6 +27,7 @@ use dynamo_preprocessor::OpenAIPreprocessor;
 
 use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
+    decision::DecisionWorkerStreamingEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
         audios::OpenAIAudiosStreamingEngine,
@@ -37,8 +39,6 @@ use dynamo_frontend_protocols::types::{
         videos::OpenAIVideosStreamingEngine,
     },
 };
-
-const SYSTEMONE_MAX_QUESTIONS: usize = 128;
 
 /// Emit a one-time deprecation warning when serving-readiness falls back to
 /// the legacy path because a namespace still contains a legacy card (a
@@ -107,19 +107,37 @@ pub struct ChatEngineSelection {
     pub omit_images: bool,
 }
 
-/// Scoring engine and model assets selected from one WorkerSet snapshot.
+#[derive(Clone)]
+pub enum DecisionEngine {
+    DynamoFrontend {
+        backend: ScoringBackend,
+        engine: GenerateStreamingEngine,
+        preprocessor: Arc<OpenAIPreprocessor>,
+    },
+    WorkerCanonicalV1(DecisionWorkerStreamingEngine),
+}
+
+/// Decision engine and model assets selected from one WorkerSet snapshot.
 #[derive(Clone)]
 pub struct SystemOneExecutionSelection {
-    pub backend: dynamo_model_card::model_card::ScoringBackend,
+    pub capabilities: dynamo_decisions::Capabilities,
     pub canonical_model: String,
-    pub engine: GenerateStreamingEngine,
+    pub engine: DecisionEngine,
     pub card: ModelDeploymentCard,
-    pub preprocessor: Arc<OpenAIPreprocessor>,
     pub admitted_ids: Option<tokio::sync::watch::Receiver<Vec<u64>>>,
     pub lifecycle_cancellation: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl SystemOneExecutionSelection {
+    pub fn execution(&self) -> DecisionExecution {
+        match &self.engine {
+            DecisionEngine::DynamoFrontend { backend, .. } => {
+                DecisionExecution::DynamoFrontend(*backend)
+            }
+            DecisionEngine::WorkerCanonicalV1(_) => DecisionExecution::WorkerCanonicalV1,
+        }
+    }
+
     pub fn validate_dispatch(
         &self,
         pinned_worker: Option<u64>,
@@ -146,17 +164,7 @@ impl SystemOneExecutionSelection {
     }
 
     pub fn decision_capabilities(&self) -> dynamo_decisions::Capabilities {
-        // Both qualified profiles provide vocabulary logprobs and measured cache reads.
-        // Tokenizer-specific candidate limits are checked during preflight.
-        dynamo_decisions::Capabilities {
-            max_questions: SYSTEMONE_MAX_QUESTIONS,
-            max_candidates: self.backend.max_candidates(),
-            supports_predicate: true,
-            supports_choice: true,
-            supports_score: true,
-            measured_cache_reads: true,
-            prompt_format_version: 1,
-        }
+        self.capabilities.clone()
     }
 }
 
@@ -164,9 +172,9 @@ impl SystemOneExecutionSelection {
 pub enum SystemOneSelectionError {
     #[error("model is not registered")]
     NotFound,
-    #[error("model does not support aggregate SGLang scoring")]
+    #[error("model does not support decision execution")]
     Unsupported,
-    #[error("SGLang scoring worker is unavailable")]
+    #[error("decision worker is unavailable")]
     Unavailable,
 }
 
@@ -418,6 +426,14 @@ impl Model {
             .load()
             .values()
             .any(|worker_set| worker_set.has_generate_engine())
+    }
+
+    /// Check whether a worker set has the assets and engine for decision execution.
+    pub fn has_decision_engine(&self) -> bool {
+        self.worker_sets
+            .load()
+            .values()
+            .any(|worker_set| self.systemone_execution_inputs(worker_set).is_some())
     }
 
     /// Check whether a chat worker also advertises `capability`.
@@ -848,28 +864,25 @@ impl Model {
 
     pub(crate) fn get_systemone_execution_selection(
         &self,
-        required_candidates: usize,
+        supports: impl Fn(&dynamo_decisions::Capabilities) -> bool,
     ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
         self.select_worker_set_with_worker_count(
             |ws| {
-                let backend = ws.card().systemone_backend()?;
-                if required_candidates > backend.max_candidates() {
-                    return None;
-                }
-                self.systemone_execution_inputs(ws)
+                let selection = self.systemone_execution_inputs(ws)?;
+                supports(&selection.capabilities).then_some(selection)
             },
             WorkerSet::decision_worker_count,
         )
         .or_else(|| {
             let has_capable_profile = self.worker_sets.load().values().any(|ws| {
                 ws.card()
-                    .systemone_backend()
-                    .is_some_and(|backend| required_candidates <= backend.max_candidates())
+                    .decision_profile()
+                    .is_some_and(|(_, capabilities)| supports(&capabilities))
             });
             if has_capable_profile {
                 return None;
             }
-            // Preserve canonical validation errors when every advertised profile is too small.
+            // Preserve canonical validation errors when no advertised profile supports the request.
             self.select_worker_set_with_worker_count(
                 |ws| self.systemone_execution_inputs(ws),
                 WorkerSet::decision_worker_count,
@@ -880,7 +893,7 @@ impl Model {
                 .worker_sets
                 .load()
                 .values()
-                .any(|worker_set| worker_set.card().is_systemone_serial_eligible())
+                .any(|worker_set| worker_set.card().supports_decisions())
             {
                 SystemOneSelectionError::Unavailable
             } else {
@@ -894,13 +907,22 @@ impl Model {
         worker_set: &WorkerSet,
     ) -> Option<SystemOneExecutionSelection> {
         let card = worker_set.card();
-        let backend = card.systemone_backend()?;
+        let (execution, capabilities) = card.decision_profile()?;
+        let engine = match execution {
+            DecisionExecution::WorkerCanonicalV1 => {
+                DecisionEngine::WorkerCanonicalV1(worker_set.canonical_decision_engine.clone()?)
+            }
+            DecisionExecution::DynamoFrontend(backend) => DecisionEngine::DynamoFrontend {
+                backend,
+                engine: worker_set.generate_engine.clone()?,
+                preprocessor: worker_set.systemone_preprocessor.clone()?,
+            },
+        };
         Some(SystemOneExecutionSelection {
-            backend,
+            capabilities,
             canonical_model: self.name.clone(),
-            engine: worker_set.generate_engine.clone()?,
+            engine,
             card: card.clone(),
-            preprocessor: worker_set.systemone_preprocessor.clone()?,
             admitted_ids: worker_set.decision_admissions().cloned(),
             lifecycle_cancellation: worker_set.lifecycle_cancellation(),
         })
@@ -1183,6 +1205,9 @@ impl Model {
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use dynamo_frontend_protocols::worker::decision::{
+        DecisionWorkerRequest, DecisionWorkerResponse,
+    };
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_frontend_protocols::{Annotated, worker::llm_backend::LLMEngineOutput};
     use dynamo_model_card::local_model::runtime_config::{
@@ -1274,6 +1299,36 @@ mod tests {
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
             unimplemented!("stub for generate engine selection tests only")
         }
+    }
+
+    #[async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<DecisionWorkerRequest>,
+            ManyOut<Annotated<DecisionWorkerResponse>>,
+            Error,
+        > for StubGenerateEngine
+    {
+        async fn generate(
+            &self,
+            _request: SingleIn<DecisionWorkerRequest>,
+        ) -> Result<ManyOut<Annotated<DecisionWorkerResponse>>, Error> {
+            unimplemented!("stub for canonical engine selection tests only")
+        }
+    }
+
+    fn frontend_assets(
+        selection: &SystemOneExecutionSelection,
+    ) -> (&GenerateStreamingEngine, &Arc<OpenAIPreprocessor>) {
+        let DecisionEngine::DynamoFrontend {
+            engine,
+            preprocessor,
+            ..
+        } = &selection.engine
+        else {
+            panic!("expected frontend decision engine");
+        };
+        (engine, preprocessor)
     }
 
     fn make_worker_set(namespace: &str, mdcsum: &str) -> Arc<WorkerSet> {
@@ -1752,6 +1807,33 @@ mod tests {
     }
 
     #[test]
+    fn canonical_decision_selection_uses_its_own_engine_without_a_tokenizer() {
+        use dynamo_model_card::decision::DECISION_WORKER_V1;
+        let model = Model::new("decision-model".to_string());
+        let mut card = ModelDeploymentCard::with_name_only("decision-model");
+        card.model_input = dynamo_model_card::model_type::ModelInput::Tokens;
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        card.runtime_config.runtime_data.insert(
+            DECISION_WORKER_V1.into(),
+            serde_json::json!({
+                "max_questions":8,"max_candidates":64,"question_types":["Predicate"],
+                "measured_cache_reads":false,"prompt_format_version":1
+            }),
+        );
+        let mut worker_set = WorkerSet::new("ns".into(), "sum".into(), card);
+        worker_set.canonical_decision_engine = Some(Arc::new(StubGenerateEngine));
+        let canonical = worker_set.canonical_decision_engine.clone().unwrap();
+        // A separate native Generate engine must never receive canonical requests.
+        worker_set.generate_engine = Some(Arc::new(StubGenerateEngine));
+        model.add_worker_set("ns".into(), Arc::new(worker_set));
+        let selection = model.get_systemone_execution_selection(|_| true).unwrap();
+        let DecisionEngine::WorkerCanonicalV1(engine) = &selection.engine else {
+            panic!("expected canonical decision engine");
+        };
+        assert!(Arc::ptr_eq(engine, &canonical));
+    }
+
+    #[test]
     fn systemone_selection_keeps_engine_card_and_assets_atomic() {
         let model = Model::new("scoring-model".to_string());
         let (worker_set_a, workers_a) = systemone_worker_set("ns-a", |card| {
@@ -1763,13 +1845,15 @@ mod tests {
         workers_b.send(vec![]).unwrap();
         model.add_worker_set("ns-a".to_string(), worker_set_a.clone());
         model.add_worker_set("ns-b".to_string(), worker_set_b.clone());
-        let selection_a = model.get_systemone_execution_selection(2).unwrap();
+        let selection_a = model
+            .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
+            .unwrap();
         assert!(Arc::ptr_eq(
-            &selection_a.engine,
+            frontend_assets(&selection_a).0,
             worker_set_a.generate_engine.as_ref().unwrap()
         ));
         assert!(Arc::ptr_eq(
-            &selection_a.preprocessor,
+            frontend_assets(&selection_a).1,
             worker_set_a.systemone_preprocessor.as_ref().unwrap()
         ));
         assert_eq!(selection_a.card.kv_cache_block_size, 16);
@@ -1777,13 +1861,15 @@ mod tests {
 
         workers_a.send(vec![]).unwrap();
         workers_b.send(vec![2]).unwrap();
-        let selection_b = model.get_systemone_execution_selection(2).unwrap();
+        let selection_b = model
+            .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
+            .unwrap();
         assert!(Arc::ptr_eq(
-            &selection_b.engine,
+            frontend_assets(&selection_b).0,
             worker_set_b.generate_engine.as_ref().unwrap()
         ));
         assert!(Arc::ptr_eq(
-            &selection_b.preprocessor,
+            frontend_assets(&selection_b).1,
             worker_set_b.systemone_preprocessor.as_ref().unwrap()
         ));
         assert_eq!(selection_b.card.kv_cache_block_size, 32);
@@ -1799,10 +1885,12 @@ mod tests {
                 .insert("vllm_causal_decision_v1".into(), true.into());
         });
         model.add_worker_set("ns".into(), workers);
-        let selected = model.get_systemone_execution_selection(2).unwrap();
+        let selected = model
+            .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
+            .unwrap();
         assert_eq!(
-            selected.backend,
-            dynamo_model_card::model_card::ScoringBackend::Sglang
+            selected.execution(),
+            DecisionExecution::DynamoFrontend(ScoringBackend::Sglang)
         );
     }
 
@@ -1853,7 +1941,7 @@ mod tests {
             let (worker_set, _workers) = systemone_worker_set("ns", configure);
             model.add_worker_set("ns".to_string(), worker_set);
             assert!(matches!(
-                model.get_systemone_execution_selection(2),
+                model.get_systemone_execution_selection(|caps| caps.max_candidates >= 2),
                 Err(SystemOneSelectionError::Unsupported)
             ));
         }
@@ -1864,7 +1952,7 @@ mod tests {
             .systemone_preprocessor = None;
         model.add_worker_set("ns".to_string(), worker_set);
         assert!(matches!(
-            model.get_systemone_execution_selection(2),
+            model.get_systemone_execution_selection(|caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unavailable)
         ));
         let model = Model::new("scoring-model".to_string());
@@ -1872,7 +1960,7 @@ mod tests {
         Arc::get_mut(&mut worker_set).unwrap().generate_engine = None;
         model.add_worker_set("ns".to_string(), worker_set);
         assert!(matches!(
-            model.get_systemone_execution_selection(2),
+            model.get_systemone_execution_selection(|caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unavailable)
         ));
         let model = Model::new("scoring-model".to_string());
@@ -1880,7 +1968,7 @@ mod tests {
         workers.send(vec![]).unwrap();
         model.add_worker_set("ns".to_string(), worker_set);
         assert!(matches!(
-            model.get_systemone_execution_selection(2),
+            model.get_systemone_execution_selection(|caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unavailable)
         ));
     }
@@ -1892,7 +1980,11 @@ mod tests {
             card.migration_limit = 1;
         });
         model.add_worker_set("ns".to_string(), worker_set);
-        assert!(model.get_systemone_execution_selection(2).is_ok());
+        assert!(
+            model
+                .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1904,7 +1996,9 @@ mod tests {
             .unwrap()
             .set_lifecycle_cancellation(cancellation.clone());
         model.add_worker_set("ns".to_string(), workers);
-        let selection = model.get_systemone_execution_selection(2).unwrap();
+        let selection = model
+            .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
+            .unwrap();
         assert_eq!(selection.validate_dispatch(Some(1)), Ok(()));
         cancellation.cancel();
         assert_eq!(
@@ -1912,7 +2006,7 @@ mod tests {
             Err(SystemOneSelectionError::Unavailable)
         );
         assert!(matches!(
-            model.get_systemone_execution_selection(2),
+            model.get_systemone_execution_selection(|caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unavailable)
         ));
     }
@@ -1932,7 +2026,9 @@ mod tests {
         local.set_lifecycle_cancellation(cancellation.clone());
         assert_eq!(local.decision_worker_count(), 1);
         model.add_worker_set("local".to_string(), Arc::new(local));
-        let selection = model.get_systemone_execution_selection(2).unwrap();
+        let selection = model
+            .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
+            .unwrap();
         assert!(selection.admitted_ids.is_none());
         assert_eq!(selection.validate_dispatch(None), Ok(()));
         cancellation.cancel();
@@ -1972,14 +2068,16 @@ mod tests {
         );
         model.add_worker_set("ns-a".to_string(), unadmitted);
         assert!(matches!(
-            model.get_systemone_execution_selection(2),
+            model.get_systemone_execution_selection(|caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unavailable)
         ));
         let (available, _available_tx) = systemone_worker_set("ns-b", |_| {});
         model.add_worker_set("ns-b".to_string(), available.clone());
-        let selection = model.get_systemone_execution_selection(2).unwrap();
+        let selection = model
+            .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
+            .unwrap();
         assert!(Arc::ptr_eq(
-            &selection.engine,
+            frontend_assets(&selection).0,
             available.generate_engine.as_ref().unwrap()
         ));
         admitted_tx.send(vec![1, 2]).unwrap();
@@ -1994,9 +2092,11 @@ mod tests {
         assert_eq!(workers.decision_worker_count(), 0);
         drop(admitted_tx);
         assert_eq!(workers.decision_worker_count(), 0);
-        let selection = model.get_systemone_execution_selection(2).unwrap();
+        let selection = model
+            .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
+            .unwrap();
         assert!(Arc::ptr_eq(
-            &selection.engine,
+            frontend_assets(&selection).0,
             available.generate_engine.as_ref().unwrap()
         ));
         runtime.shutdown();
@@ -3068,9 +3168,10 @@ mod tests {
         {
             let peer = make_set("text", modalities, role);
             let endpoint = component.endpoint(format!("peer-{index}"));
+            let engine: GenerateStreamingEngine = Arc::new(StubGenerateEngine);
             let worker = endpoint
                 .endpoint_builder()
-                .handler(Ingress::for_engine(Arc::new(StubGenerateEngine)).unwrap())
+                .handler(Ingress::for_engine(engine).unwrap())
                 .start_with_registration()
                 .await
                 .unwrap();
@@ -3171,7 +3272,10 @@ mod tests {
             .endpoint("prefill");
         let worker = endpoint
             .endpoint_builder()
-            .handler(Ingress::for_engine(Arc::new(StubGenerateEngine)).unwrap())
+            .handler(
+                Ingress::for_engine(Arc::new(StubGenerateEngine) as GenerateStreamingEngine)
+                    .unwrap(),
+            )
             .start_with_registration()
             .await
             .unwrap();
