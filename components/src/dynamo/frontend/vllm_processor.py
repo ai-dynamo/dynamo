@@ -1383,7 +1383,7 @@ class VllmProcessor:
         completion_ids: list[int] = []
         prompt_ids_sent = False
         effective_prompt_ids = (
-            vllm_preproc.prompt_token_ids if include_prompt_ids else None
+            vllm_preproc.prompt_token_ids if include_prompt_ids else ()
         )
 
         def attach_usage(output: dict[str, Any], *, finished: bool) -> None:
