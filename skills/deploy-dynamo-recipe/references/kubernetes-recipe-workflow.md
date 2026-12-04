@@ -31,18 +31,21 @@ Never print, decode, or persist secret values, and never inspect cluster credent
 ## Apply Sequence
 
 1. In optimization-loop mode for iteration `> 0`, retire only the previous DGD by exact name, namespace, and context.
-   Deletion is destructive and irreversible: first verify the DGD with `kubectl get dynamographdeployment` against the
-   previous ledger (name, namespace, context, and UID if recorded), refuse if the context or namespace differs from
-   the active contract, and get explicit user or caller approval for that exact DGD immediately before deleting.
-   Then wait for its pods to terminate while preserving shared PVCs, namespaces, and secrets.
+   Deletion is destructive and irreversible: skip teardown when the previous ledger already has non-null `torn_down_at`;
+   otherwise require its `dgd_uid` and verify the live DGD name, namespace, context, and `metadata.uid` match the ledger
+   and active contract. Require operator-sourced authorization for the exact context, namespace, and DGD name, either
+   an interactive user yes echoing those values or an explicit pre-authorized retirement approval recorded in the
+   operator's experiment contract or handoff for those values. If authorization is absent or any scope/UID check fails,
+   refuse deletion. Then wait for its pods to terminate while preserving shared PVCs, namespaces, and secrets.
 2. Apply `model-cache.yaml` if the recipe uses one and verify the PVC exists. Do not wait for `Bound` here: a storage
    class with `volumeBindingMode: WaitForFirstConsumer` keeps the PVC `Pending` until a pod mounts it, so waiting
    would deadlock.
 3. Apply `model-download.yaml` (and `model-validate.yaml` if shipped), reading each Job's `metadata.name` from the
-   manifest (never infer from filename) and polling with a bounded loop that exits immediately on `Failed` and proceeds
-   on `Complete`. The download Job is the PVC's first consumer; confirm the PVC reaches `Bound` while the Job runs.
+   manifest (never infer from filename) and polling in one bounded shell loop that exits immediately on `Failed` and
+   proceeds on `Complete`. The download Job is the PVC's first consumer; confirm the PVC reaches `Bound` while the Job runs.
    With no download Job, the workload pods in step 4 are the first consumer.
-4. Apply `applied_manifests/deploy.yaml` and verify `DynamoGraphDeployment`, pod, service, and PVC `Bound` readiness.
+4. Apply `applied_manifests/deploy.yaml`, record its `metadata.uid` as `dgd_uid` in the ledger, and verify
+   `DynamoGraphDeployment`, pod, service, and PVC `Bound` readiness.
 
 ## Readiness Signals
 

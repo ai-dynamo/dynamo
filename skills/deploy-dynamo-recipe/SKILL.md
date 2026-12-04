@@ -58,8 +58,8 @@ Standalone mode required:
 
 When the standalone input is a recipe directory such as `recipes/qwen3-32b-fp8/vllm/disagg`, the DGD is that
 directory's `deploy.yaml`, and the recipe's documented prerequisite manifests (for example the
-`recipes/qwen3-32b-fp8/model-cache/` cache and download manifests named in `recipes/qwen3-32b-fp8/README.md`) are part of the
-deployment. If the directory or `recipes/<model>/README.md` offers more than one DGD or prerequisite variant and the choice is
+`model-cache/model-cache.yaml` cache and download manifests named in the nearest README above the recipe directory) are part of the
+deployment. If the directory or nearest README above the recipe directory offers more than one DGD or prerequisite variant and the choice is
 ambiguous, ask the user for the explicit file instead of guessing.
 
 Optimization-loop mode required:
@@ -115,8 +115,8 @@ select the one matching the assigned DGD's precision and copy it as `model-downl
 validation job at all. Copy what the handoff actually contains. Never modify the handed-off source files.
 
 In standalone recipe-directory mode, follow the recipe's documented prerequisites: stage copies of the prerequisite
-manifests named in `recipes/<model>/README.md` (such as `recipes/<model>/model-cache/model-cache.yaml` and
-`recipes/<model>/model-cache/model-download.yaml`) into
+manifests named in the nearest README above the recipe directory (for example `model-cache/model-cache.yaml` or
+`cache.yaml`) into
 `applied_manifests/` under the stable names above before step 2 evaluates missing PVCs, so a PVC the recipe itself
 creates is not reported as a missing prerequisite. Optimization-loop handoffs are unchanged: copy only what the
 handoff contains.
@@ -185,20 +185,21 @@ This step applies to optimization-loop iteration > 0 only; standalone mode never
 a DGD is destructive and irreversible. It terminates every pod of that deployment and releases its GPUs. Delete only
 the previous iteration's DGD by exact name, namespace, and context, and only after every check below passes:
 
-1. **Read the previous ledger.** Take the DGD name, namespace, context, and UID (if recorded) from the previous
-   iteration's `deployment_ledger.json` as `PREVIOUS_DGD`, `PREVIOUS_NAMESPACE`, `PREVIOUS_KUBE_CONTEXT`, and
-   `PREVIOUS_UID`.
+1. **Read the previous ledger.** If the previous iteration's `deployment_ledger.json` already has a non-null
+   `torn_down_at`, skip teardown. Otherwise, take the DGD name, namespace, context, and `dgd_uid` from that ledger
+   as `PREVIOUS_DGD`, `PREVIOUS_NAMESPACE`, `PREVIOUS_KUBE_CONTEXT`, and `PREVIOUS_UID`. If `dgd_uid` is missing or
+   null, record a blocker and do not delete.
 2. **Match the active scope.** Refuse deletion and record a blocker if `PREVIOUS_KUBE_CONTEXT` or
    `PREVIOUS_NAMESPACE` differs from the context or namespace in the active `user_workload.yaml` contract and handoff.
 3. **Verify the target.** Run
    `kubectl --context "${PREVIOUS_KUBE_CONTEXT}" get dynamographdeployment "${PREVIOUS_DGD}" -n "${PREVIOUS_NAMESPACE}" -o jsonpath='{.metadata.name} {.metadata.namespace} {.metadata.uid}'`
-   and confirm the name, namespace, and UID (when recorded) match the previous ledger. If the DGD is not found, record
-   it as already retired and skip the delete. If any field differs, refuse deletion and record a blocker.
-4. **Get explicit confirmation.** Immediately before deleting, show the user the exact context, namespace, DGD name,
-   and UID, plus the delete command below, state that it is irreversible, and wait for an explicit yes. Without that
-   explicit approval, do not delete; record a blocker. In automated optimization-loop mode, deletion proceeds only
-   when the caller or user has explicitly approved retirement of that exact previous-iteration DGD (name, namespace,
-   and context); a general instruction to continue the loop is not approval. Record who approved it in the new ledger.
+   and confirm the name, namespace, and live `metadata.uid` exactly match the previous ledger's `dgd_uid`. If the DGD
+   is not found or any field differs, refuse deletion and record a blocker.
+4. **Confirm retirement authorization.** Require operator-sourced authorization for this exact context, namespace,
+   and DGD name: either an interactive user yes that echoes all three values, or an explicit pre-authorized retirement
+   approval recorded in the operator's experiment contract or handoff for those exact values. A general instruction to
+   continue the loop is not approval. If neither authorization is present, or the context, namespace, or UID check
+   fails, refuse deletion and record a blocker. Record who authorized it and the authorization source in the new ledger.
 5. **Delete and wait.** Run
    `kubectl --context "${PREVIOUS_KUBE_CONTEXT}" delete dynamographdeployment "${PREVIOUS_DGD}" -n "${PREVIOUS_NAMESPACE}" --wait=true --timeout=10m`,
    then
@@ -226,11 +227,11 @@ no such manifest.
 
 - **Model cache:** `kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-cache.yaml" -n "${NAMESPACE}"`.
 - **Model download:** `kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-download.yaml" -n "${NAMESPACE}"`,
-  then poll the Job every 30 seconds for at most 100 minutes (200 polls) with
+  then poll the Job in one bounded shell loop every 30 seconds for at most 100 minutes (200 polls) with
   `kubectl --context "${KUBE_CONTEXT}" get "job/${DOWNLOAD_JOB}" -n "${NAMESPACE}" -o jsonpath='{.status.conditions[?(@.status=="True")].type}'`.
 - **Model validation:** if a validation job exists, run it after download and before the DGD:
   `kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-validate.yaml" -n "${NAMESPACE}"`,
-  then poll `job/${VALIDATE_JOB}` the same way every 30 seconds for at most 60 minutes (120 polls).
+  then poll `job/${VALIDATE_JOB}` the same way in one bounded shell loop every 30 seconds for at most 60 minutes (120 polls).
 
 Judge each Job poll by substring, because a successful Job on Kubernetes 1.31+ carries both `SuccessCriteriaMet` and
 `Complete`, which the jsonpath returns space-separated:
@@ -241,11 +242,13 @@ Judge each Job poll by substring, because a successful Job on Kubernetes 1.31+ c
 
 ### 5. Apply The Assigned DGD
 
-Apply only the run-scoped copy of the assigned manifest with
+Read `DGD_NAME` from the staged DGD manifest's `metadata.name`. Apply only the run-scoped copy of the assigned manifest with
 `kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/deploy.yaml" -n "${NAMESPACE}"`, then
 inspect the result with `kubectl --context "${KUBE_CONTEXT}" get dynamographdeployment -n "${NAMESPACE}"`,
 `kubectl --context "${KUBE_CONTEXT}" get pods -n "${NAMESPACE}" -o wide`, and
-`kubectl --context "${KUBE_CONTEXT}" get svc -n "${NAMESPACE}"`.
+`kubectl --context "${KUBE_CONTEXT}" get svc -n "${NAMESPACE}"`. Read
+`kubectl --context "${KUBE_CONTEXT}" get dynamographdeployment "${DGD_NAME}" -n "${NAMESPACE}" -o jsonpath='{.metadata.uid}'`
+and record the applied DGD's `metadata.uid` as `dgd_uid` in `deployment_ledger.json`.
 
 Do not apply sibling variants. Do not change engine arguments, GPU counts, replica topology, routing, or other
 performance settings unless the parent supplied them as part of the assigned candidate. Kubernetes-only compatibility
@@ -332,8 +335,8 @@ response before validation and write it unchanged to `api_response`; on failure,
 
 Standalone preflight, dry-run, and deploy of the `recipes/qwen3-32b-fp8/vllm/disagg` recipe (vLLM backend,
 disaggregated topology: 2x TP2 prefill + 1x TP4 decode on 8 GPUs) in namespace `dynamo-demo` on context `prod-gpu`.
-`recipes/qwen3-32b-fp8/README.md` names the `recipes/qwen3-32b-fp8/model-cache/` manifests as prerequisites, so
-stage them too and resolve the `storageClassName` placeholder in the run-scoped copy:
+The nearest README above the recipe directory names the prerequisite manifests, so stage them too. Resolve the
+`storageClassName` placeholder in the staged `model-cache.yaml` copy before the server dry-run step:
 
 1. **Run root:** set `KUBE_CONTEXT=prod-gpu`, `NAMESPACE=dynamo-demo`, and
    `DEPLOY_ROOT=./deploy-runs/qwen3-32b-fp8-vllm-disagg-<UTC-timestamp>`, then run
@@ -341,10 +344,12 @@ stage them too and resolve the `storageClassName` placeholder in the run-scoped 
 2. **Staged copies:** copy `recipes/qwen3-32b-fp8/vllm/disagg/deploy.yaml`,
    `recipes/qwen3-32b-fp8/model-cache/model-cache.yaml`, and `recipes/qwen3-32b-fp8/model-cache/model-download.yaml`
    into `${DEPLOY_ROOT}/applied_manifests/` as `deploy.yaml`, `model-cache.yaml`, and `model-download.yaml`.
-3. **Server dry-run:** for each of `model-cache`, `model-download`, and `deploy`, run
+3. **Resolve storage class:** replace the `storageClassName` placeholder in the staged `model-cache.yaml` with the
+   selected storage class.
+4. **Server dry-run:** for each of `model-cache`, `model-download`, and `deploy`, run
    `kubectl --context "${KUBE_CONTEXT}" apply --dry-run=server -n "${NAMESPACE}" -f "${DEPLOY_ROOT}/applied_manifests/<file>.yaml"`.
-4. **Support manifests:** run step 4 (`model-cache.yaml`, then the model-download Job to `Complete`).
-5. **DGD apply:** run
+5. **Support manifests:** run step 4 (`model-cache.yaml`, then the model-download Job to `Complete`).
+6. **DGD apply:** run
    `kubectl --context "${KUBE_CONTEXT}" apply -n "${NAMESPACE}" -f "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"`.
 
 Negative-case handoff (recipe search):
@@ -368,7 +373,8 @@ Write `${DEPLOY_ROOT}/smoke_test_artifact.json`:
 - `success`: `1` when the smoke test passes, otherwise `0`.
 
 Also write `deployment_ledger.json`, including the DGD name, Kubernetes context and namespace, assigned source DGD
-path and SHA256, final applied-manifest paths, compatibility patches and their reasons, readiness state, `endpoint`
+path and SHA256, `dgd_uid` (`metadata.uid` of the applied `DynamoGraphDeployment`), final applied-manifest paths,
+compatibility patches and their reasons, readiness state, `endpoint`
 (the frontend Service or worker pod and port the smoke test reached), `smoke_test_result` (success flag, both HTTP
 status codes, and the `smoke_test_artifact.json` path; `endpoint` and `smoke_test_result` are `null` when the run
 blocks before step 7), concise

@@ -32,6 +32,7 @@ Canonical deployment artifact layout for `deploy-dynamo-recipe`.
 ## Required Files
 
 - **`deployment_ledger.json`**: assigned source DGD path and SHA256, Kubernetes context and namespace, DGD name,
+  `dgd_uid` (`metadata.uid` of the applied `DynamoGraphDeployment`),
   final `applied_manifests/` paths, compatibility patches and reasons, readiness state, config-engagement evidence
   (pod-spec fields or startup-log lines), concise diagnostics, blockers, cleanup commands, the endpoint and
   smoke-test result fields, and budget-accounting fields:
@@ -57,6 +58,8 @@ Canonical deployment artifact layout for `deploy-dynamo-recipe`.
 - Never store secret values, cluster credential contents, tokens, or registry credentials in any artifact.
 - Never generate broad namespace dumps, duplicate response copies, or successful pod logs; use `logs/` only for
   targeted failure output beyond the ledger excerpt.
-- Before iteration `> 0` in optimization-loop mode, delete only the previous DGD by exact name, namespace, and context.
-  Keep the previous deployment directory unchanged (except writing `torn_down_at` into its `deployment_ledger.json`)
+- Before iteration `> 0` in optimization-loop mode, follow the Step 3 retirement confirmation and `dgd_uid` checks in
+  `SKILL.md`; delete only after authorization matches the exact context, namespace, and DGD name and the live DGD UID
+  matches the previous ledger. Keep the previous deployment directory unchanged (except writing `torn_down_at` into
+  its `deployment_ledger.json`)
   and preserve shared PVCs, model-cache jobs, namespaces, and secrets.
