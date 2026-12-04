@@ -36,7 +36,10 @@ from dynamo.common.multimodal.mm_kwargs_transfer import (
     MmKwargsSender,
     MmKwargsShmSender,
 )
-from dynamo.common.multimodal.routing_utils import build_mm_routing_info_from_features
+from dynamo.common.multimodal.routing_utils import (
+    build_mm_routing_info_from_features,
+    mm_content_hash_hex,
+)
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.frontend.frontend_args import FrontendConfig
 from dynamo.llm import ModelCardInstanceId, PythonAsyncEngine, RoutedEngine
@@ -528,7 +531,10 @@ def _group_mm_feature_metadata(
             continue
         modality = _mm_feature_modality(feature)
         placeholder = _serialize_mm_placeholder(feature.mm_position)
-        hashes_by_modality.setdefault(modality, []).append(mm_hash)
+        # The worker reads the first 16 hex characters of a forwarded hash, so
+        # it is sent without the domain tag of vLLM after 0.34.
+        forwarded_hash = mm_content_hash_hex(mm_hash)
+        hashes_by_modality.setdefault(modality, []).append(forwarded_hash)
         placeholders_by_modality.setdefault(modality, []).append(placeholder)
 
     # Legacy flat fields are image-only.
@@ -935,7 +941,7 @@ class VllmProcessor:
                         "offset=%d, length=%d",
                         i,
                         _mm_feature_modality(f),
-                        f.mm_hash[:16] if f.mm_hash else "None",
+                        mm_content_hash_hex(f.mm_hash)[:16] if f.mm_hash else "None",
                         f.mm_position.offset,
                         f.mm_position.length,
                     )

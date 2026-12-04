@@ -635,6 +635,18 @@ class TestMultimodalFeatureMetadata:
             "audio": [(20, 6)],
         }
 
+    def test_forwarded_hashes_carry_no_content_domain_tag(self):
+        """vLLM after 0.34 reports a content hash as ``content:<digest>``."""
+        from dynamo.frontend.vllm_processor import _group_mm_feature_metadata
+
+        digest = "abcdef0123456789" + "0" * 48
+        features = [self._feature("image", "content:" + digest, 4, 8)]
+
+        flat_hashes, _, hashes_by_modality, _ = _group_mm_feature_metadata(features)
+
+        assert flat_hashes == [digest]
+        assert hashes_by_modality == {"image": [digest]}
+
     def test_image_only_metadata_keeps_legacy_flat_fields(self):
         from dynamo.frontend.vllm_processor import _group_mm_feature_metadata
 
