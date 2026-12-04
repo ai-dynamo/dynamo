@@ -132,12 +132,6 @@ pub(crate) trait RelayPublicationSource: private::Sealed + Send + Sync {
     /// Watches complete authoritative pool-load snapshots, including the current value.
     fn watch_load(&self) -> watch::Receiver<Vec<PoolLoadSnapshot>>;
 
-    /// Completes when the Relay begins shutting down.
-    ///
-    /// This is a read-only lifecycle signal. Dropping the returned future or the
-    /// source does not affect Relay lifetime.
-    async fn wait_for_shutdown(&self);
-
     /// Opens the exact producer generation requested by the driver.
     ///
     /// The returned stream begins with a complete snapshot and then emits
@@ -257,10 +251,6 @@ impl RelayPublicationSource for RegistryPublicationSource {
 
     fn watch_load(&self) -> watch::Receiver<Vec<PoolLoadSnapshot>> {
         self.pools.watch_load()
-    }
-
-    async fn wait_for_shutdown(&self) {
-        self.lifecycle.cancelled().await;
     }
 
     async fn subscribe_pool(
@@ -390,16 +380,8 @@ mod tests {
         .await
         .expect("permit waiter must hold the active stream permit");
 
-        let observing_source = source.clone();
-        let lifecycle_wait = tokio::spawn(async move {
-            observing_source.wait_for_shutdown().await;
-        });
         lifecycle.cancel();
 
-        tokio::time::timeout(Duration::from_secs(1), lifecycle_wait)
-            .await
-            .expect("lifecycle observer must wake")
-            .expect("lifecycle observer task");
         let result = tokio::time::timeout(Duration::from_secs(1), subscribe)
             .await
             .expect("subscribe permit wait must cancel")
