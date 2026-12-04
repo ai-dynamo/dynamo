@@ -58,6 +58,29 @@ fn capture_http_headers_with_list(
 
 const DROP_UNSPECIFIED: &str = "unspecified";
 
+pub(super) fn serialize_trace_request<S: serde::Serializer>(
+    request: &Option<Arc<NvCreateChatCompletionRequest>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct TraceRequest<'a> {
+        #[serde(flatten)]
+        request: &'a NvCreateChatCompletionRequest,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stop_token_ids: Option<&'a serde_json::Value>,
+    }
+
+    request
+        .as_deref()
+        .map(|request| TraceRequest {
+            request,
+            stop_token_ids: request.unsupported_fields.get("stop_token_ids"),
+        })
+        .serialize(serializer)
+}
+
 pub struct RequestPayloadHandle {
     requested_streaming: bool,
     request_id: String,
@@ -204,14 +227,46 @@ mod tests {
     }
 
     #[test]
-    fn request_payload_omits_upload_capabilities_without_changing_request() {
+    fn request_payload_preserves_stop_ids_and_omits_upload_capabilities() {
         let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "test", "messages": [{"role": "user", "content": "hello"}],
+            "stop": [576], "stop_token_ids": [7],
             "nvext": {"extra_fields": ["timing"], "metadata_upload": {"kind": "generation_artifact", "contents": [], "mode": "object_store", "destination": {"kind": "presigned_http_put", "url": "https://storage.example/object?sig=secret", "required_headers": {"x-token": "private-token"}, "expires_at": "2030-01-01T00:00:00Z", "max_bytes": 1024, "object_id": "object-1"}}}
         })).unwrap();
         let handle = create_handle_with_config(&request, "test-id", true, true, None).unwrap();
         assert!(request.nvext.as_ref().unwrap().metadata_upload.is_some());
-        let trace = serde_json::to_string(&handle.request).unwrap();
+        let payload = super::super::RequestTracePayload {
+            request_id: "test-id".into(),
+            endpoint: "openai.chat_completion".into(),
+            model: "test".into(),
+            request: Some(handle.request.clone()),
+            response: None,
+            http_request_headers: None,
+            payload_complete: false,
+            payload_drop_reason: Some("test".into()),
+        };
+        let trace = serde_json::to_string(&payload).unwrap();
+        let captured: serde_json::Value = serde_json::from_str(&trace).unwrap();
+        assert_eq!(captured["request"]["stop"], serde_json::json!([576]));
+        assert_eq!(
+            captured["request"]["stop_token_ids"],
+            serde_json::json!([7])
+        );
+        assert!(
+            serde_json::to_value(&request)
+                .unwrap()
+                .get("stop_token_ids")
+                .is_none()
+        );
+        let restored: super::super::RequestTracePayload = serde_json::from_str(&trace).unwrap();
+        assert_eq!(
+            restored
+                .request
+                .unwrap()
+                .unsupported_fields
+                .get("stop_token_ids"),
+            Some(&serde_json::json!([7]))
+        );
         assert!(!trace.contains("metadata_upload"));
         assert!(!trace.contains("secret"));
         assert!(!trace.contains("private-token"));

@@ -8,7 +8,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::routing::AllocationAlgorithmType;
-use dynamo_runtime::config::environment_names::llm;
+use dynamo_env_names::llm;
 
 /// Which predictor to use for smoothing per-LoRA load estimates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +145,7 @@ impl LoraAllocationConfig {
         // so the default is preserved instead of silently disabling allocation.
         let enabled = std::env::var(llm::DYN_LORA_ALLOCATION_ENABLED)
             .ok()
-            .and_then(|v| dynamo_runtime::config::parse_bool_opt(&v))
+            .and_then(|v| dynamo_truthy::parse_bool_opt(&v))
             .unwrap_or(defaults.enabled);
 
         let algorithm = std::env::var(llm::DYN_LORA_ALLOCATION_ALGORITHM)

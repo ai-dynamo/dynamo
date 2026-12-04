@@ -414,11 +414,7 @@ impl OpenAIStopConditionsProvider for UnifiedRequest {
     }
 
     fn get_stop_token_ids(&self) -> Option<Vec<crate::types::TokenIdType>> {
-        self.inner
-            .inner
-            .stop
-            .as_ref()
-            .and_then(|stop| stop.token_ids())
+        OpenAIStopConditionsProvider::get_stop_token_ids(&self.inner)
     }
 
     fn nvext(&self) -> Option<&NvExt> {
@@ -581,6 +577,25 @@ mod tests {
         let stop_conditions = unified.extract_stop_conditions().unwrap();
 
         assert_eq!(stop_conditions.max_thinking_tokens, Some(32));
+    }
+
+    #[test]
+    fn test_merged_stop_token_ids_reach_unified_stop_conditions() {
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": [576],
+            "stop_token_ids": [7]
+        }))
+        .unwrap();
+
+        let expected = request.extract_stop_conditions().unwrap().stop_token_ids;
+        let unified = UnifiedRequest::from(request);
+        assert_eq!(unified.get_stop_token_ids(), Some(vec![7, 576]));
+        assert_eq!(
+            unified.extract_stop_conditions().unwrap().stop_token_ids,
+            expected
+        );
     }
 
     #[test]
