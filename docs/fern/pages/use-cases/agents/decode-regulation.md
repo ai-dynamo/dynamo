@@ -176,20 +176,22 @@ The worker's `/metrics` endpoint exposes the same counts, labeled by `model` and
 
 ## Measured Effect
 
-Measured so far with coding agents only. MiniMax-M2.7 on 4 H200 GPUs (tensor parallelism 4, FP8 KV cache), 24 or 28 Claude Code agents on 64 SWE-bench Verified tasks, and one interactive request every 2 s on average with `max_tokens` 64. Deadline: 500 ms plus 18.48 ms per token after the first. Regulation used `DYN_DECODE_REGULATION_MODE=class_blind` and `DYN_DECODE_REGULATION_DEADLINE=500,18.48`.
+Measured so far with coding agents only. MiniMax-M2.7 on 4 H200 GPUs with NVLink (tensor parallelism 4, FP8 KV cache), vLLM 0.34.0 with async scheduling, 24 or 28 Claude Code agents on 64 SWE-bench Verified tasks, and one interactive request every 2 s on average with `max_tokens` 64 and Dynamo priority 1. Deadline: 500 ms plus 18.48 ms per token after the first. Regulation used `DYN_DECODE_REGULATION_MODE=class_blind`, `DYN_DECODE_REGULATION_PRIORITY_MIN=1` and `DYN_DECODE_REGULATION_DEADLINE=500,18.48`.
 
-| Agents | Configuration (runs) | Interactive requests on deadline | Agent tasks per hour | Agent task time, p90 |
-|---|---|---|---|---|
-| 24 | Stock vLLM (6) | 34% | 226 | 9.9 min |
-| 24 | vLLM `--scheduling-policy priority` (1) | 24% | 203 | 9.6 min |
-| 24 | Decode regulation (2) | 94% | 273 | 7.0 min |
-| 28 | Stock vLLM (4) | 25% | 232 | 9.8 min |
-| 28 | vLLM `--scheduling-policy priority` (1) | 17% | 184 | 13.2 min |
-| 28 | Decode regulation (2) | 92% | 242 | 8.1 min |
+Each value is the mean over three runs (two for priority scheduling), with the range in parentheses. Tasks per hour is measured until 80% of the tasks finish.
 
-Regulation deferred 4.6% of agent decode steps at 24 agents and 8.2% at 28. Stock runs varied by up to 25% in tasks per hour and 1.6× in task p90 between identical runs, so the agent differences are within run-to-run noise.
+| Agents | Configuration | Interactive requests on deadline | Agent tasks per hour | Agent task time, p90 | Tasks solved |
+|---|---|---|---|---|---|
+| 24 | Stock vLLM | 55% (45–67%) | 248 (236–266) | 8.1 min (7.1–9.1) | 48.3 |
+| 24 | vLLM `--scheduling-policy priority` | 65% (64–67%) | 249 (237–261) | 7.4 min (6.2–8.5) | 47.0 |
+| 24 | Decode regulation | 95% (95–96%) | 252 (223–280) | 7.4 min (6.4–8.5) | 45.7 |
+| 28 | Stock vLLM | 52% (41–67%) | 290 (278–311) | 7.5 min (7.0–8.1) | 48.0 |
+| 28 | vLLM `--scheduling-policy priority` | 38% (26–50%) | 265 (241–288) | 8.5 min (7.7–9.3) | 48.5 |
+| 28 | Decode regulation | 91% (90–92%) | 269 (250–283) | 8.7 min (7.7–9.7) | 47.0 |
 
-Two choices matter for the agents' cost. A fixed per-token target (`DYN_DECODE_REGULATION_DEADLINE` unset) protects every step as if an interactive request were about to miss: in an earlier version it reached 97% on deadline but cut agent throughput to 173 tasks per hour, with a 14.0 min task p90. An earlier version that also regulated agents while no interactive request was running deferred 20% of agent decode steps instead of 4.6%.
+Regulation deferred 4–5% of agent decode steps at 24 agents and 10–13% at 28. At 24 agents it cost no measurable agent throughput. At 28 it cost 7% on average (from 12% to none across the three runs), against an 11% spread in tasks per hour between identical stock runs. Regulation solved 1–3 fewer tasks per run than stock on average, and fewer in five of the six paired runs. With 60 tasks per run that gap is within run-to-run variation, but these runs do not rule out a small effect. Four of the 64 tasks did not run in any configuration, because their task images could not be unpacked under rootless Podman.
+
+Two choices matter for the agents' cost. A fixed per-token target (`DYN_DECODE_REGULATION_DEADLINE` unset) protects every step as if an interactive request were about to miss: in an earlier version it reached 97% on deadline but cut agent throughput to 173 tasks per hour, with a 14.0 min task p90. An earlier version that also regulated agents while no interactive request was running deferred 20% of agent decode steps instead of about 4%.
 
 ## Limitations
 
