@@ -137,6 +137,9 @@ def render_recipe_prompt(
     image_urls: list[str],
 ) -> RenderedPrompt:
     """Encode a prompt on SGLang builds that provide the recipe adapter."""
+    if spec == "dsv4" and image_urls:
+        raise RecipeRequestError("DeepSeek-V4 does not support image inputs")
+
     kwargs = (
         request.get("chat_template_kwargs") or request.get("chat_template_args") or {}
     )
