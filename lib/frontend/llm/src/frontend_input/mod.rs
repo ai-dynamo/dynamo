@@ -445,6 +445,14 @@ pub(crate) async fn run_frontend_input(
     let mut setup = InputSetup::default();
     input.configure(model, &mut setup)?;
 
+    // Checked here, like TLS below, so a bad call fails before the trace sinks start.
+    if matches!(setup.system_routes, SystemRoutesMode::None) && !route_extensions.is_empty() {
+        anyhow::bail!(
+            "frontend route extensions are not supported by input '{}'",
+            input.name()
+        );
+    }
+
     // Fail-fast TLS validation before trace sinks, discovery, or listeners start.
     // Only an input that serves the system routes on its own listener uses the
     // TLS flags. Every other input ignores them, so their files are not read.
@@ -484,13 +492,6 @@ async fn host_and_run(
     route_extensions: Vec<FrontendRouteExtension>,
 ) -> anyhow::Result<()> {
     let model = engine_config.local_model();
-
-    if matches!(setup.system_routes, SystemRoutesMode::None) && !route_extensions.is_empty() {
-        anyhow::bail!(
-            "frontend route extensions are not supported by input '{}'",
-            input.name()
-        );
-    }
 
     // `/health?instances=true` lists the discovered instances only on an input's own
     // listener. A system listener the host serves beside an input lists none, as
