@@ -52,7 +52,7 @@ pub(crate) fn warn_if_unavailable_backends(decoder: &MediaDecoder) {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum DecodedMediaMetadata {
+pub(crate) enum DecodedMediaMetadata {
     Image(ImageMetadata),
     #[cfg(feature = "media-ffmpeg")]
     Video(VideoMetadata),

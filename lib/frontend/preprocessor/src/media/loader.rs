@@ -132,7 +132,7 @@ static BLOCKED_HOSTS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 });
 
 /// Return `true` if `ip` falls inside any of the blocked ranges.
-pub fn is_blocked_ip(ip: &IpAddr) -> bool {
+pub(crate) fn is_blocked_ip(ip: &IpAddr) -> bool {
     BLOCKED_IP_NETWORKS.iter().any(|net| net.contains(ip))
 }
 
@@ -221,7 +221,7 @@ pub(crate) fn map_fetch_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// URL policy and HTTP client construction for a [`MediaFetcher`] configuration.
-pub trait MediaFetcherPolicy {
+pub(crate) trait MediaFetcherPolicy {
     fn check_if_url_allowed(&self, url: &url::Url) -> Result<()>;
 
     /// Full policy check: runs `check_if_url_allowed` and, for hostname
@@ -463,7 +463,7 @@ fn descriptor_bytes(d: &RdmaMediaDataDescriptor) -> u64 {
         .saturating_mul(elem)
 }
 
-pub struct MediaLoader {
+pub(crate) struct MediaLoader {
     #[allow(dead_code)]
     media_decoder: MediaDecoder,
     #[allow(dead_code)]
@@ -503,7 +503,7 @@ impl MediaLoader {
         h.finish()
     }
 
-    pub fn new(
+    pub(crate) fn new(
         mut media_decoder: MediaDecoder,
         media_fetcher: Option<MediaFetcher>,
     ) -> Result<Self> {

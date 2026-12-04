@@ -20,7 +20,7 @@ impl EncodedMediaData {
     }
 
     // Handles both web URLs (will download the bytes) and data URLs (will keep b64-encoded)
-    pub async fn from_url(url: &url::Url, client: &reqwest::Client) -> Result<Self> {
+    pub(crate) async fn from_url(url: &url::Url, client: &reqwest::Client) -> Result<Self> {
         let (bytes, b64_encoded) = match url.scheme() {
             "data" => {
                 let base64_data = url
@@ -49,7 +49,7 @@ impl EncodedMediaData {
     }
 
     // Potentially decodes b64 bytes
-    pub fn into_bytes(self) -> Result<Vec<u8>> {
+    pub(crate) fn into_bytes(self) -> Result<Vec<u8>> {
         if self.b64_encoded {
             Ok(general_purpose::STANDARD.decode(self.bytes)?)
         } else {

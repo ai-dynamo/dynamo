@@ -90,7 +90,6 @@ fn needs_engine_stop(
 
 /// Internal state for managing token decoding and stream processing
 /// Supports n>1 (multiple choices) by maintaining per-choice decoders.
-#[allow(dead_code)]
 struct DecoderState<S> {
     stream: S,
     decoders: HashMap<u32, Decoder>,
@@ -795,7 +794,6 @@ impl
 /// The [`Decoder`] object could be a member of either the internal LLM engine or part of the
 /// postprocessor. If in the postprocessor, should be minimally in the same process or at very minimum
 /// on the same physical machine connected by an IPC.
-#[allow(dead_code)]
 pub struct Decoder {
     tokenizer: Option<Tokenizer>,
     decode_stream: DecodeStream,

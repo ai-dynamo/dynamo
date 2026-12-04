@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Loading, decoding, and RDMA transport of request media.
+
 mod common;
 mod decoders;
 mod jpeg_turbo;

@@ -3004,7 +3004,7 @@ impl OpenAIPreprocessor {
     }
 
     /// Builds a preprocessor with an optional speculative-prefill shutdown token.
-    pub fn new_with_parts_and_cancel(
+    pub(crate) fn new_with_parts_and_cancel(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
         tokenizer: dynamo_tokenizers::Tokenizer,
@@ -6872,7 +6872,7 @@ impl OpenAIPreprocessor {
     }
 
     /// Transform engine embedding output stream to OpenAI embedding response stream
-    pub fn transform_embedding_postprocessor_stream<S>(
+    pub(crate) fn transform_embedding_postprocessor_stream<S>(
         stream: S,
         original_request: NvCreateEmbeddingRequest,
     ) -> impl Stream<Item = Annotated<NvCreateEmbeddingResponse>> + Send
@@ -6929,7 +6929,7 @@ impl OpenAIPreprocessor {
 
     /// Determine if we should apply the tool calling jail based on configuration
     /// Returns Ok(true) if jail should be applied, Ok(false) if not, or Err if invalid config
-    pub fn should_apply_tool_jail(
+    pub(crate) fn should_apply_tool_jail(
         tool_call_parser: Option<&String>,
         tool_choice: Option<&ChatCompletionToolChoiceOption>,
         has_tools: bool,
@@ -9226,8 +9226,7 @@ impl
         // Gather multimodal data (works with both embeddings and text prompts)
         // Returned MM entries are unused on the embeddings path; routing info is
         // not built here.
-        let _ = self
-            .gather_multi_modal_data(&request, &mut builder, None, &[])
+        self.gather_multi_modal_data_with_image_tokens(&request, &mut builder, None, &[])
             .await?;
 
         let mut common_request = builder.build()?;
@@ -20762,13 +20761,13 @@ mod tests {
             let limit = 1024 * 1024;
             let mut builder = PreprocessedRequest::builder();
             preprocessor
-                .gather_multi_modal_data(&request_with_data_url(limit), &mut builder, None, &[])
+                .gather_multi_modal_data_with_image_tokens(&request_with_data_url(limit), &mut builder, None, &[])
                 .await
                 .expect("a data: URL at the cap is accepted");
 
             let mut builder = PreprocessedRequest::builder();
             let error = preprocessor
-                .gather_multi_modal_data(&request_with_data_url(limit + 1), &mut builder, None, &[])
+                .gather_multi_modal_data_with_image_tokens(&request_with_data_url(limit + 1), &mut builder, None, &[])
                 .await
                 .expect_err("a data: URL over the cap is rejected");
             let dynamo_error = error
@@ -20831,7 +20830,7 @@ mod tests {
         let mut builder = PreprocessedRequest::builder();
 
         let error = preprocessor
-            .gather_multi_modal_data(&request, &mut builder, None, &[])
+            .gather_multi_modal_data_with_image_tokens(&request, &mut builder, None, &[])
             .await
             .expect_err("URL-passthrough must stop at the policy rejection");
 

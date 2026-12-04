@@ -458,12 +458,12 @@ const CONTINUE_FINAL_MESSAGE_NOT_FOUND: &str =
 pub(crate) const CONTINUE_FINAL_MESSAGE_TAG: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
 
 pub(crate) struct FinalMessageTags {
-    pub start: String,
-    pub end: String,
+    pub(crate) start: String,
+    pub(crate) end: String,
 }
 
 impl FinalMessageTags {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
         Self {
             start: format!("DYNAMO_FINAL_MESSAGE_{id}_BEGIN"),
