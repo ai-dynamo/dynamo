@@ -56,6 +56,7 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
+from dynamo.sglang.request_handlers.nvtx_stages import observe_first_output
 from dynamo.sglang.request_utils import request_cache_salt
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
@@ -859,6 +860,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 # engine on first iteration, so a rejected request opens no
                 # engine range.
                 nvtx_stages.engine_start(sglang_request_id)
+                stream = observe_first_output(stream, nvtx_stages)
                 if self.serving_mode == DisaggregationMode.DECODE:
                     request.pop("token_ids", None)
                     input_param.clear()
@@ -872,8 +874,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         native_sampling_params
                     ),
                 ):
-                    if nvtx_stages.first_output_pending:
-                        nvtx_stages.first_output()
                     yield output
                 return
 
@@ -967,6 +967,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     **agent_session_kwargs(self.engine, request),
                     **kv_hint_kwargs(self.engine, request),
                 )
+                decode = observe_first_output(decode, nvtx_stages)
                 request.pop("token_ids", None)
                 input_param.clear()
                 if not self.use_sglang_tokenizer:
@@ -983,8 +984,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             sampling_params
                         ),
                     ):
-                        if nvtx_stages.first_output_pending:
-                            nvtx_stages.first_output()
                         yield out
                 else:
                     async for out in self._process_text_stream(
@@ -995,8 +994,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         metadata_uploader=metadata_uploader,
                         submitted_request_id=submitted_request_id,
                     ):
-                        if nvtx_stages.first_output_pending:
-                            nvtx_stages.first_output()
                         yield out
             else:
                 raise_if_unextracted_multimodal(request)
@@ -1077,6 +1074,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     **agent_session_kwargs(self.engine, request),
                     **kv_hint_kwargs(self.engine, request),
                 )
+                agg = observe_first_output(agg, nvtx_stages)
                 if not self.use_sglang_tokenizer:
                     async for out in self._process_token_stream(
                         agg,
@@ -1091,8 +1089,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             sampling_params
                         ),
                     ):
-                        if nvtx_stages.first_output_pending:
-                            nvtx_stages.first_output()
                         yield out
                 else:
                     async for out in self._process_text_stream(
@@ -1103,8 +1099,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         metadata_uploader=metadata_uploader,
                         submitted_request_id=submitted_request_id,
                     ):
-                        if nvtx_stages.first_output_pending:
-                            nvtx_stages.first_output()
                         yield out
         finally:
             nvtx_stages.close()

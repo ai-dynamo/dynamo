@@ -5,21 +5,36 @@
 
 ``worker.handler.prepare:<role>`` must close right before ``async_generate`` and
 ``worker.engine.first_output:<role>`` must open there, carry the SGLang ``rid`` as
-``engine_rid`` and close on the first output or on any early exit. The NVTX
+``engine_rid`` and close on the first raw engine chunk, before response
+processing, or on any early exit. The NVTX
 binding is replaced by a recorder, so no profiler or built ``dynamo._core`` is
 needed.
 """
 
-from contextlib import aclosing
+import asyncio
+import json
+from contextlib import aclosing, asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from dynamo.common.constants import DisaggregationMode
 from dynamo.common.utils import nvtx_utils
+from dynamo.sglang.protocol import (
+    PreprocessedRequest,
+    SamplingOptions,
+    SglangMultimodalRequest,
+    StopConditions,
+)
 from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
+from dynamo.sglang.request_handlers.llm.diffusion_handler import DiffusionWorkerHandler
 from dynamo.sglang.request_handlers.llm.prefill_handler import PrefillWorkerHandler
+from dynamo.sglang.request_handlers.multimodal.worker_handler import (
+    MultimodalPrefillWorkerHandler,
+    MultimodalWorkerHandler,
+)
 
 pytestmark = [
     pytest.mark.unit,
@@ -149,13 +164,11 @@ async def test_decode_handler_ranges_wrap_engine_call(
     stream = handler.generate(dict(request_body), _context())
     async with aclosing(stream):
         await anext(stream)
-        # prepare has closed and first_output has opened by the engine call.
         assert engine.log_at_call == [
             ("start", prepare, "request-id", None),
             ("end", prepare, "request-id"),
             ("start", first, "request-id", {"engine_rid": _ENGINE_RID}),
         ]
-        # By the first yielded chunk, first_output has ended exactly once.
         assert nvtx_log.count(("end", first, "request-id")) == 1
 
     assert nvtx_log == [
@@ -226,3 +239,172 @@ async def test_prefill_handler_ranges_end_on_early_close(nvtx_log, monkeypatch):
         ("start", prepare, "request-id", None),
         ("end", prepare, "request-id"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,role,request_body",
+    [
+        (DisaggregationMode.AGGREGATED, "aggregated", {}),
+        (DisaggregationMode.DECODE, "decode", _DISAGG_REQUEST),
+    ],
+)
+async def test_decode_first_output_ends_before_response_processing(
+    nvtx_log, monkeypatch, mode, role, request_body
+):
+    # An empty first chunk is dropped by the processor and the next one is held
+    # back, as a metadata upload would, so neither may delay first_output.
+    engine = _Engine(nvtx_log, [{"token_ids": []}, {"token_ids": [1]}])
+    handler = _decode_handler(engine, mode, monkeypatch)
+    first = f"worker.engine.first_output:{role}"
+    log_at_first_raw_chunk: list[tuple] = []
+
+    async def slow_processor(stream, context, *args, **kwargs):
+        async for chunk in stream:
+            if not log_at_first_raw_chunk:
+                log_at_first_raw_chunk.extend(nvtx_log)
+            if chunk["token_ids"]:
+                await asyncio.sleep(0)
+                yield chunk
+
+    handler._process_token_stream = slow_processor
+
+    outputs = [out async for out in handler.generate(dict(request_body), _context())]
+
+    assert outputs == [{"token_ids": [1]}]
+    assert log_at_first_raw_chunk[-1] == ("end", first, "request-id")
+    assert nvtx_log.count(("end", first, "request-id")) == 1
+
+
+@pytest.mark.asyncio
+async def test_diffusion_handler_ranges_wrap_engine_call(nvtx_log):
+    engine = _Engine(nvtx_log, [{"token_ids": [1]}])
+    handler = DiffusionWorkerHandler.__new__(DiffusionWorkerHandler)
+    handler.engine = engine
+    handler.use_sglang_tokenizer = False
+    _stub_common(handler)
+    handler._build_sampling_params = lambda request: {"max_new_tokens": 1}
+
+    async def passthrough(stream, context, *args, **kwargs):
+        async for chunk in stream:
+            yield chunk
+
+    handler._process_token_stream = passthrough
+
+    outputs = [out async for out in handler.generate({}, _context())]
+
+    assert outputs == [{"token_ids": [1]}]
+    prepare = "worker.handler.prepare:aggregated"
+    first = "worker.engine.first_output:aggregated"
+    assert engine.log_at_call == [
+        ("start", prepare, "request-id", None),
+        ("end", prepare, "request-id"),
+        ("start", first, "request-id", None),
+    ]
+    assert nvtx_log[3:] == [("end", first, "request-id")]
+
+
+def _multimodal_request() -> SglangMultimodalRequest:
+    return SglangMultimodalRequest(
+        request=PreprocessedRequest(
+            token_ids=[1, 2, 3],
+            stop_conditions=StopConditions(max_tokens=1),
+            sampling_options=SamplingOptions(),
+        ),
+        multimodal_inputs=[],
+    )
+
+
+@pytest.mark.asyncio
+async def test_multimodal_decode_handler_ranges_wrap_engine_call(nvtx_log):
+    engine = _Engine(
+        nvtx_log,
+        [{"output_ids": [7], "meta_info": {"finish_reason": {"type": "stop"}}}],
+    )
+    handler = MultimodalWorkerHandler.__new__(MultimodalWorkerHandler)
+    handler.engine = engine
+    handler.serving_mode = DisaggregationMode.DECODE
+    handler.config = SimpleNamespace(server_args=SimpleNamespace())
+    handler.enable_trace = False
+    handler._get_bootstrap_from_prefill = AsyncMock(
+        return_value={
+            "bootstrap_host": "127.0.0.1",
+            "bootstrap_port": 8998,
+            "bootstrap_room": 42,
+        }
+    )
+    context = _context()
+    context.trace_id = _ENGINE_RID
+
+    outputs = [
+        json.loads(out)
+        async for out in handler.generate(_multimodal_request(), context)
+    ]
+
+    assert outputs and "error" not in outputs[0]
+    prepare = "worker.handler.prepare:decode"
+    first = "worker.engine.first_output:decode"
+    assert engine.log_at_call == [
+        ("start", prepare, "request-id", None),
+        ("end", prepare, "request-id"),
+        ("start", first, "request-id", {"engine_rid": _ENGINE_RID}),
+    ]
+    assert nvtx_log[3:] == [("end", first, "request-id")]
+
+
+@asynccontextmanager
+async def _never_cancels(request_id_future, context):
+    task = asyncio.create_task(asyncio.Event().wait())
+    try:
+        yield task
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_multimodal_prefill_first_output_opens_when_consumed(nvtx_log):
+    handler = MultimodalPrefillWorkerHandler.__new__(MultimodalPrefillWorkerHandler)
+    handler.bootstrap_host = "127.0.0.1"
+    handler.bootstrap_port = 8998
+    handler._consume_tasks = set()
+    handler.embeddings_processor = SimpleNamespace(release_embeddings=lambda _: None)
+    handler._validate_and_parse_disagg_request = lambda request: request
+    handler._generate_bootstrap_room = lambda: 42
+    handler._cancellation_monitor = _never_cancels
+    log_at_engine_read: list[tuple] = []
+
+    async def start_prefill(request, bootstrap_room, rid=None, context=None):
+        async def results():
+            log_at_engine_read.extend(nvtx_log)
+            yield {"meta_info": {"id": rid}}
+
+        return results(), None
+
+    async def wait_for_registration(rid):
+        pass
+
+    handler._start_prefill_generation = start_prefill
+    handler._wait_for_request_registration = wait_for_registration
+    context = _context()
+    context.async_killed_or_stopped = lambda: asyncio.create_task(
+        asyncio.Event().wait()
+    )
+
+    outputs = [
+        json.loads(out)
+        async for out in handler.generate(SimpleNamespace(sampling_params={}), context)
+    ]
+
+    assert outputs[0]["bootstrap_room"] == 42
+    prepare = "worker.handler.prepare:prefill"
+    first = "worker.engine.first_output:prefill"
+    assert log_at_engine_read == [
+        ("start", prepare, "request-id", None),
+        ("end", prepare, "request-id"),
+        ("start", first, "request-id", {"engine_rid": "trace-id"}),
+    ]
+    assert nvtx_log[3:] == [("end", first, "request-id")]
