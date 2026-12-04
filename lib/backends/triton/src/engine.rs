@@ -3,10 +3,10 @@
 
 use async_trait::async_trait;
 use dynamo_backend_common::error::invalid_argument;
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{DynamoError, EngineConfig, GenerateContext, RawEngine, WorkerConfig};
 use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
 use dynamo_model_card::tensor_model::TensorModelConfig;
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use futures::stream::BoxStream;
 
 use crate::client::TritonClient;
@@ -149,7 +149,7 @@ impl RawEngine for TritonModelEngine {
             match response.and_then(from_triton_response) {
                 Ok(response) => match serde_json::to_value(response) {
                     Ok(response) => yield Ok(response),
-                    Err(error) => yield Err(dynamo_sidecar_common::protocol_error(
+                    Err(error) => yield Err(dynamo_backend_common::transport::protocol_error(
                         "Triton",
                         format!("could not serialize Triton response: {error}")
                     )),
@@ -217,14 +217,16 @@ mod tests {
             "{error}"
         );
 
-        options.grpc_endpoint =
-            Some(dynamo_sidecar_common::GrpcEndpoint::parse("localhost:8001", "test").unwrap());
+        options.grpc_endpoint = Some(
+            dynamo_backend_common::transport::GrpcEndpoint::parse("localhost:8001", "test")
+                .unwrap(),
+        );
         options.validate().unwrap();
 
         options.transport.retry_interval = std::time::Duration::ZERO;
         let error = options.validate().unwrap_err().to_string();
         assert!(error.contains("retry_interval"), "{error}");
-        options.transport = dynamo_sidecar_common::GrpcTransportConfig::default();
+        options.transport = dynamo_backend_common::transport::GrpcTransportConfig::default();
 
         options.classify_models = vec!["a".to_string(), "b".to_string()];
         options.embeddings_models = vec!["b".to_string()];
@@ -351,5 +353,78 @@ mod tests {
             .unwrap();
         assert!(stream.next().await.is_none());
         server.abort();
+    }
+
+    mod grpc_transport {
+        use dynamo_backend_common::RawEngine;
+        use dynamo_backend_common::transport::GrpcEndpoint;
+        use dynamo_frontend_protocols::tensor::{FlattenTensor, NvCreateTensorResponse};
+        use dynamo_llm::grpc::service::kserve::inference;
+        use dynamo_llm::grpc::service::kserve::inference::grpc_inference_service_server::GrpcInferenceServiceServer;
+        use dynamo_triton_mocker::{TritonMockerConfig, TritonMockerService};
+        use futures::StreamExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        use super::{context, engine, request};
+        use crate::client::TritonClient;
+        use crate::grpc::GrpcClient;
+        use crate::http::tests::transport;
+
+        async fn serve_mock(
+            response: inference::ModelInferResponse,
+        ) -> (String, oneshot::Sender<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let service = TritonMockerService::new(TritonMockerConfig {
+                model_infer_response: response,
+            });
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(GrpcInferenceServiceServer::new(service))
+                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                        let _ = stop_rx.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+            (endpoint, stop_tx)
+        }
+
+        async fn grpc_client(
+            response: inference::ModelInferResponse,
+        ) -> (TritonClient, oneshot::Sender<()>) {
+            let (endpoint, stop) = serve_mock(response).await;
+            let endpoint = GrpcEndpoint::parse(&endpoint, "test").unwrap();
+            let grpc = GrpcClient::connect(&endpoint, transport()).await.unwrap();
+            (TritonClient::from_grpc(grpc), stop)
+        }
+
+        /// Catches gRPC-only regressions that the HTTP tests above cannot see.
+        #[tokio::test]
+        async fn generate_round_trips_through_grpc() {
+            let response = inference::ModelInferResponse {
+                model_name: "model".to_string(),
+                outputs: vec![inference::model_infer_response::InferOutputTensor {
+                    name: "OUTPUT0".to_string(),
+                    datatype: "INT32".to_string(),
+                    shape: vec![1],
+                    ..Default::default()
+                }],
+                raw_output_contents: vec![9_i32.to_le_bytes().to_vec()],
+                ..Default::default()
+            };
+            let (client, _stop) = grpc_client(response).await;
+            let engine = engine(client);
+
+            let mut stream = engine.generate(request("model"), context()).await.unwrap();
+            let response: NvCreateTensorResponse =
+                serde_json::from_value(stream.next().await.unwrap().unwrap()).unwrap();
+            assert!(stream.next().await.is_none());
+            assert_eq!(response.tensors[0].metadata.name, "OUTPUT0");
+            assert_eq!(response.tensors[0].data, FlattenTensor::Int32(vec![9]));
+        }
     }
 }

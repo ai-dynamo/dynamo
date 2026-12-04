@@ -3,9 +3,8 @@
 
 //! Wraps Dynamo's KV-aware router for use from the ext_proc server.
 //!
-//! This is the native-Rust equivalent of the CGO bridge in
-//! `lib/bindings/c/src/lib.rs`. Instead of crossing a C FFI boundary, the
-//! ext_proc server calls these types directly as async Rust.
+//! The ext_proc server calls these types directly as async Rust; no FFI boundary
+//! sits between it and the router.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -16,19 +15,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use dashmap::DashMap;
+use dynamo_discovery::ModelManager;
 use dynamo_frontend_protocols::nvext::{NvExt, NvExtProvider, routing_constraints_to_kv};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::openai::completions::NvCreateCompletionRequest;
 use dynamo_kv_router::config::try_kv_router_config_from_dynamo_env;
-use dynamo_llm::discovery::ModelManager;
-use dynamo_llm::kv_router::prefill_router::PrefillReservation;
-use dynamo_llm::kv_router::{FindBestMatchOutcome, ManagedKvRouter, PrefillRouter};
-use dynamo_llm::preprocessor::OpenAIPreprocessor;
-use dynamo_llm::tokenizers::Encoding;
-use dynamo_llm::worker_type::WorkerType;
 use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_protocols::types::Prompt;
+use dynamo_router_host::prefill_router::PrefillReservation;
+use dynamo_router_host::{FindBestMatchOutcome, ManagedKvRouter, PrefillRouter};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::discovery::{
     DiscoveryInstance, DiscoveryQuery, hash_container_name, hash_pod_name,
 };
@@ -37,6 +35,7 @@ use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
 use dynamo_runtime::pipeline::RouterMode;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use dynamo_scheduler::host::{RouterConfigOverride, RoutingConstraints};
+use dynamo_tokenizers::Encoding;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -347,7 +346,7 @@ impl Router {
             Some(prefill_config),
             None,
             None,
-            dynamo_llm::session_affinity::SessionAffinityMode::Hard,
+            dynamo_router_host::session_affinity::SessionAffinityMode::Hard,
             model_name.clone(),
             actual_namespace.to_string(),
             decode_router.load_context().load_thresholds(),
@@ -805,7 +804,7 @@ impl Router {
 ///
 /// Negative priorities are clamped to `0.0` so a low-priority hint never
 /// pushes a request behind FCFS arrivals (matches the standalone preprocessor
-/// in `lib/llm/src/preprocessor.rs`). Falls back to the deprecated
+/// in `lib/frontend/preprocessor/src/lib.rs`). Falls back to the deprecated
 /// `latency_sensitivity` alias for callers still on the old field name.
 /// Returns `0.0` when `nvext` is absent. Shared by the chat and completion
 /// paths since both carry the same `nvext` block.
@@ -832,7 +831,7 @@ fn extract_strict_priority(nvext: Option<&NvExt>) -> u32 {
 ///
 /// A request carrying `required_taints` must reach the same hard
 /// placement check the replaced shared/FFI preprocessing applied
-/// (`lib/llm/src/preprocessor.rs`); dropping this here would let a request
+/// (`lib/frontend/preprocessor/src/lib.rs`); dropping this here would let a request
 /// with a hard constraint land on a worker that does not satisfy it.
 /// Returns an empty (no-op) `RoutingConstraints` when absent. Shared by the
 /// chat and completion paths since both carry the same `nvext` block.
@@ -1950,7 +1949,7 @@ mod tests {
         let card = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -2156,7 +2155,7 @@ mod tests {
         let mdc = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -2244,7 +2243,7 @@ mod tests {
         let mdc = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -3083,7 +3082,7 @@ mod tests {
         let mdc = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -3234,9 +3233,9 @@ mod tests {
     #[tokio::test]
     async fn unknown_prefill_class_fails_the_pick_instead_of_falling_back() {
         use dynamo_kv_router::config::KvRouterConfig;
-        use dynamo_llm::kv_router::prefill_router::PrefillError;
-        use dynamo_llm::kv_router::{KvRouter, SelectionPolicySource};
         use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_router_host::prefill_router::PrefillError;
+        use dynamo_router_host::{KvRouter, SelectionPolicySource};
         use dynamo_runtime::distributed::DistributedConfig;
         use dynamo_scheduler::host::KvSchedulerError;
 

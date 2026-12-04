@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use prost_types_v14 as prost_types;
+use tonic_v14 as tonic;
+
 use std::collections::BTreeSet;
 
 use dynamo_mocker::common::protocols::DirectRequest;
@@ -409,6 +412,9 @@ fn reject_unsupported(request: &pb::GenerateRequest) -> BoxedStatusResult<()> {
     }
     if !request.media.is_empty() {
         return unsupported("multimodal media");
+    }
+    if request.encoded_media.is_some() {
+        return unsupported("encoder handoffs");
     }
     if !request.lora_name.is_empty() {
         return unsupported("LoRA selection");

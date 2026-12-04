@@ -35,8 +35,10 @@ nvtx = ["dep:nvtx-sys"]
 [dependencies]
 velo = { workspace = true }
 # repo
+dynamo-env-names = { workspace = true }
 dynamo-error = { workspace = true }
 dynamo-metrics = { workspace = true }
+dynamo-router-protocol = { workspace = true }
 dynamo-truthy = { workspace = true }
 
 # Use workspace dependencies where available
@@ -45,6 +47,7 @@ async-nats = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 tmq = { workspace = true }
+zmq = { workspace = true }
 lru = { version = "0.16" }
 axum = { workspace = true }
 base64 = { version = "0.22" }

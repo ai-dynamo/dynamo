@@ -34,6 +34,9 @@ def recipe_tokenizer():
     class ServedTokenizer:
         backend_tokenizer = backend
 
+        def decode(self, ids, *, skip_special_tokens=False):
+            return backend.decode(ids, skip_special_tokens=skip_special_tokens)
+
     return ServedTokenizer()
 
 

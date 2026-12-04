@@ -346,7 +346,7 @@ def backend_invalid_argument_to_http_error(exc: BaseException) -> HttpError | No
 
     Rust's HTTP service already performs this recovery
     (``extract_backend_error_if_present`` in
-    ``lib/llm/src/http/service/openai.rs``), but the Python chat processors do
+    ``lib/frontend/llm/src/http/service/openai.rs``), but the Python chat processors do
     not go through it, so they need their own. Mirror its status rules: honour
     an explicit code, and otherwise fall back to 400 -- the prefix itself is
     the discriminator proving the argument was invalid.

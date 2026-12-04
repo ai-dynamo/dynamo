@@ -3,7 +3,7 @@
 
 //! HTTP-level integration tests for the standalone KV indexer.
 //!
-//! Patterned after `lib/llm/tests/http-service.rs`: bind a random port, spawn
+//! Patterned after `lib/frontend/llm/tests/http-service.rs`: bind a random port, spawn
 //! `axum::serve` in a background tokio task, poll `/health` until ready, then
 //! drive `reqwest` against the live service. Tests bypass the ZMQ listener
 //! path and pre-populate the `WorkerRegistry`'s `Indexer` directly via

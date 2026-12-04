@@ -9,12 +9,15 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import uvloop
 from transformers import AutoTokenizer
+from vllm.config import StructuredOutputsConfig
 
 from dynamo.common.token_budget import TokenBudget, publish_token_budget
+from dynamo.common.utils.structural_tag import publish_vllm_structural_tag_backend
 from dynamo.llm import (
     ModelInput,
     ModelRuntimeConfig,
@@ -92,6 +95,12 @@ async def main():
             combined_limit=TOKEN_BUDGET_LIMIT,
             reject_prompt_overflow=True,
             reject_total_overflow=False,
+        ),
+    )
+    publish_vllm_structural_tag_backend(
+        runtime_config,
+        SimpleNamespace(
+            structured_outputs_config=StructuredOutputsConfig(backend="auto")
         ),
     )
     await register_model(

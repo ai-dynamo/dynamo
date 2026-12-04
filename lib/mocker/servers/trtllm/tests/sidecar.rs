@@ -5,6 +5,10 @@
 //! socket. Nothing here stubs the sidecar: if the mocker violates the OpenEngine
 //! contract the sidecar actually enforces, these fail.
 
+use prost_types_v14 as prost_types;
+use tonic_health_v14 as tonic_health;
+use tonic_v14 as tonic;
+
 use dynamo_backend_common::{
     DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine, OutputOptions,
     PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,

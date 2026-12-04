@@ -4,6 +4,8 @@
 //! An in-process fake of an LPX engine's OpenEngine `Inference` and
 //! `Control` services on a loopback port.
 
+use tonic_v14 as tonic;
+
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -265,6 +267,13 @@ impl pb::inference_server::Inference for FakeEngine {
 
 #[tonic::async_trait]
 impl pb::control_server::Control for FakeEngine {
+    async fn shutdown(
+        &self,
+        _request: Request<pb::ShutdownRequest>,
+    ) -> Result<Response<pb::ShutdownResponse>, Status> {
+        Err(Status::unimplemented("engine shutdown is not implemented"))
+    }
+
     async fn get_server_info(
         &self,
         _request: Request<pb::GetServerInfoRequest>,

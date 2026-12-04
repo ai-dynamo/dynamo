@@ -6,7 +6,7 @@ when a PR opens. This tool answers the human question on demand, so nobody
 has to read 300 rules to find a reviewer.
 
   # owners of specific paths (last-match-wins, exactly as GitHub resolves)
-  python who_owns.py --codeowners CODEOWNERS lib/llm/foo.rs components/.../snapshot.py
+  python who_owns.py --codeowners CODEOWNERS lib/frontend/llm/foo.rs components/.../snapshot.py
 
   # the teams that will be auto-requested on your PR (union over changed files)
   python who_owns.py --codeowners CODEOWNERS --changed --base main

@@ -127,10 +127,7 @@ An exception your engine raises becomes the HTTP error response:
 
 - Raise `dynamo.llm.exceptions.InvalidArgument(message)` to reject a request with HTTP 400 and
   show `message` to the client.
-- Raise `dynamo.llm.HttpError(code, message)` for another status. The client gets that status for
-  a 4xx, 503 or 529, and 500 for any other 5xx. Only a fixed set of safe media messages, such as
-  the [image-download advice](../../../../reference/components/frontend-configuration.mdx#streaming-errors),
-  is returned verbatim. Other messages are logged and replaced with generic text for the status.
+- Raise `dynamo.llm.HttpError(code, message)` for another status. The client receives a 4xx, 503, 504, or the configured overload status (529 by default) unchanged. Other 5xx errors return 500. Only a fixed set of safe messages, such as the [image-download advice](../../../../reference/components/frontend-configuration.mdx#streaming-errors), is returned verbatim. Other messages are logged and replaced with generic text for the status.
 - A worker's error reaches your engine from `routed_engine` as `InvalidArgument` for a rejected
   request, and as `dynamo.llm.exceptions.RoutedEngineError`, a `ValueError`, for any other
   classified error. Re-raise it unchanged, or let it escape, to retain the worker's classification

@@ -13,8 +13,13 @@ Covers (after realignment to the merged TRT-LLM PR #13199):
   * attentionDpRank from the top level of the stat dict is passed through
     unchanged; missing/null key defaults to 0.
   * Attention-DP fanout emits one FPM per attentionDpRank; queued fields are
-    forwarded from the stat row as-is, so they remain nonzero only on the
-    rank-0 row produced by TRT-LLM.
+    forwarded from the stat row as-is (TRT-LLM before 1.4.0rc5 fills them on
+    the rank-0 row only).
+  * iteration_id is the row's ``iter`` on a row with a finished pass, else
+    None.
+  * A row marked ``isQueueSnapshot`` turns off Dynamo's own idle heartbeat.
+  * A row with ``kvCacheStats: null`` skips the KV gauges and still publishes
+    its FPM.
   * iterLatencyMS (top-level milliseconds) is converted to wall_time_secs
     (seconds) at the boundary.
   * First-stat schema probe disables the publisher when the nested IBS dict
@@ -23,10 +28,10 @@ Covers (after realignment to the merged TRT-LLM PR #13199):
   * Under attention DP only rank 0 reaches the native metrics collector,
     while Dynamo metrics still receive every rank.
 
-The handle_stat closure is defined inside Publisher._publish_stats_task,
-so we mirror its FPM branch via ``_invoke_handler`` below — kept in
-lock-step with publisher.py on purpose so any drift surfaces immediately
-in ``test_invoke_handler_matches_publisher_keyword_set``.
+The handle_stat closure is defined inside Publisher._publish_stats_task.
+``_invoke_handler`` mirrors its FPM branch for the field-mapping tests,
+``_publish_stats_rows`` runs the real closure, and
+``test_invoke_handler_matches_handle_stat`` compares the two.
 """
 
 from __future__ import annotations
@@ -91,7 +96,7 @@ def _invoke_handler(stat, fpm_publisher):
     """Inline mirror of the handle_stat FPM branch in publisher.py.
 
     Keep this in lock-step with publisher.py — see
-    ``test_invoke_handler_matches_publisher_keyword_set`` for the guardrail.
+    ``test_invoke_handler_matches_handle_stat`` for the guardrail.
     """
     ibs = stat.get("inflightBatchingStats") or {}
     queued_num_decode = int(ibs.get("numPausedRequests", 0)) + int(
@@ -102,6 +107,7 @@ def _invoke_handler(stat, fpm_publisher):
     )
     attention_dp_rank = stat.get("attentionDpRank")
     dp_rank = int(attention_dp_rank) if attention_dp_rank is not None else 0
+    wall_time_secs = float(stat.get("iterLatencyMS", 0.0)) / 1000.0
     fpm_publisher.publish(
         dp_rank=dp_rank,
         scheduled_num_prefill_requests=int(ibs.get("numContextRequests", 0)),
@@ -113,7 +119,8 @@ def _invoke_handler(stat, fpm_publisher):
         queued_sum_prefill_tokens=int(ibs.get("numQueuedCtxTokens", 0)),
         queued_num_decode_requests=queued_num_decode,
         queued_sum_decode_kv_tokens=queued_sum_decode_kv_tokens,
-        wall_time_secs=float(stat.get("iterLatencyMS", 0.0)) / 1000.0,
+        wall_time_secs=wall_time_secs,
+        iteration_id=stat.get("iter") if wall_time_secs > 0 else None,
     )
 
 
@@ -137,6 +144,7 @@ def test_handle_stat_maps_fields_single_rank():
         queued_num_decode_requests=2,  # numPausedRequests (1) + numQueuedGenRequests (1)
         queued_sum_decode_kv_tokens=1200,  # numPausedKvTokens (800) + numQueuedGenKvTokens (400)
         wall_time_secs=0.025,
+        iteration_id=None,
     )
 
 
@@ -279,6 +287,7 @@ def test_handle_stat_missing_ibs_dict_emits_zeros():
         queued_num_decode_requests=0,
         queued_sum_decode_kv_tokens=0,
         wall_time_secs=0.01,
+        iteration_id=None,
     )
 
 
@@ -747,6 +756,74 @@ async def test_stats_polling_processes_complete_drain_through_batch_handler():
     pub.metrics_collector.log_iteration_stats.assert_called_once_with(rank0)
 
 
+async def _publish_stats_rows(rows):
+    """Run the stats task over ``rows`` with mocked publishers."""
+    pub = publisher_mod.Publisher.__new__(publisher_mod.Publisher)
+    pub._stop_event = threading.Event()
+    pub.engine = MagicMock()
+    pub.metrics_publisher = MagicMock()
+    pub.component_gauges = MagicMock()
+    pub.metrics_collector = None
+    pub.fpm_publisher = MagicMock()
+    pub._fpm_schema_checked = False
+
+    async def fetch_stats(timeout):
+        for row in rows:
+            yield row
+        pub._stop_event.set()
+
+    pub.engine.llm.get_stats_async = fetch_stats
+    assert await pub._publish_stats_task() is True
+    return pub
+
+
+@pytest.mark.asyncio
+async def test_null_kv_cache_stats_row_skips_kv_metrics_and_still_publishes_fpm():
+    """Under attention DP, the row of a rank that took no KV snapshot for the
+    iteration has ``kvCacheStats: null``."""
+    pub = await _publish_stats_rows(
+        [
+            _build_fake_stat(attentionDpRank=0),
+            _build_fake_stat(attentionDpRank=1, kvCacheStats=None),
+        ]
+    )
+
+    assert [call.args[0] for call in pub.metrics_publisher.publish.call_args_list] == [
+        0
+    ]
+    assert [
+        call.kwargs["dp_rank"] for call in pub.fpm_publisher.publish.call_args_list
+    ] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_only_rows_with_a_finished_pass_get_an_iteration_id():
+    """The startup record and an idle heartbeat (``isQueueSnapshot``) carry the
+    ``iter`` of the measured pass that follows them. The heartbeat also turns
+    off Dynamo's own."""
+    idle = dict.fromkeys(_DEFAULT_IBS, 0)
+
+    pub = await _publish_stats_rows(
+        [
+            _build_fake_stat(iter=0, iterLatencyMS=0.0, ibs_overrides=idle),
+            _build_fake_stat(
+                iter=0, iterLatencyMS=0.0, isQueueSnapshot=True, ibs_overrides=idle
+            ),
+            _build_fake_stat(iter=0),
+        ]
+    )
+
+    assert [call[0] for call in pub.fpm_publisher.method_calls] == [
+        "publish",
+        "disable_idle_heartbeat",
+        "publish",
+        "publish",
+    ]
+    assert [
+        call.kwargs["iteration_id"] for call in pub.fpm_publisher.publish.call_args_list
+    ] == [None, None, 0]
+
+
 @pytest.mark.asyncio
 async def test_polling_loop_bounds_and_resumes_continuously_ready_producer():
     pub = publisher_mod.Publisher.__new__(publisher_mod.Publisher)
@@ -1173,24 +1250,15 @@ def test_schema_probe_field_list_matches_default_ibs_set():
     assert set(publisher_mod._FPM_REQUIRED_IBS_FIELDS) == set(_DEFAULT_IBS.keys())
 
 
-def test_invoke_handler_matches_publisher_keyword_set():
-    """Guardrail: the kwargs that publisher.py's handle_stat passes to
-    fpm_publisher.publish() must match the test mirror exactly. Catches any
-    drift where production starts using a new kwarg the test doesn't mirror,
-    or vice versa."""
-    fpm = MagicMock()
-    _invoke_handler(_build_fake_stat(), fpm)
-    expected_kwargs = {
-        "dp_rank",
-        "scheduled_num_prefill_requests",
-        "scheduled_sum_prefill_tokens",
-        "scheduled_sum_prefill_kv_tokens",
-        "scheduled_num_decode_requests",
-        "scheduled_sum_decode_kv_tokens",
-        "queued_num_prefill_requests",
-        "queued_sum_prefill_tokens",
-        "queued_num_decode_requests",
-        "queued_sum_decode_kv_tokens",
-        "wall_time_secs",
-    }
-    assert set(fpm.publish.call_args.kwargs.keys()) == expected_kwargs
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "top_level", [{}, {"iter": 3}, {"iter": 3, "iterLatencyMS": 0.0}]
+)
+async def test_invoke_handler_matches_handle_stat(top_level):
+    """Guardrail: the test mirror passes fpm_publisher.publish() the same
+    keywords and values as publisher.py's handle_stat."""
+    stat = _build_fake_stat(**top_level)
+    pub = await _publish_stats_rows([stat])
+    mirror = MagicMock()
+    _invoke_handler(stat, mirror)
+    assert pub.fpm_publisher.publish.call_args == mirror.publish.call_args

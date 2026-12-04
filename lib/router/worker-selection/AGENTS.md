@@ -16,7 +16,7 @@
 - A request fact both plugin kinds can read goes on `RequestInfo`, built only by `host::request_info`, not on one request type; a value that exists only at one stage stays on that stage's request type.
 - Require callers to name each `WorkerInputs` group they use; do not add a public `ALL` shortcut. Before adding a value to an existing group, account for its calculation and retained-column cost for every policy that requests that group.
 - Do not pass the full `SchedulingRequest`, worker maps, router configuration internals, default-score weights, or host-owned eligibility and reservation state to custom policies. Eligibility, picker-row validation, accounting, and reservation stay in the host path.
-- The builtin default policy lives in `lib/router-plugins/builtin` and uses only this public API; the kernel's reference selector is test- and benchmark-only. Plugins own their score calculation and worker choice.
+- The builtin default policy lives in `lib/router/plugins/builtin` and uses only this public API; the kernel's reference selector is test- and benchmark-only. Plugins own their score calculation and worker choice.
 - Before each public API addition: search all accessors, re-exports, documentation, examples, and external-looking call sites; add one focused contract test that uses the new value through `WorkerFilter`, `WorkerScorer`, or `WorkerPicker`; update `docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx` and one canonical example; if the signal adds work, storage, allocation, or another scan to the selection path, run the worker-selection benchmark.
 
 ## Performance

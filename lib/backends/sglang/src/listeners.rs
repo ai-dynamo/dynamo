@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use dynamo_backend_common::transport::GrpcEndpoint;
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, PreprocessedRequest,
 };
-use dynamo_sidecar_common::GrpcEndpoint;
 use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{Stream, StreamExt};
 
