@@ -1425,3 +1425,46 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         text.encode_to_vec()
     );
 }
+
+fn kv_fetch(action_id: &str, block_hashes: Vec<u64>) -> KvHintAction {
+    KvHintAction {
+        action_id: action_id.to_string(),
+        action_type: "kv.fetch".to_string(),
+        action_version: "1.0".to_string(),
+        payload: BTreeMap::from([
+            (
+                "source_control_endpoint".to_string(),
+                json!("tcp://127.0.0.1:23280"),
+            ),
+            ("block_hashes".to_string(), json!(block_hashes)),
+        ]),
+    }
+}
+
+#[test]
+fn kv_hints_reach_vllm_without_inexact_actions() {
+    let mut request = request();
+    request.kv_hint = Some(KvHint::new(
+        "msg-123",
+        vec![
+            kv_fetch("a1", vec![11, 22]),
+            kv_fetch("a2", vec![11, (1 << 63) + 1]),
+        ],
+    ));
+    let wire =
+        build_generate_request(request, "hints".into(), DisaggregationMode::Aggregated).unwrap();
+    let hints = wire.kv_hints.expect("kv_hints");
+    assert_eq!(hints.protocol_version, "0.1");
+    assert_eq!(hints.message_id, "msg-123");
+    // a2's hash is above 2^53, which a Struct cannot hold exactly.
+    let [action] = hints.actions.as_slice() else {
+        panic!("expected only a1, got {:?}", hints.actions);
+    };
+    assert_eq!(action.action_id, "a1");
+    assert_eq!(action.action_type, "kv.fetch");
+    assert_eq!(action.action_version, "1.0");
+    assert_eq!(
+        struct_to_json_v14(action.payload.clone().unwrap(), PEER, KV_HINT_PAYLOAD).unwrap(),
+        json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, 22]})
+    );
+}

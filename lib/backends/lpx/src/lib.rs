@@ -20,12 +20,12 @@ mod handoff;
 mod load;
 mod model;
 
-/// The generated `openengine.v1` types, reused from the TensorRT-LLM engine crate.
+/// The `openengine.v1` types, reused from the TensorRT-LLM engine crate, which
+/// re-exports them from the `openengine` crate.
 ///
-/// Both engines speak the same vendored contract, and one set of generated
-/// types lets the TensorRT-LLM Mocker server stand in for the LPX engines in
-/// tests without conversions. Move to a standalone `openengine` protocol crate
-/// once one exists.
+/// Both engines speak the same contract, and one set of generated types lets
+/// the TensorRT-LLM Mocker server stand in for the LPX engines in tests
+/// without conversions.
 pub(crate) use dynamo_trtllm::proto as pb;
 
 /// The transport types of [`LpxEngineOptions`].
