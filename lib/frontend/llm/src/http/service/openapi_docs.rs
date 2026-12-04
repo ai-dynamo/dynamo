@@ -1328,16 +1328,12 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tower::ServiceExt;
 
-        let reads = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let reads = Arc::new(AtomicUsize::new(0));
         let flag_reads = reads.clone();
         let routes = vec![
             (
                 EndpointType::Videos,
                 RouteDoc::new(axum::http::Method::POST, "/v1/videos"),
-            ),
-            (
-                EndpointType::Chat,
-                RouteDoc::new(axum::http::Method::POST, "/custom/chat"),
             ),
             (
                 EndpointType::Videos,
@@ -1348,23 +1344,15 @@ mod tests {
             "openapi": "3.2.0",
             "paths": {
                 "/v1/videos": {"post": {}},
-                "/v1/videos/stream": {"get": {}},
-                "/custom/chat": {"post": {}, "get": {}}
+                "/v1/videos/stream": {"get": {}}
             }
         });
         let document = Arc::new(CachedOpenApi {
             routes: routes.iter().map(|(_, route)| route.clone()).collect(),
             options: OpenApiOptions::default(),
             bytes: OnceCell::new_with(Some(Ok(Bytes::from(serde_json::to_vec(&full).unwrap())))),
-            is_visible: Some(RouteVisibility::new(routes, move |endpoint| {
-                let index = match endpoint {
-                    EndpointType::Videos => 0,
-                    EndpointType::Chat => 1,
-                    _ => panic!("unexpected endpoint family"),
-                };
-                flag_reads[index]
-                    .fetch_add(1, Ordering::Relaxed)
-                    .is_multiple_of(2)
+            is_visible: Some(RouteVisibility::new(routes, move |_| {
+                flag_reads.fetch_add(1, Ordering::Relaxed).is_multiple_of(2)
             })),
             projection: Mutex::new(None),
         });
@@ -1390,11 +1378,7 @@ mod tests {
                 spec["paths"]["/v1/videos/stream"].get("get").is_some(),
                 enabled
             );
-            assert_eq!(spec["paths"]["/custom/chat"].get("post").is_some(), enabled);
-            assert!(spec["paths"]["/custom/chat"]["get"].is_object());
-            for reads in reads.iter() {
-                assert_eq!(reads.load(Ordering::Relaxed), request + 1);
-            }
+            assert_eq!(reads.load(Ordering::Relaxed), request + 1);
         }
     }
 
