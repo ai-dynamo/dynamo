@@ -16,11 +16,11 @@ use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
 use super::crd::DynamoWorkerMetadata;
-use super::utils::{KubeDiscoveryMode, PodInfo, extract_endpoint_info, extract_ready_containers};
+use super::utils::{KubeDiscoveryMode, PodInfo, extract_containers, extract_endpoint_info};
 
 mod state;
 
-use state::{BatchChanges, CachedCrMetadata, JoinTable, ReadinessIndex, ReadyEntry, StateChange};
+use state::{BatchChanges, CachedCrMetadata, JoinTable, Listing, ReadinessIndex, StateChange};
 
 const SOURCE_CHANNEL_CAPACITY: usize = 1024;
 
@@ -52,7 +52,7 @@ pub(super) struct DaemonOutputs {
 enum ReadinessEvent {
     Apply {
         object_key: String,
-        entries: Vec<(String, ReadyEntry)>,
+        entries: Vec<(String, Listing)>,
     },
     Delete {
         object_key: String,
@@ -71,20 +71,24 @@ enum DiscoverySource {
     Pod(reflector::Store<Pod>),
 }
 
-fn endpoint_slice_update(slice: &EndpointSlice) -> Option<(String, Vec<(String, ReadyEntry)>)> {
+fn endpoint_slice_update(slice: &EndpointSlice) -> Option<(String, Vec<(String, Listing)>)> {
     let object_key = slice.metadata.name.clone()?;
     let entries = extract_endpoint_info(slice)
         .into_iter()
-        .map(|(instance_id, cr_key, pod_uid)| (cr_key, ReadyEntry::new(instance_id, pod_uid)))
+        .map(|(instance_id, cr_key, pod_uid, ready)| {
+            (cr_key, Listing::new(instance_id, pod_uid, ready))
+        })
         .collect();
     Some((object_key, entries))
 }
 
-fn pod_update(pod: &Pod) -> Option<(String, Vec<(String, ReadyEntry)>)> {
+fn pod_update(pod: &Pod) -> Option<(String, Vec<(String, Listing)>)> {
     let object_key = pod.metadata.name.clone()?;
-    let entries = extract_ready_containers(pod)
+    let entries = extract_containers(pod)
         .into_iter()
-        .map(|(instance_id, cr_key, pod_uid)| (cr_key, ReadyEntry::new(instance_id, pod_uid)))
+        .map(|(instance_id, cr_key, pod_uid, ready)| {
+            (cr_key, Listing::new(instance_id, pod_uid, ready))
+        })
         .collect();
     Some((object_key, entries))
 }

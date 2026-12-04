@@ -119,7 +119,8 @@ kubectl -n dynamo get endpointslices \
   -l nvidia.com/dynamo-discovery-backend=kubernetes,nvidia.com/dynamo-discovery-enabled=true
 ```
 
-This example uses pod-mode discovery, which joins ready EndpointSlices with worker metadata.
+This example uses pod-mode discovery, which joins worker metadata with the EndpointSlices that list
+the worker Pods.
 Worker Services must carry the discovery labels so their EndpointSlices are watched. Container-mode
 discovery instead watches labeled Pods and needs Pod `get/list/watch` permissions; do not mix
 discovery modes without checking the workers' registration mode.
