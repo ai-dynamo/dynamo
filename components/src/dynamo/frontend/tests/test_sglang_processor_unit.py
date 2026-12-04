@@ -96,6 +96,8 @@ from dynamo.llm.exceptions import (
 from dynamo.sglang.thinking_budget import apply_thinking_budget
 
 # Needs sglang packages (gpu_1 container), but does not allocate GPU VRAM.
+pytest_plugins = ["_deepseek_recipe_fixtures"]
+
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.sglang,
@@ -430,183 +432,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
             "json": {"type": "object"}
         }
 
-    @pytest.mark.router
-    @pytest.mark.parametrize(
-        "field",
-        [
-            "backend_instance_id",
-            "decode_worker_id",
-            "prefill_worker_id",
-            "dp_rank",
-            "prefill_dp_rank",
-        ],
-    )
-    def test_worker_routing_hints_are_projected(self, field):
-        result = _build_dynamo_preproc({"nvext": {field: 7}}, [1], "test", None)
-        assert result["routing"] == {field: 7}
-
-    @pytest.mark.router
-    def test_worker_routing_preserves_rank_zero(self):
-        """Rank zero is an explicit value, not an omitted rank."""
-        result = _build_dynamo_preproc({"nvext": {"dp_rank": 0}}, [1], "test", None)
-        assert result["routing"] == {"dp_rank": 0}
-
-    @pytest.mark.router
-    def test_worker_routing_omits_null(self):
-        result = _build_dynamo_preproc(
-            {"nvext": {"backend_instance_id": None}}, [1], "test", None
-        )
-        assert result["routing"] is None
-
-    @pytest.mark.router
-    def test_worker_routing_preserves_priority_and_explicit_overrides(self):
-        request = {
-            "nvext": {
-                "backend_instance_id": 2**64 - 1,
-                "decode_worker_id": 7,
-                "dp_rank": 0,
-                "agent_hints": {"priority": 10},
-            },
-            "routing": {"decode_worker_id": 9, "priority": 3},
-        }
-        original = copy.deepcopy(request)
-        result = _build_dynamo_preproc(request, [1], "test", None)
-        assert result["routing"] == {
-            "backend_instance_id": 2**64 - 1,
-            "decode_worker_id": 9,
-            "dp_rank": 0,
-            "priority": 3,
-            "priority_jump": 10.0,
-        }
-        assert request == original
-
-    def test_agent_hints_are_projected_to_routing(self):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {
-                    "agent_hints": {
-                        "priority": 10,
-                        "strict_priority": 3,
-                        "osl": 128,
-                    }
-                },
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] == {
-            "priority": 10,
-            "priority_jump": 10.0,
-            "strict_priority": 3,
-            "expected_output_tokens": 128,
-        }
-
-    def test_negative_priority_hint_preserves_backend_priority(self):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {"agent_hints": {"priority": -5}},
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] == {"priority": -5, "priority_jump": 0.0}
-
-    def test_existing_routing_overrides_agent_hint_projection(self):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "routing": {"priority_jump": 1.0, "strict_priority": 2},
-                "nvext": {
-                    "agent_hints": {
-                        "priority": 10,
-                        "strict_priority": 3,
-                        "osl": 128,
-                    }
-                },
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] == {
-            "priority": 10,
-            "priority_jump": 1.0,
-            "strict_priority": 2,
-            "expected_output_tokens": 128,
-        }
-
-    def test_latency_sensitivity_projects_to_priority_jump_without_priority(self):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {"agent_hints": {"latency_sensitivity": 2.5}},
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] == {"priority_jump": 2.5}
-
-    @pytest.mark.parametrize(
-        "latency_sensitivity", [10**400, float("inf"), float("nan")]
-    )
-    def test_invalid_latency_sensitivity_hint_is_ignored(self, latency_sensitivity):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {"agent_hints": {"latency_sensitivity": latency_sensitivity}},
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] is None
-
-    @pytest.mark.parametrize("priority", [2**40, 10**400])
-    def test_out_of_range_priority_hint_is_ignored(self, priority):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {"agent_hints": {"priority": priority}},
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] is None
-
-    @pytest.mark.parametrize(
-        ("field", "value"),
-        [
-            ("strict_priority", -1),
-            ("strict_priority", 2**32),
-            ("osl", -1),
-            ("osl", 2**32),
-        ],
-    )
-    def test_out_of_range_u32_agent_hints_are_ignored(self, field, value):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {"agent_hints": {"priority": 1, field: value}},
-            },
-            prompt_token_ids=[1],
-            model_name="test",
-            eos_token_ids=None,
-        )
-
-        assert result["routing"] == {"priority": 1, "priority_jump": 1.0}
-
     @pytest.mark.parametrize("require_reasoning", [False, True])
     def test_require_reasoning_passthrough(self, require_reasoning):
         """The Python chat processor preserves SGLang's reasoning gate."""
@@ -792,25 +617,6 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         )
         assert result["output_options"]["logprobs"] is None
         assert build_sglang_logprob_kwargs(result["output_options"]) == {}
-
-    def test_metadata_upload_nvext_is_forwarded_to_backend(self):
-        result = _build_dynamo_preproc(
-            {
-                "model": "test",
-                "nvext": {
-                    "metadata_upload": {
-                        "url": "s3://bucket/root/rollouts",
-                    },
-                },
-            },
-            [1],
-            "test",
-            None,
-        )
-
-        assert result["extra_args"]["nvext"]["metadata_upload"] == {
-            "url": "s3://bucket/root/rollouts",
-        }
 
     def test_model_name_and_token_ids(self):
         """Model name and token_ids are set correctly."""
@@ -4147,7 +3953,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
 
         def render_recipe(request, *, spec, **kwargs):
             assert spec == "dsv41"
-            return [1, 2, 3]
+            return sglang_prepost_module.RenderedDeepSeekPrompt([1, 2, 3])
 
         monkeypatch.setattr(
             sglang_processor_module,
@@ -4297,7 +4103,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
 
         def render(request, **kwargs):
             captured.update(kwargs)
-            return [1, 2, 3]
+            return sglang_prepost_module.RenderedDeepSeekPrompt([1, 2, 3])
 
         class CheckpointTokenizer:
             def __init__(self):
@@ -4309,7 +4115,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", object())
         monkeypatch.setattr(
             sglang_prompt_renderer_module,
-            "_render_deepseek_v4_prompt_token_ids",
+            "_render_deepseek_prompt",
             render,
         )
         tokenizer = CheckpointTokenizer()
@@ -4330,7 +4136,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
     def test_deepseek_v41_rejects_legacy_v4_encoder(self, monkeypatch):
         monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
         with pytest.raises(ValueError, match="DeepSeek-V4.1 preprocessing requires"):
-            sglang_prompt_renderer_module._render_deepseek_v4_prompt_token_ids(
+            sglang_prompt_renderer_module._render_deepseek_prompt(
                 {}, messages=[], tokenizer=object(), template_tools=None, spec="dsv41"
             )
 
@@ -4982,14 +4788,16 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert result.reasoning_parser.force_reasoning is expected
 
     @pytest.mark.multimodal
+    @pytest.mark.parametrize("native_renderer", [False, True])
     def test_kimi_k3_normalizes_template_media_but_forwards_original_url(
         self,
         monkeypatch,
+        native_renderer,
     ):
         captured = {}
 
         class CapturingTokenizer:
-            chat_template = "template"
+            chat_template = None if native_renderer else "template"
 
             def apply_chat_template(self, messages, **kwargs):
                 captured["messages"] = messages
@@ -5022,6 +4830,11 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
                 }
             ],
         }
+        positional_history = copy.deepcopy(request["messages"])
+        positional_history[0]["content"][1]["image_url"][
+            "url"
+        ] = "https://example.com/replayed.png"
+        request["positional_tool_history"] = positional_history
 
         result = preprocess_chat_request(
             request,
@@ -5030,16 +4843,23 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
             reasoning_parser_name=None,
         )
         dynamo_preproc = _build_dynamo_preproc(
-            result.request,
+            request,
             result.prompt_token_ids,
             request["model"],
             None,
+            positional_tool_history=result.positional_tool_history,
         )
 
+        expected_url = (
+            "https://example.com/replayed.png"
+            if native_renderer
+            else "https://example.com/k3.png"
+        )
         assert captured["messages"][0]["content"][1]["type"] == "image"
+        assert captured["messages"][0]["content"][1]["image_url"]["url"] == expected_url
         assert request["messages"][0]["content"][1]["type"] == "image_url"
         assert dynamo_preproc["multi_modal_data"] == {
-            "image_url": [{"Url": "https://example.com/k3.png"}]
+            "image_url": [{"Url": expected_url}]
         }
 
     def _preprocess_with_kimi_k3_template_capture(
@@ -5393,6 +5213,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         ("model", "tool_parser", "reasoning_parser", "is_kimi"),
         [
             ("moonshotai/Kimi-K3.1-Pro", None, None, True),
+            ("team/Kimi--K3", None, None, True),
             ("local-model", "kimi_k3", None, True),
             ("local-model", None, "kimi-k3", True),
             ("moonshotai/Kimi-K2.5", None, "kimi_k2", False),
@@ -5405,6 +5226,9 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         request = {
             "model": model,
             "messages": [{"role": "developer", "content": "Hello"}],
+            "positional_tool_history": [
+                {"role": "developer", "content": "Positional view"}
+            ],
             "reasoning_effort": "high",
         }
 
@@ -5417,6 +5241,9 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         )
 
         assert captured["messages"][0]["role"] == ("system" if is_kimi else "developer")
+        assert captured["messages"][0]["content"] == (
+            "Positional view" if is_kimi else "Hello"
+        )
         assert (
             captured["kwargs"].get("thinking_effort" if is_kimi else "reasoning_effort")
             == "high"
@@ -5429,6 +5256,9 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         request = {
             "model": "moonshotai/Kimi-K3",
             "messages": [{"role": "developer", "content": "Hello"}],
+            "positional_tool_history": [
+                {"role": "developer", "content": "Positional view"}
+            ],
             "tools": [
                 parity_tool(),
                 {"type": "function", "function": {"name": "get_time"}},
@@ -5554,6 +5384,67 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert request["response_format"] == original_response_format
 
 
+@pytest.mark.multimodal
+@pytest.mark.parametrize("mode", ["inline", "worker"])
+def test_recipe_image_order_reaches_worker_payload(
+    recipe_tokenizer, tool_image_request, monkeypatch, mode
+):
+    request, expected = tool_image_request
+    original = copy.deepcopy(request)
+    if mode == "worker":
+        for key, value in {
+            "_w_tokenizer": recipe_tokenizer,
+            "_w_tool_call_parser_name": None,
+            "_w_reasoning_parser_name": None,
+            "_w_prompt_renderer": sglang_prompt_renderer_module.DeepSeekPromptRenderer(
+                recipe_tokenizer,
+                "dsv41",
+                tool_call_parser_name=None,
+                reasoning_parser_name=None,
+            ),
+            "_w_template_force_reasoning": False,
+            "_w_default_thinking_mode": None,
+            "_w_structural_tag_mode": "off",
+        }.items():
+            monkeypatch.setattr(sglang_processor_module, key, value)
+        result = _preprocess_worker(request, request["model"], None).dynamo_preproc
+    else:
+        engine = FakeRoutedEngine(items=[])
+        processor = SglangProcessor(
+            tokenizer=recipe_tokenizer,
+            routed_engine=engine,
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+            prompt_renderer=sglang_prompt_renderer_module.DeepSeekPromptRenderer(
+                recipe_tokenizer,
+                "dsv41",
+                tool_call_parser_name=None,
+                reasoning_parser_name=None,
+            ),
+        )
+
+        async def collect():
+            return [item async for item in processor.generator(request)]
+
+        asyncio.run(collect())
+        result = engine.requests[0]
+    assert result["multi_modal_data"]["image_url"] == [{"Url": url} for url in expected]
+    wire_images = {
+        part["image_url"]["url"]: part["image_url"]["url"]
+        for message in request["messages"]
+        if message["role"] == "tool"
+        for part in message["content"]
+    }
+    assert all(
+        media["Url"] is wire_images[url]
+        for media, url in zip(result["multi_modal_data"]["image_url"], expected)
+    )
+    image_id = recipe_tokenizer.backend_tokenizer.token_to_id("<｜deepseek_image｜>")
+    assert result["token_ids"].count(image_id) == len(expected)
+    assert request == original
+
+
 # ---------------------------------------------------------------------------
 # SglangStreamingPostProcessor: incremental detokenization
 # ---------------------------------------------------------------------------
@@ -5561,18 +5452,15 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
 
 @pytest.mark.core
 @pytest.mark.parametrize(
-    ("requested", "pin_workers"),
+    "requested",
     [
-        pytest.param(None, False, id="omitted"),
-        pytest.param(True, False, id="true"),
-        pytest.param(False, False, id="false"),
-        pytest.param(None, True, id="pinned"),
+        pytest.param(None, id="omitted"),
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
     ],
 )
 @pytest.mark.parametrize("use_pool", [False, True], ids=["inline", "pool"])
-def test_generator_preserves_decode_and_routing_options(
-    requested, use_pool, pin_workers, monkeypatch
-):
+def test_generator_preserves_decode_options(requested, use_pool, monkeypatch):
     class SpecialTokenTokenizer:
         chat_template = ""
 
@@ -5592,15 +5480,8 @@ def test_generator_preserves_decode_and_routing_options(
     if requested is not None:
         request["skip_special_tokens"] = requested
 
-    worker_routing = {
-        "backend_instance_id": 7,
-        "decode_worker_id": 8,
-        "prefill_worker_id": 9,
-        "dp_rank": 0,
-        "prefill_dp_rank": 1,
-    }
-    if pin_workers:
-        request["nvext"] = worker_routing.copy()
+    # RoutedEngine.generate reads routing hints from the client's request.
+    request["nvext"] = {"backend_instance_id": 7}
 
     if use_pool:
         # Run the real worker through the pool branch without loading a model
@@ -5641,7 +5522,7 @@ def test_generator_preserves_decode_and_routing_options(
     assert engine.requests[0]["output_options"]["skip_special_tokens"] is (
         requested is not False
     )
-    assert engine.requests[0]["routing"] == (worker_routing if pin_workers else None)
+    assert "routing" not in engine.requests[0]
 
 
 class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
@@ -6053,9 +5934,11 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             "D",
         ]
         assert [
-            choice["logprobs"]["content"][0]["logprob"]
-            if choice["logprobs"] is not None
-            else None
+            (
+                choice["logprobs"]["content"][0]["logprob"]
+                if choice["logprobs"] is not None
+                else None
+            )
             for choice in choices
         ] == [-0.1, -0.2, None, -0.4]
         assert choices[-1]["finish_reason"] == "stop"
@@ -6391,9 +6274,9 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                         "logprobs": True,
                         "stream": True,
                         "nvext": {
-                            "extra_fields": ["prompt_logprobs"]
-                            if include_prompt_logprobs
-                            else []
+                            "extra_fields": (
+                                ["prompt_logprobs"] if include_prompt_logprobs else []
+                            )
                         },
                         "stream_options": {"include_usage": True},
                     },
@@ -6661,9 +6544,11 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                 )
             ]
             return [
-                item["data"]
-                if item.get("_dynamo_annotated") and "data" in item
-                else item
+                (
+                    item["data"]
+                    if item.get("_dynamo_annotated") and "data" in item
+                    else item
+                )
                 for item in raw_items
             ]
 
