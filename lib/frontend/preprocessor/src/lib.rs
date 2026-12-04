@@ -6465,8 +6465,11 @@ impl OpenAIPreprocessor {
         })
     }
 
-    /// Turn the backend's response stream into the OpenAI response stream,
-    /// running the reasoning and tool-call parsers and folding in usage data.
+    /// Convert the backend's response stream into the OpenAI response stream,
+    /// detokenizing and attaching usage, metrics, and finish-reason data.
+    ///
+    /// This does not run the reasoning or tool-call parsers; those run
+    /// separately in [`Self::postprocessor_parsing_stream`].
     pub fn transform_postprocessor_stream<S, Resp>(
         stream: S,
         generator: Box<dyn DeltaGeneratorExt<Resp>>,
