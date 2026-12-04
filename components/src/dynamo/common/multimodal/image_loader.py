@@ -538,9 +538,8 @@ class ImageLoader:
             return await asyncio.shield(self._inflight[key])
 
         if scheme == "data":
-            # Decoded on every call and kept out of the image cache: that cache
-            # bounds entries, not bytes, and HTTP(S) images share it. vLLM's
-            # processor and encoder caches still reuse a repeated image.
+            # Not cached: the image cache bounds entries, not bytes, and would let
+            # inline images evict HTTP(S) ones. vLLM's own caches still reuse them.
             try:
                 with _nvtx.annotate("mm:img:base64_decode", color="lime"):
                     if not normalized_url.partition(":")[2].startswith("image/"):

@@ -4212,9 +4212,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         # same checks before it reaches the engine.
         rendered_mm_hashes: list[str] = []
         if (return_token_ids or resolve_max_tokens) and prompt.get("multi_modal_data"):
-            # Expand the images to return their token positions in the prompt
-            # and to size the default max_tokens. This caches the images, so
-            # only do it once all checks passed.
+            # Expand the images for their token positions and the default
+            # max_tokens. This caches the images, so run it after all checks.
             (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
             rendered_mm_hashes = [
                 mm_hash for hashes in prompt["mm_hashes"].values() for mm_hash in hashes
@@ -4315,14 +4314,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     os._exit(1)
                 finally:
                     if rendered_mm_hashes and not engine_output_seen:
-                        # The render marked these images as sent in vLLM's
-                        # sender cache, but the engine may never have received
-                        # them (admission rejected, input rejected, cancelled
-                        # after the render returned). Resend their data next
-                        # time instead of letting a later request hit a
-                        # multimodal cache miss. A cancellation during the
-                        # render itself is not covered: the hashes are not
-                        # known yet.
+                        # The render marked these images as sent in vLLM's sender cache,
+                        # but the engine may lack them; resend to avoid a cache miss.
                         self.engine_client.renderer.queue_mm_cache_invalidations(
                             rendered_mm_hashes
                         )
