@@ -867,6 +867,7 @@ impl KvRouterArgs {
 }
 
 impl KvRouter {
+    /// The LoRA demand this router tracks, for the crate's tests.
     #[cfg(feature = "testing")]
     pub fn lora_demand_for_testing(&self) -> Option<&Arc<crate::lora_demand::LoraDemand>> {
         self.admission_policy
