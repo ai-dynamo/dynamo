@@ -71,6 +71,7 @@ from dynamo.trtllm.metrics import AdditionalMetricsCollector
 from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
 from dynamo.trtllm.publisher import Publisher
 from dynamo.trtllm.request_handlers.base_generative_handler import BaseGenerativeHandler
+from dynamo.trtllm.state_agent import kv_hint_kwargs
 from dynamo.trtllm.utils.disagg_utils import (
     TRTLLM_HAS_ORIG_ELAPSED_S,
     DisaggregatedParams,
@@ -1364,6 +1365,8 @@ class HandlerBase(BaseGenerativeHandler):
                 "cache_salt": cache_salt,
             }
             generate_async = self.engine.llm.generate_async
+            # The router's KVCR fetch hint, for an engine that follows hints.
+            generate_kwargs.update(kv_hint_kwargs(generate_async, request))
             try:
                 generation_result = generate_async(**generate_kwargs)
             except RequestError as e:

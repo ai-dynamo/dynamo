@@ -71,6 +71,11 @@ from dynamo.trtllm.request_handlers.handlers import (
     RequestHandlerConfig,
     RequestHandlerFactory,
 )
+from dynamo.trtllm.state_agent import StateAgentLifecycle
+from dynamo.trtllm.state_agent import (
+    apply_runtime_config as apply_state_agent_runtime_config,
+)
+from dynamo.trtllm.state_agent import plan_kvcr_state_agent, set_raw_topic
 from dynamo.trtllm.utils.trtllm_utils import (
     deep_update,
     get_spec_decode_runtime_data,
@@ -638,6 +643,23 @@ async def init_llm_worker(
             "multimodal KV-aware routing."
         )
 
+    # KVCR inventory goes to the KV state agent, which also serves this worker's
+    # KV state to routers; the regular KV event publisher then stays off.
+    kvcr_plan = plan_kvcr_state_agent(
+        arg_map,
+        streaming_kv_events_config,
+        config.disaggregation_mode,
+        config.model,
+        config.kv_block_size,
+    )
+    if kvcr_plan is not None:
+        set_raw_topic(arg_map, kvcr_plan)
+        logging.info(
+            "KVCR inventory attaches to the KV state agent as %s (%s)",
+            kvcr_plan.cache_owner_id,
+            kvcr_plan.raw_zmq_endpoint,
+        )
+
     logging.info(f"TensorRT-LLM engine args: {arg_map}")
     engine_args = arg_map
 
@@ -862,7 +884,10 @@ async def init_llm_worker(
         )
         runtime_config.kv_event_publishing_enabled = (
             kv_event_publication_mode is not KvEventPublicationMode.DISABLED
+            or kvcr_plan is not None
         )
+        if kvcr_plan is not None:
+            apply_state_agent_runtime_config(runtime_config, kvcr_plan)
         # Set data_parallel_size for attention DP mode
         # This enables the router's scheduler to correctly iterate over all dp_ranks
         # Need to name ADP as `data_parallel_size` for parity with other frameworks
@@ -1052,67 +1077,86 @@ async def init_llm_worker(
             disaggregation_mode=config.disaggregation_mode,
         ).to_dict()
 
-        if (
-            kv_event_publication_mode is not KvEventPublicationMode.DISABLED
-            or config.publish_metrics
-            or config.publish_forward_pass_metrics
-        ):
-            # Initialize the independently gated KV-event and metrics publishers.
-            # Use model as fallback if served_model_name is not provided
-            model_name_for_metrics = config.served_model_name or config.model
-            metrics_labels = [
-                (
-                    prometheus_names.labels.MODEL,
-                    model_name_for_metrics,
-                ),  # OpenAI standard
-                (
-                    prometheus_names.labels.MODEL_NAME,
-                    model_name_for_metrics,
-                ),  # Native engine compatibility
-            ]
+        # A worker attached to the KV state agent publishes no KV events of its own:
+        # the router reads its KV state from the agent and ignores this publisher.
+        regular_kv_mode = (
+            KvEventPublicationMode.DISABLED
+            if kvcr_plan is not None
+            else kv_event_publication_mode
+        )
+        state_agent = StateAgentLifecycle(kvcr_plan)
+        kv_state_endpoint = (
+            config.kv_state_endpoint
+            or f"{config.namespace}/{config.component}/{config.endpoint}"
+        )
+        try:
+            if (
+                regular_kv_mode is not KvEventPublicationMode.DISABLED
+                or config.publish_metrics
+                or config.publish_forward_pass_metrics
+            ):
+                # Initialize the independently gated KV-event and metrics publishers.
+                # Use model as fallback if served_model_name is not provided
+                model_name_for_metrics = config.served_model_name or config.model
+                metrics_labels = [
+                    (
+                        prometheus_names.labels.MODEL,
+                        model_name_for_metrics,
+                    ),  # OpenAI standard
+                    (
+                        prometheus_names.labels.MODEL_NAME,
+                        model_name_for_metrics,
+                    ),  # Native engine compatibility
+                ]
 
-            async with get_publisher(
-                endpoint,
-                engine,
-                int(endpoint.connection_id()),
-                kv_cache_block_size,
-                metrics_labels,
-                component_gauges=component_gauges,
-                additional_metrics=additional_metrics,
-                event_buffer_max_size=event_buffer_max_size,
-                enable_local_indexer=config.enable_local_indexer,
-                metrics_collector=metrics_collector,
-                kv_state_endpoint=config.kv_state_endpoint,
-                image_token_id=image_token_id,
-                publish_metrics=config.publish_metrics,
-                publish_forward_pass_metrics=config.publish_forward_pass_metrics,
-                kv_event_publication_mode=kv_event_publication_mode,
-                streaming_kv_events_config=streaming_kv_events_config,
-                streaming_kv_events_gpus_per_node=gpus_per_node,
-            ) as publisher:
-                handler_config.publisher = publisher
+                async with get_publisher(
+                    endpoint,
+                    engine,
+                    int(endpoint.connection_id()),
+                    kv_cache_block_size,
+                    metrics_labels,
+                    component_gauges=component_gauges,
+                    additional_metrics=additional_metrics,
+                    event_buffer_max_size=event_buffer_max_size,
+                    enable_local_indexer=config.enable_local_indexer,
+                    metrics_collector=metrics_collector,
+                    kv_state_endpoint=config.kv_state_endpoint,
+                    image_token_id=image_token_id,
+                    publish_metrics=config.publish_metrics,
+                    publish_forward_pass_metrics=config.publish_forward_pass_metrics,
+                    kv_event_publication_mode=regular_kv_mode,
+                    streaming_kv_events_config=streaming_kv_events_config,
+                    streaming_kv_events_gpus_per_node=gpus_per_node,
+                ) as publisher:
+                    handler_config.publisher = publisher
+                    handler = RequestHandlerFactory().get_request_handler(
+                        handler_config
+                    )
+                    if config.load_format == "gms":
+                        _register_memory_routes(runtime, handler)
+
+                    encoder_cache = getattr(handler, "_encoder_cache", None)
+                    if encoder_cache is not None:
+                        register_embedding_cache_metrics(
+                            endpoint=endpoint,
+                            cache=encoder_cache,
+                            model_name=model_name_for_metrics,
+                            component_name=config.component,
+                        )
+                    await state_agent.start(endpoint, kv_state_endpoint)
+                    await endpoint.serve_endpoint(
+                        handler.generate,
+                        metrics_labels=metrics_labels,
+                        health_check_payload=health_check_payload,
+                    )
+
+            else:
                 handler = RequestHandlerFactory().get_request_handler(handler_config)
                 if config.load_format == "gms":
                     _register_memory_routes(runtime, handler)
-
-                encoder_cache = getattr(handler, "_encoder_cache", None)
-                if encoder_cache is not None:
-                    register_embedding_cache_metrics(
-                        endpoint=endpoint,
-                        cache=encoder_cache,
-                        model_name=model_name_for_metrics,
-                        component_name=config.component,
-                    )
+                await state_agent.start(endpoint, kv_state_endpoint)
                 await endpoint.serve_endpoint(
-                    handler.generate,
-                    metrics_labels=metrics_labels,
-                    health_check_payload=health_check_payload,
+                    handler.generate, health_check_payload=health_check_payload
                 )
-
-        else:
-            handler = RequestHandlerFactory().get_request_handler(handler_config)
-            if config.load_format == "gms":
-                _register_memory_routes(runtime, handler)
-            await endpoint.serve_endpoint(
-                handler.generate, health_check_payload=health_check_payload
-            )
+        finally:
+            await state_agent.close()
