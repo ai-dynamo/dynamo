@@ -1127,20 +1127,7 @@ impl HttpService {
     ///
     /// Batch API availability is configured when the service is built and cannot be changed here.
     pub fn enable_model_endpoint(&self, endpoint_type: EndpointType, enable: bool) -> Result<()> {
-        if matches!(endpoint_type, EndpointType::Batch | EndpointType::SystemOne) {
-            anyhow::bail!(
-                "{} endpoint availability is fixed when the HTTP service is built",
-                endpoint_type.as_str()
-            );
-        }
-
-        self.state.flags.set(&endpoint_type, enable);
-        tracing::info!(
-            "{} endpoints {}",
-            endpoint_type.as_str(),
-            if enable { "enabled" } else { "disabled" }
-        );
-        Ok(())
+        enable_endpoint_for_state(&self.state, endpoint_type, enable)
     }
 
     #[cfg(test)]
