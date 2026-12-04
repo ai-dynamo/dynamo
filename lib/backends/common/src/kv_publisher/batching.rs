@@ -46,9 +46,10 @@ impl<K: Eq> PlacementEventCoalescer<K> {
     /// Attention and recurrent mutations commute; their pending runs are
     /// kept separate. Two outputs are possible when an incompatible or
     /// oversized mutation follows a pending mutation in its lane. A
-    /// `Cleared` is a barrier for both lanes and goes to [`Self::clear`].
+    /// `Cleared` is a barrier for both lanes and goes to [`Self::clear`];
+    /// one that is pushed panics, in release builds too.
     pub fn push(&mut self, key: K, event: PlacementEvent) -> [Option<PlacementEvent>; 2] {
-        debug_assert!(
+        assert!(
             !matches!(&event.event.data, KvCacheEventData::Cleared),
             "a Cleared goes to `clear`: it is a barrier for both lanes"
         );

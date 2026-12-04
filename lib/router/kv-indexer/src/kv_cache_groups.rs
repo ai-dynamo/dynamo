@@ -167,7 +167,7 @@ impl CheckpointPresence {
     fn update_counted(
         &mut self,
         owner: ResidencyOwner,
-        mask: u8,
+        mask: TierMask,
         members: &LowerTierMembers,
     ) -> DeviceMembership {
         let lower_mask = mask >> 1;
@@ -712,7 +712,7 @@ impl CheckpointDirectory {
     fn publish_counted(
         &self,
         owner: ResidencyOwner,
-        updates: Vec<(u64, u8)>,
+        updates: Vec<(u64, TierMask)>,
         device_checkpoints: &AtomicUsize,
         filter_bit: u64,
         touches_device: bool,
@@ -1036,14 +1036,17 @@ pub(crate) fn tier_index(tier: StorageTier) -> usize {
     }
 }
 
-fn tier_bit(tier: StorageTier) -> u8 {
+/// One bit per storage tier.
+type TierMask = u8;
+
+fn tier_bit(tier: StorageTier) -> TierMask {
     1 << tier_index(tier)
 }
 
 #[derive(Debug, Default)]
 struct OwnerPresence {
-    /// The owner's complete checkpoints: hash to one bit per storage tier.
-    complete_checkpoints: FxHashMap<u64, u8>,
+    /// The owner's complete checkpoints: hash to the tiers that hold it.
+    complete_checkpoints: FxHashMap<u64, TierMask>,
     /// What queries and predictions read without this lock. A worker's
     /// summary in every registry snapshot points at the same allocation.
     shared: Arc<SharedPresence>,
@@ -1074,11 +1077,11 @@ struct SharedPresence {
 // checkpoint, on routers and on workers: nine bytes of data, sixteen with
 // padding. A router's table also lists the holders of each checkpoint, in
 // its checkpoint directory; a worker's table keeps no directory.
-const _: () = assert!(std::mem::size_of::<(u64, u8)>() == 16);
+const _: () = assert!(std::mem::size_of::<(u64, TierMask)>() == 16);
 
 impl OwnerPresence {
     /// Returns the checkpoint's new tier mask if the store changed it.
-    fn store(&mut self, hash: u64, tier: StorageTier) -> Option<u8> {
+    fn store(&mut self, hash: u64, tier: StorageTier) -> Option<TierMask> {
         let bit = tier_bit(tier);
         let mask = self.complete_checkpoints.entry(hash).or_default();
         if *mask & bit != 0 {
@@ -1089,7 +1092,7 @@ impl OwnerPresence {
     }
 
     /// Returns the checkpoint's new tier mask if the removal changed it.
-    fn remove(&mut self, hash: u64, tier: StorageTier) -> Option<u8> {
+    fn remove(&mut self, hash: u64, tier: StorageTier) -> Option<TierMask> {
         let bit = tier_bit(tier);
         let mask = self.complete_checkpoints.get_mut(&hash)?;
         if *mask & bit == 0 {
@@ -1541,7 +1544,7 @@ impl KvCacheGroupResidency {
     fn publish(
         &self,
         owner: ResidencyOwner,
-        updates: Vec<(u64, u8)>,
+        updates: Vec<(u64, TierMask)>,
         state: &OwnerPresence,
         touches_device: bool,
     ) {
@@ -1600,7 +1603,7 @@ impl KvCacheGroupResidency {
     fn publish_reset(
         &self,
         owner: ResidencyOwner,
-        previous: FxHashMap<u64, u8>,
+        previous: FxHashMap<u64, TierMask>,
         state: &OwnerPresence,
     ) {
         if self.is_dump_only {
@@ -1981,7 +1984,7 @@ impl KvCacheGroupResidency {
             // the owner's events wait for: one allocation, sized up front,
             // and sixteen bytes per checkpoint. The per-tier blocks and the
             // events are built once the lock is released.
-            let checkpoints: Vec<(u64, u8)> = {
+            let checkpoints: Vec<(u64, TierMask)> = {
                 let state = state.read();
                 if state.shared.is_retired.load(Ordering::Relaxed) {
                     continue;
@@ -2084,7 +2087,7 @@ mod tests {
     }
 
     impl CheckpointPresence {
-        fn update(&mut self, owner: ResidencyOwner, mask: u8) -> DeviceMembership {
+        fn update(&mut self, owner: ResidencyOwner, mask: TierMask) -> DeviceMembership {
             self.update_counted(owner, mask, &Default::default())
         }
     }
@@ -2095,7 +2098,7 @@ mod tests {
         }
 
         /// Directory-only publication for tests that do not read the owner count.
-        fn publish(&self, owner: ResidencyOwner, updates: Vec<(u64, u8)>) {
+        fn publish(&self, owner: ResidencyOwner, updates: Vec<(u64, TierMask)>) {
             let _ = self.publish_device(owner, updates, &AtomicUsize::new(0), 1);
         }
 
@@ -2103,7 +2106,7 @@ mod tests {
         fn publish_device(
             &self,
             owner: ResidencyOwner,
-            updates: Vec<(u64, u8)>,
+            updates: Vec<(u64, TierMask)>,
             device_checkpoints: &AtomicUsize,
             filter_bit: u64,
         ) -> bool {
@@ -2977,7 +2980,7 @@ mod tests {
         let directory = directory_with_filter(64);
         let count = AtomicUsize::new(0);
         let worker = |id: u64| WorkerWithDpRank::new(id, 0);
-        let publish = |id: u64, hash: u64, mask: u8| {
+        let publish = |id: u64, hash: u64, mask: TierMask| {
             let _ = directory.publish_device(
                 ResidencyOwner::worker(worker(id)),
                 vec![(hash, mask)],
