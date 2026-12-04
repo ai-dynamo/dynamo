@@ -14,8 +14,9 @@ and Mockers do not depend on testkit. Backend fixtures live in `tests/support/`
 and are local to the integration suite, rather than a public fixture API.
 
 Each top-level Rust file in `testkit/tests/` builds a separate test executable.
-The two CPU files separate direct engine calls from child-process startup,
-discovery and shutdown, making each setup easier to follow and run independently.
+The CPU files separate in-process calls to the engine library from child-process
+startup, discovery and shutdown, and from a frontend that dials the engines itself,
+making each setup easier to follow and run independently.
 
 ## Integration tests
 
@@ -36,6 +37,10 @@ Each suite exercises a different request path:
   HTTP error scenarios additionally run the real frontend: native invalid-argument
   errors become HTTP 400, and failures after a token reaches the client become SSE
   errors without a successful finish. Both paths verify subsequent recovery.
+- `direct_sglang_mocker_integration.rs` runs a frontend in direct mode: it runs
+  the SGLang engine from `dynamo-sglang` in-process, with no sidecar child process,
+  and sends HTTP requests through the real frontend and router to CPU Mockers
+  over native gRPC.
 
 The SGLang fixture is one Rust-server listener. `Fixture::start_node` starts the
 listeners of one node, which share a controller and report one
@@ -70,6 +75,7 @@ clients. That makes peer-loss tests deterministic.
 | --- | --- | --- |
 | `sidecar_mocker_integration.rs` | Shared streaming, errors, cancellation, cleanup, active work release, consumer drop, request/logprob fields and peer teardown for vLLM, SGLang and TensorRT-LLM; native rejection, malformed responses and shutdown during pending SGLang health checks; vLLM engine loss from its health stream; SGLang with one sidecar per node: Abort only on the owning listener, by that dispatch's own rid, for gRPC and native requests, and engine loss naming the lost listener's DP rank | CPU, ordinary pre-merge Cargo tests |
 | `router_sidecar_mocker_integration.rs` | All three backends: registration/error recovery, delayed/interrupted startup, cancellation, SIGTERM, frontend HTTP errors/recovery and real PrefillRouter handoff; all three plus LPX: request migration after engine failure (before or after the first token) and SIGTERM; vLLM/SGLang model alias publication and native-health readiness; SGLang tokenizer/parser discovery and changed-role startup; vLLM withdrawal and process exit on engine loss; SGLang with one sidecar per node: the prefill rank and port through a real PrefillRouter under round-robin over two nodes (with a pinned rank), and withdrawal and process exit when one listener is lost | CPU, ordinary pre-merge Cargo tests |
+| `sglang_sidecar_mocker.rs` | SGLang engine against the SGLang Mocker over gRPC: incremental tokens, logprobs and usage; prefill-to-decode handoff; abort releasing Mocker work; isolated cancellation and shutdown reaching gRPC streams; stored and evicted KV block relay | CPU, ordinary pre-merge Cargo tests |
 
 A generic scenario is reusable code, not evidence that every backend runs it.
 vLLM, SGLang and TensorRT-LLM register the shared wire and process scenarios. TensorRT-LLM uses the existing OpenEngine Mocker through a controlled inference service. Its process tests supply a local model path and verify the context limit returned by OpenEngine.
@@ -119,8 +125,11 @@ Build the sidecar binary and run the testkit together from the repository root:
 CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 \
   cargo test --locked -p dynamo-vllm-sidecar -p dynamo-sglang-sidecar \
     -p dynamo-trtllm-sidecar -p dynamo-lpx-sidecar \
+    -p dynamo-sglang -p dynamo-vllm -p dynamo-trtllm -p dynamo-lpx \
     -p dynamo-sidecar-testkit
 ```
+
+`dynamo-sglang`, `dynamo-vllm`, `dynamo-trtllm` and `dynamo-lpx` hold the SGLang, vLLM, TensorRT-LLM and LPX engines that those four sidecars host, and the engines' unit tests.
 
 Use normal test parallelism. These suites need a Linux host with the repository's
 Rust build prerequisites, permission to bind loopback sockets and spawn child
@@ -132,4 +141,5 @@ The workspace's ordinary `cargo test --locked --all-targets` builds the sidecar 
 ```sh
 cargo test --locked -p dynamo-sidecar-testkit --test sidecar_mocker_integration
 cargo test --locked -p dynamo-sidecar-testkit --test router_sidecar_mocker_integration
+cargo test --locked -p dynamo-sidecar-testkit --test trtllm_encoder
 ```
