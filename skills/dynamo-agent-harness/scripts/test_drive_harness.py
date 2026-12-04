@@ -63,13 +63,22 @@ class BuildConfigTest(unittest.TestCase):
             "PATH": "/test/bin",
             "CUSTOM_DYNAMO_KEY": "test-key",
             "CODEX_CONFIG": '{"approval_policy": "never"}',
+            "CODEX_HOME": "/test/codex-home",
+            "NPM_CONFIG_REGISTRY": "https://registry.test/",
+            "NPM_CONFIG_USERCONFIG": "/test/npmrc",
             "UNRELATED_SECRET": "do-not-leak",
         }
         with patch.dict(drive_harness.os.environ, host_env, clear=True):
             config = drive_harness.build_config(args)
 
         self.assertEqual(config.environment["PATH"], "/test/bin")
+        self.assertEqual(config.environment["CODEX_HOME"], "/test/codex-home")
+        self.assertEqual(
+            config.environment["NPM_CONFIG_REGISTRY"], "https://registry.test/"
+        )
+        self.assertEqual(config.environment["NPM_CONFIG_USERCONFIG"], "/test/npmrc")
         self.assertEqual(config.api_key, "test-key")
+        self.assertNotIn("test-key", config.environment.values())
         self.assertNotIn("CUSTOM_DYNAMO_KEY", config.environment)
         self.assertNotIn("UNRELATED_SECRET", config.environment)
         self.assertEqual(config.environment["NO_BROWSER"], "1")
@@ -131,9 +140,33 @@ class BuildConfigTest(unittest.TestCase):
         self.assertEqual(config.environment["ANTHROPIC_SMALL_FAST_MODEL"], "test-model")
         self.assertEqual(config.environment["CLAUDE_CODE_ATTRIBUTION_HEADER"], "0")
         self.assertEqual(config.api_key, "test-key")
+        self.assertNotIn("test-key", config.environment.values())
         self.assertNotIn("CUSTOM_DYNAMO_KEY", config.environment)
         self.assertNotIn("UNRELATED_SECRET", config.environment)
+        self.assertNotIn("CLAUDE_CODE_GATEWAY_HINT_HEADERS", config.environment)
         self.assertEqual(config.mode, "plan")
+
+    def test_claude_forwards_config_and_gateway_hint_headers(self) -> None:
+        args = argparse.Namespace(
+            harness="claude",
+            base_url="http://localhost:8000",
+            model="test-model",
+            capability="verify",
+            api_key_env="DYNAMO_API_KEY",
+        )
+        host_env = {
+            "CLAUDE_CONFIG_DIR": "/test/claude-config",
+            "CLAUDE_CODE_GATEWAY_HINT_HEADERS": '{"x-hint": "1"}',
+            "CLAUDE_CODE_ATTRIBUTION_HEADER": "",
+        }
+        with patch.dict(drive_harness.os.environ, host_env, clear=True):
+            config = drive_harness.build_config(args)
+
+        self.assertEqual(config.environment["CLAUDE_CONFIG_DIR"], "/test/claude-config")
+        self.assertEqual(
+            config.environment["CLAUDE_CODE_GATEWAY_HINT_HEADERS"], '{"x-hint": "1"}'
+        )
+        self.assertEqual(config.environment["CLAUDE_CODE_ATTRIBUTION_HEADER"], "0")
 
     def test_claude_preserves_explicit_model_settings(self) -> None:
         args = argparse.Namespace(
@@ -184,6 +217,8 @@ class BuildConfigTest(unittest.TestCase):
             "all_proxy": "socks5://proxy.test:1081",
             "SSL_CERT_DIR": "/test/certs",
             "XDG_STATE_HOME": "/test/state",
+            "OPENCODE_CONFIG_DIR": "/test/opencode",
+            "NPM_CONFIG_REGISTRY": "https://registry.test/",
             "UNRELATED_SECRET": "do-not-leak",
         }
         with patch.dict(drive_harness.os.environ, host_env, clear=True):
@@ -193,6 +228,10 @@ class BuildConfigTest(unittest.TestCase):
         self.assertEqual(config.environment["all_proxy"], "socks5://proxy.test:1081")
         self.assertEqual(config.environment["SSL_CERT_DIR"], "/test/certs")
         self.assertEqual(config.environment["XDG_STATE_HOME"], "/test/state")
+        self.assertEqual(config.environment["OPENCODE_CONFIG_DIR"], "/test/opencode")
+        self.assertEqual(
+            config.environment["NPM_CONFIG_REGISTRY"], "https://registry.test/"
+        )
         self.assertNotIn("UNRELATED_SECRET", config.environment)
 
 

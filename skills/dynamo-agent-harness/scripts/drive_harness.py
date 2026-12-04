@@ -53,6 +53,9 @@ PASSTHROUGH_ENV_VARS = (
     "XDG_CACHE_HOME",
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "OPENCODE_CONFIG_DIR",
     "NODE_EXTRA_CA_CERTS",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
@@ -66,6 +69,8 @@ PASSTHROUGH_ENV_VARS = (
     "no_proxy",
     "all_proxy",
     "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_REGISTRY",
+    "NPM_CONFIG_USERCONFIG",
 )
 
 
@@ -172,9 +177,12 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
             os.environ.get("ANTHROPIC_SMALL_FAST_MODEL") or args.model
         )
         # Disabling the attribution header preserves KV cache hits on Dynamo.
-        environment["CLAUDE_CODE_ATTRIBUTION_HEADER"] = os.environ.get(
-            "CLAUDE_CODE_ATTRIBUTION_HEADER", "0"
+        environment["CLAUDE_CODE_ATTRIBUTION_HEADER"] = (
+            os.environ.get("CLAUDE_CODE_ATTRIBUTION_HEADER") or "0"
         )
+        gateway_hint_headers = os.environ.get("CLAUDE_CODE_GATEWAY_HINT_HEADERS")
+        if gateway_hint_headers:
+            environment["CLAUDE_CODE_GATEWAY_HINT_HEADERS"] = gateway_hint_headers
     elif args.harness == "codex":
         gateway_url = openai_url
         codex_config_raw = os.environ.get("CODEX_CONFIG", "{}")

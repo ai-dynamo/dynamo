@@ -41,7 +41,7 @@ When a request matches any row above, do not invoke `dynamo-agent-harness`. Name
 - `uv` and Node.js 22+.
 - `opencode` on `PATH` only when selecting the OpenCode harness.
 - A working directory that limits the delegated agent's scope.
-- `DYNAMO_API_KEY` when the endpoint requires authentication; local endpoints default to `dummy`.
+- `DYNAMO_API_KEY` when the endpoint requires authentication; local endpoints default to `dummy`. The raw key is not forwarded to the Claude or Codex child process; it reaches the gateway through ACP auth. OpenCode receives it inside `OPENCODE_CONFIG_CONTENT`.
 
 `drive_harness.py` forwards only an explicit allowlist of runtime, proxy, and TLS variables, plus the harness config, to the child ACP process instead of inheriting the full parent environment.
 
