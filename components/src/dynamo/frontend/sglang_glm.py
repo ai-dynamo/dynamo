@@ -263,8 +263,8 @@ class GlmOutputParser:
             if self.tool_parser and (parser_text or (finish_reason and not gate)):
                 self._tool_text.append(parser_text)
                 parser_text, calls = self.tool_parser.parse_stream_chunk(parser_text)
-            if content := literal_text + (parser_text or ""):
-                delta["content"] = content
+            if chunk_content := literal_text + (parser_text or ""):
+                delta["content"] = chunk_content
             if projected := self._calls(calls):
                 delta["tool_calls"] = projected
             if delta:

@@ -2096,10 +2096,10 @@ class SglangStreamingPostProcessor:
                     return None
                 positions = []
                 offset = 0
-                for text, markers in glm_parts:
+                for text, marker_positions in glm_parts:
                     positions.extend(
                         (offset + index, delimiter)
-                        for index, delimiter in markers
+                        for index, delimiter in marker_positions
                         if index is not None
                     )
                     offset += len(text)
