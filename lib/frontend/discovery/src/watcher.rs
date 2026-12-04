@@ -2288,7 +2288,10 @@ mod tests {
 
     #[tokio::test]
     async fn retired_worker_set_prevents_late_prefill_from_retained_chat_pipeline() {
+        use dynamo_frontend_protocols::nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId};
         use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, PreprocessedRequest};
+        use dynamo_frontend_protocols::worker::preprocessor::ScorerAssignment;
+        use dynamo_router_host::scorer_pools::Pools;
         use dynamo_runtime::engine::AsyncEngineContextProvider;
         use dynamo_runtime::pipeline::ResponseStream;
         use futures::StreamExt;
@@ -2299,6 +2302,7 @@ mod tests {
             calls: AtomicUsize,
             speculative_dispatch: Notify,
             finish_response: Arc<Notify>,
+            assignments: std::sync::Mutex<Vec<(String, ScorerAssignment)>>,
         }
 
         #[async_trait]
@@ -2310,7 +2314,21 @@ mod tests {
                 request: SingleIn<PreprocessedRequest>,
             ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
-                let (_, context) = request.transfer(());
+                let (mut request, context) = request.transfer(());
+                let session = context
+                    .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+                    .unwrap();
+                assert_eq!(session.as_str(), "conversation-1");
+                let pools = Pools::parse(
+                    Some(r#"{"mock-llama":["127.0.0.1:8001","127.0.0.1:8002"]}"#),
+                    None,
+                )
+                .unwrap();
+                pools.admit("mock-llama", &mut request, Some(session.as_str()));
+                self.assignments
+                    .lock()
+                    .unwrap()
+                    .push((context.id().into(), request.scorer_assignment.unwrap()));
                 if call > 0 {
                     self.speculative_dispatch.notify_one();
                     return Ok(ResponseStream::new(
@@ -2376,13 +2394,15 @@ mod tests {
                     "model": "mock-llama",
                     "messages": [{"role": "user", "content": "What is the answer?"}],
                     "stream": true,
-                    "nvext": {"agent_hints": {"speculative_prefill": true}}
+                    "nvext": {"agent_hints": {"speculative_prefill": true}, "cache_salt": "tenant-a"}
                 }))
                 .unwrap();
-            let mut response = retained_engine
-                .generate(SingleIn::new(request))
-                .await
-                .unwrap();
+            let mut request = SingleIn::new(request);
+            request.insert(
+                SESSION_AFFINITY_CONTEXT_KEY,
+                SessionAffinityId::new("conversation-1"),
+            );
+            let mut response = retained_engine.generate(request).await.unwrap();
             assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
             let worker_set = Some(worker_set);
             let live_worker_set = if retire_worker_set {
@@ -2419,6 +2439,13 @@ mod tests {
                 .await
                 .expect("the live WorkerSet must dispatch its warmup");
                 assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
+                let assignments = backend.assignments.lock().unwrap();
+                let [(turn_id, turn), (warmup_id, warmup)] = assignments.as_slice() else {
+                    panic!("expected the user turn and its warmup");
+                };
+                assert_ne!(turn_id, warmup_id);
+                assert_eq!(turn, warmup);
+                assert_eq!(warmup.cache_salt.as_deref(), Some("tenant-a"));
             }
             drop(live_worker_set);
             drop(retained_engine);

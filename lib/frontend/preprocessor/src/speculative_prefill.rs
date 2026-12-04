@@ -30,7 +30,9 @@ use dynamo_runtime::engine::{AsyncEngine, AsyncEngineContext, AsyncEngineContext
 use dynamo_runtime::pipeline::{Context as PipelineContext, Error, ManyOut, SingleIn};
 use dynamo_runtime::protocols::annotated::Annotated;
 
-use dynamo_frontend_protocols::nvext::request_cache_salt;
+use dynamo_frontend_protocols::nvext::{
+    SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId, request_cache_salt,
+};
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
@@ -200,6 +202,7 @@ pub(super) fn maybe_wrap_stream(
     stream: Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>>,
     request: &NvCreateChatCompletionRequest,
     request_id: &str,
+    session_affinity: Option<Arc<SessionAffinityId>>,
     next: &Arc<
         dyn AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>,
     >,
@@ -257,6 +260,7 @@ pub(super) fn maybe_wrap_stream(
             next,
             preprocessing,
             prefill_request,
+            session_affinity,
             response_text,
             &context_slot,
             &warmup_cancel,
@@ -365,6 +369,7 @@ async fn prefill_task(
     >,
     preprocessing: PrefillPreprocessing,
     mut prefill_request: SpeculativePrefillRequest,
+    session_affinity: Option<Arc<SessionAffinityId>>,
     response_text: String,
     context_slot: &PrefillContextSlot,
     cancel: &CancellationToken,
@@ -431,11 +436,10 @@ async fn prefill_task(
         .annotations(vec![])
         .build()?;
 
-    let context = PipelineContext::with_id_and_metadata(
-        preprocessed,
-        uuid::Uuid::new_v4().to_string(),
-        Default::default(),
-    );
+    let mut context = PipelineContext::new(preprocessed);
+    if let Some(session) = session_affinity {
+        context.insert_arc(SESSION_AFFINITY_CONTEXT_KEY, session);
+    }
     // The outer select cannot preempt a poll already in progress. Recheck after
     // preprocessing, immediately before publishing the context and dispatching.
     if cancel.is_cancelled() {
@@ -797,6 +801,7 @@ mod tests {
             upstream(),
             &request,
             "runtime-lora-warmup",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -856,6 +861,7 @@ mod tests {
                 upstream(),
                 &request,
                 "req-rendering-settings",
+                None,
                 &engine,
                 &formatter,
                 &tokenizer,
@@ -920,6 +926,7 @@ mod tests {
             upstream(),
             &request,
             "req-mistral-raw-tools",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -998,6 +1005,7 @@ mod tests {
             upstream(),
             &request,
             "req-native-template-tools",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1104,6 +1112,7 @@ mod tests {
                 upstream(),
                 &request,
                 "req-blocked-preprocessing",
+                None,
                 &engine,
                 &formatter,
                 &tokenizer,
@@ -1147,6 +1156,7 @@ mod tests {
                     upstream(),
                     &request,
                     "req-saturated-preprocessing",
+                    None,
                     &engine,
                     &formatter,
                     &tokenizer,
@@ -1184,6 +1194,7 @@ mod tests {
                 upstream(),
                 &request,
                 "req-recovered-preprocessing",
+                None,
                 &engine,
                 &normal_formatter,
                 &tokenizer,
@@ -1266,6 +1277,7 @@ mod tests {
                 backend.clone(),
                 tasks.preprocessing(formatter, tokenizer),
                 SpeculativePrefillRequest::new(chat_request(true).inner.messages),
+                None,
                 "8849 m tall.".to_string(),
                 &context_slot,
                 &cancel,
@@ -1347,6 +1359,7 @@ mod tests {
                 backend.clone(),
                 tasks.preprocessing(formatter, tokenizer),
                 SpeculativePrefillRequest::new(chat_request(true).inner.messages),
+                None,
                 "8849 m tall.".to_string(),
                 &context_slot,
                 &cancel,
@@ -1376,6 +1389,7 @@ mod tests {
             upstream(),
             &request,
             "req-owner-drop",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1416,6 +1430,7 @@ mod tests {
             upstream(),
             &request,
             "req-owner-before-dispatch",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1445,6 +1460,7 @@ mod tests {
             upstream(),
             &request,
             "req-bound",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1500,6 +1516,7 @@ mod tests {
             slow_upstream(PREFILL_TASK_TIMEOUT * 2),
             &request,
             "req-long-turn",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1555,6 +1572,7 @@ mod tests {
             upstream(),
             &request,
             "req-cancel",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1603,6 +1621,7 @@ mod tests {
             upstream(),
             &request,
             "req-wind-down",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1653,6 +1672,7 @@ mod tests {
             upstream(),
             &request,
             "req-already-cancelled",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1697,6 +1717,7 @@ mod tests {
             upstream(),
             &request,
             "req-stalled-in-generate",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1743,6 +1764,7 @@ mod tests {
             upstream(),
             &request,
             "req-disabled",
+            None,
             &engine,
             &formatter,
             &tokenizer,

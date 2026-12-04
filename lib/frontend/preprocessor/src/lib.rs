@@ -9180,6 +9180,7 @@ impl
             final_stream,
             &request,
             &request_id,
+            scope.session_affinity,
             &next,
             &self.formatter,
             &self.tokenizer,

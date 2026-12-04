@@ -217,7 +217,7 @@ struct RequestFacts {
 #[derive(Debug, Clone, Default)]
 pub struct RequestScope {
     agent_context: Option<Arc<AgentContext>>,
-    session_affinity: Option<Arc<SessionAffinityId>>,
+    pub(super) session_affinity: Option<Arc<SessionAffinityId>>,
     upstream_elapsed: Option<Duration>,
     lora_name: Option<Arc<String>>,
     /// Set by [`RequestEnvelope::begin_chat`]. Dynamo's preprocessor writes these fields on
