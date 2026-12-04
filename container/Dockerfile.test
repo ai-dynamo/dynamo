@@ -90,6 +90,12 @@ COPY --chmod=775 --chown=dynamo:0 lib/gpu_memory_service/tests/ /workspace/lib/g
 # test_distroless below repeats the chmod after the runner tools land.
 RUN if command -v find; then find /workspace -type d -exec chmod o+w {} +; else echo "skipped (distroless planner)"; fi
 
+# Layer counts of the runtime image per platform, such as "amd64=80,arm64=80",
+# from the build job. tests/dependencies/test_image_layer_count.py reads them.
+# Last in the stage, so a new value does not rebuild the layers above.
+ARG RUNTIME_IMAGE_LAYERS=""
+ENV DYNAMO_RUNTIME_IMAGE_LAYERS=${RUNTIME_IMAGE_LAYERS}
+
 USER dynamo
 
 FROM debian:bookworm-slim AS github_runner_tools
