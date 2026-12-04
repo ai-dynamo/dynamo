@@ -686,6 +686,44 @@ fn resolve_tracking_model_name(
     Ok(model_name.unwrap_or_default().to_owned())
 }
 
+/// Everything [`KvRouter::new_with_worker_role_and_scheduler_load`] needs to build a router.
+pub struct KvRouterArgs {
+    /// The endpoint whose workers this router selects among.
+    pub endpoint: Endpoint,
+    /// A client for `endpoint`, used for discovery and load reports.
+    pub client: Client,
+    /// Per-worker runtime configs, refreshed by discovery.
+    pub workers_with_configs: RuntimeConfigWatch,
+    /// The endpoint's KV event-source membership, when it has one.
+    pub kv_source_membership: Option<KvSourceMembershipWatch>,
+    /// The engine's KV-cache block size.
+    pub block_size: u32,
+    /// Where the worker-selection policy comes from.
+    pub policy: SelectionPolicySource,
+    /// Router tuning; the default configuration when `None`.
+    pub kv_router_config: Option<KvRouterConfig>,
+    /// Estimates the load a prefill worker already carries.
+    pub prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+    /// The role of the workers this router selects among.
+    pub worker_role: Option<WorkerType>,
+    /// The Prometheus label for this router's worker role.
+    pub metric_worker_type: &'static str,
+    /// The model name this router serves.
+    pub model_name: Option<String>,
+    /// Whether the workers run EAGLE speculative decoding.
+    pub is_eagle: bool,
+    /// An external shared KV cache the workers also read from.
+    pub shared_cache: Option<Arc<dyn SharedKvCache>>,
+    /// An admission policy that can narrow this router's candidates.
+    pub admission_policy: Option<Arc<dyn crate::routing_policy::KvAdmissionPolicy>>,
+    /// Publishes this router's scheduler load.
+    pub scheduler_load: SchedulerLoadSender,
+    /// Bounds the router's background tasks.
+    pub parent_token: CancellationToken,
+    /// Whether the frontend dials the engines' KV event sockets directly.
+    pub has_direct_kv_events: bool,
+}
+
 impl KvRouter {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -742,7 +780,7 @@ impl KvRouter {
         let parent_token = endpoint.component().drt().child_token();
         let scheduler_load = SchedulerLoadSender::disabled(parent_token.child_token());
 
-        Self::new_with_worker_role_and_scheduler_load(
+        Self::new_with_worker_role_and_scheduler_load(KvRouterArgs {
             endpoint,
             client,
             workers_with_configs,
@@ -756,34 +794,34 @@ impl KvRouter {
             model_name,
             is_eagle,
             shared_cache,
-            lora_filter.map(crate::lora_routing::LoraKvPolicy::kv),
+            admission_policy: lora_filter.map(crate::lora_routing::LoraKvPolicy::kv),
             scheduler_load,
             parent_token,
-            false,
-        )
+            has_direct_kv_events: false,
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn new_with_worker_role_and_scheduler_load(
-        endpoint: Endpoint,
-        client: Client,
-        workers_with_configs: RuntimeConfigWatch,
-        kv_source_membership: Option<KvSourceMembershipWatch>,
-        block_size: u32,
-        policy: SelectionPolicySource,
-        kv_router_config: Option<KvRouterConfig>,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        worker_role: Option<WorkerType>,
-        metric_worker_type: &'static str,
-        model_name: Option<String>,
-        is_eagle: bool,
-        shared_cache: Option<Arc<dyn SharedKvCache>>,
-        admission_policy: Option<Arc<dyn crate::routing_policy::KvAdmissionPolicy>>,
-        scheduler_load: SchedulerLoadSender,
-        parent_token: CancellationToken,
-        has_direct_kv_events: bool,
-    ) -> Result<Self> {
+    pub async fn new_with_worker_role_and_scheduler_load(args: KvRouterArgs) -> Result<Self> {
+        let KvRouterArgs {
+            endpoint,
+            client,
+            workers_with_configs,
+            kv_source_membership,
+            block_size,
+            policy,
+            kv_router_config,
+            prefill_load_estimator,
+            worker_role,
+            metric_worker_type,
+            model_name,
+            is_eagle,
+            shared_cache,
+            admission_policy,
+            scheduler_load,
+            parent_token,
+            has_direct_kv_events,
+        } = args;
         let mut kv_router_config = kv_router_config.unwrap_or_default();
         kv_router_config
             .apply_policy_config()
@@ -2711,29 +2749,29 @@ mod tests {
         let client = endpoint.client().await.unwrap();
         let (_tx, workers) = watch::channel(HashMap::from([(7, ModelRuntimeConfig::default())]));
         let parent_token = component.drt().child_token();
-        let router = KvRouter::new_with_worker_role_and_scheduler_load(
+        let router = KvRouter::new_with_worker_role_and_scheduler_load(KvRouterArgs {
             endpoint,
             client,
-            workers,
-            None,
-            2,
-            SelectionPolicySource::Registry,
-            Some(KvRouterConfig {
+            workers_with_configs: workers,
+            kv_source_membership: None,
+            block_size: 2,
+            policy: SelectionPolicySource::Registry,
+            kv_router_config: Some(KvRouterConfig {
                 router_event_threads: threads,
                 skip_initial_worker_wait: true,
                 ..Default::default()
             }),
-            None,
-            None,
-            "decode",
-            None,
-            false,
-            None,
-            None,
-            SchedulerLoadSender::disabled(parent_token.child_token()),
+            prefill_load_estimator: None,
+            worker_role: None,
+            metric_worker_type: "decode",
+            model_name: None,
+            is_eagle: false,
+            shared_cache: None,
+            admission_policy: None,
+            scheduler_load: SchedulerLoadSender::disabled(parent_token.child_token()),
             parent_token,
-            true,
-        )
+            has_direct_kv_events: true,
+        })
         .await
         .unwrap();
         assert!(router.ingress.is_none());
@@ -2756,29 +2794,29 @@ mod tests {
         let client = endpoint.client().await.unwrap();
         let (_tx, workers) = watch::channel(HashMap::from([(7, ModelRuntimeConfig::default())]));
         let parent_token = component.drt().child_token();
-        let rejected = KvRouter::new_with_worker_role_and_scheduler_load(
+        let rejected = KvRouter::new_with_worker_role_and_scheduler_load(KvRouterArgs {
             endpoint,
             client,
-            workers,
-            None,
-            2,
-            fixed_policy(None, WorkerWithDpRank::from_worker_id(7)),
-            Some(KvRouterConfig {
+            workers_with_configs: workers,
+            kv_source_membership: None,
+            block_size: 2,
+            policy: fixed_policy(None, WorkerWithDpRank::from_worker_id(7)),
+            kv_router_config: Some(KvRouterConfig {
                 serve_indexer: true,
                 skip_initial_worker_wait: true,
                 ..Default::default()
             }),
-            None,
-            Some(WorkerType::Decode),
-            "decode",
-            Some("served-model".to_string()),
-            false,
-            None,
-            None,
-            SchedulerLoadSender::disabled(parent_token.child_token()),
+            prefill_load_estimator: None,
+            worker_role: Some(WorkerType::Decode),
+            metric_worker_type: "decode",
+            model_name: Some("served-model".to_string()),
+            is_eagle: false,
+            shared_cache: None,
+            admission_policy: None,
+            scheduler_load: SchedulerLoadSender::disabled(parent_token.child_token()),
             parent_token,
-            true,
-        )
+            has_direct_kv_events: true,
+        })
         .await
         .err()
         .expect("a served index nothing can reach must be rejected");
@@ -2803,30 +2841,30 @@ mod tests {
         let stored = KvIndexerMetrics::from_component(&component)
             .kv_cache_events_applied
             .with_label_values(&[METRIC_EVENT_STORED, dynamo_kv_indexer::METRIC_STATUS_OK]);
-        let router = KvRouter::new_with_worker_role_and_scheduler_load(
+        let router = KvRouter::new_with_worker_role_and_scheduler_load(KvRouterArgs {
             endpoint,
             client,
-            workers,
-            None,
-            2,
-            fixed_policy(None, WorkerWithDpRank::from_worker_id(7)),
-            Some(KvRouterConfig {
+            workers_with_configs: workers,
+            kv_source_membership: None,
+            block_size: 2,
+            policy: fixed_policy(None, WorkerWithDpRank::from_worker_id(7)),
+            kv_router_config: Some(KvRouterConfig {
                 enable_session_prefix_index: true,
                 router_event_threads: threads,
                 skip_initial_worker_wait: true,
                 ..Default::default()
             }),
-            None,
-            Some(WorkerType::Decode),
-            "decode",
-            None,
-            false,
-            None,
-            None,
-            SchedulerLoadSender::disabled(parent_token.child_token()),
+            prefill_load_estimator: None,
+            worker_role: Some(WorkerType::Decode),
+            metric_worker_type: "decode",
+            model_name: None,
+            is_eagle: false,
+            shared_cache: None,
+            admission_policy: None,
+            scheduler_load: SchedulerLoadSender::disabled(parent_token.child_token()),
             parent_token,
-            true,
-        )
+            has_direct_kv_events: true,
+        })
         .await
         .unwrap();
         assert!(router.ingress.is_none());

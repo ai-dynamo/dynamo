@@ -11,7 +11,7 @@ use std::{
 };
 
 use super::builder::{check_hint_policies_route_on_kv_path, hosted_picker};
-use crate::SelectionPolicySource;
+use crate::{KvRouterArgs, SelectionPolicySource};
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
@@ -4728,25 +4728,25 @@ async fn two_worker_migration_harness(
         router_track_active_blocks: false,
         ..Default::default()
     };
-    let mut chooser = KvRouter::new_with_worker_role_and_scheduler_load(
+    let mut chooser = KvRouter::new_with_worker_role_and_scheduler_load(KvRouterArgs {
         endpoint,
-        client.clone(),
-        workers,
-        None,
-        16,
-        SelectionPolicySource::Registry,
-        Some(config),
-        None,
-        None,
-        "decode",
-        None,
-        false,
-        None,
-        None,
-        load_context.scheduler_load_sender(),
-        load_context.cancellation_token(),
-        false,
-    )
+        client: client.clone(),
+        workers_with_configs: workers,
+        kv_source_membership: None,
+        block_size: 16,
+        policy: SelectionPolicySource::Registry,
+        kv_router_config: Some(config),
+        prefill_load_estimator: None,
+        worker_role: None,
+        metric_worker_type: "decode",
+        model_name: None,
+        is_eagle: false,
+        shared_cache: None,
+        admission_policy: None,
+        scheduler_load: load_context.scheduler_load_sender(),
+        parent_token: load_context.cancellation_token(),
+        has_direct_kv_events: false,
+    })
     .await
     .unwrap();
     if let Some(classifier) = classifier {

@@ -355,6 +355,7 @@ mod tests {
                 name: endpoint_name.to_string(),
             },
             router: shared.clone(),
+            runtime_configs: watch::channel(HashMap::new()).1,
             prefill_router_mode: mode,
             encoder_result_requires_prefill: false,
         })));
@@ -420,6 +421,7 @@ mod tests {
             target_id: crate::worker_set_target::WorkerSetTargetId::Legacy(endpoint_id.clone()),
             endpoint_id,
             router: Arc::new(router),
+            runtime_configs: watch::channel(HashMap::new()).1,
             prefill_router_mode: RouterMode::KV,
             encoder_result_requires_prefill: false,
         });
