@@ -38,6 +38,32 @@ MODES = {
     ("opencode", "act"): "build",
 }
 
+PASSTHROUGH_ENV_VARS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "NPM_CONFIG_CACHE",
+)
+
 
 @dataclass(frozen=True)
 class HarnessConfig:
@@ -126,8 +152,14 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
     if not args.model.strip():
         raise ValueError("--model must not be empty")
     root_url, openai_url = normalize_base_url(args.base_url)
-    environment = dict(os.environ)
-    api_key = environment.get(args.api_key_env) or "dummy"
+    environment = {}
+    for name in PASSTHROUGH_ENV_VARS:
+        value = os.environ.get(name)
+        if value is not None:
+            environment[name] = value
+    api_key = os.environ.get(args.api_key_env)
+    if api_key is not None:
+        environment[args.api_key_env] = api_key
     gateway_url = None
     session_model = args.model
 
@@ -135,7 +167,7 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
         gateway_url = root_url
     elif args.harness == "codex":
         gateway_url = openai_url
-        codex_config_raw = environment.get("CODEX_CONFIG", "{}")
+        codex_config_raw = os.environ.get("CODEX_CONFIG", "{}")
         codex_config = json.loads(codex_config_raw)
         if not isinstance(codex_config, dict):
             raise ValueError("CODEX_CONFIG must contain a JSON object")
@@ -158,7 +190,7 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
                         "name": "Dynamo",
                         "options": {
                             "baseURL": openai_url,
-                            "apiKey": api_key,
+                            "apiKey": api_key or "dummy",
                         },
                         "models": {
                             args.model: {
