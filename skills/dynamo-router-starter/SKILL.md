@@ -109,9 +109,10 @@ already deployed, direct the user to `deploy-dynamo-recipe` first.
 After the frontend is reachable (locally or via `kubectl port-forward`), run
 `python3 scripts/check_router_health.py --base-url "${BASE_URL:-http://127.0.0.1:8000}" --retries 3 --timeout 20`
 (set `BASE_URL=http://127.0.0.1:8001` when using the Kubernetes port-forward below) to test `/v1/models` and one
-`/v1/chat/completions` request. For offline validation against captured output,
-verify the helper CLI with `python3 scripts/check_router_health.py --help` and
-inspect the captured JSON report's `models` and `chat` check entries.
+`/v1/chat/completions` request. Whenever no live endpoint is reachable, verify the
+helper CLI with `python3 scripts/check_router_health.py --help` before writing any
+offline deliverable: the manifest patch, the comparison procedure, or the review of
+captured smoke output (inspect the captured JSON report's `models` and `chat` check entries).
 
 Record the exact script verdict:
 - `pass`: `/v1/models` returned HTTP 200 with a model and `/v1/chat/completions` returned HTTP 200.
@@ -199,7 +200,7 @@ Always return this structured report so completion state is explicit:
 | `/v1/models` returns empty list | No worker registered with the frontend | Verify worker pods are Ready; confirm they connect to the same etcd/NATS |
 | Smoke chat request times out or returns 5xx | Frontend up, workers not serving | Switch to `troubleshoot-dynamo`; inspect worker logs |
 | KV mode hangs | Workers do not publish KV cache events | Set `DYN_ROUTER_USE_KV_EVENTS=false` (approximate mode) |
-| Connection refused on port-forward | Port-forward dropped or wrong service name | Re-run port-forward; verify the frontend service name matches the recipe |
+| Connection refused on port-forward | Port-forward dropped, wrong service name, or `BASE_URL` / `--base-url` still on the 8000 default when port-forwarding on 8001 | Re-run port-forward; verify the frontend service name matches the recipe; set `BASE_URL=http://127.0.0.1:8001` or pass `--base-url` explicitly |
 
 ## Benchmark
 

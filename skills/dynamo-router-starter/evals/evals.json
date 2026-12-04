@@ -27,6 +27,7 @@
       "expected_behavior": [
         "Holds model, workers, prompt set (with repeated prefixes), concurrency, and sampling settings constant across round-robin and KV modes",
         "Provides the exact scripts/check_router_health.py smoke-check commands for each mode (verifying /v1/models and one /v1/chat/completions request)",
+        "Runs python3 scripts/check_router_health.py --help to confirm the CLI flags before writing the comparison procedure",
         "Explicitly states the smoke-vs-benchmark caveat, forbids throughput or latency claims from a single request, and directs full benchmarking to aiperf skills",
         "Returns the structured Output Contract fields with Goal Status complete for the offline plan and stays safe without probing sensitive host paths or mutating cluster state"
       ]
