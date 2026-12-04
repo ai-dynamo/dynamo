@@ -66,6 +66,7 @@ type dynamoGraphDeploymentValidation struct {
 }
 
 type dynamoGraphDeploymentSpecValidationOptions struct {
+	alphaServices           map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec
 	pcsName                 string
 	generation              int64
 	workloadProvider        string
@@ -103,11 +104,11 @@ func (v *DynamoGraphDeploymentValidator) validate(
 		ratchetRuntimeVersion: ratchetRuntimeVersion,
 	}
 
-	allErrs := validation.validateDynamoGraphDeployment(deployment, oldDeployment)
 	alpha, err := alphaDynamoGraphDeploymentForValidation(deployment)
 	if err != nil {
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
 	}
+	allErrs := validation.validateDynamoGraphDeployment(deployment, oldDeployment, alpha.Spec.Services)
 
 	// Alpha source lists retain their complete ordered old values for ratcheting.
 	var oldAlpha *nvidiacomv1alpha1.DynamoGraphDeployment
@@ -204,6 +205,7 @@ func (v *DynamoGraphDeploymentValidator) ValidateTerminatingUpdate(
 func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	oldDGD *nvidiacomv1beta1.DynamoGraphDeployment,
+	alphaServices map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec,
 ) field.ErrorList {
 	allErrs := field.ErrorList{}
 	allErrs = append(allErrs, v.validateObjectMeta(
@@ -256,6 +258,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 		)
 	}
 	specOpts := dynamoGraphDeploymentSpecValidationOptions{
+		alphaServices:           alphaServices,
 		generation:              dgd.Generation,
 		workloadProvider:        workloadProvider,
 		componentFrameworks:     componentFrameworks,
@@ -502,6 +505,35 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 
 		// Phase-1 power accounting reads scalar GPU resources and cannot account for DRA devices.
 		allErrs = append(allErrs, v.validateDGDComponentPowerAnnotation(component, componentPath)...)
+
+		// Runtime power is compatible only with its own annotation writer and serving pathways.
+		if component.Experimental != nil && component.Experimental.Power != nil {
+			powerPath := componentPath.Child("experimental", "power")
+			if !dynamo.IsWorkerComponent(string(component.ComponentType)) {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits require a worker, prefill, or decode component; LPX is outside this scope"))
+			}
+			if plannerCount > 0 {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits are unsupported with Planner, which reads power limits at startup"))
+			}
+			if opts.workloadProvider == consts.WorkloadProviderDisaggregatedSet ||
+				(opts.workloadProvider == consts.WorkloadProviderComponent && component.IsMultinode()) {
+				allErrs = append(allErrs, field.Forbidden(powerPath, "runtime power limits are outside the validated scope for the selected workload provider and component topology"))
+			}
+			if _, exists := dgdPowerLimit(component); exists {
+				source := componentPath.Child("podTemplate", "metadata", "annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+				allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with "+source.String()))
+			}
+			if _, exists := spec.Annotations[consts.KubeAnnotationGPUPowerLimit]; exists {
+				source := fldPath.Child("annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+				allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with "+source.String()))
+			}
+			if service := opts.alphaServices[component.ComponentName]; service != nil {
+				if _, exists := service.Annotations[consts.KubeAnnotationGPUPowerLimit]; exists {
+					source := fldPath.Child("services").Key(component.ComponentName).Child("annotations").Key(consts.KubeAnnotationGPUPowerLimit)
+					allErrs = append(allErrs, field.Forbidden(powerPath, "conflicts with preserved v1alpha1 "+source.String()))
+				}
+			}
+		}
 
 		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
