@@ -113,8 +113,10 @@ fn classify_prefill_dispatch_error(
     }
 }
 
+/// Why the prefill hop did not complete.
 #[derive(Debug, thiserror::Error)]
 pub enum PrefillError {
+    /// The hop has no active prefill binding yet.
     #[error("Prefill router not yet activated")]
     NotActivated,
 
@@ -122,15 +124,18 @@ pub enum PrefillError {
     // The frontend boundary walks the `#[source]` chain, so a classified
     // InvalidRequest with a public message reaches the client with its own
     // text.
+    /// The prefill worker failed; the message includes its error.
     #[error("Prefill execution failed: {0}")]
     PrefillError(
         String,
         #[source] Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
     ),
 
+    /// The prefill worker cancelled before completing the handoff.
     #[error("Prefill execution failed: Prefill backend cancelled before completing the handoff")]
     Cancelled,
 
+    /// The prefill response carried no disaggregated handoff parameters.
     #[error("No disaggregated params in prefill response: {0}")]
     NoDisaggregatedParams(String),
 }
@@ -310,38 +315,117 @@ pub struct PrefillRouter {
 }
 
 /// Everything [`PrefillRouter::new_with_selection_policy`] needs to build a prefill hop.
+///
+/// Build one with [`PrefillRouterArgs::new`], then set the optional parts with
+/// the `with_*` methods.
 pub struct PrefillRouterArgs {
-    /// Receives the legacy prefill endpoint, when the caller discovers it that way.
-    pub activation_rx: Option<oneshot::Receiver<Endpoint>>,
-    /// The owner of the prefill endpoint's shared state.
-    pub provider: Arc<dyn PrefillEndpointProvider>,
-    /// The decode set's routing mode, which governs decode-side decisions and is the
-    /// fallback for the prefill hop.
-    pub decode_router_mode: RouterMode,
-    /// Whether the decode workers can cancel a prefill request after it starts.
-    pub decode_supports_prefill_cancellation: bool,
-    /// The decode set's KV-cache block size, used when the prefill card declares none.
-    pub kv_cache_block_size: u32,
+    activation_rx: Option<oneshot::Receiver<Endpoint>>,
+    provider: Arc<dyn PrefillEndpointProvider>,
+    decode_router_mode: RouterMode,
+    decode_supports_prefill_cancellation: bool,
+    kv_cache_block_size: u32,
+    kv_router_config: Option<KvRouterConfig>,
+    selection_policy: SelectionPolicySource,
+    prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+    session_affinity_ttl_secs: Option<u64>,
+    session_affinity_mode: SessionAffinityMode,
+    model_name: String,
+    namespace: String,
+    load_thresholds: LoadThresholdHandle,
+    parent_token: CancellationToken,
+    task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+}
+
+impl PrefillRouterArgs {
+    /// The required parts: the owner of the prefill endpoint's shared state, the
+    /// decode set's routing mode and block size, the names this hop logs under,
+    /// the load thresholds it reports against, and the token that cancels it.
+    ///
+    /// The hop starts with no legacy activation channel, assumes the decode
+    /// workers cannot cancel prefill, uses the registry policy and the default
+    /// router configuration, and has hard session affinity with no TTL.
+    pub fn new(
+        provider: Arc<dyn PrefillEndpointProvider>,
+        decode_router_mode: RouterMode,
+        kv_cache_block_size: u32,
+        model_name: String,
+        namespace: String,
+        load_thresholds: LoadThresholdHandle,
+        parent_token: CancellationToken,
+    ) -> Self {
+        Self {
+            activation_rx: None,
+            provider,
+            decode_router_mode,
+            decode_supports_prefill_cancellation: false,
+            kv_cache_block_size,
+            kv_router_config: None,
+            selection_policy: SelectionPolicySource::Registry,
+            prefill_load_estimator: None,
+            session_affinity_ttl_secs: None,
+            session_affinity_mode: SessionAffinityMode::Hard,
+            model_name,
+            namespace,
+            load_thresholds,
+            parent_token,
+            task_guard: None,
+        }
+    }
+
+    /// Sets the legacy channel that delivers the prefill endpoint.
+    pub(crate) fn with_activation_rx(mut self, rx: Option<oneshot::Receiver<Endpoint>>) -> Self {
+        self.activation_rx = rx;
+        self
+    }
+
+    /// Says whether the decode workers can cancel a prefill request after it
+    /// starts.
+    pub fn with_decode_supports_prefill_cancellation(mut self, supported: bool) -> Self {
+        self.decode_supports_prefill_cancellation = supported;
+        self
+    }
+
     /// Router tuning; the default configuration when `None`.
-    pub kv_router_config: Option<KvRouterConfig>,
-    /// Where the prefill hop's worker-selection policy comes from.
-    pub selection_policy: SelectionPolicySource,
-    /// Estimates the load a prefill worker already carries.
-    pub prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-    /// How long a session affinity binding survives, when enabled.
-    pub session_affinity_ttl_secs: Option<u64>,
-    /// How strongly the hop enforces session affinity.
-    pub session_affinity_mode: SessionAffinityMode,
-    /// The model name this hop serves.
-    pub model_name: String,
-    /// The namespace this hop serves.
-    pub namespace: String,
-    /// The load thresholds the hop's load context reports against.
-    pub load_thresholds: LoadThresholdHandle,
-    /// Bounds the hop's background tasks.
-    pub parent_token: CancellationToken,
+    pub fn with_kv_router_config(mut self, config: Option<KvRouterConfig>) -> Self {
+        self.kv_router_config = config;
+        self
+    }
+
+    /// Sets where the prefill hop's worker-selection policy comes from.
+    pub fn with_selection_policy(mut self, policy: SelectionPolicySource) -> Self {
+        self.selection_policy = policy;
+        self
+    }
+
+    /// Sets the estimator of the load a prefill worker already carries.
+    pub fn with_prefill_load_estimator(
+        mut self,
+        estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+    ) -> Self {
+        self.prefill_load_estimator = estimator;
+        self
+    }
+
+    /// Sets how long a session affinity binding survives, when enabled.
+    pub fn with_session_affinity_ttl_secs(mut self, ttl_secs: Option<u64>) -> Self {
+        self.session_affinity_ttl_secs = ttl_secs;
+        self
+    }
+
+    /// Sets how strongly the hop enforces session affinity.
+    pub fn with_session_affinity_mode(mut self, mode: SessionAffinityMode) -> Self {
+        self.session_affinity_mode = mode;
+        self
+    }
+
     /// Keeps the engine context alive for the hop's task.
-    pub task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+    pub fn with_task_guard(
+        mut self,
+        task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+    ) -> Self {
+        self.task_guard = task_guard;
+        self
+    }
 }
 
 struct PrefillBinding {
@@ -371,8 +455,11 @@ struct PrefillBuildContext {
     task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
 }
 
+/// What the catalog sees of a prefill router: its target and its available workers.
 pub trait PrefillRouterLifecycle: Send + Sync {
+    /// Set the worker set this hop targets, or clear it.
     fn set_target(&self, target: Option<WorkerSetTarget>);
+    /// Inspect the current target while holding its publication lock.
     fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
         inspect(RouterTargetState::Pending)
     }
@@ -647,10 +734,12 @@ impl PrefillRouter {
         Ok(())
     }
 
+    /// Whether conditional disaggregation is enabled for this hop.
     pub fn conditional_disagg_enabled(&self) -> bool {
         self.conditional_disagg_policy.is_enabled()
     }
 
+    /// Install the decode host used to preview decode for conditional disaggregation.
     pub fn set_decode_routing_host(&self, routing_host: Arc<RoutingHost>) -> Result<()> {
         match self.decode_routing_host.set(routing_host) {
             Ok(()) => Ok(()),

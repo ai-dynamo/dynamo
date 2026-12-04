@@ -167,16 +167,27 @@ pub trait PrefillEndpointProvider: Send + Sync {
 /// What [`PrefillEndpointProvider::kv_chooser_for_with_policy_and_client`] needs to build the
 /// `KvRouter` of one prefill worker set.
 pub struct PrefillKvRouterArgs {
+    /// A client for the prefill worker set's endpoint.
     pub client: Client,
+    /// The engine's KV-cache block size.
     pub kv_cache_block_size: u32,
+    /// Where the worker-selection policy comes from.
     pub policy: SelectionPolicySource,
+    /// Router tuning; the default configuration when `None`.
     pub kv_router_config: Option<KvRouterConfig>,
+    /// Estimates the load a prefill worker already carries.
     pub prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+    /// The role of the workers this router selects among.
     pub worker_role: Option<WorkerType>,
+    /// The Prometheus label for this router's worker role.
     pub metric_worker_type: &'static str,
+    /// The model name this router serves.
     pub model_name: Option<String>,
+    /// Whether the workers run EAGLE speculative decoding.
     pub is_eagle: bool,
+    /// Publishes this router's scheduler load.
     pub scheduler_load: SchedulerLoadSender,
+    /// Bounds the router's background tasks.
     pub cancellation_token: CancellationToken,
 }
 
@@ -238,25 +249,24 @@ impl PrefillEndpointProvider for TestEndpointProvider {
                 endpoint.drt().discovery(),
             )
             .subscribe();
-        let router = KvRouter::new_with_worker_role_and_scheduler_load(KvRouterArgs {
-            endpoint,
-            client,
-            workers_with_configs: runtime_configs,
-            kv_source_membership: Some(kv_source_membership),
-            block_size: kv_cache_block_size,
-            policy,
-            kv_router_config,
-            prefill_load_estimator,
-            worker_role,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-            shared_cache: None,
-            admission_policy: None,
-            scheduler_load,
-            parent_token: cancellation_token,
-            has_direct_kv_events: false,
-        })
+        let router = KvRouter::new_with_worker_role_and_scheduler_load(
+            KvRouterArgs::new(
+                endpoint,
+                client,
+                runtime_configs,
+                kv_cache_block_size,
+                policy,
+                metric_worker_type,
+            )
+            .with_kv_source_membership(Some(kv_source_membership))
+            .with_kv_router_config(kv_router_config)
+            .with_prefill_load_estimator(prefill_load_estimator)
+            .with_worker_role(worker_role)
+            .with_model_name(model_name)
+            .with_is_eagle(is_eagle)
+            .with_scheduler_load(scheduler_load)
+            .with_parent_token(cancellation_token),
+        )
         .await?;
         Ok(Arc::new(router))
     }

@@ -82,6 +82,7 @@ impl RoutingHost {
 }
 
 impl RoutingHostBuilder {
+    /// Set the hosted candidate policy that can choose a worker before dispatch.
     pub fn candidate_policy(mut self, policy: Option<Arc<dyn HostedCandidatePolicy>>) -> Self {
         self.candidate_policy = policy;
         self
@@ -113,7 +114,11 @@ impl RoutingHostBuilder {
     }
 
     /// LoRA-aware selection for the round-robin and random modes.
-    pub fn lora(mut self, lora: impl Into<Option<(Arc<LoraFilter>, Arc<LoadEstimator>)>>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn lora(
+        mut self,
+        lora: impl Into<Option<(Arc<LoraFilter>, Arc<LoadEstimator>)>>,
+    ) -> Self {
         self.lora = lora.into();
         self
     }
@@ -121,7 +126,8 @@ impl RoutingHostBuilder {
     /// Send through `dispatch` instead of the default final hop. A host that does not
     /// send requests itself, such as a gateway endpoint picker, supplies the hop
     /// that records the selection and relays observed progress.
-    pub fn dispatch(mut self, dispatch: impl Into<Option<LlmDispatch>>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn dispatch(mut self, dispatch: impl Into<Option<LlmDispatch>>) -> Self {
         self.dispatch = dispatch.into();
         self
     }

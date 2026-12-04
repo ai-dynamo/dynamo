@@ -58,9 +58,11 @@ mod kv_selection;
 mod occupancy;
 mod request_guard;
 
+#[cfg(test)]
+pub(crate) use builder::LlmDispatch;
 pub(crate) use builder::hosted_picker;
 pub use builder::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
-pub use builder::{LlmDispatch, MultimodalCache, RoutingHostBuilder};
+pub use builder::{MultimodalCache, RoutingHostBuilder};
 pub(super) use cancellation::cancelled_error;
 use cancellation::{CleanupBudget, DispatchCancellation, StagedKv, await_with_cleanup_policy};
 pub(crate) use hosted::hosted_request;
@@ -395,7 +397,7 @@ impl RoutePlan {
 pub type KvPushRouter = RoutingHost;
 
 impl RoutingHost {
-    pub fn required_worker_inputs(&self) -> WorkerInputs {
+    pub(crate) fn required_worker_inputs(&self) -> WorkerInputs {
         match &self.policy {
             RoutingPolicy::Kv(chooser) => chooser.required_worker_inputs(),
             RoutingPolicy::Hosted(picker) => picker.inputs(),

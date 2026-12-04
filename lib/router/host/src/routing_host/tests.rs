@@ -4728,25 +4728,19 @@ async fn two_worker_migration_harness(
         router_track_active_blocks: false,
         ..Default::default()
     };
-    let mut chooser = KvRouter::new_with_worker_role_and_scheduler_load(KvRouterArgs {
-        endpoint,
-        client: client.clone(),
-        workers_with_configs: workers,
-        kv_source_membership: None,
-        block_size: 16,
-        policy: SelectionPolicySource::Registry,
-        kv_router_config: Some(config),
-        prefill_load_estimator: None,
-        worker_role: None,
-        metric_worker_type: "decode",
-        model_name: None,
-        is_eagle: false,
-        shared_cache: None,
-        admission_policy: None,
-        scheduler_load: load_context.scheduler_load_sender(),
-        parent_token: load_context.cancellation_token(),
-        has_direct_kv_events: false,
-    })
+    let mut chooser = KvRouter::new_with_worker_role_and_scheduler_load(
+        KvRouterArgs::new(
+            endpoint,
+            client.clone(),
+            workers,
+            16,
+            SelectionPolicySource::Registry,
+            "decode",
+        )
+        .with_kv_router_config(Some(config))
+        .with_scheduler_load(load_context.scheduler_load_sender())
+        .with_parent_token(load_context.cancellation_token()),
+    )
     .await
     .unwrap();
     if let Some(classifier) = classifier {

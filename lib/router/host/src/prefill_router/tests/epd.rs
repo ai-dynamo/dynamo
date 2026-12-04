@@ -79,27 +79,24 @@ impl dynamo_runtime::pipeline::StreamingDispatch<PreprocessedRequest, Annotated<
 
 fn conditional_router(supports_cancellation: bool) -> Arc<PrefillRouter> {
     let (_activation_tx, activation_rx) = oneshot::channel();
-    let router = PrefillRouter::new_with_selection_policy(PrefillRouterArgs {
-        activation_rx: Some(activation_rx),
-        provider: Arc::new(TestEndpointProvider::default()),
-        decode_router_mode: RouterMode::KV,
-        decode_supports_prefill_cancellation: supports_cancellation,
-        kv_cache_block_size: 16,
-        kv_router_config: Some(KvRouterConfig {
+    let router = PrefillRouter::new_with_selection_policy(
+        PrefillRouterArgs::new(
+            Arc::new(TestEndpointProvider::default()),
+            RouterMode::KV,
+            16,
+            "model".to_string(),
+            "namespace".to_string(),
+            LoadThresholdHandle::new(Default::default()),
+            CancellationToken::new(),
+        )
+        .with_activation_rx(Some(activation_rx))
+        .with_decode_supports_prefill_cancellation(supports_cancellation)
+        .with_kv_router_config(Some(KvRouterConfig {
             conditional_disagg_enabled: true,
             conditional_disagg_eff_isl_ratio_threshold: 2.0,
             ..Default::default()
-        }),
-        selection_policy: SelectionPolicySource::Registry,
-        prefill_load_estimator: None,
-        session_affinity_ttl_secs: None,
-        session_affinity_mode: SessionAffinityMode::Hard,
-        model_name: "model".to_string(),
-        namespace: "namespace".to_string(),
-        load_thresholds: LoadThresholdHandle::new(Default::default()),
-        parent_token: CancellationToken::new(),
-        task_guard: None,
-    });
+        })),
+    );
     assert!(router.conditional_disagg_enabled());
     router
 }

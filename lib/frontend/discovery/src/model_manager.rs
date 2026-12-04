@@ -2571,27 +2571,29 @@ impl ModelManager {
             };
 
         let runtime_model_name = model_name.clone();
-        let chooser = KvRouter::new_with_worker_role_and_scheduler_load(KvRouterArgs {
-            endpoint: endpoint.clone(),
-            client,
-            workers_with_configs,
-            kv_source_membership,
-            block_size: kv_cache_block_size,
-            policy: SelectionPolicySource::Prepared(policy),
-            kv_router_config,
-            prefill_load_estimator,
-            worker_role,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-            shared_cache,
-            admission_policy: self.lora_enabled.then(|| {
+        let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
+            KvRouterArgs::new(
+                endpoint.clone(),
+                client,
+                workers_with_configs,
+                kv_cache_block_size,
+                SelectionPolicySource::Prepared(policy),
+                metric_worker_type,
+            )
+            .with_kv_source_membership(kv_source_membership)
+            .with_kv_router_config(kv_router_config)
+            .with_prefill_load_estimator(prefill_load_estimator)
+            .with_worker_role(worker_role)
+            .with_model_name(model_name)
+            .with_is_eagle(is_eagle)
+            .with_shared_cache(shared_cache)
+            .with_admission_policy(self.lora_enabled.then(|| {
                 dynamo_router_host::lora_routing::LoraKvPolicy::kv(lora_domain.filter.clone())
-            }),
-            scheduler_load,
-            parent_token: cancellation_token,
-            has_direct_kv_events,
-        })
+            }))
+            .with_scheduler_load(scheduler_load)
+            .with_parent_token(cancellation_token)
+            .with_direct_kv_events(has_direct_kv_events),
+        )
         .await?;
 
         // F2: feed the LoRA LoadEstimator in KV mode. Start exactly one active-sequence

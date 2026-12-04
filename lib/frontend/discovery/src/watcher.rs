@@ -708,25 +708,25 @@ impl ModelWatcher {
                 // Fallback only: a prefill worker that declares its own
                 // `router_config` overrides this at activation time.
                 Some(PrefillRouter::new_with_selection_policy(
-                    dynamo_router_host::prefill_router::PrefillRouterArgs {
-                        activation_rx: None,
-                        provider: self.manager.clone(),
-                        decode_router_mode: router_config.router_mode,
-                        decode_supports_prefill_cancellation: card
-                            .runtime_config
+                    dynamo_router_host::prefill_router::PrefillRouterArgs::new(
+                        self.manager.clone(),
+                        router_config.router_mode,
+                        card.kv_cache_block_size,
+                        model_name.clone(),
+                        namespace.clone(),
+                        load_thresholds.clone(),
+                        cancellation.child_token(),
+                    )
+                    .with_decode_supports_prefill_cancellation(
+                        card.runtime_config
                             .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
-                        kv_cache_block_size: card.kv_cache_block_size,
-                        kv_router_config: Some(prefill_config),
-                        selection_policy: self.plugins.selection_policy(),
-                        prefill_load_estimator: self.prefill_load_estimator.clone(),
-                        session_affinity_ttl_secs: router_config.session_affinity_ttl_secs,
-                        session_affinity_mode: router_config.session_affinity_mode,
-                        model_name: model_name.clone(),
-                        namespace: namespace.clone(),
-                        load_thresholds: load_thresholds.clone(),
-                        parent_token: cancellation.child_token(),
-                        task_guard: Some(allocator_trim.clone()),
-                    },
+                    )
+                    .with_kv_router_config(Some(prefill_config))
+                    .with_selection_policy(self.plugins.selection_policy())
+                    .with_prefill_load_estimator(self.prefill_load_estimator.clone())
+                    .with_session_affinity_ttl_secs(router_config.session_affinity_ttl_secs)
+                    .with_session_affinity_mode(router_config.session_affinity_mode)
+                    .with_task_guard(Some(allocator_trim.clone())),
                 ))
             } else {
                 None

@@ -46,11 +46,15 @@ pub mod realtime;
 /// `completion_usage_mut` lets it take the replayed tokens back out of a retried
 /// attempt's reported prompt.
 pub trait HasTokenIds {
+    /// The token ids already delivered to the client.
     fn token_ids(&self) -> &[TokenIdType];
+    /// The failed worker's trace link, to stamp on the next attempt.
     fn worker_trace_link(
         &self,
     ) -> Option<&dynamo_frontend_protocols::worker::preprocessor::TraceLink>;
+    /// The backend's in-process incremental decoder state.
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint>;
+    /// The completion usage the operator may rewrite on a retry.
     fn completion_usage_mut(&mut self) -> Option<&mut CompletionUsage>;
 }
 
@@ -244,6 +248,7 @@ impl AttemptBudget {
     }
 }
 
+/// The pipeline operator that retries a failed request on another worker.
 pub struct Migration {
     migration_limit: u32,
     max_seq_len: Option<u32>,
@@ -254,7 +259,7 @@ pub struct Migration {
 }
 
 impl Migration {
-    pub fn new(
+    pub(crate) fn new(
         migration_limit: u32,
         max_seq_len: Option<u32>,
         model_name: String,
@@ -302,6 +307,7 @@ impl Migration {
         }
     }
 
+    /// Build a migration operator named after `mdc`'s model.
     pub fn from_mdc(
         mdc: &ModelDeploymentCard,
         migration_limit: u32,
@@ -532,7 +538,7 @@ where
     Resp: Data + HasTokenIds,
 {
     #[allow(clippy::too_many_arguments)]
-    pub async fn build(
+    pub(crate) async fn build(
         context: Arc<dyn AsyncEngineContext>,
         metadata: BTreeMap<String, String>,
         mut preprocessed_request: PreprocessedRequest,

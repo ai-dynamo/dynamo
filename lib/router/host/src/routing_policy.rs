@@ -13,14 +13,29 @@ use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
-pub(crate) type AttemptLease = Box<dyn Send + Sync>;
+/// A policy's hold on the worker it selected.
+pub type AttemptLease = Box<dyn Send + Sync>;
 
+/// The worker a hosted candidate policy selected.
 pub struct CandidateSelection {
-    pub worker: u64,
-    pub fallback: HashSet<u64>,
-    pub lease: Option<AttemptLease>,
+    pub(crate) worker: u64,
+    pub(crate) fallback: HashSet<u64>,
+    pub(crate) lease: Option<AttemptLease>,
 }
 
+impl CandidateSelection {
+    /// A selection of `worker`, with the workers to fall back to and the
+    /// policy's hold on the selected one.
+    pub fn new(worker: u64, fallback: HashSet<u64>, lease: Option<AttemptLease>) -> Self {
+        Self {
+            worker,
+            fallback,
+            lease,
+        }
+    }
+}
+
+/// A policy that can choose a worker before dispatch on a hosted (non-KV) router.
 pub trait HostedCandidatePolicy: Send + Sync {
     /// `Ok(None)` defers to normal selection; policy rejections return `Err`, never fallback.
     fn select(
@@ -31,6 +46,7 @@ pub trait HostedCandidatePolicy: Send + Sync {
         free: &dyn Fn() -> Vec<u64>,
     ) -> Result<Option<CandidateSelection>, Error>;
 
+    /// Check a worker the caller selected itself, after `select` deferred.
     fn check_selected(
         &self,
         request: &PreprocessedRequest,
@@ -40,7 +56,9 @@ pub trait HostedCandidatePolicy: Send + Sync {
     ) -> Result<(), Error>;
 }
 
+/// A policy that can narrow the candidates of a KV router at admission.
 pub trait KvAdmissionPolicy: Send + Sync {
+    /// Narrow this request's candidate workers.
     fn restrict(
         &self,
         request: &PreprocessedRequest,
@@ -51,6 +69,7 @@ pub trait KvAdmissionPolicy: Send + Sync {
         pins: &[u64],
     ) -> Result<Option<HashSet<u64>>, Error>;
 
+    /// Check a worker against the request's current admission state.
     fn check_current(
         &self,
         request: &PreprocessedRequest,
@@ -78,9 +97,9 @@ pub(crate) enum ExecutionStage {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExecutionRequirements {
-    pub allows_replay: bool,
-    pub policy_required: bool,
-    pub accounting_attribution: dynamo_scheduler::host::AccountingAttribution,
+    pub(crate) allows_replay: bool,
+    pub(crate) policy_required: bool,
+    pub(crate) accounting_attribution: dynamo_scheduler::host::AccountingAttribution,
 }
 
 pub(crate) fn execution_requirements(request: &PreprocessedRequest) -> ExecutionRequirements {
