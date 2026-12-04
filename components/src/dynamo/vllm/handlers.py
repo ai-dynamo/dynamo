@@ -2030,7 +2030,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             return {"status": "error", "message": str(e)}
 
     async def get_weight_version(self, body: dict) -> dict:
-        """Report the worker's current declared weight-version state."""
+        """Report the worker declaration and read the current engine label if supported."""
         if body is None:
             body = {}
         elif not isinstance(body, dict):
@@ -2040,11 +2040,17 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             }
         version = self._weight_version
         is_declared = version is not _WEIGHT_VERSION_UNDECLARED
-        return {
+        result = {
             "status": "ok",
             "version": version if is_declared else None,
             "version_declared": is_declared,
         }
+        get_engine_weight_version = getattr(
+            self.engine_client, "get_weight_version", None
+        )
+        if inspect.iscoroutinefunction(get_engine_weight_version):
+            result["engine_weight_version"] = await get_engine_weight_version()
+        return result
 
     async def _publish_weight_version(self, version: Any) -> None:
         if supports_weight_version_spans(self.engine_client):

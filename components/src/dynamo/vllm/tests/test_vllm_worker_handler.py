@@ -3541,6 +3541,32 @@ class TestRLAdminRouteHardening:
         assert resp["status"] == "ok"
         assert resp["version_declared"] is False
         assert resp["version"] is None
+        assert "engine_weight_version" not in resp
+
+    @pytest.mark.asyncio
+    async def test_get_weight_version_refreshes_engine_label(self):
+        handler = self._make_rl_handler()
+        handler.engine_client.update_weight_version = AsyncMock()
+        handler.engine_client.get_weight_version = AsyncMock(side_effect=["41", "42"])
+        await handler.set_weight_version({"weight_version": "41"})
+
+        assert (await handler.get_weight_version({}))["engine_weight_version"] == "41"
+        assert await handler.get_weight_version({}) == {
+            "status": "ok",
+            "version": "41",
+            "version_declared": True,
+            "engine_weight_version": "42",
+        }
+
+    @pytest.mark.asyncio
+    async def test_get_weight_version_propagates_engine_read_failure(self):
+        handler = self._make_rl_handler()
+        handler.engine_client.get_weight_version = AsyncMock(
+            side_effect=TimeoutError("version read timed out")
+        )
+
+        with pytest.raises(TimeoutError, match="version read timed out"):
+            await handler.get_weight_version({})
 
     @staticmethod
     def _constructed_handler(load_format):
