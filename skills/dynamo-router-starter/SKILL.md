@@ -1,6 +1,6 @@
 ---
 name: dynamo-router-starter
-description: Start or patch Dynamo router modes and run router endpoint smoke checks. Use for round-robin, KV-aware, least-loaded, or device-aware routing setup; do not use for recipe deployment (deploy-dynamo-recipe), failing endpoints or missing workers (troubleshoot-dynamo), or NIXL/RDMA disaggregated transport checks (dynamo-interconnect-check).
+description: Configure or patch Dynamo frontend router modes (round-robin, KV-aware, least-loaded, device-aware-weighted) via CLI flags or Kubernetes manifests, and verify frontend HTTP endpoints (optionally via kubectl port-forward) with the read-only HTTP smoke-check script scripts/check_router_health.py. Do not use for recipe deployment (deploy-dynamo-recipe), failing endpoints or missing workers (troubleshoot-dynamo), or NIXL/RDMA disaggregated transport checks (dynamo-interconnect-check).
 license: Apache-2.0
 metadata:
   author: Dan Gil <dagil@nvidia.com>
@@ -47,10 +47,10 @@ run ad-hoc probes. Name the correct sibling skill, explain why
 ## Safety And Read-Only Guardrails
 
 - Run read-only checks before proposing or applying any configuration change.
-- Never inspect cluster credential files, mounted service-account token paths, `/proc`, or run `env` or `printenv` (which can expose secrets or tokens).
+- Never inspect cluster credential files, mounted service-account token paths, `/proc`, or dump process environment variables (which can expose secrets or tokens).
 - Never run raw `curl` port sweeps or mutating `kubectl` or `helm` commands (`apply`, `patch`, `delete`, `create`, `edit`, `rollout`) without explicit user approval.
 - Use `scripts/check_router_health.py` as the standard endpoint smoke-test tool.
-- If no live frontend, cluster access, or `dynamo` runtime is available in the current environment, stop probing the host immediately, state the environment blocker honestly, and still return the complete ordered configuration patch and smoke-test command in the Output Template below.
+- If no live frontend, cluster access, or `dynamo` runtime is available in the current environment, stop probing the host immediately, state the environment blocker honestly, and still return the complete ordered configuration patch and smoke-test command in the Output Contract below. When the request is an offline manifest patch, comparison procedure, or analysis of captured smoke-check JSON output, complete the offline deliverable and mark `Goal Status` as `complete` while noting any unexecuted live-endpoint check in `Limitations`.
 
 ## Required Inputs
 
@@ -71,11 +71,7 @@ Follow this ordered checklist.
 Inspect the target manifest or local launch command read-only first, before
 changing any setting.
 
-For local bring-up with already registered workers:
-
-```bash
-python3 -m dynamo.frontend --router-mode round-robin --http-port 8000
-```
+For local bring-up with already registered workers, start the frontend with `python3 -m dynamo.frontend --router-mode round-robin --http-port 8000`.
 
 For Kubernetes, inspect the selected recipe `deploy.yaml` (or provided DGD
 manifest) and locate the frontend component env list. If the recipe is not
@@ -84,10 +80,7 @@ already deployed, direct the user to `deploy-dynamo-recipe` first.
 ### 2. Enable KV Routing (Ordered Checklist)
 
 1. Set the router mode to `kv`:
-   - Local CLI:
-     ```bash
-     python3 -m dynamo.frontend --router-mode kv --http-port 8000
-     ```
+   - Local CLI: `python3 -m dynamo.frontend --router-mode kv --http-port 8000`
    - Kubernetes frontend env patch:
      ```yaml
      envs:
@@ -114,15 +107,11 @@ already deployed, direct the user to `deploy-dynamo-recipe` first.
 ### 3. Smoke-Test `/v1/models` And One Chat Completion
 
 After the frontend is reachable (locally or via `kubectl port-forward`), run
-`scripts/check_router_health.py` to test `/v1/models` and one
-`/v1/chat/completions` request:
-
-```bash
-python3 scripts/check_router_health.py \
-  --base-url http://127.0.0.1:8000 \
-  --retries 3 \
-  --timeout 20
-```
+`python3 scripts/check_router_health.py --base-url "${BASE_URL}" --retries 3 --timeout 20`
+(for example with `BASE_URL=http://127.0.0.1:8000`) to test `/v1/models` and one
+`/v1/chat/completions` request. For offline validation against captured output,
+verify the helper CLI with `python3 scripts/check_router_health.py --help` and
+inspect the captured JSON report's `models` and `chat` check entries.
 
 Record the exact script verdict:
 - `pass`: `/v1/models` returned HTTP 200 with a model and `/v1/chat/completions` returned HTTP 200.
@@ -148,26 +137,27 @@ and hand off to `troubleshoot-dynamo`.
 | --- | --- | --- |
 | `scripts/check_router_health.py` | Smoke-test `/v1/models` and one chat completion against a Dynamo frontend | `--base-url`, `--model`, `--prompt`, `--max-tokens`, `--skip-chat`, `--retries`, `--retry-sleep`, `--timeout` |
 
-Invoke via the agentskills.io `run_script()` protocol:
-
-```python
-run_script("scripts/check_router_health.py", args=["--base-url", "http://127.0.0.1:8000", "--retries", "3", "--timeout", "20"])
-```
+Invoke via the agentskills.io `run_script()` protocol with
+`run_script("scripts/check_router_health.py", args=["--base-url", "${BASE_URL}", "--retries", "3", "--timeout", "20"])`,
+or inspect CLI flags offline with `python3 scripts/check_router_health.py --help`.
 
 ## Examples
 
-Local KV-routed frontend on port 8000, then smoke-test it:
+End-to-end router-mode configuration paired with the read-only HTTP smoke check (local CLI launch or Kubernetes manifest patch with optional `kubectl port-forward`):
 
 ```bash
+BASE_URL="${BASE_URL:-http://127.0.0.1:8000}"
+NAMESPACE="${NAMESPACE:-default}"
+FRONTEND_SVC="${FRONTEND_SVC:-dynamo-frontend}"
+
+# Local CLI workflow: launch KV-aware router mode and verify /v1/models and /v1/chat/completions
 python3 -m dynamo.frontend --router-mode kv --http-port 8000 &
-python3 scripts/check_router_health.py --base-url http://127.0.0.1:8000 --retries 3 --timeout 20
-```
+python3 scripts/check_router_health.py --base-url "${BASE_URL}" --retries 3 --timeout 20
 
-Kubernetes-deployed frontend reachable via port-forward:
-
-```bash
-kubectl port-forward svc/qwen-vllm-disagg-frontend 8000:8000 -n dynamo-demo &
-python3 scripts/check_router_health.py --base-url http://127.0.0.1:8000 --retries 3 --timeout 20
+# Kubernetes workflow: after applying the Frontend envs patch above to your DGD manifest,
+# optionally port-forward the frontend service in ${NAMESPACE} and run the read-only smoke check
+kubectl port-forward "svc/${FRONTEND_SVC}" 8000:8000 -n "${NAMESPACE}" &
+python3 scripts/check_router_health.py --base-url "${BASE_URL}" --retries 3 --timeout 20
 ```
 
 Negative-case handoff (NIXL/RDMA transport check):

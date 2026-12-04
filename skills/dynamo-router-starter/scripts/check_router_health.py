@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Smoke test a Dynamo OpenAI-compatible frontend."""
+"""Companion read-only HTTP endpoint smoke-check helper for the dynamo-router-starter skill.
+
+Checks /v1/models and one /v1/chat/completions request against a Dynamo
+OpenAI-compatible frontend.
+"""
 
 from __future__ import annotations
 
