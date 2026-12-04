@@ -423,6 +423,14 @@ mod tests {
         assert!(output[1].placement.kv_cache_group.is_some());
     }
 
+    #[test]
+    #[should_panic(expected = "a Cleared goes to `clear`")]
+    fn push_rejects_a_cleared() {
+        let mut coalescer = PlacementEventCoalescer::new(128);
+        let cleared = event(KvCacheEventData::Cleared);
+        let _ = coalescer.push(cleared.placement.clone(), cleared);
+    }
+
     /// One timer bounds the wait in both lanes. An output from one lane
     /// must not restart it while a run still waits in the other, or steady
     /// traffic in one lane holds the other lane's run past the timeout.
