@@ -245,10 +245,11 @@ impl NvCreateChatCompletionRequest {
                 Some("enabled") => Some(true),
                 Some("disabled") => Some(false),
                 // Only a string is a grade; anything else decides nothing.
+                // `off` is the Qwen4 spelling of `none`.
                 _ => reasoning_effort
                     .as_ref()
                     .and_then(|effort| effort.as_str())
-                    .map(|effort| effort != "none"),
+                    .map(|effort| !matches!(effort, "none" | "off")),
             });
         if let Some(on) = decided {
             set_thinking(args, on);
@@ -2279,6 +2280,42 @@ mod tests {
                 );
                 assert_eq!(args.get("reasoning_effort"), Some(&json!(effort)));
             }
+        }
+    }
+
+    #[test]
+    fn test_reasoning_effort_off_disables_thinking() {
+        // Qwen4 spells the disabled grade `off`. A nested `off` reaches the
+        // renderer as written; a top-level `off` deserializes as `none`.
+        for (placement, effort) in [
+            (
+                json!({"chat_template_args": {"reasoning_effort": "off"}}),
+                "off",
+            ),
+            (json!({"reasoning_effort": "off"}), "none"),
+        ] {
+            let mut payload = json!({
+                "model": "qwen4",
+                "messages": [{"role": "user", "content": "Hello"}],
+            });
+            for (key, value) in placement.as_object().expect("object") {
+                payload[key] = value.clone();
+            }
+            let mut request: NvCreateChatCompletionRequest =
+                serde_json::from_value(payload).expect("request should deserialize");
+
+            request
+                .normalize_reasoning_template_args()
+                .expect("reasoning effort should normalize");
+
+            let args = request
+                .chat_template_args
+                .as_ref()
+                .expect("chat_template_args should be populated");
+            assert_eq!(args.get("thinking"), Some(&json!(false)));
+            assert_eq!(args.get("enable_thinking"), Some(&json!(false)));
+            assert_eq!(args.get("thinking_mode"), Some(&json!("disabled")));
+            assert_eq!(args.get("reasoning_effort"), Some(&json!(effort)));
         }
     }
 

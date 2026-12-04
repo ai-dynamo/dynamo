@@ -49,8 +49,8 @@ dynamo:
   # python${PYTHON_VERSION}-dev on nvcr.io/nvidia/base/ubuntu:noble (Ubuntu
   # 24.04 ships python3.12 with no python3.13 in its archive), and (b) the
   # framework runtime images (vllm/vllm-openai, lmsysorg/sglang,
-  # nvcr.io/nvidia/tensorrt-llm/release) ship python3.12 with cp312 ABI wheels
-  # for torch/vllm/sglang/tensorrt-llm. Moving those is a separate change.
+  # nvcr.io/nvidia/tensorrt-llm/release) carry their own Python and framework
+  # wheels. Moving the helper/frontend interpreter is a separate change.
   planner_python_version: "3.13"
   python_version: "3.12"
   # Every stage must use the same uv: stages share one BuildKit uv cache mount,
@@ -85,18 +85,13 @@ dynamo:
 vllm:
   cuda13.0:
     base_image: nvcr.io/nvidia/cuda-dl-base
+    # Published Qwen4 baseline, pinned to the amd64 + arm64 manifest list.
     runtime_image: vllm/vllm-openai
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: v0.34.0
+    runtime_image_tag: qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
     vllm_omni_ref: "v0.34.0"
-    # Baseline is vllm-openai's TRUE base, nvidia/cuda:13.0.2-base-ubuntu24.04
-    # (Docker Hub), NOT a self-baseline of the third-party vllm/vllm-openai image.
-    # vllm-openai is built FROM nvidia/cuda, so this attributes everything vLLM
-    # adds over the clean NVIDIA CUDA floor (uv/rust stack, framework, codecs)
-    # rather than hiding it. Per-arch stem; the licenses stage appends
-    # -${TARGETARCH}.cdx.json. (GPL media codecs from vllm-openai are purged in
-    # the runtime image — see the codec-purge follow-up.)
-    baseline_sbom: cuda@2ab6381d
+    # No baseline_sbom: no validated baseline describes this model-specific
+    # image. Leaving it unset attributes the whole image in /legal.
   # Opt-in runtime variants (render.py --variant <name>). Each entry overlays the
   # matching device block above; keys not set here keep the default values.
   variants:
@@ -143,19 +138,11 @@ vllm:
 sglang:
   cuda13.0:
     base_image: nvcr.io/nvidia/cuda-dl-base
+    # Published Qwen4 baseline, pinned to the amd64 + arm64 OCI index.
     runtime_image: lmsysorg/sglang
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: v0.5.23-cu130-runtime
-    # Baseline is the TRUE base of the third-party lmsysorg/sglang image,
-    # nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04 (Docker Hub; CUDA_VERSION=13.0.3,
-    # ubuntu24.04), NOT a self-baseline of lmsysorg/sglang.
-    # lmsysorg/sglang is built FROM this nvidia/cuda cudnn-devel base, so this
-    # attributes everything sglang adds over the clean NVIDIA CUDA+cuDNN floor
-    # (framework, python stack, system libs) rather than hiding it. Per-arch stem;
-    # the licenses stage appends -${TARGETARCH}.cdx.json. SGLang's codec-bearing
-    # Python wheels are purged in sglang_runtime.Dockerfile; only the in-tree VP9
-    # ffmpeg is copied in. The CUDA and XPU Dynamo Rust wheels link against that
-    # same codec-limited build for frontend video decoding.
+    runtime_image_tag: qwen4@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd
+    # Exact CUDA + cuDNN parent layers match on both architectures.
     baseline_sbom: cuda@0230b7f2
   xpu:
     base_image: lmsysorg/sglang

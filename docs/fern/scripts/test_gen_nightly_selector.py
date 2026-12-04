@@ -255,6 +255,13 @@ class TestContextKeys:
 
         assert gen.backend_version(doc, framework("trtllm")) == "1.4.0rc3"
 
+    @pytest.mark.parametrize("backend", ["vllm", "sglang"])
+    @pytest.mark.parametrize("tag", ["qwen4", "qwen4@sha256:" + "ab" * 32])
+    def test_reads_qwen4_bases_including_digest_pins(self, backend, tag):
+        doc = {backend: {"cuda13.0": {"runtime_image_tag": tag}}}
+
+        assert gen.backend_version(doc, framework(backend)) == "qwen4"
+
 
 class TestMain:
     """The publish-time entry point, with both indexes faked."""

@@ -148,7 +148,10 @@ def context_at(sha: str) -> dict | None:
 
 
 def backend_version(doc: dict, fw: Framework) -> str | None:
-    """``v0.27.1-ubuntu2404`` -> ``0.27.1``; rejects base-image tags."""
+    """``v0.27.1-ubuntu2404`` -> ``0.27.1``; rejects base-image tags.
+
+    Qwen4 model-specific bases read as ``qwen4``, including digest-pinned tags.
+    """
     node = doc.get(fw.key)
     if not isinstance(node, dict):
         return None
@@ -158,7 +161,11 @@ def backend_version(doc: dict, fw: Framework) -> str | None:
     if device is None:
         return None
     tag = device.get("runtime_image_tag")
-    if not isinstance(tag, str) or not fw.version_re.match(tag):
+    if not isinstance(tag, str):
+        return None
+    if fw.backend in ("vllm", "sglang") and tag.partition("@")[0] == "qwen4":
+        return "qwen4"
+    if not fw.version_re.match(tag):
         return None
     version = re.sub(r"^v", "", tag)
     return re.sub(r"-ubuntu\d+$|-cu\d+-runtime$", "", version)
