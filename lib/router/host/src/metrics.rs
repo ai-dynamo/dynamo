@@ -345,7 +345,7 @@ pub struct RoutingOverheadMetrics {
     pub shared_cache_errors_total: prometheus::IntCounter,
 }
 
-static ROUTING_OVERHEAD_METRICS: OnceLock<Arc<RoutingOverheadMetrics>> = OnceLock::new();
+static ROUTING_OVERHEAD_METRICS: OnceLock<RoutingOverheadMetrics> = OnceLock::new();
 
 impl RoutingOverheadMetrics {
     /// Register routing overhead histograms with the given registry and store for later use.
@@ -417,7 +417,7 @@ impl RoutingOverheadMetrics {
                 )
                 .expect("shared_cache_errors_total")
             };
-            Arc::new(Self {
+            Self {
                 block_hashing,
                 indexer_find_matches,
                 seq_hashing,
@@ -425,7 +425,7 @@ impl RoutingOverheadMetrics {
                 total,
                 shared_cache_query,
                 shared_cache_errors_total,
-            })
+            }
         });
         registry.register(Box::new(m.block_hashing.clone()))?;
         registry.register(Box::new(m.indexer_find_matches.clone()))?;
@@ -442,7 +442,7 @@ impl RoutingOverheadMetrics {
     /// A reference, not an `Arc` clone: this runs for each routed request, and a
     /// clone would write a reference count that every request shares.
     pub fn get() -> Option<&'static Self> {
-        ROUTING_OVERHEAD_METRICS.get().map(Arc::as_ref)
+        ROUTING_OVERHEAD_METRICS.get()
     }
 
     /// Observe routing overhead timings in milliseconds.
