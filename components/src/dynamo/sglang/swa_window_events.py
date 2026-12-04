@@ -20,10 +20,12 @@ from typing import Any
 from dynamo.common.utils.env import env_bool
 
 SWA_KV_EVENTS_ENV = "DYN_SGLANG_SWA_KV_EVENTS"
-# The group index SGLang puts on its window events. Attention events carry none.
-SWA_WINDOW_GROUP_IDX = 1
+# The group index SGLang puts on its window events (its
+# SLIDING_WINDOW_GROUP_IDX). Attention events carry none, and recurrent-state
+# checkpoints use 1.
+SWA_WINDOW_GROUP_IDX = 2
 # The SGLang KV events option that turns window events on.
-SWA_WINDOW_EVENTS_OPTION = "swa_window_events"
+SWA_WINDOW_EVENTS_OPTION = "publish_sliding_window_blocks"
 
 
 def swa_window_events_enabled() -> bool:

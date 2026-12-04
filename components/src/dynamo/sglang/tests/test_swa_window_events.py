@@ -18,8 +18,10 @@ from dynamo.sglang.swa_window_events import (
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.sglang,
-    pytest.mark.pre_merge,
+    pytest.mark.router,
     pytest.mark.gpu_0,
+    pytest.mark.profiled_vram_gib(0),
+    pytest.mark.pre_merge,
 ]
 
 ZMQ = json.dumps({"publisher": "zmq", "endpoint": "tcp://*:5557"})
