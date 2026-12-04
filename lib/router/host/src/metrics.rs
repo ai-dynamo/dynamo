@@ -14,7 +14,8 @@
 //! - [`RouterRequestMetrics`]: Per-request aggregate histograms and counters (TTFT, ITL,
 //!   tokens, KV hit rate, and non-max-overlap routing decisions).
 //!   Registered on the DRT `MetricsRegistry` hierarchy via `Component::metrics()`.
-//!   Eagerly created so they appear as zeros before any requests arrive.
+//!   Eagerly registered before any requests arrive; the labelled vecs have no series
+//!   until first observed.
 //!   Populated by `RoutingHost::generate()` and its `RequestGuard` as it observes
 //!   the streaming response (TTFT on first token, ITL per output block,
 //!   ISL/OSL/kv_hit_rate at routing and completion).
@@ -496,8 +497,9 @@ impl RoutingOverheadMetrics {
 /// - **Frontend, non-KV (builtin) modes**: `RoutingHost` built-in dispatch populates
 ///   the request-level metrics (`requests_started_total`, `requests_total`,
 ///   `time_to_first_token_seconds`, `inter_token_latency_seconds`,
-///   `input_sequence_tokens`, `output_sequence_tokens`); the KV-specific metrics
-///   stay at zero (no KV index).
+///   `input_sequence_tokens`, `output_sequence_tokens`); the metrics that need a KV
+///   index (`kv_hit_rate`, the KV-cache reuse counters, the overlap and shared-cache
+///   metrics) stay at zero or have no series.
 /// - **Frontend, KV mode (aggregated and disaggregated)**: Available on the
 ///   frontend's `/metrics` endpoint (default port 8000) via the `drt_metrics`
 ///   bridge, populated per-request.
@@ -506,7 +508,8 @@ impl RoutingOverheadMetrics {
 ///
 /// # When these metrics are created
 ///
-/// Eagerly in `RoutingHost::builder(...).build()`, so they appear as zeros before any requests.
+/// Eagerly in `RoutingHost::builder(...).build()`, so they are registered before any requests
+/// (the labelled vecs, such as `input_sequence_tokens`, have no series until first observed).
 /// Both the frontend pipeline and the standalone router (via Python bindings)
 /// create a `RoutingHost`, so both get these metrics registered automatically.
 ///
@@ -557,7 +560,7 @@ impl RouterRequestMetrics {
     /// injects hierarchy labels, and registers with the DRT `MetricsRegistry`.
     /// Also adds `router_id` (discovery instance_id) to distinguish router instances.
     ///
-    /// Called eagerly by `RoutingHost::builder(...).build()` so metrics appear as zeros at startup.
+    /// Called eagerly by `RoutingHost::builder(...).build()` so metrics are registered at startup.
     pub fn from_component(component: &Component) -> Arc<Self> {
         ROUTER_REQUEST_METRICS
             .get_or_init(|| {
