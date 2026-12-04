@@ -504,6 +504,7 @@ async def init_llm_worker(
             "metrics publishing for this TRT-LLM worker"
         )
         config.publish_metrics = False
+        config.publish_per_request_metrics = False
         config.publish_forward_pass_metrics = False
 
     arg_map = {
