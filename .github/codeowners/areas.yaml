@@ -16,6 +16,7 @@ areas:
   - lib/frontend/llm/src/entrypoint/
   - lib/frontend/llm/src/entrypoint/input.rs
   - lib/frontend/llm/src/entrypoint/input/
+  - lib/frontend/llm/src/frontend_input.rs
   - lib/frontend/llm/src/frontend_input/
   - lib/frontend/llm/src/grpc.rs
   - lib/frontend/llm/src/grpc/

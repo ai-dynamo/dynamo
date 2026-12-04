@@ -558,6 +558,7 @@ requirements.txt                                                                
 /components/src/dynamo/common/snapshot/                                                                 @ai-dynamo/dynamo-gms-codeowners
 /lib/frontend/discovery/src/pipeline.rs                                                                 @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/llm/src/entrypoint/input/                                                                 @ai-dynamo/dynamo-frontend-codeowners
+/lib/frontend/llm/src/frontend_input.rs                                                                 @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/preprocessor/src/media.rs                                                                 @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/common/protocols/                                                                @ai-dynamo/dynamo-frontend-codeowners
 /deploy/operator/internal/observability/                                                                @ai-dynamo/dynamo-observability-codeowners
