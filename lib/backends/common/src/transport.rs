@@ -18,6 +18,7 @@ mod prompt_codec;
 mod status;
 
 #[cfg(feature = "tonic-v14")]
+/// The codec and status mapping for engines generated against tonic 0.14.
 pub mod v14 {
     use tonic_v14 as tonic;
 
@@ -58,6 +59,7 @@ const DEFAULT_GRPC_RETRY_INTERVAL_SECS: u64 = 1;
 const DEFAULT_GRPC_STARTUP_DEADLINE_SECS: u64 = 1800;
 
 #[derive(Clone, Copy, Debug)]
+/// Connection pool and retry policy for an engine's gRPC server.
 pub struct GrpcTransportConfig {
     pub connections: NonZeroUsize,
     pub connect_attempt_timeout: Duration,

@@ -37,7 +37,7 @@ impl PackedId for i64 {
 /// `path` holds the field numbers from the outermost message field to the packed field itself.
 /// The bytes are what prost writes for the same fields: the enclosing messages are always
 /// present, and an empty `ids` leaves the packed field out.
-pub fn put_packed_ids<T: PackedId>(path: &[u32], ids: &[T], dst: &mut impl BufMut) {
+pub(crate) fn put_packed_ids<T: PackedId>(path: &[u32], ids: &[T], dst: &mut impl BufMut) {
     let (&ids_field, messages) = path.split_last().expect("a path names the packed field");
     let packed: usize = ids.iter().map(|&id| encoded_len_varint(id.varint())).sum();
     let ids_len = if ids.is_empty() {

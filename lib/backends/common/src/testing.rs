@@ -46,19 +46,6 @@ pub fn mock_context() -> Arc<dyn AsyncEngineContext> {
     Context::<()>::new(()).context()
 }
 
-/// Context that auto-triggers `stop_generating()` after `after` has elapsed.
-///
-/// Must be called from within a running tokio runtime (uses `tokio::spawn`).
-pub fn cancelling_context(after: Duration) -> Arc<dyn AsyncEngineContext> {
-    let ctx = Context::<()>::new(()).context();
-    let ctx2 = ctx.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(after).await;
-        ctx2.stop_generating();
-    });
-    ctx
-}
-
 /// Which conformance check failed, and why.
 #[derive(Debug)]
 #[non_exhaustive]

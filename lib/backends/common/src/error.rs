@@ -26,22 +26,27 @@ pub fn backend_error(kind: BackendError, message: impl Into<String>) -> DynamoEr
         .build()
 }
 
+/// A backend error rejecting a request argument.
 pub fn invalid_argument(message: impl Into<String>) -> DynamoError {
     backend_error(BackendError::InvalidArgument, message)
 }
 
+/// A backend error reporting that the engine cannot serve.
 pub fn engine_shutdown(message: impl Into<String>) -> DynamoError {
     backend_error(BackendError::EngineShutdown, message)
 }
 
+/// A backend error reporting that the engine cannot be reached.
 pub fn cannot_connect(message: impl Into<String>) -> DynamoError {
     backend_error(BackendError::CannotConnect, message)
 }
 
+/// A backend error reporting that connecting to the engine timed out.
 pub fn connection_timeout(message: impl Into<String>) -> DynamoError {
     backend_error(BackendError::ConnectionTimeout, message)
 }
 
+/// A backend error reporting a stream that ended before the engine finished.
 pub fn stream_incomplete(message: impl Into<String>) -> DynamoError {
     backend_error(BackendError::StreamIncomplete, message)
 }

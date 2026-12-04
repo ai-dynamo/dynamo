@@ -28,19 +28,12 @@ use std::sync::Arc;
 
 use dynamo_runtime::{Runtime, logging};
 
-use crate::engine::{LLMEngine, RawEngine};
+use crate::engine::LLMEngine;
 use crate::worker::{Worker, WorkerConfig};
 
 /// Drive the full lifecycle for an already-constructed token-pipeline engine.
 pub fn run(engine: Arc<dyn LLMEngine>, config: WorkerConfig) -> anyhow::Result<()> {
     run_worker(config, |cfg| Worker::new(engine, cfg))
-}
-
-/// Drive the full lifecycle for an already-constructed raw media-pipeline
-/// engine (image/video/audio generation). Identical orchestration to [`run`];
-/// only the request adapter differs.
-pub fn run_raw(engine: Arc<dyn RawEngine>, config: WorkerConfig) -> anyhow::Result<()> {
-    run_worker(config, |cfg| Worker::new_raw(engine, cfg))
 }
 
 /// Shared runtime setup + shutdown for both engine modalities. `build`

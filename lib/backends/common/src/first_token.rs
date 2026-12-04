@@ -81,6 +81,7 @@ impl FirstTokenSource {
     }
 
     #[cfg(any(test, feature = "testing"))]
+    /// Build a source from an already-created sequence publisher (tests).
     pub fn from_publisher(
         publisher: ActiveSequenceEventPublisher,
         worker_id: u64,
@@ -220,11 +221,6 @@ impl FirstTokenNotifier {
                 metrics.record_enqueue_failure(&error);
             }
         }
-    }
-
-    #[doc(hidden)]
-    pub fn abort_sender(&self) -> Option<&watch::Sender<bool>> {
-        self.inner.abort_sender.as_ref()
     }
 }
 

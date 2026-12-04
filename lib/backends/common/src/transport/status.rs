@@ -6,6 +6,7 @@ use crate::error::backend_error;
 use crate::error::stream_incomplete;
 use crate::{BackendError, DynamoError, ErrorType};
 
+/// An error for a gRPC response that violates the engine's protocol.
 pub fn protocol_error(peer: &str, message: impl Into<String>) -> DynamoError {
     backend_error(
         BackendError::Unknown,
@@ -20,15 +21,18 @@ fn typed(kind: ErrorType, message: impl Into<String>) -> DynamoError {
         .build()
 }
 
+/// An error reporting that a request was cancelled.
 pub fn cancelled(message: impl Into<String>) -> DynamoError {
     typed(ErrorType::Cancelled, message)
 }
 
+/// Map a tonic status from `rpc` to a Dynamo error.
 pub fn status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
     status_to_dynamo_parts(rpc, status.message(), status.code())
 }
 
 #[cfg(feature = "tonic-v14")]
+/// Map a tonic 0.14 status from `rpc` to a Dynamo error.
 pub fn status_to_dynamo_v14(rpc: &str, status: tonic_v14::Status) -> DynamoError {
     status_to_dynamo_parts(
         rpc,
@@ -46,6 +50,7 @@ pub fn is_broken_stream(status: &tonic::Status) -> bool {
 }
 
 #[cfg(feature = "tonic-v14")]
+/// Whether a tonic 0.14 status comes from a broken stream.
 pub fn is_broken_stream_v14(status: &tonic_v14::Status) -> bool {
     std::error::Error::source(status).is_some() && status.code() != tonic_v14::Code::Unavailable
 }
@@ -66,6 +71,7 @@ pub fn stream_status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError 
 const MISSING_TRAILER: &str = "protocol error: missing grpc-status trailer";
 
 #[cfg(feature = "tonic-v14")]
+/// Map a tonic 0.14 stream status to a Dynamo error.
 pub fn stream_status_to_dynamo_v14(rpc: &str, status: tonic_v14::Status) -> DynamoError {
     let code = tonic::Code::from_i32(status.code() as i32);
     if is_broken_stream_v14(&status) {

@@ -29,12 +29,14 @@ pub(crate) struct RlEndpointConfig {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// RL topology metadata a worker publishes for weight-transfer orchestration.
 pub struct RlWorkerMetadata {
     world_size: NonZeroU32,
     admin_base_url: Option<RlAdminBaseUrl>,
 }
 
 impl RlWorkerMetadata {
+    /// Build metadata for a worker of `world_size` ranks, optionally with an admin URL.
     pub fn new(world_size: u32, admin_base_url: Option<RlAdminBaseUrl>) -> anyhow::Result<Self> {
         let world_size = NonZeroU32::new(world_size)
             .ok_or_else(|| anyhow::anyhow!("RL worker world size must be positive"))?;

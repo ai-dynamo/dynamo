@@ -101,12 +101,12 @@ impl ReplayCursor {
 /// which replay repairs; with no later batch the index stays behind until one arrives.
 /// Positive confirmation needs an engine-side subscription acknowledgement or sync marker.
 pub struct ZmqRecoveryConfig {
-    pub replay_endpoint: String,
-    pub dp_rank: u32,
+    pub(crate) replay_endpoint: String,
+    pub(crate) dp_rank: u32,
     /// The owner's deadline; it caps the first recovery round.
-    pub deadline: Instant,
-    pub status: tokio::sync::watch::Sender<KvStreamStatus>,
-    pub commands: mpsc::Receiver<KvStreamCommand>,
+    pub(crate) deadline: Instant,
+    pub(crate) status: tokio::sync::watch::Sender<KvStreamStatus>,
+    pub(crate) commands: mpsc::Receiver<KvStreamCommand>,
 }
 
 /// `Success` describes whichever engine answers at the endpoints, so the owner verifies the
@@ -114,7 +114,7 @@ pub struct ZmqRecoveryConfig {
 /// retries accepts `Restart`. A listener that stops reports `Failed` unless its status is
 /// already final.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KvStreamStatus {
+pub(crate) enum KvStreamStatus {
     Recovering,
     Success,
     MissingHistory { expected: u64, got: u64 },
@@ -122,8 +122,9 @@ pub enum KvStreamStatus {
 }
 
 #[derive(Debug)]
-pub enum KvStreamCommand {
+pub(crate) enum KvStreamCommand {
     /// Starts a new round from the cursor, capped by `deadline`; a refusal drops `accepted`.
+    #[allow(dead_code)] // No production caller restarts a round yet; tests drive it.
     Restart {
         deadline: Instant,
         accepted: tokio::sync::oneshot::Sender<()>,

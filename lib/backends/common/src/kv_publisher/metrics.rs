@@ -19,15 +19,15 @@ use prometheus::{IntCounter, IntCounterVec};
 /// hierarchy labels for free.
 pub struct KvPublisherMetrics {
     /// Total number of raw events dropped by engines before reaching publisher.
-    pub engines_dropped_events_total: IntCounter,
+    pub(crate) engines_dropped_events_total: IntCounter,
     /// Total number of decoded ZMQ KV events by relay stage and event type.
-    pub zmq_events_total: IntCounterVec,
+    pub(crate) zmq_events_total: IntCounterVec,
     /// Total number of ZMQ KV events filtered before conversion.
-    pub zmq_filtered_events_total: IntCounterVec,
+    pub(crate) zmq_filtered_events_total: IntCounterVec,
     /// Total number of ZMQ KV events dropped due to conversion issues.
-    pub zmq_conversion_issues_total: IntCounterVec,
+    pub(crate) zmq_conversion_issues_total: IntCounterVec,
     /// Total number of suspicious-but-forwarded ZMQ KV events.
-    pub zmq_suspicious_events_total: IntCounterVec,
+    pub(crate) zmq_suspicious_events_total: IntCounterVec,
 }
 
 static KV_PUBLISHER_METRICS: OnceLock<Arc<KvPublisherMetrics>> = OnceLock::new();
@@ -37,7 +37,7 @@ impl KvPublisherMetrics {
     /// Uses the MetricsHierarchy API which auto-prepends `dynamo_component_`,
     /// injects hierarchy labels (including `worker_id`), and registers with the
     /// DRT `MetricsRegistry`.
-    pub fn from_component(component: &Component) -> Arc<Self> {
+    pub(crate) fn from_component(component: &Component) -> Arc<Self> {
         KV_PUBLISHER_METRICS
             .get_or_init(|| Arc::new(Self::build(component)))
             .clone()
@@ -105,31 +105,44 @@ impl KvPublisherMetrics {
         self.engines_dropped_events_total.inc_by(count);
     }
 
-    pub fn increment_zmq_event(&self, stage: &'static str, event_type: &'static str) {
+    pub(crate) fn increment_zmq_event(&self, stage: &'static str, event_type: &'static str) {
         self.zmq_events_total
             .with_label_values(&[stage, event_type])
             .inc();
     }
 
-    pub fn increment_zmq_filtered_event(&self, event_type: &'static str, reason: &'static str) {
+    pub(crate) fn increment_zmq_filtered_event(
+        &self,
+        event_type: &'static str,
+        reason: &'static str,
+    ) {
         self.zmq_filtered_events_total
             .with_label_values(&[event_type, reason])
             .inc();
     }
 
-    pub fn increment_zmq_conversion_issue(&self, event_type: &'static str, reason: &'static str) {
+    pub(crate) fn increment_zmq_conversion_issue(
+        &self,
+        event_type: &'static str,
+        reason: &'static str,
+    ) {
         self.zmq_conversion_issues_total
             .with_label_values(&[event_type, reason])
             .inc();
     }
 
-    pub fn increment_zmq_suspicious_event(&self, event_type: &'static str, reason: &'static str) {
+    pub(crate) fn increment_zmq_suspicious_event(
+        &self,
+        event_type: &'static str,
+        reason: &'static str,
+    ) {
         self.zmq_suspicious_events_total
             .with_label_values(&[event_type, reason])
             .inc();
     }
 }
 
+/// The KV publisher metrics, when the component registry is installed.
 pub fn kv_publisher_metrics() -> Option<Arc<KvPublisherMetrics>> {
     KV_PUBLISHER_METRICS.get().cloned()
 }

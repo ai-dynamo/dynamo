@@ -354,19 +354,11 @@ async_stream::stream! { ... }
     .instrument(tracing::info_span!("engine.decode_loop", blocks_held = 8))
 ```
 
-**Dynamic name → `dynamo_backend_common::telemetry::start_span`.** The
-`tracing` macro requires compile-time names; this helper goes through OTel
-directly while still inheriting the bridged parent context:
-
-```rust
-use dynamo_backend_common::telemetry;
-
-let mut span = telemetry::start_span(format!("kv_load_rank_{rank}"));
-span.set_attribute("blocks", 8);
-// closes on drop
-```
-
-Both paths land in the same OTel trace tree and the same JSONL trace_id.
+**Dynamic name → the OTel API directly.** The `tracing` macro requires
+compile-time names. Start an OTel span from
+`tracing::Span::current().context()` with your own `tracing-opentelemetry`
+dependency; it inherits the bridged parent context, so both paths land in the
+same OTel trace tree and the same JSONL trace_id.
 
 Two footguns to remember:
 - Prefer `.instrument(span)` on futures / streams over

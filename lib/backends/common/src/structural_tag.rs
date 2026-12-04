@@ -30,7 +30,7 @@ fn always_on() -> StructuralTagConfig {
 }
 
 /// Parses a `--dyn-structural-tag` value: `true`, `false`, or a JSON object.
-pub fn parse_structural_tag(value: &str) -> Result<StructuralTagFlag, String> {
+pub(crate) fn parse_structural_tag(value: &str) -> Result<StructuralTagFlag, String> {
     if let Some(enabled) = parse_bool_opt(value) {
         return Ok(StructuralTagFlag(enabled.then(always_on)));
     }

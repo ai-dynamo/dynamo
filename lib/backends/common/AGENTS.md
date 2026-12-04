@@ -472,10 +472,9 @@ is unset; see `lib/runtime/src/logging.rs`), these spans export
 as OTLP via the `tracing-opentelemetry` layer; otherwise they remain local.
 
 For **dynamic** span names — names computed at runtime, which `tracing::info_span!`
-can't handle — use `dynamo_backend_common::telemetry::start_span(name)`. It
-goes through OTel directly while still inheriting the bridged parent context;
-the returned `SpanGuard` closes on drop. Both paths land in the same trace
-tree.
+can't handle — start an OTel span from `tracing::Span::current().context()`
+with a `tracing-opentelemetry` dependency of your own. It inherits the same
+bridged parent context, so both paths land in the same trace tree.
 
 Two patterns worth knowing:
 
@@ -516,6 +515,10 @@ async fn my_engine_satisfies_contract() {
 `run_conformance` takes a factory rather than a built engine — it
 constructs one engine for the main lifecycle test and a second
 pristine engine for the "cleanup before start" check.
+
+The feature also provides `testing::FakeEngine`, an in-process `LLMEngine`
+with a public `FakeEngineState` tests steer: availability, KV event sources,
+held requests, loss, and start/cleanup counters.
 
 Encode-role engines call `run_encode_conformance`. It sends a multimodal
 request and checks the narrower handoff response contract: one terminal `Stop`

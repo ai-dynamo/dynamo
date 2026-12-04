@@ -95,17 +95,20 @@ impl WorkerMetricsSink for EventPublisher {
     }
 }
 
+/// Publishes a worker's per-rank load metrics to the router.
 pub struct WorkerMetricsPublisher {
     tx: tokio::sync::watch::Sender<HashMap<DpRank, WorkerMetrics>>,
     rx: tokio::sync::watch::Receiver<HashMap<DpRank, WorkerMetrics>>,
 }
 
 impl WorkerMetricsPublisher {
+    /// Create a publisher with a fresh metrics identity.
     pub fn new() -> Result<Self> {
         let (tx, rx) = tokio::sync::watch::channel(HashMap::new());
         Ok(Self { tx, rx })
     }
 
+    /// Publish one rank's load signal; `None` fields are left unchanged.
     pub fn publish(
         &self,
         dp_rank: Option<DpRank>,
@@ -138,6 +141,7 @@ impl WorkerMetricsPublisher {
         Ok(())
     }
 
+    /// Advertise this publisher on `endpoint` and begin publishing.
     pub async fn create_endpoint(&self, endpoint: Endpoint) -> Result<()> {
         let worker_id = endpoint.drt().connection_id();
         let event_publisher = EventPublisher::for_endpoint(&endpoint, KV_METRICS_SUBJECT).await?;
