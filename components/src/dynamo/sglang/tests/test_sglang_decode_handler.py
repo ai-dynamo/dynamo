@@ -3526,6 +3526,41 @@ async def test_weight_version_spans_normalize_zero_token_choices():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gateway_child", [False, True])
+async def test_get_weight_version_reads_current_engine_model_info(
+    monkeypatch, gateway_child
+):
+    monkeypatch.setattr(
+        "dynamo.sglang.request_handlers.handler_base.is_gateway_child",
+        lambda: gateway_child,
+    )
+    model_info = {"weight_version": "41"}
+    handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
+    handler.engine = SimpleNamespace(
+        get_model_info=lambda: dict(model_info),
+        tokenizer_manager=SimpleNamespace(
+            pause_generation=lambda: None,
+            continue_generation=lambda: None,
+            release_memory_occupation=lambda: None,
+            resume_memory_occupation=lambda: None,
+        ),
+    )
+    handler.config = SimpleNamespace(dynamo_args=SimpleNamespace(engine_routes=[]))
+    handler.generate_endpoint = Mock()
+    routes = {}
+    handler.register_engine_routes(
+        SimpleNamespace(register_engine_route=routes.__setitem__)
+    )
+    if gateway_child:
+        assert "control/get_weight_version" not in routes
+        return
+    read_version = routes["control/get_weight_version"]
+    assert await read_version({}) == {"engine_weight_version": "41"}
+    model_info["weight_version"] = "42"
+    assert await read_version({}) == {"engine_weight_version": "42"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("abort_all_requests", [False, True])
 async def test_update_weight_version_dispatches_to_scheduler(abort_all_requests):
     calls = []

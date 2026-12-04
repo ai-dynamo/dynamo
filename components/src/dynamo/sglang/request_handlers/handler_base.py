@@ -44,7 +44,7 @@ from dynamo.sglang.capacity import kv_event_block_size
 from dynamo.sglang.drain import DrainConflict, WorkerDrain
 from dynamo.sglang.engine_generate import native_generate_payload
 from dynamo.sglang.engine_routes import resolve_configured_engine_routes
-from dynamo.sglang.gateway import follow_pause_broadcasts
+from dynamo.sglang.gateway import follow_pause_broadcasts, is_gateway_child
 from dynamo.sglang.publisher import DynamoSglangPublisher
 from dynamo.sglang.request_handlers.cancellation import CancellationMixin
 
@@ -762,6 +762,10 @@ class BaseWorkerHandler(
             self.engine.tokenizer_manager.initial_weights_loaded = True
         return {"success": success, "message": message}
 
+    async def get_weight_version(self, _body: dict) -> dict:
+        """Read the current version from the SGLang engine."""
+        return {"engine_weight_version": self.engine.get_model_info()["weight_version"]}
+
     async def update_weight_version(self, body: dict) -> dict:
         """Update the active weight version without changing model weights."""
         from sglang.srt.managers.io_struct import UpdateWeightVersionReqInput
@@ -961,6 +965,10 @@ class BaseWorkerHandler(
             "control/update_weights_from_ipc": self.update_weights_from_ipc,
             "control/update_weight_version": self.update_weight_version,
         }
+        if not is_gateway_child() and callable(
+            getattr(self.engine, "get_model_info", None)
+        ):
+            built_in_routes["control/get_weight_version"] = self.get_weight_version
         # Register elastic-EP scaling only on workers whose engine can serve it
         # (see _supports_elastic_ep); the rest simply don't expose the route.
         if self._supports_elastic_ep():

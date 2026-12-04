@@ -157,6 +157,7 @@ SGLang workers expose operational endpoints via Dynamo's system server:
 | `/engine/control/update_weights_from_tensor` | Update model weights from tensor payload |
 | `/engine/control/update_weights_from_distributed` | Update model weights from distributed source |
 | `/engine/control/update_weights_from_ipc` | Update model weights from IPC payload |
+| `/engine/control/get_weight_version` | Read `engine_weight_version` from the in-process SGLang engine's current model info. Available on Python workers that own their engine, with a JSON `{}` request body. |
 | `/engine/control/update_weight_version` | Update weight version metadata |
 
 > [!NOTE]
