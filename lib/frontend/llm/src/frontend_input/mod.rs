@@ -339,7 +339,10 @@ async fn start_models(
             // host records MDC metrics first, then notifies the input.
             let (tx, mut rx) = mpsc::channel(32);
             watch_obj.set_notify_on_model_update(tx);
-            let frontend = core.handle().clone();
+            // Only the request metrics: a clone of the handle would keep the whole
+            // frontend, and its registry on the runtime's metrics tree, alive until
+            // this detached task ends.
+            let request_metrics = core.handle().request_metrics().clone();
             let model_changes = core.model_change_signal();
             let migration_limit = model.migration_limit();
             let _model_update_task = tokio::spawn(async move {
@@ -348,7 +351,7 @@ async fn start_models(
                         ModelUpdate::Added(card) => {
                             tracing::debug!(model_name = card.display_name, "Model added");
                             metrics_reg::update_metrics_from_mdc(
-                                frontend.request_metrics(),
+                                &request_metrics,
                                 &card,
                                 migration_limit,
                             );
