@@ -97,14 +97,6 @@ impl ServiceObserver {
         self.stage() == ServiceStage::Ready
     }
 
-    /// Return true once draining or stopping has begun.
-    pub(crate) fn is_draining_or_stopping(&self) -> bool {
-        matches!(
-            self.stage(),
-            ServiceStage::Draining | ServiceStage::Stopping
-        )
-    }
-
     /// Mark the frontend as draining.
     ///
     /// Draining makes readiness fail and causes request admission checks to
@@ -229,7 +221,7 @@ impl Drop for InflightPermit {
             .inflight_inference
             .fetch_sub(1, Ordering::AcqRel)
             == 1
-            && self.observer.is_draining_or_stopping()
+            && !self.observer.is_ready()
         {
             self.observer.inflight_zero.notify_waiters();
         }
@@ -319,11 +311,9 @@ mod tests {
         let observer = ServiceObserver::default();
         assert_eq!(observer.stage(), ServiceStage::Ready);
         assert!(observer.is_ready());
-        assert!(!observer.is_draining_or_stopping());
 
         observer.start_draining();
         assert_eq!(observer.stage(), ServiceStage::Draining);
-        assert!(observer.is_draining_or_stopping());
         assert!(!observer.is_ready());
 
         // Stopping is final: a late drain request does not move the stage back.
