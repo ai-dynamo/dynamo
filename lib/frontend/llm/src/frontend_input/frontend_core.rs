@@ -59,17 +59,22 @@ pub(crate) struct SystemRoutes {
 
 /// Host-driven two-phase lifecycle handle shared with every frontend input.
 ///
-/// Every input follows one drain contract:
+/// An input that keeps graceful shutdown on (HTTP, KServe gRPC) follows one drain
+/// contract:
 ///
 /// 1. Drain: [`Self::drain_token`] fires and the shared [`ServiceObserver`] stage
 ///    becomes `Draining`. The input stops taking new work: it stops admitting
 ///    requests, or stops claiming them.
 /// 2. The host waits until every in-flight permit is dropped, or until the
-///    graceful shutdown timeout. An input takes a permit for each request with
-///    [`Self::acquire_inflight`], so the wait covers the requests of every input.
+///    graceful shutdown timeout. The input takes a permit on the shared observer
+///    for each request ([`Self::acquire_inflight`], or the HTTP readiness
+///    middleware), so the wait covers its requests.
 /// 3. Stop: [`Self::wait_for_drain_complete`] resolves with the remaining
 ///    connection-close grace period and [`Self::shutdown_token`] fires. The input
 ///    cancels whatever is still running.
+///
+/// An input that calls `disable_graceful_shutdown` (text) takes no permit: the
+/// host skips step 2 and fires the shutdown token as soon as the drain starts.
 #[derive(Clone)]
 pub(crate) struct InputLifecycle {
     observer: Arc<ServiceObserver>,
@@ -181,15 +186,14 @@ impl LifecycleController {
     }
 }
 
-/// How to build a [`FrontendCore`].
 #[derive(Default)]
 pub(crate) struct FrontendCoreConfig {
     pub(crate) metrics_prefix: Option<String>,
     /// The core's liveness token follows this parent token.
     pub(crate) cancel_token: Option<CancellationToken>,
-    /// Lists the live instances for `/health?instances=true`. An in-memory one
-    /// that lists nothing is used when this is unset, which the host leaves it for
-    /// an in-process engine and for a system listener it serves itself.
+    /// Lists the live instances for `/health?instances=true`. When this is unset, an
+    /// in-memory one that lists nothing is used. The host leaves it unset for an
+    /// in-process engine and for a system listener it serves itself.
     pub(crate) discovery: Option<Arc<dyn Discovery>>,
     /// The runtime's registry tree, which `/metrics` also serves.
     pub(crate) runtime_metrics: Option<MetricsRegistry>,

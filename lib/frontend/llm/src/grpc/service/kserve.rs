@@ -168,7 +168,8 @@ enum TransportLifecycle {
         stop: CancellationToken,
     },
     /// The standalone [`KserveService`]. Its stage follows the embedded HTTP
-    /// service, and nothing ends one of its RPCs early.
+    /// service. It has no drain or stop token: an idle stream stays open, and a
+    /// stream ends only at its next message once that service drains.
     Standalone(Arc<ServiceObserver>),
 }
 
@@ -200,7 +201,8 @@ impl TransportLifecycle {
     }
 
     /// A token for one RPC that fires when the host starts draining. It is a child
-    /// token, so polling it takes no lock another RPC shares.
+    /// token: creating it and dropping it each lock the shared token once, and
+    /// polling it takes no lock another RPC shares.
     fn drain_started(&self) -> Option<CancellationToken> {
         match self {
             Self::Hosted { drain, .. } => Some(drain.child_token()),

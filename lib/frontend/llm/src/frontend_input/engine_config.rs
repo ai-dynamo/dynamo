@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The engine a frontend serves: discovered workers, or one in this process.
+//! The engine an input serves: discovered workers, or one in this process.
+//!
+//! The frontend host reads it, and so does the worker endpoint input in
+//! `entrypoint/input/endpoint.rs`. The `is_prefill`, `is_decode`, and
+//! `admission_gate` fields of `InProcessTokens` are for that worker input; the
+//! host ignores them.
 
 use std::sync::Arc;
 
