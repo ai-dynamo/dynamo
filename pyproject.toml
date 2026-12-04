@@ -301,6 +301,9 @@ filterwarnings = [
     "ignore:.*unclosed event loop.*:ResourceWarning",
     # unraisable exception warnings
     "ignore:.*Exception ignored in.*:pytest.PytestUnraisableExceptionWarning",
+    # Python 3.14 words the same warnings "Exception ignored while ..." (for
+    # example "while finalizing file"), which the entry above does not match.
+    "ignore:.*Exception ignored while.*:pytest.PytestUnraisableExceptionWarning",
     # pynvml deprecation, temporary until upstream migrates to nvidia-ml-py
     "ignore:The pynvml package is deprecated.*:FutureWarning",
     # Dynamo's own KV events deprecation warning

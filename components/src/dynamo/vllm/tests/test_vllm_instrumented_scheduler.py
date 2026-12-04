@@ -1784,6 +1784,9 @@ def heartbeat_scheduler(monkeypatch):
     stub.running = []
     stub.requests = {}
     stub.finished_req_ids = set()
+    # vLLM after 0.34 also keeps the scheduler busy while it holds dropped
+    # streaming updates; has_requests() reads this list.
+    stub.dropped_streaming_updates = []
     stub.connector = None
     stub.ec_connector = None
     stub._bench_active = False
