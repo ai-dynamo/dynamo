@@ -2065,6 +2065,8 @@ struct TokenizerVariants {
     /// Default for requests that omit `add_special_tokens`, from the
     /// request type's environment variable.
     add_special_tokens_default: Option<bool>,
+    /// Whether a `tekken.json` tokenizer's special-token variant adds `<s>`.
+    tekken_bos: bool,
 }
 
 impl TokenizerVariants {
@@ -2075,7 +2077,17 @@ impl TokenizerVariants {
             without_special_tokens: OnceLock::new(),
             initialization_lock: Mutex::new(()),
             add_special_tokens_default: add_special_tokens_env(add_special_tokens_env_name)?,
+            tekken_bos: false,
         })
+    }
+
+    /// For completions text prompts: Tekken's `encode` never adds `<s>`, since
+    /// the native Mistral renderer emits it for chat, but vLLM's Mistral
+    /// tokenizer mode adds it to a text prompt (mistral-common's
+    /// `encode(text, bos=True)`). Embeddings keep Tekken's encoding.
+    fn with_tekken_bos(mut self) -> Self {
+        self.tekken_bos = true;
+        self
     }
 
     fn tokenizer(&self, add_special_tokens: bool) -> Result<Arc<dyn Tokenizer>> {
@@ -2102,9 +2114,103 @@ impl TokenizerVariants {
             let initialized = self.model_card.request_tokenizer_with_options(
                 dynamo_tokenizers::TokenizerOptions { add_special_tokens },
             )?;
-            let initialized: Arc<dyn Tokenizer> = (*initialized).clone();
+            let mut initialized: Arc<dyn Tokenizer> = (*initialized).clone();
+            let tekken = self
+                .model_card
+                .tokenizer
+                .as_ref()
+                .is_some_and(|kind| kind.tekken_file().is_some());
+            if add_special_tokens && self.tekken_bos && tekken {
+                initialized = TekkenWithBos::wrap(initialized)?;
+            }
             Ok(tokenizer.get_or_init(|| initialized).clone())
         })
+    }
+}
+
+/// A `tekken.json` tokenizer that adds `<s>` to each encoding, as
+/// mistral-common's `encode(text, bos=True)` does.
+struct TekkenWithBos {
+    inner: Arc<dyn Tokenizer>,
+    bos_token_id: TokenIdType,
+}
+
+impl TekkenWithBos {
+    /// `inner` with `<s>` added. A file without an `<s>` special token
+    /// declares nothing to add, so it keeps `inner`, as TikToken does.
+    fn wrap(inner: Arc<dyn Tokenizer>) -> Result<Arc<dyn Tokenizer>> {
+        let special_token_ids = inner.special_token_ids()?;
+        let bos_token_id = inner
+            .token_to_id("<s>")?
+            .filter(|id| special_token_ids.contains(id));
+        Ok(match bos_token_id {
+            Some(bos_token_id) => Arc::new(Self {
+                inner,
+                bos_token_id,
+            }),
+            None => inner,
+        })
+    }
+
+    fn with_bos(&self, encoding: Encoding) -> Encoding {
+        let mut token_ids = Vec::with_capacity(encoding.token_ids().len() + 1);
+        token_ids.push(self.bos_token_id);
+        token_ids.extend_from_slice(encoding.token_ids());
+        Encoding::Sp(token_ids)
+    }
+}
+
+impl dynamo_tokenizers::traits::Encoder for TekkenWithBos {
+    fn encode(&self, input: &str) -> Result<Encoding> {
+        Ok(self.with_bos(self.inner.encode(input)?))
+    }
+
+    fn encode_batch(&self, inputs: &[&str]) -> Result<Vec<Encoding>> {
+        let encodings = self.inner.encode_batch(inputs)?;
+        Ok(encodings
+            .into_iter()
+            .map(|encoding| self.with_bos(encoding))
+            .collect())
+    }
+
+    fn encode_segments(
+        &self,
+        segments: &[dynamo_tokenizers::EncodeSegment<'_>],
+    ) -> Result<Encoding> {
+        Ok(self.with_bos(self.inner.encode_segments(segments)?))
+    }
+}
+
+impl dynamo_tokenizers::traits::Decoder for TekkenWithBos {
+    fn has_unstable_suffix(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> bool {
+        self.inner
+            .has_unstable_suffix(token_ids, skip_special_tokens)
+    }
+
+    fn decode(
+        &self,
+        token_ids: &[TokenIdType],
+        skip_special_tokens: bool,
+    ) -> Result<dynamo_tokenizers::DecodeResult> {
+        self.inner.decode(token_ids, skip_special_tokens)
+    }
+}
+
+impl Tokenizer for TekkenWithBos {
+    fn vocab_size(&self) -> Option<usize> {
+        self.inner.vocab_size()
+    }
+
+    fn token_to_id(&self, token: &str) -> Result<Option<TokenIdType>> {
+        self.inner.token_to_id(token)
+    }
+
+    fn special_token_ids(&self) -> Result<Vec<TokenIdType>> {
+        self.inner.special_token_ids()
+    }
+
+    fn num_special_tokens_added(&self) -> Result<usize> {
+        Ok(1)
     }
 }
 
@@ -2960,7 +3066,7 @@ impl OpenAIPreprocessor {
     pub fn new(mdc: ModelDeploymentCard) -> Result<Arc<Self>> {
         let tokenizer = mdc.tokenizer()?;
         let completion_tokenizers =
-            TokenizerVariants::new(&mdc, COMPLETIONS_ADD_SPECIAL_TOKENS_ENV)?;
+            TokenizerVariants::new(&mdc, COMPLETIONS_ADD_SPECIAL_TOKENS_ENV)?.with_tekken_bos();
         Self::new_with_model_formatter_inner(
             mdc,
             tokenizer,
@@ -3033,7 +3139,7 @@ impl OpenAIPreprocessor {
     ) -> Result<Arc<Self>> {
         let PromptFormatter::OAI(formatter) = PromptFormatter::no_op();
         let completion_tokenizers =
-            TokenizerVariants::new(&mdc, COMPLETIONS_ADD_SPECIAL_TOKENS_ENV)?;
+            TokenizerVariants::new(&mdc, COMPLETIONS_ADD_SPECIAL_TOKENS_ENV)?.with_tekken_bos();
         Self::new_with_parts_inner(
             mdc,
             (formatter, PromptToolHistory::AsProvided),
@@ -5583,19 +5689,24 @@ impl OpenAIPreprocessor {
     /// `DYN_COMPLETIONS_TOKENIZATION_ADD_SPECIAL_TOKENS`, is false. `None` keeps
     /// the preprocessor's tokenizer, which adds none. Token-id prompts and
     /// `nvext.token_data` skip tokenization, so they never need the variant, and
-    /// TikToken tokenizers declare no special tokens to add.
+    /// TikToken tokenizers declare no special tokens to add. A Mistral
+    /// `tekken.json` prompt gets `<s>`, as with vLLM's Mistral tokenizer mode.
     fn completion_text_tokenizer(
         &self,
         request: &NvCreateCompletionRequest,
     ) -> Result<Option<Arc<dyn Tokenizer>>> {
+        use dynamo_model_card::model_card::TokenizerKind;
+
         let Some(variants) = self.completion_tokenizers.as_ref() else {
             return Ok(None);
         };
-        if !matches!(
-            variants.model_card.tokenizer,
-            Some(dynamo_model_card::model_card::TokenizerKind::HfTokenizerJson(_))
-        ) {
-            return Ok(None);
+        match variants.model_card.tokenizer {
+            Some(
+                TokenizerKind::HfTokenizerJson(_)
+                | TokenizerKind::TekkenJson(_)
+                | TokenizerKind::TekkenJsonWithHfFallback { .. },
+            ) => {}
+            Some(TokenizerKind::TikTokenModel(_)) | None => return Ok(None),
         }
         let add_special_tokens = request
             .add_special_tokens
@@ -9581,6 +9692,8 @@ mod token_data_tests {
     const LLAMA_DIR: &str = "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct";
     /// The tokenizer has 32000 ids.
     const TINYLLAMA_DIR: &str = "../llm/tests/data/sample-models/TinyLlama_v1.1";
+    /// A native Mistral model: `tekken.json` gives `<s>` id 1.
+    const MISTRAL_TEKKEN_DIR: &str = "../llm/tests/data/sample-models/mock-mistral-tekken";
     const NO_VOCAB_SIZE: &str = r#"{"architectures":[],"model_type":"","eos_token_id":2}"#;
     /// Ids 0 and 2 only, as in the HF `incomplete_vocab` test.
     const GAP_TOKENIZER: &str = r#"{"version":"1.0","added_tokens":[],
@@ -10177,6 +10290,85 @@ mod token_data_tests {
                 [1, 15043, 3186],
                 "add_bos_token {add_bos:?}, add_eos_token {add_eos:?}"
             );
+        }
+    }
+
+    /// `Hello world` in the mock `tekken.json`, with and without `<s>`: the ids
+    /// of mistral-common 1.13.1 and transformers 5.19.0's `MistralCommonBackend`
+    /// in test mode, the tokenizer vLLM's Mistral mode calls for a completions
+    /// prompt, with `add_special_tokens` true and false.
+    const TEKKEN_HELLO_WORLD_WITH_BOS: [u32; 7] = [1, 112, 562, 151, 325, 310, 583];
+    const TEKKEN_HELLO_WORLD: [u32; 6] = [112, 562, 151, 325, 310, 583];
+
+    #[tokio::test]
+    async fn completion_text_prompt_gets_tekken_bos() {
+        // Tekken's `encode` adds no `<s>`, but vLLM's Mistral tokenizer mode does
+        // for a completions prompt, so the pipeline and the inference gateway do
+        // too, unless the request turns it off.
+        let card = ModelDeploymentCard::load_from_disk(MISTRAL_TEKKEN_DIR, None).unwrap();
+        let gateway = OpenAIPreprocessor::new(card).unwrap();
+        let pipeline = completions_preprocessor(MISTRAL_TEKKEN_DIR);
+        let with_bos = TEKKEN_HELLO_WORLD_WITH_BOS.to_vec();
+        let without_bos = TEKKEN_HELLO_WORLD.to_vec();
+        for (fields, expected) in [
+            (serde_json::json!({"prompt": "Hello world"}), &with_bos),
+            (serde_json::json!({"prompt": ["Hello world"]}), &with_bos),
+            (
+                serde_json::json!({"prompt": "Hello world", "add_special_tokens": true}),
+                &with_bos,
+            ),
+            (
+                serde_json::json!({"prompt": "Hello world", "add_special_tokens": false}),
+                &without_bos,
+            ),
+        ] {
+            assert_eq!(
+                &completion_prompt_ids(&pipeline, fields.clone()).await,
+                expected,
+                "{fields}"
+            );
+            let mut body = serde_json::json!({"model": "test-model"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let request: NvCreateCompletionRequest = serde_json::from_value(body).unwrap();
+            let (routed, _) = gateway
+                .gather_completion_tokens(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(&routed, expected, "{fields}");
+            let mut injected = fields.clone();
+            injected["nvext"] = serde_json::json!({"token_data": routed});
+            assert_eq!(
+                &completion_prompt_ids(&pipeline, injected).await,
+                expected,
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_completion_variants_add_tekken_bos() {
+        let card = ModelDeploymentCard::load_from_disk(MISTRAL_TEKKEN_DIR, None).unwrap();
+        let completions = TokenizerVariants::new(&card, COMPLETIONS_ADD_SPECIAL_TOKENS_ENV)
+            .unwrap()
+            .with_tekken_bos();
+        let embeddings = TokenizerVariants::new(&card, EMBEDDING_ADD_SPECIAL_TOKENS_ENV).unwrap();
+        let with_bos = completions.tokenizer(true).unwrap();
+        let encodings = with_bos.encode_batch(&["Hello world", "Hi"]).unwrap();
+        assert_eq!(encodings[0].token_ids(), TEKKEN_HELLO_WORLD_WITH_BOS);
+        assert_eq!(encodings[1].token_ids(), [1, 112, 145]);
+        assert_eq!(with_bos.num_special_tokens_added().unwrap(), 1);
+        for plain in [
+            completions.tokenizer(false).unwrap(),
+            embeddings.tokenizer(true).unwrap(),
+            embeddings.tokenizer(false).unwrap(),
+        ] {
+            assert_eq!(
+                plain.encode("Hello world").unwrap().token_ids(),
+                TEKKEN_HELLO_WORLD
+            );
+            assert_eq!(plain.num_special_tokens_added().unwrap(), 0);
         }
     }
 
