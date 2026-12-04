@@ -188,7 +188,8 @@ pub(crate) struct FrontendCoreConfig {
     /// The core's liveness token follows this parent token.
     pub(crate) cancel_token: Option<CancellationToken>,
     /// Lists the live instances for `/health?instances=true`. An in-memory one
-    /// that lists nothing is used when this is unset.
+    /// that lists nothing is used when this is unset, which the host leaves it for
+    /// an in-process engine and for a system listener it serves itself.
     pub(crate) discovery: Option<Arc<dyn Discovery>>,
     /// The runtime's registry tree, which `/metrics` also serves.
     pub(crate) runtime_metrics: Option<MetricsRegistry>,

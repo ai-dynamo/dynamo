@@ -487,11 +487,15 @@ async fn host_and_run(
         );
     }
 
-    let dynamic = matches!(&engine_config, EngineConfig::Dynamic { .. });
+    // `/health?instances=true` lists the discovered instances only on an input's own
+    // listener. A system listener the host serves beside an input lists none, as
+    // the KServe gRPC metrics port never has.
+    let lists_instances = matches!(&engine_config, EngineConfig::Dynamic { .. })
+        && matches!(setup.system_routes, SystemRoutesMode::Embedded);
     let core = FrontendCore::new(FrontendCoreConfig {
         metrics_prefix: model.metrics_config().prefix(),
         cancel_token: Some(runtime.primary_token()),
-        discovery: dynamic.then(|| runtime.discovery()),
+        discovery: lists_instances.then(|| runtime.discovery()),
         runtime_metrics: Some(runtime.get_metrics_registry().clone()),
         router_id: Some(runtime.discovery().instance_id()),
     })?;
@@ -763,23 +767,55 @@ mod tests {
     /// Start a [`HostServedInput`] with one route extension and wait until the
     /// host's system listener answers. Returns the host task, the runtime, the
     /// listener's base URL, and the sender that makes the input exit.
-    async fn start_host_served_input() -> (
+    ///
+    /// With `discovered_models`, the engine is discovery-backed and the runtime's
+    /// discovery holds one endpoint instance.
+    async fn start_host_served_input(
+        discovered_models: bool,
+    ) -> (
         tokio::task::JoinHandle<anyhow::Result<()>>,
         DistributedRuntime,
         String,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let model = LocalModelBuilder::default()
-            .model_name(Some("host-served".to_string()))
-            .build()
-            .await
-            .unwrap();
+        let model = Box::new(
+            LocalModelBuilder::default()
+                .model_name(Some("host-served".to_string()))
+                .build()
+                .await
+                .unwrap(),
+        );
         let drt = DistributedRuntime::new(
             Runtime::from_current().unwrap(),
             DistributedConfig::process_local(),
         )
         .await
         .unwrap();
+        let engine_config = if discovered_models {
+            drt.discovery()
+                .register(dynamo_runtime::discovery::DiscoverySpec::Endpoint {
+                    namespace: "ns".to_string(),
+                    component: "worker".to_string(),
+                    endpoint: "generate".to_string(),
+                    transport: dynamo_runtime::component::TransportType::Direct(
+                        "http://engine:30001".to_string(),
+                    ),
+                    device_type: None,
+                    request_plane_codec: None,
+                })
+                .await
+                .unwrap();
+            EngineConfig::Dynamic {
+                model,
+                chat_engine_factory: None,
+                prefill_load_estimator: None,
+            }
+        } else {
+            EngineConfig::InProcessText {
+                engine: make_echo_engine(),
+                model,
+            }
+        };
         let (port, mut ports) = mpsc::unbounded_channel();
         let (stop_input, exit) = tokio::sync::oneshot::channel();
         let hello: FrontendRouteExtension = Arc::new(|_| {
@@ -790,10 +826,7 @@ mod tests {
         let frontend = tokio::spawn(run_frontend_input(
             HostServedInput { port, exit },
             drt.clone(),
-            EngineConfig::InProcessText {
-                engine: make_echo_engine(),
-                model: Box::new(model),
-            },
+            engine_config,
             RouterPlugins::default(),
             vec![hello],
         ));
@@ -817,7 +850,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(request_trace_lifecycle)]
     async fn the_host_serves_the_system_routes_beside_an_input_until_shutdown() {
-        let (frontend, drt, base, _stop_input) = start_host_served_input().await;
+        let (frontend, drt, base, _stop_input) = start_host_served_input(false).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         let live = client
@@ -867,8 +900,44 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(request_trace_lifecycle)]
+    async fn the_host_served_listener_lists_no_discovery_instances() {
+        let (frontend, drt, base, _stop_input) = start_host_served_input(true).await;
+        assert_eq!(
+            dynamo_runtime::instances::list_all_instances(drt.discovery())
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the runtime's discovery holds an instance the route could list"
+        );
+
+        let health: serde_json::Value = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{base}/health?instances=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "healthy", "{health}");
+        assert_eq!(health["instances"], serde_json::json!([]), "{health}");
+        assert_eq!(health["endpoints"], serde_json::json!([]), "{health}");
+
+        drt.shutdown();
+        tokio::time::timeout(Duration::from_secs(10), frontend)
+            .await
+            .expect("a runtime shutdown must stop the input and the system listener")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
     async fn an_input_exit_stops_the_host_served_system_listener() {
-        let (frontend, drt, _base, stop_input) = start_host_served_input().await;
+        let (frontend, drt, _base, stop_input) = start_host_served_input(false).await;
 
         stop_input.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), frontend)
