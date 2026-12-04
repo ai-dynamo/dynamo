@@ -2299,7 +2299,7 @@ async fn router_with_config_classifier_and_policy(
     let client = endpoint.client().await.unwrap();
     let worker_ids = workers.keys().copied().collect::<Vec<_>>();
     let (_tx, workers) = watch::channel(workers);
-    let mut chooser = KvRouter::new(
+    let chooser = KvRouter::new_with_worker_role(
         endpoint,
         client.clone(),
         workers,
@@ -2307,6 +2307,7 @@ async fn router_with_config_classifier_and_policy(
         16,
         policy,
         Some(config),
+        None,
         None,
         "decode",
         None,
@@ -2317,7 +2318,9 @@ async fn router_with_config_classifier_and_policy(
     .await
     .unwrap();
     if let Some(classifier) = classifier {
-        chooser = chooser.with_request_classifier(classifier).unwrap();
+        chooser
+            .install_request_classifier(Box::new(classifier))
+            .unwrap();
     }
     let chooser = Arc::new(chooser);
     let affinity = session_affinity_ttl
@@ -2670,7 +2673,7 @@ async fn router_with_recorded_dispatch_affinity_and_classifier(
         router_track_active_blocks: false,
         ..Default::default()
     };
-    let chooser = KvRouter::new(
+    let chooser = KvRouter::new_with_worker_role(
         endpoint,
         client.clone(),
         workers,
@@ -2678,6 +2681,7 @@ async fn router_with_recorded_dispatch_affinity_and_classifier(
         16,
         crate::SelectionPolicySource::Registry,
         Some(config),
+        None,
         None,
         "decode",
         None,
@@ -2688,7 +2692,12 @@ async fn router_with_recorded_dispatch_affinity_and_classifier(
     .await
     .unwrap();
     let chooser = match classifier {
-        Some(classifier) => chooser.with_request_classifier(classifier).unwrap(),
+        Some(classifier) => {
+            chooser
+                .install_request_classifier(Box::new(classifier))
+                .unwrap();
+            chooser
+        }
         None => chooser,
     };
     let dispatch = Arc::new(PendingThenCompletedDispatch::default());
@@ -3333,7 +3342,7 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
             ("DYN_LORA_ENABLED", Some("true")),
             ("DYN_LORA_RUNTIME_LOAD_ENABLED", Some("true")),
         ],
-        KvRouter::new(
+        KvRouter::new_with_worker_role(
             endpoint,
             client.clone(),
             configs_rx,
@@ -3348,6 +3357,7 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
                 ..Default::default()
             }),
             None,
+            None,
             "decode",
             None,
             false,
@@ -3356,11 +3366,12 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
         ),
     )
     .await
-    .unwrap()
-    .with_request_classifier(PausingClassifier {
-        gate: Arc::clone(&gate),
-    })
     .unwrap();
+    chooser
+        .install_request_classifier(Box::new(PausingClassifier {
+            gate: Arc::clone(&gate),
+        }))
+        .unwrap();
     let dispatch = Arc::new(PendingThenCompletedDispatch::default());
     let router = Arc::new(
         RoutingHost::builder(client, RouterMode::KV)
@@ -4728,7 +4739,7 @@ async fn two_worker_migration_harness(
         router_track_active_blocks: false,
         ..Default::default()
     };
-    let mut chooser = KvRouter::new_with_worker_role_and_scheduler_load(
+    let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
         KvRouterArgs::new(
             endpoint,
             client.clone(),
@@ -4744,7 +4755,9 @@ async fn two_worker_migration_harness(
     .await
     .unwrap();
     if let Some(classifier) = classifier {
-        chooser = chooser.with_request_classifier(classifier).unwrap();
+        chooser
+            .install_request_classifier(Box::new(classifier))
+            .unwrap();
     }
     let chooser = Arc::new(chooser);
     let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> = Arc::new(

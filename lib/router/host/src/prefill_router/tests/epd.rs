@@ -240,7 +240,7 @@ impl ConditionalFixture {
             router_track_active_blocks: false,
             ..Default::default()
         };
-        let chooser = KvRouter::new(
+        let chooser = KvRouter::new_with_worker_role(
             endpoint.clone(),
             client.clone(),
             workers,
@@ -248,6 +248,7 @@ impl ConditionalFixture {
             16,
             SelectionPolicySource::Registry,
             Some(config),
+            None,
             None,
             "decode",
             None,
@@ -260,12 +261,12 @@ impl ConditionalFixture {
         let classifications = Arc::new(AtomicUsize::new(0));
         let aborts = Arc::new(AtomicUsize::new(0));
         let completions = Arc::new(AtomicUsize::new(0));
-        let chooser = chooser
-            .with_request_classifier(CountingClassifier {
+        chooser
+            .install_request_classifier(Box::new(CountingClassifier {
                 classifications: classifications.clone(),
                 aborts: aborts.clone(),
                 completions: completions.clone(),
-            })
+            }))
             .unwrap();
         let dispatch = Arc::new(RecordingDecodeDispatch::default());
         let affinity = crate::session_affinity::AffinityCoordinator::new(

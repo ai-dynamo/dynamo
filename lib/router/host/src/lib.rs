@@ -848,42 +848,6 @@ impl KvRouterArgs {
 
 impl KvRouter {
     #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    pub(crate) async fn new(
-        endpoint: Endpoint,
-        client: Client,
-        workers_with_configs: RuntimeConfigWatch,
-        kv_source_membership: Option<KvSourceMembershipWatch>,
-        block_size: u32,
-        policy: SelectionPolicySource,
-        kv_router_config: Option<KvRouterConfig>,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        metric_worker_type: &'static str,
-        model_name: Option<String>,
-        is_eagle: bool,
-        shared_cache: Option<Arc<dyn SharedKvCache>>,
-        lora_filter: Option<Arc<dynamo_lora::LoraFilter>>,
-    ) -> Result<Self> {
-        Self::new_with_worker_role(
-            endpoint,
-            client,
-            workers_with_configs,
-            kv_source_membership,
-            block_size,
-            policy,
-            kv_router_config,
-            prefill_load_estimator,
-            None,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-            shared_cache,
-            lora_filter,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
     /// Build a router for workers whose role is `worker_role`; `None` means aggregated.
     pub async fn new_with_worker_role(
         endpoint: Endpoint,
@@ -1174,17 +1138,6 @@ impl KvRouter {
             teardown_task_guard: None,
             session_prefix_index,
         })
-    }
-
-    /// Attach a request classifier before placing this router into service.
-    /// Classifier lifecycles belong to decode/aggregated routing; prefill hops bypass them.
-    #[cfg(test)]
-    pub(crate) fn with_request_classifier(
-        self,
-        classifier: impl RequestClassifier,
-    ) -> Result<Self> {
-        self.install_request_classifier(Box::new(classifier))?;
-        Ok(self)
     }
 
     /// Attach a catalog-created request classifier before placing this router into service.
@@ -3604,7 +3557,7 @@ mod tests {
                 .map(|id| (id, ModelRuntimeConfig::default()))
                 .collect(),
         );
-        let router = KvRouter::new(
+        let router = KvRouter::new_with_worker_role(
             endpoint,
             client,
             workers,
@@ -3620,6 +3573,7 @@ mod tests {
                 router_queue_threshold: Some(0.0),
                 ..Default::default()
             }),
+            None,
             None,
             "decode",
             None,

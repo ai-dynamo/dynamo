@@ -1593,7 +1593,7 @@ mod tests {
             router_track_active_blocks: false,
             ..Default::default()
         };
-        let chooser = KvRouter::new(
+        let chooser = KvRouter::new_with_worker_role(
             endpoint,
             client.clone(),
             workers,
@@ -1601,6 +1601,7 @@ mod tests {
             16,
             SelectionPolicySource::Registry,
             Some(config),
+            None,
             None,
             "decode",
             None,
@@ -1759,7 +1760,7 @@ mod tests {
             router_track_active_blocks: false,
             ..Default::default()
         };
-        let chooser = KvRouter::new(
+        let chooser = KvRouter::new_with_worker_role(
             endpoint,
             client.clone(),
             workers,
@@ -1767,6 +1768,7 @@ mod tests {
             16,
             SelectionPolicySource::Registry,
             Some(config),
+            None,
             None,
             "decode",
             None,
