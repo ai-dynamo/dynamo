@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn get_test_data_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../llm/tests/data/deepseek-v4")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/deepseek-v4")
 }
 
 /// Load an input fixture. V4 fixtures come in two shapes:
