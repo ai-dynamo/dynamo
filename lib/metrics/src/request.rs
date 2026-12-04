@@ -861,9 +861,8 @@ pub type FirstTokenHook = fn(&str);
 static FIRST_TOKEN_HOOK: OnceLock<FirstTokenHook> = OnceLock::new();
 
 /// Install a process-wide hook that [`ResponseMetricCollector`] calls at each request's
-/// first output token (the TTFT point). The frontend uses it for the
-/// `frontend.first_token` NVTX marker without this crate depending on the runtime.
-/// The first installed hook wins; later calls are ignored.
+/// first output token (the TTFT point). The first installed hook wins; later calls
+/// are ignored.
 pub fn set_first_token_hook(hook: FirstTokenHook) {
     let _ = FIRST_TOKEN_HOOK.set(hook);
 }
