@@ -7,7 +7,7 @@ import importlib.util
 import json
 import sys
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import patch
 
 if importlib.util.find_spec("acp") is None:
@@ -65,11 +65,12 @@ class BuildConfigTest(unittest.TestCase):
             "CODEX_CONFIG": '{"approval_policy": "never"}',
             "UNRELATED_SECRET": "do-not-leak",
         }
-        with patch.object(drive_harness, "os", SimpleNamespace(environ=host_env)):
+        with patch.dict(drive_harness.os.environ, host_env, clear=True):
             config = drive_harness.build_config(args)
 
         self.assertEqual(config.environment["PATH"], "/test/bin")
-        self.assertEqual(config.environment["CUSTOM_DYNAMO_KEY"], "test-key")
+        self.assertEqual(config.api_key, "test-key")
+        self.assertNotIn("CUSTOM_DYNAMO_KEY", config.environment)
         self.assertNotIn("UNRELATED_SECRET", config.environment)
         self.assertEqual(config.environment["NO_BROWSER"], "1")
         self.assertEqual(
@@ -93,10 +94,12 @@ class BuildConfigTest(unittest.TestCase):
             api_key_env="CUSTOM_DYNAMO_KEY",
         )
         host_env = {"CUSTOM_DYNAMO_KEY": "test-key"}
-        with patch.object(drive_harness, "os", SimpleNamespace(environ=host_env)):
+        with patch.dict(drive_harness.os.environ, host_env, clear=True):
             config = drive_harness.build_config(args)
 
         self.assertEqual(config.command, ("opencode", "acp", "--pure"))
+        self.assertEqual(config.api_key, "test-key")
+        self.assertNotIn("CUSTOM_DYNAMO_KEY", config.environment)
         self.assertIsNone(config.gateway_url)
         self.assertEqual(config.mode, "build")
         self.assertEqual(config.session_model, "dynamo-acp/test-model")
@@ -107,6 +110,90 @@ class BuildConfigTest(unittest.TestCase):
             opencode_config["provider"]["dynamo-acp"]["options"],
             {"baseURL": "http://localhost:8000/v1", "apiKey": "test-key"},
         )
+
+    def test_claude_sets_kv_cache_defaults_without_leaking_key(self) -> None:
+        args = argparse.Namespace(
+            harness="claude",
+            base_url="http://localhost:8000/v1",
+            model="test-model",
+            capability="verify",
+            api_key_env="CUSTOM_DYNAMO_KEY",
+        )
+        host_env = {
+            "PATH": "/test/bin",
+            "CUSTOM_DYNAMO_KEY": "test-key",
+            "UNRELATED_SECRET": "do-not-leak",
+        }
+        with patch.dict(drive_harness.os.environ, host_env, clear=True):
+            config = drive_harness.build_config(args)
+
+        self.assertEqual(config.gateway_url, "http://localhost:8000")
+        self.assertEqual(config.environment["ANTHROPIC_SMALL_FAST_MODEL"], "test-model")
+        self.assertEqual(config.environment["CLAUDE_CODE_ATTRIBUTION_HEADER"], "0")
+        self.assertEqual(config.api_key, "test-key")
+        self.assertNotIn("CUSTOM_DYNAMO_KEY", config.environment)
+        self.assertNotIn("UNRELATED_SECRET", config.environment)
+        self.assertEqual(config.mode, "plan")
+
+    def test_claude_preserves_explicit_model_settings(self) -> None:
+        args = argparse.Namespace(
+            harness="claude",
+            base_url="http://localhost:8000",
+            model="test-model",
+            capability="act",
+            api_key_env="DYNAMO_API_KEY",
+        )
+        host_env = {
+            "ANTHROPIC_SMALL_FAST_MODEL": "small-model",
+            "CLAUDE_CODE_ATTRIBUTION_HEADER": "1",
+        }
+        with patch.dict(drive_harness.os.environ, host_env, clear=True):
+            config = drive_harness.build_config(args)
+
+        self.assertEqual(
+            config.environment["ANTHROPIC_SMALL_FAST_MODEL"], "small-model"
+        )
+        self.assertEqual(config.environment["CLAUDE_CODE_ATTRIBUTION_HEADER"], "1")
+
+    def test_missing_or_empty_api_key_falls_back_to_dummy(self) -> None:
+        args = argparse.Namespace(
+            harness="codex",
+            base_url="http://localhost:8000",
+            model="test-model",
+            capability="verify",
+            api_key_env="CUSTOM_DYNAMO_KEY",
+        )
+        for host_env in ({}, {"CUSTOM_DYNAMO_KEY": ""}):
+            with self.subTest(host_env=host_env):
+                with patch.dict(drive_harness.os.environ, host_env, clear=True):
+                    config = drive_harness.build_config(args)
+
+                self.assertEqual(config.api_key, "dummy")
+                self.assertNotIn("CUSTOM_DYNAMO_KEY", config.environment)
+
+    def test_forwards_proxy_tls_and_state_variables_only(self) -> None:
+        args = argparse.Namespace(
+            harness="opencode",
+            base_url="http://localhost:8000",
+            model="test-model",
+            capability="verify",
+            api_key_env="DYNAMO_API_KEY",
+        )
+        host_env = {
+            "ALL_PROXY": "socks5://proxy.test:1080",
+            "all_proxy": "socks5://proxy.test:1081",
+            "SSL_CERT_DIR": "/test/certs",
+            "XDG_STATE_HOME": "/test/state",
+            "UNRELATED_SECRET": "do-not-leak",
+        }
+        with patch.dict(drive_harness.os.environ, host_env, clear=True):
+            config = drive_harness.build_config(args)
+
+        self.assertEqual(config.environment["ALL_PROXY"], "socks5://proxy.test:1080")
+        self.assertEqual(config.environment["all_proxy"], "socks5://proxy.test:1081")
+        self.assertEqual(config.environment["SSL_CERT_DIR"], "/test/certs")
+        self.assertEqual(config.environment["XDG_STATE_HOME"], "/test/state")
+        self.assertNotIn("UNRELATED_SECRET", config.environment)
 
 
 if __name__ == "__main__":

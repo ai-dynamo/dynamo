@@ -3,7 +3,7 @@ name: dynamo-agent-harness
 description: Drives persistent Claude Code, Codex, or OpenCode agent sessions through a Dynamo OpenAI/Anthropic-compatible endpoint over Agent Client Protocol (ACP). Use when an agent must delegate a bounded task to another coding-agent harness running a model served by Dynamo, continue that harness across multiple turns, exercise tool calls, or validate agent request traces; do not use to deploy Dynamo (deploy-dynamo-recipe), benchmark the frontend (dynamo-frontend-benchmark), configure router modes (dynamo-router-starter), or troubleshoot cluster pods (troubleshoot-dynamo).
 license: Apache-2.0
 metadata:
-  author: NVIDIA Dynamo Team
+  author: NVIDIA
   tags:
     - dynamo
     - agents
@@ -42,6 +42,8 @@ When a request matches any row above, do not invoke `dynamo-agent-harness`. Name
 - `opencode` on `PATH` only when selecting the OpenCode harness.
 - A working directory that limits the delegated agent's scope.
 - `DYNAMO_API_KEY` when the endpoint requires authentication; local endpoints default to `dummy`.
+
+`drive_harness.py` forwards only an explicit allowlist of runtime, proxy, and TLS variables, plus the harness config, to the child ACP process instead of inheriting the full parent environment.
 
 ## Instructions
 

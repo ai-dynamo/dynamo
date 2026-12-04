@@ -52,21 +52,26 @@ PASSTHROUGH_ENV_VARS = (
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
     "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
     "NODE_EXTRA_CA_CERTS",
     "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",
+    "ALL_PROXY",
     "http_proxy",
     "https_proxy",
     "no_proxy",
+    "all_proxy",
     "NPM_CONFIG_CACHE",
 )
 
 
 @dataclass(frozen=True)
 class HarnessConfig:
+    api_key: str
     command: tuple[str, ...]
     environment: dict[str, str]
     gateway_url: str | None
@@ -157,14 +162,19 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
         value = os.environ.get(name)
         if value is not None:
             environment[name] = value
-    api_key = os.environ.get(args.api_key_env)
-    if api_key is not None:
-        environment[args.api_key_env] = api_key
+    api_key = os.environ.get(args.api_key_env) or "dummy"
     gateway_url = None
     session_model = args.model
 
     if args.harness == "claude":
         gateway_url = root_url
+        environment["ANTHROPIC_SMALL_FAST_MODEL"] = (
+            os.environ.get("ANTHROPIC_SMALL_FAST_MODEL") or args.model
+        )
+        # Disabling the attribution header preserves KV cache hits on Dynamo.
+        environment["CLAUDE_CODE_ATTRIBUTION_HEADER"] = os.environ.get(
+            "CLAUDE_CODE_ATTRIBUTION_HEADER", "0"
+        )
     elif args.harness == "codex":
         gateway_url = openai_url
         codex_config_raw = os.environ.get("CODEX_CONFIG", "{}")
@@ -190,7 +200,7 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
                         "name": "Dynamo",
                         "options": {
                             "baseURL": openai_url,
-                            "apiKey": api_key or "dummy",
+                            "apiKey": api_key,
                         },
                         "models": {
                             args.model: {
@@ -203,6 +213,7 @@ def build_config(args: argparse.Namespace) -> HarnessConfig:
         )
 
     return HarnessConfig(
+        api_key=api_key,
         command=COMMANDS[args.harness],
         environment=environment,
         gateway_url=gateway_url,
@@ -315,11 +326,10 @@ async def run(args: argparse.Namespace) -> None:
                 client_capabilities=capabilities,
             )
             if config.gateway_url:
-                api_key = config.environment.get(args.api_key_env) or "dummy"
                 headers = (
-                    {"x-api-key": api_key}
+                    {"x-api-key": config.api_key}
                     if args.harness == "claude"
-                    else {"Authorization": f"Bearer {api_key}"}
+                    else {"Authorization": f"Bearer {config.api_key}"}
                 )
                 gateway = {
                     "baseUrl": config.gateway_url,
