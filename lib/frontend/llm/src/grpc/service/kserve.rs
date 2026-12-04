@@ -691,6 +691,7 @@ impl GrpcInferenceService for KserveTransport {
         let (metadata, _extensions, request_stream) = request.into_parts();
         let mut request_stream = request_stream;
         let state = self.state.clone();
+        let lifecycle = self.lifecycle.clone();
         let template = self.request_template.clone();
         let output = async_stream::try_stream! {
             let _permit = permit;
@@ -712,6 +713,13 @@ impl GrpcInferenceService for KserveTransport {
                         request
                     }
                 };
+
+                // Each message is a new inference. A draining frontend takes none:
+                // the stream holds an in-flight permit, so serving on would keep
+                // the drain waiting until its timeout.
+                if !lifecycle.is_ready() {
+                    Err::<(), Status>(Status::unavailable("Service is not ready"))?;
+                }
 
                 // Must keep track of 'request_id' which will be returned in corresponding response
                 let request_id = request.id.clone();
