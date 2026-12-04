@@ -133,9 +133,7 @@ pub(super) fn routing_hints<R: NvExtProvider>(
         strict_priority,
         priority,
         lora_name,
-        base_model_name: None,
-        lora_source_uri: None,
-        lora_resolution_version: None,
+        runtime_lora: Default::default(),
         cache_namespace,
         allowed_worker_ids: None,
         routing_constraints: nvext
@@ -379,16 +377,13 @@ impl RequestScope {
                     prefill_dp_rank,
                     expected_output_tokens,
                     lora_name,
-                    base_model_name,
-                    lora_source_uri,
-                    lora_resolution_version,
                     cache_namespace,
                     priority_jump,
                     strict_priority,
                     priority,
                     allowed_worker_ids,
                     routing_constraints,
-                } keep {}
+                } keep { runtime_lora }
             );
         }
 

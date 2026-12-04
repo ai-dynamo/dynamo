@@ -23,7 +23,7 @@ use dynamo_backend_common::{
 
 use dynamo_kv_events::zmq_wire::IMAGE_ROUTING_UUID_PREFIX;
 
-use dynamo_backend_common::transport::PromptField;
+use dynamo_backend_common::transport::v14::PromptField;
 
 use crate::client::{self, ModelLimits};
 use crate::disagg;

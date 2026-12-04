@@ -192,6 +192,7 @@ impl OAIChatLikeRequest for SpeculativePrefillRequest {
 /// If preprocessing admission is full, the optional warmup is skipped.
 ///
 /// When the flag is not set, returns the stream unmodified with zero overhead.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_wrap_stream(
     stream: Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>>,
     request: &NvCreateChatCompletionRequest,
@@ -202,6 +203,7 @@ pub(super) fn maybe_wrap_stream(
     formatter: &Arc<dyn OAIPromptFormatter>,
     tokenizer: &Arc<dyn Tokenizer>,
     tasks: &PrefillTasks,
+    runtime_lora: bool,
 ) -> Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>> {
     let enabled = request
         .nvext
@@ -210,7 +212,7 @@ pub(super) fn maybe_wrap_stream(
         .and_then(|hints| hints.speculative_prefill)
         .unwrap_or(false);
 
-    if !enabled || super::has_custom_content(request) {
+    if !enabled || runtime_lora || super::has_custom_content(request) {
         return stream;
     }
 
@@ -775,6 +777,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_lora_hint_preserves_response_without_starting_base_warmup() {
+        let (formatter, tokenizer) = sample_model_parts();
+        let backend = Arc::new(StallingBackend::default());
+        let engine: Arc<BackendEngine> = backend.clone();
+        let tasks = test_tasks(None);
+        let request = chat_request(true);
+        let wrapped = maybe_wrap_stream(
+            upstream(),
+            &request,
+            "runtime-lora-warmup",
+            &engine,
+            &formatter,
+            &tokenizer,
+            &tasks,
+            true,
+        );
+        assert_eq!(wrapped.collect::<Vec<_>>().await.len(), 2);
+        assert!(tasks.tracker.is_empty());
+        assert_eq!(backend.generate_calls(), 0);
+    }
+
+    #[tokio::test]
     async fn warmup_tokens_preserve_deepseek_rendering_settings() {
         let tokenizer = byte_fallback_tokenizer();
         let formatter: Arc<dyn OAIPromptFormatter> = Arc::new(DeepSeekV41Formatter);
@@ -826,6 +850,7 @@ mod tests {
                 &formatter,
                 &tokenizer,
                 &tasks,
+                false,
             );
             let items: Vec<_> = wrapped.collect().await;
             assert_eq!(text_of(&items), "everest is 8849 m tall.");
@@ -888,6 +913,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         let items: Vec<_> = wrapped.collect().await;
         assert_eq!(text_of(&items), "everest is 8849 m tall.");
@@ -964,6 +990,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         let items: Vec<_> = wrapped.collect().await;
         assert_eq!(text_of(&items), "everest is 8849 m tall.");
@@ -1069,6 +1096,7 @@ mod tests {
                 &formatter,
                 &tokenizer,
                 &tasks,
+                false,
             );
             assert_eq!(wrapped.collect::<Vec<_>>().await.len(), 2);
             wait_for_dispatch(&entered).await;
@@ -1111,6 +1139,7 @@ mod tests {
                     &formatter,
                     &tokenizer,
                     &replacement,
+                    false,
                 );
                 assert_eq!(wrapped.collect::<Vec<_>>().await.len(), 2);
                 replacement.tracker.close();
@@ -1147,6 +1176,7 @@ mod tests {
                 &normal_formatter,
                 &tokenizer,
                 &replacement,
+                false,
             );
             assert_eq!(wrapped.collect::<Vec<_>>().await.len(), 2);
             wait_for_dispatch(&backend.dispatched).await;
@@ -1338,6 +1368,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
         let items: Vec<_> = wrapped.collect().await;
@@ -1377,6 +1408,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
         assert_eq!(tracker.len(), 1);
@@ -1405,6 +1437,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1459,6 +1492,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1513,6 +1547,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1560,6 +1595,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1609,6 +1645,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1652,6 +1689,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
@@ -1697,6 +1735,7 @@ mod tests {
             &formatter,
             &tokenizer,
             &tasks,
+            false,
         );
         drop(engine);
 
