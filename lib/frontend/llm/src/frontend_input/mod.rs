@@ -476,12 +476,11 @@ async fn host_and_run(
     engine_config: EngineConfig,
     plugins: RouterPluginBuilder,
     tls: Option<TlsAcceptor>,
-    caller_route_extensions: Vec<FrontendRouteExtension>,
+    route_extensions: Vec<FrontendRouteExtension>,
 ) -> anyhow::Result<()> {
     let model = engine_config.local_model();
 
-    let all_extensions = caller_route_extensions;
-    if matches!(setup.system_routes, SystemRoutesMode::None) && !all_extensions.is_empty() {
+    if matches!(setup.system_routes, SystemRoutesMode::None) && !route_extensions.is_empty() {
         anyhow::bail!(
             "frontend route extensions are not supported by input '{}'",
             input.name()
@@ -502,9 +501,11 @@ async fn host_and_run(
     // background tasks or attaching metrics to the runtime.
     let (host_system_server, embedded_system_routes) = match &setup.system_routes {
         SystemRoutesMode::None => (None, None),
-        SystemRoutesMode::Embedded => (None, Some(frontend.build_system_routes(&all_extensions)?)),
+        SystemRoutesMode::Embedded => {
+            (None, Some(frontend.build_system_routes(&route_extensions)?))
+        }
         SystemRoutesMode::HostServed(addr) => {
-            let system = frontend.build_system_routes(&all_extensions)?;
+            let system = frontend.build_system_routes(&route_extensions)?;
             // Echo x-request-id, as an input does on the listener it embeds these on.
             let router = system_trace_layer(system.router)
                 .layer(axum::middleware::from_fn(echo_request_id_header));

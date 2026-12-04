@@ -9,9 +9,7 @@ use dynamo_runtime::DistributedRuntime;
 
 use crate::{
     entrypoint::EngineConfig,
-    frontend_input::{
-        FrontendInput, InProcessModelName, InputHost, InputSetup, run_frontend_input,
-    },
+    frontend_input::{FrontendInput, InputHost, InputSetup, run_frontend_input},
     http::service::{
         FrontendRouteExtension,
         service_v2::{self, HostedHttpService},
@@ -84,8 +82,7 @@ impl FrontendInput for HttpInput {
             .require_generate_capabilities(service_v2::generate_engine_capabilities(false)?)
             .enable_systemone(config.frontend_api_config().systemone_enabled())
             .enable_chat_engine_factory()
-            .embed_system_routes()
-            .in_process_model_name(InProcessModelName::Display);
+            .embed_system_routes();
         Ok(())
     }
 
