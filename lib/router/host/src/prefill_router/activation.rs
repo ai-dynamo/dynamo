@@ -17,7 +17,7 @@ use dynamo_runtime::{
 
 use super::{
     PrefillBinding, PrefillBuildContext, PrefillEndpointProvider, PrefillKvRouterArgs,
-    PrefillLifecycleState, PrefillRouter,
+    PrefillLifecycleState, PrefillRouter, PrefillRouterArgs,
 };
 
 use crate::{
@@ -142,14 +142,14 @@ impl PrefillRouter {
         load_thresholds: LoadThresholdHandle,
         parent_token: tokio_util::sync::CancellationToken,
     ) -> Arc<Self> {
-        Self::new_with_selection_policy(
-            Some(activation_rx),
+        Self::new_with_selection_policy(PrefillRouterArgs {
+            activation_rx: Some(activation_rx),
             provider,
             decode_router_mode,
-            false,
+            decode_supports_prefill_cancellation: false,
             kv_cache_block_size,
             kv_router_config,
-            SelectionPolicySource::Registry,
+            selection_policy: SelectionPolicySource::Registry,
             prefill_load_estimator,
             session_affinity_ttl_secs,
             session_affinity_mode,
@@ -157,8 +157,8 @@ impl PrefillRouter {
             namespace,
             load_thresholds,
             parent_token,
-            None,
-        )
+            task_guard: None,
+        })
     }
 }
 
@@ -195,24 +195,24 @@ impl PrefillRouter {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
-    pub fn new_with_selection_policy(
-        activation_rx: Option<oneshot::Receiver<Endpoint>>,
-        provider: Arc<dyn PrefillEndpointProvider>,
-        decode_router_mode: RouterMode,
-        decode_supports_prefill_cancellation: bool,
-        kv_cache_block_size: u32,
-        kv_router_config: Option<KvRouterConfig>,
-        selection_policy: SelectionPolicySource,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        session_affinity_ttl_secs: Option<u64>,
-        session_affinity_mode: SessionAffinityMode,
-        model_name: String,
-        namespace: String,
-        load_thresholds: LoadThresholdHandle,
-        parent_token: tokio_util::sync::CancellationToken,
-        task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
-    ) -> Arc<Self> {
+    pub fn new_with_selection_policy(args: PrefillRouterArgs) -> Arc<Self> {
+        let PrefillRouterArgs {
+            activation_rx,
+            provider,
+            decode_router_mode,
+            decode_supports_prefill_cancellation,
+            kv_cache_block_size,
+            kv_router_config,
+            selection_policy,
+            prefill_load_estimator,
+            session_affinity_ttl_secs,
+            session_affinity_mode,
+            model_name,
+            namespace,
+            load_thresholds,
+            parent_token,
+            task_guard,
+        } = args;
         let cancel_token = parent_token.child_token();
         let (target_tx, target_rx) = watch::channel(None);
         let conditional_disagg_policy = make_conditional_disagg_policy(
@@ -311,9 +311,9 @@ impl PrefillRouter {
         let endpoint_id = endpoint.id();
         let client = target.client(context.parent_token.clone()).await?;
 
-        // Start runtime config watcher for this endpoint (needed for prefill_worker_info)
-        // This must be done before creating the router so bootstrap info is available
-        context
+        // The hop reads the selected worker's runtime config from this watch on every
+        // request, so the binding keeps it alive for as long as it routes.
+        let runtime_configs = context
             .provider
             .get_or_create_runtime_config_watcher(endpoint)
             .await?;
@@ -435,6 +435,7 @@ impl PrefillRouter {
             target_id,
             endpoint_id,
             router,
+            runtime_configs,
             prefill_router_mode,
             encoder_result_requires_prefill: advertisement.encoder_result_requires_prefill,
         })
@@ -1018,23 +1019,23 @@ mod tests {
                 excludes_images: false,
             })
         };
-        let router = PrefillRouter::new_with_selection_policy(
-            None,
-            Arc::new(TestEndpointProvider::default()),
-            RouterMode::RoundRobin,
-            false,
-            16,
-            None,
-            SelectionPolicySource::Registry,
-            None,
-            None,
-            SessionAffinityMode::Hard,
-            "test-model".into(),
+        let router = PrefillRouter::new_with_selection_policy(PrefillRouterArgs {
+            activation_rx: None,
+            provider: Arc::new(TestEndpointProvider::default()),
+            decode_router_mode: RouterMode::RoundRobin,
+            decode_supports_prefill_cancellation: false,
+            kv_cache_block_size: 16,
+            kv_router_config: None,
+            selection_policy: SelectionPolicySource::Registry,
+            prefill_load_estimator: None,
+            session_affinity_ttl_secs: None,
+            session_affinity_mode: SessionAffinityMode::Hard,
+            model_name: "test-model".into(),
             namespace,
-            LoadThresholdHandle::new(Default::default()),
-            drt.child_token(),
-            None,
-        );
+            load_thresholds: LoadThresholdHandle::new(Default::default()),
+            parent_token: drt.child_token(),
+            task_guard: None,
+        });
         let (admissions, admitted_ids) = watch::channel(vec![ids[0]]);
         router.set_target(Some(target(1, 64, admitted_ids)));
         await_activation(&router, 0).await;
@@ -1362,23 +1363,23 @@ mod tests {
             .component("workers")
             .unwrap()
             .endpoint("prefill");
-        let router = PrefillRouter::new_with_selection_policy(
-            None,
-            Arc::new(TestEndpointProvider::default()),
-            RouterMode::KV,
-            false,
-            64,
-            Some(kv_config),
-            SelectionPolicySource::Registry,
-            None,
-            None,
-            SessionAffinityMode::Hard,
-            "test-model".into(),
+        let router = PrefillRouter::new_with_selection_policy(PrefillRouterArgs {
+            activation_rx: None,
+            provider: Arc::new(TestEndpointProvider::default()),
+            decode_router_mode: RouterMode::KV,
+            decode_supports_prefill_cancellation: false,
+            kv_cache_block_size: 64,
+            kv_router_config: Some(kv_config),
+            selection_policy: SelectionPolicySource::Registry,
+            prefill_load_estimator: None,
+            session_affinity_ttl_secs: None,
+            session_affinity_mode: SessionAffinityMode::Hard,
+            model_name: "test-model".into(),
             namespace,
-            LoadThresholdHandle::new(Default::default()),
-            frontend_runtime.child_token(),
-            None,
-        );
+            load_thresholds: LoadThresholdHandle::new(Default::default()),
+            parent_token: frontend_runtime.child_token(),
+            task_guard: None,
+        });
         let (_admissions, admitted_ids) = watch::channel(vec![worker.instance().id()]);
         router.set_target(Some(WorkerSetTarget::Committed(CommittedWorkerSetTarget {
             group: endpoint.id().to_string(),
@@ -1691,23 +1692,23 @@ mod tests {
             .component("workers")
             .unwrap()
             .endpoint("prefill");
-        let router = PrefillRouter::new_with_selection_policy(
-            None,
-            Arc::new(TestEndpointProvider::default()),
-            RouterMode::KV,
-            false,
-            64,
-            None,
-            SelectionPolicySource::Registry,
-            None,
-            None,
-            SessionAffinityMode::Hard,
-            "test-model".into(),
+        let router = PrefillRouter::new_with_selection_policy(PrefillRouterArgs {
+            activation_rx: None,
+            provider: Arc::new(TestEndpointProvider::default()),
+            decode_router_mode: RouterMode::KV,
+            decode_supports_prefill_cancellation: false,
+            kv_cache_block_size: 64,
+            kv_router_config: None,
+            selection_policy: SelectionPolicySource::Registry,
+            prefill_load_estimator: None,
+            session_affinity_ttl_secs: None,
+            session_affinity_mode: SessionAffinityMode::Hard,
+            model_name: "test-model".into(),
             namespace,
-            LoadThresholdHandle::new(Default::default()),
-            frontend_runtime.child_token(),
-            None,
-        );
+            load_thresholds: LoadThresholdHandle::new(Default::default()),
+            parent_token: frontend_runtime.child_token(),
+            task_guard: None,
+        });
         let (_admissions, admitted_ids) = watch::channel(vec![worker.instance().id()]);
         router.set_target(Some(WorkerSetTarget::Committed(CommittedWorkerSetTarget {
             group: endpoint.id().to_string(),
@@ -1895,23 +1896,23 @@ mod tests {
                 excludes_images: false,
             });
             let target_id = target.id();
-            let router = PrefillRouter::new_with_selection_policy(
-                None,
-                manager.clone(),
-                mode,
-                false,
-                16,
-                None,
-                SelectionPolicySource::Registry,
-                None,
-                None,
-                SessionAffinityMode::Hard,
-                "test-model".into(),
-                namespace.clone(),
-                LoadThresholdHandle::new(Default::default()),
-                drt.child_token(),
-                None,
-            );
+            let router = PrefillRouter::new_with_selection_policy(PrefillRouterArgs {
+                activation_rx: None,
+                provider: manager.clone(),
+                decode_router_mode: mode,
+                decode_supports_prefill_cancellation: false,
+                kv_cache_block_size: 16,
+                kv_router_config: None,
+                selection_policy: SelectionPolicySource::Registry,
+                prefill_load_estimator: None,
+                session_affinity_ttl_secs: None,
+                session_affinity_mode: SessionAffinityMode::Hard,
+                model_name: "test-model".into(),
+                namespace: namespace.clone(),
+                load_thresholds: LoadThresholdHandle::new(Default::default()),
+                parent_token: drt.child_token(),
+                task_guard: None,
+            });
             router.set_target(Some(target));
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !matches!(router.activation_snapshot(), ActivationSnapshot::Active(binding)
