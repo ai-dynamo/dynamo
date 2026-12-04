@@ -319,6 +319,7 @@ RUN set -eux; \
     ldconfig -p | grep -q 'libturbojpeg.so.0'; \
     rm -rf /var/lib/apt/lists/*
 
+{% if context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) %}
 # Layer the released vLLM-Omni package matching the pinned upstream ref while
 # constraining packages already solved in the upstream vLLM image.
 RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target=/tmp/vllm_omni_protected_packages.txt \
@@ -329,6 +330,10 @@ RUN --mount=type=bind,source=./container/deps/vllm/protected_packages.txt,target
     export UV_CACHE_DIR=/root/.cache/uv; \
     export VLLM_OMNI_TARGET_DEVICE={{ device }}; \
     bash /tmp/install_vllm_omni.sh
+{% else %}
+# The vLLM-Omni ref of this device is empty: no vLLM-Omni release supports its
+# base image (see context.yaml), so the Omni layer is left out.
+{% endif %}
 
 {% if device == "xpu" %}
 # Remove conflicting standard triton package for XPU and reinstall triton-xpu
@@ -551,8 +556,13 @@ RUN --mount=type=bind,source=./container/compliance,target=/tmp/compliance/compl
     PYTHONPATH=/tmp/compliance python3 -m compliance.check_pynvvideocodec --pinned 2.2.4
 
 # LMCache 0.5.6 fails on vLLM 0.34; remove once the pin moves to a release that supports it.
+# requirements.vllm.txt leaves LMCache out where it has no wheel; there is nothing to patch then.
 RUN --mount=type=bind,source=./container/deps/vllm/patch_lmcache.py,target=/tmp/patch_lmcache.py \
-    python3 /tmp/patch_lmcache.py
+    if python3 -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('lmcache') else 1)"; then \
+        python3 /tmp/patch_lmcache.py; \
+    else \
+        echo "LMCache is not installed in this image; nothing to patch."; \
+    fi
 {% else %}
 # PyNvVideoCodec decodes on NVDEC through libnvcuvid, so it is inert on a
 # non-NVIDIA device. Drop it from the shared requirements rather than ship an

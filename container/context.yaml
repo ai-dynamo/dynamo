@@ -89,11 +89,18 @@ vllm:
     runtime_image: vllm/vllm-openai
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
     runtime_image_tag: qwen4@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286
-    vllm_omni_ref: "v0.34.0"
+    # No vLLM-Omni release supports this image: 0.34.0, the newest, requires
+    # Python < 3.14 and Transformers < 5.23, and the image runs Python 3.14 with
+    # Transformers 5.24. An empty ref leaves the Omni layer out of the runtime.
+    vllm_omni_ref: ""
     # This image is built without vLLM's KV connectors, so it has no NIXL
     # wheel. The runtime stage installs this release when the base image has
     # none; v1.5.2 is the one vLLM pins in requirements/kv_connectors.txt.
     nixl_ref: v1.5.2
+    # The GPU Memory Service wheel carries a native extension built for the
+    # wheel builder's Python (dynamo.python_version), so it does not install on
+    # this image's Python 3.14. This image is built without it.
+    enable_gpu_memory_service: "false"
     # No baseline_sbom: no validated baseline describes this model-specific
     # image. Leaving it unset attributes the whole image in /legal.
   # Opt-in runtime variants (render.py --variant <name>). Each entry overlays the
@@ -108,6 +115,9 @@ vllm:
         runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
         runtime_image_tag: 20261110-90f0ff8
         baseline_sbom: vllm-base-enterprise-nightly@6622ab1d
+        # This base runs the wheel builder's Python, so it keeps the GPU Memory
+        # Service that the device block above leaves out.
+        enable_gpu_memory_service: "true"
         # vLLM 0.33 base: Omni v0.33.0rc1 caps Transformers below 5.20. Remove
         # these three once the base ships 0.34.
         vllm_omni_ref: "v0.33.0rc1"
