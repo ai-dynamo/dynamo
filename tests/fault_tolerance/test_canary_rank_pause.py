@@ -6,6 +6,10 @@
 To also validate that canary adds signal (vs. always failing), set
 DYN_HEALTH_CHECK_ENABLED=false and re-run one scenario locally: /health
 should stay 200 after SIGSTOP.
+
+The `client_timeouts` scenario also sends requests that time out while the rank
+is paused (DYN-5850). Each timeout cancels the request, and the backend's abort
+yields a `cancelled` frame; that frame must not reset the canary timer.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import dataclasses
 import logging
 import os
 import signal
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -32,6 +37,11 @@ logger = logging.getLogger(__name__)
 PAUSE_DETECT_BUDGET_S = 45
 RESUME_RECOVER_BUDGET_S = 30
 STARTUP_READY_BUDGET_S = 120
+# Client-timeout traffic: the request interval is shorter than the canary wait,
+# so a reset on every cancelled request would keep the canary from firing.
+CLIENT_TIMEOUT_CANARY_WAIT_S = 6
+CLIENT_TIMEOUT_INTERVAL_S = 3.0
+CLIENT_TIMEOUT_S = 2.0
 
 _RANK_PATTERNS: dict[str, tuple[str, ...]] = {
     "trtllm": ("mpi4py.futures.server", "TRTLLM:EngineCore", "tensorrt_llm"),
@@ -52,6 +62,7 @@ class RankPauseScenario:
     backend: str
     base_config_key: str
     system_port_index: int
+    client_timeouts: bool = False
 
 
 def _scenarios_for(backend: str) -> list:
@@ -81,6 +92,14 @@ def _scenarios_for(backend: str) -> list:
 
 SCENARIOS = [
     p for backend in ("trtllm", "vllm", "sglang") for p in _scenarios_for(backend)
+] + [
+    pytest.param(
+        RankPauseScenario(
+            "vllm-agg-client-timeouts", "vllm", "aggregated", 0, client_timeouts=True
+        ),
+        marks=pytest.mark.vllm,
+        id="vllm-agg-client-timeouts",
+    ),
 ]
 
 
@@ -131,6 +150,30 @@ def _health_status(url: str, timeout: float = 2.0) -> int:
         return 0
 
 
+def _send_timing_out_requests(url: str, model: str, stop: threading.Event) -> None:
+    """Send a streaming chat request every interval until `stop` is set.
+
+    The engine is paused, so each request hits the client timeout and the
+    frontend cancels it upstream.
+    """
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_tokens": 16,
+        "stream": True,
+    }
+    while not stop.is_set():
+        try:
+            with requests.post(
+                url, json=payload, stream=True, timeout=CLIENT_TIMEOUT_S
+            ) as resp:
+                for _ in resp.iter_lines():
+                    pass
+        except requests.exceptions.RequestException:
+            pass
+        stop.wait(CLIENT_TIMEOUT_INTERVAL_S)
+
+
 def _wait_for_status(url: str, target: int, deadline_s: float) -> int:
     deadline = time.monotonic() + deadline_s
     last = -1
@@ -171,6 +214,8 @@ def test_canary_detects_rank_pause(
             "DYN_HEALTH_CHECK_ENABLED": "true",
         },
     )
+    if scenario.client_timeouts:
+        config.env["DYN_CANARY_WAIT_TIME"] = str(CLIENT_TIMEOUT_CANARY_WAIT_S)
 
     system_ports = [int(p) for p in dynamo_dynamic_ports.system_ports]
     target_port = system_ports[scenario.system_port_index]
@@ -193,11 +238,27 @@ def test_canary_detects_rank_pause(
         )
         logger.info("[%s] SIGSTOP rank pid=%d", scenario.label, rank_pid)
         os.kill(rank_pid, signal.SIGSTOP)
+        stop_traffic = threading.Event()
+        traffic = None
+        if scenario.client_timeouts:
+            traffic = threading.Thread(
+                target=_send_timing_out_requests,
+                args=(
+                    f"http://localhost:{dynamo_dynamic_ports.frontend_port}/v1/chat/completions",
+                    config.model,
+                    stop_traffic,
+                ),
+                daemon=True,
+            )
+            traffic.start()
         try:
             assert (
                 _wait_for_status(health_url, 503, PAUSE_DETECT_BUDGET_S) == 503
             ), f"[{scenario.label}] canary did not flip /health to 503"
         finally:
+            stop_traffic.set()
+            if traffic is not None:
+                traffic.join(timeout=CLIENT_TIMEOUT_S + CLIENT_TIMEOUT_INTERVAL_S)
             try:
                 os.kill(rank_pid, signal.SIGCONT)
             except ProcessLookupError:

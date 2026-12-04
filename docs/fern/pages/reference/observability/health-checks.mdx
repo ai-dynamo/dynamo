@@ -173,7 +173,9 @@ The worker `/health` and `/live` status is decided in this order:
 
 LLM backends supply a minimal inference request that Dynamo sends through the registered worker
 endpoint. Successful response chunks from normal traffic reset the idle timer, including when client
-delivery fails. This reports engine progress, not completion of every request. For the lifecycle and
+delivery fails. Chunks that arrive after a request was cancelled, such as the `cancelled` frame a
+backend yields when a client times out, do not reset it. This reports engine progress, not
+completion of every request. For the lifecycle and
 rationale, see
 [Observability Architecture](../../developer-guide/knowledge-base/concepts/observability-architecture.md#active-worker-health-checks).
 

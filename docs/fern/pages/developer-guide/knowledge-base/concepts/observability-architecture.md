@@ -118,7 +118,8 @@ different default; see
 [vLLM-Omni Health Checks](../../../reference/observability/health-checks.mdx#vllm-omni-health-checks).
 
 1. **Observe successful activity.** A response chunk without an error, or a clean end of stream,
-   marks the endpoint ready and resets its idle timer.
+   marks the endpoint ready and resets its idle timer. Chunks and stream ends after the request was
+   cancelled do not count, because the backend's abort produces them, not the engine.
 2. **Wait for the endpoint to become idle.** If no successful activity arrives for
    `DYN_CANARY_WAIT_TIME`, the endpoint's timer expires.
 3. **Send the backend canary payload.** Dynamo sends the backend's minimal health-check payload
