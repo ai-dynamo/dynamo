@@ -269,6 +269,14 @@ impl DiscoveryMetadata {
         self.event_sources.values().cloned().collect()
     }
 
+    /// A copy that holds only the model cards.
+    pub fn model_cards_only(&self) -> Self {
+        Self {
+            model_cards: self.model_cards.clone(),
+            ..Self::new()
+        }
+    }
+
     /// Get all registered instances (endpoints, model cards, and event channels)
     pub fn get_all(&self) -> Vec<DiscoveryInstance> {
         self.endpoints

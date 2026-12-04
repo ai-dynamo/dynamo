@@ -1067,6 +1067,11 @@ pub mod discovery {
 
     /// Kube discovery mode: "pod" (default) or "container" (each container registers independently)
     pub const DYN_KUBE_DISCOVERY_MODE: &str = "DYN_KUBE_DISCOVERY_MODE";
+
+    /// Pod mode only, default off. When truthy, this process's discovery daemon publishes the
+    /// model cards of a worker whose Pod is starting (not ready, not terminating) before the Pod
+    /// is ready. Its endpoints, event channels and event sources still wait for readiness.
+    pub const DYN_KUBE_DISCOVERY_EARLY_CARDS: &str = "DYN_KUBE_DISCOVERY_EARLY_CARDS";
 }
 
 /// CUDA and GPU environment variables
@@ -1339,6 +1344,7 @@ mod tests {
             // Discovery
             discovery::DYN_DISCOVERY_BACKEND,
             discovery::DYN_KUBE_DISCOVERY_MODE,
+            discovery::DYN_KUBE_DISCOVERY_EARLY_CARDS,
             // CUDA
             cuda::DYN_FATBIN_PATH,
             // Build

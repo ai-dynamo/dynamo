@@ -20,6 +20,9 @@ pub(super) struct CachedCrMetadata {
 pub(super) struct ReadyEntry {
     pub(super) instance_id: u64,
     pub(super) pod_uid: String,
+    /// False for a starting Pod (not ready, not terminating), which publishes only its model
+    /// cards. Only `DYN_KUBE_DISCOVERY_EARLY_CARDS` lists starting Pods.
+    pub(super) ready: bool,
 }
 
 impl ReadyEntry {
@@ -27,6 +30,15 @@ impl ReadyEntry {
         Self {
             instance_id,
             pod_uid,
+            ready: true,
+        }
+    }
+
+    pub(super) fn starting(instance_id: u64, pod_uid: String) -> Self {
+        Self {
+            instance_id,
+            pod_uid,
+            ready: false,
         }
     }
 }
@@ -41,7 +53,8 @@ struct ReadinessContribution {
 ///
 /// EndpointSlices can temporarily duplicate a Pod while they are resharded. The
 /// reverse index keeps the Pod ready until every identical contribution is gone.
-/// Conflicting Pod incarnations for the same CR key fail closed.
+/// A ready contribution outranks a starting one. Conflicting Pod incarnations for
+/// the same CR key fail closed.
 #[derive(Default)]
 pub(super) struct ReadinessIndex {
     by_object: HashMap<String, HashSet<ReadinessContribution>>,
@@ -105,15 +118,21 @@ impl ReadinessIndex {
 
     pub(super) fn resolved(&self, cr_key: &str) -> Option<ReadyEntry> {
         let entries = self.by_cr_key.get(cr_key)?;
-        if entries.len() != 1 {
+        // Starting contributions count only when no contribution is ready, so a ready Pod
+        // resolves exactly as it does when starting Pods are not listed.
+        let ready = entries.keys().any(|entry| entry.ready);
+        let mut incarnations = entries.keys().filter(|entry| entry.ready == ready);
+        let resolved = incarnations.next()?;
+        let others = incarnations.count();
+        if others != 0 {
             tracing::warn!(
                 cr_key,
-                incarnations = entries.len(),
+                incarnations = others + 1,
                 "Conflicting readiness contributions; excluding worker"
             );
             return None;
         }
-        entries.keys().next().cloned()
+        Some(resolved.clone())
     }
 
     pub(super) fn resolved_entries(&self) -> HashMap<String, ReadyEntry> {
@@ -258,8 +277,12 @@ impl JoinTable {
             return;
         };
 
-        self.known
-            .insert(ready.instance_id, cached.metadata.clone());
+        let metadata = if ready.ready {
+            cached.metadata.clone()
+        } else {
+            Arc::new(cached.metadata.model_cards_only())
+        };
+        self.known.insert(ready.instance_id, metadata);
     }
 }
 
@@ -548,6 +571,215 @@ mod tests {
             publication.state_changes.as_slice(),
             [StateChange::Upsert(500, _)]
         ));
+    }
+
+    fn starting(instance_id: u64, pod_uid: &str) -> ReadyEntry {
+        ReadyEntry::starting(instance_id, pod_uid.to_string())
+    }
+
+    /// A CR for instance 1 that registers one record of each kind.
+    fn cached_worker(owner_pod_uid: &str) -> CachedCrMetadata {
+        use crate::discovery::{EventScope, EventTransport};
+
+        let scope = EventScope::Namespace {
+            name: "ns".to_string(),
+        };
+        let mut metadata = DiscoveryMetadata::new();
+        metadata
+            .register_endpoint(DiscoveryInstance::Endpoint(Instance {
+                namespace: "ns".to_string(),
+                component: "comp".to_string(),
+                endpoint: "ep".to_string(),
+                instance_id: 1,
+                transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+            }))
+            .unwrap();
+        metadata
+            .register_model_card(DiscoveryInstance::Model {
+                namespace: "ns".to_string(),
+                component: "comp".to_string(),
+                endpoint: "ep".to_string(),
+                instance_id: 1,
+                card_json: serde_json::json!({"display_name": "model"}),
+                model_suffix: None,
+            })
+            .unwrap();
+        metadata
+            .register_event_channel(DiscoveryInstance::EventChannel {
+                scope: scope.clone(),
+                topic: "kv-events".to_string(),
+                instance_id: 1,
+                transport: EventTransport::zmq("tcp://127.0.0.1:5555"),
+            })
+            .unwrap();
+        metadata
+            .register_event_source(DiscoveryInstance::EventSource {
+                scope,
+                topic: "kv-events".to_string(),
+                publisher_id: 1,
+                metadata: serde_json::json!({}),
+            })
+            .unwrap();
+        CachedCrMetadata {
+            metadata: Arc::new(metadata),
+            uid: Some("C1".to_string()),
+            owner_pod_uid: Some(owner_pod_uid.to_string()),
+            resource_version: None,
+        }
+    }
+
+    /// The records a publication adds (`+kind`) and removes (`-kind`), sorted.
+    fn record_changes(publication: &Publication) -> Vec<String> {
+        let kind = |id: &DiscoveryInstanceId| match id {
+            DiscoveryInstanceId::Endpoint(_) => "endpoint",
+            DiscoveryInstanceId::Model(_) => "model",
+            DiscoveryInstanceId::EventChannel(_) => "event_channel",
+            DiscoveryInstanceId::EventSource(_) => "event_source",
+        };
+        let mut changes: Vec<String> = publication
+            .events
+            .iter()
+            .map(|event| match event {
+                DiscoveryEvent::Added(instance) => format!("+{}", kind(&instance.id())),
+                DiscoveryEvent::Removed(id) => format!("-{}", kind(id)),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        changes.sort();
+        changes
+    }
+
+    /// How many endpoints, model cards, event channels and event sources the publication
+    /// upserts for instance 1.
+    fn upserted(publication: &Publication) -> (usize, usize, usize, usize) {
+        let [StateChange::Upsert(1, metadata)] = publication.state_changes.as_slice() else {
+            panic!("expected one upsert of instance 1");
+        };
+        (
+            metadata.get_all_endpoints().len(),
+            metadata.get_all_model_cards().len(),
+            metadata.get_all_event_channels().len(),
+            metadata.get_all_event_sources().len(),
+        )
+    }
+
+    #[test]
+    fn starting_pod_publishes_only_its_model_cards_until_ready() {
+        let mut table = JoinTable::new();
+        let readiness = |entry: ReadyEntry| HashMap::from([("worker".to_string(), entry)]);
+
+        // Starting, then the CR arrives: the card alone.
+        assert!(
+            apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)))
+                .events
+                .is_empty()
+        );
+        let publication = apply_crs(
+            &mut table,
+            HashMap::from([("worker".to_string(), cached_worker(TEST_POD_UID))]),
+        );
+        assert_eq!(record_changes(&publication), ["+model"]);
+        assert_eq!(upserted(&publication), (0, 1, 0, 0));
+
+        // Ready: the rest, and the card is neither removed nor added again.
+        let publication = apply_readiness(&mut table, readiness(ready(1, TEST_POD_UID)));
+        assert_eq!(
+            record_changes(&publication),
+            ["+endpoint", "+event_channel", "+event_source"]
+        );
+        assert_eq!(upserted(&publication), (1, 1, 1, 1));
+
+        // Not ready again, but not terminating: the card stays.
+        let publication = apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)));
+        assert_eq!(
+            record_changes(&publication),
+            ["-endpoint", "-event_channel", "-event_source"]
+        );
+        assert_eq!(upserted(&publication), (0, 1, 0, 0));
+
+        // Terminating: extraction drops the entry, and the card goes too.
+        let publication = apply_readiness(&mut table, HashMap::new());
+        assert_eq!(record_changes(&publication), ["-model"]);
+        assert!(matches!(
+            publication.state_changes.as_slice(),
+            [StateChange::Remove(1)]
+        ));
+    }
+
+    #[test]
+    fn ready_pod_that_terminates_removes_every_record() {
+        let mut table = JoinTable::new();
+        apply_readiness(
+            &mut table,
+            HashMap::from([("worker".to_string(), ready(1, TEST_POD_UID))]),
+        );
+        apply_crs(
+            &mut table,
+            HashMap::from([("worker".to_string(), cached_worker(TEST_POD_UID))]),
+        );
+
+        let publication = apply_readiness(&mut table, HashMap::new());
+        assert_eq!(
+            record_changes(&publication),
+            ["-endpoint", "-event_channel", "-event_source", "-model"]
+        );
+    }
+
+    #[test]
+    fn starting_pod_needs_the_cr_of_its_own_incarnation() {
+        let mut table = JoinTable::new();
+        apply_readiness(
+            &mut table,
+            HashMap::from([("worker".to_string(), starting(1, "U2"))]),
+        );
+
+        let publication = apply_crs(
+            &mut table,
+            HashMap::from([("worker".to_string(), cached_worker("U1"))]),
+        );
+        assert!(publication.events.is_empty());
+        assert!(publication.state_changes.is_empty());
+        assert!(!table.known.contains_key(&1));
+
+        let publication = apply_crs(
+            &mut table,
+            HashMap::from([("worker".to_string(), cached_worker("U2"))]),
+        );
+        assert_eq!(record_changes(&publication), ["+model"]);
+    }
+
+    #[test]
+    fn readiness_index_prefers_a_ready_contribution_to_a_starting_one() {
+        let mut index = ReadinessIndex::default();
+        index.replace_object(
+            "slice-a".to_string(),
+            vec![("worker".to_string(), ready(1, TEST_POD_UID))],
+        );
+        index.replace_object(
+            "slice-b".to_string(),
+            vec![("worker".to_string(), starting(1, TEST_POD_UID))],
+        );
+        assert_eq!(index.resolved("worker"), Some(ready(1, TEST_POD_UID)));
+
+        index.remove_object("slice-a");
+        assert_eq!(index.resolved("worker"), Some(starting(1, TEST_POD_UID)));
+
+        // A starting incarnation does not conflict with a ready one, as when starting
+        // Pods were not listed.
+        index.replace_object(
+            "slice-a".to_string(),
+            vec![("worker".to_string(), ready(1, "U2"))],
+        );
+        assert_eq!(index.resolved("worker"), Some(ready(1, "U2")));
+
+        // Two starting incarnations fail closed.
+        index.replace_object(
+            "slice-a".to_string(),
+            vec![("worker".to_string(), starting(1, "U2"))],
+        );
+        assert_eq!(index.resolved("worker"), None);
     }
 
     #[test]
