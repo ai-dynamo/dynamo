@@ -738,9 +738,11 @@ The profiler generates plots to visualize performance data:
 
 ## Runtime Profiling
 
-SGLang and vLLM workers expose profiling endpoints for runtime performance
-analysis. SGLang accepts `output_dir`, `start_step`, and `num_steps`; vLLM
-accepts the optional `profile_prefix` field instead:
+SGLang, TensorRT-LLM, and vLLM workers expose profiling endpoints on the worker's
+system port (`DYN_SYSTEM_PORT`, `9090` in these examples). Start profiling, send
+inference requests to the running worker, and stop profiling to flush the trace.
+
+For SGLang, pass `output_dir`, `start_step`, or `num_steps` when starting a profile.
 
 ```bash
 # Start profiling
@@ -754,7 +756,36 @@ curl -X POST http://localhost:9090/engine/control/start_profile \
 curl -X POST http://localhost:9090/engine/control/stop_profile
 ```
 
-For vLLM, start profiling with a prefix:
+For TensorRT-LLM, the endpoints are available on Python LLM workers launched
+with `python3 -m dynamo.trtllm` in aggregated, prefill, decode, or multimodal
+encode mode. Diffusion workers and the experimental Rust sidecar have no
+runtime profiling endpoints. Set `DYN_SYSTEM_PORT=9090` when launching the
+worker to enable the system port used in these examples.
+
+All fields are optional. The installed TensorRT-LLM version supplies the
+defaults for omitted fields.
+
+| Field | Description | TensorRT-LLM support |
+|-------|-------------|----------------------|
+| `output_dir` | Non-empty trace directory path on the worker. | Releases with runtime profiling, including `1.4.0rc5`. |
+| `num_steps` | Engine iterations to capture before stopping automatically. Must be a positive integer. | Releases with runtime profiling, including `1.4.0rc5`. |
+| `start_step` | Engine iterations to skip before capturing. Must be a non-negative integer. | Releases with runtime profiling, including `1.4.0rc5`. |
+| `activities` | Non-empty list of case-insensitive activity names, such as `["CPU", "GPU"]`. | Releases with runtime profiling, including `1.4.0rc5`. |
+| `with_stack` | Include stack traces. | Newer builds that expose this field. |
+| `record_shapes` | Record operator input shapes. | Newer builds that expose this field. |
+| `profile_memory` | Track tensor memory allocation and deallocation. | Newer builds that expose this field. |
+| `profile_prefix` | Trace filename prefix of up to 200 UTF-8 bytes. | Newer builds that expose this field. |
+
+To capture 10 engine iterations on a TensorRT-LLM worker, start profiling and
+send inference requests.
+
+```bash
+curl -X POST http://localhost:9090/engine/control/start_profile \
+  -H "Content-Type: application/json" \
+  -d '{"output_dir": "./profiler_output", "num_steps": 10, "activities": ["CPU", "GPU"]}'
+```
+
+For vLLM, pass the optional `profile_prefix` field when starting a profile.
 
 ```bash
 curl -X POST http://localhost:9090/engine/control/start_profile \
