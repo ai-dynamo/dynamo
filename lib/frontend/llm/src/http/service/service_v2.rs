@@ -596,43 +596,64 @@ impl State {
         self.service_observer.is_ready()
     }
 
+    /// The HTTP inference routes that serve the engines of `set`, each with whether the set
+    /// has the engine. A tensor-only set has no HTTP inference route, and neither has a set
+    /// without a public engine, such as a dedicated Encode or Prefill set.
+    fn worker_set_http_routes(
+        &self,
+        set: &dynamo_discovery::WorkerSet,
+    ) -> [(bool, EndpointType); 14] {
+        [
+            (set.has_chat_engine(), EndpointType::Chat),
+            (
+                set.has_chat_engine() && self.responses_api_enabled,
+                EndpointType::Responses,
+            ),
+            (
+                set.has_chat_engine() && self.anthropic_api_enabled,
+                EndpointType::AnthropicMessages,
+            ),
+            (set.has_completions_engine(), EndpointType::Completion),
+            (set.has_embeddings_engine(), EndpointType::Embedding),
+            (set.has_classify_engine(), EndpointType::Classify),
+            (set.has_pooling_engine(), EndpointType::Pooling),
+            (set.has_rerank_engine(), EndpointType::Rerank),
+            (set.has_images_engine(), EndpointType::Images),
+            (set.has_videos_engine(), EndpointType::Videos),
+            (set.has_audios_engine(), EndpointType::Audios),
+            (
+                set.has_transcriptions_engine(),
+                EndpointType::Transcriptions,
+            ),
+            (set.has_realtime_engine(), EndpointType::Realtime),
+            (
+                set.has_generate_engine()
+                    && (self.generate_api_enabled || !self.systemone_enabled()),
+                EndpointType::Generate,
+            ),
+        ]
+    }
+
+    /// Whether every HTTP route that serves an engine of `set` is enabled. A set with no HTTP
+    /// engine passes.
+    pub(crate) fn worker_set_http_routes_enabled(&self, set: &dynamo_discovery::WorkerSet) -> bool {
+        self.worker_set_http_routes(set)
+            .iter()
+            .all(|(has_engine, endpoint)| !*has_engine || self.flags.get(endpoint))
+    }
+
     /// Check the model's local HTTP routes independently of process readiness.
     /// Tensor-only models have no HTTP inference route. Every HTTP engine
     /// registered for this model must have its corresponding route enabled.
     pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
-        let routes = [
-            (model.has_chat_engine(), EndpointType::Chat),
-            (
-                model.has_chat_engine() && self.responses_api_enabled,
-                EndpointType::Responses,
-            ),
-            (
-                model.has_chat_engine() && self.anthropic_api_enabled,
-                EndpointType::AnthropicMessages,
-            ),
-            (model.has_completions_engine(), EndpointType::Completion),
-            (model.has_embeddings_engine(), EndpointType::Embedding),
-            (model.has_classify_engine(), EndpointType::Classify),
-            (model.has_pooling_engine(), EndpointType::Pooling),
-            (model.has_rerank_engine(), EndpointType::Rerank),
-            (model.has_images_engine(), EndpointType::Images),
-            (model.has_videos_engine(), EndpointType::Videos),
-            (model.has_audios_engine(), EndpointType::Audios),
-            (
-                model.has_transcriptions_engine(),
-                EndpointType::Transcriptions,
-            ),
-            (model.has_realtime_engine(), EndpointType::Realtime),
-            (
-                model.has_generate_engine()
-                    && (self.generate_api_enabled || !self.systemone_enabled()),
-                EndpointType::Generate,
-            ),
-        ];
-        routes.iter().any(|(has_engine, _)| *has_engine)
-            && routes
+        let sets = model.worker_sets();
+        sets.iter().any(|set| {
+            self.worker_set_http_routes(set)
                 .iter()
-                .all(|(has_engine, endpoint)| !*has_engine || self.flags.get(endpoint))
+                .any(|(has_engine, _)| *has_engine)
+        }) && sets
+            .iter()
+            .all(|set| self.worker_set_http_routes_enabled(set))
     }
 
     pub fn start_draining(&self) {
@@ -1461,6 +1482,17 @@ impl HttpServiceConfigBuilder {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             system_router = system_router.merge(route);
         }
+        // A 503 is expected until the frontend has admitted the worker, so the probe is
+        // traced at debug and a 503 is not logged as a failure.
+        let (admission_docs, admission_router) =
+            super::health::worker_admission_router(state.clone());
+        append_route_docs(&mut all_docs, &mut seen_route_docs, admission_docs)?;
+        let admission_router = admission_router.layer(
+            TraceLayer::new_for_http()
+                .make_span_with(make_system_request_span)
+                .on_failure(()),
+        );
+
         // Inference routes (completions, chat, embeddings, etc.) — info-level spans
         let endpoint_routes = HttpServiceConfigBuilder::get_endpoints_router(
             state.clone(),
@@ -1550,7 +1582,9 @@ impl HttpServiceConfigBuilder {
                 .on_response(on_response),
         );
 
-        let router = system_router.merge(inference_router);
+        let router = system_router
+            .merge(admission_router)
+            .merge(inference_router);
 
         // Return protocol-compatible JSON errors for unmatched routes. Register this router
         // outside `track_inflight_inference` so unmatched requests do not acquire an
@@ -4105,6 +4139,33 @@ mod tests {
             )
             .await;
         }
+    }
+
+    /// The inference listener serves the worker admission route. A worker that the frontend
+    /// does not know gets the route's `503`, not the `404` of an unmatched path.
+    #[tokio::test]
+    async fn worker_admission_route_is_served_on_the_inference_listener() {
+        use tower::ServiceExt;
+
+        let service = HttpService::builder().build().unwrap();
+        let response = service
+            .router
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/v1/workers/7/admitted")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
     }
 
     #[test]

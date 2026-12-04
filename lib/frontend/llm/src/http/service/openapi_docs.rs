@@ -477,6 +477,55 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
         method.to_lowercase(),
         path.replace('/', "_").trim_matches('_')
     );
+    if route.openapi_kind() == Some(OpenApiRouteKind::WorkerAdmission) {
+        use utoipa::openapi::{
+            Required,
+            path::{ParameterBuilder, ParameterIn},
+        };
+        return OperationBuilder::new()
+            .operation_id(Some(operation_id))
+            .summary(Some("Check whether this frontend has admitted a worker"))
+            .description(Some(
+                "Experimental. Reports whether this frontend replica has completed admission of \
+                 one worker instance: the frontend has discovered the worker, has committed it \
+                 to a pipeline, can dispatch to it, and has enabled the HTTP routes of that \
+                 pipeline. The frontend answers from its own state and sends nothing to the \
+                 worker. A worker that automatic routing still leaves out can be admitted. The \
+                 answer covers the named worker only, not a worker of another role that a \
+                 request also needs. Each frontend replica answers for itself.",
+            ))
+            .parameter(
+                ParameterBuilder::new()
+                    .name("instance_id")
+                    .parameter_in(ParameterIn::Path)
+                    .required(Required::True)
+                    .description(Some("Worker instance ID as an unsigned decimal integer"))
+                    .schema(Some(<String as utoipa::PartialSchema>::schema()))
+                    .build(),
+            )
+            .response(
+                "204",
+                ResponseBuilder::new()
+                    .description("This frontend has completed admission of the worker")
+                    .build(),
+            )
+            .response(
+                "400",
+                ResponseBuilder::new()
+                    .description("Invalid worker instance ID")
+                    .build(),
+            )
+            .response(
+                "503",
+                ResponseBuilder::new()
+                    .description(
+                        "This frontend has not completed admission of the worker, or the \
+                         frontend itself is not ready",
+                    )
+                    .build(),
+            )
+            .build();
+    }
     // Select the built-in prose by handler identity, even at a remapped URL.
     // Other routes retain their existing path-based descriptions.
     let description_path = match route.openapi_kind() {
@@ -486,7 +535,7 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
         Some(OpenApiRouteKind::Responses) => "/v1/responses",
         Some(OpenApiRouteKind::Decisions) => super::systemone::DECISIONS_PATH,
         Some(OpenApiRouteKind::SystemOne) => super::systemone::DEFAULT_PATH,
-        None => path,
+        Some(OpenApiRouteKind::WorkerAdmission) | None => path,
     };
     let summary = generate_summary_for_path(description_path);
     let description = generate_description_for_path(description_path);
@@ -1028,7 +1077,9 @@ mod tests {
                 OpenApiRouteKind::Completions => ("Create text completion", "given prompt"),
                 OpenApiRouteKind::Embeddings => ("Create embeddings", "embedding vector"),
                 OpenApiRouteKind::Responses => ("Create response", "given input"),
-                OpenApiRouteKind::Decisions | OpenApiRouteKind::SystemOne => {
+                OpenApiRouteKind::Decisions
+                | OpenApiRouteKind::SystemOne
+                | OpenApiRouteKind::WorkerAdmission => {
                     unreachable!("only completion, embedding, and response routers are registered")
                 }
             };
@@ -1183,6 +1234,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bytes.as_ptr(), cached.as_ptr());
+    }
+
+    #[test]
+    fn worker_admission_openapi_describes_the_admission_contract() {
+        let service = super::super::service_v2::HttpService::builder()
+            .build()
+            .unwrap();
+        let (routes, _) = super::super::health::worker_admission_router(service.state_clone());
+        assert_eq!(routes[0].path(), "/v1/workers/{instance_id}/admitted");
+        let spec = generate_openapi_spec(&routes).unwrap();
+        let operation = &spec["paths"][routes[0].path()]["get"];
+        assert_eq!(operation["parameters"][0]["name"], "instance_id");
+        assert_eq!(operation["parameters"][0]["required"], true);
+        for status in ["204", "400", "503"] {
+            assert!(operation["responses"][status].is_object(), "{status}");
+        }
     }
 
     /// Handler prose takes precedence over URL spelling; untyped routes keep their fallback.

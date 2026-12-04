@@ -374,7 +374,7 @@ impl Model {
     /// Snapshot all WorkerSets. Used by cross-role lifecycle coordination
     /// where storage keys include role/surface suffixes but deployment
     /// matching is based on `WorkerSet::namespace()`.
-    pub(crate) fn worker_sets(&self) -> Vec<Arc<WorkerSet>> {
+    pub fn worker_sets(&self) -> Vec<Arc<WorkerSet>> {
         self.worker_sets.load().values().cloned().collect()
     }
 
@@ -679,6 +679,27 @@ impl Model {
     /// serve traffic.
     pub fn has_ready_workers(&self) -> bool {
         self.first_ready_workers().is_some()
+    }
+
+    /// Whether this frontend has completed admission of `worker_id` for this model. `None`
+    /// when no base WorkerSet of the model has admitted the worker.
+    ///
+    /// The answer covers only the worker's own WorkerSets. It does not depend on a worker of
+    /// another role that a request also needs, such as the Prefill peer of a Decode worker or
+    /// the Encode peer of an Aggregated worker: [`Self::is_workers_ready`] answers for those.
+    /// `routes_enabled` reports whether the HTTP routes of a WorkerSet's engines are enabled.
+    pub(super) fn worker_admission(
+        &self,
+        worker_id: u64,
+        routes_enabled: &dyn Fn(&WorkerSet) -> bool,
+    ) -> Option<bool> {
+        let worker_sets = self.worker_sets.load();
+        let mut owned = worker_sets
+            .values()
+            .filter(|set| set.card().lora.is_none() && set.has_admitted_worker(worker_id))
+            .peekable();
+        owned.peek()?;
+        Some(owned.all(|set| set.has_prepared_worker(worker_id) && routes_enabled(set)))
     }
 
     /// Whether this model can serve a request that names `named`.

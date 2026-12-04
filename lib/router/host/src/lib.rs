@@ -1084,6 +1084,12 @@ impl KvRouter {
         &self.client
     }
 
+    /// Whether the worker still publishes a runtime config and the scheduler has installed it.
+    pub fn has_registered_worker(&self, worker_id: WorkerId) -> bool {
+        let has_runtime_config = self.workers_with_configs.borrow().contains_key(&worker_id);
+        has_runtime_config && self.selection.scheduler().has_registered_worker(worker_id)
+    }
+
     pub fn indexer(&self) -> &Indexer {
         &self.indexer
     }

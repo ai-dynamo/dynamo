@@ -34,7 +34,7 @@ use dynamo_frontend_protocols::types::{
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_router_host::{
-    EncoderRouter,
+    EncoderRouter, KvRouter,
     prefill_router::PrefillRouterLifecycle,
     worker_set_target::{CommittedWorkerSetTarget, RouterTargetState, WorkerSetTarget},
 };
@@ -219,6 +219,10 @@ pub struct WorkerSet {
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
 
+    /// The KV router of this set's own pipeline. Its scheduler must have registered a
+    /// worker before the frontend has completed the worker's admission.
+    pub(crate) kv_chooser: Option<Arc<KvRouter>>,
+
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
 
@@ -288,6 +292,7 @@ impl WorkerSet {
             tensor_engine: None,
             realtime_engine: None,
             generate_engine: None,
+            kv_chooser: None,
             systemone_preprocessor: None,
             load_context: None,
             load_thresholds: None,
@@ -556,6 +561,18 @@ impl WorkerSet {
         self.chat_engine = Some(engine);
     }
 
+    /// Install the completions pipeline directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_completions_engine(&mut self, engine: OpenAICompletionsStreamingEngine) {
+        self.completions_engine = Some(engine);
+    }
+
+    /// Install the committed admission target directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_committed_target(&mut self, target: CommittedWorkerSetTarget) {
+        self.set_topology_target(target);
+    }
+
     /// Install the System One generate pipeline directly, for frontend tests that skip discovery.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_generate_engine(&mut self, engine: GenerateStreamingEngine) {
@@ -612,6 +629,39 @@ impl WorkerSet {
             (None, Some(rx)) => rx.borrow().contains(&worker_id),
             (None, None) => false,
         }
+    }
+
+    /// Whether the committed admission list of this set names `worker_id`.
+    pub(super) fn has_admitted_worker(&self, worker_id: u64) -> bool {
+        self.topology_target.as_ref().is_some_and(|target| {
+            target.admitted_ids.has_changed().is_ok()
+                && target.admitted_ids.borrow().contains(&worker_id)
+        })
+    }
+
+    /// Whether the frontend has finished the setup that it owes `worker_id` in this set: the
+    /// set is live, it has admitted the worker, its client can dispatch to the worker, and its
+    /// own KV scheduler, if it has one, has registered the worker. True for an unready
+    /// worker, which automatic routing leaves out.
+    pub(super) fn has_prepared_worker(&self, worker_id: u64) -> bool {
+        let (Some(target), Some(dispatch)) = (&self.topology_target, &self.dispatch_rx) else {
+            return false;
+        };
+        if self
+            .lifecycle_cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+            || target.admitted_ids.has_changed().is_err()
+            || dispatch.has_changed().is_err()
+        {
+            return false;
+        }
+        target.admitted_ids.borrow().contains(&worker_id)
+            && dispatch.borrow().contains(worker_id)
+            && self
+                .kv_chooser
+                .as_ref()
+                .is_none_or(|chooser| chooser.has_registered_worker(worker_id))
     }
 
     /// Whether this set follows discovered workers. Its engines then go through a routing
@@ -758,6 +808,7 @@ impl WorkerSet {
             // inject the adapter identity. Fail closed instead of serving the base weights.
             realtime_engine: None,
             generate_engine,
+            kv_chooser: self.kv_chooser.clone(),
             systemone_preprocessor: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),

@@ -102,6 +102,7 @@ pub enum OpenApiRouteKind {
     Responses,
     Decisions,
     SystemOne,
+    WorkerAdmission,
 }
 
 /// Documentation for a route, with optional handler-specific schema metadata.

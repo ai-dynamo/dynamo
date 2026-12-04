@@ -16,6 +16,7 @@ optional active checks for idle worker endpoints. For a local procedure, see
 | Frontend | `DYN_HTTP_PORT`, default `8000` | `/live` | Reports whether the HTTP service is running or shutting down |
 | Frontend | `DYN_HTTP_PORT`, default `8000` | `/health` | Reports frontend readiness; `?instances=true` adds discovered endpoints and instances |
 | Frontend | `DYN_HTTP_PORT`, default `8000` | `/v1/models/<model>/ready` | Reports whether the selected model has ready topology, a usable serving engine, and enabled HTTP routes |
+| Frontend | `DYN_HTTP_PORT`, default `8000` | `/v1/workers/<instance_id>/admitted` | **Experimental.** Reports whether this frontend replica has completed admission of one worker instance |
 | Worker or standalone router | `DYN_SYSTEM_PORT`, disabled by default | `/live` | Reports system status |
 | Worker or standalone router | `DYN_SYSTEM_PORT`, disabled by default | `/health` | Reports system status |
 
@@ -107,6 +108,64 @@ Clients that need discovery or topology details must parse JSON on both `200` an
 than discarding non-success responses or raising an error before reading the body. Clients checking
 serving readiness should treat `503` as unready and retry; `404` means the model is not yet known.
 </Warning>
+
+## Worker Admission
+
+**Experimental.** `GET /v1/workers/<instance_id>/admitted` reports whether this frontend replica has
+completed admission of one worker instance. `<instance_id>` is the worker's instance ID as an
+unsigned decimal integer, the same value that
+[`nvext.backend_instance_id`](../../developer-guide/additional-resources/nvidia-request-extensions-nvext.md)
+takes. The frontend answers from its own state and sends no request to the worker. The response has
+no body and carries `Cache-Control: no-store`.
+
+A frontend replica has completed admission of a worker when all of the following are true:
+
+- The frontend is ready, so `/health` returns `200 OK`.
+- The frontend has discovered the worker and has committed it to a serving pipeline.
+- The frontend can dispatch a request to the worker.
+- With KV routing, the router of that pipeline has registered the worker.
+- The HTTP inference routes of that pipeline are enabled. A worker without a public engine, such as
+  a dedicated encode or prefill worker, has no route to wait for.
+
+| HTTP status | Meaning |
+| --- | --- |
+| `204 No Content` | This frontend replica has completed admission of the worker |
+| `503 Service Unavailable` | This frontend replica has not completed admission of the worker, does not know the worker, or is not ready itself |
+| `400 Bad Request` | `<instance_id>` is not an unsigned decimal integer |
+
+Admission is not routing eligibility. A frontend also admits a worker that automatic routing leaves
+out, such as a worker whose Pod is held by a readiness gate. A `204` therefore does not mean that the
+worker receives requests.
+
+The check covers the named worker only. It does not depend on a worker of another role that a
+request also needs, so a decode worker can be admitted while no prefill worker exists. Use
+[`/v1/models/<model>/ready`](#model-specific-serving-readiness) to check the model's topology.
+
+Each frontend replica answers for itself. A controller that needs every frontend to have admitted a
+worker queries every replica.
+
+The answer is the replica's current state. A `204` can turn back into `503`, for example when the
+frontend stops dispatching to the worker for a few seconds after a transport error, or when the
+worker leaves. A controller that receives `503` retries.
+
+### Known Limits
+
+- **One model registration for each worker.** The frontend answers for the model registrations of
+  the worker that it has observed. The check assumes that a worker publishes one base model
+  registration, as the workers that ship with Dynamo do. For a worker that publishes more than one,
+  the frontend cannot hold the answer back for a registration that it has not observed yet. LoRA
+  adapter registrations are not part of the check.
+- **A replacement Pod that reuses the Pod name.** With Kubernetes discovery, the instance ID is
+  derived from the Pod name. A replacement Pod that reuses the name, as with LeaderWorkerSet, has
+  the same instance ID as the Pod that it replaces, so the answer does not say which of the two
+  Pods the frontend admitted.
+  - A frontend replica that has not yet observed the replacement can return `204` from the state
+    that it holds for the previous Pod. This requires the replica to miss both the EndpointSlice
+    change and the worker metadata change. A replica that observes either change returns `503`
+    until it has admitted the replacement.
+  - A controller must not reuse an answer across two Pods of the same name.
+  - Grove and Deployments create a new name for every Pod and are not affected.
+  - [Issue 19930](https://github.com/ai-dynamo/dynamo/issues/19930) tracks this limit.
 
 ## System-Status Responses
 

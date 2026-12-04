@@ -894,6 +894,8 @@ impl ModelWatcher {
                 None
             };
 
+            worker_set.kv_chooser = kv_chooser;
+
             // Add chat engine only if the model supports chat
             if card.model_type.supports_chat() {
                 let routing = preprocessed_routing.as_ref().ok_or_else(|| {
@@ -2639,6 +2641,133 @@ mod tests {
         .expect("model did not reach the expected serving state")
     }
 
+    /// Discovery commits a dedicated Encode worker before the Aggregated worker that consumes
+    /// it exists, and the frontend has then completed the Encode worker's admission. Both
+    /// workers stay unready, as they are behind a readiness gate.
+    #[tokio::test]
+    async fn an_unready_encode_worker_is_admitted_before_its_aggregated_peer_is_discovered() {
+        use dynamo_runtime::{
+            component::TransportType,
+            discovery::{DiscoverySpec, EventTransportKind},
+            distributed::{DiscoveryBackend, RequestPlaneMode},
+            storage::kv,
+        };
+
+        const MODEL: &str = "encode-then-aggregated";
+        const NAMESPACE: &str = "revision";
+
+        async fn register_unready_worker(
+            worker: &DistributedRuntime,
+            events: &TestDiscoverySender,
+            component: &str,
+            card: ModelDeploymentCard,
+        ) -> u64 {
+            let id = worker
+                .discovery()
+                .register(DiscoverySpec::Endpoint {
+                    namespace: NAMESPACE.into(),
+                    component: component.into(),
+                    endpoint: "generate".into(),
+                    transport: TransportType::Tcp("127.0.0.1:8000".into()),
+                    device_type: None,
+                    request_plane_codec: None,
+                    ready: false,
+                })
+                .await
+                .unwrap()
+                .instance_id();
+            let registration = DiscoveryInstance::Model {
+                namespace: NAMESPACE.into(),
+                component: component.into(),
+                endpoint: "generate".into(),
+                instance_id: id,
+                card_json: serde_json::to_value(&card).unwrap(),
+                model_suffix: None,
+            };
+            apply_discovery_event(events, DiscoveryEvent::Added(registration)).await;
+            id
+        }
+
+        async fn wait_for_admission(manager: &ModelManager, id: u64) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !manager.is_worker_admitted(id, |_| true) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the frontend did not complete the worker's admission");
+        }
+
+        let runtime = Runtime::from_current().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let config = || DistributedConfig {
+            discovery_backend: DiscoveryBackend::KvStore(kv::Selector::File(store.path().into())),
+            nats_config: None,
+            request_plane: RequestPlaneMode::Tcp,
+            response_plane: None,
+            event_transport_kind: EventTransportKind::Zmq,
+        };
+        let frontend = DistributedRuntime::new(runtime.clone(), config())
+            .await
+            .unwrap();
+        let manager = Arc::new(ModelManager::new());
+        let (events, task) = watch_test_cards(
+            frontend,
+            manager.clone(),
+            RouterConfig {
+                router_mode: RouterMode::RoundRobin,
+                ..Default::default()
+            },
+        );
+
+        let mut encode_card = ModelDeploymentCard::with_name_only(MODEL);
+        encode_card.model_input = ModelInput::Tokens;
+        encode_card.model_type = ModelType::empty();
+        encode_card.worker_type = Some(WorkerType::Encode);
+        encode_card.needs = vec![
+            vec![WorkerType::Prefill, WorkerType::Decode],
+            vec![WorkerType::Aggregated],
+        ];
+        let encode_worker = DistributedRuntime::new(runtime.clone(), config())
+            .await
+            .unwrap();
+        let encode = register_unready_worker(&encode_worker, &events, "encode", encode_card).await;
+        wait_for_admission(&manager, encode).await;
+        let model = manager.get_committed_model(MODEL).unwrap();
+        assert_eq!(model.worker_set_count(), 1);
+        assert!(!model.is_ready_to_serve());
+
+        let mut aggregated_card = ModelDeploymentCard::with_name_only(MODEL);
+        aggregated_card.model_input = ModelInput::Text;
+        aggregated_card.model_type = ModelType::Chat;
+        aggregated_card.worker_type = Some(WorkerType::Aggregated);
+        aggregated_card.needs = vec![vec![WorkerType::Encode]];
+        let aggregated_worker = DistributedRuntime::new(runtime.clone(), config())
+            .await
+            .unwrap();
+        let aggregated =
+            register_unready_worker(&aggregated_worker, &events, "aggregated", aggregated_card)
+                .await;
+        assert_ne!(encode, aggregated);
+        wait_for_admission(&manager, aggregated).await;
+        assert!(manager.is_worker_admitted(encode, |_| true));
+
+        // Admission does not make either worker routable: both are still unready.
+        let model = manager.get_committed_model(MODEL).unwrap();
+        assert_eq!(model.worker_set_count(), 2);
+        assert!(
+            model
+                .worker_sets()
+                .iter()
+                .all(|set| set.worker_count() == 0)
+        );
+        assert!(!model.is_ready_to_serve());
+
+        drop(events);
+        task.await.unwrap();
+        runtime.shutdown();
+    }
+
     #[tokio::test]
     async fn classify_aliases_share_endpoint_with_isolated_routing_and_removal() {
         use dynamo_runtime::{
@@ -3884,6 +4013,13 @@ request_classifier:
                 .worker_set
                 .as_ref()
                 .is_some_and(WorkerSet::has_generate_engine)
+        );
+        // The worker admission check asks the set's own KV router about a worker.
+        assert!(
+            prepared
+                .worker_set
+                .as_ref()
+                .is_some_and(|set| set.kv_chooser.is_some())
         );
         let source = RouterLoadSource::from_worker_type(effective_worker_type(
             spec.representative.card.worker_type,
