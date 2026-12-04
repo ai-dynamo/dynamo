@@ -17,8 +17,8 @@ use dynamo_model_card::{
 use dynamo_runtime::{
     config::environment_names::llm::{
         DYN_DISABLE_FRONTEND_NVEXT, DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION,
-        DYN_ENABLE_ANTHROPIC_API, DYN_ENABLE_STREAMING_TOOL_DISPATCH,
-        DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS,
+        DYN_ENABLE_STREAMING_TOOL_DISPATCH, DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
+        DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS,
     },
     error::{DynamoError, ErrorType as DynamoErrorType},
 };
@@ -37,8 +37,7 @@ mod scripted_chat_engine;
 use http_harness::{HarnessService, MODEL, load_agent_fixture};
 use scripted_chat_engine::{Script, ScriptedChatEngine};
 
-const BASE_ENV: [(&str, Option<&str>); 4] = [
-    (DYN_ENABLE_ANTHROPIC_API, Some("1")),
+const BASE_ENV: [(&str, Option<&str>); 3] = [
     (DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("0")),
     (DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS, None),
     (DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, None),
@@ -1935,7 +1934,7 @@ async fn chat_allowed_tools_preserves_catalog_and_limits_dispatched_tools() {
 
 #[tokio::test]
 #[serial]
-async fn chat_allowed_tools_blocks_disallowed_backend_calls() {
+async fn chat_allowed_tools_blocks_disallowed_or_conflicting_backend_calls() {
     let env = [
         BASE_ENV.as_slice(),
         &[(DYN_ENABLE_STREAMING_TOOL_DISPATCH, Some("1"))],
@@ -1943,8 +1942,15 @@ async fn chat_allowed_tools_blocks_disallowed_backend_calls() {
     .concat();
     temp_env::async_with_vars(env, async {
         let script = chat_allowed_tools_script("delete");
-        let svc = HarnessService::start([script.clone(), script]).await;
-        for stream in [false, true] {
+        let mut conflicting = chat_allowed_tools_script("lookup");
+        conflicting[1].data.as_mut().unwrap().inner.choices[0]
+            .delta
+            .tool_calls
+            .as_mut()
+            .unwrap()[0]
+            .id = Some("conflicting-id".to_string());
+        let svc = HarnessService::start([script.clone(), script, conflicting]).await;
+        for stream in [false, true, true] {
             let response = post_json(
                 &svc,
                 "/v1/chat/completions",
