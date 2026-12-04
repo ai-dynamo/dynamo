@@ -19,7 +19,6 @@ pub mod kserve_test {
         TensorModelTypes = 8996,
         TritonModelConfig = 8997,
         LiveReady = 8998,
-        StreamInferDrain = 8999,
     }
 
     // For using gRPC client for test
@@ -882,18 +881,14 @@ pub mod kserve_test {
     #[rstest]
     #[tokio::test]
     async fn test_stream_infer_rejects_a_message_sent_after_the_drain_starts(
-        #[with(TestPort::StreamInferDrain as u16)] service_with_engines: (
-            KserveService,
-            Arc<SplitEngine>,
-            Arc<AlwaysFailEngine>,
-            Arc<LongRunningEngine>,
-        ),
         text_input: inference::model_infer_request::InferInputTensor,
     ) {
-        let service = service_with_engines.0;
+        // A free port, not a fixed one another process on the runner may hold.
+        let port = get_random_port().await;
+        let service = service_with_engines(port).0;
         let lifecycle = service.http_service().state().service_observer();
         let _running = RunningService::spawn(service);
-        let mut client = get_ready_client(TestPort::StreamInferDrain as u16, 5).await;
+        let mut client = get_ready_client(port, 5).await;
 
         let request = ModelInferRequest {
             model_name: "split".into(),
