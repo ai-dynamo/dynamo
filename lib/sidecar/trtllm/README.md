@@ -32,6 +32,8 @@ supported, even when `--context-length` is supplied.
 > `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4.dev202611130009`, which includes
 > image/video URL passthrough, audio input, native KVCM2 event streaming, OpenEngine routing load support,
 > and aggregated image-aware KV routing ([NVIDIA/TensorRT-LLM#21125](https://github.com/NVIDIA/TensorRT-LLM/pull/21125)).
+> Image encoder disaggregation needs a newer runtime; see the
+> [EPD runtime image and launch guide](launch/epd.md#tensorrt-llm-runtime-image).
 
 ## Support matrix
 
@@ -39,6 +41,7 @@ supported, even when `--context-length` is supplied.
 |---------|-----------|
 | Aggregated | Yes |
 | Disaggregated | Yes |
+| Image encoder disaggregation (E+PD and E+P+D) | Yes, with an [EPD-capable runtime](launch/epd.md) |
 | KV routing | Yes |
 | Kubernetes multinode tensor parallelism (TP) and attention data parallelism (DP) | Yes |
 

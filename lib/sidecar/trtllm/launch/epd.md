@@ -12,6 +12,42 @@ explicit release. The engine schema release must be one of `TESTED_SCHEMA_RELEAS
 runtimes cannot run these topologies. Image handoffs support TP/PP/CP=1; video and audio
 encoder handoffs are not supported.
 
+## TensorRT-LLM runtime image
+
+Use this nightly from the public
+[TensorRT-LLM release container](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release)
+for the native E, P/PD, and D engines:
+
+```bash
+docker pull nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007
+```
+
+The AMD64 and ARM64 images report TensorRT-LLM commit
+[`7a44720abe0f`](https://github.com/NVIDIA/TensorRT-LLM/commit/7a44720abe0f72f78f45a9db4cf95d1d443aec77),
+which contains both the native encoder transport
+([#21638](https://github.com/NVIDIA/TensorRT-LLM/pull/21638)) and OpenEngine serving
+integration ([#21639](https://github.com/NVIDIA/TensorRT-LLM/pull/21639)). This build
+uses OpenEngine v0.2.0, schema release `b7001e32713d4b8abc70d49dd1be6113`.
+Its multi-platform image digest is
+`sha256:fd6ded81b7a06f035b576fc8df58c450b4337190325c38ccf761cacb89fe8131`.
+Nightlies are prerelease builds. Keep the dated tag or digest when reproducing a
+result; check schema compatibility again when selecting a newer nightly.
+
+TensorRT-LLM `1.4.0rc5` predates both changes and cannot run image EPD. The older
+nightly used by the other standalone sidecar examples also predates EPD. Use the
+EPD-capable image for every engine role, including a separate D worker.
+
+This is the native engine image. Run the Dynamo frontend and sidecars in a
+compatible Dynamo environment containing the EPD integration. The shell launchers
+below use `TRTLLM_PYTHON` to select the engine Python environment; they do not pull
+or select a container image. Selecting this upstream nightly for a manual deployment
+does not change Dynamo's central runtime pin or the image used by CI.
+
+The build revision and schema identify the required APIs. Validate the actual
+deployment with the [E2E serve cases](#e2e-validation) before enabling traffic.
+
+## Routing and transfer
+
 These topologies do not support Dynamo image-aware KV routing. Native prefix-cache
 reuse can still occur, but it does not establish image-block overlap for Dynamo
 worker selection. Integrating encoder-handoff identity with routing is separate work.
