@@ -68,6 +68,12 @@ impl HttpFrontend {
     }
 }
 
+/// Whether the engine-native generate routes are on regardless of their
+/// environment switches. `configure` reads it to tell the model watcher which
+/// capabilities to ask workers for, and `build_http_service` to mount the
+/// routes, so the two cannot disagree.
+const ENABLE_ENGINE_APIS: bool = false;
+
 /// The OpenAI compatible HTTP server as a frontend input.
 struct HttpInput;
 
@@ -79,7 +85,9 @@ impl FrontendInput for HttpInput {
 
     fn configure(&self, config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
         setup
-            .require_generate_capabilities(service_v2::generate_engine_capabilities(false)?)
+            .require_generate_capabilities(service_v2::generate_engine_capabilities(
+                ENABLE_ENGINE_APIS,
+            )?)
             .enable_systemone(config.frontend_api_config().systemone_enabled())
             .enable_chat_engine_factory()
             .embed_system_routes();
@@ -153,7 +161,8 @@ fn build_http_service(host: &mut InputHost) -> anyhow::Result<HostedHttpService>
         .with_request_template(local_model.request_template())
         .migration_limit(local_model.migration_limit())
         .batch_gateway_url(local_model.batch_gateway_url().map(str::to_owned))
-        .frontend_api_config(local_model.frontend_api_config().clone());
+        .frontend_api_config(local_model.frontend_api_config().clone())
+        .enable_engine_apis(ENABLE_ENGINE_APIS);
     let system_routes = host
         .take_system_routes()
         .ok_or_else(|| anyhow::anyhow!("HTTP input requires embedded system routes"))?;

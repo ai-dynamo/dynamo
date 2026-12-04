@@ -1229,7 +1229,9 @@ fn enable_in_process_endpoints_for_state(state: &State) -> Result<()> {
     Ok(())
 }
 
-/// Resolve legacy backend switches once; readiness and routing use the same formats.
+/// Resolve the legacy backend switches. Readiness ([`generate_engine_capabilities`])
+/// and routing both call this with the same `enable_engine_apis`, so they use the
+/// same formats.
 fn configured_generate_routes(
     enable_engine_apis: bool,
 ) -> Result<Vec<(String, dynamo_generate_format::SharedFormat)>> {
