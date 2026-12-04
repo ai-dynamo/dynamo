@@ -11,13 +11,13 @@ use dynamo_kv_indexer::host::RoutingDecisionHashes;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_runtime::{dynamo_nvtx_keyed_range, nvtx, pipeline::Error};
 use dynamo_scheduler::host::{
-    AdvisoryWorkerLoad, BookingHandle, RequestLifecycle, RouterConfigOverride, RoutingConstraints,
+    AdvisoryWorkerLoad, RequestLifecycle, RouterConfigOverride, RoutingConstraints,
     RoutingEligibility,
 };
 use dynamo_session_affinity::host::WorkerAffinityTarget;
 
 use crate::{
-    FindBestMatchAdmission, FindBestMatchOutcome, routing_host::RoutingHost,
+    AdmittedBooking, FindBestMatchAdmission, FindBestMatchOutcome, routing_host::RoutingHost,
     session_affinity::AffinityTarget,
 };
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
@@ -33,7 +33,7 @@ use dynamo_lora::runtime::constrain_runtime_lora_workers;
 pub(super) struct WorkerSelection {
     pub(super) worker: WorkerWithDpRank,
     /// The booking's handle until the request's cleanup takes it over.
-    pub(super) booking: Option<BookingHandle>,
+    pub(super) booking: Option<AdmittedBooking>,
     pub(super) overlap_amount: u32,
     pub(super) effective_overlap_blocks: f64,
     pub(super) cached_tokens: usize,
@@ -91,7 +91,7 @@ pub(super) struct SelectionOptions {
 }
 
 struct BestMatchArgs<'a> {
-    accounting_attribution: dynamo_scheduler::host::AccountingAttribution,
+    lora_policy: dynamo_lora::policy::RequestPolicy,
     context_id: &'a str,
     routing_parts: RoutingRequestParts<'a>,
     router_config_override: Option<&'a RouterConfigOverride>,
@@ -118,7 +118,7 @@ impl RoutingHost {
         request: &PreprocessedRequest,
         worker: u64,
     ) -> Result<(), Error> {
-        if !crate::routing_policy::execution_requirements(request).policy_required {
+        if !crate::lora_routing::requires_policy(request) {
             return Ok(());
         }
         let policy = self
@@ -169,7 +169,7 @@ impl RoutingHost {
                 args.allowed_worker_ids,
                 args.routing_constraints,
                 args.admission,
-                args.accounting_attribution,
+                Some(args.lora_policy),
                 args.needs_uncached_prefill,
             )
             .await?;
@@ -235,7 +235,7 @@ impl RoutingHost {
             .unwrap_or_default();
         let mut allowed_worker_ids = routing.and_then(|routing| routing.allowed_worker_ids.clone());
         check_candidate_policy(request, self.kv_router().admission_policy.is_some())?;
-        if crate::routing_policy::execution_requirements(request).policy_required
+        if crate::lora_routing::requires_policy(request)
             && let Some(policy) = self.kv_router().admission_policy.as_ref()
         {
             let workers = self.kv_router().workers_with_configs.borrow();
@@ -347,8 +347,7 @@ impl RoutingHost {
             let _nvtx_kv = dynamo_nvtx_keyed_range!("route.kv_match", nvtx_key);
             let selection = self
                 .select_best_match(BestMatchArgs {
-                    accounting_attribution: crate::routing_policy::execution_requirements(request)
-                        .accounting_attribution,
+                    lora_policy: crate::lora_routing::request_policy(request),
                     context_id,
                     routing_parts,
                     router_config_override: request.router_config_override.as_ref(),
@@ -418,8 +417,7 @@ impl RoutingHost {
         );
 
         self.select_best_match(BestMatchArgs {
-            accounting_attribution: crate::routing_policy::execution_requirements(request)
-                .accounting_attribution,
+            lora_policy: crate::lora_routing::request_policy(request),
             context_id,
             routing_parts,
             router_config_override: request.router_config_override.as_ref(),

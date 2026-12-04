@@ -28,6 +28,7 @@ use dynamo_http_server::lifecycle::{
     InflightPermit, ServiceObserver, ServiceStage, echo_request_id_header, track_inflight_response,
 };
 use dynamo_http_server::server::{HttpServer, HttpServerConfig, listen_socket_addr};
+use dynamo_lora::runtime::RuntimeLoraConfig;
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::endpoint_type::EndpointType;
 use dynamo_model_card::reasoning_field::ReasoningField;
@@ -190,8 +191,10 @@ pub struct State {
     flags: StateFlags,
     cancel_token: CancellationToken,
     // Frontend API behavior read by request handlers after the service is built.
+    runtime_lora_config: RuntimeLoraConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
+    anthropic_api_enabled: bool,
     generate_api_enabled: bool,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
@@ -256,8 +259,10 @@ fn bounded_systemone_limit(env_name: &'static str, default: usize, maximum: usiz
 /// `FrontendApiConfig` is retained in `State` for route and handler decisions.
 struct StateConfig {
     metrics_config: MetricsConfig,
+    runtime_lora_config: RuntimeLoraConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
+    anthropic_api_enabled: bool,
     generate_api_enabled: bool,
     nvext_enabled: bool,
     sse_keep_alive: Option<Duration>,
@@ -310,6 +315,17 @@ fn sse_keep_alive_from_env() -> Option<Duration> {
     parse_sse_keep_alive(std::env::var(env_llm::DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS))
 }
 
+fn warn_runtime_lora_inactivity_timeout(enabled: bool) {
+    if enabled && let Some(timeout) = super::disconnect::backend_stream_inactivity() {
+        tracing::warn!(
+            env = env_llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS,
+            transport_inactivity_secs = timeout.as_secs(),
+            http_body_monitor_secs = timeout.as_secs().saturating_mul(2),
+            "Backend inactivity timeout also bounds silent runtime LoRA resolution/load gaps and quarantines the worker on expiry; size it for cold loads and configure separate resolver/load and client/ingress deadlines"
+        );
+    }
+}
+
 const DEFERRED_RESPONSE_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 fn effective_sse_keep_alive(
@@ -324,7 +340,8 @@ fn effective_sse_keep_alive(
 /// Non-streaming handlers always wait for the first event because they need it
 /// to build the response, as does audio speech. The streaming chat, completions,
 /// responses, and Anthropic messages handlers use the service-wide policy from
-/// [`State::streaming_backend_error_check`].
+/// [`State::streaming_backend_error_check`], except runtime LoRA requests always
+/// wait for the first event so resolver/load failures precede HTTP 200.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendErrorCheck {
     /// Commit the status immediately and hand the stream to the client
@@ -522,8 +539,10 @@ impl State {
                 batch_endpoints_enabled: AtomicBool::new(false),
             },
             cancel_token,
+            runtime_lora_config: config.runtime_lora_config,
             frontend_api_config: config.frontend_api_config,
             responses_api_enabled: config.responses_api_enabled,
+            anthropic_api_enabled: config.anthropic_api_enabled,
             generate_api_enabled: config.generate_api_enabled,
             sse_keep_alive: config.sse_keep_alive,
             streaming_backend_error_check: config.streaming_backend_error_check,
@@ -583,6 +602,10 @@ impl State {
         self.frontend_api_config.systemone_enabled()
     }
 
+    pub(crate) fn runtime_lora_config(&self) -> &RuntimeLoraConfig {
+        &self.runtime_lora_config
+    }
+
     pub fn discovery(&self) -> Arc<dyn Discovery> {
         self.discovery_client.clone()
     }
@@ -610,7 +633,7 @@ impl State {
                 EndpointType::Responses,
             ),
             (
-                model.has_chat_engine() && self.anthropic_api_enabled(),
+                model.has_chat_engine() && self.anthropic_api_enabled,
                 EndpointType::AnthropicMessages,
             ),
             (model.has_completions_engine(), EndpointType::Completion),
@@ -708,11 +731,6 @@ impl State {
     /// Returns true if Anthropic billing preamble stripping is enabled.
     pub fn strip_anthropic_preamble_enabled(&self) -> bool {
         self.frontend_api_config.anthropic().strip_preamble()
-    }
-
-    /// Returns true if the Anthropic Messages API is enabled by service config.
-    pub fn anthropic_api_enabled(&self) -> bool {
-        self.frontend_api_config.anthropic().enabled()
     }
 
     /// Returns true if streaming tool call dispatch is enabled.
@@ -837,6 +855,9 @@ pub struct HttpServiceConfig {
 
     #[builder(default = "true")]
     enable_responses_endpoints: bool,
+
+    #[builder(default = "true")]
+    enable_anthropic_endpoints: bool,
 
     /// OpenAI-compatible Batch API placeholders. Disabled by default until
     /// batch storage and job lifecycle support are implemented; when enabled,
@@ -970,10 +991,6 @@ impl HttpService {
 
     pub fn model_manager(&self) -> &ModelManager {
         self.state().manager()
-    }
-
-    pub fn anthropic_api_enabled(&self) -> bool {
-        self.state().anthropic_api_enabled()
     }
 
     pub(crate) fn generate_engine_capabilities(&self) -> Vec<&'static str> {
@@ -1312,9 +1329,12 @@ impl HttpServiceConfigBuilder {
         super::image_edits::validate_config()?;
         LazyLock::force(&DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
         let metrics_config = config.metrics_config.clone();
+        let runtime_lora_config = RuntimeLoraConfig::from_env()
+            .map_err(|error| anyhow::anyhow!("Runtime LoRA configuration is invalid: {error}"))?;
+        warn_runtime_lora_inactivity_timeout(runtime_lora_config.enabled);
         let model_ready_metrics_prefix = metrics_config.prefix();
         let frontend_api_config = config.frontend_api_config.clone();
-        let anthropic_endpoints_enabled = frontend_api_config.anthropic().enabled();
+        let anthropic_endpoints_enabled = config.enable_anthropic_endpoints;
         let systemone_enabled = frontend_api_config.systemone_enabled();
         let generate_routes = configured_generate_routes(config.enable_engine_apis)?;
         let generate_engine_capabilities = generate_routes
@@ -1342,8 +1362,10 @@ impl HttpServiceConfigBuilder {
             cancel_token,
             StateConfig {
                 metrics_config,
+                runtime_lora_config,
                 frontend_api_config,
                 responses_api_enabled: config.enable_responses_endpoints,
+                anthropic_api_enabled: anthropic_endpoints_enabled,
                 generate_api_enabled: !generate_routes.is_empty(),
                 nvext_enabled,
                 sse_keep_alive: config.sse_keep_alive,
@@ -1649,14 +1671,6 @@ impl HttpServiceConfigBuilder {
         self
     }
 
-    pub fn enable_anthropic_endpoints(mut self, enabled: bool) -> Self {
-        self.frontend_api_config
-            .get_or_insert_with(FrontendApiConfig::default)
-            .anthropic_mut()
-            .set_enabled(enabled);
-        self
-    }
-
     pub fn strip_anthropic_preamble(mut self, enabled: bool) -> Self {
         self.frontend_api_config
             .get_or_insert_with(FrontendApiConfig::default)
@@ -1760,7 +1774,6 @@ impl HttpServiceConfigBuilder {
         }
 
         if enable_anthropic_endpoints {
-            tracing::warn!("Anthropic Messages API (/v1/messages) is experimental.");
             let (anthropic_docs, anthropic_route) = super::anthropic::anthropic_messages_router(
                 state.clone(),
                 request_template.clone(),
@@ -2090,6 +2103,336 @@ mod tests {
             error.to_string(),
             "TLS must be enabled when a client CA certificate is configured"
         );
+    }
+
+    struct RuntimeLoraPreflightEngine {
+        started: Arc<tokio::sync::Semaphore>,
+        release: Arc<tokio::sync::Semaphore>,
+        fail: bool,
+    }
+
+    #[test]
+    fn runtime_lora_warns_only_for_an_enabled_backend_inactivity_timeout() {
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        for (enabled, configured, warned) in [
+            (false, Some("30"), false),
+            (true, None, false),
+            (true, Some("0"), false),
+            (true, Some("invalid"), false),
+            (true, Some("30"), true),
+        ] {
+            let mut capture = tempfile::tempfile().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(capture.try_clone().unwrap())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                temp_env::with_var(
+                    env_llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS,
+                    configured,
+                    || {
+                        let before = super::super::disconnect::backend_stream_timeout();
+                        warn_runtime_lora_inactivity_timeout(enabled);
+                        assert_eq!(super::super::disconnect::backend_stream_timeout(), before);
+                    },
+                );
+            });
+            capture.seek(SeekFrom::Start(0)).unwrap();
+            let mut logs = String::new();
+            capture.read_to_string(&mut logs).unwrap();
+            assert_eq!(
+                logs.contains("silent runtime LoRA resolution/load gaps"),
+                warned,
+                "{logs}"
+            );
+            assert_eq!(
+                logs.contains("quarantines the worker on expiry"),
+                warned,
+                "{logs}"
+            );
+            if warned {
+                assert!(logs.contains("transport_inactivity_secs=30"), "{logs}");
+                assert!(logs.contains("http_body_monitor_secs=60"), "{logs}");
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<Req, Resp>
+        dynamo_runtime::engine::AsyncEngine<
+            dynamo_runtime::pipeline::SingleIn<Req>,
+            dynamo_runtime::pipeline::ManyOut<
+                dynamo_runtime::protocols::annotated::Annotated<Resp>,
+            >,
+            dynamo_runtime::pipeline::Error,
+        > for RuntimeLoraPreflightEngine
+    where
+        Req: Send + Sync + serde::Serialize + 'static,
+        Resp: dynamo_runtime::engine::Data + serde::de::DeserializeOwned,
+    {
+        async fn generate(
+            &self,
+            request: dynamo_runtime::pipeline::SingleIn<Req>,
+        ) -> Result<
+            dynamo_runtime::pipeline::ManyOut<
+                dynamo_runtime::protocols::annotated::Annotated<Resp>,
+            >,
+            dynamo_runtime::pipeline::Error,
+        > {
+            use dynamo_runtime::pipeline::AsyncEngineContextProvider;
+            use dynamo_runtime::protocols::annotated::Annotated;
+
+            let context = request.context();
+            let release = self.release.clone();
+            let request = serde_json::to_value(request.content()).unwrap();
+            let (object, choice) = if request.get("messages").is_some() {
+                (
+                    "chat.completion.chunk",
+                    serde_json::json!({
+                        "index": 0, "delta": {"role":"assistant", "content":"ok"},
+                        "finish_reason":"stop", "logprobs":null,
+                    }),
+                )
+            } else {
+                (
+                    "text_completion",
+                    serde_json::json!({
+                        "index":0, "text":"ok", "finish_reason":"stop", "logprobs":null,
+                    }),
+                )
+            };
+            let data: Resp = serde_json::from_value(serde_json::json!({
+                "id":"test-completion", "created":0, "object":object,
+                "model":request["model"], "choices":[choice],
+            }))
+            .unwrap();
+            let fail = self.fail;
+            self.started.add_permits(1);
+            let stream = async_stream::stream! {
+                for _ in 0..17 {
+                    yield Annotated::from_annotation("event.dynamo.test.loading", &true).unwrap();
+                }
+                release.acquire().await.unwrap().forget();
+                if fail {
+                    yield Annotated {
+                        data: None, id: None, event: Some("error".into()), comment: None,
+                        error: Some(dynamo_runtime::error::DynamoError::builder()
+                            .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
+                            .reason(dynamo_runtime::error::ErrorReason::new("request.invalid_argument").unwrap())
+                            .public_message("invalid_lora_adapter")
+                            .diagnostic("private resolver source")
+                            .build()),
+                    };
+                } else {
+                    yield Annotated::from_data(data);
+                }
+            };
+            Ok(dynamo_runtime::pipeline::ResponseStream::new(
+                Box::pin(stream),
+                context,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_lora_preflight_handles_annotation_prefixes_for_chat_and_completion_batches() {
+        use dynamo_discovery::WorkerSet;
+        use dynamo_model_card::{
+            model_card::{LoraInfo, ModelDeploymentCard},
+            model_type::{ModelInput, ModelType},
+        };
+        use dynamo_router_protocol::worker_type::WorkerType;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for check in [
+                BackendErrorCheck::Skip,
+                BackendErrorCheck::Bounded(Duration::ZERO),
+            ] {
+                let cancel = CancellationToken::new();
+                let discovery = Arc::new(dynamo_runtime::discovery::KVStoreDiscovery::new(
+                    dynamo_runtime::storage::kv::Manager::memory(),
+                    cancel.clone(),
+                ));
+                let state = Arc::new(State::new(
+                    Arc::new(ModelManager::new()),
+                    discovery,
+                    cancel.clone(),
+                    StateConfig {
+                        metrics_config: MetricsConfig::new(None),
+                        runtime_lora_config: RuntimeLoraConfig { enabled: true },
+                        frontend_api_config: FrontendApiConfig::default(),
+                        anthropic_api_enabled: false,
+                        responses_api_enabled: false,
+                        generate_api_enabled: false,
+                        nvext_enabled: true,
+                        sse_keep_alive: None,
+                        streaming_backend_error_check: check,
+                        migration_limit: 0,
+                    },
+                ));
+                state.flags.set(&EndpointType::Chat, true);
+                state.flags.set(&EndpointType::Completion, true);
+                let mut card = ModelDeploymentCard::default();
+                card.model_input = ModelInput::Tokens;
+                card.model_type = ModelType::Chat | ModelType::Completions;
+                card.worker_type = Some(WorkerType::Aggregated);
+                card.runtime_config
+                    .taints
+                    .insert("dynamo.runtime-lora/v2".into());
+                for (key, value) in [
+                    ("supports_runtime_lora_resolution", serde_json::json!(true)),
+                    ("runtime_lora_protocol_versions", serde_json::json!([2])),
+                    ("runtime_lora_schemes", serde_json::json!(["custom"])),
+                ] {
+                    card.runtime_config.set_engine_specific(key, value).unwrap();
+                }
+                let router =
+                    super::super::openai::chat_completions_router(state.clone(), None, None)
+                        .1
+                        .merge(super::super::openai::completions_router(state.clone(), None).1);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let server_cancel = cancel.clone();
+                let server = tokio::spawn(async move {
+                    axum::serve(listener, router)
+                        .with_graceful_shutdown(server_cancel.cancelled_owned())
+                        .await
+                        .unwrap();
+                });
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap();
+                for (model, fail) in [
+                    ("base", false),
+                    ("base", true),
+                    ("preloaded", false),
+                    ("preloaded", true),
+                    ("base|custom:///adapter", false),
+                    ("base|custom:///adapter", true),
+                ] {
+                    for (path, payload, prompts) in [
+                        (
+                            "/v1/chat/completions",
+                            serde_json::json!({"messages":[{"role":"user","content":"hello"}]}),
+                            1,
+                        ),
+                        ("/v1/completions", serde_json::json!({"prompt":"hello"}), 1),
+                        (
+                            "/v1/completions",
+                            serde_json::json!({"prompt":["hello","world"]}),
+                            2,
+                        ),
+                    ] {
+                        let engine = Arc::new(RuntimeLoraPreflightEngine {
+                            started: Arc::new(tokio::sync::Semaphore::new(0)),
+                            release: Arc::new(tokio::sync::Semaphore::new(0)),
+                            fail,
+                        });
+                        let mut worker_card = card.clone();
+                        let registered_model = if model == "preloaded" {
+                            worker_card.lora = Some(LoraInfo {
+                                name: "preloaded".into(),
+                                max_gpu_lora_count: None,
+                            });
+                            "preloaded"
+                        } else {
+                            "base"
+                        };
+                        let mut workers =
+                            WorkerSet::new("workers".into(), "checksum".into(), worker_card);
+                        workers.set_chat_engine(engine.clone());
+                        workers.set_completions_engine(engine.clone());
+                        let (_instances, instance_rx) = tokio::sync::watch::channel(vec![1]);
+                        let (_configs, config_rx) = tokio::sync::watch::channel(HashMap::from([(
+                            1,
+                            card.runtime_config.clone(),
+                        )]));
+                        workers.set_instance_watcher(instance_rx);
+                        workers.set_test_runtime_config_watcher(config_rx);
+                        assert!(state.manager().add_worker_set(
+                            registered_model,
+                            "workers",
+                            workers
+                        ));
+                        let mut body = payload;
+                        body["model"] = model.into();
+                        body["stream"] = true.into();
+                        body["nvext"] = serde_json::json!({"annotations":["request_id"]});
+                        if model == "base|custom:///adapter" {
+                            for empty_workers in [false, true] {
+                            _instances.send_replace(if empty_workers { vec![] } else { vec![1] });
+                            _configs.send_replace(HashMap::new());
+                            let unavailable = client
+                                .post(format!("http://{address}{path}"))
+                                .json(&body)
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                unavailable.status(),
+                                reqwest::StatusCode::SERVICE_UNAVAILABLE
+                            );
+                            assert_eq!(
+                                unavailable.json::<serde_json::Value>().await.unwrap()["message"],
+                                "runtime_lora_capability_unavailable"
+                            );
+                            assert_eq!(engine.started.available_permits(), 0);
+                            }
+                            _instances.send_replace(vec![1]);
+                            _configs
+                                .send_replace(HashMap::from([(1, card.runtime_config.clone())]));
+                        }
+                        let send = client
+                            .post(format!("http://{address}{path}"))
+                            .json(&body)
+                            .send();
+                        let response = tokio::spawn(send);
+                        engine.started.acquire_many(prompts).await.unwrap().forget();
+                        let runtime = model == "base|custom:///adapter";
+                        let expected = if runtime && fail {
+                            reqwest::StatusCode::BAD_REQUEST
+                        } else {
+                            reqwest::StatusCode::OK
+                        };
+                        let response = if runtime {
+                            engine.release.add_permits(prompts as usize);
+                            response.await.unwrap().unwrap()
+                        } else {
+                            let response = response.await.unwrap().unwrap();
+                            engine.release.add_permits(prompts as usize);
+                            response
+                        };
+                        assert_eq!(response.status(), expected, "{check:?} {model} {path}");
+                        let body = response.text().await.unwrap();
+                        if fail {
+                            assert!(body.contains("invalid_lora_adapter"), "{body}");
+                            assert!(!body.contains("custom:///"), "{body}");
+                        } else {
+                            let chunks: Vec<serde_json::Value> = body
+                                .lines()
+                                .filter_map(|line| line.strip_prefix("data: "))
+                                .filter(|line| *line != "[DONE]")
+                                .map(|line| serde_json::from_str(line).unwrap())
+                                .collect();
+                            assert!(!chunks.is_empty(), "{body}");
+                            assert!(body.contains("[DONE]"), "{body}");
+                            for chunk in chunks {
+                                assert_eq!(chunk["model"], model, "{body}");
+                                assert!(chunk.get("error").is_none(), "{body}");
+                            }
+                        }
+                        assert!(!body.contains("private resolver source"), "{body}");
+                    }
+                }
+                cancel.cancel();
+                server.await.unwrap();
+            }
+        })
+        .await
+        .expect("runtime LoRA HTTP preflight timed out");
     }
 
     struct ReadinessOnlyEngine;
@@ -3383,8 +3726,7 @@ mod tests {
     // Serial because other tests set `DYN_HTTP_SVC_ANTHROPIC_PATH`.
     #[serial_test::serial]
     async fn test_unmatched_anthropic_route_returns_anthropic_envelope() {
-        let (port, _state, handle) =
-            spawn_service(|builder| builder.enable_anthropic_endpoints(true)).await;
+        let (port, _state, handle) = spawn_service(|builder| builder).await;
 
         let resp = reqwest::Client::new()
             .get(format!("http://localhost:{port}/v1/messages/missing"))
@@ -4057,10 +4399,7 @@ mod tests {
             temp_env::async_with_vars(
                 [(HTTP_SVC_ANTHROPIC_PATH_ENV, configured_path)],
                 async move {
-                    let service = HttpService::builder()
-                        .enable_anthropic_endpoints(true)
-                        .build()
-                        .unwrap();
+                    let service = HttpService::builder().build().unwrap();
                     service.state().start_draining();
                     let base = configured_path.unwrap_or("/v1/messages");
                     let count_tokens = format!("{base}/count_tokens");
