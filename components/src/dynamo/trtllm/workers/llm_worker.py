@@ -490,6 +490,22 @@ async def init_llm_worker(
             )
             engine_load_format = "auto"
 
+    if is_snapshot_enabled() and (
+        config.publish_metrics or config.publish_forward_pass_metrics
+    ):
+        # TensorRT-LLM 1.4.0rc5 publishes an idle iteration-stats heartbeat
+        # that calls cudaMemGetInfo from the executor thread while the worker
+        # waits for checkpoint. That call fails once the CUDA state is
+        # checkpointed and kills the executor loop, so the restored worker
+        # never becomes ready. Keep iteration stats off until TRT-LLM skips the
+        # heartbeat while asleep.
+        logging.warning(
+            "Snapshot mode: disabling iteration metrics and forward-pass "
+            "metrics publishing for this TRT-LLM worker"
+        )
+        config.publish_metrics = False
+        config.publish_forward_pass_metrics = False
+
     arg_map = {
         "model": model_path,
         "scheduler_config": scheduler_config,
