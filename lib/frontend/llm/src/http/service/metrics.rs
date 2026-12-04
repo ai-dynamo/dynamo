@@ -153,6 +153,17 @@ fn observe_llm_metrics(
     response_collector.observe_response(metrics.input_tokens, metrics.chunk_tokens);
 }
 
+/// Mark each request's first output token with the request-keyed
+/// `frontend.first_token` NVTX marker (the TTFT point) when `DYN_NVTX` is on.
+/// Idempotent; a no-op when NVTX is off, so the collector never copies the id.
+pub(crate) fn install_nvtx_first_token_hook() {
+    if dynamo_runtime::nvtx::enabled() {
+        dynamo_metrics::request::set_first_token_hook(|request_id| {
+            dynamo_runtime::dynamo_nvtx_request_mark!("frontend.first_token", request_id);
+        });
+    }
+}
+
 fn observe_annotation_metrics<T>(
     annotated: &dynamo_frontend_protocols::types::Annotated<T>,
     response_collector: &mut ResponseMetricCollector,
@@ -1089,7 +1100,7 @@ mod tests {
         );
         // The first chunk attributes TTFT and its input tokens to the prefill worker.
         // With the prefill and decode fields crossed, these two series stay at 0.
-        let prefill_labels = &["7011", "1", WORKER_TYPE_PREFILL];
+        let prefill_labels = &["1b63", "1", WORKER_TYPE_PREFILL];
         assert!(
             WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE
                 .with_label_values(prefill_labels)
@@ -1130,7 +1141,7 @@ mod tests {
         )
         .unwrap();
         let decode_labels = [
-            ("worker_id", "7022"),
+            ("worker_id", "1b6e"),
             ("dp_rank", "2"),
             ("worker_type", WORKER_TYPE_DECODE),
         ];

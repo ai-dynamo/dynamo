@@ -41,6 +41,7 @@
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
+use dynamo_metrics::format_instance_id_label;
 use dynamo_runtime::component::Component;
 use dynamo_runtime::metrics::MetricsHierarchy;
 use dynamo_runtime::metrics::prometheus_names::{
@@ -51,7 +52,6 @@ use dynamo_runtime::metrics::prometheus_names::{
 fn router_metric(suffix: &str) -> String {
     format!("{}{}", router_request::METRIC_PREFIX, suffix)
 }
-use dynamo_runtime::traits::DistributedRuntimeProvider;
 use prometheus::{
     HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
 };
@@ -360,7 +360,7 @@ impl RoutingOverheadMetrics {
         let m = ROUTING_OVERHEAD_METRICS.get_or_init(|| {
             let compute_buckets = compute_overhead_buckets();
             let async_buckets = async_overhead_buckets();
-            let router_id = instance_id.to_string();
+            let router_id = format_instance_id_label(instance_id);
             let make = |suffix: &str, help: &str, buckets: Vec<f64>| {
                 let name = format!("{}_{}", name_prefix::ROUTER, suffix);
                 prometheus::Histogram::with_opts(
@@ -559,17 +559,14 @@ impl RouterRequestMetrics {
     /// Called eagerly by `RoutingHost::new()` so metrics appear as zeros at startup.
     pub fn from_component(component: &Component) -> Arc<Self> {
         ROUTER_REQUEST_METRICS
-            .get_or_init(|| {
-                let instance_id = component.drt().discovery().instance_id();
-                let router_id = instance_id.to_string();
-                let extra_labels: &[(&str, &str)] = &[(labels::ROUTER_ID, &router_id)];
-
-                Arc::new(Self::build(component, extra_labels))
-            })
+            .get_or_init(|| Arc::new(Self::build(component)))
             .clone()
     }
 
-    fn build<H: MetricsHierarchy>(hierarchy: &H, extra_labels: &[(&str, &str)]) -> Self {
+    fn build<H: MetricsHierarchy>(hierarchy: &H) -> Self {
+        let router_id = hierarchy.connection_id().map(format_instance_id_label);
+        let router_label = router_id.as_deref().map(|id| (labels::ROUTER_ID, id));
+        let extra_labels = router_label.as_slice();
         let metrics = hierarchy.metrics();
         let requests_started_total = metrics
             .create_intcounter(
@@ -726,7 +723,7 @@ impl RouterRequestMetrics {
         let mut hierarchy = test_fixtures::FakeHierarchy::component("", "", 0);
         hierarchy.registry = registry.clone();
         hierarchy.connection_id = None;
-        Arc::new(Self::build(&hierarchy, &[]))
+        Arc::new(Self::build(&hierarchy))
     }
 
     /// Record a selection that sacrificed KV cache overlap.
@@ -952,7 +949,7 @@ mod tests {
     #[test]
     fn router_request_metrics_register_with_component_labels() {
         let hierarchy = test_fixtures::FakeHierarchy::component("dynamo", "frontend", 0x123);
-        let metrics = RouterRequestMetrics::build(&hierarchy, &[(labels::ROUTER_ID, "291")]);
+        let metrics = RouterRequestMetrics::build(&hierarchy);
         metrics
             .observe_kv_route_estimate(RequestPhase::Prefill, "m", 96, 64)
             .inc_by(72);
@@ -976,7 +973,7 @@ mod tests {
                 (labels::NAMESPACE, "dynamo"),
                 (labels::COMPONENT, "frontend"),
                 (labels::WORKER_ID, "123"),
-                (labels::ROUTER_ID, "291"),
+                (labels::ROUTER_ID, "123"),
                 (KV_PHASE_LABEL, "prefill"),
                 (labels::MODEL, "m"),
             ] {

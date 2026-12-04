@@ -142,6 +142,7 @@ impl State {
 impl StateBuilder {
     pub fn build(self) -> Result<State, anyhow::Error> {
         let config = self.build_internal()?;
+        crate::http::service::metrics::install_nvtx_first_token_hook();
 
         Ok(State {
             manager: config
