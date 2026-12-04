@@ -134,32 +134,52 @@ where
     Ok(stream)
 }
 
+fn blocking_task_failed(step: &str, error: tokio::task::JoinError) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "failed to offload the python {step} to a blocking task: {error}"
+    ))
+}
+
+/// Each `__anext__` call and the end-of-stream check that follows the last one run on a
+/// blocking task, for the reason given on [`invoke_generator`].
 fn demand_driven_python_stream(
     locals: TaskLocals,
     generator: Bound<'_, PyAny>,
     nvtx_key: Option<u64>,
 ) -> PyResult<PyItemStream> {
-    let anext = generator.getattr("__anext__")?.unbind();
+    let anext = Arc::new(generator.getattr("__anext__")?.unbind());
     let stream = futures::stream::unfold((anext, locals), move |(anext, locals)| async move {
-        // Only the GIL-bound `__anext__` call is annotated. The `.await` below is
-        // the Python generator (and, for a worker, the engine) producing the item,
-        // so leaving it outside the range keeps engine time out of the bridge cost.
-        let nvtx_anext = dynamo_nvtx_keyed_range!("pybridge.anext_call", nvtx_key);
-        let next = Python::attach(|py| {
-            pyo3_async_runtimes::into_future_with_locals(&locals, anext.bind(py).call0()?)
-        });
-        drop(nvtx_anext);
-        let item = match next {
-            Ok(next) => next.await,
-            Err(error) => Err(error),
+        let call = {
+            let (anext, locals) = (anext.clone(), locals.clone());
+            tokio::task::spawn_blocking(move || {
+                // Covers GIL acquisition plus the `__anext__` call. The `.await` below is
+                // the Python generator (and, for a worker, the engine) producing the item,
+                // so leaving it outside the range keeps engine time out of the bridge cost.
+                let _nvtx = dynamo_nvtx_keyed_range!("pybridge.anext_call", nvtx_key);
+                Python::attach(|py| {
+                    pyo3_async_runtimes::into_future_with_locals(&locals, anext.bind(py).call0()?)
+                })
+            })
         };
-        if item.as_ref().is_err_and(|error| {
-            Python::attach(|py| error.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py))
-        }) {
-            None
-        } else {
-            Some((item, (anext, locals)))
-        }
+        let item = match call.await {
+            Ok(Ok(next)) => next.await,
+            Ok(Err(error)) => Err(error),
+            Err(join) => Err(blocking_task_failed("__anext__ call", join)),
+        };
+        let error = match item {
+            Ok(item) => return Some((Ok(item), (anext, locals))),
+            Err(error) => error,
+        };
+        // Telling the end of the stream from a failure reads the exception's type.
+        let failure = tokio::task::spawn_blocking(move || {
+            Python::attach(|py| {
+                (!error.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py))
+                    .then_some(error)
+            })
+        })
+        .await
+        .unwrap_or_else(|join| Some(blocking_task_failed("end-of-stream check", join)));
+        failure.map(|error| (Err(error), (anext, locals)))
     });
     Ok(Box::pin(stream))
 }
@@ -549,7 +569,16 @@ async fn process_item<Resp>(
 where
     Resp: Data + for<'de> Deserialize<'de>,
 {
-    let item = item.map_err(|e| ResponseProcessingError::Dynamo(map_python_exception(e)))?;
+    let item = match item {
+        Ok(item) => item,
+        Err(error) => {
+            // Classifying the exception reads it under the GIL.
+            let error = tokio::task::spawn_blocking(move || map_python_exception(error))
+                .await
+                .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?;
+            return Err(ResponseProcessingError::Dynamo(error));
+        }
+    };
     let response = tokio::task::spawn_blocking(move || {
         // Per-response Python->Rust deserialization: pure Dynamo overhead paid
         // once per streamed chunk.
