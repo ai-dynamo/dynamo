@@ -1059,7 +1059,7 @@ impl Model {
     /// Return the appropriate error when no servable WorkerSet was found.
     /// If the engine exists but no WorkerSet can serve (zero workers, prefill not activated,
     /// etc.), return ModelUnavailable (maps to 503). Otherwise ModelNotFound (maps to 404).
-    fn engine_error(&self, engine_exists: bool) -> ModelManagerError {
+    pub(crate) fn engine_error(&self, engine_exists: bool) -> ModelManagerError {
         if engine_exists {
             ModelManagerError::ModelUnavailable(self.name.clone())
         } else {
@@ -1097,7 +1097,7 @@ impl Model {
         self.select_worker_set_with_projection(extract, count_workers, |value, _| value)
     }
 
-    fn select_worker_set_with_projection<T, U, F, C, M>(
+    pub(crate) fn select_worker_set_with_projection<T, U, F, C, M>(
         &self,
         extract: F,
         count_workers: C,

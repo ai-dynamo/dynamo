@@ -69,6 +69,7 @@ sha2 = "0.10"
 utoipa = { version = "5.3", features = ["axum_extras", "rc_schema", "preserve_order"] }
 
 [dev-dependencies]
+dynamo-error = { workspace = true, features = ["http"] }
 dynamo-runtime = { workspace = true, features = ["testing"] }
 rstest = "0.18.2"
 tempfile = { workspace = true }

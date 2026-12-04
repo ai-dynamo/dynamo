@@ -10,7 +10,6 @@ use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 pub use dynamo_kv_hints::{
     KV_HINT_TRANSFER_CAPABILITY_KEY, KvHint, KvHintAction, KvSourceLocationsPayload,
 };
-use dynamo_lora::runtime::RuntimeLoraSourceUri;
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::host::{RouterConfigOverride, RoutingConstraints};
 use serde::{Deserialize, Serialize};
@@ -69,17 +68,9 @@ pub struct RoutingHints {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lora_name: Option<String>,
 
-    /// Canonical base model for a request-time LoRA adapter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_model_name: Option<String>,
-
-    /// Opaque source URI sent only to the selected worker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lora_source_uri: Option<RuntimeLoraSourceUri>,
-
-    /// Request-time LoRA resolver protocol version.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lora_resolution_version: Option<u16>,
+    /// Resolver metadata retains its existing flat wire keys.
+    #[serde(flatten, default)]
+    pub runtime_lora: super::lora::RuntimeLoraHints,
 
     /// Cache namespace for request-scoped KV cache isolation.
     #[serde(
