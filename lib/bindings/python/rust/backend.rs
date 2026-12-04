@@ -265,6 +265,9 @@ impl LlmRegistration {
                 enable_eagle,
                 bootstrap_host,
                 bootstrap_port,
+                // A Python worker publishes NIXL push coordinates through
+                // `ModelRuntimeConfig.set_nixl_push_endpoint`.
+                nixl_push: None,
             },
         }
     }
@@ -912,6 +915,7 @@ impl PyEngineCore {
                     enable_eagle: opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false),
                     bootstrap_host: opt_attr::<String>(&v, "bootstrap_host")?,
                     bootstrap_port: opt_attr::<u16>(&v, "bootstrap_port")?,
+                    nixl_push: None,
                 }),
                 Ok(_) => None,
                 Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => None,

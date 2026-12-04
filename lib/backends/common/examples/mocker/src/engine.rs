@@ -368,6 +368,7 @@ impl LLMEngine for MockerBackend {
                 // bootstrap address.
                 bootstrap_host: None,
                 bootstrap_port: None,
+                nixl_push: None,
             }),
         })
     }

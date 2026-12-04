@@ -911,6 +911,8 @@ fn build_engine_config(
             bootstrap_port: (mode.is_prefill() && node.global_dp_size <= 1)
                 .then_some(bootstrap_port)
                 .flatten(),
+            // SGLang prefill workers hand off through the bootstrap pair.
+            nixl_push: None,
         }),
     })
 }
