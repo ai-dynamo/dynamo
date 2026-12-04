@@ -712,7 +712,7 @@ impl CheckpointDirectory {
     fn publish_counted(
         &self,
         owner: ResidencyOwner,
-        updates: Vec<(u64, TierMask)>,
+        updates: &[(u64, TierMask)],
         device_checkpoints: &AtomicUsize,
         filter_bit: u64,
         touches_device: bool,
@@ -744,7 +744,7 @@ impl CheckpointDirectory {
         // walks the records, the changes made here go to its table as well.
         let rebuild = gate.as_ref().and_then(|gate| (**gate).as_deref());
         let mut crowded = false;
-        for (hash, mask) in updates {
+        for &(hash, mask) in updates {
             // Update and remove under one entry guard so concurrent writers
             // cannot publish into a detached record. No owner lock is acquired
             // while holding this guard, and each iteration releases it.
@@ -1107,6 +1107,36 @@ impl OwnerPresence {
     }
 }
 
+/// The checkpoints one event changed, each with its new tier mask. Most
+/// events name one checkpoint, and that change stays on the stack.
+#[derive(Debug, PartialEq)]
+enum EventUpdates {
+    One(Option<(u64, TierMask)>),
+    Many(Vec<(u64, TierMask)>),
+}
+
+impl EventUpdates {
+    /// `update` returns a hash's new tier mask if the event changed it.
+    fn collect(
+        mut hashes: impl ExactSizeIterator<Item = u64>,
+        mut update: impl FnMut(u64) -> Option<TierMask>,
+    ) -> Self {
+        let change = |hash: u64| update(hash).map(|mask| (hash, mask));
+        if hashes.len() == 1 {
+            Self::One(hashes.next().and_then(change))
+        } else {
+            Self::Many(hashes.filter_map(change).collect())
+        }
+    }
+
+    fn as_slice(&self) -> &[(u64, TierMask)] {
+        match self {
+            Self::One(update) => update.as_slice(),
+            Self::Many(updates) => updates,
+        }
+    }
+}
+
 /// The owner maps that are updated in place: a registration or a removal
 /// writes its own entry and copies nothing, and a reader holds an entry's
 /// shard for one lookup only, never while it takes another lock.
@@ -1159,14 +1189,12 @@ struct RegistryWriter {
     listed: usize,
     /// Workers registered so far; the next one takes filter bit `n % 64`.
     filter_bits_assigned: u32,
-    /// The snapshot the last publish replaced, kept until the next one. A
-    /// lookup that still holds it and ends before the next publish is not
-    /// its last holder, so the snapshot is freed here, by a registration or
-    /// an unlisting, and not on a request thread. A lookup that spans two
-    /// publishes still frees the snapshot the first one replaced: a pass
-    /// that retires and declares publishes twice, and a declaration once
-    /// per checkpoint lane that takes an owner.
-    replaced: Option<Arc<OwnerRegistry>>,
+    /// The snapshots that publishes replaced and that are still alive: the
+    /// one the last publish replaced, and each earlier one that a lookup
+    /// still holds. A lookup is never the last holder of a snapshot, so
+    /// one is freed here, by the first registration or unlisting that
+    /// finds no lookup holding it, and not on a request thread.
+    replaced: Vec<Arc<OwnerRegistry>>,
 }
 
 /// An owner a removal retired, with the registration it retired.
@@ -1544,7 +1572,7 @@ impl KvCacheGroupResidency {
     fn publish(
         &self,
         owner: ResidencyOwner,
-        updates: Vec<(u64, TierMask)>,
+        updates: &[(u64, TierMask)],
         state: &OwnerPresence,
         touches_device: bool,
     ) {
@@ -1623,7 +1651,7 @@ impl KvCacheGroupResidency {
             touches_device |= mask & 1 != 0;
             (!state.complete_checkpoints.contains_key(&hash)).then_some((hash, 0))
         }));
-        self.publish(owner, updates, state, touches_device);
+        self.publish(owner, &updates, state, touches_device);
     }
 
     fn clear_owner(&self, owner: ResidencyOwner, state: &mut OwnerPresence) {
@@ -1698,15 +1726,22 @@ impl KvCacheGroupResidency {
     }
 
     /// Publish a snapshot with `workers` for its summaries. Under the
-    /// registry lock. The snapshot it replaces is kept, and the one the
-    /// last publish replaced is dropped here.
+    /// registry lock. The snapshot it replaces is kept, and the earlier
+    /// ones that no lookup holds any more are dropped here.
     fn publish_summaries(
         &self,
         writer: &mut RegistryWriter,
         workers: FxHashMap<WorkerWithDpRank, WorkerSummary>,
     ) {
         let next = Arc::new(self.registry.load().with_workers(workers));
-        writer.replaced = Some(self.registry.swap(next));
+        let previous = self.registry.swap(next);
+        // A lookup that loaded a snapshot has a reference count of its own
+        // once the `swap` that replaced the snapshot returns, and none
+        // loads it afterwards: a count of one is this list's alone.
+        writer
+            .replaced
+            .retain(|snapshot| Arc::strong_count(snapshot) > 1);
+        writer.replaced.push(previous);
     }
 
     /// Declare the owners as [`Self::declare_layout`] does, with one
@@ -1759,6 +1794,29 @@ impl KvCacheGroupResidency {
 
     /// Tagged events are consumed even if unsupported; never send them to attention.
     pub(crate) fn apply(&self, event: &RouterEvent) -> bool {
+        self.apply_registering(event, |_| {})
+    }
+
+    /// The owner that an event registers if the registry does not list it:
+    /// a recurrent checkpoint `Stored` registers its owner.
+    pub(crate) fn owner_registered_by(event: &RouterEvent) -> Option<ResidencyOwner> {
+        let tag = event.kv_cache_group?;
+        if tag.kind != KvCacheGroupKind::RecurrentCheckpoint
+            || !matches!(event.event.data, KvCacheEventData::Stored(_))
+        {
+            return None;
+        }
+        event.residency_owner().ok()
+    }
+
+    /// [`Self::apply`] for a caller that holds events it has not applied
+    /// yet. If `event` registers its owner, `queued` adds the owners that
+    /// those events register, and one snapshot lists them all.
+    pub(crate) fn apply_registering(
+        &self,
+        event: &RouterEvent,
+        queued: impl FnOnce(&mut Vec<ResidencyOwner>),
+    ) -> bool {
         let Some(tag) = event.kv_cache_group else {
             return false;
         };
@@ -1772,24 +1830,25 @@ impl KvCacheGroupResidency {
             KvCacheEventData::Stored(data) => {
                 // Registers the owner as hybrid even when the event carries no
                 // checkpoint, which is how a publisher announces itself.
-                let state = self.get_or_create(owner);
+                let state = self.owner(owner).unwrap_or_else(|| {
+                    let mut owners = vec![owner];
+                    queued(&mut owners);
+                    if owners.len() > 1 {
+                        self.declare_layouts(&owners);
+                    }
+                    self.get_or_create(owner)
+                });
                 let mut state = state.write();
                 if state.shared.is_retired.load(Ordering::Relaxed) {
                     return true;
                 }
-                let updates = data
-                    .blocks
-                    .iter()
-                    .filter_map(|block| {
-                        let hash = block.block_hash.0;
-                        state
-                            .store(hash, event.storage_tier)
-                            .map(|mask| (hash, mask))
-                    })
-                    .collect();
+                let updates = EventUpdates::collect(
+                    data.blocks.iter().map(|block| block.block_hash.0),
+                    |hash| state.store(hash, event.storage_tier),
+                );
                 self.publish(
                     owner,
-                    updates,
+                    updates.as_slice(),
                     &state,
                     event.storage_tier == StorageTier::Device,
                 );
@@ -1800,18 +1859,13 @@ impl KvCacheGroupResidency {
                     if state.shared.is_retired.load(Ordering::Relaxed) {
                         return true;
                     }
-                    let updates = data
-                        .block_hashes
-                        .iter()
-                        .filter_map(|hash| {
-                            state
-                                .remove(hash.0, event.storage_tier)
-                                .map(|mask| (hash.0, mask))
-                        })
-                        .collect();
+                    let updates = EventUpdates::collect(
+                        data.block_hashes.iter().map(|hash| hash.0),
+                        |hash| state.remove(hash, event.storage_tier),
+                    );
                     self.publish(
                         owner,
-                        updates,
+                        updates.as_slice(),
                         &state,
                         event.storage_tier == StorageTier::Device,
                     );
@@ -1848,7 +1902,7 @@ impl KvCacheGroupResidency {
         let writer = self.registry_writer.lock();
         writer
             .replaced
-            .as_ref()
+            .last()
             .map(|snapshot| snapshot.workers.len())
     }
 
@@ -2110,7 +2164,7 @@ mod tests {
             device_checkpoints: &AtomicUsize,
             filter_bit: u64,
         ) -> bool {
-            self.publish_counted(owner, updates, device_checkpoints, filter_bit, true)
+            self.publish_counted(owner, &updates, device_checkpoints, filter_bit, true)
         }
     }
 
@@ -2243,6 +2297,62 @@ mod tests {
         dump_only.remove_worker(other.worker_id);
         assert!(dump_only.checkpoints.entries.is_empty());
         assert!(dump_only.is_hybrid(worker) && !dump_only.is_hybrid(other));
+    }
+
+    /// An event that names one checkpoint keeps its change inline. One that
+    /// names several publishes each checkpoint it changed and no other.
+    #[test]
+    fn an_event_publishes_the_checkpoints_it_changed() {
+        let mut state = OwnerPresence::default();
+        let mut store = |hashes: &[u64]| {
+            EventUpdates::collect(hashes.iter().copied(), |hash| {
+                state.store(hash, StorageTier::Device)
+            })
+        };
+        assert_eq!(store(&[12]), EventUpdates::One(Some((12, 1))));
+        // A repeat changes nothing.
+        assert_eq!(store(&[12]), EventUpdates::One(None));
+        assert!(store(&[12]).as_slice().is_empty());
+        assert_eq!(
+            store(&[11, 12, 13]),
+            EventUpdates::Many(vec![(11, 1), (13, 1)])
+        );
+        assert_eq!(store(&[]), EventUpdates::Many(Vec::new()));
+
+        let table = KvCacheGroupResidency::new();
+        let worker = WorkerWithDpRank::new(7, 0);
+        let owner = ResidencyOwner::worker(worker);
+        assert!(table.apply(&checkpoint(worker, StorageTier::Device, 12)));
+        let mut stored = checkpoint(worker, StorageTier::Device, 11);
+        if let KvCacheEventData::Stored(data) = &mut stored.event.data {
+            data.blocks
+                .extend([12, 13].map(|hash| KvCacheStoredBlockData {
+                    block_hash: ExternalSequenceBlockHash(hash),
+                    tokens_hash: LocalBlockHash(0),
+                    mm_extra_info: None,
+                }));
+        }
+        assert!(table.apply(&stored));
+        for hash in [11, 12, 13] {
+            assert!(has_checkpoint(&table, owner, hash, StorageTier::Device));
+        }
+        let device_checkpoints = || {
+            let registered = table.owner(owner).unwrap();
+            let state = registered.read();
+            state.shared.device_checkpoints.load(Ordering::Relaxed)
+        };
+        assert_eq!(device_checkpoints(), 3);
+
+        let mut removal = checkpoint(worker, StorageTier::Device, 11);
+        removal.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+            block_hashes: [11, 13, 14].map(ExternalSequenceBlockHash).to_vec(),
+        });
+        assert!(table.apply(&removal));
+        assert!(has_checkpoint(&table, owner, 12, StorageTier::Device));
+        for hash in [11, 13, 14] {
+            assert!(!has_checkpoint(&table, owner, hash, StorageTier::Device));
+        }
+        assert_eq!(device_checkpoints(), 1);
     }
 
     /// Removing a worker the table never registered takes no registry lock,
@@ -3576,7 +3686,15 @@ mod tests {
     fn a_call_that_names_many_ranks_publishes_one_snapshot() {
         let table = KvCacheGroupResidency::new();
         let snapshot = || table.registry.load_full();
-        let replaced = || table.registry_writer.lock().replaced.clone().unwrap();
+        let replaced = || {
+            table
+                .registry_writer
+                .lock()
+                .replaced
+                .last()
+                .cloned()
+                .unwrap()
+        };
         let ranks: Vec<WorkerWithDpRank> =
             (0..4).map(|rank| WorkerWithDpRank::new(7, rank)).collect();
         let owners: Vec<ResidencyOwner> =
@@ -3628,9 +3746,9 @@ mod tests {
         assert!(!table.is_active());
     }
 
-    /// The snapshot a publish replaces is kept until the next publish. A
-    /// lookup that still holds it is not its last holder, so it is freed by
-    /// a registration or an unlisting, not on a request thread.
+    /// The snapshot a publish replaces is kept until a later publish finds
+    /// no lookup holding it. A lookup is not its last holder, so it is
+    /// freed by a registration or an unlisting, not on a request thread.
     #[test]
     fn a_replaced_snapshot_is_freed_by_the_next_publish() {
         let table = KvCacheGroupResidency::new();
@@ -3647,6 +3765,21 @@ mod tests {
 
         declare(3);
         assert!(first.upgrade().is_none());
+
+        // A lookup that spans two publishes: its snapshot outlives it, and
+        // the next publish frees it.
+        let spanned = Arc::downgrade(&table.registry.load_full());
+        let view = table.read_view();
+        declare(4);
+        declare(5);
+        drop(view);
+        assert!(spanned.upgrade().is_some());
+        // The list holds it and the snapshot the last publish replaced.
+        assert_eq!(table.registry_writer.lock().replaced.len(), 2);
+
+        declare(6);
+        assert!(spanned.upgrade().is_none());
+        assert_eq!(table.registry_writer.lock().replaced.len(), 1);
     }
 
     /// A view taken before a worker's removal keeps the worker through it,
@@ -4143,10 +4276,10 @@ mod tests {
         let thread = std::thread::spawn(move || {
             let count = AtomicUsize::new(0);
             // Host tier only: bit one of the mask.
-            assert!(!publisher.publish_counted(cache_owner, vec![(7, 0b0010)], &count, 0, true));
+            assert!(!publisher.publish_counted(cache_owner, &[(7, 0b0010)], &count, 0, true));
             // The host tier, for the hash the worker holds on Device.
-            assert!(!publisher.publish_counted(worker, vec![(9, 0b0011)], &counted, 1, false));
-            assert!(!publisher.publish_counted(worker, Vec::new(), &count, 1, true));
+            assert!(!publisher.publish_counted(worker, &[(9, 0b0011)], &counted, 1, false));
+            assert!(!publisher.publish_counted(worker, &[], &count, 1, true));
             done.send(()).unwrap();
         });
         finished
