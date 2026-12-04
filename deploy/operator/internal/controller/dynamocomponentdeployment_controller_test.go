@@ -3303,6 +3303,215 @@ func TestSetStatusConditionAndServiceReplicaStatusPublishesGPUShape(t *testing.T
 	assert.Nil(t, updated.Status.Component.GPUsPerReplica)
 }
 
+func TestReconcileRecordsWorkloadReplicasWhenGPUShapeFails(t *testing.T) {
+	tests := []struct {
+		name         string
+		multinode    bool
+		deployment   *appsv1.Deployment
+		wantKind     v1beta1.ComponentKind
+		wantReplicas int32
+		wantReady    int32
+		wantDrained  bool
+		workloads    client.ObjectList
+	}{
+		{
+			name:        "Deployment drained to zero",
+			wantKind:    v1beta1.ComponentKindDeployment,
+			wantDrained: true,
+			workloads:   &appsv1.DeploymentList{},
+		},
+		{
+			name: "Deployment with a Pod still running",
+			deployment: &appsv1.Deployment{
+				Name:      "worker-old",
+				Namespace: "default",
+				Spec:      appsv1.DeploymentSpec{Replicas: new(int32(2))},
+				Status: appsv1.DeploymentStatus{
+					Replicas:          1,
+					UpdatedReplicas:   1,
+					ReadyReplicas:     1,
+					AvailableReplicas: 1,
+				},
+			},
+			wantKind:     v1beta1.ComponentKindDeployment,
+			wantReplicas: 1,
+			wantReady:    1,
+			workloads:    &appsv1.DeploymentList{},
+		},
+		{
+			name:        "LeaderWorkerSet drained to zero",
+			multinode:   true,
+			wantKind:    v1beta1.ComponentKindLeaderWorkerSet,
+			wantDrained: true,
+			workloads:   &leaderworkersetv1.LeaderWorkerSetList{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Create a worker DCD drained to zero whose status still holds the previous generation's replicas")
+			s := scheme.Scheme
+			require.NoError(t, resourcev1.AddToScheme(s))
+			require.NoError(t, leaderworkersetv1.AddToScheme(s))
+			dcd := &v1beta1.DynamoComponentDeployment{
+				Name:       "worker-old",
+				Namespace:  "default",
+				Generation: 3,
+				Spec: v1beta1.DynamoComponentDeploymentSpec{
+					BackendFramework: string(dynamo.BackendFrameworkVLLM),
+					DynamoComponentDeploymentSharedSpec: v1beta1.DynamoComponentDeploymentSharedSpec{
+						ComponentName: "worker",
+						ComponentType: v1beta1.ComponentTypeWorker,
+						Replicas:      new(int32(0)),
+						PodTemplate: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								ResourceClaims: []corev1.PodResourceClaim{{
+									Name:                      "gpus",
+									ResourceClaimTemplateName: new("worker-gpu"),
+								}},
+								Containers: []corev1.Container{{
+									Name:    commonconsts.MainContainerName,
+									Image:   "vllm-test",
+									Command: []string{"python3"},
+									Args:    []string{"-m", "dynamo.vllm", "--tensor-parallel-size", "2"},
+									Resources: corev1.ResourceRequirements{
+										Claims: []corev1.ResourceClaim{{Name: "gpus"}},
+									},
+								}},
+							},
+						},
+					},
+				},
+				Status: v1beta1.DynamoComponentDeploymentStatus{
+					ObservedGeneration: 1,
+					Conditions: []metav1.Condition{{
+						Type:               v1beta1.DynamoComponentDeploymentConditionTypeAvailable,
+						Status:             metav1.ConditionTrue,
+						Reason:             "DeploymentReady",
+						Message:            "Deployment is ready",
+						LastTransitionTime: metav1.Now(),
+					}},
+					Component: &v1beta1.ComponentReplicaStatus{
+						ComponentKind:     tt.wantKind,
+						ComponentNames:    []string{"worker-old"},
+						Replicas:          2,
+						UpdatedReplicas:   2,
+						ReadyReplicas:     new(int32(2)),
+						AvailableReplicas: new(int32(2)),
+						GPUsPerEngine:     new(int64(2)),
+						GPUsPerReplica:    new(int64(2)),
+					},
+				},
+			}
+			if tt.multinode {
+				dcd.Spec.Multinode = &v1beta1.MultinodeSpec{NodeCount: 2}
+				dcd.Spec.PodTemplate.Annotations = map[string]string{
+					commonconsts.KubeAnnotationVLLMDistributedExecutorBackend: "mp",
+				}
+			}
+			claimTemplate := &resourcev1.ResourceClaimTemplate{
+				Name:      "worker-gpu",
+				Namespace: "default",
+				Spec: resourcev1.ResourceClaimTemplateSpec{
+					Spec: resourcev1.ResourceClaimSpec{
+						Devices: resourcev1.DeviceClaim{
+							Requests: []resourcev1.DeviceRequest{{
+								Name: "gpu",
+								Exactly: &resourcev1.ExactDeviceRequest{
+									DeviceClassName: "gpu.nvidia.com",
+									AllocationMode:  resourcev1.DeviceAllocationModeExactCount,
+									Count:           1,
+								},
+							}},
+						},
+					},
+				},
+			}
+			objects := []client.Object{dcd, claimTemplate, &resourcev1.DeviceClass{Name: "gpu.nvidia.com"}}
+			if tt.deployment != nil {
+				deployment := tt.deployment.DeepCopy()
+				deployment.OwnerReferences = []metav1.OwnerReference{
+					*metav1.NewControllerRef(dcd, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment")),
+				}
+				objects = append(objects, deployment)
+			}
+
+			t.Log("Delete the ResourceClaimTemplate once the workload exists, and reject any status that reports the new generation as Available")
+			base := fake.NewClientBuilder().
+				WithIndex(&corev1.Pod{}, podcontroller.SelectorIndex, podcontroller.SelectorIndexValues).
+				WithScheme(s).
+				WithObjects(objects...).
+				WithStatusSubresource(&v1beta1.DynamoComponentDeployment{}, &appsv1.Deployment{}, &leaderworkersetv1.LeaderWorkerSet{}).
+				Build()
+			rejectStaleAvailable := func(obj client.Object) {
+				stored, ok := obj.(*v1beta1.DynamoComponentDeployment)
+				if !ok {
+					return
+				}
+				if ready, _ := stored.IsReady(); ready {
+					t.Errorf("status write reports generation %d as Available while its reconcile failed", stored.Generation)
+				}
+			}
+			kubeClient := interceptor.NewClient(base, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*resourcev1.ResourceClaimTemplate); ok {
+						workloads := tt.workloads.DeepCopyObject().(client.ObjectList)
+						if c.List(ctx, workloads, client.InNamespace(dcd.Namespace)) == nil && meta.LenList(workloads) > 0 {
+							return k8serrors.NewNotFound(resourcev1.Resource("resourceclaimtemplates"), key.Name)
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					rejectStaleAvailable(obj)
+					return c.SubResource(subResource).Update(ctx, obj, opts...)
+				},
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					rejectStaleAvailable(obj)
+					return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+				},
+			})
+			reconciler := &DynamoComponentDeploymentReconciler{
+				Client:        kubeClient,
+				Recorder:      events.NewFakeRecorder(100),
+				Config:        &configv1alpha1.OperatorConfiguration{},
+				RuntimeConfig: &controller_common.RuntimeConfig{Gate: features.Gates{LWS: tt.multinode}},
+				DockerSecretRetriever: &mockDockerSecretRetriever{
+					GetSecretsFunc: func(namespace, imageName string) ([]string, error) {
+						return nil, nil
+					},
+				},
+			}
+
+			t.Log("Reconcile, which syncs the workload and then fails to resolve its GPU shape")
+			_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcd)})
+			require.ErrorContains(t, err, "GPU shape")
+
+			t.Log("Verify the status reports the workload's replicas for the current generation")
+			stored := &v1beta1.DynamoComponentDeployment{}
+			require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(dcd), stored))
+			assert.Equal(t, dcd.Generation, stored.Status.ObservedGeneration)
+			require.NotNil(t, stored.Status.Component)
+			assert.Equal(t, tt.wantKind, stored.Status.Component.ComponentKind)
+			assert.Equal(t, tt.wantReplicas, stored.Status.Component.Replicas)
+			require.NotNil(t, stored.Status.Component.ReadyReplicas)
+			assert.Equal(t, tt.wantReady, *stored.Status.Component.ReadyReplicas)
+			assert.Nil(t, stored.Status.Component.GPUsPerEngine)
+			assert.Nil(t, stored.Status.Component.GPUsPerReplica)
+
+			t.Log("Verify the failure is reported as unavailable")
+			available := meta.FindStatusCondition(stored.Status.Conditions, v1beta1.DynamoComponentDeploymentConditionTypeAvailable)
+			require.NotNil(t, available)
+			assert.Equal(t, metav1.ConditionFalse, available.Status)
+			assert.Equal(t, "Reconciling", available.Reason)
+			assert.Contains(t, available.Message, `"worker-gpu" not found`)
+
+			t.Log("Verify the rollout's drain gate sees the workload's replicas")
+			assert.Equal(t, tt.wantDrained, oldWorkerDCDsAtZero([]*v1beta1.DynamoComponentDeployment{stored}))
+		})
+	}
+}
+
 func Test_generateDeployment_Strategy(t *testing.T) {
 	type args struct {
 		annotations map[string]string
