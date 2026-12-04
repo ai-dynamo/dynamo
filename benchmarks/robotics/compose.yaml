@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+services:
+  cosmos:
+    image: ${COSMOS_IMAGE:?}
+    pull_policy: never
+    shm_size: 4gb
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${POLICY_GPU:-0}"]
+              capabilities: [gpu]
+    environment:
+      HF_HOME: /scratch/huggingface
+      UV_CACHE_DIR: /scratch/uv
+      UV_PROJECT_ENVIRONMENT: /scratch/venv
+      UV_PYTHON_INSTALL_DIR: /scratch/python
+      UV_LINK_MODE: hardlink
+      HF_TOKEN:
+      OMP_NUM_THREADS: "4"
+    volumes:
+      - policy-cache:/scratch
+    working_dir: /workspace
+    command:
+      - bash
+      - -ec
+      - |
+        uv sync --frozen --no-default-groups --all-extras --group cu130-torch213-train --group policy-server --no-install-project
+        export PATH=/scratch/venv/bin:$$PATH
+        export LD_LIBRARY_PATH=/scratch/venv/lib/python3.13/site-packages/nvidia/cudnn/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
+        exec python -m cosmos_framework.scripts.action_policy_server_robolab \
+          --checkpoint-path nvidia/Cosmos3-Edge-Policy-DROID --hf-revision a74e848cdfd222ec1ff80bd82d4b07eeb3c78d14 \
+          --format-prompt-as-json True --guidance-interval 960 1001 --host 0.0.0.0 --port 8091
+    healthcheck:
+      test: ["CMD", "/scratch/venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz', timeout=5)"]
+      interval: 10s
+      timeout: 8s
+      start_period: 60m
+  frontend:
+    image: ${FRONTEND_IMAGE:?}
+    depends_on:
+      cosmos:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8000}:8000"
+    volumes:
+      - ${PR_RUNTIME:-/dev/null}:/runtime.whl:ro
+      - ../../components/src:/components:ro
+    tmpfs:
+      - /overlay:exec,mode=1777,size=1g
+      - /home/dynamo/.cache:mode=1777,size=256m
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ -s /runtime.whl ]; then
+          python3 -m zipfile -e /runtime.whl /overlay
+          export PYTHONPATH=/components:/overlay
+        fi
+        exec python3 -m dynamo.frontend --http-host 0.0.0.0 --http-port 8000 \
+          --direct --direct-backend openpi --engine-url ws://cosmos:8091/ --model-name nvidia/Cosmos3-Edge-Policy-DROID
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import json,urllib.request; assert any(m['id']=='nvidia/Cosmos3-Edge-Policy-DROID' for m in json.load(urllib.request.urlopen('http://localhost:8000/v1/models', timeout=5))['data'])"]
+      interval: 5s
+      timeout: 8s
+      start_period: 60s
+volumes:
+  policy-cache:
+    name: ${POLICY_CACHE_VOLUME:-cosmos-edge-droid-ef8a399-cache}
