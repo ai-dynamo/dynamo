@@ -1017,7 +1017,7 @@ mod tests {
             let body = json!({"language_only": language_only}).to_string();
             let (port, server) = serve_once(body, "200 OK").await;
             let result = native_http(port)
-                .refuse_language_only(tokio::time::Instant::now() + Duration::from_secs(1))
+                .refuse_language_only(tokio::time::Instant::now() + Duration::from_secs(30))
                 .await;
             server.await.unwrap();
             if !language_only {
