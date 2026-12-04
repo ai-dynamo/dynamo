@@ -385,58 +385,89 @@ fn convert_tool_result_content(
 }
 
 /// Text for a `tool_result` block that is neither text nor image: the block's own
-/// text (`text`, a `document` text or content source, a `search_result` with its title
-/// and source, or nested text blocks), else a placeholder.
+/// text (`text`, a `document` text or content source, or nested text blocks) with its
+/// descriptive fields in front (`Title:` / `Source:` for a `search_result`, `Title:` /
+/// `Context:` for a `document`), a `tool_reference` as its tool name, else a placeholder.
+/// Empty extracted text counts as not found.
 fn other_block_text(value: &serde_json::Value) -> String {
-    if let Some(text) = value.get("text").and_then(|v| v.as_str()) {
-        return text.to_string();
-    }
-    if let Some(source) = value.get("source").filter(|v| v.is_object()) {
-        let source_text = match source.get("type").and_then(|v| v.as_str()) {
-            Some("text") => source
-                .get("data")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            Some("content") => content_text(source.get("content")),
-            _ => None,
-        };
-        if let Some(text) = source_text {
-            return text;
-        }
-    }
-    let nested = content_text(value.get("content")).unwrap_or_default();
-    if value.get("type").and_then(|v| v.as_str()) == Some("search_result") {
-        // `title` and `source` are required on a search result; keep them so the
-        // model can still name and link the result.
-        let mut lines = Vec::new();
-        if let Some(title) = value.get("title").and_then(|v| v.as_str()) {
-            lines.push(format!("Title: {title}"));
-        }
-        if let Some(source) = value.get("source").and_then(|v| v.as_str()) {
-            lines.push(format!("Source: {source}"));
-        }
-        if !nested.is_empty() {
-            lines.push(nested.clone());
-        }
-        if !lines.is_empty() {
-            return lines.join("\n");
-        }
-    }
-    if !nested.is_empty() {
-        return nested;
-    }
     let kind = value
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
-    format!("[tool_result block of type '{kind}' omitted: not supported by this endpoint]")
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|text| !text.is_empty())
+    };
+    let body = field("text")
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("source")
+                .filter(|v| v.is_object())
+                .and_then(source_text)
+        })
+        .or_else(|| content_text(value.get("content")));
+
+    // `title` and `source` are required on a search result and `title` / `context` are
+    // optional on a document; keep them so the model can still name and link the result.
+    let mut lines = Vec::new();
+    match kind {
+        "search_result" => {
+            if let Some(title) = field("title") {
+                lines.push(format!("Title: {title}"));
+            }
+            if let Some(source) = field("source") {
+                lines.push(format!("Source: {source}"));
+            }
+        }
+        "document" => {
+            if let Some(title) = field("title") {
+                lines.push(format!("Title: {title}"));
+            }
+            if let Some(context) = field("context") {
+                lines.push(format!("Context: {context}"));
+            }
+        }
+        _ => {}
+    }
+    match body {
+        Some(body) => lines.push(body),
+        None => {
+            if lines.is_empty()
+                && let Some(name) = field("tool_name")
+            {
+                return format!("Tool reference: {name}");
+            }
+            if kind != "search_result" || lines.is_empty() {
+                lines.push(format!(
+                    "[tool_result block of type '{kind}' omitted: not supported by this endpoint]"
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// Text of a `document` source: inline text, or the string / text blocks of a content source.
+fn source_text(source: &serde_json::Value) -> Option<String> {
+    match source.get("type").and_then(|v| v.as_str()) {
+        Some("text") => source
+            .get("data")
+            .and_then(|v| v.as_str())
+            .filter(|text| !text.is_empty())
+            .map(str::to_string),
+        Some("content") => content_text(source.get("content")),
+        _ => None,
+    }
 }
 
 /// Text of a `content` value that is either a string or a list of text blocks.
 fn content_text(content: Option<&serde_json::Value>) -> Option<String> {
     let content = content?;
     if let Some(text) = content.as_str() {
-        return Some(text.to_string());
+        return (!text.is_empty()).then(|| text.to_string());
     }
     let text = content
         .as_array()?
@@ -2395,18 +2426,85 @@ mod tests {
     }
 
     #[test]
+    fn test_tool_result_document_keeps_title_and_context() {
+        let content = ToolResultContent::Blocks(vec![
+            ToolResultContentBlock::Other(serde_json::json!({
+                "type": "document",
+                "title": "Spec",
+                "context": "Section 2",
+                "source": {"type": "text", "media_type": "text/plain", "data": "body"}
+            })),
+            ToolResultContentBlock::Other(serde_json::json!({
+                "type": "document",
+                "title": "Scan",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}
+            })),
+        ]);
+
+        let ChatCompletionRequestToolMessageContent::Text(text) =
+            convert_tool_result_content(&content).unwrap()
+        else {
+            panic!("expected text content");
+        };
+        assert_eq!(
+            text,
+            "Title: Spec\nContext: Section 2\nbody\n\nTitle: Scan\n\
+             [tool_result block of type 'document' omitted: not supported by this endpoint]"
+        );
+    }
+
+    #[test]
+    fn test_tool_result_empty_extracted_text_falls_through_to_placeholder() {
+        let content = ToolResultContent::Blocks(vec![
+            ToolResultContentBlock::Text { text: "a".into() },
+            ToolResultContentBlock::Other(serde_json::json!({
+                "type": "document",
+                "source": {"type": "text", "media_type": "text/plain", "data": ""}
+            })),
+        ]);
+
+        let ChatCompletionRequestToolMessageContent::Text(text) =
+            convert_tool_result_content(&content).unwrap()
+        else {
+            panic!("expected text content");
+        };
+        assert_eq!(
+            text,
+            "a\n\n[tool_result block of type 'document' omitted: not supported by this endpoint]"
+        );
+    }
+
+    #[test]
+    fn test_tool_result_tool_reference_names_the_tool() {
+        let content =
+            ToolResultContent::Blocks(vec![ToolResultContentBlock::Other(serde_json::json!({
+                "type": "tool_reference",
+                "tool_name": "get_weather"
+            }))]);
+
+        let ChatCompletionRequestToolMessageContent::Text(text) =
+            convert_tool_result_content(&content).unwrap()
+        else {
+            panic!("expected text content");
+        };
+        assert_eq!(text, "Tool reference: get_weather");
+    }
+
+    #[test]
     fn test_tool_result_other_block_next_to_image_becomes_text_part() {
         let content = ToolResultContent::Blocks(vec![
             ToolResultContentBlock::Image {
-                source: AnthropicImageSource {
-                    source_type: "base64".into(),
+                source: AnthropicImageSource::Base64 {
                     media_type: "image/png".into(),
                     data: "aGVsbG8=".into(),
                 },
             },
-            ToolResultContentBlock::Other(
-                serde_json::json!({"type": "search_result", "text": "hit"}),
-            ),
+            ToolResultContentBlock::Other(serde_json::json!({
+                "type": "search_result",
+                "source": "https://example.com/rust",
+                "title": "Rust",
+                "content": [{"type": "text", "text": "A language."}]
+            })),
         ]);
 
         let ChatCompletionRequestToolMessageContent::Array(parts) =
@@ -2417,7 +2515,8 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert!(matches!(
             &parts[1],
-            ChatCompletionRequestToolMessageContentPart::Text(t) if t.text == "hit"
+            ChatCompletionRequestToolMessageContentPart::Text(t)
+                if t.text == "Title: Rust\nSource: https://example.com/rust\nA language."
         ));
     }
 
