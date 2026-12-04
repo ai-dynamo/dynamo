@@ -101,7 +101,7 @@ AISimulate perf-model arguments, whose values name files, are not
 registered.
 </ParamField>
 
-[`components/src/dynamo/frontend/frontend_args.py#L462`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L462)
+[`components/src/dynamo/frontend/frontend_args.py#L464`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L464)
 
 **Public methods**
 
@@ -113,7 +113,7 @@ __init__(*, env: Optional[ArgEnv] = None) -> None
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L472)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L474)
 
 <h4 id="api-dynamo-frontend-frontend-args-frontendarggroup-add-arguments">add_arguments</h4>
 
@@ -123,7 +123,7 @@ add_arguments(parser) -> None
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L475)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L477)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-frontend-args-frontendconfig" title="FrontendConfig (class)">
@@ -145,7 +145,7 @@ validate_default_chat_template_kwargs() -> None
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L270)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L272)
 
 <h4 id="api-dynamo-frontend-frontend-args-frontendconfig-validate">validate</h4>
 
@@ -155,7 +155,7 @@ validate() -> None
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L279)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L281)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-prompt-renderer-jinjapromptrenderer" title="JinjaPromptRenderer (class)">
@@ -697,7 +697,7 @@ async_main()
 Initializes the distributed runtime, configures routing, and starts
 the HTTP server or interactive mode based on command-line arguments.
 
-[`components/src/dynamo/frontend/main.py#L423`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L423)
+[`components/src/dynamo/frontend/main.py#L456`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L456)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-utils-backend-invalid-argument-to-http-error" title="backend_invalid_argument_to_http_error (function)">
@@ -750,7 +750,7 @@ Returns the parser and the env var -&gt; dest map of every argument with an
 env var. Raises what the frontend raises at startup on invalid env
 (``ValueError``, ``TypeError`` or ``argparse.ArgumentTypeError``).
 
-[`components/src/dynamo/frontend/frontend_args.py#L1151`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L1151)
+[`components/src/dynamo/frontend/frontend_args.py#L1153`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/frontend_args.py#L1153)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-prompt-renderer-build-prompt-renderer" title="build_prompt_renderer (function)">
@@ -1033,7 +1033,7 @@ graceful_shutdown(runtime: DistributedRuntime) -> None
 The DistributedRuntime instance to shut down.
 </ParamField>
 
-[`components/src/dynamo/frontend/main.py#L572`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L572)
+[`components/src/dynamo/frontend/main.py#L610`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L610)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-structural-tag-policy-guidance-tool-schema" title="guidance_tool_schema (function)">
@@ -1113,7 +1113,7 @@ from dynamo.frontend.main import main
 main() -> None
 ```
 
-[`components/src/dynamo/frontend/main.py#L581`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L581)
+[`components/src/dynamo/frontend/main.py#L619`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L619)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-utils-make-backend-error" title="make_backend_error (function)">
@@ -1199,7 +1199,7 @@ parse_args() -> tuple[FrontendConfig, Optional[Namespace], Optional[Namespace], 
 
 **Returns**
 
-- `FrontendConfig` — Tuple of (FrontendConfig, vllm_flags, sglang_flags, chat_processor_provider).
+- `FrontendConfig` — Tuple of (FrontendConfig, vllm_flags, processor_flags, chat_processor_provider).
 - `Optional[Namespace]` — The last is the resolved provider of a custom ``--dyn-chat-processor``.
 
 [`components/src/dynamo/frontend/main.py#L278`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L278)
@@ -1562,7 +1562,7 @@ from dynamo.frontend.main import setup_engine_factory
 setup_engine_factory(config: FrontendConfig, vllm_flags: Namespace) -> EngineFactory
 ```
 
-[`components/src/dynamo/frontend/main.py#L101`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L101)
+[`components/src/dynamo/frontend/main.py#L103`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L103)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-main-setup-sglang-engine-factory" title="setup_sglang_engine_factory (function)">
@@ -1576,7 +1576,7 @@ from dynamo.frontend.main import setup_sglang_engine_factory
 setup_sglang_engine_factory(config: FrontendConfig, sglang_flags: Optional[Namespace] = None)
 ```
 
-[`components/src/dynamo/frontend/main.py#L114`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L114)
+[`components/src/dynamo/frontend/main.py#L116`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/main.py#L116)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-structural-tag-policy-should-attempt-structural-tag" title="should_attempt_structural_tag (function)">
