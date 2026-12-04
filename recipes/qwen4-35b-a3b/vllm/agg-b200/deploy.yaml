@@ -3,8 +3,7 @@
 #
 # Qwen4-35B-A3B (35B total, about 3B active, image + video + text) on vLLM through Dynamo:
 # aggregated serving on B200, one GPU per worker, KV-aware routing.
-# The default Dynamo chat processor renders the model's chat format. Parsing uses Dynamo's
-# qwen3 reasoning parser and qwen3_coder tool parser, set on the worker.
+# The default Dynamo chat processor renders the model's chat format.
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
