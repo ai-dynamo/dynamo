@@ -717,6 +717,153 @@ mod tests {
             .expect("host exit must initiate runtime shutdown");
     }
 
+    /// An input with no HTTP listener of its own, so the host serves the system
+    /// routes beside it. It runs until the host stops it or `exit` fires.
+    struct HostServedInput {
+        port: mpsc::UnboundedSender<u16>,
+        exit: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    #[async_trait]
+    impl FrontendInput for HostServedInput {
+        fn name(&self) -> &'static str {
+            "host-served"
+        }
+
+        fn configure(&self, _config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
+            // Picked here, not in the test body, because the host binds it soon after.
+            let port = std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port();
+            let _ = self.port.send(port);
+            setup
+                .host_system_routes("127.0.0.1", port)
+                .disable_frontend_load_publishing()
+                .disable_rl_worker_discovery();
+            Ok(())
+        }
+
+        async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
+            let stop = host.lifecycle().shutdown_token();
+            tokio::select! {
+                _ = stop.cancelled() => {}
+                _ = self.exit => {}
+            }
+            Ok(())
+        }
+    }
+
+    /// Start a [`HostServedInput`] with one route extension and wait until the
+    /// host's system listener answers. Returns the host task, the runtime, the
+    /// listener's base URL, and the sender that makes the input exit.
+    async fn start_host_served_input() -> (
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        DistributedRuntime,
+        String,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let model = LocalModelBuilder::default()
+            .model_name(Some("host-served".to_string()))
+            .build()
+            .await
+            .unwrap();
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let (port, mut ports) = mpsc::unbounded_channel();
+        let (stop_input, exit) = tokio::sync::oneshot::channel();
+        let hello: FrontendRouteExtension = Arc::new(|_| {
+            Ok(extension::FrontendRouteSet::builder()
+                .get("/hello", || async { "hello" })?
+                .build())
+        });
+        let frontend = tokio::spawn(run_frontend_input(
+            HostServedInput { port, exit },
+            drt.clone(),
+            EngineConfig::InProcessText {
+                engine: make_echo_engine(),
+                model: Box::new(model),
+            },
+            RouterPlugins::default(),
+            vec![hello],
+        ));
+
+        let port = ports.recv().await.expect("the input reports its port");
+        let base = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match client.get(format!("{base}/health")).send().await {
+                    Ok(response) if response.status().is_success() => break,
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        })
+        .await
+        .expect("the host-served system listener must answer /health");
+        (frontend, drt, base, stop_input)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn the_host_serves_the_system_routes_beside_an_input_until_shutdown() {
+        let (frontend, drt, base, _stop_input) = start_host_served_input().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let live = client.get(format!("{base}/live")).send().await.unwrap();
+        assert_eq!(live.status(), reqwest::StatusCode::OK);
+        let metrics = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            metrics.contains("dynamo_frontend_metrics_start_time_seconds"),
+            "the host's registry is served on its system listener"
+        );
+        let hello = client
+            .get(format!("{base}/hello"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            hello, "hello",
+            "route extensions are on the system listener"
+        );
+
+        drt.shutdown();
+        tokio::time::timeout(Duration::from_secs(10), frontend)
+            .await
+            .expect("a runtime shutdown must stop the input and the system listener")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn an_input_exit_stops_the_host_served_system_listener() {
+        let (frontend, drt, _base, stop_input) = start_host_served_input().await;
+
+        stop_input.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), frontend)
+            .await
+            .expect("the input's exit must stop the system listener")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drt.primary_token().cancelled())
+            .await
+            .expect("host exit must initiate runtime shutdown");
+    }
+
     #[tokio::test]
     async fn missing_tls_files_fail_fast_before_starting_input() {
         let model = LocalModelBuilder::default()
