@@ -1452,7 +1452,9 @@ mod tests {
         mdc.runtime_config.structural_tag = Some(StructuralTagConfig::default());
         mdc.runtime_config.tool_call_parser = Some("kimi_k2".to_string());
         if let Some(card_says) = card_says {
-            mdc.runtime_config.set_engine_specific(key, card_says).unwrap();
+            mdc.runtime_config
+                .set_engine_specific(key, card_says)
+                .unwrap();
         }
 
         let (tx, rx) = tokio::sync::watch::channel(worker_configs(key, fleet));
