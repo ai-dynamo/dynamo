@@ -106,6 +106,11 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			dgd.Spec.BackendFramework = ""
 			enableBetaSnapshotFailover(dgd.GetComponentByName("worker"), trtllmBackendFramework)
 		}), wantWebhookErrs: []string{"spec.components[1].experimental.failover: Forbidden: Snapshot-backed intra-pod failover supports only vLLM and SGLang (detected: trtllm)"}},
+		{name: "snapshot failover is admitted when a sibling worker infers the framework", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			enableBetaContainerDiscovery(dgd)
+			setBetaDCDPathRouting(dgd)
+			setBetaCustomFailoverWorkerBesideVLLMSibling(dgd)
+		})},
 		{name: "TRT-LLM snapshot without failover remains admitted", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 			dgd.Spec.BackendFramework = trtllmBackendFramework
 			worker := dgd.GetComponentByName("worker")
@@ -137,7 +142,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			enableBetaContainerDiscovery(dgd)
 			worker := dgd.GetComponentByName("worker")
 			enableBetaSnapshotFailover(worker, "vllm")
-			worker.Experimental.Checkpoint.CheckpointRef = k8sptr.To(" \t ")
+			worker.Experimental.Checkpoint.CheckpointRef = new(" \t ")
 			worker.Experimental.Checkpoint.StartupPolicy = nvidiacomv1beta1.CheckpointStartupPolicyImmediate
 		}), wantWebhookErrs: []string{"spec.components[1].experimental.checkpoint.startupPolicy: Forbidden: Snapshot-backed intra-pod failover requires WaitForCheckpoint for automatic capture"}},
 		{name: "snapshot failover rejects a helper capture target", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
@@ -244,9 +249,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				c.PodTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}
 				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{GPUMemoryService: &nvidiacomv1beta1.GPUMemoryServiceSpec{}, Failover: &nvidiacomv1beta1.FailoverSpec{NumShadows: 1}}
 			}), wantWebhookErrs: []string{`spec.components[1].experimental.gpuMemoryService: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`, `spec.components[1].experimental.failover: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`}},
-		{name: "native sidecar beta rejects multinode", deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+		{name: "native sidecar beta multinode requires role templates", deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
-		}), wantWebhookErrs: []string{`spec.components[1].multinode: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`}},
+		}), wantWebhookErrs: []string{`spec.components[1].roles: Required value: multinode sidecars require complete leader and worker podTemplates`}},
 		{name: "native sidecar alpha rejects gms create",
 			deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				c.PodTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}
@@ -267,16 +272,16 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				c.PodTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}
 				c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{GPUMemoryService: &nvidiacomv1beta1.GPUMemoryServiceSpec{}, Failover: &nvidiacomv1beta1.FailoverSpec{NumShadows: 1}}
 			}), wantWebhookErrs: []string{`spec.components[1].experimental.gpuMemoryService: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`, `spec.components[1].experimental.failover: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`}},
-		{name: "native sidecar alpha rejects multinode", deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+		{name: "native sidecar alpha multinode requires role templates", deployment: nativeDGDForAdmission(t, true, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
-		}), wantWebhookErrs: []string{`spec.components[1].multinode: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`}},
+		}), wantWebhookErrs: []string{`spec.components[1].roles: Required value: multinode sidecars require complete leader and worker podTemplates`}},
 		{name: "native sidecar requires engine main", deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 			c.PodTemplate.Spec.Containers[0].Name = "engine"
 		}), wantWebhookErrs: []string{`spec.components[1].podTemplate.spec.containers: Required value: main engine container is required for component "worker" with a runtime init container`}},
 		{name: "native sidecar rejects non-worker component type",
 			deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				c.ComponentType = nvidiacomv1beta1.ComponentTypeFrontend
-			}), wantWebhookErrs: []string{`spec.components[1].podTemplate.spec.initContainers[0].name: Forbidden: is supported only for worker, prefill, and decode components`}},
+			}), wantWebhookErrs: []string{`spec.components[1].podTemplate.spec.initContainers[0].name: Forbidden: is supported only for worker, prefill, decode, and LPX components`}},
 
 		{name: "native sidecar beta custom runtime image create needs override",
 			deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -301,6 +306,61 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				c.PodTemplate.Spec.InitContainers[0].Image = customSidecarImage
 			}),
 			wantWebhookErrs: []string{`spec.services[worker].runtimeVersionOverride: Required value: is required when the specified Dynamo runtime container image has no parseable semantic-version tag`},
+		},
+		{
+			name: "sglang sidecar multinode requires a leader runtime",
+			deployment: func() runtime.Object {
+				dgd := multinodeSidecarDGDForAdmission(t, admissionSGLangBackend, false, true, true).(*nvidiacomv1beta1.DynamoGraphDeployment)
+				betaWorkerComponent(dgd).Roles[0].PodTemplate.Spec.InitContainers = nil
+				return dgd
+			}(),
+			wantWebhookErrs: []string{`spec.components[1].roles: Required value: the leader template must declare runtime to select sidecar mode`, `spec.components[1].runtimeVersionOverride: Required value: is required when the specified Dynamo runtime container image has no parseable semantic-version tag`},
+		},
+		{
+			name: "sglang beta accepts multinode sidecar with runtime on both roles and opaque engine configuration",
+			deployment: func() runtime.Object {
+				dgd := multinodeSidecarDGDForAdmission(t, admissionSGLangBackend, false, true, true).(*nvidiacomv1beta1.DynamoGraphDeployment)
+				for i := range betaWorkerComponent(dgd).Roles {
+					main := &betaWorkerComponent(dgd).Roles[i].PodTemplate.Spec.Containers[0]
+					main.Command = []string{"/launch.sh"}
+					main.Args = []string{"--config", "/engine.yaml", "--attn-dp-size", "$(DP)"}
+				}
+				return dgd
+			}(),
+		},
+		{
+			name: "sglang combined runtime still accepts a multinode component template",
+			deployment: func() runtime.Object {
+				dgd := multinodeSidecarDGDForAdmission(t, admissionSGLangBackend, false, false, false).(*nvidiacomv1beta1.DynamoGraphDeployment)
+				component := betaWorkerComponent(dgd)
+				component.PodTemplate.Spec.InitContainers = nil
+				component.PodTemplate.Spec.Containers[0].Image = "runtime:1.6.0"
+				component.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+				return dgd
+			}(),
+		},
+		{
+			name: "sglang sidecar rejects switching combined component template to native sidecar",
+			oldDeployment: func() runtime.Object {
+				dgd := multinodeSidecarDGDForAdmission(t, admissionSGLangBackend, false, false, false).(*nvidiacomv1beta1.DynamoGraphDeployment)
+				component := betaWorkerComponent(dgd)
+				component.PodTemplate.Spec.InitContainers = nil
+				component.PodTemplate.Spec.Containers[0].Image = "runtime:1.6.0"
+				component.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+				return dgd
+			}(),
+			deployment:      multinodeSidecarDGDForAdmission(t, admissionSGLangBackend, false, false, false),
+			wantWebhookErrs: []string{`spec.components[1].roles: Required value: multinode sidecars require complete leader and worker podTemplates`},
+		},
+
+		{
+			name: "sglang sidecar multinode worker runtime needs version override",
+			deployment: func() runtime.Object {
+				dgd := multinodeSidecarDGDForAdmission(t, admissionSGLangBackend, false, true, true).(*nvidiacomv1beta1.DynamoGraphDeployment)
+				betaWorkerComponent(dgd).Roles[1].PodTemplate.Spec.InitContainers[0].Image = "runtime:custom"
+				return dgd
+			}(),
+			wantWebhookErrs: []string{`spec.components[1].runtimeVersionOverride: Required value: is required when the specified Dynamo runtime container image has no parseable semantic-version tag`},
 		},
 		// Native-sidecar admission, including alpha conversion and unchanged update invariants.
 		{name: "native sidecar beta create", deployment: nativeDGDForAdmission(t, false, nil)},
@@ -366,7 +426,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWebhookErrs: []string{`spec.components[1].experimental.checkpoint.enabled: Forbidden: is not currently supported for component "worker" with a runtime init container; support is planned for a future release`},
 		},
 		{name: "native sidecar with regular frontend", deployment: nativeDGDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
-			c.FrontendSidecar = k8sptr.To("http-frontend")
+			c.FrontendSidecar = new("http-frontend")
 			c.PodTemplate.Spec.Containers = append(c.PodTemplate.Spec.Containers, corev1.Container{Name: "http-frontend", Image: "frontend:1.5.0"})
 		})},
 		// Baseline create-path rules.
@@ -388,6 +448,131 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				dgd.Spec.Services[dgdAdmissionWorkerName].ExtraPodSpec = nil
 			}),
 			wantWebhookErrs: []string{"spec.services[worker].extraPodSpec.mainContainer.image: Required value: is required"},
+		},
+		// Helper images do not describe Dynamo versions; selecting a Dynamo role restores the contract.
+		{
+			name: "beta untyped helper accepts a non-semver image without override",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				component := betaWorkerComponent(dgd)
+				component.ComponentType = ""
+				component.RuntimeVersionOverride = ""
+				component.PodTemplate.Spec.Containers[0].Image = "busybox:latest"
+			}),
+		},
+		{
+			name: "beta untyped helper image can change without override",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				component := betaWorkerComponent(dgd)
+				component.ComponentType = ""
+				component.RuntimeVersionOverride = ""
+				component.PodTemplate.Spec.Containers[0].Image = "busybox:latest"
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				component := betaWorkerComponent(dgd)
+				component.ComponentType = ""
+				component.RuntimeVersionOverride = ""
+				component.PodTemplate.Spec.Containers[0].Image = "busybox:stable"
+			}),
+		},
+		{
+			name: "beta assigning a Dynamo role requires a runtime version",
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				component := betaWorkerComponent(dgd)
+				component.ComponentType = ""
+				component.RuntimeVersionOverride = ""
+				component.PodTemplate.Spec.Containers[0].Image = "busybox:latest"
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				component := betaWorkerComponent(dgd)
+				component.ComponentType = "worker"
+				component.RuntimeVersionOverride = ""
+				component.PodTemplate.Spec.Containers[0].Image = "busybox:latest"
+			}),
+			wantWebhookErrs: []string{"spec.components[1].runtimeVersionOverride: Required value: is required when the specified Dynamo runtime container image has no parseable semantic-version tag"},
+		},
+		{
+			name: "beta untyped helper still requires an image",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				component := betaWorkerComponent(dgd)
+				component.ComponentType = ""
+				component.RuntimeVersionOverride = ""
+				component.PodTemplate.Spec.Containers[0].Image = ""
+			}),
+			wantWebhookErrs: []string{"spec.components[1].podTemplate.spec.containers[0].image: Required value: is required"},
+		},
+		{
+			name: "alpha untyped helper accepts a non-semver image without override",
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				component := dgd.Spec.Services[dgdAdmissionWorkerName]
+				component.ComponentType = ""
+				component.RuntimeVersionOverride = ""
+				component.ExtraPodSpec.MainContainer.Image = "busybox:latest"
+			}),
+		},
+		{
+			name: "alpha untyped helper image can change without override",
+			oldDeployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				component := dgd.Spec.Services[dgdAdmissionWorkerName]
+				component.ComponentType = ""
+				component.RuntimeVersionOverride = ""
+				component.ExtraPodSpec.MainContainer.Image = "busybox:latest"
+			}),
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				component := dgd.Spec.Services[dgdAdmissionWorkerName]
+				component.ComponentType = ""
+				component.RuntimeVersionOverride = ""
+				component.ExtraPodSpec.MainContainer.Image = "busybox:stable"
+			}),
+		},
+		{
+			name: "alpha assigning a Dynamo role requires a runtime version",
+			oldDeployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				component := dgd.Spec.Services[dgdAdmissionWorkerName]
+				component.ComponentType = ""
+				component.RuntimeVersionOverride = ""
+				component.ExtraPodSpec.MainContainer.Image = "busybox:latest"
+			}),
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				component := dgd.Spec.Services[dgdAdmissionWorkerName]
+				component.ComponentType = "worker"
+				component.RuntimeVersionOverride = ""
+				component.ExtraPodSpec.MainContainer.Image = "busybox:latest"
+			}),
+			wantWebhookErrs: []string{"spec.services[worker].runtimeVersionOverride: Required value: is required when the specified Dynamo runtime container image has no parseable semantic-version tag"},
+		},
+		{
+			name: "alpha untyped helper still requires an image",
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				component := dgd.Spec.Services[dgdAdmissionWorkerName]
+				component.ComponentType = ""
+				component.RuntimeVersionOverride = ""
+				component.ExtraPodSpec.MainContainer.Image = ""
+			}),
+			wantWebhookErrs: []string{"spec.services[worker].extraPodSpec.mainContainer.image: Required value: is required"},
+		},
+		{
+			name: "alpha custom-type helper accepts a non-semver image without override",
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				component := dgd.Spec.Services[dgdAdmissionWorkerName]
+				component.ComponentType = "helper"
+				component.RuntimeVersionOverride = ""
+				component.ExtraPodSpec.MainContainer.Image = "busybox:latest"
+			}),
+		},
+		{
+			name: "alpha custom-type helper image can change without override",
+			oldDeployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				component := dgd.Spec.Services[dgdAdmissionWorkerName]
+				component.ComponentType = "helper"
+				component.RuntimeVersionOverride = ""
+				component.ExtraPodSpec.MainContainer.Image = "busybox:latest"
+			}),
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				component := dgd.Spec.Services[dgdAdmissionWorkerName]
+				component.ComponentType = "helper"
+				component.RuntimeVersionOverride = ""
+				component.ExtraPodSpec.MainContainer.Image = "busybox:stable"
+			}),
 		},
 		{
 			name: "component custom image requires runtime version override",
@@ -444,22 +629,22 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.PodTemplate.Spec.Containers[0].Image = legacyEPPImage140
 				worker.EPPConfig = &nvidiacomv1beta1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Labels = map[string]string{"updated": "true"}
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.PodTemplate.Spec.Containers[0].Image = legacyEPPImage140
 				worker.EPPConfig = &nvidiacomv1beta1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 		},
@@ -468,22 +653,22 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			oldDeployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				worker := dgd.Spec.Services[dgdAdmissionWorkerName]
 				worker.ComponentType = consts.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.ExtraPodSpec.MainContainer.Image = legacyEPPImage140
 				worker.EPPConfig = &nvidiacomv1alpha1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				dgd.Labels = map[string]string{"updated": "true"}
 				worker := dgd.Spec.Services[dgdAdmissionWorkerName]
 				worker.ComponentType = consts.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.ExtraPodSpec.MainContainer.Image = legacyEPPImage140
 				worker.EPPConfig = &nvidiacomv1alpha1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 		},
@@ -493,22 +678,22 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.PodTemplate.Spec.Containers[0].Image = frontendImage150
 				worker.EPPConfig = &nvidiacomv1beta1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Labels = map[string]string{"updated": "true"}
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.PodTemplate.Spec.Containers[0].Image = frontendImage150
 				worker.EPPConfig = &nvidiacomv1beta1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 		},
@@ -518,22 +703,22 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			oldDeployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				worker := dgd.Spec.Services[dgdAdmissionWorkerName]
 				worker.ComponentType = consts.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.ExtraPodSpec.MainContainer.Image = frontendImage150
 				worker.EPPConfig = &nvidiacomv1alpha1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				dgd.Labels = map[string]string{"updated": "true"}
 				worker := dgd.Spec.Services[dgdAdmissionWorkerName]
 				worker.ComponentType = consts.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.ExtraPodSpec.MainContainer.Image = frontendImage150
 				worker.EPPConfig = &nvidiacomv1alpha1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 		},
@@ -550,7 +735,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.PodTemplate.Spec.Containers[0].Image = legacyEPPImage140
 			}),
@@ -561,17 +746,17 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.PodTemplate.Spec.Containers[0].Image = legacyEPPImage140
 				worker.EPPConfig = &nvidiacomv1beta1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.PodTemplate.Spec.Containers[0].Image = frontendImage150
 			}),
@@ -581,18 +766,18 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.PodTemplate.Spec.Containers[0].Image = frontendImage150
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.RuntimeVersionOverride = ""
 				worker.PodTemplate.Spec.Containers[0].Image = legacyEPPImage140
 				worker.EPPConfig = &nvidiacomv1beta1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 		},
@@ -634,7 +819,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name: "component replicas must be non-negative",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				betaWorkerComponent(dgd).Replicas = k8sptr.To(int32(-1))
+				betaWorkerComponent(dgd).Replicas = new(int32(-1))
 			}),
 			wantAdmissionErrs: []string{
 				"spec.components[1].replicas: Invalid value: -1: spec.components[1].replicas in body should be greater than or equal to 0",
@@ -644,7 +829,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name:          "component minAvailable requires Grove",
 			groveDisabled: true,
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				betaWorkerComponent(dgd).MinAvailable = k8sptr.To(int32(1))
+				betaWorkerComponent(dgd).MinAvailable = new(int32(1))
 			}),
 			wantWebhookErrs: []string{"spec.components[1].minAvailable: Forbidden: is currently supported only for Grove-backed DynamoGraphDeployment components"},
 		},
@@ -679,7 +864,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name: "inter-pod GMS requires vLLM backend",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.BackendFramework = "sglang"
+				dgd.Spec.BackendFramework = sglangBackendFramework
 				enableBetaInterPodGMS(betaWorkerComponent(dgd))
 			}),
 			wantWebhookErrs: []string{"spec.components[1].experimental.gpuMemoryService.mode: Invalid value: \"InterPod\": the inter-pod GMS layout is currently supported only for vLLM (detected backend: sglang)"},
@@ -713,7 +898,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
 					Checkpoint: &nvidiacomv1beta1.ComponentCheckpointConfig{
 						Enabled:       true,
-						CheckpointRef: k8sptr.To("existing-checkpoint"),
+						CheckpointRef: new("existing-checkpoint"),
 						Job:           &nvidiacomv1beta1.ComponentCheckpointJobConfig{},
 					},
 				}
@@ -792,6 +977,141 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			mutateRequest: setAlphaCompilationCacheVolumeNameEmpty,
 			wantSchemaErr: `spec.services.worker.volumeMounts[0].name: Required value`,
 		},
+
+		// Compilation cache admission matches the engine's rendering defaults.
+		{
+			name: "vLLM compilation cache without mountPath is admitted",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				betaWorkerComponent(dgd).CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+		},
+		{
+			name: "SGLang compilation cache without mountPath is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			wantWebhookErrs: []string{"spec.components[1].compilationCache.mountPath: Required value: is required for backend framework sglang (no default available)"},
+		},
+		{
+			name: "TRT-LLM compilation cache without mountPath is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = trtllmBackendFramework
+				betaWorkerComponent(dgd).CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			wantWebhookErrs: []string{"spec.components[1].compilationCache.mountPath: Required value: is required for backend framework trtllm (no default available)"},
+		},
+		{
+			name: "inferred SGLang compilation cache without mountPath is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
+				worker := betaWorkerComponent(dgd)
+				worker.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
+				worker.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			wantWebhookErrs: []string{"spec.components[1].compilationCache.mountPath: Required value: is required for backend framework sglang (no default available)"},
+		},
+		{
+			name: "SGLang compilation cache with an explicit mountPath warns about the missing cache environment",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache", MountPath: "/cache"}
+			}),
+			wantWarnings: []string{"spec.components[1].compilationCache: the operator mounts the PVC but sets no compilation cache environment for backend framework sglang"},
+		},
+		{
+			name: "TRT-LLM compilation cache with an explicit mountPath warns about the missing cache environment",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = trtllmBackendFramework
+				betaWorkerComponent(dgd).CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache", MountPath: "/cache"}
+			}),
+			wantWarnings: []string{"spec.components[1].compilationCache: the operator mounts the PVC but sets no compilation cache environment for backend framework trtllm"},
+		},
+		{
+			name: "compilation cache with a conflicting backend framework is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				worker := betaWorkerComponent(dgd)
+				worker.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+				worker.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			wantWebhookErrs: []string{`spec.components[1].compilationCache: Forbidden: requires a resolvable backend framework: backend framework mismatch: detected "vllm" from command but explicitly configured as "sglang"`},
+		},
+		{
+			name: "frontend compilation cache without mountPath is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.Components[0].CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			wantWebhookErrs: []string{"spec.components[0].compilationCache.mountPath: Required value: is required for backend framework noop (no default available)"},
+		},
+		{
+			name: "v1alpha1 converted SGLang compilation cache without mountPoint is rejected",
+			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				dgd.Spec.Services["worker"].VolumeMounts = []nvidiacomv1alpha1.VolumeMount{{Name: "cache", UseAsCompilationCache: true}}
+			}),
+			wantWebhookErrs: []string{"spec.components[0].compilationCache.mountPath: Required value: is required for backend framework sglang (no default available)"},
+		},
+		{
+			name: "compilation cache without mountPath is admitted when a sibling worker infers the framework",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				setBetaDCDPathRouting(dgd)
+				setBetaCommandlessCacheWorkerBesideVLLMSibling(dgd)
+			}),
+		},
+		{
+			name: "commandless elastic-EP worker inheriting vLLM from a sibling is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				setBetaDCDPathRouting(dgd)
+				setBetaCommandlessElasticEPWorkerBesideVLLMSibling(dgd)
+			}),
+			wantWebhookErrs: []string{"spec.components[2].podTemplate.spec.containers[0].command: Required value: elastic expert parallelism (--enable-elastic-ep with --data-parallel-backend ray) requires an explicit container command; the operator starts the Ray head by wrapping that command and cannot start it from the image ENTRYPOINT"},
+		},
+
+		// Creates in this suite carry the operator's own legacy origin and materialize
+		// the Grove provider, so Grove components resolve per-component: admission must
+		// reject exactly what the origin-gated Grove renderer cannot render.
+		{
+			name: "legacy-origin Grove custom worker compilation cache without mountPath is rejected",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				setBetaCustomWorkerBesideVLLMSibling(dgd)
+				dgd.GetComponentByName("worker-b").CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			wantWebhookErrs: []string{"spec.components[2].compilationCache.mountPath: Required value: is required for backend framework noop (no default available)"},
+		},
+		{
+			name: "legacy-origin Grove snapshot failover on a custom worker is rejected as noop",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaContainerDiscovery(dgd)
+				setBetaCustomFailoverWorkerBesideVLLMSibling(dgd)
+			}),
+			wantWebhookErrs: []string{"spec.components[2].experimental.failover: Forbidden: Snapshot-backed intra-pod failover supports only vLLM and SGLang (detected: noop)"},
+		},
+		{
+			// The seeded old object receives the suite operator's legacy origin and the
+			// Grove provider from the CREATE mutator; the update only adds a label.
+			name:               "unchanged legacy-origin Grove elastic-EP worker without a command remains updateable",
+			seedWithoutWebhook: true,
+			oldDeployment:      betaDGDForAdmission(setBetaCommandlessElasticEPWorkerBesideVLLMSibling),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				setBetaCommandlessElasticEPWorkerBesideVLLMSibling(dgd)
+				labelBetaUpdated(dgd)
+			}),
+		},
+		{
+			name:               "unchanged legacy SGLang compilation cache without mountPath is rejected on update",
+			seedWithoutWebhook: true,
+			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = sglangBackendFramework
+				betaWorkerComponent(dgd).CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+				dgd.Labels = map[string]string{"updated": "true"}
+			}),
+			wantWebhookErrs: []string{"spec.components[1].compilationCache.mountPath: Required value: is required for backend framework sglang (no default available)"},
+		},
 		{
 			name: "v1beta1 sidecars must provide an image in CEL",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
@@ -840,9 +1160,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "v1beta1 pod template backend annotation is validated by CEL",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				betaWorkerComponent(dgd).PodTemplate = &corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+					Annotations: map[string]string{
 						consts.KubeAnnotationVLLMDistributedExecutorBackend: "invalid",
-					}},
+					},
 					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "registry.example/runtime:1.1.0"}}},
 				}
 			}),
@@ -853,10 +1173,10 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "v1beta1 discovery annotation survives the component pod template API server round trip",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				betaWorkerComponent(dgd).PodTemplate = &corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+					Annotations: map[string]string{
 						consts.KubeAnnotationVLLMDistributedExecutorBackend: "RaY",
 						consts.KubeAnnotationDynamoKubeDiscoveryMode:        "container",
-					}},
+					},
 					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "registry.example/runtime:1.1.0"}}},
 				}
 			}),
@@ -886,7 +1206,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "v1beta1 frontend sidecar must reference an existing container",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.FrontendSidecar = k8sptr.To("missing")
+				worker.FrontendSidecar = new("missing")
 				worker.PodTemplate = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 					Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "registry.example/runtime:1.1.0"}},
 				}}
@@ -926,7 +1246,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name: "deprecated standalone minimum warns with implicit RollingRecreate",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				betaWorkerComponent(dgd).MinAvailable = k8sptr.To(int32(1))
+				betaWorkerComponent(dgd).MinAvailable = new(int32(1))
 			}),
 			wantWarnings: []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
 		},
@@ -936,7 +1256,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				dgd.Annotations = map[string]string{consts.KubeAnnotationGroveUpdateStrategy: "OnDelete"}
 				worker := betaWorkerComponent(dgd)
 				worker.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
-				worker.MinAvailable = k8sptr.To(int32(1))
+				worker.MinAvailable = new(int32(1))
 			}),
 			wantWarnings: []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.minAvailable and migrate all component minima together without changing their effective values`},
 		},
@@ -951,19 +1271,19 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			oldDeployment: legacyMinimumDGDForAdmission(1),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.MinAvailable = k8sptr.To(int32(1))
-				worker.Replicas = k8sptr.To(int32(3))
+				worker.MinAvailable = new(int32(1))
+				worker.Replicas = new(int32(3))
 			}),
 		},
 		{
 			name: "legacy alpha minima do not repeat warnings on a replica-only update",
 			oldDeployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
-				dgd.Spec.Services[dgdAdmissionWorkerName].MinAvailable = k8sptr.To(int32(1))
+				dgd.Spec.Services[dgdAdmissionWorkerName].MinAvailable = new(int32(1))
 			}),
 			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				worker := dgd.Spec.Services[dgdAdmissionWorkerName]
-				worker.MinAvailable = k8sptr.To(int32(1))
-				worker.Replicas = k8sptr.To(int32(3))
+				worker.MinAvailable = new(int32(1))
+				worker.Replicas = new(int32(3))
 			}),
 		},
 		{
@@ -998,7 +1318,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "native minimum must fit positive replicas",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.ProviderOverride = groveProviderOverride("", `{"spec":{"minAvailable":2}}`)
 			}),
 			wantWebhookErrs: []string{`spec.components[1].providerOverride.value.spec.minAvailable: Invalid value: 2: minAvailable must be less than or equal to replicas unless replicas is 0`},
@@ -1007,7 +1327,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "native minimum allows scale to zero",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(0))
+				worker.Replicas = new(int32(0))
 				worker.ProviderOverride = groveProviderOverride("", `{"spec":{"minAvailable":2}}`)
 			}),
 		},
@@ -1028,7 +1348,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name: "P and D cannot mix legacy and native minima",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.Components[0].MinAvailable = k8sptr.To(int32(1))
+				dgd.Spec.Components[0].MinAvailable = new(int32(1))
 				betaWorkerComponent(dgd).ProviderOverride = groveProviderOverride("", `{"spec":{"minAvailable":1}}`)
 			}),
 			wantWebhookErrs: []string{`spec.components[1].providerOverride.value: Forbidden: cannot mix provider-native minAvailable with deprecated component minAvailable; migrate all components together`},
@@ -1059,7 +1379,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 					dgd.Spec.Components[i].ProviderOverride = groveProviderOverride("", `{"spec":{"minAvailable":1}}`)
 				}
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = nil
 			}),
 			wantWebhookErrs: []string{`spec.components[1].providerOverride.value.spec.minAvailable: Invalid value: 1: minAvailable is immutable after creation`},
@@ -1230,8 +1550,8 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "v1beta1 replicas below minAvailable are rejected by CEL",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(1))
-				worker.MinAvailable = k8sptr.To(int32(2))
+				worker.Replicas = new(int32(1))
+				worker.MinAvailable = new(int32(2))
 			}),
 			wantCELErr: "spec.components[1]: Invalid value: minAvailable must be less than or equal to replicas unless replicas is 0",
 		},
@@ -1239,27 +1559,27 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "v1beta1 valid replicas and minAvailable reach the webhook",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(2))
-				worker.MinAvailable = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(2))
+				worker.MinAvailable = new(int32(1))
 			}),
 			wantWarnings: []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
 		},
 		{
 			name: "v1beta1 unchanged minAvailable update reaches the webhook",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				betaWorkerComponent(dgd).MinAvailable = k8sptr.To(int32(1))
+				betaWorkerComponent(dgd).MinAvailable = new(int32(1))
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				betaWorkerComponent(dgd).MinAvailable = k8sptr.To(int32(1))
+				betaWorkerComponent(dgd).MinAvailable = new(int32(1))
 			}),
 		},
 		{
 			name: "v1beta1 changed effective minAvailable is rejected by admission",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				betaWorkerComponent(dgd).MinAvailable = k8sptr.To(int32(1))
+				betaWorkerComponent(dgd).MinAvailable = new(int32(1))
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				betaWorkerComponent(dgd).MinAvailable = k8sptr.To(int32(2))
+				betaWorkerComponent(dgd).MinAvailable = new(int32(2))
 			}),
 			wantWebhookErrs: []string{"spec.components[1].minAvailable: Invalid value: 2: minAvailable is immutable after creation"},
 		},
@@ -1282,7 +1602,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name: "v1beta1 removed minAvailable update is restored by defaulting",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				betaWorkerComponent(dgd).MinAvailable = k8sptr.To(int32(1))
+				betaWorkerComponent(dgd).MinAvailable = new(int32(1))
 			}),
 			deployment: betaDGDForAdmission(nil),
 		},
@@ -1318,7 +1638,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				setBetaWorkerPowerInputs(dgd, "300", "1", 2)
 				setBetaWorkerResourceClaim(dgd, corev1.PodResourceClaim{
 					Name:                      "gpu",
-					ResourceClaimTemplateName: k8sptr.To("gpu-template"),
+					ResourceClaimTemplateName: new("gpu-template"),
 				})
 			}),
 			wantWebhookErrs: []string{
@@ -1331,7 +1651,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				setBetaWorkerPowerInputs(dgd, "300", "1", 2)
 				setBetaWorkerResourceClaim(dgd, corev1.PodResourceClaim{
 					Name:              "gpu",
-					ResourceClaimName: k8sptr.To("gpu-claim"),
+					ResourceClaimName: new("gpu-claim"),
 				})
 			}),
 			wantWebhookErrs: []string{
@@ -1343,7 +1663,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				setBetaWorkerResourceClaim(dgd, corev1.PodResourceClaim{
 					Name:                      "device",
-					ResourceClaimTemplateName: k8sptr.To("device-template"),
+					ResourceClaimTemplateName: new("device-template"),
 				})
 			}),
 		},
@@ -1389,7 +1709,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 					},
 				}
 				worker.PodTemplate.Spec.ResourceClaims = []corev1.PodResourceClaim{
-					{Name: "gpu", ResourceClaimTemplateName: k8sptr.To("gpu-template")},
+					{Name: "gpu", ResourceClaimTemplateName: new("gpu-template")},
 				}
 			}),
 			wantWebhookErrs: []string{
@@ -1401,14 +1721,14 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				setBetaWorkerResourceClaim(dgd, corev1.PodResourceClaim{
 					Name:                      "device",
-					ResourceClaimTemplateName: k8sptr.To("device-template"),
+					ResourceClaimTemplateName: new("device-template"),
 				})
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				setBetaWorkerPowerInputs(dgd, "300", "1", 2)
 				setBetaWorkerResourceClaim(dgd, corev1.PodResourceClaim{
 					Name:                      "device",
-					ResourceClaimTemplateName: k8sptr.To("device-template"),
+					ResourceClaimTemplateName: new("device-template"),
 				})
 			}),
 			wantWebhookErrs: []string{
@@ -1523,7 +1843,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				setBetaWorkerPowerInputs(dgd, "300", "1", 2)
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(2))
+				worker.Replicas = new(int32(2))
 				worker.PodTemplate.Spec.Containers[0].Image = "registry.example/runtime:1.2.0"
 			}),
 		},
@@ -1593,7 +1913,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				setAlphaWorkerPowerInputs(dgd, "300", "1", 2)
 				worker := dgd.Spec.Services[dgdAdmissionWorkerName]
-				worker.Replicas = k8sptr.To(int32(2))
+				worker.Replicas = new(int32(2))
 				worker.ExtraPodSpec.MainContainer.Image = "registry.example/runtime:1.2.0"
 			}),
 		},
@@ -1604,7 +1924,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			groveDisabled: true,
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				betaWorkerComponent(dgd).Experimental = &nvidiacomv1beta1.ExperimentalSpec{
-					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)},
+					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)},
 				}
 			}),
 			wantWebhookErrs: []string{"spec.components[1].experimental.grove.forceScalingGroup: Forbidden: is currently supported only for Grove-backed DynamoGraphDeployment components"},
@@ -1613,7 +1933,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "v1beta1 grove.forceScalingGroup on a single-node component reaches the webhook",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				betaWorkerComponent(dgd).Experimental = &nvidiacomv1beta1.ExperimentalSpec{
-					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)},
+					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)},
 				}
 			}),
 		},
@@ -1623,7 +1943,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				worker := betaWorkerComponent(dgd)
 				worker.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
 				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
-					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)},
+					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)},
 				}
 			}),
 		},
@@ -1678,8 +1998,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 		},
 		{
-			name: "role pod templates reject native sidecars in unsupported multinode layouts",
+			name: "role pod templates with a leader runtime are admitted without backendFramework",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				dgd.Spec.BackendFramework = ""
 				worker := betaWorkerComponent(dgd)
 				setBetaExplicitMultinodeRoleTemplates(worker, 4)
 				worker.Roles[0].PodTemplate.Spec.InitContainers = []corev1.Container{{
@@ -1687,7 +2008,6 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 					RestartPolicy: k8sptr.To(corev1.ContainerRestartPolicyAlways),
 				}}
 			}),
-			wantWebhookErrs: []string{`spec.components[1].roles[0].podTemplate.spec.initContainers[0].name: Forbidden: Dynamo sidecar mode is not supported in multinode or LPX role pod templates`},
 		},
 		{
 			name: "role pod templates require a 1.6 or later Planner",
@@ -1847,7 +2167,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "explicit multinode role replicas must match node count",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				setBetaExplicitMultinodeRoles(betaWorkerComponent(dgd), 4)
-				betaWorkerComponent(dgd).Roles[1].Replicas = k8sptr.To(int32(2))
+				betaWorkerComponent(dgd).Roles[1].Replicas = new(int32(2))
 			}),
 			wantWebhookErrs: []string{
 				`spec.components[1].roles[1].replicas: Invalid value: 2: must equal 3 for multinode role "worker"`,
@@ -1940,7 +2260,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 						LabelKey:        "topology.kubernetes.io/zone",
 						Domain:          "zone",
 						Enforcement:     nvidiacomv1beta1.KvTransferEnforcementRequired,
-						PreferredWeight: k8sptr.To(float32(1)),
+						PreferredWeight: new(float32(1)),
 					},
 				}
 			}),
@@ -1954,7 +2274,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 						LabelKey:        "topology.kubernetes.io/zone",
 						Domain:          "zone",
 						Enforcement:     nvidiacomv1beta1.KvTransferEnforcementPreferred,
-						PreferredWeight: k8sptr.To(float32(1)),
+						PreferredWeight: new(float32(1)),
 					},
 				}
 			}),
@@ -2033,7 +2353,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 						LabelKey:        "topology.kubernetes.io/zone",
 						Domain:          "zone",
 						Enforcement:     nvidiacomv1beta1.KvTransferEnforcementPreferred,
-						PreferredWeight: k8sptr.To(float32(1.2)),
+						PreferredWeight: new(float32(1.2)),
 					},
 				}
 			}),
@@ -2240,8 +2560,8 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "alpha PVC empty name requirement is preserved structurally",
 			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				dgd.Spec.PVCs = []nvidiacomv1alpha1.PVC{{
-					Name:   k8sptr.To(""),
-					Create: k8sptr.To(false),
+					Name:   new(""),
+					Create: new(false),
 				}}
 			}),
 			wantWebhookErrs: []string{"spec.pvcs[0].name: Required value: is required"},
@@ -2281,7 +2601,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				worker := dgd.Spec.Services["worker"]
 				worker.ComponentType = consts.ComponentTypeEPP
 				worker.EPPConfig = &nvidiacomv1alpha1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "epp"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "epp"},
 					Config: &apixv1alpha1.EndpointPickerConfig{
 						Plugins:            []apixv1alpha1.PluginSpec{},
 						SchedulingProfiles: []apixv1alpha1.SchedulingProfile{},
@@ -2319,7 +2639,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				worker.RuntimeVersionOverride = ""
 				worker.ExtraPodSpec.MainContainer.Image = frontendImage150
 				worker.EPPConfig = &nvidiacomv1alpha1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "legacy-epp-config"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "legacy-epp-config"},
 				}
 			}),
 			wantWebhookErrs: []string{"spec.services[worker].eppConfig: Forbidden: must be omitted for native Rust EPP images with runtime version 1.5.0 or later"},
@@ -2378,7 +2698,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "valid preserved alpha-only fields are accepted",
 			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				host := "worker.example.com"
-				dgd.Spec.PVCs = []nvidiacomv1alpha1.PVC{{Name: k8sptr.To("cache"), Create: k8sptr.To(false)}}
+				dgd.Spec.PVCs = []nvidiacomv1alpha1.PVC{{Name: new("cache"), Create: new(false)}}
 				service := dgd.Spec.Services["worker"]
 				service.Ingress = &nvidiacomv1alpha1.IngressSpec{Enabled: true, Host: host}
 				service.Annotations = map[string]string{consts.KubeAnnotationVLLMDistributedExecutorBackend: "ray"}
@@ -2401,7 +2721,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name: "alpha PVC create value constraints are preserved structurally",
 			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
-				dgd.Spec.PVCs = []nvidiacomv1alpha1.PVC{{Name: k8sptr.To("cache"), Create: k8sptr.To(true)}}
+				dgd.Spec.PVCs = []nvidiacomv1alpha1.PVC{{Name: new("cache"), Create: new(true)}}
 			}),
 			wantCELErr: "spec.pvcs[0]: Invalid value: When create is true, size, storageClass, and volumeAccessMode are required",
 		},
@@ -2489,7 +2809,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
 				worker.EPPConfig = &nvidiacomv1beta1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "epp"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "epp"},
 					Config: &apixv1alpha1.EndpointPickerConfig{
 						Plugins:            []apixv1alpha1.PluginSpec{},
 						SchedulingProfiles: []apixv1alpha1.SchedulingProfile{},
@@ -2506,9 +2826,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.ComponentType = nvidiacomv1beta1.ComponentTypeEPP
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.EPPConfig = &nvidiacomv1beta1.EPPConfig{
-					ConfigMapRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "epp"}},
+					ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "epp"},
 				}
 			}),
 		},
@@ -2531,7 +2851,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name: "minAvailable must be positive",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				betaWorkerComponent(dgd).MinAvailable = k8sptr.To(int32(0))
+				betaWorkerComponent(dgd).MinAvailable = new(int32(0))
 			}),
 			wantSchemaErr: "spec.components[1].minAvailable: Invalid value: 0: spec.components[1].minAvailable in body should be greater than or equal to 1",
 		},
@@ -2539,8 +2859,8 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "replicas zero can keep minAvailable for scale-up intent",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(0))
-				worker.MinAvailable = k8sptr.To(int32(2))
+				worker.Replicas = new(int32(0))
+				worker.MinAvailable = new(int32(2))
 			}),
 			wantWarnings: []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
 		},
@@ -2683,7 +3003,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "v1alpha1 component budget converts and defaults",
 			deployment: alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
 				worker := dgd.Spec.Services["worker"]
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = alphaGroveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 			}),
 		},
@@ -2691,7 +3011,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "Grove standalone budget override is defaulted and admitted",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 			}),
 		},
@@ -2699,7 +3019,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "Grove multinode budget override is applied at component scope",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				setBetaExplicitMultinodeRoles(worker, 2)
 			}),
@@ -2708,16 +3028,16 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "Grove forced scaling group budget override is admitted",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)}}
+				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)}}
 			}),
 		},
 		{
 			name: "budget override coexists with typed topology",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				dgd.Spec.TopologyConstraint = &nvidiacomv1beta1.SpecTopologyConstraint{ClusterTopologyName: "grove-topology", PackDomain: "rack"}
 				worker.TopologyConstraint = &nvidiacomv1beta1.TopologyConstraint{PackDomain: "rack"}
@@ -2728,9 +3048,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWarnings: []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.MinAvailable = k8sptr.To(int32(3))
+				worker.MinAvailable = new(int32(3))
 			}),
 		},
 		{
@@ -2738,9 +3058,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWarnings: []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[0] ("frontend"): Coherent updates may temporarily make this entire component unavailable (replicas=1, minAvailable=1, maxUnavailable=1); provision spare serving capacity before updating`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.MinAvailable = k8sptr.To(int32(3))
+				worker.MinAvailable = new(int32(3))
 				dgd.Annotations = map[string]string{consts.KubeAnnotationWorkloadProvider: consts.WorkloadProviderGrove, consts.KubeAnnotationGroveUpdateStrategy: "Coherent"}
 			}),
 			wantWebhookErrs: []string{`spec.components[1].providerOverride.value.rollingUpdate.maxUnavailable: Invalid value: 2: must not be less than minAvailable (3) under the Coherent update strategy`},
@@ -2749,7 +3069,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "OnDelete rejects budget override",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				dgd.Annotations = map[string]string{consts.KubeAnnotationWorkloadProvider: consts.WorkloadProviderGrove, consts.KubeAnnotationGroveUpdateStrategy: "OnDelete"}
 			}),
@@ -2761,7 +3081,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 			}),
 		},
 		{
@@ -2769,7 +3089,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.Replicas = k8sptr.To(int32(0))
+				worker.Replicas = new(int32(0))
 			}),
 		},
 		{
@@ -2777,28 +3097,28 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWarnings: []string{`spec.components[1] ("worker"): RollingRecreate updates may temporarily make this entire component unavailable (replicas=1, maxUnavailable=2); provision spare serving capacity before updating`},
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 			}),
 		},
 		{
 			name: "replica update to zero retains the rollout budget",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.Replicas = k8sptr.To(int32(0))
+				worker.Replicas = new(int32(0))
 			}),
 		},
 		{
@@ -2806,30 +3126,30 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWarnings: []string{`spec.components[1] ("worker"): RollingRecreate updates may temporarily make this entire component unavailable (replicas=1, maxUnavailable=2); provision spare serving capacity before updating`},
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)}}
+				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)}}
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)}}
+				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)}}
 			}),
 		},
 		{
 			name: "forced scaling group retains budget while scaling to 0",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)}}
+				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)}}
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(0))
+				worker.Replicas = new(int32(0))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
-				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)}}
+				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)}}
 			}),
 		},
 		{
@@ -2837,13 +3157,13 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWarnings: []string{`spec.components[1] ("worker"): RollingRecreate updates may temporarily make this entire component unavailable (replicas=1, maxUnavailable=2); provision spare serving capacity before updating`},
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				setBetaExplicitMultinodeRoles(worker, 2)
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				setBetaExplicitMultinodeRoles(worker, 2)
 			}),
@@ -2852,13 +3172,13 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "multinode scaling group retains budget while scaling to 0",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				setBetaExplicitMultinodeRoles(worker, 2)
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(0))
+				worker.Replicas = new(int32(0))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				setBetaExplicitMultinodeRoles(worker, 2)
 			}),
@@ -2866,16 +3186,16 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name: "Coherent retains a budget above live replicas while scaling to 1",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.Components[0].Replicas = k8sptr.To(int32(4))
+				dgd.Spec.Components[0].Replicas = new(int32(4))
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				dgd.Annotations = map[string]string{consts.KubeAnnotationWorkloadProvider: consts.WorkloadProviderGrove, consts.KubeAnnotationGroveUpdateStrategy: "Coherent"}
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.Components[0].Replicas = k8sptr.To(int32(4))
+				dgd.Spec.Components[0].Replicas = new(int32(4))
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(1))
+				worker.Replicas = new(int32(1))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				dgd.Annotations = map[string]string{consts.KubeAnnotationWorkloadProvider: consts.WorkloadProviderGrove, consts.KubeAnnotationGroveUpdateStrategy: "Coherent"}
 			}),
@@ -2884,16 +3204,16 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 		{
 			name: "Coherent retains a budget above live replicas while scaling to 0",
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.Components[0].Replicas = k8sptr.To(int32(4))
+				dgd.Spec.Components[0].Replicas = new(int32(4))
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				dgd.Annotations = map[string]string{consts.KubeAnnotationWorkloadProvider: consts.WorkloadProviderGrove, consts.KubeAnnotationGroveUpdateStrategy: "Coherent"}
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.Components[0].Replicas = k8sptr.To(int32(4))
+				dgd.Spec.Components[0].Replicas = new(int32(4))
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(0))
+				worker.Replicas = new(int32(0))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				dgd.Annotations = map[string]string{consts.KubeAnnotationWorkloadProvider: consts.WorkloadProviderGrove, consts.KubeAnnotationGroveUpdateStrategy: "Coherent"}
 			}),
@@ -2903,12 +3223,12 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWarnings: []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				dgd.Annotations = map[string]string{consts.KubeAnnotationWorkloadProvider: consts.WorkloadProviderGrove, consts.KubeAnnotationGroveUpdateStrategy: "OnDelete"}
 			}),
@@ -2918,7 +3238,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "member clique role rejects budget override",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				setBetaExplicitMultinodeRoles(worker, 2)
 				worker.Roles[0].ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":1}}`)
@@ -2940,22 +3260,22 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			oldBeforeUpdate: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Annotations = map[string]string{consts.KubeAnnotationDynamoOperatorOriginVersion: "1.1.0"}
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
-				worker.MinAvailable = k8sptr.To(int32(3))
+				worker.Replicas = new(int32(4))
+				worker.MinAvailable = new(int32(3))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":3}}`)
 			}),
 			oldDeployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Annotations = map[string]string{consts.KubeAnnotationDynamoOperatorOriginVersion: "1.6.0"}
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
-				worker.MinAvailable = k8sptr.To(int32(3))
+				worker.Replicas = new(int32(4))
+				worker.MinAvailable = new(int32(3))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":3}}`)
 			}),
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Annotations = map[string]string{consts.KubeAnnotationDynamoOperatorOriginVersion: "1.6.0"}
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
-				worker.MinAvailable = k8sptr.To(int32(3))
+				worker.Replicas = new(int32(4))
+				worker.MinAvailable = new(int32(3))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 			}),
 		},
@@ -2964,10 +3284,10 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWarnings: []string{`spec.components[0].minAvailable ("frontend") is deprecated; use spec.components[0].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("worker") is deprecated; use spec.components[1].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[2].minAvailable ("prefill") is deprecated; use spec.components[2].providerOverride.value.spec.minAvailable and migrate all component minima together without changing their effective values`},
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				worker := betaWorkerComponent(dgd)
-				worker.Replicas = k8sptr.To(int32(4))
+				worker.Replicas = new(int32(4))
 				worker.ProviderOverride = groveProviderOverride("", `{"rollingUpdate":{"maxUnavailable":2}}`)
 				worker.ComponentType = "decode"
-				worker.MinAvailable = k8sptr.To(int32(3))
+				worker.MinAvailable = new(int32(3))
 				prefill := worker.DeepCopy()
 				prefill.ComponentName = "prefill"
 				prefill.ComponentType = "prefill"
@@ -3420,7 +3740,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			deployment: betaDGDWithSpec(func(spec *nvidiacomv1beta1.DynamoGraphDeploymentSpec) {
 				spec.Components = append(spec.Components, nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
 					ComponentName:          "extra",
-					Replicas:               k8sptr.To(int32(1)),
+					Replicas:               new(int32(1)),
 					RuntimeVersionOverride: "1.1.0",
 					PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
 						Name:  consts.MainContainerName,
@@ -3448,7 +3768,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 					spec.Components[1],
 					{
 						ComponentName:          "extra",
-						Replicas:               k8sptr.To(int32(1)),
+						Replicas:               new(int32(1)),
 						RuntimeVersionOverride: "1.1.0",
 						PodTemplate:            &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "registry.example/runtime:1.1.0"}}}},
 					},
@@ -3747,7 +4067,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			oldDeployment: newBetaDGDForValidation(),
 			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
-					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)},
+					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)},
 				}
 			}),
 			wantWebhookErrs: []string{"spec.components[1].experimental.grove.forceScalingGroup: Invalid value: true: cannot be toggled after creation; delete and recreate the DynamoGraphDeployment to change it"},
@@ -3756,7 +4076,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "grove.forceScalingGroup removal is immutable",
 			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
-					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)},
+					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)},
 				}
 			}),
 			deployment:      newBetaDGDForValidation(),
@@ -3766,12 +4086,12 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "unchanged grove.forceScalingGroup update reaches the webhook",
 			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
-					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)},
+					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)},
 				}
 			}),
 			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
-					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)},
+					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)},
 				}
 			}),
 		},
@@ -3782,7 +4102,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			}),
 			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
-					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(false)},
+					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(false)},
 				}
 			}),
 		},
@@ -3790,7 +4110,7 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "grove block removal with retained experimental is immutable",
 			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
-					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: k8sptr.To(true)},
+					Grove: &nvidiacomv1beta1.GroveSpec{ForceScalingGroup: new(true)},
 				}
 			}),
 			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
@@ -3814,11 +4134,11 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "scaling adapter blocks direct replica changes",
 			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
-				worker.Replicas = k8sptr.To(int32(2))
+				worker.Replicas = new(int32(2))
 			}),
 			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
-				worker.Replicas = k8sptr.To(int32(3))
+				worker.Replicas = new(int32(3))
 			}),
 			username:        "system:serviceaccount:default:regular-user",
 			wantWebhookErrs: []string{"spec.components[1].replicas: Forbidden: cannot be modified directly when scaling adapter is enabled; scale or update the related DynamoGraphDeploymentScalingAdapter instead"},
@@ -3827,11 +4147,11 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "scaling adapter fails closed without user info",
 			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
-				worker.Replicas = k8sptr.To(int32(2))
+				worker.Replicas = new(int32(2))
 			}),
 			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
-				worker.Replicas = k8sptr.To(int32(3))
+				worker.Replicas = new(int32(3))
 			}),
 			wantWebhookErrs: []string{"spec.components[1].replicas: Forbidden: cannot be modified directly when scaling adapter is enabled; scale or update the related DynamoGraphDeploymentScalingAdapter instead"},
 		},
@@ -3839,11 +4159,11 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "scaling adapter removal cannot bypass replica ownership",
 			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
-				worker.Replicas = k8sptr.To(int32(2))
+				worker.Replicas = new(int32(2))
 			}),
 			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.ScalingAdapter = nil
-				worker.Replicas = k8sptr.To(int32(3))
+				worker.Replicas = new(int32(3))
 			}),
 			username:        "system:serviceaccount:default:regular-user",
 			wantWebhookErrs: []string{"spec.components[1].replicas: Forbidden: cannot be modified directly when scaling adapter is enabled; scale or update the related DynamoGraphDeploymentScalingAdapter instead"},
@@ -3852,11 +4172,11 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			name: "operator can change scaling-adapter-owned replicas",
 			oldDeployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
-				worker.Replicas = k8sptr.To(int32(2))
+				worker.Replicas = new(int32(2))
 			}),
 			deployment: betaDGDWithWorker(func(worker *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
 				worker.ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
-				worker.Replicas = k8sptr.To(int32(3))
+				worker.Replicas = new(int32(3))
 			}),
 			username: admissionOperatorPrincipal,
 		},
@@ -4074,6 +4394,24 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	t.Log("Add the LPX scenarios to the same DGD admission table")
 	tests = append(tests, lpxDGDAdmissionCases()...)
 
+	t.Log("Add the explicit-role multinode sidecar cases shared by every supported backend and both API versions")
+	for _, backend := range []string{admissionSGLangBackend, admissionVLLMBackend, admissionTRTLLMBackend} {
+		tests = append(tests,
+			dgdAdmissionTestCase{name: backend + " beta rejects multinode sidecar without role templates", deployment: multinodeSidecarDGDForAdmission(t, backend, false, false, false), wantWebhookErrs: []string{`spec.components[1].roles: Required value: multinode sidecars require complete leader and worker podTemplates`}},
+			dgdAdmissionTestCase{name: backend + " beta accepts multinode sidecar with compute-only worker", deployment: multinodeSidecarDGDForAdmission(t, backend, false, true, false)},
+			dgdAdmissionTestCase{name: backend + " beta accepts multinode sidecar with runtime on both roles", deployment: multinodeSidecarDGDForAdmission(t, backend, false, true, true)},
+			dgdAdmissionTestCase{name: backend + " alpha rejects multinode sidecar without role templates", deployment: multinodeSidecarDGDForAdmission(t, backend, true, false, false), wantWebhookErrs: []string{`spec.components[1].roles: Required value: multinode sidecars require complete leader and worker podTemplates`}},
+			dgdAdmissionTestCase{name: backend + " alpha accepts multinode sidecar with compute-only worker", deployment: multinodeSidecarDGDForAdmission(t, backend, true, true, false)},
+			dgdAdmissionTestCase{name: backend + " alpha accepts multinode sidecar with runtime on both roles", deployment: multinodeSidecarDGDForAdmission(t, backend, true, true, true)},
+		)
+	}
+
+	t.Log("Add root environment name uniqueness and full-list ratcheting in both source APIs")
+	tests = append(tests, environmentDGDAdmissionCases(t)...)
+
+	t.Log("Validate explicit Retune ownership and type-selected frontend wiring in both APIs")
+	tests = append(tests, retuneDGDAdmissionCases(t)...)
+
 	t.Log("Own one topology fixture for all DGD admission scenarios")
 	createTestClusterTopology(t, admissionEnv.ForTest(t))
 
@@ -4134,7 +4472,7 @@ func probeDGDAdmissionCases() []dgdAdmissionTestCase {
 			betaPath = betaPath.Child("podTemplate", "spec", "containers").Index(0)
 			alphaPath = alphaPath.Child("extraPodSpec", "mainContainer")
 		case "frontend sidecar":
-			betaSpec.FrontendSidecar = k8sptr.To("frontend")
+			betaSpec.FrontendSidecar = new("frontend")
 			betaSpec.PodTemplate.Spec.Containers = append(betaSpec.PodTemplate.Spec.Containers, corev1.Container{Name: "frontend", Image: frontendImage150})
 			betaContainer = &betaSpec.PodTemplate.Spec.Containers[1]
 			betaPath = betaPath.Child("podTemplate", "spec", "containers").Index(1)
@@ -4336,10 +4674,8 @@ func dgdBeforeRestart(t *testing.T, deployment runtime.Object) runtime.Object {
 
 func newBetaDGDForValidation() *nvidiacomv1beta1.DynamoGraphDeployment {
 	return &nvidiacomv1beta1.DynamoGraphDeployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-graph",
-			Namespace: "default",
-		},
+		Name:      "test-graph",
+		Namespace: "default",
 		Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{
 			BackendFramework: "vllm",
 			Components: []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
@@ -4347,7 +4683,7 @@ func newBetaDGDForValidation() *nvidiacomv1beta1.DynamoGraphDeployment {
 					ComponentName:          "frontend",
 					ComponentType:          nvidiacomv1beta1.ComponentTypeFrontend,
 					RuntimeVersionOverride: "1.1.0",
-					Replicas:               k8sptr.To(int32(1)),
+					Replicas:               new(int32(1)),
 					PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 						Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "registry.example/runtime:1.1.0"}},
 					}},
@@ -4356,7 +4692,7 @@ func newBetaDGDForValidation() *nvidiacomv1beta1.DynamoGraphDeployment {
 					ComponentName:          "worker",
 					ComponentType:          nvidiacomv1beta1.ComponentTypeWorker,
 					RuntimeVersionOverride: "1.1.0",
-					Replicas:               k8sptr.To(int32(2)),
+					Replicas:               new(int32(2)),
 					PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 						Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "registry.example/runtime:1.1.0"}},
 					}},
@@ -4368,17 +4704,15 @@ func newBetaDGDForValidation() *nvidiacomv1beta1.DynamoGraphDeployment {
 
 func newAlphaDGDForCompatibilityValidation() *nvidiacomv1alpha1.DynamoGraphDeployment {
 	return &nvidiacomv1alpha1.DynamoGraphDeployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-graph",
-			Namespace: "default",
-		},
+		Name:      "test-graph",
+		Namespace: "default",
 		Spec: nvidiacomv1alpha1.DynamoGraphDeploymentSpec{
 			BackendFramework: "vllm",
 			Services: map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
 				"worker": {
 					ComponentType:          consts.ComponentTypeWorker,
 					RuntimeVersionOverride: "1.1.0",
-					Replicas:               k8sptr.To(int32(1)),
+					Replicas:               new(int32(1)),
 					ExtraPodSpec: &nvidiacomv1alpha1.ExtraPodSpec{
 						MainContainer: &corev1.Container{Image: "registry.example/runtime:1.1.0"},
 					},
@@ -4478,7 +4812,7 @@ func addBetaPlanner(
 		ComponentName:          "planner",
 		ComponentType:          nvidiacomv1beta1.ComponentTypePlanner,
 		RuntimeVersionOverride: runtimeVersionOverride,
-		Replicas:               k8sptr.To(int32(1)),
+		Replicas:               new(int32(1)),
 		PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: consts.MainContainerName, Image: image}},
 		}},
@@ -4511,7 +4845,7 @@ func addAlphaPlanner(
 	dgd.Spec.Services["planner"] = &nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
 		ComponentType:          consts.ComponentTypePlanner,
 		RuntimeVersionOverride: runtimeVersionOverride,
-		Replicas:               k8sptr.To(int32(1)),
+		Replicas:               new(int32(1)),
 		ExtraPodSpec: &nvidiacomv1alpha1.ExtraPodSpec{
 			MainContainer: &corev1.Container{Image: image},
 		},
@@ -4572,6 +4906,88 @@ func setAlphaWorkerPowerInputs(
 
 func enableBetaContainerDiscovery(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 	dgd.Annotations = map[string]string{consts.KubeAnnotationDynamoKubeDiscoveryMode: "container"}
+}
+
+// setBetaDCDPathRouting routes the graph through the ordinary DCD lowering,
+// where components inherit the graph-wide framework on any operator origin.
+func setBetaDCDPathRouting(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+	if dgd.Annotations == nil {
+		dgd.Annotations = map[string]string{}
+	}
+	dgd.Annotations[consts.KubeAnnotationEnableGrove] = consts.KubeLabelValueFalse
+}
+
+// setBetaCustomWorkerBesideVLLMSibling clears the graph framework, points the
+// fixture worker at vLLM, and appends a custom-module worker.
+func setBetaCustomWorkerBesideVLLMSibling(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+	dgd.Spec.BackendFramework = ""
+	betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+	dgd.Spec.Components = append(dgd.Spec.Components, nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+		ComponentName:          "worker-b",
+		ComponentType:          nvidiacomv1beta1.ComponentTypeWorker,
+		RuntimeVersionOverride: "1.1.0",
+		Replicas:               new(int32(1)),
+		PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: consts.MainContainerName, Image: "registry.example/runtime:1.1.0",
+				Command: []string{"python3", "-m", "my_custom_worker"},
+				Args:    []string{"--model", "Qwen/Qwen3-0.6B"},
+			}},
+		}},
+	})
+}
+
+// setBetaCommandlessCacheWorkerBesideVLLMSibling clears the graph framework,
+// points the fixture worker at vLLM, and appends a commandless worker with a
+// compilation cache and no mountPath.
+func setBetaCommandlessCacheWorkerBesideVLLMSibling(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+	dgd.Spec.BackendFramework = ""
+	betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+	dgd.Spec.Components = append(dgd.Spec.Components, nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+		ComponentName:          "worker-b",
+		ComponentType:          nvidiacomv1beta1.ComponentTypeWorker,
+		RuntimeVersionOverride: "1.1.0",
+		Replicas:               new(int32(1)),
+		PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "registry.example/runtime:1.1.0"}},
+		}},
+		CompilationCache: &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"},
+	})
+}
+
+// setBetaCommandlessElasticEPWorkerBesideVLLMSibling clears the graph framework,
+// points the fixture worker at vLLM, and appends a commandless worker requesting
+// the elastic-EP Ray topology.
+func setBetaCommandlessElasticEPWorkerBesideVLLMSibling(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+	dgd.Spec.BackendFramework = ""
+	betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+	dgd.Spec.Components = append(dgd.Spec.Components, nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+		ComponentName:          "worker-b",
+		ComponentType:          nvidiacomv1beta1.ComponentTypeWorker,
+		RuntimeVersionOverride: "1.1.0",
+		Replicas:               new(int32(1)),
+		PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: consts.MainContainerName, Image: "registry.example/runtime:1.1.0",
+				Args: []string{"--model", "Qwen/Qwen3-0.6B", "--enable-elastic-ep", "--data-parallel-backend", "ray"},
+			}},
+		}},
+	})
+}
+
+// setBetaCustomFailoverWorkerBesideVLLMSibling clears the graph framework,
+// points the fixture worker at vLLM, and appends a custom-module worker with
+// snapshot-backed intra-pod failover enabled.
+func setBetaCustomFailoverWorkerBesideVLLMSibling(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+	setBetaCustomWorkerBesideVLLMSibling(dgd)
+	custom := dgd.GetComponentByName("worker-b")
+	enableBetaSnapshotFailover(custom, "vllm")
+	custom.PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "my_custom_worker"}
+	custom.PodTemplate.Spec.Containers[0].Args = []string{"--model", "Qwen/Qwen3-0.6B"}
+}
+
+func labelBetaUpdated(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+	dgd.Labels = map[string]string{"updated": "true"}
 }
 
 func enableAlphaInterPodGMSFailover(
@@ -4693,11 +5109,11 @@ func nativeDGDForAdmission(t *testing.T, alpha bool, mutate func(*nvidiacomv1bet
 func legacyMinimumDGDForAdmission(minimum int32) *nvidiacomv1beta1.DynamoGraphDeployment {
 	return betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 		for i := range dgd.Spec.Components {
-			dgd.Spec.Components[i].MinAvailable = k8sptr.To(int32(1))
+			dgd.Spec.Components[i].MinAvailable = new(int32(1))
 		}
 		worker := betaWorkerComponent(dgd)
-		worker.Replicas = k8sptr.To(int32(4))
-		worker.MinAvailable = k8sptr.To(minimum)
+		worker.Replicas = new(int32(4))
+		worker.MinAvailable = new(minimum)
 	})
 }
 
@@ -4707,7 +5123,7 @@ func nativeMinimumDGDForAdmission(minimum int32) *nvidiacomv1beta1.DynamoGraphDe
 			dgd.Spec.Components[i].ProviderOverride = groveProviderOverride("", `{"spec":{"minAvailable":1}}`)
 		}
 		worker := betaWorkerComponent(dgd)
-		worker.Replicas = k8sptr.To(int32(4))
+		worker.Replicas = new(int32(4))
 		worker.ProviderOverride = groveProviderOverride("", fmt.Sprintf(`{"spec":{"minAvailable":%d}}`, minimum))
 	})
 }
@@ -4721,9 +5137,9 @@ type groveAvailabilityForAdmission struct {
 func groveAvailabilityDGDForAdmission(availability groveAvailabilityForAdmission, strategy string) *nvidiacomv1beta1.DynamoGraphDeployment {
 	dgd := nativeMinimumDGDForAdmission(availability.minimum)
 	dgd.Annotations = map[string]string{consts.KubeAnnotationWorkloadProvider: consts.WorkloadProviderGrove}
-	dgd.Spec.Components[0].Replicas = k8sptr.To(int32(2))
+	dgd.Spec.Components[0].Replicas = new(int32(2))
 	worker := betaWorkerComponent(dgd)
-	worker.Replicas = k8sptr.To(availability.replicas)
+	worker.Replicas = new(availability.replicas)
 	if availability.budget > 0 {
 		worker.ProviderOverride.Value.Raw = []byte(fmt.Sprintf(`{"spec":{"minAvailable":%d},"rollingUpdate":{"maxUnavailable":%d}}`, availability.minimum, availability.budget))
 	}
@@ -4823,4 +5239,71 @@ func assertDGDAdmissionDefaults(t *testing.T, actual *unstructured.Unstructured,
 		)
 	}
 
+}
+
+// multinodeSidecarDGDForAdmission authors either complete role sources or one shared
+// template for a native multinode engine of the given backend. workerRuntime selects
+// a layout where every node publishes KV events or serves requests.
+func multinodeSidecarDGDForAdmission(t *testing.T, backend string, alpha, roles, workerRuntime bool) runtime.Object {
+	t.Helper()
+	dgd := nativeDGDForAdmission(t, false, nil).(*nvidiacomv1beta1.DynamoGraphDeployment)
+	dgd.Spec.BackendFramework = backend
+	component := betaWorkerComponent(dgd)
+	component.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+	main := &component.PodTemplate.Spec.Containers[0]
+	switch backend {
+	case admissionSGLangBackend:
+		main.Command = []string{"python3", "-m", "sglang.launch_server"}
+		main.Args = []string{"--model-path", "model", "--tp-size", "2", "--kv-events-config", `{"publisher":"zmq"}`}
+		if workerRuntime {
+			main.Args = append(main.Args, "--enable-dp-attention", "--dp-size", "2")
+		}
+	case admissionVLLMBackend:
+		main.Command = []string{"vllm", "serve", "model"}
+		main.Args = []string{"--grpc-port", "30001", "--tensor-parallel-size", "2"}
+		if workerRuntime {
+			main.Args = append(main.Args, "--data-parallel-hybrid-lb", "--data-parallel-size", "4", "--data-parallel-size-local", "2")
+		}
+	case admissionTRTLLMBackend:
+		// The authored launch is an opaque shell script around mpirun and trtllm-serve.
+		main.Command = []string{"/bin/bash", "-c"}
+		main.Args = []string{"mpirun -n 2 bash -c 'trtllm-llmapi-launch trtllm-serve model --grpc --grpc-protocol openengine --extra_llm_api_options /config/config.yaml'"}
+	default:
+		t.Fatalf("unsupported multinode sidecar backend %q", backend)
+	}
+	if roles {
+		for _, name := range []string{"leader", "worker"} {
+			template := component.PodTemplate.DeepCopy()
+			template.Spec.Containers[0].Command = []string{"/custom-launcher"}
+			if name == "worker" && !workerRuntime {
+				template.Spec.InitContainers = nil
+			}
+			component.Roles = append(component.Roles, nvidiacomv1beta1.ComponentRoleSpec{Name: name, PodTemplate: template})
+		}
+		component.PodTemplate = nil
+	}
+	if alpha {
+		spoke := &nvidiacomv1alpha1.DynamoGraphDeployment{}
+		if err := spoke.ConvertFrom(dgd); err != nil {
+			t.Fatal(err)
+		}
+		return spoke
+	}
+	return dgd
+}
+
+func multinodeSidecarDCDForAdmission(t *testing.T, backend string, alpha, roles, workerRuntime bool) runtime.Object {
+	t.Helper()
+	dgd := multinodeSidecarDGDForAdmission(t, backend, false, roles, workerRuntime).(*nvidiacomv1beta1.DynamoGraphDeployment)
+	dcd := betaDCDForAdmission(nil)
+	dcd.Spec.BackendFramework = backend
+	dcd.Spec.DynamoComponentDeploymentSharedSpec = *betaWorkerComponent(dgd).DeepCopy()
+	if alpha {
+		spoke := &nvidiacomv1alpha1.DynamoComponentDeployment{}
+		if err := spoke.ConvertFrom(dcd); err != nil {
+			t.Fatal(err)
+		}
+		return spoke
+	}
+	return dcd
 }

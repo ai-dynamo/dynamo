@@ -7,8 +7,6 @@ package lpx
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -33,7 +31,7 @@ const checkpointDownloadPendingMessage = "Waiting for checkpoint downloads to co
 func (r *graphReconciler) reconcileCheckpointDownloads(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
-	workloads map[string]*lpx.Workload,
+	workloads []*lpx.Workload,
 ) (ctrl.Result, error) {
 	var (
 		lastCheckedAt *metav1.Time
@@ -97,7 +95,8 @@ func (r *graphReconciler) reconcileCheckpointDownloads(
 
 // ensureCheckpointsDownloaded checks the checkpoints whose keys are not in
 // existing within one shared budget. It returns the downloaded keys and the
-// keys still in progress, both sorted.
+// keys still in progress, both sorted. registry may be nil when checkpoints is
+// empty.
 func ensureCheckpointsDownloaded(
 	ctx context.Context,
 	checkpoints []*lpx.Checkpoint,
@@ -108,52 +107,17 @@ func ensureCheckpointsDownloaded(
 		return nil, nil, nil
 	}
 
-	var (
-		downloaded     = make([]string, 0, len(checkpoints))
-		pending        []string
-		downloadErrors []error
-	)
-
-	ctx, cancel := context.WithTimeout(ctx, modelDownloadCheckTimeout)
-	defer cancel()
-
-	perCheckpointTimeout := modelDownloadCheckTimeout / time.Duration(len(checkpoints))
-
-	for _, checkpoint := range checkpoints {
-		key := lpx.CheckpointKey(checkpoint)
-
-		if slices.Contains(existing, key) {
-			downloaded = append(downloaded, key)
-			continue
-		}
-
-		ctx, cancel := context.WithTimeout(ctx, perCheckpointTimeout)
-		checkpointDownloaded, err := registry.EnsureCheckpointDownloaded(ctx, checkpoint)
-		cancel()
-
-		if err != nil {
-			downloadErrors = append(downloadErrors, fmt.Errorf("ensure checkpoint %q is downloaded: %w", key, err))
-			continue
-		}
-		if !checkpointDownloaded {
-			pending = append(pending, key)
-			continue
-		}
-
-		downloaded = append(downloaded, key)
-	}
-
-	return downloaded, pending, errors.Join(downloadErrors...)
+	return ensureDownloaded(ctx, checkpoints, existing, "checkpoint", (*lpx.Checkpoint).Key, registry.EnsureCheckpointDownloaded)
 }
 
 // workloadCheckpoints returns the distinct checkpoints of the resolved
 // workloads' model projections, sorted by key.
-func workloadCheckpoints(workloads map[string]*lpx.Workload) []*lpx.Checkpoint {
+func workloadCheckpoints(workloads []*lpx.Workload) []*lpx.Checkpoint {
 	checkpointsByKey := make(map[string]*lpx.Checkpoint)
 	for _, workload := range workloads {
 		for _, projection := range workload.ModelProjections() {
 			if checkpoint := projection.Checkpoint(); checkpoint != nil {
-				checkpointsByKey[lpx.CheckpointKey(checkpoint)] = checkpoint
+				checkpointsByKey[checkpoint.Key()] = checkpoint
 			}
 		}
 	}
@@ -170,7 +134,7 @@ func workloadCheckpoints(workloads map[string]*lpx.Workload) []*lpx.Checkpoint {
 func checkpointKeys(checkpoints []*lpx.Checkpoint) []string {
 	keys := make([]string, 0, len(checkpoints))
 	for _, checkpoint := range checkpoints {
-		keys = append(keys, lpx.CheckpointKey(checkpoint))
+		keys = append(keys, checkpoint.Key())
 	}
 	return keys
 }

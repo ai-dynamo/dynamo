@@ -21,8 +21,11 @@ from tests.utils.payloads import (
     DisaggregatedKvRoutingPayload,
     ElasticEPScalePayload,
     EmbeddingPayload,
+    EngineFailurePayload,
     GuidedDecodingChatPayload,
     HttpCancellationPayload,
+    HttpErrorPayload,
+    ImagesAccountingPayload,
     ImagesPayload,
     ImageTokenMetricsPayload,
     KvEventMetricsPayload,
@@ -31,13 +34,21 @@ from tests.utils.payloads import (
     LoraTestChatPayload,
     MetricsPayload,
     PoolingPayload,
+    ReasoningChatPayload,
     ResponsesPayload,
+    ResponsesPayloadWithLogprobs,
     ResponsesStreamPayload,
+    ResponsesStreamPayloadWithLogprobs,
     RouterNvextChatPayload,
     SGLangGenerateCancellationPayload,
     SGLangGenerateRecoveryPayload,
     SGLangMetricsPayload,
+    StopStringChatPayload,
     StreamingChatPayload,
+    StreamingReasoningChatPayload,
+    StreamingStructuredOutputPayload,
+    StreamingToolCallingChatPayload,
+    ToolCallingChatPayload,
     TRTLLMMetricsPayload,
     VLLMMetricsPayload,
 )
@@ -722,6 +733,32 @@ def images_payload_default(
     )
 
 
+def images_accounting_payload(
+    n: int = 2,
+    num_inference_steps: int | None = None,
+    repeat_count: int = 1,
+    timeout: int = 60,
+) -> ImagesAccountingPayload:
+    """Image-generation request whose response must carry the accounting
+    contract: ``n`` images in ``data``, null token ``usage``, and
+    ``nvext.usage`` counting the images returned. With ``num_inference_steps``
+    the request asks for that step count and the accounting must echo it."""
+    body: dict[str, Any] = {
+        "prompt": "a red balloon over green hills",
+        "n": n,
+        "response_format": "b64_json",
+    }
+    if num_inference_steps is not None:
+        body["nvext"] = {"num_inference_steps": num_inference_steps}
+    return ImagesAccountingPayload(
+        body=body,
+        expected_response=["iVBOR"],
+        expected_log=[],
+        repeat_count=repeat_count,
+        timeout=timeout,
+    )
+
+
 def make_images_health_check(port: int, model: str):
     def _check_images_endpoint(remaining_timeout: float = 30.0) -> bool:
         payload = images_payload_default(repeat_count=1).with_model(model)
@@ -940,6 +977,189 @@ def chat_logprobs_and_structured_output_payloads(
     return [chat_payload_default(), logprobs, unicode_logprobs, structured]
 
 
+_DEPLOYMENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "service": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "enum": ["api", "worker"]},
+                "replicas": {"type": "integer"},
+            },
+            "required": ["name", "replicas"],
+            "additionalProperties": False,
+        },
+        "regions": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["us", "eu", "ap"]},
+            "minItems": 1,
+            "maxItems": 3,
+        },
+        "healthy": {"type": "boolean"},
+    },
+    "required": ["service", "regions", "healthy"],
+    "additionalProperties": False,
+}
+
+
+def _json_schema_format(name: str, schema: Dict[str, Any]) -> Dict[str, Any]:
+    return {"type": "json_schema", "json_schema": {"name": name, "schema": schema}}
+
+
+def structured_output_payloads() -> list[BasePayload]:
+    """A nested JSON Schema, buffered and streamed, and an invalid schema."""
+    body = {
+        "messages": [
+            {
+                "role": "user",
+                "content": "Describe a healthy deployment of the api service "
+                "with three replicas in the us and eu regions.",
+            }
+        ],
+        "max_tokens": 128,
+        "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "response_format": _json_schema_format("deployment", _DEPLOYMENT_SCHEMA),
+    }
+    nested = GuidedDecodingChatPayload(
+        body=body,
+        expected_response=[],
+        expected_log=[],
+        expected_finish_reason="stop",
+        max_attempts=3,
+    )
+    streamed = StreamingStructuredOutputPayload(
+        body={**body, "stream": True},
+        expected_response=[],
+        expected_log=[],
+        expected_finish_reason="stop",
+        max_attempts=3,
+    )
+    invalid = HttpErrorPayload(
+        body={
+            **body,
+            "response_format": _json_schema_format(
+                "invalid",
+                {"type": "object", "properties": {"ok": {"type": "not-a-type"}}},
+            ),
+        },
+        endpoint="/v1/chat/completions",
+        expected_response=[],
+        expected_log=[],
+    )
+    return [nested, streamed, invalid]
+
+
+def reasoning_payloads() -> list[BasePayload]:
+    """Thinking on: reasoning and answer split, buffered, streamed, and with a schema.
+
+    Needs a reasoning model served with Dynamo's reasoning parser, and for the
+    schema case the engine's parser too, so the grammar starts after the thinking.
+    """
+    question = "What is the capital of France?"
+    sampling = {
+        "max_tokens": 2048,
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+    plain = {
+        **sampling,
+        "messages": [{"role": "user", "content": f"{question} Answer in one word."}],
+    }
+    # "source" is not in the prompt, so only the grammar produces it. Keep it first:
+    # last, the grammar forbids "}" after "capital" and allows endless whitespace.
+    answer_schema = {
+        "type": "object",
+        "properties": {
+            "source": {"type": "string", "enum": ["dynamo-sidecar-e2e"]},
+            "capital": {"type": "string"},
+        },
+        "required": ["source", "capital"],
+        "additionalProperties": False,
+    }
+    with_schema = {
+        **sampling,
+        "messages": [
+            {
+                "role": "user",
+                "content": f'{question} Reply as JSON: {{"capital": <name>}}',
+            }
+        ],
+        "response_format": _json_schema_format("capital", answer_schema),
+    }
+    # These check how Dynamo splits reasoning from the answer, not the answer itself.
+    return [
+        ReasoningChatPayload(
+            body=plain, expected_response=[], expected_log=[], max_attempts=3
+        ),
+        StreamingReasoningChatPayload(
+            body={**plain, "stream": True},
+            expected_response=[],
+            expected_log=[],
+            max_attempts=3,
+        ),
+        ReasoningChatPayload(
+            body=with_schema, expected_response=[], expected_log=[], max_attempts=3
+        ),
+    ]
+
+
+def forced_tool_call_payloads() -> list[BasePayload]:
+    # The question asks for values that the one-value enums forbid, and the named call
+    # forces the tool the question does not need, so only the enforced grammar passes.
+    def tool(name: str, **arguments: str) -> Dict[str, Any]:
+        properties = {
+            key: {"type": "string", "enum": [value]} for key, value in arguments.items()
+        }
+        parameters = {
+            "type": "object",
+            "properties": properties,
+            "required": list(arguments),
+            "additionalProperties": False,
+        }
+        return {
+            "type": "function",
+            "function": {"name": name, "parameters": parameters},
+        }
+
+    weather = {"city": "Paris", "unit": "celsius"}
+    common = {
+        "messages": [
+            {"role": "user", "content": "What is the weather in Tokyo, in fahrenheit?"}
+        ],
+        "parallel_tool_calls": False,
+        "max_tokens": 64,
+        "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    named = ToolCallingChatPayload(
+        body={
+            **common,
+            "tools": [tool("get_weather", **weather), tool("get_time", timezone="UTC")],
+            "tool_choice": {"type": "function", "function": {"name": "get_time"}},
+        },
+        expected_response=[],
+        expected_log=[],
+        expected_tool_name="get_time",
+        expected_arguments={"timezone": "UTC"},
+    )
+    required = StreamingToolCallingChatPayload(
+        body={
+            **common,
+            "tools": [tool("get_weather", **weather)],
+            "tool_choice": "required",
+            "stream": True,
+        },
+        expected_response=[],
+        expected_log=[],
+        expected_tool_name="get_weather",
+        expected_arguments=weather,
+        expected_finish_reason="tool_calls",
+    )
+    return [named, required]
+
+
 def http_cancellation_payloads(
     metrics: EngineMetrics | None, *, max_tokens: int
 ) -> list[BasePayload]:
@@ -964,6 +1184,54 @@ def http_cancellation_payloads(
             expected_log=[],
             expected_finish_reason="length",
             expected_completion_tokens=4,
+        ),
+    ]
+
+
+def engine_failure_payload(
+    workers: tuple[int, ...], *, max_tokens: int = 1024
+) -> BasePayload:
+    """Stream a chat request and kill the engine serving it; see EngineFailurePayload."""
+    return EngineFailurePayload(
+        body={
+            "messages": [{"role": "user", "content": "Count from one to a thousand."}],
+            "max_tokens": max_tokens,
+            "ignore_eos": True,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        },
+        expected_response=[],
+        expected_log=[],
+        workers=workers,
+    )
+
+
+def stop_string_payloads(metrics: EngineMetrics | None) -> list[BasePayload]:
+    """End on a stop string, once keeping it and once trimming it.
+
+    With metrics, the trimming request also checks that the engine stops at
+    the match. It cannot use ignore_eos, which drops stop strings; Qwen3's
+    thinking for this prompt runs past max_tokens instead, so an engine that
+    misses the cancel generates all of them.
+    """
+    body = {
+        "messages": [{"role": "user", "content": "Can you write me a song?"}],
+        "temperature": 0,
+        "stop": ["song"],
+    }
+    return [
+        StopStringChatPayload(
+            body={**body, "max_tokens": 32, "include_stop_str_in_output": True},
+            expected_response=["song"],
+            expected_log=[],
+        ),
+        StopStringChatPayload(
+            body={**body, "max_tokens": 256},
+            expected_response=[],
+            expected_log=[],
+            metrics=metrics,
         ),
     ]
 
@@ -1116,6 +1384,59 @@ def responses_stream_payload_default(
         expected_log=expected_log or [],
         expected_response=expected_response
         or ["AI", "knock", "joke", "think", "artificial", "intelligence"],
+    )
+
+
+def responses_payload_with_logprobs(
+    repeat_count: int = 1,
+    expected_response: Optional[List[str]] = None,
+    max_tokens: int = 50,
+    temperature: float = 0.0,
+    top_logprobs: int = 3,
+    extra_body: Optional[Dict[str, Any]] = None,
+) -> ResponsesPayloadWithLogprobs:
+    """Create a non-streaming Responses payload that requests output logprobs."""
+    body: Dict[str, Any] = {
+        "input": TEXT_PROMPT,
+        "max_output_tokens": max_tokens,
+        "temperature": temperature,
+        "include": ["message.output_text.logprobs"],
+        "top_logprobs": top_logprobs,
+    }
+    if extra_body:
+        body.update(extra_body)
+    return ResponsesPayloadWithLogprobs(
+        body=body,
+        repeat_count=repeat_count,
+        expected_log=[],
+        expected_response=expected_response or ["AI", "knock", "joke"],
+    )
+
+
+def responses_stream_payload_with_logprobs(
+    repeat_count: int = 1,
+    expected_response: Optional[List[str]] = None,
+    max_tokens: int = 50,
+    temperature: float = 0.0,
+    top_logprobs: int = 3,
+    extra_body: Optional[Dict[str, Any]] = None,
+) -> ResponsesStreamPayloadWithLogprobs:
+    """Create a streaming Responses payload that requests output logprobs."""
+    body: Dict[str, Any] = {
+        "input": TEXT_PROMPT,
+        "stream": True,
+        "max_output_tokens": max_tokens,
+        "temperature": temperature,
+        "include": ["message.output_text.logprobs"],
+        "top_logprobs": top_logprobs,
+    }
+    if extra_body:
+        body.update(extra_body)
+    return ResponsesStreamPayloadWithLogprobs(
+        body=body,
+        repeat_count=repeat_count,
+        expected_log=[],
+        expected_response=expected_response or ["AI", "knock", "joke"],
     )
 
 

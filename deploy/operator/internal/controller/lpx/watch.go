@@ -18,7 +18,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -64,17 +63,19 @@ func (r *graphReconciler) setupWithManager(mgr ctrl.Manager) error {
 		return fmt.Errorf("register LPR owner UID index: %w", err)
 	}
 
-	return ctrlBuilder.Owns(&corev1.ConfigMap{}).
-		Owns(&corev1.Service{}).
+	return ctrlBuilder.Owns(&corev1.Service{}).
 		Owns(&grovev1alpha1.PodCliqueSet{}).
 		Watches(&grovev1alpha1.PodClique{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(podCliquePredicate())).
 		Watches(&grovev1alpha1.PodCliqueScalingGroup{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(podCliqueScalingGroupPredicate())).
 		Watches(&lpxv1alpha1.LPUPipelineRequest{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment)).
+		// Fabric-pod placement pins each Cyborg Pod that Grove creates.
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(predicate.NewPredicateFuncs(hasCyborgPlacement))).
 		Complete(r)
 }
 
 func pipelineRequestOwnerUID(obj client.Object) []string {
 	owner := metav1.GetControllerOf(obj)
+	// Dynamo authors these references with its alpha PCS client.
 	if owner == nil || owner.APIVersion != grovev1alpha1.SchemeGroupVersion.String() || owner.Kind != podCliqueSetKind {
 		return nil
 	}
@@ -109,7 +110,7 @@ func mapChildToLPXGraphDeployment(_ context.Context, obj client.Object) []ctrl.R
 	if deploymentName == "" {
 		return nil
 	}
-	return []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: deploymentName}}}
+	return []ctrl.Request{{Namespace: obj.GetNamespace(), Name: deploymentName}}
 }
 
 // lpxGraphDeploymentPredicate observes every field that grants publication authority.
@@ -157,7 +158,7 @@ func isLPXPodClique(obj client.Object) bool {
 	clique := obj.(*grovev1alpha1.PodClique)
 	role := clique.Annotations[lpxv1alpha1.PodRoleAnnotation]
 	return clique.Annotations[lpx.WorkloadDigestAnnotation] != "" &&
-		(role == lpxv1alpha1.PodRoleAgent || role == lpxv1alpha1.PodRoleConductor || role == lpxv1alpha1.PodRoleCyborgWorker)
+		(role == lpxv1alpha1.PodRoleAgent || role == lpxv1alpha1.PodRoleCyborgWorker)
 }
 
 func isLPXPodCliqueScalingGroup(obj client.Object) bool {
@@ -207,4 +208,13 @@ func podCliqueScalingGroupPredicate() predicate.Funcs {
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
+}
+
+// hasCyborgPlacement selects the Cyborg PodCliques, and their Pods, that this
+// controller places by fabric pod. Grove copies the label and the annotations of
+// the PodClique template to the PodClique and to its Pods. A label that an
+// earlier operator version let a user set on a different role selects nothing.
+func hasCyborgPlacement(obj client.Object) bool {
+	return obj.GetLabels()[cyborgPlacementLabel] == cyborgPlacementPerFabricPod &&
+		obj.GetAnnotations()[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker
 }

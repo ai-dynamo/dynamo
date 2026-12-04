@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dynamo_backend_common::{DisaggregationMode, LLMEngineOutput, PreprocessedRequest};
-use dynamo_llm::discovery::ModelWatcher;
-use dynamo_llm::entrypoint::RouterConfig;
+use dynamo_discovery::ModelWatcher;
 use dynamo_llm::http::service::service_v2::HttpService;
-use dynamo_llm::model_card::ModelDeploymentCard;
-use dynamo_llm::namespace::NamespaceFilter;
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_model_card::router_config::RouterConfig;
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery};
 use dynamo_runtime::distributed::{DiscoveryBackend, DistributedConfig};
+use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_runtime::pipeline::{AsyncEngine, Context, ManyOut, PushRouter, RouterMode};
 use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::storage::kv::Selector;
@@ -29,6 +29,10 @@ use tokio_util::sync::CancellationToken;
 
 pub type Router = PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>;
 
+/// How long routers from [`Environment::ready`] keep a faulted worker out. Fault-recovery
+/// tests wait it out, so the production window would dominate their runtime.
+pub const INHIBITED_DURATION: Duration = Duration::from_millis(500);
+
 use crate::support::ProcessFixture;
 
 pub struct Environment {
@@ -40,6 +44,20 @@ pub struct Environment {
 
 impl Environment {
     pub async fn new() -> Self {
+        Self::with_discovery(|root| DistributedConfig {
+            discovery_backend: DiscoveryBackend::KvStore(Selector::File(root.join("discovery"))),
+            ..DistributedConfig::process_local()
+        })
+        .await
+    }
+
+    /// An environment whose discovery is in-memory, as a direct frontend's is.
+    #[allow(dead_code)] // the direct suite only
+    pub async fn process_local() -> Self {
+        Self::with_discovery(|_| DistributedConfig::process_local()).await
+    }
+
+    async fn with_discovery(config: impl FnOnce(&std::path::Path) -> DistributedConfig) -> Self {
         let root = tempfile::tempdir().unwrap();
         let model = root.path().join("model");
         std::fs::create_dir(&model).unwrap();
@@ -54,17 +72,10 @@ impl Environment {
                 .to_string_lossy()
                 .replace('.', "")
         );
-        let runtime = DistributedRuntime::new(
-            Runtime::from_current().unwrap(),
-            DistributedConfig {
-                discovery_backend: DiscoveryBackend::KvStore(Selector::File(
-                    root.path().join("discovery"),
-                )),
-                ..DistributedConfig::process_local()
-            },
-        )
-        .await
-        .unwrap();
+        let runtime =
+            DistributedRuntime::new(Runtime::from_current().unwrap(), config(root.path()))
+                .await
+                .unwrap();
         Self {
             root,
             model: model.to_string_lossy().into_owned(),
@@ -83,6 +94,15 @@ impl Environment {
     }
 
     pub async fn cards(&self) -> Vec<ModelDeploymentCard> {
+        self.worker_cards()
+            .await
+            .into_iter()
+            .map(|(_, card)| card)
+            .collect()
+    }
+
+    /// This namespace's model cards, each with the worker that published it.
+    pub async fn worker_cards(&self) -> Vec<(u64, ModelDeploymentCard)> {
         self.runtime
             .discovery()
             .list(DiscoveryQuery::AllModels)
@@ -90,8 +110,12 @@ impl Environment {
             .unwrap()
             .into_iter()
             .filter_map(|instance| match &instance {
-                DiscoveryInstance::Model { namespace, .. } if namespace == &self.namespace => {
-                    Some(instance.deserialize_model().unwrap())
+                DiscoveryInstance::Model {
+                    namespace,
+                    instance_id,
+                    ..
+                } if namespace == &self.namespace => {
+                    Some((*instance_id, instance.deserialize_model().unwrap()))
                 }
                 _ => None,
             })
@@ -99,14 +123,22 @@ impl Environment {
     }
 
     pub async fn ready(&self, component: &str) -> Arc<Router> {
-        let client = self.endpoint(component).client().await.unwrap();
+        let client = self
+            .endpoint(component)
+            .client_with_inhibited_duration(INHIBITED_DURATION)
+            .await
+            .unwrap();
         bounded("sidecar endpoint registration", client.wait_for_instances())
             .await
             .unwrap();
         Arc::new(
-            Router::from_client(client, RouterMode::RoundRobin)
-                .await
-                .unwrap(),
+            Router::from_client_with_options(
+                client,
+                RouterMode::RoundRobin,
+                dynamo_router_host::plugins::push_router_options(),
+            )
+            .await
+            .unwrap(),
         )
     }
 
@@ -155,15 +187,26 @@ impl Environment {
         mode: DisaggregationMode,
         deadline: u64,
     ) -> Process {
-        Process::spawn::<F>(self, endpoint, mode, deadline, false, 0)
+        self.spawn_with_args::<F>(endpoint, mode, deadline, &[])
+    }
+
+    pub fn spawn_with_args<F: ProcessFixture>(
+        &self,
+        endpoint: &str,
+        mode: DisaggregationMode,
+        deadline: u64,
+        extra: &[&str],
+    ) -> Process {
+        Process::spawn::<F>(self, endpoint, mode, deadline, false, 0, extra)
     }
 
     pub fn spawn_with_grace<F: ProcessFixture>(
         &self,
         endpoint: &str,
         mode: DisaggregationMode,
+        grace_secs: u64,
     ) -> Process {
-        Process::spawn::<F>(self, endpoint, mode, 5, false, 1)
+        Process::spawn::<F>(self, endpoint, mode, 5, false, grace_secs, &[])
     }
 
     pub fn spawn_env<F: ProcessFixture>(
@@ -172,7 +215,7 @@ impl Environment {
         mode: DisaggregationMode,
         deadline: u64,
     ) -> Process {
-        Process::spawn::<F>(self, endpoint, mode, deadline, true, 0)
+        Process::spawn::<F>(self, endpoint, mode, deadline, true, 0, &[])
     }
 }
 
@@ -192,6 +235,19 @@ pub struct Frontend {
 
 impl Frontend {
     pub async fn start(env: &Environment) -> Self {
+        Self::start_with_migration(env, 0).await
+    }
+
+    pub async fn start_with_migration(env: &Environment, migration_limit: u32) -> Self {
+        Self::start_with(env, migration_limit, RouterMode::RoundRobin).await
+    }
+
+    #[allow(dead_code)] // the direct suite only
+    pub async fn start_with_router_mode(env: &Environment, router_mode: RouterMode) -> Self {
+        Self::start_with(env, 0, router_mode).await
+    }
+
+    async fn start_with(env: &Environment, migration_limit: u32, router_mode: RouterMode) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let service = HttpService::builder()
@@ -204,10 +260,10 @@ impl Frontend {
             env.runtime.clone(),
             service.state().manager_clone(),
             RouterConfig {
-                router_mode: RouterMode::RoundRobin,
+                router_mode,
                 ..Default::default()
             },
-            0,
+            migration_limit,
             None,
             None,
             None,
@@ -238,15 +294,30 @@ impl Frontend {
         }
     }
 
-    pub fn generate(&self, model: &str, id: &str, is_streaming: bool) -> reqwest::RequestBuilder {
-        self.client
-            .post(&self.url)
-            .header("x-dynamo-request-id", id)
-            .json(&serde_json::json!({
-                "model": model, "prompt": "hello", "max_tokens": 3,
-                "stream": is_streaming, "temperature": 0, "ignore_eos": true,
-                "nvext": {"extra_fields": ["completion_token_ids"]},
-            }))
+    pub fn generate(&self, model: &str, is_streaming: bool) -> reqwest::RequestBuilder {
+        self.generate_tokens(model, is_streaming, 3)
+    }
+
+    /// A non-streaming completion of `prompt`.
+    #[allow(dead_code)] // the direct suite only
+    pub fn complete(&self, model: &str, prompt: &str) -> reqwest::RequestBuilder {
+        self.client.post(&self.url).json(&serde_json::json!({
+            "model": model, "prompt": prompt, "max_tokens": 2,
+            "temperature": 0, "ignore_eos": true,
+        }))
+    }
+
+    pub fn generate_tokens(
+        &self,
+        model: &str,
+        is_streaming: bool,
+        max_tokens: u32,
+    ) -> reqwest::RequestBuilder {
+        self.client.post(&self.url).json(&serde_json::json!({
+            "model": model, "prompt": "hello", "max_tokens": max_tokens,
+            "stream": is_streaming, "temperature": 0, "ignore_eos": true,
+            "nvext": {"extra_fields": ["completion_token_ids"]},
+        }))
     }
 
     pub async fn shutdown(mut self) {
@@ -282,6 +353,7 @@ impl Process {
         deadline: u64,
         from_env: bool,
         grace_secs: u64,
+        extra: &[&str],
     ) -> Self {
         use std::os::unix::process::CommandExt;
         let role = match mode {
@@ -290,9 +362,13 @@ impl Process {
             DisaggregationMode::Decode => "decode",
             DisaggregationMode::Encode => "encode",
         };
-        let stdout = env.root.path().join(format!("{role}.stdout"));
-        let stderr = env.root.path().join(format!("{role}.stderr"));
+        // Several children can share a role, so number their logs.
+        static SPAWNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stdout = env.root.path().join(format!("{role}-{index}.stdout"));
+        let stderr = env.root.path().join(format!("{role}-{index}.stderr"));
         let mut command = F::command(&env.model);
+        command.args(extra);
         for (key, _) in std::env::vars_os() {
             let key_text = key.to_string_lossy();
             if key_text.starts_with("DYN_")

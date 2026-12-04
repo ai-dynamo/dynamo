@@ -87,7 +87,7 @@ func TestWithPodIdentityClassifiesLoRAFallback(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Labels: tt.labels},
+				Labels: tt.labels,
 				Spec: corev1.PodSpec{Containers: []corev1.Container{{
 					Name:    consts.MainContainerName,
 					Command: tt.command,
@@ -104,11 +104,11 @@ func TestWithPodIdentityClassifiesLoRAFallback(t *testing.T) {
 
 func TestWithPodIdentityFillsSharedModelSliceMetadata(t *testing.T) {
 	candidate := modelendpoint.Candidate{PodName: "prefill-0"}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+	pod := &corev1.Pod{Labels: map[string]string{
 		consts.KubeLabelDynamoSelector:            "graph-prefill-hash",
 		consts.KubeLabelDynamoComponent:           "prefill",
 		consts.KubeLabelDynamoGraphDeploymentName: "graph",
-	}}}
+	}}
 
 	identified := withPodIdentity(candidate, pod)
 	if identified.WorkloadName != "graph-prefill-hash" || identified.GraphDeploymentName != "graph" {
@@ -120,7 +120,9 @@ func TestWithPodIdentityFillsSharedModelSliceMetadata(t *testing.T) {
 }
 
 // TestWithPodIdentityClassifiesNativeSidecarLoRAFallback uses the engine
-// launch independently of the runtime to decide whether prefill fallback is supported.
+// launch independently of the runtime to decide whether prefill fallback is
+// supported. Only Dynamo launchers are detected; native engine commands such as
+// vllm-rs stay undetected (#15463, #17543).
 func TestWithPodIdentityClassifiesNativeSidecarLoRAFallback(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -128,9 +130,8 @@ func TestWithPodIdentityClassifiesNativeSidecarLoRAFallback(t *testing.T) {
 		engine  []string
 		allow   bool
 	}{
-		{name: "native vLLM prefill", engine: []string{"vllm-rs"}, command: []string{"dynamo-vllm-sidecar"}, allow: true},
-		{name: "wrapped runtime", engine: []string{"vllm-rs"}, command: []string{"sh", "-c", "exec dynamo-vllm-sidecar"}, allow: true},
-		{name: "runtime image entrypoint", engine: []string{"vllm-rs"}, allow: true},
+		{name: "vLLM launcher prefill", engine: []string{"python3", "-m", "dynamo.vllm"}, command: []string{"dynamo-vllm-sidecar"}, allow: true},
+		{name: "native vLLM engine is not detected", engine: []string{"vllm-rs"}, command: []string{"dynamo-vllm-sidecar"}},
 		{name: "SGLang engine", engine: []string{"python3", "-m", "dynamo.sglang"}, command: []string{"dynamo-vllm-sidecar"}},
 		{name: "opaque engine", command: []string{"dynamo-vllm-sidecar"}},
 	}
@@ -138,9 +139,9 @@ func TestWithPodIdentityClassifiesNativeSidecarLoRAFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Configure a prefill Pod with separate engine and runtime launches")
 			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				Labels: map[string]string{
 					consts.KubeLabelDynamoComponentType: consts.ComponentTypePrefill, consts.KubeLabelDynamoGraphDeploymentName: "graph",
-				}},
+				},
 				Spec: corev1.PodSpec{
 					Containers:     []corev1.Container{{Name: consts.MainContainerName, Command: tc.engine}},
 					InitContainers: []corev1.Container{{Name: "runtime", Command: tc.command}},
@@ -163,7 +164,7 @@ func TestWithPodIdentityClassifiesNativeSidecarLoRAFallback(t *testing.T) {
 
 func TestWithPodIdentityUsesControllerOwnerWhenSelectorIsAbsent(t *testing.T) {
 	controller := true
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+	pod := &corev1.Pod{
 		Labels: map[string]string{
 			consts.KubeLabelDynamoComponent:           "prefill",
 			consts.KubeLabelDynamoGraphDeploymentName: "graph",
@@ -172,8 +173,7 @@ func TestWithPodIdentityUsesControllerOwnerWhenSelectorIsAbsent(t *testing.T) {
 			Kind:       "LeaderWorkerSet",
 			Name:       "graph-prefill-hash",
 			Controller: &controller,
-		}},
-	}}
+		}}}
 
 	identified := withPodIdentity(modelendpoint.Candidate{PodName: "prefill-0"}, pod)
 	if identified.WorkloadName != "graph-prefill-hash" {

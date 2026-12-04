@@ -53,7 +53,6 @@ func (r *DynamoGraphDeploymentReconciler) newDisaggregatedSetProgram() *disaggre
 			r.RestConfig,
 			r.DockerSecretRetriever,
 			r.SSHKeyManager,
-			r.RBACManager,
 		),
 		rollout:         rollout,
 		workloads:       r.newDisaggregatedSetWorkloadsReconciler(rollout),
@@ -141,6 +140,7 @@ func (p *disaggregatedSetProgram) Reconcile(
 	}
 
 	programResult.applyReconcileResult(req.DGD.Generation, result)
+	programResult.applyRetuneStatus(req.DGD, result.RetuneTargetsAcknowledged)
 	return programResult, nil
 }
 

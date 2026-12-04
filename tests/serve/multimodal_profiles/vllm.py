@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from typing import Any
 
 import pytest
 
@@ -9,6 +10,7 @@ from dynamo.common.multimodal.nvdec_decoder import nvdec_available
 from dynamo.common.utils.install_media_decoders import VALIDATED_SPECS
 from dynamo.common.utils.paths import WORKSPACE_DIR
 from tests.serve.conftest import MULTIMODAL_VIDEO_EXPECTED
+from tests.utils.gpu_args import pynvvideocodec_reserved_bytes
 from tests.utils.multimodal import (
     MmCase,
     MultimodalModelProfile,
@@ -98,6 +100,9 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                 # TODO: re-enable GPU-parallel scheduling with
                 # profiled_vram_gib=9.6 once this has a bounded --kv-bytes profile.
                 timeout_s=220,
+                # agg_multimodal.sh's default, made explicit so the video
+                # decoder reservation below is added on top of it.
+                requested_vllm_kv_cache_bytes=922_354_000,
                 tests=[
                     # Vanilla / baseline single-GPU multimodal smoke
                     # (HTTP-URL image, no frontend decoding).
@@ -143,6 +148,7 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                     "DYN_TEST_ONLY_PIP_INSTALL": VALIDATED_SPECS[
                         "opencv-python-headless"
                     ],
+                    "VLLM_VIDEO_LOADER_BACKEND": "opencv",
                     # Frontend decoding fetches the VP9 fixture from the local
                     # image server and samples four frames in the Rust decoder.
                     "DYN_MM_ALLOW_INTERNAL": "1",
@@ -310,6 +316,7 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                     "DYN_TEST_ONLY_PIP_INSTALL": VALIDATED_SPECS[
                         "opencv-python-headless"
                     ],
+                    "VLLM_VIDEO_LOADER_BACKEND": "opencv",
                 },
                 tests=[
                     MmCase(
@@ -342,11 +349,10 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
     # Rust-frontend VLM coverage on `agg_router` (
     # MM-aware routing path). Each profile below adds the same smoke test
     # as Qwen3-VL-2B's agg_router (pre_merge), but on post_merge with the
-    # corresponding family (Qwen2.5-VL, Qwen2-VL). The LLaVA-1.5/NeXT profiles
-    # below are skip-marked, so this is Qwen-family coverage, not the full
-    # FAMILIES list. SINGLE_GPU=true packs both workers onto GPU 0 to match
-    # the gpu_1 single-GPU box. Initial VRAM profiles are estimates; the
-    # first post_merge run will surface real peaks and we'll tighten.
+    # corresponding family (Qwen2.5-VL, Qwen2-VL). SINGLE_GPU=true packs
+    # both workers onto GPU 0 to match the gpu_1 single-GPU box. Initial
+    # VRAM profiles are estimates; the first post_merge run will surface
+    # real peaks and we'll tighten.
     MultimodalModelProfile(
         name="Qwen/Qwen2.5-VL-3B-Instruct",
         short_name="qwen2.5-vl-3b",
@@ -435,7 +441,8 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             "agg_router": TopologyConfig(
                 health_check_workers=True,
                 marks=[pytest.mark.pre_merge],
-                timeout_s=400,
+                # Startup (~130 s) plus three requests at their 180 s timeout.
+                timeout_s=720,
                 profiled_vram_gib=8.0,
                 requested_vllm_kv_cache_bytes=536_870_912,
                 env={"SINGLE_GPU": "true"},
@@ -446,6 +453,9 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                             require_rust_processor_init=True,
                             min_avg_kv_hit_rate=0.7,
                             prompt_filler_repeats=120,
+                            # First decode step (probe uses max_tokens=1): sm_120 CI
+                            # JIT-compiles sm_80-only FA2 kernels from PTX, ~60 s.
+                            timeout=180,
                         )
                     )
                 ],
@@ -561,44 +571,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
         name="llava-hf/llava-1.5-7b-hf",
         short_name="llava-1.5-7b",
         topologies={
-            # Rust-frontend MM-aware routing for the LLaVA family. Two
-            # workers, one per GPU on the gpu_2 runner (no SINGLE_GPU
-            # packing — 7B × 2 would exceed 24 GiB on a single card). Each
-            # worker peaks ~19 GiB; the 24 GiB L4 tier has headroom.
-            #
-            # Skipped: LLaVA-1.5 on vLLM 0.20 is flaky — the model
-            # degenerates into "No." / newline-padded output even at
-            # temperature=0 (see PR #9336 for the e_pd manifestation
-            # and the comment block above on color-naming variance).
-            # The agg_router routing path is already covered by the
-            # Qwen3-VL-2B / Qwen2.5-VL-3B / Qwen2-VL-2B
-            # profiles above without the LLaVA flake.
-            "agg_router": TopologyConfig(
-                marks=[
-                    pytest.mark.skip(
-                        reason="LLaVA-1.5 flake on vLLM 0.20 (see PR #9336); "
-                        "agg_router routing path is covered by Qwen profiles"
-                    ),
-                    pytest.mark.post_merge,
-                ],
-                timeout_s=600,
-                gpu_marker="gpu_2",
-                # No profiled_vram_gib: multi-GPU scheduling is not supported
-                # in the VRAM-parallel stage yet, so this runs sequentially
-                # if the skip is removed.
-                requested_vllm_kv_cache_bytes=4_318_854_000,
-                # cached_tokens-asserting payload proves MM-aware routing
-                # engaged for LLaVA-1.5 (placeholder-template `<image>` path).
-                tests=[
-                    MmCase(
-                        payload=make_image_payload_cached_tokens(
-                            ["green"],
-                            require_rust_processor_init=True,
-                            min_avg_kv_hit_rate=0.9,
-                        )
-                    )
-                ],
-            ),
             "agg": TopologyConfig(
                 # nightly-only: 7B 1-GPU footprint is tight (vram=19.2 GiB).
                 # Exercises a different image (coco bus) + a string-content
@@ -686,46 +658,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             ),
         },
     ),
-    # LLaVA-NeXT covers a separate image processor (LlavaNextProcessor,
-    # anyres multi-crop) vs LLaVA-1.5's plain LlavaProcessor. Same gpu_2
-    # multi-GPU layout as LLaVA-1.5 agg_router above; ~14 GiB / GPU.
-    #
-    # Skipped: LLaVA-NeXT inherits the same LLaVA-on-vLLM-0.20 output
-    # flake as LLaVA-1.5 (see PR #9336); the agg_router routing path is
-    # covered by the Qwen profiles above.
-    MultimodalModelProfile(
-        name="llava-hf/llava-v1.6-mistral-7b-hf",
-        short_name="llava-next-mistral-7b",
-        topologies={
-            "agg_router": TopologyConfig(
-                marks=[
-                    pytest.mark.skip(
-                        reason="LLaVA-NeXT inherits LLaVA-1.5 flake on vLLM 0.20 "
-                        "(see PR #9336); agg_router routing path is covered by "
-                        "Qwen profiles"
-                    ),
-                    pytest.mark.post_merge,
-                ],
-                timeout_s=600,
-                gpu_marker="gpu_2",
-                # No profiled_vram_gib: multi-GPU scheduling is not supported
-                # in the VRAM-parallel stage yet, so this runs sequentially
-                # if the skip is removed.
-                requested_vllm_kv_cache_bytes=4_318_854_000,
-                # cached_tokens-asserting payload proves MM-aware routing
-                # engaged for LLaVA-NeXT (anyres multi-crop processor).
-                tests=[
-                    MmCase(
-                        payload=make_image_payload_cached_tokens(
-                            ["green"],
-                            require_rust_processor_init=True,
-                            min_avg_kv_hit_rate=0.9,
-                        )
-                    )
-                ],
-            ),
-        },
-    ),
     # CustomEncoder coverage. NOTE: Qwen2.5-1.5B-Instruct is a TEXT-ONLY LM —
     # it sits in the multimodal profiles because the in-process CustomEncoder
     # *plugin* (a custom vision encoder) gives it the image->embeds serving
@@ -760,3 +692,53 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
         },
     ),
 ]
+
+
+# Engines per topology that may run vLLM's video decoder; encode workers never do.
+_VIDEO_DECODING_ENGINES = {"e_pd": 1, "epd": 2, "epd_video": 2, "p_d": 2}
+
+
+def _has_video(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        return obj.get("type") == "video_url" or any(map(_has_video, obj.values()))
+    if isinstance(obj, list):
+        return any(map(_has_video, obj))
+    return False
+
+
+def _sends_video(topo: TopologyConfig) -> bool:
+    return any(
+        _has_video(payload.body)
+        for case in topo.tests
+        for payload in (case.payload, *case.followup_payloads)
+    )
+
+
+def _reserve_for_pynvvideocodec(profiles: list[MultimodalModelProfile]) -> None:
+    """Add vLLM's PyNvVideoCodec decoder reservation back to each topology.
+
+    When the image selects the PyNvVideoCodec video loader, vLLM subtracts the
+    reservation from the requested KV cache, so the requested KV is raised by
+    it. The decoder only allocates that memory when it decodes video, so
+    ``profiled_vram_gib`` grows only for topologies whose cases send video.
+    Topologies that select another loader are left unchanged.
+    """
+    reserved = pynvvideocodec_reserved_bytes()
+    if not reserved:
+        return
+    for profile in profiles:
+        for key, topo in profile.topologies.items():
+            if topo.env.get("VLLM_VIDEO_LOADER_BACKEND", "pynvvideocodec") != (
+                "pynvvideocodec"
+            ):
+                continue
+            engines = _VIDEO_DECODING_ENGINES.get(key, 1)
+            if topo.requested_vllm_kv_cache_bytes:
+                topo.requested_vllm_kv_cache_bytes += reserved
+            if topo.profiled_vram_gib is not None and _sends_video(topo):
+                topo.profiled_vram_gib = round(
+                    topo.profiled_vram_gib + engines * reserved / 1024**3, 1
+                )
+
+
+_reserve_for_pynvvideocodec(VLLM_MULTIMODAL_PROFILES)
