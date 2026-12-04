@@ -208,6 +208,57 @@ Every flag has an environment variable (`DYN_GLOBAL_AFFINITY_STORE`,
 `DYN_GLOBAL_AFFINITY_SCOPE`, `DYN_GLOBAL_AFFINITY_DDB_TABLE` and the rest), for
 deployments that configure the frontend through the environment.
 
+## Model selection
+
+An optional pre-routing **model selector** (from `dynamo-model-selector`) can
+resolve a client's requested virtual model (such as `"auto"`) into a concrete
+model before pool selection runs. Global Frontend depends only on the
+`ModelSelector` trait, which supports three deployment modes behind one
+configuration surface:
+
+| Mode | `--model-selector` | How it works |
+|---|---|---|
+| In-process / embedded | `static` (or custom Rust plugin via `ModelSelectorRegistry`) | Runs directly inside the Global Frontend process with zero extra network hop. |
+| External HTTP/JSON | `http` | `POST`s a JSON selection payload to an external selector service and optionally reports outcomes asynchronously. |
+| Envoy integration | `ext-proc` or `header` | Either speaks Envoy `ext_proc` v3 gRPC directly to an unmodified router such as NVIDIA Switchyard (`switchyard-preproc`) in request-phase-only mode, or trusts a model header (default `X-Gateway-Model-Name`) stamped by an upstream Envoy / agentgateway proxy. |
+
+Requests targeting a concrete model that the selector does not handle bypass the
+selector with zero overhead. When a selector rewrites the model, Global Frontend
+swaps only the top-level `"model"` JSON key in the forwarded request body,
+merges virtual models into `GET /v1/models`, and forwards any selector response
+headers (such as `X-Switchyard-*`).
+
+### CLI examples
+
+Speak Envoy `ext_proc` directly to Switchyard with a fallback model:
+
+```bash
+cargo run -p dynamo-global-frontend -- --port 8000 \
+  --pool ohio/dynamo/small=Qwen/Qwen3.5-27B@http://127.0.0.1:8001 \
+  --pool ohio/dynamo/large=Qwen/Qwen3.5-397B-A17B@http://127.0.0.1:8002 \
+  --model-selector ext-proc \
+  --model-selector-url http://switchyard-preproc:9002 \
+  --model-selector-fallback-model Qwen/Qwen3.5-27B \
+  --model-selector-timeout-ms 250
+```
+
+Or pass a YAML/JSON configuration file via `--model-selector-config` (or
+`DYN_GLOBAL_MODEL_SELECTOR_CONFIG`):
+
+```yaml
+type: ext-proc
+parameters:
+  endpoint: http://switchyard-preproc:9002
+  virtual_models: [auto]
+resilience:
+  timeout_ms: 250
+  on_failure:
+    mode: fallback
+    model: Qwen/Qwen3.5-27B
+```
+
+All shorthand flags have `DYN_GLOBAL_MODEL_SELECTOR_*` environment variables.
+
 ## Relay-initiated state
 
 Choose the connection direction for the deployment. Router-initiated mode uses
@@ -288,6 +339,14 @@ serves:
 - `affinity_store_writes_total` by `reason`: `create`, `move`, `refresh` or
   `repair`;
 - `affinity_cache_total` by whether the in-process cache answered a read.
+
+When a model selector is configured, `/metrics` also serves:
+
+- `overhead_model_selection_seconds`, time spent in the model selector per
+  handled request, in seconds;
+- `model_selection_total` by `outcome`: `selected` or `fallback`;
+- `model_selection_errors_total` by `kind`: `error`, `timeout`, `breaker_open`,
+  `body_too_large`, or `rejected`.
 
 The `pool` label is the pool's
 `<cluster>/<namespace>/<DGD name>` and `region` its region. On requests, `local`

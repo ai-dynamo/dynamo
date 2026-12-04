@@ -3,27 +3,36 @@
 
 //! The Global Frontend's HTTP server. Each `POST /v1/...` request goes, as
 //! received, to the same route on the pool frontend its selector picks, and
-//! the pool's response comes back as sent. Only the request's `model` is
-//! read; the pool frontend validates, preprocesses, and formats everything
-//! else exactly as for a request sent to it directly.
+//! the pool's response comes back as sent. When a [`ModelSelector`] is
+//! configured and handles the request's `model`, it selects the target
+//! concrete model first and rewrites the top-level JSON `model` field when
+//! needed before pool selection runs.
 
+use std::collections::BTreeMap;
 use std::io;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use dynamo_frontend_protocols::agents::HEADER_DYNAMO_SESSION_ID;
+use dynamo_frontend_protocols::agents::session_affinity_header_value;
 use dynamo_global_router::affinity::tenant_id;
-use dynamo_global_router::{InFlightTracker, PoolSelector, RoutingRequest, SelectionCoreSelector};
+use dynamo_global_router::{
+    InFlightTracker, PoolSelector, PoolSignals, RoutingRequest, SelectionCoreSelector,
+};
+use dynamo_model_selector::{
+    ModelSelectionError, ModelSelectionOutcome, ModelSelectionRequest, ModelSelector,
+    SelectorInputs, SessionInfo, rewrite_request_model,
+};
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BODY_LIMIT_MB;
 use dynamo_runtime::metrics::prometheus_names::frontend_service::error_type;
-use futures::StreamExt;
+use futures::Stream;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
@@ -33,10 +42,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tracing::Instrument;
 use url::Url;
 
-use crate::PoolSnapshot;
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, ResponseMetrics};
+use crate::{PoolCatalogView, PoolSnapshot};
 
 /// The request body limit when `DYN_HTTP_BODY_LIMIT_MB` is unset, as for
 /// Dynamo's HTTP service: enough for 500k-token prompts.
@@ -44,9 +54,30 @@ const DEFAULT_BODY_LIMIT_MB: usize = 45;
 /// How long open requests may run after shutdown starts.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
+/// Optional extensions wired into the Global Frontend HTTP server.
+#[derive(Clone, Default)]
+pub struct ProxyOptions {
+    pub model_selector: Option<Arc<dyn ModelSelector>>,
+    pub signals: Option<Arc<PoolSignals>>,
+}
+
+impl ProxyOptions {
+    pub fn with_model_selector(mut self, selector: Arc<dyn ModelSelector>) -> Self {
+        self.model_selector = Some(selector);
+        self
+    }
+
+    pub fn with_signals(mut self, signals: Arc<PoolSignals>) -> Self {
+        self.signals = Some(signals);
+        self
+    }
+}
+
 struct Proxy {
     pools: watch::Receiver<Arc<PoolSnapshot>>,
     selector: Selector,
+    model_selector: Option<Arc<dyn ModelSelector>>,
+    signals: Option<Arc<PoolSignals>>,
     in_flight: Arc<InFlightTracker>,
     http: reqwest::Client,
     metrics: Metrics,
@@ -72,9 +103,30 @@ pub fn app(
     http: reqwest::Client,
     metrics: Metrics,
 ) -> Router {
+    app_with_options(
+        pools,
+        selector,
+        in_flight,
+        http,
+        metrics,
+        ProxyOptions::default(),
+    )
+}
+
+/// [`app`], with optional extensions such as a pre-routing [`ModelSelector`].
+pub fn app_with_options(
+    pools: watch::Receiver<Arc<PoolSnapshot>>,
+    selector: Arc<dyn PoolSelector>,
+    in_flight: Arc<InFlightTracker>,
+    http: reqwest::Client,
+    metrics: Metrics,
+    options: ProxyOptions,
+) -> Router {
     build_router(Proxy {
         pools,
         selector: Selector::Pool(selector),
+        model_selector: options.model_selector,
+        signals: options.signals,
         in_flight,
         http,
         metrics,
@@ -90,9 +142,31 @@ pub fn app_with_selection_core(
     http: reqwest::Client,
     metrics: Metrics,
 ) -> Router {
+    app_with_selection_core_options(
+        pools,
+        selection_core,
+        in_flight,
+        http,
+        metrics,
+        ProxyOptions::default(),
+    )
+}
+
+/// [`app_with_selection_core`], with optional extensions such as a pre-routing
+/// [`ModelSelector`].
+pub fn app_with_selection_core_options(
+    pools: watch::Receiver<Arc<PoolSnapshot>>,
+    selection_core: Arc<SelectionCoreSelector>,
+    in_flight: Arc<InFlightTracker>,
+    http: reqwest::Client,
+    metrics: Metrics,
+    options: ProxyOptions,
+) -> Router {
     build_router(Proxy {
         pools,
         selector: Selector::SelectionCore(selection_core),
+        model_selector: options.model_selector,
+        signals: options.signals,
         in_flight,
         http,
         metrics,
@@ -197,12 +271,102 @@ struct Model {
     model: String,
 }
 
+/// Fires `ModelSelector::on_outcome` asynchronously when a handled request ends.
+struct OutcomeGuard {
+    selector: Arc<dyn ModelSelector>,
+    requested_model: String,
+    selected_model: String,
+    decision_id: Option<String>,
+    received: Instant,
+    status: Option<u16>,
+    completed: bool,
+}
+
+impl OutcomeGuard {
+    fn set_status(&mut self, status: StatusCode) {
+        self.status = Some(status.as_u16());
+    }
+
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for OutcomeGuard {
+    fn drop(&mut self) {
+        let selector = self.selector.clone();
+        let outcome = ModelSelectionOutcome::new(
+            std::mem::take(&mut self.requested_model),
+            std::mem::take(&mut self.selected_model),
+            self.received.elapsed(),
+        )
+        .with_decision_id(self.decision_id.take())
+        .with_status(self.status)
+        .with_cancelled(!self.completed);
+        tokio::spawn(
+            async move {
+                selector.on_outcome(outcome).await;
+            }
+            .in_current_span(),
+        );
+    }
+}
+
+/// Wraps the upstream response byte stream to hold the in-flight guard, record
+/// chunk timings, and mark [`OutcomeGuard`] completed on clean EOF (including
+/// fixed `Content-Length` responses where hyper stops polling once all expected
+/// bytes have been read).
+struct TrackedResponseStream<S, G> {
+    inner: Pin<Box<S>>,
+    _in_flight: G,
+    timing: Option<ResponseMetrics>,
+    outcome: Option<OutcomeGuard>,
+    expected_bytes: Option<u64>,
+    bytes_sent: u64,
+}
+
+impl<S, G, E> Stream for TrackedResponseStream<S, G>
+where
+    S: Stream<Item = Result<Bytes, E>>,
+    G: Unpin,
+{
+    type Item = Result<Bytes, E>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(chunk)) => {
+                if let Some(timing) = &mut this.timing {
+                    timing.chunk(&chunk);
+                }
+                if let Ok(bytes) = &chunk {
+                    this.bytes_sent = this.bytes_sent.saturating_add(bytes.len() as u64);
+                    if let Some(expected) = this.expected_bytes
+                        && this.bytes_sent >= expected
+                        && let Some(outcome) = &mut this.outcome
+                    {
+                        outcome.mark_completed();
+                    }
+                }
+                Poll::Ready(Some(chunk))
+            }
+            Poll::Ready(None) => {
+                if let Some(outcome) = &mut this.outcome {
+                    outcome.mark_completed();
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 async fn forward(
     State(proxy): State<Arc<Proxy>>,
     method: Method,
     uri: Uri,
     mut headers: HeaderMap,
-    body: Bytes,
+    mut body: Bytes,
 ) -> Response {
     let received = Instant::now();
     let metrics = &proxy.metrics;
@@ -211,21 +375,9 @@ async fn forward(
         let message = "the request body must be a JSON object with a string `model`";
         return error(StatusCode::BAD_REQUEST, message.to_owned());
     };
+    let mut model = model;
     let snapshot = proxy.pools.borrow().clone();
-    let candidates = snapshot.pools_for(&model).collect::<Vec<_>>();
-    if candidates.is_empty() {
-        metrics.rejected(error_type::NOT_FOUND);
-        return error(
-            StatusCode::NOT_FOUND,
-            format!("model {model} is not served"),
-        );
-    }
-    remove_hop_headers(&mut headers);
-    headers.remove(header::HOST);
-    headers.insert(header::CONTENT_LENGTH, body.len().into());
-    let session = headers
-        .get(HEADER_DYNAMO_SESSION_ID)
-        .and_then(|session| session.to_str().ok());
+    let session = session_affinity_header_value(&headers);
     // Selection happens before the pool authorizes the request, so a session
     // binding is not an admission decision and the Global Frontend does not
     // validate the credential. Keying on a digest of it is what keeps two
@@ -236,8 +388,83 @@ async fn forward(
             .get(header::AUTHORIZATION)
             .and_then(|credential| credential.to_str().ok()),
     );
+
+    let mut selector_response_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
+    let mut outcome_guard: Option<OutcomeGuard> = None;
+
+    if let Some(model_selector) = &proxy.model_selector
+        && model_selector.handles_model(&model)
+    {
+        let inputs = model_selector.required_inputs();
+        let raw_body = inputs
+            .contains(SelectorInputs::BODY)
+            .then_some(body.as_ref());
+        let sel_request = ModelSelectionRequest::new(&model, uri.path(), &headers)
+            .with_tenant(&tenant)
+            .with_session(session.as_deref().map(SessionInfo::new))
+            .with_raw_body(raw_body);
+        let catalog = PoolCatalogView::new(&snapshot, proxy.signals.as_deref());
+        let started = Instant::now();
+        let decision = match model_selector.select(&sel_request, &catalog).await {
+            Ok(decision) => {
+                metrics.model_selected(started);
+                decision
+            }
+            Err(sel_error) => {
+                metrics.model_selected(started);
+                return model_selector_error_response(metrics, sel_error);
+            }
+        };
+        let requested_model_for_outcome = inputs
+            .contains(SelectorInputs::OUTCOME)
+            .then(|| model.clone());
+        if decision.selected_model != model {
+            match rewrite_request_model(&body, &decision.selected_model) {
+                Ok(rewritten) => {
+                    body = rewritten;
+                    model = decision.selected_model;
+                }
+                Err(rewrite_error) => {
+                    tracing::warn!(error = %rewrite_error, "failed to rewrite selected model in request body");
+                    metrics.rejected(error_type::VALIDATION);
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        format!("failed to rewrite request model: {rewrite_error}"),
+                    );
+                }
+            }
+        }
+        selector_response_headers = decision.response_headers;
+        if let Some(requested_model) = requested_model_for_outcome {
+            outcome_guard = Some(OutcomeGuard {
+                selector: model_selector.clone(),
+                requested_model,
+                selected_model: model.clone(),
+                decision_id: decision.decision_id,
+                received,
+                status: None,
+                completed: false,
+            });
+        }
+    }
+
+    let candidates = snapshot.pools_for(&model).collect::<Vec<_>>();
+    if candidates.is_empty() {
+        if let Some(outcome) = &mut outcome_guard {
+            outcome.set_status(StatusCode::NOT_FOUND);
+            outcome.mark_completed();
+        }
+        metrics.rejected(error_type::NOT_FOUND);
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("model {model} is not served"),
+        );
+    }
+    remove_hop_headers(&mut headers);
+    headers.remove(header::HOST);
+    headers.insert(header::CONTENT_LENGTH, body.len().into());
     let request = RoutingRequest::new(&model)
-        .with_session(session)
+        .with_session(session.as_deref())
         .with_tenant(&tenant);
     let selecting = Instant::now();
     let selected = match &proxy.selector {
@@ -251,12 +478,20 @@ async fn forward(
     };
     metrics.selected(selecting);
     let Some((target, in_flight)) = selected else {
+        if let Some(outcome) = &mut outcome_guard {
+            outcome.set_status(StatusCode::SERVICE_UNAVAILABLE);
+            outcome.mark_completed();
+        }
         metrics.rejected(error_type::UNAVAILABLE);
         let message = format!("no pool can serve model {model}");
         return error(StatusCode::SERVICE_UNAVAILABLE, message);
     };
     let pool = target.pool;
     let Some(url) = route_url(target.frontend, &uri) else {
+        if let Some(outcome) = &mut outcome_guard {
+            outcome.set_status(StatusCode::BAD_REQUEST);
+            outcome.mark_completed();
+        }
         metrics.rejected(error_type::VALIDATION);
         return error(StatusCode::BAD_REQUEST, "invalid route".to_owned());
     };
@@ -284,6 +519,10 @@ async fn forward(
         Ok(upstream) => upstream,
         Err(failure) => {
             sending.answered(None);
+            if let Some(outcome) = &mut outcome_guard {
+                outcome.set_status(StatusCode::SERVICE_UNAVAILABLE);
+                outcome.mark_completed();
+            }
             // reqwest names only the outermost failure ("error sending
             // request"); the cause, such as a refused or reset connection,
             // is in its sources.
@@ -301,24 +540,87 @@ async fn forward(
 
     let status = upstream.status();
     sending.answered(Some(status));
-    let mut timing = status
+    if let Some(outcome) = &mut outcome_guard {
+        outcome.set_status(status);
+    }
+    let timing = status
         .is_success()
         .then(|| metrics.response(pool, received));
     let mut headers = upstream.headers().clone();
     remove_hop_headers(&mut headers);
-    // The stream keeps the request counted in flight, and times it, until it
-    // ends or the client drops it; dropping it closes the pool connection.
-    let body = upstream.bytes_stream().map(move |chunk| {
-        let _in_flight = &in_flight;
-        if let Some(timing) = &mut timing {
-            timing.chunk(&chunk);
+    for (name, value) in selector_response_headers {
+        if is_disallowed_selector_response_header(&name) {
+            continue;
         }
-        chunk
-    });
+        headers.append(name, value);
+    }
+    let expected_bytes = outcome_guard
+        .is_some()
+        .then(|| {
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .flatten();
+    if expected_bytes == Some(0)
+        && let Some(outcome) = &mut outcome_guard
+    {
+        outcome.mark_completed();
+    }
+    // The stream keeps the request counted in flight, times it, and reports
+    // completion/cancellation until it ends or the client drops it; dropping
+    // it closes the pool connection.
+    let body = TrackedResponseStream {
+        inner: Box::pin(upstream.bytes_stream()),
+        _in_flight: in_flight,
+        timing,
+        outcome: outcome_guard,
+        expected_bytes,
+        bytes_sent: 0,
+    };
     let mut response = Response::new(Body::from_stream(body));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+fn is_disallowed_selector_response_header(name: &HeaderName) -> bool {
+    name == header::CONTENT_LENGTH
+        || name == header::TRANSFER_ENCODING
+        || name == header::CONNECTION
+        || name == header::TE
+        || name == header::TRAILER
+        || name == header::UPGRADE
+        || name == header::PROXY_AUTHENTICATE
+        || name == header::PROXY_AUTHORIZATION
+        || name.as_str().eq_ignore_ascii_case("keep-alive")
+}
+
+fn model_selector_error_response(metrics: &Metrics, failure: ModelSelectionError) -> Response {
+    match failure {
+        ModelSelectionError::Rejected { status, message } => {
+            metrics.rejected(error_type::VALIDATION);
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+            error(status, message)
+        }
+        ModelSelectionError::MissingInput(message) => {
+            metrics.rejected(error_type::VALIDATION);
+            error(StatusCode::BAD_REQUEST, message)
+        }
+        ModelSelectionError::BodyTooLarge { size, limit } => {
+            metrics.rejected(error_type::VALIDATION);
+            error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("request body size {size} bytes exceeds model selector limit {limit}"),
+            )
+        }
+        other => {
+            tracing::warn!(error = %other, "model selector failed");
+            metrics.rejected(error_type::UNAVAILABLE);
+            error(StatusCode::SERVICE_UNAVAILABLE, other.to_string())
+        }
+    }
 }
 
 /// `uri`'s path and query below `frontend`, keeping any path the frontend
@@ -336,10 +638,23 @@ async fn models(State(proxy): State<Arc<Proxy>>) -> Json<serde_json::Value> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
     let snapshot = proxy.pools.borrow().clone();
-    let data = snapshot
+    let mut listed: BTreeMap<&str, &str> = snapshot
         .models()
         .into_iter()
-        .map(|model| json!({"id": model, "object": "model", "created": created, "owned_by": "nvidia"}))
+        .map(|model| (model, "nvidia"))
+        .collect();
+    if let Some(selector) = &proxy.model_selector {
+        for virtual_model in selector.virtual_models() {
+            listed
+                .entry(virtual_model.id.as_str())
+                .or_insert(virtual_model.owned_by.as_str());
+        }
+    }
+    let data = listed
+        .into_iter()
+        .map(|(model, owned_by)| {
+            json!({"id": model, "object": "model", "created": created, "owned_by": owned_by})
+        })
         .collect::<Vec<_>>();
     Json(json!({"object": "list", "data": data}))
 }

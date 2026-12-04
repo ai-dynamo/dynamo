@@ -21,10 +21,13 @@ mod relay_state;
 mod relay_views;
 mod round_trip;
 
-pub use catalog::PoolSnapshot;
+pub use catalog::{PoolCatalogView, PoolSnapshot};
 pub use discovery::discover_pools;
 pub use metrics::{Metrics, affinity_store_ms};
-pub use proxy::{app, app_with_selection_core, serve};
+pub use proxy::{
+    ProxyOptions, app, app_with_options, app_with_selection_core, app_with_selection_core_options,
+    serve,
+};
 pub use relay::follow_relays;
 pub use relay_receiver::serve_relay_views;
 pub(crate) use relay_state::RelayPoolState;

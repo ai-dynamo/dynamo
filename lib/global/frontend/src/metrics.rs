@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use dynamo_global_router::affinity::{AffinityStats, CacheStats};
 use dynamo_global_router::{InFlightTracker, Pool};
 use dynamo_metrics::request::generate_log_buckets;
+use dynamo_model_selector::SelectorStats;
 use dynamo_runtime::metrics::prometheus_names::clamp_u64_to_i64;
 use prometheus::{
     Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry,
@@ -47,6 +48,8 @@ pub struct Metrics {
     in_flight: IntGaugeVec,
     /// Present only with `--router-policy affinity`.
     affinity: Option<AffinityCounters>,
+    /// Present only when a model selector is configured.
+    model_selector: Option<ModelSelectorMetrics>,
     selection: Histogram,
     /// A scrape resets and refills the gauges, so scrapes must not overlap.
     scrape: Mutex<()>,
@@ -155,6 +158,55 @@ impl AffinityCounters {
             if arrived > 0 {
                 counter.with_label_values(&[label]).inc_by(arrived);
                 reported[index] = current;
+            }
+        }
+    }
+}
+
+/// Counters and timing exported when a model selector is configured.
+#[derive(Debug)]
+struct ModelSelectorMetrics {
+    stats: Arc<SelectorStats>,
+    decisions: IntCounterVec,
+    errors: IntCounterVec,
+    overhead_seconds: Histogram,
+    reported: Mutex<[u64; 7]>,
+}
+
+const MODEL_SELECTION_OUTCOMES: [&str; 2] = ["selected", "fallback"];
+const MODEL_SELECTION_ERROR_KINDS: [&str; 5] = [
+    "error",
+    "timeout",
+    "breaker_open",
+    "body_too_large",
+    "rejected",
+];
+
+impl ModelSelectorMetrics {
+    fn drain(&self) {
+        let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = [
+            self.stats.selected.load(Ordering::Relaxed),
+            self.stats.fallbacks.load(Ordering::Relaxed),
+            self.stats.errors.load(Ordering::Relaxed),
+            self.stats.timeouts.load(Ordering::Relaxed),
+            self.stats.breaker_open.load(Ordering::Relaxed),
+            self.stats.body_too_large.load(Ordering::Relaxed),
+            self.stats.rejected.load(Ordering::Relaxed),
+        ];
+        for (i, label) in MODEL_SELECTION_OUTCOMES.iter().enumerate() {
+            let arrived = current[i].saturating_sub(reported[i]);
+            if arrived > 0 {
+                self.decisions.with_label_values(&[*label]).inc_by(arrived);
+                reported[i] = current[i];
+            }
+        }
+        for (offset, label) in MODEL_SELECTION_ERROR_KINDS.iter().enumerate() {
+            let i = offset + MODEL_SELECTION_OUTCOMES.len();
+            let arrived = current[i].saturating_sub(reported[i]);
+            if arrived > 0 {
+                self.errors.with_label_values(&[*label]).inc_by(arrived);
+                reported[i] = current[i];
             }
         }
     }
@@ -279,8 +331,69 @@ impl Metrics {
             duration,
             in_flight,
             affinity: None,
+            model_selector: None,
             selection,
             scrape: Mutex::new(()),
+        }
+    }
+
+    /// Exports model-selection timing, decision outcomes, and error counters.
+    pub fn with_model_selector(mut self, stats: Arc<SelectorStats>) -> Self {
+        let decisions = register(
+            &self.registry,
+            IntCounterVec::new(
+                Opts::new(
+                    name("model_selection_total"),
+                    "Model-selection calls by outcome: selected by the configured \
+                     selector or routed to a configured fallback model",
+                ),
+                &["outcome"],
+            ),
+        );
+        for outcome in MODEL_SELECTION_OUTCOMES {
+            let _ = decisions.with_label_values(&[outcome]);
+        }
+        let errors = register(
+            &self.registry,
+            IntCounterVec::new(
+                Opts::new(
+                    name("model_selection_errors_total"),
+                    "Model-selection failures by kind: error, timeout, breaker_open, \
+                     body_too_large, or rejected",
+                ),
+                &["kind"],
+            ),
+        );
+        for kind in MODEL_SELECTION_ERROR_KINDS {
+            let _ = errors.with_label_values(&[kind]);
+        }
+        let overhead_seconds = register(
+            &self.registry,
+            Histogram::with_opts(
+                HistogramOpts::new(
+                    name("overhead_model_selection_seconds"),
+                    "Time spent in the model selector per handled request, in seconds",
+                )
+                .buckets(vec![
+                    0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+                ]),
+            ),
+        );
+        self.model_selector = Some(ModelSelectorMetrics {
+            stats,
+            decisions,
+            errors,
+            overhead_seconds,
+            reported: Mutex::new([0; 7]),
+        });
+        self
+    }
+
+    pub(crate) fn model_selected(&self, started: Instant) {
+        if let Some(metrics) = &self.model_selector {
+            metrics
+                .overhead_seconds
+                .observe(started.elapsed().as_secs_f64());
         }
     }
 
@@ -375,6 +488,9 @@ impl Metrics {
         }
         if let Some(affinity) = &self.affinity {
             affinity.drain();
+        }
+        if let Some(model_selector) = &self.model_selector {
+            model_selector.drain();
         }
         TextEncoder::new().encode_to_string(&self.registry.gather())
     }
@@ -518,6 +634,72 @@ mod tests {
                 r#"dynamo_global_frontend_affinity_lookups_total{outcome="hit"}"#
             ),
             Some("4")
+        );
+    }
+
+    #[test]
+    fn model_selector_metrics_render_deltas_and_overhead() {
+        let stats = Arc::new(SelectorStats::default());
+        let metrics =
+            Metrics::new(None, Arc::new(InFlightTracker::new())).with_model_selector(stats.clone());
+        let pools = PoolSnapshot::new(Vec::new());
+
+        // Bounded counter children are pre-created at zero before any traffic arrives.
+        let initial = metrics.render(&pools).unwrap();
+        for series in [
+            r#"dynamo_global_frontend_model_selection_total{outcome="selected"}"#,
+            r#"dynamo_global_frontend_model_selection_total{outcome="fallback"}"#,
+            r#"dynamo_global_frontend_model_selection_errors_total{kind="error"}"#,
+            r#"dynamo_global_frontend_model_selection_errors_total{kind="timeout"}"#,
+            r#"dynamo_global_frontend_model_selection_errors_total{kind="breaker_open"}"#,
+            r#"dynamo_global_frontend_model_selection_errors_total{kind="body_too_large"}"#,
+            r#"dynamo_global_frontend_model_selection_errors_total{kind="rejected"}"#,
+        ] {
+            assert_eq!(sample(&initial, series), Some("0"), "{series}");
+        }
+
+        stats.selected.fetch_add(4, Ordering::Relaxed);
+        stats.fallbacks.fetch_add(1, Ordering::Relaxed);
+        stats.timeouts.fetch_add(2, Ordering::Relaxed);
+        stats.breaker_open.fetch_add(1, Ordering::Relaxed);
+        metrics.model_selected(Instant::now());
+
+        let text = metrics.render(&pools).unwrap();
+        let expect = [
+            (
+                r#"dynamo_global_frontend_model_selection_total{outcome="selected"}"#,
+                "4",
+            ),
+            (
+                r#"dynamo_global_frontend_model_selection_total{outcome="fallback"}"#,
+                "1",
+            ),
+            (
+                r#"dynamo_global_frontend_model_selection_errors_total{kind="timeout"}"#,
+                "2",
+            ),
+            (
+                r#"dynamo_global_frontend_model_selection_errors_total{kind="breaker_open"}"#,
+                "1",
+            ),
+            (
+                "dynamo_global_frontend_overhead_model_selection_seconds_count",
+                "1",
+            ),
+        ];
+        for (series, value) in expect {
+            assert_eq!(sample(&text, series), Some(value), "{series}");
+        }
+
+        // Subsequent scrape adds only incremental arrivals.
+        stats.selected.fetch_add(2, Ordering::Relaxed);
+        let text = metrics.render(&pools).unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                r#"dynamo_global_frontend_model_selection_total{outcome="selected"}"#
+            ),
+            Some("6")
         );
     }
 }

@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use dynamo_global_router::Pool;
+use dynamo_global_router::{Pool, PoolSignals};
+use dynamo_model_selector::{ModelCandidate, ModelCatalogView};
 
 /// Every pool the Global Frontend knows about at one point in time. The
 /// Global Frontend reads the current snapshot from a `watch` channel, so a
@@ -37,6 +38,57 @@ impl PoolSnapshot {
 impl AsRef<[Pool]> for PoolSnapshot {
     fn as_ref(&self) -> &[Pool] {
         &self.pools
+    }
+}
+
+/// Read-only [`ModelCatalogView`] backed by a [`PoolSnapshot`] and optional
+/// live [`PoolSignals`].
+pub struct PoolCatalogView<'a> {
+    snapshot: &'a PoolSnapshot,
+    signals: Option<&'a PoolSignals>,
+}
+
+impl<'a> PoolCatalogView<'a> {
+    pub fn new(snapshot: &'a PoolSnapshot, signals: Option<&'a PoolSignals>) -> Self {
+        Self { snapshot, signals }
+    }
+}
+
+impl ModelCatalogView for PoolCatalogView<'_> {
+    fn candidates(&self) -> Vec<ModelCandidate<'_>> {
+        // Aggregate per concrete model: available if at least one pool has a
+        // frontend, and report the lowest observed occupancy among reachable
+        // pools so selectors see the model's best available headroom.
+        let mut by_model: BTreeMap<&str, (bool, Option<f64>)> = BTreeMap::new();
+        for pool in self.snapshot.pools() {
+            let reachable = !pool.frontends.is_empty();
+            let load = reachable
+                .then(|| {
+                    self.signals
+                        .and_then(|signals| signals.occupancy(&pool.id))
+                        .map(|occupancy| occupancy.load)
+                })
+                .flatten();
+            by_model
+                .entry(pool.model.as_str())
+                .and_modify(|(avail, best_load)| {
+                    *avail |= reachable;
+                    if let Some(load) = load {
+                        *best_load = Some(best_load.map_or(load, |cur| cur.min(load)));
+                    }
+                })
+                .or_insert((reachable, load));
+        }
+        by_model
+            .into_iter()
+            .map(|(model, (available, load))| ModelCandidate::new(model, available).with_load(load))
+            .collect()
+    }
+
+    fn has_model(&self, model: &str) -> bool {
+        self.snapshot
+            .pools_for(model)
+            .any(|pool| !pool.frontends.is_empty())
     }
 }
 
