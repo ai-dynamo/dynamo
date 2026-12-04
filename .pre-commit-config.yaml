@@ -15,7 +15,7 @@
 
 default_install_hook_types: [pre-commit, commit-msg]
 # The gym's content-addressed trace programs retain their pinned bytes.
-exclude: ^(src/grpc_generated|components/src/dynamo/common/protocols/(audio|image|video)_protocol\.py$|.*\.patch$|.*/connect/.*\.py|components/src/dynamo/planner/plugins/proto/v1/plugin_pb2(_grpc)?\.pyi?$|lib/backends/trtllm/proto/openengine/v1/.*\.proto$|gyms/planner-gym/reproduction/scripts/frozen_(converters|scalers)/)
+exclude: ^(src/grpc_generated|components/src/dynamo/common/protocols/(audio|image|video)_protocol\.py$|.*\.patch$|.*/connect/.*\.py|components/src/dynamo/planner/plugins/proto/v1/plugin_pb2(_grpc)?\.pyi?$|gyms/planner-gym/reproduction/scripts/frozen_(converters|scalers)/)
 repos:
 - repo: https://github.com/timothycrosley/isort
   rev: 5.12.0
@@ -62,7 +62,7 @@ repos:
   - id: requirements-txt-fixer
   - id: trailing-whitespace
     # spdx_licenses/ holds verbatim upstream license texts — never reformat them.
-    exclude: (lib/llm/tests/data/deepseek-v3.2/.*\.txt$|^container/compliance/spdx_licenses/.*)
+    exclude: (lib/frontend/llm/tests/data/deepseek-v3.2/.*\.txt$|^container/compliance/spdx_licenses/.*)
 
 # Fast linting
 - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -295,7 +295,7 @@ repos:
       # The generated models are excluded at the top of this file, so a hand
       # edit of one alone does not trigger this hook. CI runs every hook on
       # every file, which regenerates the models and fails on the diff.
-      files: ^(lib/frontend-protocols/src/openai/media_schemas/.*\.json|scripts/generate_media_protocols\.py)$
+      files: ^(lib/frontend/protocols/src/openai/media_schemas/.*\.json|scripts/generate_media_protocols\.py)$
       pass_filenames: false
       additional_dependencies:
         - datamodel-code-generator==0.83.0

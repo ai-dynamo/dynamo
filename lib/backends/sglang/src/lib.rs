@@ -10,6 +10,8 @@
 //! parallelism, KV block sizing, and context length are discovered from the
 //! engine's gRPC metadata RPCs. [`SglangEngine::connect`] builds it from typed
 //! [`SglangEngineOptions`]; the SGLang sidecar hosts it in a Dynamo worker.
+//! [`direct::direct_engine_factory`] builds it for a frontend that dials
+//! SGLang itself, with no sidecar.
 //!
 //! SGLang's Rust server runs one listener per data-parallel group leader. One
 //! engine serves every listener of its node and owns their DP ranks. A request
@@ -22,6 +24,7 @@
 //! The crate never depends on the SGLang engine.
 
 mod client;
+pub mod direct;
 mod discovery;
 mod engine;
 pub mod generate_format;
@@ -36,7 +39,7 @@ pub mod proto;
 mod protocol;
 
 /// The transport types of [`SglangEngineOptions`].
-pub use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
+pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 pub use engine::{
     BootstrapHostFallback, DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEngine, SglangEngineOptions,
 };
