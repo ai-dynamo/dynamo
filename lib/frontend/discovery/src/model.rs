@@ -22,7 +22,7 @@ use dynamo_model_card::local_model::runtime_config::{
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_model_card::router_config::LoadThresholdConfig;
-use dynamo_preprocessor::OpenAIPreprocessor;
+use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 
 use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
@@ -95,8 +95,7 @@ pub struct GenerateEngineSelection {
     pub lora_name: Option<String>,
     pub tower_connector_lora_enabled: bool,
     pub supports_content_parts: bool,
-    /// The worker set's chat preprocessor, for exact image routing.
-    pub chat_preprocessor: Option<Arc<OpenAIPreprocessor>>,
+    pub image_routing: Option<Arc<GenerateImageRouting>>,
     /// What the worker set advertises to its `/generate` format.
     pub engine_info: serde_json::Value,
 }
@@ -836,7 +835,7 @@ impl Model {
                         .runtime_flag_enabled(VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY),
                     supports_content_parts: ws
                         .supports_runtime_capability(VLLM_GENERATE_CONTENT_PARTS_CAPABILITY),
-                    chat_preprocessor: ws.chat_preprocessor.clone(),
+                    image_routing: ws.image_routing.clone(),
                     engine_info: ws
                         .card()
                         .runtime_config

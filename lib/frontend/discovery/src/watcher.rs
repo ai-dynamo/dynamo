@@ -55,8 +55,8 @@ use dynamo_model_card::{
     model_type::{ModelInput, ModelType},
     router_config::RouterConfig,
 };
-use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_preprocessor::backend::Backend;
+use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing,
     worker_set_target::CommittedWorkerSetTarget,
@@ -654,6 +654,25 @@ impl ModelWatcher {
             let needs_preprocessed_routing =
                 needs_factory_chat_pipeline || tokenizer.is_some() || needs_generate_pipeline;
 
+            if needs_generate_pipeline
+                && supports_generate_capability(
+                    card,
+                    dynamo_model_card::local_model::runtime_config::VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
+                )
+            {
+                worker_set.image_routing = match GenerateImageRouting::try_new(card, tokenizer.clone()) {
+                    Ok(routing) => routing,
+                    Err(error) => {
+                        tracing::warn!(
+                            model_name = card.name(),
+                            %error,
+                            "Generate image routing is unavailable; keeping token-only routing"
+                        );
+                        None
+                    }
+                };
+            }
+
             let load_thresholds = load_threshold_handle(&router_config);
             let load_context = if needs_preprocessed_routing {
                 let source = RouterLoadSource::from_worker_type(effective_worker_type(
@@ -865,7 +884,6 @@ impl ModelWatcher {
                                 .expect("chat preprocessor requires runtime configurations"),
                         )?,
                     };
-                    worker_set.chat_preprocessor = Some(preprocessor.clone());
                     Some(
                         routing
                             .build_pipeline::<

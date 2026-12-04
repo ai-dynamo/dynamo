@@ -32,7 +32,7 @@ use dynamo_frontend_protocols::types::{
     },
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
-use dynamo_preprocessor::OpenAIPreprocessor;
+use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter,
     prefill_router::PrefillRouterLifecycle,
@@ -222,8 +222,7 @@ pub struct WorkerSet {
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
 
-    /// The chat pipeline's preprocessor; Generate reuses its image routing.
-    pub(crate) chat_preprocessor: Option<Arc<OpenAIPreprocessor>>,
+    pub(crate) image_routing: Option<Arc<GenerateImageRouting>>,
 
     /// Owns load monitoring for routed surfaces that do not use `RoutingHost`.
     load_context: Option<Arc<RoutingLoadContext>>,
@@ -288,7 +287,7 @@ impl WorkerSet {
             realtime_engine: None,
             generate_engine: None,
             systemone_preprocessor: None,
-            chat_preprocessor: None,
+            image_routing: None,
             load_context: None,
             load_thresholds: None,
             prefill_router: None,
@@ -695,7 +694,7 @@ impl WorkerSet {
             realtime_engine: None,
             generate_engine,
             systemone_preprocessor: None,
-            chat_preprocessor: None,
+            image_routing: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
             prefill_router: self.prefill_router.clone(),

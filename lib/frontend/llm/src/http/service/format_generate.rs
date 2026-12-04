@@ -50,10 +50,9 @@ use dynamo_metrics::request::{
 
 pub(super) const DEFAULT_PATH: &str = "/generate";
 
-/// The chat preprocessor's exact image routing, for a format's raw images.
-struct PreprocessorImageRouting<'a>(&'a dynamo_preprocessor::OpenAIPreprocessor);
+struct GenerateImageRouting<'a>(&'a dynamo_preprocessor::GenerateImageRouting);
 
-impl ImageRouting for PreprocessorImageRouting<'_> {
+impl ImageRouting for GenerateImageRouting<'_> {
     fn project(
         &self,
         token_ids: &[dynamo_frontend_protocols::TokenIdType],
@@ -399,10 +398,7 @@ async fn handler(
             return reject(error_response(format, status, &error.to_string()));
         }
     };
-    let image_routing = selection
-        .chat_preprocessor
-        .as_deref()
-        .map(PreprocessorImageRouting);
+    let image_routing = selection.image_routing.as_deref().map(GenerateImageRouting);
     let worker = Worker {
         model: &model,
         engine_info: &selection.engine_info,

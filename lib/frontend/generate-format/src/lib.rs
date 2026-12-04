@@ -138,8 +138,7 @@ pub struct Worker<'a> {
     pub image_routing: Option<&'a dyn ImageRouting>,
 }
 
-/// Exact KV routing for a prompt with one placeholder token per image, as the
-/// chat preprocessor builds it for the same workers.
+/// Exact KV routing for a prompt with one placeholder token per image.
 pub trait ImageRouting: Send + Sync {
     /// Project `token_ids` and their inline `data:` images in prompt order.
     /// `None` when exact routing is unavailable; the request then keeps
