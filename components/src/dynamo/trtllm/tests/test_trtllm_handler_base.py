@@ -792,7 +792,8 @@ class TestMultimodalGuard:
         )
         handler = self._make_handler(multimodal_processor=processor)
 
-        # InvalidArgument: the frontend answers 4xx, as for the guard above.
+        # InvalidArgument: the frontend answers 4xx, as for the missing
+        # `--modality multimodal` case above.
         with pytest.raises(InvalidArgument, match="spells control tokens"):
             await self._prepare(handler, {"token_ids": [1, 2]})
 

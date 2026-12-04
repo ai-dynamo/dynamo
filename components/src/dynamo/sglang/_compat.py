@@ -563,12 +563,17 @@ def reject_control_tokens_gained_by_engine(engine: Any) -> None:
     tokenize_one = getattr(tokenizer_manager, "_tokenize_one_request", None)
     # The tokenizer the multimodal processor decodes and tokenizes with. The
     # manager's own tokenizer is None under --skip-tokenizer-init.
-    tokenizer = getattr(
-        getattr(tokenizer_manager, "mm_processor", None), "_tokenizer", None
-    )
-    if tokenizer is None or getattr(
-        tokenizer_manager, "_dynamo_keeps_caller_control_tokens", False
-    ):
+    mm_processor = getattr(tokenizer_manager, "mm_processor", None)
+    tokenizer = getattr(mm_processor, "_tokenizer", None)
+    if getattr(tokenizer_manager, "_dynamo_keeps_caller_control_tokens", False):
+        return
+    if tokenizer is None:
+        # A text-only model has no multimodal processor and nothing to compare.
+        if mm_processor is not None:
+            logger.warning(
+                "SGLang's multimodal processor has no _tokenizer; media "
+                "prompts are not checked for control tokens gained from request text"
+            )
         return
     if tokenize_one is None:
         logger.warning(

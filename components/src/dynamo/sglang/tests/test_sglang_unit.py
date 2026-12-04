@@ -1513,6 +1513,26 @@ async def test_check_is_not_installed_when_the_variable_is_off(monkeypatch):
     assert tokenized.input_ids.count(im_end) > obj.input_ids.count(im_end)
 
 
+def test_multimodal_processor_without_tokenizer_is_logged(caplog):
+    """A multimodal processor without the tokenizer attribute: the worker logs
+    that media prompts are not compared. A text-only model has no multimodal
+    processor and logs nothing."""
+    manager = SimpleNamespace(mm_processor=SimpleNamespace())
+    with caplog.at_level(logging.WARNING):
+        sglang_compat.reject_control_tokens_gained_by_engine(
+            SimpleNamespace(tokenizer_manager=manager)
+        )
+    assert "multimodal processor has no _tokenizer" in caplog.text
+
+    caplog.clear()
+    manager = SimpleNamespace(mm_processor=None)
+    with caplog.at_level(logging.WARNING):
+        sglang_compat.reject_control_tokens_gained_by_engine(
+            SimpleNamespace(tokenizer_manager=manager)
+        )
+    assert caplog.text == ""
+
+
 @pytest.mark.asyncio
 async def test_text_request_is_not_checked():
     """Without media SGLang runs the caller's ids; whatever a fake tokenize
