@@ -1513,10 +1513,10 @@ impl HttpServiceConfigBuilder {
             })
             .collect();
         let mut inference_router = axum::Router::new();
-        let mut endpoint_docs = HashMap::new();
+        let mut endpoint_docs = Vec::new();
         for (endpoint, route_docs, route) in endpoint_routes {
             for doc in &route_docs {
-                endpoint_docs.insert((doc.method().clone(), doc.path().to_owned()), endpoint);
+                endpoint_docs.push((endpoint, doc.clone()));
             }
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             inference_router = inference_router.merge(route);
@@ -1543,11 +1543,10 @@ impl HttpServiceConfigBuilder {
                 streaming_tool_dispatch: state.streaming_tool_dispatch_enabled(),
                 streaming_reasoning_dispatch: state.streaming_reasoning_dispatch_enabled(),
             },
-            Some(Arc::new(move |method, path| {
-                endpoint_docs
-                    .get(&(method.clone(), path.to_owned()))
-                    .is_none_or(|endpoint| documentation_state.flags.get(endpoint))
-            })),
+            Some(super::openapi_docs::RouteVisibility::new(
+                endpoint_docs,
+                move |endpoint| documentation_state.flags.get(&endpoint),
+            )),
         );
         append_route_docs(&mut all_docs, &mut seen_route_docs, openapi_docs)?;
         system_router = system_router.merge(openapi_route);
