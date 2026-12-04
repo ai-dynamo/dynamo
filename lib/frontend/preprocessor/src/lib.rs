@@ -1083,13 +1083,13 @@ impl DeferredUnifiedChoice {
     }
 }
 
-/// Per-image routing payload accumulated by `gather_multi_modal_data` and
-/// consumed by `gather_mm_exact_routing_info`.
+/// One image's routing identity: hash and decoded dimensions.
+#[cfg_attr(not(feature = "mm-routing"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
-pub struct MmImageEntry {
-    pub mm_hash: u64,
-    pub width: u32,
-    pub height: u32,
+pub(crate) struct MmImageEntry {
+    mm_hash: u64,
+    width: u32,
+    height: u32,
 }
 
 /// One replacement tracked in both the worker-visible and canonical routing
@@ -3021,25 +3021,6 @@ impl OpenAIPreprocessor {
         )
     }
 
-    /// Build a discovered-worker pipeline with per-worker grammar timing metadata.
-    pub fn new_with_parts_and_runtime_configs(
-        mdc: ModelDeploymentCard,
-        formatter: Arc<dyn OAIPromptFormatter>,
-        tokenizer: dynamo_tokenizers::Tokenizer,
-        speculative_prefill_cancel: Option<CancellationToken>,
-        runtime_configs: RuntimeConfigWatch,
-    ) -> Result<Arc<Self>> {
-        Self::new_with_parts_inner(
-            mdc,
-            (formatter, PromptToolHistory::AsProvided),
-            tokenizer,
-            None,
-            speculative_prefill_cancel,
-            true,
-            Some(runtime_configs),
-        )
-    }
-
     /// Assemble preprocessing state for the requested OpenAI surface.
     ///
     /// Embedding and completion constructors skip chat-parser validation while
@@ -3791,7 +3772,8 @@ impl OpenAIPreprocessor {
         ))
     }
 
-    pub fn builder<
+    #[cfg(test)]
+    fn builder<
         R: OAIChatLikeRequest
             + MediaRequestExt
             + AnnotationsProvider
@@ -4298,42 +4280,6 @@ impl OpenAIPreprocessor {
             })?;
         *slot = value;
         Ok(())
-    }
-
-    pub async fn gather_multi_modal_data<
-        R: OAIChatLikeRequest + MediaRequestExt + NvExtProvider,
-    >(
-        &self,
-        request: &R,
-        builder: &mut PreprocessedRequestBuilder,
-        formatted_prompt: Option<&str>,
-        // Worker-bound token ids; used (mm-routing only) to build the exact
-        // routing sequence and atomically gate worker `mm_hashes`.
-        token_ids: &[dynamo_frontend_protocols::TokenIdType],
-    ) -> Result<Vec<MmImageEntry>> {
-        let (entries, _image_tokens) = self
-            .gather_multi_modal_data_with_image_tokens(
-                request,
-                builder,
-                formatted_prompt,
-                token_ids,
-            )
-            .await?;
-        Ok(entries
-            .into_iter()
-            .filter_map(|entry| match entry {
-                MmRoutingEntry::Image {
-                    mm_hash,
-                    width,
-                    height,
-                } => Some(MmImageEntry {
-                    mm_hash,
-                    width,
-                    height,
-                }),
-                MmRoutingEntry::Video { .. } => None,
-            })
-            .collect())
     }
 
     async fn gather_multi_modal_data_with_image_tokens<
@@ -4943,30 +4889,6 @@ impl OpenAIPreprocessor {
         return Ok((mm_routing_entries, image_tokens));
         #[cfg(not(feature = "mm-routing"))]
         Ok((Vec::new(), None))
-    }
-
-    /// Build image-only exact routing info without changing the worker-bound
-    /// token IDs. Kept as the public compatibility surface; request
-    /// preprocessing uses the mixed-media builder internally.
-    #[cfg(feature = "mm-routing")]
-    pub fn gather_mm_exact_routing_info(
-        &self,
-        builder: &mut PreprocessedRequestBuilder,
-        image_entries: &[MmImageEntry],
-        token_ids: &[dynamo_frontend_protocols::TokenIdType],
-    ) -> Result<()> {
-        let entries: Vec<_> = image_entries
-            .iter()
-            .map(|entry| MmRoutingEntry::Image {
-                mm_hash: entry.mm_hash,
-                width: entry.width,
-                height: entry.height,
-            })
-            .collect();
-        if let Some(info) = self.build_mm_exact_routing_info(&entries, token_ids, None) {
-            builder.mm_routing_info(Some(info));
-        }
-        Ok(())
     }
 
     #[cfg(feature = "mm-routing")]
