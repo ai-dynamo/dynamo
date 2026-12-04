@@ -66,6 +66,7 @@ from dynamo.planner.core.engine_protocol import (
 from dynamo.planner.core.types import (
     FpmObservations,
     PlannerEffects,
+    RequestFlowObservation,
     RetuneDecision,
     RetuneInputs,
     ScheduledTick,
@@ -140,6 +141,31 @@ def _update_fpm_cache(
     for key in list(cache):
         if key[0] not in active_worker_ids_as_str:
             del cache[key]
+
+
+def _request_flow(window: dict[str, Any]) -> Optional[RequestFlowObservation]:
+    """Request flow of one tick's TrafficStats dict (``num_req`` arrivals,
+    ``shape_count`` completed, non-rejected requests); None when a count or
+    ``duration_s`` is absent. The request duration is the time to first
+    token plus the output tokens at the observed token gap, unknown without
+    all three."""
+    if any(window.get(key) is None for key in ("num_req", "shape_count", "duration_s")):
+        return None
+    arrivals = float(window["num_req"])
+    completions = float(window["shape_count"])
+    mean_request_duration_s = None
+    if completions > 0 and all(
+        window.get(key) is not None for key in ("avg_ttft_ms", "avg_osl", "avg_itl_ms")
+    ):
+        mean_request_duration_s = (
+            window["avg_ttft_ms"] + window["avg_osl"] * window["avg_itl_ms"]
+        ) / 1000.0
+    return RequestFlowObservation(
+        duration_s=window["duration_s"],
+        arrivals=arrivals,
+        completions=completions,
+        mean_request_duration_s=mean_request_duration_s,
+    )
 
 
 def _merge_traffic(
@@ -585,6 +611,11 @@ class ReplayPlannerAdapter:
                 else asdict(tick_input.worker_counts)
             ),
             "fpm_observations": None,
+            "request_flow": (
+                None
+                if tick_input.request_flow is None
+                else asdict(tick_input.request_flow)
+            ),
         }
         observations = tick_input.fpm_observations
         if observations is None:
@@ -984,7 +1015,11 @@ class ReplayPlannerAdapter:
         # accumulate it so a need_traffic_metrics tick sees the full window since the
         # last consumed one (the planner consumes traffic only on throughput ticks).
         tick_traffic = result.get("traffic")
+        request_flow = None
         if tick_traffic is not None:
+            # The load loop reads the flow of this tick alone, so take it
+            # before the window is merged for the next throughput tick.
+            request_flow = _request_flow(tick_traffic)
             self._pending_traffic = _merge_traffic(
                 getattr(self, "_pending_traffic", None), tick_traffic
             )
@@ -1026,6 +1061,7 @@ class ReplayPlannerAdapter:
             traffic=traffic,
             worker_counts=worker_counts,
             fpm_observations=fpm_observations,
+            request_flow=request_flow,
         )
 
 

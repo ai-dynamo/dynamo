@@ -80,7 +80,7 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 				Data:       make(map[string]string, len(modelFiles)),
 			}
 			for _, name := range modelFiles {
-				contents, err := os.ReadFile(filepath.Join("../../../../lib/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct", name))
+				contents, err := os.ReadFile(filepath.Join("../../../../lib/frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct", name))
 				require.NoError(t, err)
 				modelConfig.Data[name] = string(contents)
 			}

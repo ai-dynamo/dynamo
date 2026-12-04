@@ -106,6 +106,20 @@ def supports_disagg_prefill_cancel_anytime(engine: Any) -> bool:
     return "api_server_dispatch_finish_time" in fields
 
 
+def sglang_request_token_limit(tokenizer_manager: Any) -> int:
+    """Return the token limit SGLang checks one request's prompt plus output against.
+
+    SGLang #53454 replaced ``TokenizerManager.context_len`` with ``max_req_len``, the
+    scheduler's request length limit (the context length capped by the KV-cache
+    capacity), which the engine sets once the scheduler is up. Remove the legacy
+    branch when the minimum supported SGLang release contains that change.
+    """
+    max_req_len = getattr(tokenizer_manager, "max_req_len", None)
+    if max_req_len is not None:
+        return max_req_len
+    return tokenizer_manager.context_len
+
+
 def get_sglang_model_config(server_args: Any) -> Any:
     """Return the resolved model config across SGLang ServerArgs APIs.
 

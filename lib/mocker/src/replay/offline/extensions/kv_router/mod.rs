@@ -580,7 +580,6 @@ impl PendingRequest {
         worker_loads: FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
     ) -> SchedulingRequest {
         SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::Tracked {
                 request_id: self.request_id(),
             },
@@ -592,7 +591,6 @@ impl PendingRequest {
             worker_loads,
             track_prefill_tokens: self.track_prefill_tokens,
             router_config_override: None,
-            lora_name: None,
             caller_hints: CallerHints {
                 expected_output_tokens: self.expected_output_tokens,
                 priority_jump: self.priority_jump,
@@ -1703,7 +1701,6 @@ impl OfflineReplayRouter {
                     expected_output_tokens: request.expected_output_tokens,
                     prefill_load_hint,
                     worker: selection.worker,
-                    lora_name: None,
                 },
                 decay_now,
             )

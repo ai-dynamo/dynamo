@@ -27,6 +27,7 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
 <input className="dynamo-filter-input" type="radio" id="provider-lg" name="provider" />
 <input className="dynamo-filter-input" type="radio" id="provider-skt" name="provider" />
 <input className="dynamo-filter-input" type="radio" id="provider-upstage" name="provider" />
+<input className="dynamo-filter-input" type="radio" id="provider-amazon" name="provider" />
 <input className="dynamo-filter-input" type="radio" id="provider-meta" name="provider" />
 <input className="dynamo-filter-input" type="radio" id="provider-minimax" name="provider" />
 <input className="dynamo-filter-input" type="radio" id="provider-mistral" name="provider" />
@@ -72,6 +73,7 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
 <label className="dynamo-recipe-chip" htmlFor="provider-lg">LG AI Research</label>
 <label className="dynamo-recipe-chip" htmlFor="provider-skt">SK Telecom</label>
 <label className="dynamo-recipe-chip" htmlFor="provider-upstage">Upstage</label>
+<label className="dynamo-recipe-chip" htmlFor="provider-amazon">Amazon</label>
 <label className="dynamo-recipe-chip" htmlFor="provider-meta">Meta</label>
 <label className="dynamo-recipe-chip" htmlFor="provider-minimax">MiniMax</label>
 <label className="dynamo-recipe-chip" htmlFor="provider-mistral">Mistral</label>
@@ -359,6 +361,12 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
     <p className="dynamo-model-summary">NVFP4 checkpoint with a 1M-token context on B200: two KV-routed TP2 replicas, or disaggregated 1P:2D with an expert-parallel prefill worker.</p>
     <div className="dynamo-model-tags"><span>vLLM</span><span>4x/8x B200</span><span>Chat trace replay</span></div>
     <a className="dynamo-card-link" href="solar-open2-250b.mdx" aria-label="Open the Solar Open2 250B recipe">Open recipe</a>
+  </div>
+  <div className="dynamo-model-card" data-recipe-card data-provider="amazon" data-runtime="sglang" data-hardware="gb300 b200" data-technique="aggregated disaggregated spec-decoding" data-workload="agentic-coding" data-targets="sglang-agg-gb300 sglang-disagg-gb300 sglang-agg-b200 sglang-disagg-b200">
+    <div className="dynamo-model-card-top"><div><h3>Ergo</h3><p>Amazon</p></div></div>
+    <p className="dynamo-model-summary">Ergo recipes for aggregated and disaggregated SGLang serving on GB300 and B200, with DSpark speculative decoding.</p>
+    <div className="dynamo-model-tags"><span>SGLang</span><span>Aggregated · Disaggregated</span><span>Experimental</span></div>
+  <a className="dynamo-card-link" href="ergo.mdx" aria-label="Open the Ergo recipe">Open recipe</a>
   </div>
   <div className="dynamo-model-card" data-recipe-card data-provider="meta" data-runtime="sglang vllm trtllm" data-hardware="gb200 gb300" data-technique="aggregated disaggregated kv-routing" data-workload="agentic-coding long-context-reuse" data-targets="sglang-agg-gb200 sglang-disagg-gb200 sglang-kv-router-gb200 sglang-agg-gb300 sglang-disagg-gb300 sglang-kv-router-gb300 vllm-agg-gb200 vllm-agg-gb300 trtllm-agg-gb200 trtllm-agg-gb300">
     <div className="dynamo-model-card-top">

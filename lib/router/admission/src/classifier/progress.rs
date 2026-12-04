@@ -83,18 +83,3 @@ impl RequestProgressUpdater {
             .fetch_max(1 + u8::from(tool_call), Ordering::Relaxed);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_progress_is_monotonic() {
-        let (progress, updater) = RequestProgress::new(42);
-
-        updater.update_context_tokens(55);
-        updater.update_context_tokens(50);
-
-        assert_eq!(progress.context_tokens(), 55);
-    }
-}

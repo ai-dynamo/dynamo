@@ -1117,48 +1117,6 @@ mod tests {
     }
 
     #[test]
-    fn equal_release_epoch_evicts_suffix_before_prefix() {
-        let mut lane = ApproximateLruLane::default();
-        apply(
-            &mut lane,
-            ApproximateLruCommand::SetCapacity {
-                worker: worker(),
-                incarnation: 1,
-                capacity: Some(3),
-            },
-        );
-        apply(
-            &mut lane,
-            ApproximateLruCommand::Acquire {
-                worker: worker(),
-                incarnation: 1,
-                attempt_id: attempt(1),
-                blocks: vec![block(1), block(2), block(3)],
-                private_blocks: 0,
-            },
-        );
-        apply(
-            &mut lane,
-            ApproximateLruCommand::Release {
-                worker: worker(),
-                incarnation: 1,
-                attempt_id: attempt(1),
-            },
-        );
-        let output = lane
-            .apply(ApproximateLruCommand::SetCapacity {
-                worker: worker(),
-                incarnation: 1,
-                capacity: Some(2),
-            })
-            .unwrap();
-        let KvCacheEventData::Removed(removed) = &output.events[0].event.data else {
-            panic!("expected remove event");
-        };
-        assert_eq!(removed.block_hashes, vec![ExternalSequenceBlockHash(3)]);
-    }
-
-    #[test]
     fn streamed_output_joins_prompt_in_release_order() {
         let mut lane = ApproximateLruLane::default();
         apply(

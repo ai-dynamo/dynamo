@@ -13,7 +13,7 @@ spec:
         cliques:
             - annotations:
                 nvidia.com/dynamo-discovery-backend: kubernetes
-                nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+                nvidia.com/dynamo-operator-origin-version: $var:operator-version
               labels:
                 nvidia.com/dynamo-component: frontend
                 nvidia.com/dynamo-component-type: frontend
@@ -102,7 +102,7 @@ spec:
                 roleName: frontend
             - annotations:
                 nvidia.com/dynamo-discovery-backend: kubernetes
-                nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+                nvidia.com/dynamo-operator-origin-version: $var:operator-version
               labels:
                 nvidia.com/dynamo-component: decode
                 nvidia.com/dynamo-component-type: decode
@@ -123,6 +123,10 @@ spec:
                             - /bin/sh
                             - -c
                           env:
+                            - name: DYNAMO_LEADER_ADDRESS
+                              value: $(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-decode-ldr-0.$(GROVE_HEADLESS_SERVICE)
+                            - name: DYNAMO_RANK
+                              value: $(GROVE_PCSG_POD_INDEX)
                             - name: DYN_COMPONENT
                               value: decode
                             - name: DYN_DISCOVERY_BACKEND
@@ -215,7 +219,7 @@ spec:
                 roleName: decode-ldr
             - annotations:
                 nvidia.com/dynamo-discovery-backend: kubernetes
-                nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+                nvidia.com/dynamo-operator-origin-version: $var:operator-version
               labels:
                 nvidia.com/dynamo-component: decode
                 nvidia.com/dynamo-component-type: decode
@@ -236,6 +240,10 @@ spec:
                             - /bin/sh
                             - -c
                           env:
+                            - name: DYNAMO_LEADER_ADDRESS
+                              value: $(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-decode-ldr-0.$(GROVE_HEADLESS_SERVICE)
+                            - name: DYNAMO_RANK
+                              value: $(GROVE_PCSG_POD_INDEX)
                             - name: DYN_COMPONENT
                               value: decode
                             - name: DYN_DISCOVERY_BACKEND
