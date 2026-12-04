@@ -535,7 +535,5 @@ mod tests {
         assert_eq!(eagle, KvQueryHashFormat::DynamoEagleV1);
         assert_eq!(standard.identity_version(), 1);
         assert_eq!(eagle.identity_version(), 2);
-        assert_ne!(standard, KvQueryHashFormat::DynamoEagleV1);
-        assert_eq!(eagle, KvQueryHashFormat::DynamoEagleV1);
     }
 }

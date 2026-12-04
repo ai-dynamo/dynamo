@@ -57,6 +57,15 @@ pub(crate) struct PoolLoadSnapshot {
     pub(crate) kv_expected_ranks: usize,
 }
 
+#[cfg(test)]
+impl PoolLoadSnapshot {
+    pub(crate) fn has_degraded_coverage(self) -> bool {
+        self.kv_expected_ranks == 0
+            || self.kv_observed_ranks < self.kv_expected_ranks
+            || self.kv_capacity_ranks < self.kv_expected_ranks
+    }
+}
+
 impl PoolLoadState {
     pub(super) fn from_runtime_configs(
         runtime_configs: &HashMap<WorkerId, ModelRuntimeConfig>,
@@ -455,12 +464,6 @@ mod tests {
 
     use super::*;
 
-    fn degraded(snapshot: &PoolLoadSnapshot) -> bool {
-        snapshot.kv_expected_ranks == 0
-            || snapshot.kv_observed_ranks < snapshot.kv_expected_ranks
-            || snapshot.kv_capacity_ranks < snapshot.kv_expected_ranks
-    }
-
     fn producer() -> ProducerIdentity {
         let format = DcCkfState::new(CkfConfig::new(32))
             .expect("fixture state")
@@ -520,7 +523,7 @@ mod tests {
         assert_eq!(snapshot.kv_observed_ranks, 1);
         assert_eq!(snapshot.kv_capacity_ranks, 1);
         assert_eq!(snapshot.kv_expected_ranks, 1);
-        assert!(!degraded(&snapshot));
+        assert!(!snapshot.has_degraded_coverage());
     }
 
     #[test]
@@ -547,7 +550,7 @@ mod tests {
         assert_eq!(snapshot.kv_capacity_ranks, 0);
         assert_eq!(snapshot.kv_used_blocks, Some(70));
         assert_eq!(snapshot.total_kv_blocks, None);
-        assert!(degraded(&snapshot));
+        assert!(snapshot.has_degraded_coverage());
     }
 
     #[test]
@@ -594,7 +597,7 @@ mod tests {
         assert_eq!(snapshot.kv_observed_ranks, 1);
         assert_eq!(snapshot.kv_capacity_ranks, 2);
         assert_eq!(snapshot.kv_expected_ranks, 2);
-        assert!(degraded(&snapshot));
+        assert!(snapshot.has_degraded_coverage());
     }
 
     #[test]
@@ -645,7 +648,7 @@ mod tests {
         assert_eq!(snapshot.kv_observed_ranks, 1);
         assert_eq!(snapshot.kv_used_blocks, None);
         assert_eq!(snapshot.total_kv_blocks, Some(300));
-        assert!(degraded(&snapshot));
+        assert!(snapshot.has_degraded_coverage());
     }
 
     #[test]
@@ -658,7 +661,7 @@ mod tests {
         let mut report = load(9, 0);
         report.kv_used_blocks = Some(40);
         assert_eq!(state.observe(report), LoadObservationOutcome::Updated);
-        assert!(!degraded(&state.snapshot(producer())));
+        assert!(!state.snapshot(producer()).has_degraded_coverage());
 
         let error = state
             .replace_capacity(&HashMap::from([(9, config(0, 0, Some(100), None))]))
@@ -671,7 +674,7 @@ mod tests {
         assert_eq!(snapshot.kv_observed_ranks, 0);
         assert_eq!(snapshot.kv_capacity_ranks, 0);
         assert_eq!(snapshot.kv_expected_ranks, 0);
-        assert!(degraded(&snapshot));
+        assert!(snapshot.has_degraded_coverage());
     }
 
     fn envelope(publisher_id: u64, sequence: u64, published_at: u64) -> EventEnvelope {

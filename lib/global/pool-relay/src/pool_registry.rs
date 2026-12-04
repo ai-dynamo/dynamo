@@ -1652,12 +1652,6 @@ mod tests {
         }
     }
 
-    fn degraded(snapshot: &PoolLoadSnapshot) -> bool {
-        snapshot.kv_expected_ranks == 0
-            || snapshot.kv_observed_ranks < snapshot.kv_expected_ranks
-            || snapshot.kv_capacity_ranks < snapshot.kv_expected_ranks
-    }
-
     fn relay_identity() -> PoolRelayIdentity {
         PoolRelayIdentity::new(11, 7)
     }
@@ -3186,7 +3180,7 @@ mod tests {
         assert_eq!(snapshots[0].kv_used_blocks, None);
         assert_eq!(snapshots[0].total_kv_blocks, None);
         assert_eq!(snapshots[0].kv_expected_ranks, 0);
-        assert!(degraded(&snapshots[0]));
+        assert!(snapshots[0].has_degraded_coverage());
 
         registry.detach(attachment).await.unwrap();
     }
@@ -3250,7 +3244,7 @@ mod tests {
                 ..ActiveLoad::default()
             },
         ));
-        assert!(!degraded(&registry.watch_load().borrow().clone()[0]));
+        assert!(!registry.watch_load().borrow().clone()[0].has_degraded_coverage());
         let mut load_watch = registry.watch_load();
 
         let error = registry
@@ -3275,7 +3269,7 @@ mod tests {
         assert_eq!(snapshots[0].kv_used_blocks, None);
         assert_eq!(snapshots[0].total_kv_blocks, None);
         assert_eq!(snapshots[0].kv_expected_ranks, 0);
-        assert!(degraded(&snapshots[0]));
+        assert!(snapshots[0].has_degraded_coverage());
         assert_eq!(registry.catalog().pools().len(), 1);
 
         registry.detach(attachment).await.unwrap();
@@ -3312,7 +3306,7 @@ mod tests {
         assert_eq!(initial_load[0].kv_observed_ranks, 0);
         assert_eq!(initial_load[0].kv_used_blocks, None);
         assert_eq!(initial_load[0].total_kv_blocks, Some(100));
-        assert!(degraded(&initial_load[0]));
+        assert!(initial_load[0].has_degraded_coverage());
 
         let mut load = ActiveLoad {
             worker_id: 1,
@@ -3326,7 +3320,7 @@ mod tests {
         let observed = registry.watch_load().borrow().clone()[0];
         assert_eq!(observed.kv_used_blocks, Some(40));
         assert_eq!(observed.total_kv_blocks, Some(100));
-        assert!(!degraded(&observed));
+        assert!(!observed.has_degraded_coverage());
 
         assert!(
             registry
