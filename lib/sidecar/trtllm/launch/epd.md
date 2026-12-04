@@ -33,9 +33,11 @@ Its multi-platform image digest is
 Nightlies are prerelease builds. Keep the dated tag or digest when reproducing a
 result; check schema compatibility again when selecting a newer nightly.
 
-TensorRT-LLM `1.4.0rc5` predates both changes and cannot run image EPD. The older
-nightly used by the other standalone sidecar examples also predates EPD. Use the
-EPD-capable image for every engine role, including a separate D worker.
+The published `1.4.0rc5` release and the example nightlies
+`1.4.0a0.dev202610180820` (KV routing) and
+`1.4.0rc4.dev202611130009` (standalone sidecars) predate native image EPD
+support. Use an EPD-capable image for every engine role, including a separate
+D worker.
 
 This is the native engine image. Run the Dynamo frontend and sidecars in a
 compatible Dynamo environment containing the EPD integration. The shell launchers

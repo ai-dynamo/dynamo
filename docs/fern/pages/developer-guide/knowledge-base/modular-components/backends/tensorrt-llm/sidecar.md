@@ -42,18 +42,8 @@ curl -s localhost:8000/v1/chat/completions \
   -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
 ```
 
-### Image Encoder Disaggregation
-
-Image encode-prefill-decode (EPD) serving supports E+PD and E+P+D through
-OpenEngine. Use `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`
-for all native engine roles; it includes the upstream encoder transport and
-serving changes. TensorRT-LLM `1.4.0rc5` and the older nightly above do not include
-EPD support. Run a compatible Dynamo frontend and sidecars alongside the engines.
-
-See the [image EPD guide](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/trtllm/launch/epd.md)
-for the pinned image digest, E+PD and E+P+D launch commands, and validation.
-This manual engine-image choice does not update Dynamo's runtime pin or CI image;
-EPD serve tests still skip when that image lacks the native Encoder service.
+For image encoder disaggregation (E+PD and E+P+D), see the
+[EPD launch guide](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/trtllm/launch/epd.md).
 
 ## Deploy on Kubernetes
 
