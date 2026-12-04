@@ -108,13 +108,13 @@ the paths below.
 |---------------|-----------------------|-----------------------|
 | Frontend work | Hashes media and calculates the routing token layout; exact video routing also samples and decodes the video | Runs vLLM's full Hugging Face multimodal processor |
 | Worker work | Processes the original multimodal input | Consumes processed `mm_kwargs` when transfer succeeds |
-| Model coverage | Models registered in Dynamo's `llm-multimodal` registry | Models supported by vLLM's multimodal processor |
+| Model coverage | The model families listed in [Multimodal KV Routing](../../../../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md#support-matrix) | Models supported by vLLM's multimodal processor |
 | Data sent to worker | Original image reference or frontend-decoded media, plus modality-grouped hashes | Processed inputs over shared memory or NIXL, with media fallback when available |
-| Best fit | Lowest frontend overhead for a registered model | Broader model coverage or centralized preprocessing |
+| Best fit | Lowest frontend overhead for a supported model | Broader model coverage or centralized preprocessing |
 
-Start with the default path when the model is in Dynamo's Rust registry. It avoids running the full Hugging Face processor in the frontend and does not require a processed-input transfer channel.
+Start with the default path when the Rust frontend supports the model. It avoids running the full Hugging Face processor in the frontend and does not require a processed-input transfer channel.
 
-Use the Python chat processor when the Rust registry does not recognize the model, when processor behavior must exactly match vLLM, or when moving preprocessing off workers is worth the added frontend CPU, memory, and transfer cost. Use shared memory for same-node deployments and NIXL for cross-node deployments.
+Use the Python chat processor when the Rust frontend does not support the model, when processor behavior must exactly match vLLM, or when moving preprocessing off workers is worth the added frontend CPU, memory, and transfer cost. Use shared memory for same-node deployments and NIXL for cross-node deployments.
 
 ### Default Rust Frontend
 
@@ -149,7 +149,7 @@ Key settings:
 
 ### Python Chat Processor
 
-Use the Python path when the model is supported by vLLM but not by the Rust model registry, or when the frontend should preprocess media:
+Use the Python path when the model is supported by vLLM but not by the Rust frontend, or when the frontend should preprocess media:
 
 ```bash
 cd $DYNAMO_HOME
@@ -321,9 +321,25 @@ UUID-only cache reuse is currently limited to images in Dynamo. Audio and video
 parts must include a URL even when they also provide a UUID.
 
 UUIDs are opaque nonempty strings and must use the top-level field shown above.
-A UUID-only request fails on a cache miss because it contains no media payload
-to process. Dynamo also rejects a media content part that has neither a URL nor
-a UUID.
+A UUID-only request fails on a cache miss because it has no image to process.
+The error asks the client to resend the request with the image URL or inline
+image data and the same UUID.
+
+Cache entries are local to each worker:
+
+- Every worker that processes the image needs its own entry. In disaggregated
+  serving, both prefill and decode look up the image. Qwen-VL models using
+  Dynamo's embedding handoff are the exception: only prefill looks up the image,
+  and decode reuses prefill's image embeddings.
+- Resending the image can populate the workers that handle that request, not
+  other replicas.
+- Eviction, a worker restart, or routing to different workers can require
+  another resend.
+
+A cache miss on a request that includes the URL is handled automatically: the
+worker fetches the image if needed, without a client resend.
+
+Dynamo also rejects a media content part that has neither a URL nor a UUID.
 
 When KV-aware routing is enabled, requests with client UUIDs use text-prefix
 routing. Dynamo cannot convert an opaque client key into its content-derived

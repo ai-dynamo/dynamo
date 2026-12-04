@@ -269,6 +269,7 @@ func (p *groveProgram) Reconcile(
 	}
 	applyDesiredPowerCaps(result.ComponentStatus, req.DGD)
 	programResult.applyReconcileResult(req.DGD.Generation, result)
+	programResult.applyRetuneStatus(req.DGD, true)
 
 	// A status-only DGD update does not pass the primary predicate, so advance restart progress by requeueing.
 	if restartChanged {

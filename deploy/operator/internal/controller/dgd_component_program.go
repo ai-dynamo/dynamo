@@ -159,6 +159,7 @@ func (p *componentProgram) Reconcile(
 	}
 	applyDesiredPowerCaps(result.ComponentStatus, req.DGD)
 	programResult.applyReconcileResult(req.DGD.Generation, result)
+	programResult.applyRetuneStatus(req.DGD, result.RetuneTargetsAcknowledged)
 	return programResult, nil
 }
 
