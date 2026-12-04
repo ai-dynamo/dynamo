@@ -301,6 +301,28 @@ func TestReconcileRestoresConditionWithStaleCache(t *testing.T) {
 	}
 }
 
+func TestReconcileUncappedDGDLeavesStatusUntouched(t *testing.T) {
+	t.Log("Store an existing uncapped graph with workload status and no power field manager")
+	env := sharedEnv.ForTest(t)
+	c := env.Client()
+	dgd := testDGD(env.Namespace(), "component")
+	dgd.UID, dgd.Generation = "", 0
+	dgd.Spec.Components[0].Experimental = nil
+	require.NoError(t, c.Create(t.Context(), dgd))
+	dgd.Status.State = v1beta1.DGDStateSuccessful
+	meta.SetStatusCondition(&dgd.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready"})
+	require.NoError(t, c.Status().Update(t.Context(), dgd))
+	before := dgd.DeepCopy()
+
+	t.Log("Reconcile the graph for the first time and verify that it stays byte-identical")
+	key := client.ObjectKeyFromObject(dgd)
+	r := &reconciler{client: c}
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.NoError(t, c.Get(t.Context(), key, dgd))
+	require.Equal(t, before, dgd)
+}
+
 func TestReconcileRemovesConditionWithStaleCache(t *testing.T) {
 	t.Log("Store an uncapped graph and keep a cached view that misses the power condition written next")
 	env := sharedEnv.ForTest(t)

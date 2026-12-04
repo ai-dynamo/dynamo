@@ -177,6 +177,8 @@ The conflict check also rejects a runtime limit when the graph sets the cap in `
 
 Adding or changing the runtime limit patches eligible running Pods without triggering a rollout. New Pods start without the annotation and receive it after creation. If you change the image at the same time, the normal image rollout applies. Removing the runtime limit stops updates for that component. Its existing Pods retain the last annotation until replacement.
 
+Use `v1beta1` to view, set, or remove the runtime limit. Updates through `v1alpha1` preserve an existing limit.
+
 `PowerCapPropagationReady` reports annotation convergence on observed Pods for the condition's generation. Hardware enforcement is handled separately by Power Agent. The condition is removed when the graph has no remaining runtime power limits.
 
 ## Spec reference
