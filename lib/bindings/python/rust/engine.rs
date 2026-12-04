@@ -569,7 +569,16 @@ async fn process_item<Resp>(
 where
     Resp: Data + for<'de> Deserialize<'de>,
 {
-    let item = item.map_err(|e| ResponseProcessingError::Dynamo(map_python_exception(e)))?;
+    let item = match item {
+        Ok(item) => item,
+        Err(error) => {
+            // Classifying the exception reads it under the GIL.
+            let error = tokio::task::spawn_blocking(move || map_python_exception(error))
+                .await
+                .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?;
+            return Err(ResponseProcessingError::Dynamo(error));
+        }
+    };
     let response = tokio::task::spawn_blocking(move || {
         // Per-response Python->Rust deserialization: pure Dynamo overhead paid
         // once per streamed chunk.
