@@ -45,6 +45,9 @@ With `batching_timeout_ms` set to `None` or `0`, the processor flushes the
 compatible tail at each native-list boundary. Compatible events inside that
 native list are still coalesced. With a positive timeout, the tail may remain
 pending across native lists until the deadline or another flush condition.
+Attention and recurrent checkpoint mutations wait in separate lanes that share
+the deadline: an output from one lane restarts the timer only when the other
+lane is empty, so neither lane's tail waits longer than the timeout.
 
 `EventDedupFilter` is applied during flush. Stores update refcounts and still pass
 through. Removes only pass through when the refcount for a block reaches zero;
