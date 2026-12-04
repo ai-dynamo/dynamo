@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The memory backend: one process keeps every registration. It needs no
-//! Kubernetes, so it suits tests and a first deployment. The MCS backend keeps
-//! its registrations here too. A restarted process starts empty and fills as
-//! PoolRelays register again, so its lists are `Estimated` until one lease has
-//! passed: by then every live pool has registered again. Router replicas come
-//! from configuration until routers register too. Run one replica: each keeps
-//! only the registrations it receives.
+//! The memory backend: each process keeps only the registrations it receives,
+//! so run one replica. It needs no Kubernetes, so it suits tests and a first
+//! deployment. A restarted process starts empty, and its lists are `Estimated`
+//! until one lease has passed, when every live pool has registered again.
+//! [`StaticReplicaDirectory`] lists router replicas from configuration.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -27,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::stream::{EVENT_BUFFER, wake_at, watch_stream};
 
-/// The longest an expired registration waits for the sweep. Watchers, such
-/// as the MCS backend's join, drop a pool only when the sweep removes it.
+/// The longest an expired registration waits for the sweep. Watchers drop a
+/// pool only when the sweep removes it.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 /// Pool registrations in memory. A pool expires the lease duration after its

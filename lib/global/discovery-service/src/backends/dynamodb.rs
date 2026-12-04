@@ -27,8 +27,9 @@
 //! `Estimated`, rather than being dropped as expired while it still
 //! heartbeats there.
 //!
-//! The store keeps pool registrations for every discovery mode. `router_store()`
-//! shares this table and client with the separately partitioned router directory.
+//! Only `--pool-discovery registrations` uses this store: the MCS backend
+//! takes no registrations. `router_store()` shares this table and client with
+//! the separately partitioned router directory.
 
 pub mod codec;
 pub mod keys;
