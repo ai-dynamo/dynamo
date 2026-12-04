@@ -3593,6 +3593,171 @@ impl OpenAIPreprocessor {
         Ok((prompt_ids, label_ids, encoding_bytes))
     }
 
+    pub fn systemone_single_token_id(
+        &self,
+        token: &str,
+        err_msg: &'static str,
+    ) -> anyhow::Result<TokenIdType> {
+        let encoding = self.tokenize(token)?;
+        match encoding.token_ids() {
+            [id] => Ok(*id),
+            _ => Err(SystemOneModelIncompatible(err_msg).into()),
+        }
+    }
+
+    fn render_systemone_pooling_chat(
+        &self,
+        model: &str,
+        system_prompt: &str,
+        user_content: &str,
+        add_generation_prompt: bool,
+        chat_template_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> anyhow::Result<RenderedPrompt> {
+        let mut request: NvCreateChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content}
+                ],
+                "stream": false,
+                "max_tokens": 0,
+                "add_generation_prompt": add_generation_prompt,
+                "thinking": false,
+                "chat_template_kwargs": chat_template_kwargs.cloned().unwrap_or_default()
+            }))?;
+        request.normalize_reasoning_template_args()?;
+        self.apply_template(&request)?
+            .ok_or_else(|| anyhow::anyhow!("chat template did not produce a text prompt"))
+    }
+
+    fn check_systemone_encoding_bytes(bytes: usize, limit: usize) -> anyhow::Result<()> {
+        if bytes > limit {
+            return Err(SystemOneEncodingTooLarge { bytes, limit }.into());
+        }
+        Ok(())
+    }
+
+    /// Render a joint pooling-classifier decision sequence through the model's
+    /// chat template, tokenize it without truncation, and locate inline readout markers.
+    pub fn render_systemone_pooling_prompt(
+        &self,
+        model: &str,
+        user_content: &str,
+        chat_template_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+        marker: (&str, TokenIdType),
+        expected_markers: usize,
+        max_encoding_bytes: usize,
+    ) -> anyhow::Result<(Vec<TokenIdType>, Vec<usize>, usize)> {
+        let (marker_text, marker_id) = marker;
+        let prompt = self.render_systemone_pooling_chat(
+            model,
+            dynamo_model_card::pooling_decision::POOLING_SYSTEM_PROMPT,
+            user_content,
+            true,
+            chat_template_kwargs,
+        )?;
+        let encoding_bytes = prompt.as_str().len();
+        Self::check_systemone_encoding_bytes(encoding_bytes, max_encoding_bytes)?;
+        let prompt_ids = match prompt.encode_segments() {
+            Some(segments) => {
+                // Keep user text in `allow_special = false` segments while allowing the
+                // frontend-inserted readout marker to encode as its single control token.
+                let mut expanded = Vec::with_capacity(segments.len() + expected_markers * 2);
+                for seg in segments {
+                    if seg.allow_special || !seg.text.contains(marker_text) {
+                        expanded.push(seg);
+                        continue;
+                    }
+                    let mut first = true;
+                    for part in seg.text.split(marker_text) {
+                        if !first {
+                            expanded.push(dynamo_tokenizers::EncodeSegment::new(marker_text, true));
+                        }
+                        first = false;
+                        if !part.is_empty() {
+                            expanded.push(dynamo_tokenizers::EncodeSegment::new(part, false));
+                        }
+                    }
+                }
+                self.tokenizer
+                    .encode_segments(&expanded)?
+                    .token_ids()
+                    .to_vec()
+            }
+            None => self.tokenize(prompt.as_str())?.token_ids().to_vec(),
+        };
+        let markers: Vec<usize> = prompt_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &tok)| (tok == marker_id).then_some(idx))
+            .collect();
+        if markers.len() != expected_markers {
+            return Err(invalid_argument_error(format!(
+                "readout markers ({}) did not match expected questions ({expected_markers}) after tokenization",
+                markers.len()
+            )));
+        }
+        Ok((prompt_ids, markers, encoding_bytes))
+    }
+
+    /// Render the shared context chunk for `joint-chunked-readout-v1` (protocol v4).
+    pub fn render_systemone_chunked_pooling_context(
+        &self,
+        model: &str,
+        state_text: &str,
+        chat_template_kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+        separator_id: TokenIdType,
+        max_encoding_bytes: usize,
+    ) -> anyhow::Result<(Vec<TokenIdType>, usize)> {
+        let sentinel = dynamo_model_card::pooling_decision::CHUNKED_CONTEXT_END_SENTINEL;
+        let prompt = self.render_systemone_pooling_chat(
+            model,
+            dynamo_model_card::pooling_decision::CHUNKED_POOLING_SYSTEM_PROMPT,
+            &format!("{state_text}{sentinel}"),
+            false,
+            chat_template_kwargs,
+        )?;
+        let rendered = prompt.as_str();
+        let cut = rendered.rfind(sentinel).ok_or_else(|| {
+            anyhow::anyhow!("chat template dropped the chunked context boundary sentinel")
+        })?;
+        let context_text = &rendered[..cut];
+        if !context_text.ends_with(state_text) {
+            return Err(anyhow::anyhow!(
+                "chat template modified the chunked pooling state text"
+            ));
+        }
+        let encoding_bytes = context_text.len();
+        Self::check_systemone_encoding_bytes(encoding_bytes, max_encoding_bytes)?;
+        let truncated = prompt::truncate_rendered_prompt(prompt, cut);
+        let mut context_ids = self
+            .tokenize_rendered_prompt(&truncated)?
+            .token_ids()
+            .to_vec();
+        context_ids.push(separator_id);
+        Ok((context_ids, encoding_bytes))
+    }
+
+    /// Encode one `joint-chunked-readout-v1` question chunk and append its marker token.
+    pub fn encode_systemone_chunked_pooling_question(
+        &self,
+        question_text: &str,
+        marker_id: TokenIdType,
+        max_encoding_bytes: usize,
+    ) -> anyhow::Result<(Vec<TokenIdType>, usize)> {
+        let encoding_bytes = question_text.len();
+        Self::check_systemone_encoding_bytes(encoding_bytes, max_encoding_bytes)?;
+        let segment = dynamo_tokenizers::EncodeSegment::new(question_text, false);
+        let mut ids = self
+            .tokenizer
+            .encode_segments(&[segment])?
+            .token_ids()
+            .to_vec();
+        ids.push(marker_id);
+        Ok((ids, encoding_bytes))
+    }
+
     /// Translate a [`NvCreateChatCompletionRequest`] request to a common completion request.
     /// Returns the common completion request, a hashmap of annotations, and a boolean
     /// indicating whether the rendered prompt ends with a reasoning start token (e.g.,

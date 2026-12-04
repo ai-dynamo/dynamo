@@ -628,7 +628,7 @@ pub(crate) fn resolve_final_message_boundary(
 
 /// Truncate `prompt` to the first `end` bytes of `as_str()`, preserving
 /// `RenderedSegment` trust boundaries when they are present.
-fn truncate_rendered_prompt(prompt: RenderedPrompt, end: usize) -> RenderedPrompt {
+pub(crate) fn truncate_rendered_prompt(prompt: RenderedPrompt, end: usize) -> RenderedPrompt {
     let Some(segments) = prompt.segments() else {
         return RenderedPrompt::text(prompt.as_str()[..end].to_string());
     };
