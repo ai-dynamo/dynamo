@@ -11,8 +11,9 @@ import asyncio
 import base64
 import json
 import sqlite3
+import sys
 from contextlib import asynccontextmanager, nullcontext
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -1950,6 +1951,41 @@ def test_prefill_dp_rank_pins_unrouted_requests_round_robin():
         reported.append(protocol.set_dp_rank.call_args.args[0])
     assert local_ranks == [0, 1, 2, 0]
     assert reported == [4, 5, 6, 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routed_dp_rank, local_rank, global_rank", [(6, 2, 6), (None, 0, 4)]
+)
+async def test_prefill_mooncake_dp_sends_engine_id_of_the_rank_it_ran_on(
+    prefill_probe_handler, monkeypatch, routed_dp_rank, local_rank, global_rank
+):
+    """The rank passed to vLLM and the engine id suffix sent to decode come
+    from the same decision: local rank to `generate`, global rank in the id."""
+    # The real Mooncake module needs native deps; the protocol only calls this.
+    leaf = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
+    stub = ModuleType(leaf)
+    stub.get_mooncake_bootstrap_addr = lambda _cfg: ("10.0.0.5", 8998)
+    monkeypatch.setitem(sys.modules, leaf, stub)
+    handler = prefill_probe_handler
+    handler.dp_range = (4, 4)
+    handler._next_pinned_dp_rank = 0
+    handler.engine_client.vllm_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MooncakeConnector", engine_id="eng"
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+    )
+    request = _make_raw_frontend_request()
+    if routed_dp_rank is not None:
+        request["routing"] = {"dp_rank": routed_dp_rank}
+
+    chunks = [chunk async for chunk in handler.generate(request, MagicMock())]
+
+    call_kwargs = handler.engine_client.generate.call_args.kwargs
+    assert call_kwargs["data_parallel_rank"] == local_rank
+    kv_params = chunks[0]["disaggregated_params"]["kv_transfer_params"]
+    assert kv_params["remote_engine_id"] == f"eng_dp{global_rank}"
 
 
 def test_prefill_dp_rank_pins_out_of_range_routed_rank():
