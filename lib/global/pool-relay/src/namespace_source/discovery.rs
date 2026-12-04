@@ -25,7 +25,7 @@ pub struct PoolRelayDiscoveryConfig {
 }
 
 impl PoolRelayDiscoveryConfig {
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.watch_all || !self.namespaces.is_empty(),
             "Pool Relay requires at least one discovery namespace or explicit watch_all"
@@ -101,7 +101,7 @@ impl PoolRelayDiscoveryConfig {
 }
 
 pub(crate) struct DiscoveryNamespaces {
-    pub config: PoolRelayDiscoveryConfig,
+    pub(crate) config: PoolRelayDiscoveryConfig,
 }
 
 impl NamespaceSource for DiscoveryNamespaces {

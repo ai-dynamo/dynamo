@@ -23,18 +23,18 @@ pub struct PoolRelaySourcesFile {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RelaySource {
-    pub namespace: String,
+    pub(crate) namespace: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SourcesDocument {
-    pub version: u32,
+    pub(crate) version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connection_revision: Option<String>,
-    pub sources: Vec<RelaySource>,
+    pub(crate) connection_revision: Option<String>,
+    pub(crate) sources: Vec<RelaySource>,
     #[serde(skip)]
-    pub revision: String,
+    pub(crate) revision: String,
 }
 
 impl SourcesDocument {
@@ -194,7 +194,7 @@ mod tests {
     }
     #[test]
     fn file_namespaces_accept_discovery_names_and_reject_surrounding_whitespace() {
-        use crate::PoolRelayDiscoveryConfig;
+        use crate::namespace_source::discovery::PoolRelayDiscoveryConfig;
 
         for namespace in [
             "model.a",

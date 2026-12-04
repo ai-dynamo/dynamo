@@ -5,7 +5,7 @@ use tonic::{Code, Status, metadata::MetadataValue};
 
 use super::RelayErrorReason;
 
-pub const RELAY_ERROR_REASON_HEADER: &str = "kv-relay-error-reason";
+pub(crate) const RELAY_ERROR_REASON_HEADER: &str = "kv-relay-error-reason";
 
 impl RelayErrorReason {
     pub(crate) fn status(self, message: impl Into<String>) -> Status {
@@ -33,7 +33,7 @@ impl RelayErrorReason {
 }
 
 /// Decode a known reason; absent, unknown and unspecified values require code-based fallback.
-pub fn relay_error_reason(status: &Status) -> Option<RelayErrorReason> {
+pub(crate) fn relay_error_reason(status: &Status) -> Option<RelayErrorReason> {
     let value = status
         .metadata()
         .get(RELAY_ERROR_REASON_HEADER)?

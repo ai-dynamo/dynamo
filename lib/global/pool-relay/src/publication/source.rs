@@ -24,13 +24,13 @@ pub(crate) const DEFAULT_SNAPSHOT_ENCODING_CONCURRENCY: usize = 2;
 pub(crate) const DEFAULT_ACTIVE_POOL_STREAMS: usize = 64;
 
 mod private {
-    pub trait Sealed {}
+    pub(crate) trait Sealed {}
 }
 
 /// Stable error categories that publication drivers can map to their transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum PublicationErrorKind {
+pub(crate) enum PublicationErrorKind {
     /// The requested pool is not active.
     NotFound,
     /// The pool is active, but its generation differs from the request.
@@ -52,14 +52,14 @@ pub enum PublicationErrorKind {
 /// Failure to open or advance a pool publication stream.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
-pub struct PublicationError {
+pub(crate) struct PublicationError {
     kind: PublicationErrorKind,
     message: String,
 }
 
 impl PublicationError {
     /// Transport-neutral classification for driver-specific error mapping.
-    pub const fn kind(&self) -> PublicationErrorKind {
+    pub(crate) const fn kind(&self) -> PublicationErrorKind {
         self.kind
     }
 
@@ -119,7 +119,7 @@ impl From<PublicationHubError> for PublicationError {
 /// receive canonical frames and must not interact with actors or publication
 /// hubs directly.
 #[async_trait]
-pub trait RelayPublicationSource: private::Sealed + Send + Sync {
+pub(crate) trait RelayPublicationSource: private::Sealed + Send + Sync {
     /// Identity of the Relay runtime that owns all advertised generations.
     fn relay_identity(&self) -> PoolRelayIdentity;
 

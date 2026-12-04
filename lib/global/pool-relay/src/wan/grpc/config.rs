@@ -61,7 +61,7 @@ impl PoolRelayGrpcConfig {
         }
     }
 
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
         let now = tokio::time::Instant::now();
         for (name, millis) in [
             ("keepalive_interval_ms", self.keepalive_interval_ms),

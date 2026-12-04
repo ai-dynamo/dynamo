@@ -29,10 +29,10 @@ fn validate_identity_text<E>(
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
-pub struct CanonicalModelId(String);
+pub(crate) struct CanonicalModelId(String);
 
 impl CanonicalModelId {
-    pub fn new(value: impl Into<String>) -> Result<Self, CanonicalModelIdError> {
+    pub(crate) fn new(value: impl Into<String>) -> Result<Self, CanonicalModelIdError> {
         validate_identity_text(
             value,
             CanonicalModelIdError::Empty,
@@ -41,7 +41,7 @@ impl CanonicalModelId {
         .map(Self)
     }
 
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -63,7 +63,7 @@ impl<'de> Deserialize<'de> for CanonicalModelId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum CanonicalModelIdError {
+pub(crate) enum CanonicalModelIdError {
     #[error("canonical model ID must not be empty")]
     Empty,
     #[error("canonical model ID must not contain leading or trailing whitespace")]
@@ -72,10 +72,10 @@ pub enum CanonicalModelIdError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
-pub struct ModelAlias(String);
+pub(crate) struct ModelAlias(String);
 
 impl ModelAlias {
-    pub fn new(value: impl Into<String>) -> Result<Self, ModelAliasError> {
+    pub(crate) fn new(value: impl Into<String>) -> Result<Self, ModelAliasError> {
         validate_identity_text(
             value,
             ModelAliasError::Empty,
@@ -84,7 +84,7 @@ impl ModelAlias {
         .map(Self)
     }
 
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -106,7 +106,7 @@ impl<'de> Deserialize<'de> for ModelAlias {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum ModelAliasError {
+pub(crate) enum ModelAliasError {
     #[error("model alias must not be empty")]
     Empty,
     #[error("model alias must not contain leading or trailing whitespace")]
@@ -114,21 +114,21 @@ pub enum ModelAliasError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-pub struct CanonicalModelRegistration {
+pub(crate) struct CanonicalModelRegistration {
     model: CanonicalModelId,
     target: ModelTarget,
     aliases: Vec<ModelAlias>,
 }
 
 impl CanonicalModelRegistration {
-    pub fn new(model: CanonicalModelId, aliases: Vec<ModelAlias>) -> Self {
+    pub(crate) fn new(model: CanonicalModelId, aliases: Vec<ModelAlias>) -> Self {
         let target = ModelTarget::Base {
             base_model: model.clone(),
         };
         Self::with_target(model, target, aliases)
     }
 
-    pub fn with_target(
+    pub(crate) fn with_target(
         model: CanonicalModelId,
         target: ModelTarget,
         mut aliases: Vec<ModelAlias>,
@@ -143,21 +143,21 @@ impl CanonicalModelRegistration {
         }
     }
 
-    pub const fn model(&self) -> &CanonicalModelId {
+    pub(crate) const fn model(&self) -> &CanonicalModelId {
         &self.model
     }
 
-    pub const fn target(&self) -> &ModelTarget {
+    pub(crate) const fn target(&self) -> &ModelTarget {
         &self.target
     }
 
-    pub fn aliases(&self) -> &[ModelAlias] {
+    pub(crate) fn aliases(&self) -> &[ModelAlias] {
         &self.aliases
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum ModelTarget {
+pub(crate) enum ModelTarget {
     Base {
         base_model: CanonicalModelId,
     },
@@ -168,13 +168,13 @@ pub enum ModelTarget {
 }
 
 impl ModelTarget {
-    pub const fn base_model(&self) -> &CanonicalModelId {
+    pub(crate) const fn base_model(&self) -> &CanonicalModelId {
         match self {
             Self::Base { base_model } | Self::Lora { base_model, .. } => base_model,
         }
     }
 
-    pub const fn adapter(&self) -> Option<&CanonicalModelId> {
+    pub(crate) const fn adapter(&self) -> Option<&CanonicalModelId> {
         match self {
             Self::Base { .. } => None,
             Self::Lora { adapter, .. } => Some(adapter),
@@ -189,7 +189,7 @@ impl ModelTarget {
 /// must reject formats they do not implement rather than combining independently versioned steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum KvQueryHashFormat {
+pub(crate) enum KvQueryHashFormat {
     /// Dynamo's canonical block-size windows and rolling sequence hashes.
     DynamoStandardV1,
     /// Dynamo's Eagle windows (`kv_block_size + 1` tokens, striding by `kv_block_size`) and
@@ -198,7 +198,7 @@ pub enum KvQueryHashFormat {
 }
 
 impl KvQueryHashFormat {
-    pub const fn from_enable_eagle(enable_eagle: bool) -> Self {
+    pub(crate) const fn from_enable_eagle(enable_eagle: bool) -> Self {
         if enable_eagle {
             Self::DynamoEagleV1
         } else {
@@ -207,27 +207,27 @@ impl KvQueryHashFormat {
     }
 
     /// Version mixed into Dynamo's cache-semantics identity derivation.
-    pub const fn identity_version(self) -> u16 {
+    pub(crate) const fn identity_version(self) -> u16 {
         match self {
             Self::DynamoStandardV1 => 1,
             Self::DynamoEagleV1 => 2,
         }
     }
 
-    pub const fn is_eagle(self) -> bool {
+    pub(crate) const fn is_eagle(self) -> bool {
         matches!(self, Self::DynamoEagleV1)
     }
 }
 
 /// Query inputs required to reproduce the sequence hashes stored in a pool's CKF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-pub struct KvQuerySemantics {
+pub(crate) struct KvQuerySemantics {
     kv_block_size: u32,
     hash_format: KvQueryHashFormat,
 }
 
 impl KvQuerySemantics {
-    pub const fn new(
+    pub(crate) const fn new(
         kv_block_size: u32,
         hash_format: KvQueryHashFormat,
     ) -> Result<Self, KvQuerySemanticsError> {
@@ -240,11 +240,11 @@ impl KvQuerySemantics {
         })
     }
 
-    pub const fn kv_block_size(self) -> u32 {
+    pub(crate) const fn kv_block_size(self) -> u32 {
         self.kv_block_size
     }
 
-    pub const fn hash_format(self) -> KvQueryHashFormat {
+    pub(crate) const fn hash_format(self) -> KvQueryHashFormat {
         self.hash_format
     }
 }
@@ -265,7 +265,7 @@ impl<'de> Deserialize<'de> for KvQuerySemantics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum KvQuerySemanticsError {
+pub(crate) enum KvQuerySemanticsError {
     #[error("KV query block size must be nonzero")]
     ZeroBlockSize,
 }
@@ -276,7 +276,7 @@ pub enum KvQuerySemanticsError {
 /// unspecified wire value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkerRole {
+pub(crate) enum WorkerRole {
     Prefill,
     Decode,
     Encode,
@@ -285,7 +285,7 @@ pub enum WorkerRole {
 }
 
 impl WorkerRole {
-    pub const fn from_worker_type(worker_type: Option<WorkerType>) -> Self {
+    pub(crate) const fn from_worker_type(worker_type: Option<WorkerType>) -> Self {
         match worker_type {
             Some(WorkerType::Prefill) => Self::Prefill,
             Some(WorkerType::Decode) => Self::Decode,
@@ -295,7 +295,7 @@ impl WorkerRole {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Prefill => "prefill",
             Self::Decode => "decode",
@@ -307,7 +307,7 @@ impl WorkerRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PoolDescriptor {
+pub(crate) struct PoolDescriptor {
     producer: ProducerIdentity,
     serving_endpoint: EndpointId,
     registrations: Arc<[CanonicalModelRegistration]>,
@@ -332,27 +332,27 @@ impl PoolDescriptor {
         }
     }
 
-    pub const fn producer(&self) -> ProducerIdentity {
+    pub(crate) const fn producer(&self) -> ProducerIdentity {
         self.producer
     }
 
-    pub const fn pool_id(&self) -> PoolId {
+    pub(crate) const fn pool_id(&self) -> PoolId {
         self.producer.pool_id()
     }
 
-    pub const fn serving_endpoint(&self) -> &EndpointId {
+    pub(crate) const fn serving_endpoint(&self) -> &EndpointId {
         &self.serving_endpoint
     }
 
-    pub fn registrations(&self) -> &[CanonicalModelRegistration] {
+    pub(crate) fn registrations(&self) -> &[CanonicalModelRegistration] {
         &self.registrations
     }
 
-    pub const fn query_semantics(&self) -> KvQuerySemantics {
+    pub(crate) const fn query_semantics(&self) -> KvQuerySemantics {
         self.query_semantics
     }
 
-    pub fn pool_roles(&self) -> &[WorkerRole] {
+    pub(crate) fn pool_roles(&self) -> &[WorkerRole] {
         &self.pool_roles
     }
 }
@@ -365,24 +365,24 @@ impl PoolDescriptor {
 ///
 /// [`PoolRelay::start`]: super::PoolRelay::start
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-pub struct PoolRelayIdentity {
+pub(crate) struct PoolRelayIdentity {
     drt_instance_id: u64,
     relay_incarnation: u64,
 }
 
 impl PoolRelayIdentity {
-    pub const fn new(drt_instance_id: u64, relay_incarnation: u64) -> Self {
+    pub(crate) const fn new(drt_instance_id: u64, relay_incarnation: u64) -> Self {
         Self {
             drt_instance_id,
             relay_incarnation,
         }
     }
 
-    pub const fn drt_instance_id(self) -> u64 {
+    pub(crate) const fn drt_instance_id(self) -> u64 {
         self.drt_instance_id
     }
 
-    pub const fn relay_incarnation(self) -> u64 {
+    pub(crate) const fn relay_incarnation(self) -> u64 {
         self.relay_incarnation
     }
 }
@@ -403,7 +403,7 @@ impl Clone for PoolCatalogSnapshotPools {
 }
 
 #[derive(Clone)]
-pub struct PoolCatalogSnapshot {
+pub(crate) struct PoolCatalogSnapshot {
     identity: PoolRelayIdentity,
     revision: u64,
     pools: PoolCatalogSnapshotPools,
@@ -447,23 +447,23 @@ impl PoolCatalogSnapshot {
         self.pools.ordered.take();
     }
 
-    pub const fn identity(&self) -> PoolRelayIdentity {
+    pub(crate) const fn identity(&self) -> PoolRelayIdentity {
         self.identity
     }
 
-    pub const fn drt_instance_id(&self) -> u64 {
+    pub(crate) const fn drt_instance_id(&self) -> u64 {
         self.identity.drt_instance_id()
     }
 
-    pub const fn relay_incarnation(&self) -> u64 {
+    pub(crate) const fn relay_incarnation(&self) -> u64 {
         self.identity.relay_incarnation()
     }
 
-    pub const fn revision(&self) -> u64 {
+    pub(crate) const fn revision(&self) -> u64 {
         self.revision
     }
 
-    pub fn pools(&self) -> &[PoolDescriptor] {
+    pub(crate) fn pools(&self) -> &[PoolDescriptor] {
         self.pools
             .ordered
             .get_or_init(|| self.pools.by_id.values().cloned().collect())
@@ -520,32 +520,32 @@ impl Serialize for PoolCatalogSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolIdentitySources {
+pub(crate) struct PoolIdentitySources {
     cache_semantics: IdentitySource,
     routing_scope: IdentitySource,
 }
 
 impl PoolIdentitySources {
-    pub const fn from_pool(pool_id: PoolId) -> Self {
+    pub(crate) const fn from_pool(pool_id: PoolId) -> Self {
         Self {
             cache_semantics: pool_id.indexer_domain().cache_semantics().source(),
             routing_scope: pool_id.indexer_domain().routing_scope().source(),
         }
     }
 
-    pub const fn cache_semantics(self) -> IdentitySource {
+    pub(crate) const fn cache_semantics(self) -> IdentitySource {
         self.cache_semantics
     }
 
-    pub const fn routing_scope(self) -> IdentitySource {
+    pub(crate) const fn routing_scope(self) -> IdentitySource {
         self.routing_scope
     }
 
-    pub const fn relies_on_defaults(self) -> bool {
+    pub(crate) const fn relies_on_defaults(self) -> bool {
         self.is_derived()
     }
 
-    pub const fn is_derived(self) -> bool {
+    pub(crate) const fn is_derived(self) -> bool {
         matches!(self.cache_semantics, IdentitySource::DefaultDerived)
             || matches!(self.routing_scope, IdentitySource::DefaultDerived)
     }

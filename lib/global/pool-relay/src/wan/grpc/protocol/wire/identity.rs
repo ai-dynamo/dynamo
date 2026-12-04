@@ -86,7 +86,7 @@ pub enum WireIdentityError {
 impl WireIdentityError {
     /// Unsupported semantics are not permission to use a default interpretation.
     /// Quarantine the containing pool/topology; keep unrelated supported entries.
-    pub fn is_unsupported(&self) -> bool {
+    pub(crate) fn is_unsupported(&self) -> bool {
         match self {
             Self::PoolIdentityVersion(version) => *version != 0,
             Self::QueryHashFormat(value) | Self::WorkerRole(value) | Self::DataStatus(value) => {

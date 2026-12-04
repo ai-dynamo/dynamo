@@ -4,7 +4,7 @@
 //! Transport encodings and validation shared by Relay producers and consumers.
 
 mod identity;
-pub mod images;
+pub(crate) mod images;
 mod load;
 
 pub use identity::{

@@ -10,7 +10,7 @@ use super::hub::HubSnapshot;
 /// Lets drivers distinguish snapshot bootstrap from live deltas without decoding CBI1.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PublicationFrameKind {
+pub(crate) enum PublicationFrameKind {
     /// One bounded, ordered chunk of a full CKF snapshot.
     SnapshotChunk,
     /// One contiguous CKF delta containing absolute bucket images.
@@ -19,7 +19,7 @@ pub enum PublicationFrameKind {
 
 /// Canonical, transport-independent publication for one producer generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublicationFrame {
+pub(crate) struct PublicationFrame {
     identity: ProducerIdentity,
     base_sequence: u64,
     sequence: u64,
@@ -29,27 +29,27 @@ pub struct PublicationFrame {
 
 impl PublicationFrame {
     /// Producer generation that owns this frame.
-    pub const fn identity(&self) -> ProducerIdentity {
+    pub(crate) const fn identity(&self) -> ProducerIdentity {
         self.identity
     }
 
     /// Sequence that must already be applied before this frame.
-    pub const fn base_sequence(&self) -> u64 {
+    pub(crate) const fn base_sequence(&self) -> u64 {
         self.base_sequence
     }
 
     /// Sequence after this frame is applied.
-    pub const fn sequence(&self) -> u64 {
+    pub(crate) const fn sequence(&self) -> u64 {
         self.sequence
     }
 
     /// Snapshot or delta semantics of this frame.
-    pub const fn kind(&self) -> PublicationFrameKind {
+    pub(crate) const fn kind(&self) -> PublicationFrameKind {
         self.kind
     }
 
     /// Opaque canonical CBI1 payload for transport by a driver.
-    pub const fn payload(&self) -> &Bytes {
+    pub(crate) const fn payload(&self) -> &Bytes {
         &self.payload
     }
 
