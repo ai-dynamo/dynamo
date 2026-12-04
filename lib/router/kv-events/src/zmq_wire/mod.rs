@@ -236,7 +236,9 @@ impl ZmqEventNormalizer {
     /// Opt in only when every downstream consumer supports recurrent checkpoints.
     /// The list must name every recurrent group of the engine: a checkpoint is
     /// published once all of them are resident, and the list also classifies
-    /// removals received before stores.
+    /// removals received before stores. It may also name a sliding-window
+    /// group whose source publishes only resume points; see
+    /// [`Self::reports_checkpoints`].
     pub fn with_recurrent_groups(mut self, groups: Option<Vec<u32>>) -> Self {
         self.recurrent_groups = groups.map(|mut groups| {
             groups.sort_unstable();
@@ -378,11 +380,11 @@ impl ZmqEventNormalizer {
         // what is learned, so this stays the event's kind for the rest of
         // the call.
         let kind = self.resolved_kind(metadata, worker.dp_rank);
+        let recurrent = self.reports_checkpoints(kind);
         let recurrent_group = match kind {
-            Some((group_idx, KvCacheSpecKind::Mamba)) => group_idx,
+            Some((group_idx, _)) if recurrent => group_idx,
             _ => None,
         };
-        let recurrent = matches!(kind, Some((_, KvCacheSpecKind::Mamba)));
         let mut is_lower_tier = false;
         if let Some(m) = raw.medium() {
             match StorageTier::from_kv_medium(m) {
@@ -791,9 +793,28 @@ impl ZmqEventNormalizer {
     /// Group index of an event that belongs to a recurrent state group. Only
     /// these non-main-attention groups are kept; see [`Self::filter_reason`].
     fn recurrent_group(&self, metadata: KvCacheEventMetadata, dp_rank: DpRank) -> Option<u32> {
-        match self.resolved_kind(metadata, dp_rank)? {
-            (group_idx, KvCacheSpecKind::Mamba) => group_idx,
-            _ => None,
+        let kind = self.resolved_kind(metadata, dp_rank);
+        if self.reports_checkpoints(kind) {
+            kind?.0
+        } else {
+            None
+        }
+    }
+
+    /// Whether events of `kind` name points the engine can resume from, and
+    /// so go through [`Self::join_recurrent_groups`]. A recurrent group
+    /// always does. A sliding-window group does only when the worker declared
+    /// it: such a source publishes a block only while the whole window ending
+    /// there is cached (SGLang). vLLM's window groups report every cached
+    /// block instead, and are never declared.
+    fn reports_checkpoints(&self, kind: Option<(Option<u32>, KvCacheSpecKind)>) -> bool {
+        match kind {
+            Some((_, KvCacheSpecKind::Mamba)) => true,
+            Some((Some(group_idx), KvCacheSpecKind::SlidingWindow)) => self
+                .recurrent_groups
+                .as_ref()
+                .is_some_and(|groups| groups.contains(&group_idx)),
+            _ => false,
         }
     }
 
@@ -933,6 +954,11 @@ impl ZmqEventNormalizer {
                 } else {
                     Some(ZmqEventFilterReason::NonMainAttentionGroup)
                 }
+            }
+            // A declared window group names resume points, like a recurrent
+            // group; see `reports_checkpoints`.
+            kind @ Some((_, KvCacheSpecKind::SlidingWindow)) if self.reports_checkpoints(kind) => {
+                None
             }
             Some((_, kind)) if kind.is_main_attention() => None,
             Some((_, KvCacheSpecKind::Unknown)) => Some(ZmqEventFilterReason::UnknownKind),

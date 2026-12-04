@@ -103,6 +103,18 @@ namespace rules. Empty strings are unsalted. LoRA identity remains independent.
 This adds no positional slot. SGLang omits the field when it equals
 `cache_salt`.
 
+### Checkpoint groups
+
+A worker that declares recurrent groups (`recurrent_groups` on the publisher)
+publishes one tagged checkpoint per hash once every declared group holds it.
+Events of a declared group carry its `group_idx` and either the kind `mamba`
+or no kind. A declared group may also have the kind `sliding_window`: its
+source then publishes a block only while the whole window ending at that block
+is cached, so each store names a point the engine can resume from, and removes
+it when any block of that window leaves. The hash and `block_size` are those of
+the attention store. Window groups that are not declared, such as vLLM's, which
+report every cached block, are filtered as non-main attention.
+
 ## Multimodal Span Translation
 
 SGLang caches a multimodal request under the caller's `cache_salt` and shares
