@@ -500,7 +500,7 @@ async def init_llm_worker(
         # never becomes ready. Keep iteration stats off until TRT-LLM skips the
         # heartbeat while asleep.
         logging.warning(
-            "Snapshot mode: disabling iteration metrics and forward-pass "
+            "Snapshot mode: disabling iteration, per-request and forward-pass "
             "metrics publishing for this TRT-LLM worker"
         )
         config.publish_metrics = False
