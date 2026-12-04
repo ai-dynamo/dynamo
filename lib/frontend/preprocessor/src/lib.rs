@@ -4999,6 +4999,19 @@ impl OpenAIPreprocessor {
                 );
                 return None;
             }
+            // vLLM merges adjacent placeholders into one image run, and its KV
+            // events then carry one object for both, so exact routing cannot match.
+            if let Some(image_token_id) = self.routing_image_token_id
+                && token_ids
+                    .windows(2)
+                    .any(|pair| pair[0] == image_token_id && pair[1] == image_token_id)
+            {
+                tracing::debug!(
+                    target: "mm_routing",
+                    "adjacent image placeholders cannot be mapped exactly in vLLM KV events; skipping MM routing info"
+                );
+                return None;
+            }
             // The worker decodes `content_parts` URLs itself, even when the chat
             // path decodes media in the frontend, so use the URL-passthrough policy.
             let dimension_policy = routing_image_dimension_policy(
@@ -14799,6 +14812,17 @@ mod tests {
                 "{name}"
             );
         }
+        assert!(
+            preprocessor
+                .data_url_image_routing(&[7, 10, 10, 8], &[&url, &long_url])
+                .is_none(),
+            "adjacent placeholders merge into one worker image run"
+        );
+        assert!(
+            preprocessor
+                .data_url_image_routing(&[7, 10, 8, 10, 9], &[&url, &long_url])
+                .is_some()
+        );
         preprocessor.routing_prepend_bos = Some(1);
         assert!(
             preprocessor
