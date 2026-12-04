@@ -1909,9 +1909,8 @@ async fn chat_allowed_tools_blocks_disallowed_or_conflicting_backend_calls() {
             .as_mut()
             .unwrap()[0]
             .id = Some("conflicting-id".to_string());
-        // The ID changes after the name was approved and before the arguments
-        // complete, so the named fragment may reach the client but the changed
-        // one must not.
+        // The ID changes after name approval: the named fragment may reach the
+        // client, the changed one must not.
         let mut changed_after_naming = chat_allowed_tools_script("lookup");
         let mut changed = changed_after_naming[2].clone();
         let named = &mut changed_after_naming[2].data.as_mut().unwrap().inner.choices[0];
