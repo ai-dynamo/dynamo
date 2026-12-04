@@ -16,7 +16,7 @@ use axum::body::Body;
 use axum::http::Response;
 use dynamo_discovery::ModelManager;
 use dynamo_discovery::lora::register_lora_allocation_metrics;
-use dynamo_http_server::lifecycle::ServiceObserver;
+use dynamo_http_server::lifecycle::{InflightPermit, ServiceObserver};
 use dynamo_http_server::server::{build_tls_acceptor, listen_socket_addr};
 use dynamo_metrics::frontend_perf::ensure_frontend_perf_metrics_registered_prometheus;
 use dynamo_metrics::request::{Metrics, Registry};
@@ -59,13 +59,17 @@ pub(crate) struct SystemRoutes {
 
 /// Host-driven two-phase lifecycle handle shared with every frontend input.
 ///
-/// Phase 1 (drain): [`Self::drain_token`] cancels and the shared
-/// [`ServiceObserver`] stage becomes `Draining`. Inputs stop admitting or
-/// claiming new work while holding an in-flight permit for work already in flight.
+/// Every input follows one drain contract:
 ///
-/// Phase 2 (stop): once inflight permits drop to zero (or the graceful shutdown
-/// timeout expires), [`Self::wait_for_drain_complete`] resolves with the
-/// remaining connection-close grace period and [`Self::shutdown_token`] cancels.
+/// 1. Drain: [`Self::drain_token`] fires and the shared [`ServiceObserver`] stage
+///    becomes `Draining`. The input stops taking new work: it stops admitting
+///    requests, or stops claiming them.
+/// 2. The host waits until every in-flight permit is dropped, or until the
+///    graceful shutdown timeout. An input takes a permit for each request with
+///    [`Self::acquire_inflight`], so the wait covers the requests of every input.
+/// 3. Stop: [`Self::wait_for_drain_complete`] resolves with the remaining
+///    connection-close grace period and [`Self::shutdown_token`] fires. The input
+///    cancels whatever is still running.
 #[derive(Clone)]
 pub(crate) struct InputLifecycle {
     observer: Arc<ServiceObserver>,
@@ -106,6 +110,13 @@ impl InputLifecycle {
 
     pub(crate) fn observer(&self) -> &Arc<ServiceObserver> {
         &self.observer
+    }
+
+    /// Take the in-flight permit for one request, and hold it until the request is
+    /// done. The host's drain waits for every permit; a request that holds none is
+    /// invisible to that wait and is cut as soon as the drain starts.
+    pub(crate) fn acquire_inflight(&self) -> InflightPermit {
+        self.observer.acquire_inflight()
     }
 
     /// Cancelled as soon as graceful shutdown begins (phase 1).

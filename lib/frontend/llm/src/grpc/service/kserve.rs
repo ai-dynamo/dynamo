@@ -162,6 +162,9 @@ enum TransportLifecycle {
         lifecycle: InputLifecycle,
         /// Fires when the host starts draining.
         drain: CancellationToken,
+        /// Fires when the drain is over: in-flight RPCs are done, or the graceful
+        /// shutdown timeout has passed.
+        stop: CancellationToken,
     },
     /// The standalone [`KserveService`]. Its stage follows the embedded HTTP
     /// service, and nothing ends one of its RPCs early.
@@ -173,6 +176,7 @@ impl TransportLifecycle {
         Self::Hosted {
             lifecycle: lifecycle.clone(),
             drain: lifecycle.drain_token(),
+            stop: lifecycle.shutdown_token(),
         }
     }
 
@@ -188,7 +192,10 @@ impl TransportLifecycle {
     }
 
     fn acquire_inflight(&self) -> InflightPermit {
-        self.observer().acquire_inflight()
+        match self {
+            Self::Hosted { lifecycle, .. } => lifecycle.acquire_inflight(),
+            Self::Standalone(observer) => observer.acquire_inflight(),
+        }
     }
 
     /// A token for one RPC that fires when the host starts draining. It is a child
@@ -198,6 +205,29 @@ impl TransportLifecycle {
             Self::Hosted { drain, .. } => Some(drain.child_token()),
             Self::Standalone(_) => None,
         }
+    }
+
+    /// A token for one RPC that fires when the host's drain is over. A child token,
+    /// as [`Self::drain_started`] returns.
+    fn drain_ended(&self) -> Option<CancellationToken> {
+        match self {
+            Self::Hosted { stop, .. } => Some(stop.child_token()),
+            Self::Standalone(_) => None,
+        }
+    }
+}
+
+/// Run `work` to completion, unless `stopped` completes first. The host fires its
+/// shutdown token only after it has waited for in-flight RPCs as long as the
+/// graceful shutdown timeout allows, so an RPC still running then is cancelled.
+async fn until_stopped<T>(
+    work: impl Future<Output = T>,
+    stopped: impl Future<Output = ()>,
+) -> Result<T, Status> {
+    tokio::select! {
+        biased;
+        output = work => Ok(output),
+        _ = stopped => Err(Status::unavailable("Service is shutting down")),
     }
 }
 
@@ -722,9 +752,11 @@ impl GrpcInferenceService for KserveTransport {
             request,
             self.request_template.as_ref(),
         )?;
-        let reply = infer_request
-            .unary_response(self.state.clone(), &metadata, request_id)
-            .await?;
+        let reply = until_stopped(
+            infer_request.unary_response(self.state.clone(), &metadata, request_id),
+            fired(self.lifecycle.drain_ended()),
+        )
+        .await??;
 
         Ok(Response::new(reply))
     }
@@ -749,13 +781,15 @@ impl GrpcInferenceService for KserveTransport {
         let state = self.state.clone();
         let template = self.request_template.clone();
         let drain = self.lifecycle.drain_started();
+        let stop = self.lifecycle.drain_ended();
         let output = async_stream::try_stream! {
             // Held until the stream ends, and asked for the stage before each message.
             let permit = permit;
-            // Built once for the stream: creating and dropping this future each
-            // lock its token.
+            // Built once for the stream: creating and dropping these futures each
+            // lock their token.
             let drained = fired(drain);
-            tokio::pin!(drained);
+            let stopped = fired(stop);
+            tokio::pin!(drained, stopped);
             // [gluo FIXME] should be able to demux request / response streaming
             // await requests in a separate task until cancellation / completion,
             // and passing AsyncEngineStream for each request to the response stream
@@ -802,11 +836,15 @@ impl GrpcInferenceService for KserveTransport {
                     template.as_ref(),
                 )?;
 
-                let response_stream = infer_request
-                    .stream_response(state.clone(), &metadata, request_id)
-                    .await?;
+                let response_stream = until_stopped(
+                    infer_request.stream_response(state.clone(), &metadata, request_id),
+                    stopped.as_mut(),
+                )
+                .await??;
                 pin_mut!(response_stream);
-                while let Some(response) = response_stream.next().await {
+                while let Some(response) =
+                    until_stopped(response_stream.next(), stopped.as_mut()).await?
+                {
                     yield response?;
                 }
             }
@@ -1331,6 +1369,7 @@ mod drain_tests {
         AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
     };
     use dynamo_runtime::protocols::annotated::Annotated;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::sync::Semaphore;
     use tonic::transport::Channel;
@@ -1338,10 +1377,31 @@ mod drain_tests {
     const MODEL: &str = "gated";
 
     /// A completions engine that answers a request once `release` has a permit for
-    /// it. `started` gets a permit for each request that reaches the engine.
+    /// it. `started` gets a permit for each request that reaches the engine, and
+    /// `dropped_unanswered` is set when a request is dropped before its answer.
     struct GatedEngine {
         started: Arc<Semaphore>,
         release: Arc<Semaphore>,
+        dropped_unanswered: Arc<AtomicBool>,
+    }
+
+    struct Unanswered {
+        dropped: Arc<AtomicBool>,
+        answered: bool,
+    }
+
+    impl Unanswered {
+        fn answer(&mut self) {
+            self.answered = true;
+        }
+    }
+
+    impl Drop for Unanswered {
+        fn drop(&mut self) {
+            if !self.answered {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -1364,9 +1424,14 @@ mod drain_tests {
             }))
             .unwrap();
             let release = self.release.clone();
+            let mut unanswered = Unanswered {
+                dropped: self.dropped_unanswered.clone(),
+                answered: false,
+            };
             self.started.add_permits(1);
             let stream = async_stream::stream! {
                 release.acquire().await.unwrap().forget();
+                unanswered.answer();
                 yield Annotated::from_data(response);
             };
             Ok(ResponseStream::new(Box::pin(stream), context))
@@ -1379,6 +1444,7 @@ mod drain_tests {
         let engine = Arc::new(GatedEngine {
             started: Arc::new(Semaphore::new(0)),
             release: Arc::new(Semaphore::new(0)),
+            dropped_unanswered: Arc::default(),
         });
         core.catalog()
             .add_completions_model(MODEL, "mdc", engine.clone())
@@ -1440,6 +1506,121 @@ mod drain_tests {
         .await
         .expect("the transport must accept connections");
         (client, server)
+    }
+
+    /// Wait until a request has reached the engine.
+    async fn started(engine: &GatedEngine) {
+        tokio::time::timeout(Duration::from_secs(5), engine.started.acquire())
+            .await
+            .expect("the request must reach the engine")
+            .unwrap()
+            .forget();
+    }
+
+    #[tokio::test]
+    async fn an_rpc_in_flight_when_the_drain_starts_completes() {
+        let (core, engine) = core_with_gated_model();
+        let hosted = transport(&core, 0);
+        let controller = core.lifecycle_controller();
+        let rpc = tokio::spawn({
+            let hosted = hosted.clone();
+            async move { hosted.model_infer(Request::new(infer_request())).await }
+        });
+        started(&engine).await;
+
+        controller.start_draining();
+        assert_eq!(
+            controller.inflight_count(),
+            1,
+            "the host's drain must see the RPC"
+        );
+        let refused = hosted
+            .model_infer(Request::new(infer_request()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+
+        engine.release.add_permits(1);
+        let reply = tokio::time::timeout(Duration::from_secs(5), rpc)
+            .await
+            .expect("the RPC in flight must complete")
+            .unwrap();
+        assert!(reply.is_ok(), "{reply:?}");
+        assert!(
+            controller
+                .wait_inflight_zero_or_timeout(Duration::from_secs(5))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn an_rpc_still_running_when_the_drain_ends_is_cancelled() {
+        let (core, engine) = core_with_gated_model();
+        let hosted = transport(&core, 0);
+        let controller = core.lifecycle_controller();
+        let rpc =
+            tokio::spawn(async move { hosted.model_infer(Request::new(infer_request())).await });
+        started(&engine).await;
+
+        // The host's drain sequence, with a timeout the RPC outlasts.
+        controller.start_draining();
+        assert!(
+            !controller
+                .wait_inflight_zero_or_timeout(Duration::from_millis(50))
+                .await,
+            "the RPC must hold the drain until the timeout"
+        );
+        controller.finish_drain(Duration::ZERO);
+
+        let status = tokio::time::timeout(Duration::from_secs(5), rpc)
+            .await
+            .expect("the RPC must be cancelled when the drain ends")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(
+            engine.dropped_unanswered.load(Ordering::SeqCst),
+            "the engine's request must be dropped"
+        );
+        assert_eq!(controller.inflight_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stream_still_answering_when_the_drain_ends_is_cancelled_and_the_transport_stops() {
+        let (core, engine) = core_with_gated_model();
+        let (mut client, server) = serve(&core).await;
+        let (requests, outbound) = tokio::sync::mpsc::channel(1);
+        requests.send(infer_request()).await.unwrap();
+        let mut inbound = client
+            .model_stream_infer(Request::new(tokio_stream::wrappers::ReceiverStream::new(
+                outbound,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        started(&engine).await;
+
+        let controller = core.lifecycle_controller();
+        controller.start_draining();
+        assert!(
+            !controller
+                .wait_inflight_zero_or_timeout(Duration::from_millis(50))
+                .await,
+            "a stream in the middle of a response must hold the drain"
+        );
+        controller.finish_drain(Duration::ZERO);
+
+        let status = tokio::time::timeout(Duration::from_secs(5), inbound.message())
+            .await
+            .expect("the stream must be cancelled when the drain ends")
+            .expect_err("the stream must end with a status");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the transport must stop once the drain is over")
+            .unwrap()
+            .unwrap();
+        drop(requests);
     }
 
     #[tokio::test]
