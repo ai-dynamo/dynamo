@@ -564,6 +564,9 @@ pub enum DiscoverySpec {
         /// Payload codec accepted by this endpoint's request-plane worker.
         /// `None` represents a legacy JSON-only worker.
         request_plane_codec: Option<RequestPlanePayloadCodec>,
+        /// Whether the instance registers ready. `false` keeps it out of automatic routing.
+        /// See [`Instance::ready`](crate::component::Instance::ready).
+        ready: bool,
     },
     Model {
         namespace: String,
@@ -653,6 +656,7 @@ impl DiscoverySpec {
                 transport,
                 device_type,
                 request_plane_codec,
+                ready,
             } => DiscoveryInstance::Endpoint(crate::component::Instance {
                 namespace,
                 component,
@@ -661,6 +665,7 @@ impl DiscoverySpec {
                 transport,
                 device_type,
                 request_plane_codec,
+                ready,
             }),
             Self::Model {
                 namespace,
@@ -1887,6 +1892,7 @@ mod tests {
             transport: TransportType::Nats("worker.generate".to_string()),
             device_type: None,
             request_plane_codec: Some(RequestPlanePayloadCodec::Msgpack),
+            ready: true,
         }
         .into_instance(42);
 
@@ -1914,6 +1920,54 @@ mod tests {
         }
     }
 
+    fn endpoint_with_unready(unready: bool) -> DiscoveryInstance {
+        DiscoverySpec::Endpoint {
+            namespace: "default".to_string(),
+            component: "worker".to_string(),
+            endpoint: "generate".to_string(),
+            transport: TransportType::Nats("worker.generate".to_string()),
+            device_type: None,
+            request_plane_codec: None,
+            ready: !unready,
+        }
+        .into_instance(42)
+    }
+
+    #[test]
+    fn endpoint_ready_round_trips_and_is_omitted_when_true() {
+        // A ready instance serializes exactly as it did before the field existed,
+        // and a record written without the field reads as ready.
+        let ready = serde_json::to_value(endpoint_with_unready(false)).unwrap();
+        assert!(ready.get("ready").is_none());
+        assert_eq!(
+            serde_json::from_value::<DiscoveryInstance>(ready).unwrap(),
+            endpoint_with_unready(false)
+        );
+
+        let unready = serde_json::to_value(endpoint_with_unready(true)).unwrap();
+        assert_eq!(unready["ready"], false);
+        assert_eq!(
+            serde_json::from_value::<DiscoveryInstance>(unready).unwrap(),
+            endpoint_with_unready(true)
+        );
+    }
+
+    #[test]
+    fn an_endpoint_that_turns_ready_is_one_in_place_update() {
+        let unready = endpoint_with_unready(true);
+        let now_ready = endpoint_with_unready(false);
+        let known = HashMap::from([(unready.id(), unready)]);
+
+        let (events, next) = reconcile_discovery_snapshot(
+            &known,
+            HashMap::from([(now_ready.id(), now_ready.clone())]),
+        );
+
+        // No removal: a consumer keeps the instance and everything it built for it.
+        assert_eq!(events, vec![DiscoveryEvent::Added(now_ready.clone())]);
+        assert_eq!(next.get(&now_ready.id()), Some(&now_ready));
+    }
+
     #[test]
     fn matches_routes_by_query_scope() {
         let endpoint = DiscoveryInstance::Endpoint(Instance {
@@ -1924,6 +1978,7 @@ mod tests {
             transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
             device_type: None,
             request_plane_codec: None,
+            ready: true,
         });
         let model = DiscoveryInstance::Model {
             namespace: "ns".to_string(),

@@ -23,6 +23,9 @@ pub struct CandidateSelection {
 
 pub trait HostedCandidatePolicy: Send + Sync {
     /// `Ok(None)` defers to normal selection; policy rejections return `Err`, never fallback.
+    ///
+    /// `pin` is the worker the request names. The policy keeps that worker as the only
+    /// candidate or fails: no other worker answers a request that names its worker.
     fn select(
         &self,
         request: &PreprocessedRequest,

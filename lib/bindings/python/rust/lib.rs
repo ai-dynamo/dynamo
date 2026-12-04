@@ -1371,6 +1371,13 @@ impl Instance {
         })
     }
 
+    /// False while the instance is registered but unready. Automatic routing leaves an
+    /// unready instance out; a request that names it still reaches it.
+    #[getter]
+    fn ready(&self) -> bool {
+        self.inner.ready
+    }
+
     fn __str__(&self) -> String {
         self.inner.to_string()
     }
@@ -2164,15 +2171,17 @@ impl ModelCardInstanceId {
 
 #[pymethods]
 impl Client {
-    /// Get list of current instances.
+    /// Get the IDs of the instances that discovery lists, unready ones included.
+    /// `wait_for_instances()` returns only the ones automatic routing can select.
     /// Replaces endpoint_ids.
     fn instance_ids(&self) -> Vec<u64> {
         self.router.client.instance_ids()
     }
 
-    /// Get a snapshot of the current instances with full transport details.
-    /// Like `instance_ids()`, the result is a snapshot of the watched instance
-    /// set; pair with `wait_for_instances()` to block until instances exist.
+    /// Get a snapshot of the instances that discovery lists, with full transport
+    /// details. Like `instance_ids()`, the result includes unready instances;
+    /// `Instance.ready` tells them apart. Pair with `wait_for_instances()` to block
+    /// until an instance that automatic routing can select exists.
     fn instances(&self) -> Vec<Instance> {
         self.router
             .client
@@ -2182,7 +2191,8 @@ impl Client {
             .collect()
     }
 
-    /// Wait for an instance to be available for work.
+    /// Wait for an instance that automatic routing can select: discovered and ready.
+    /// An unready instance does not end the wait.
     /// Replaces wait_for_endpoints.
     fn wait_for_instances<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let inner = self.router.client.clone();
@@ -2195,8 +2205,9 @@ impl Client {
         })
     }
 
-    /// Wait for exactly one ready endpoint instance whose MDC runtime_data contains
-    /// the requested JSON string value.
+    /// Wait for exactly one discovered endpoint instance whose MDC runtime_data contains
+    /// the requested JSON string value. An unready instance counts, unlike for
+    /// `wait_for_instances`.
     #[pyo3(signature = (key, value, timeout_s=None))]
     fn wait_for_instance_by_runtime_data<'p>(
         &self,
@@ -2268,8 +2279,9 @@ impl Client {
         })
     }
 
-    /// Wait until at least `min_count` ready endpoint instances have MDC runtime_data
-    /// containing the requested JSON string value; returns their sorted worker ids.
+    /// Wait until at least `min_count` discovered endpoint instances have MDC runtime_data
+    /// containing the requested JSON string value; returns their sorted worker ids. An
+    /// unready instance counts, unlike for `wait_for_instances`.
     #[pyo3(signature = (key, value, min_count, timeout_s=None))]
     fn wait_for_instances_by_runtime_data<'p>(
         &self,

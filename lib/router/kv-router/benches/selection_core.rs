@@ -4,7 +4,7 @@
 //! Per-request cost of the shared selection core: one booked selection and its
 //! release, swept over catalog size and router-hint capability.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,7 +37,9 @@ use dynamo_scheduler::host::{
 use dynamo_scheduler::{
     Commitments, HintContext, HintPolicy, HintPolicyConstructor, HintPolicyError,
 };
-use dynamo_scheduler::{RejectThresholdsProvider, WorkerSelectionPolicyFactory};
+use dynamo_scheduler::{
+    RejectThresholdsProvider, WorkerAvailabilityProvider, WorkerSelectionPolicyFactory,
+};
 use dynamo_slot_tracker::BusyThresholds;
 use dynamo_slot_tracker::host::BusyThresholdsHostExt;
 use tokio_util::sync::CancellationToken;
@@ -280,6 +282,44 @@ fn core_with_reject_thresholds(
     )
     .expect("core");
     upsert_workers(runtime, &core, workers, false, false);
+    core
+}
+
+/// A core with `catalog` registered workers, of which the host reports the first `available`
+/// as available. The rest stand for unready workers: they have a config, so they are in the
+/// catalog, and automatic selection must leave them out. Like the reject-threshold core, it
+/// runs without KV events and listens on no socket.
+fn core_with_available_workers(
+    runtime: &tokio::runtime::Runtime,
+    catalog: u64,
+    available: u64,
+    queue_gate: bool,
+) -> SelectionCore {
+    let config = KvRouterConfig {
+        use_kv_events: false,
+        router_queue_threshold: queue_gate.then_some(1.0),
+        ..Default::default()
+    };
+    // One shared set, as the runtime client hands out: the scheduler caches what it derives
+    // from the set by `Arc` pointer.
+    let available: Arc<HashSet<u64>> = Arc::new((1..=available).collect());
+    let available_workers: WorkerAvailabilityProvider = Arc::new(move |_| Some(available.clone()));
+    let core = local_selection_core_with_host(
+        config,
+        1,
+        CancellationToken::new(),
+        SelectionCacheConfig::default(),
+        reference_policy_factory(),
+        SelectionHost {
+            load: HostLoad {
+                available_workers: Some(available_workers),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("core");
+    upsert_workers(runtime, &core, catalog, false, false);
     core
 }
 
@@ -530,11 +570,53 @@ fn bench_reject_thresholds(c: &mut Criterion) {
     group.finish();
 }
 
+/// What an admission pays for workers that are in the catalog and not available, which is
+/// what unready workers are. `catalogN_availableM` registers N workers and reports M of them
+/// as available; compare it with `catalogM_availableM`, which registers only those M.
+fn bench_unavailable_workers(c: &mut Criterion) {
+    let mut group = c.benchmark_group("selection_core/unavailable_workers");
+    group.measurement_time(Duration::from_secs(5));
+    group.throughput(Throughput::Elements(1));
+    for &(catalog, available) in &[
+        (4096u64, 4096u64),
+        (4096, 3686),
+        (3686, 3686),
+        (4096, 2048),
+        (2048, 2048),
+    ] {
+        for queue_gate in [false, true] {
+            let runtime = runtime();
+            let core = core_with_available_workers(&runtime, catalog, available, queue_gate);
+            let mut sequence = 0u64;
+            group.bench_with_input(
+                BenchmarkId::new(
+                    if queue_gate { "queue_gate" } else { "no_gate" },
+                    format!("catalog{catalog}_available{available}"),
+                ),
+                &core,
+                |b, core| {
+                    b.iter(|| {
+                        sequence += 1;
+                        let id = format!("unavailable-{sequence}");
+                        let request = reserve_request(id.clone());
+                        runtime.block_on(async {
+                            core.select_and_reserve(request).await.expect("reserve");
+                            core.free_reservation(&id).await.expect("free");
+                        });
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_select_and_reserve,
     bench_fetch_sources,
     bench_queue_gate,
-    bench_reject_thresholds
+    bench_reject_thresholds,
+    bench_unavailable_workers
 );
 criterion_main!(benches);

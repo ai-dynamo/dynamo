@@ -117,16 +117,68 @@ impl EndpointDiscoverySource {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RoutingInstanceCounts {
     pub discovered: usize,
+    /// Discovered instances that are unready.
+    pub unready: usize,
     pub routable: usize,
     pub overloaded: usize,
-    /// IDs not currently reported overloaded, derived from `discovered - overloaded`.
+    /// IDs not currently reported overloaded, derived from `routable - overloaded`.
     pub free: usize,
 }
 
+/// The instances a request may be dispatched to when it names its worker.
+///
+/// Automatic routing uses only the routable subset, `ids - unready`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DispatchableInstances {
+    /// Sorted IDs of discovered instances that local fault detection has not inhibited.
+    ids: Vec<u64>,
+    /// Sorted subset of `ids` that is unready.
+    unready: Vec<u64>,
+}
+
+impl DispatchableInstances {
+    /// Build the set from IDs in any order. The IDs are sorted and deduplicated, and an
+    /// unready ID that is not in `ids` is dropped.
+    pub fn new(mut ids: Vec<u64>, mut unready: Vec<u64>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        unready.sort_unstable();
+        unready.dedup();
+        unready.retain(|id| ids.binary_search(id).is_ok());
+        Self { ids, unready }
+    }
+
+    /// The IDs of the dispatchable instances, sorted.
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+
+    pub fn contains(&self, instance_id: u64) -> bool {
+        self.ids.binary_search(&instance_id).is_ok()
+    }
+
+    pub fn is_unready(&self, instance_id: u64) -> bool {
+        self.unready.binary_search(&instance_id).is_ok()
+    }
+}
+
+/// One routing snapshot of an endpoint's instances.
+///
+/// The sets nest: `discovered >= dispatchable >= routable >= free`.
+///
+/// - `dispatchable` is `discovered` minus the instances local fault detection inhibited.
+/// - `routable` is `dispatchable` minus the unready instances. Automatic routing selects from it.
+/// - `free` is `routable` minus the overloaded instances.
+///
+/// The instance lists are shared slices: they change only with discovery or fault detection,
+/// so a rebuild that changes only overload state reuses them.
 #[derive(Clone, Debug)]
 pub(crate) struct RoutingInstances {
-    discovered_ids: Vec<u64>,
-    routable_ids: Vec<u64>,
+    discovered_ids: Arc<[u64]>,
+    /// Discovered instances that are unready.
+    unready_ids: Arc<[u64]>,
+    dispatchable_ids: Arc<[u64]>,
+    routable_ids: Arc<[u64]>,
     monitor_overloaded_ids: HashSet<u64>,
     request_overload_deadlines: HashMap<u64, Instant>,
     next_request_overload_expiry: Option<Instant>,
@@ -144,11 +196,12 @@ pub(crate) struct RoutingInstances {
 }
 
 impl RoutingInstances {
-    fn new(discovered_ids: Vec<u64>) -> Self {
+    fn new(discovered_ids: Vec<u64>, unready_ids: Vec<u64>) -> Self {
         let availability_initialized = !discovered_ids.is_empty();
         Self::from_parts(
             discovered_ids.clone(),
             discovered_ids,
+            unready_ids,
             HashSet::new(),
             HashMap::new(),
             availability_initialized,
@@ -157,23 +210,30 @@ impl RoutingInstances {
 
     fn from_parts(
         mut discovered_ids: Vec<u64>,
-        mut routable_ids: Vec<u64>,
+        mut dispatchable_ids: Vec<u64>,
+        mut unready_ids: Vec<u64>,
         monitor_overloaded_ids: HashSet<u64>,
         request_overload_deadlines: HashMap<u64, Instant>,
         availability_initialized: bool,
     ) -> Self {
         discovered_ids.sort_unstable();
         discovered_ids.dedup();
-        routable_ids.sort_unstable();
-        routable_ids.dedup();
-        let mut overloaded_ids = monitor_overloaded_ids.clone();
+        dispatchable_ids.sort_unstable();
+        dispatchable_ids.dedup();
+        unready_ids.sort_unstable();
+        unready_ids.dedup();
+        unready_ids.retain(|id| discovered_ids.binary_search(id).is_ok());
+        let routable_ids = Self::derive_routable_ids(&dispatchable_ids, &unready_ids);
+        let overloaded_ids =
+            Self::effective_overloaded_ids(&monitor_overloaded_ids, &request_overload_deadlines);
         let next_request_overload_expiry = request_overload_deadlines.values().min().copied();
-        overloaded_ids.extend(request_overload_deadlines.keys().copied());
         let free_ids = Self::derive_free_ids(&routable_ids, &overloaded_ids);
         let routable_id_set = Arc::new(routable_ids.iter().copied().collect());
         Self {
-            discovered_ids,
-            routable_ids,
+            discovered_ids: discovered_ids.into(),
+            unready_ids: unready_ids.into(),
+            dispatchable_ids: dispatchable_ids.into(),
+            routable_ids: routable_ids.into(),
             monitor_overloaded_ids,
             request_overload_deadlines,
             next_request_overload_expiry,
@@ -184,8 +244,76 @@ impl RoutingInstances {
         }
     }
 
+    /// Overload changes on the request path, so this shares the instance lists and the ID set
+    /// and recomputes only the overloaded and free IDs.
+    fn with_overload(
+        &self,
+        monitor_overloaded_ids: HashSet<u64>,
+        request_overload_deadlines: HashMap<u64, Instant>,
+    ) -> Self {
+        let overloaded_ids =
+            Self::effective_overloaded_ids(&monitor_overloaded_ids, &request_overload_deadlines);
+        Self {
+            discovered_ids: Arc::clone(&self.discovered_ids),
+            unready_ids: Arc::clone(&self.unready_ids),
+            dispatchable_ids: Arc::clone(&self.dispatchable_ids),
+            routable_ids: Arc::clone(&self.routable_ids),
+            next_request_overload_expiry: request_overload_deadlines.values().min().copied(),
+            free_ids: Self::derive_free_ids(&self.routable_ids, &overloaded_ids),
+            monitor_overloaded_ids,
+            request_overload_deadlines,
+            overloaded_ids: Arc::new(overloaded_ids),
+            routable_id_set: Arc::clone(&self.routable_id_set),
+            availability_initialized: self.availability_initialized,
+        }
+    }
+
+    /// A worker turning ready or unready leaves the discovered and dispatchable instances as
+    /// they are, so this shares both lists and recomputes the unready, routable and free IDs.
+    fn with_unready(&self, mut unready_ids: Vec<u64>) -> Self {
+        unready_ids.sort_unstable();
+        unready_ids.dedup();
+        unready_ids.retain(|id| self.discovered_ids.binary_search(id).is_ok());
+        let routable_ids = Self::derive_routable_ids(&self.dispatchable_ids, &unready_ids);
+        let free_ids = Self::derive_free_ids(&routable_ids, &self.overloaded_ids);
+        let routable_id_set = Arc::new(routable_ids.iter().copied().collect());
+        Self {
+            discovered_ids: Arc::clone(&self.discovered_ids),
+            unready_ids: unready_ids.into(),
+            dispatchable_ids: Arc::clone(&self.dispatchable_ids),
+            routable_ids: routable_ids.into(),
+            monitor_overloaded_ids: self.monitor_overloaded_ids.clone(),
+            request_overload_deadlines: self.request_overload_deadlines.clone(),
+            next_request_overload_expiry: self.next_request_overload_expiry,
+            overloaded_ids: Arc::clone(&self.overloaded_ids),
+            free_ids,
+            routable_id_set,
+            availability_initialized: self.availability_initialized,
+        }
+    }
+
+    fn with_dispatchable(&self, dispatchable_ids: Vec<u64>) -> Self {
+        Self::from_parts(
+            self.discovered_ids.to_vec(),
+            dispatchable_ids,
+            self.unready_ids.to_vec(),
+            self.monitor_overloaded_ids.clone(),
+            self.request_overload_deadlines.clone(),
+            self.availability_initialized,
+        )
+    }
+
     pub(crate) fn discovered_ids(&self) -> &[u64] {
         &self.discovered_ids
+    }
+
+    /// Instances a request that names its worker may be dispatched to, unready ones included.
+    pub(crate) fn dispatchable_ids(&self) -> &[u64] {
+        &self.dispatchable_ids
+    }
+
+    pub(crate) fn is_unready(&self, instance_id: u64) -> bool {
+        self.unready_ids.binary_search(&instance_id).is_ok()
     }
 
     pub(crate) fn routable_ids(&self) -> &[u64] {
@@ -197,6 +325,18 @@ impl RoutingInstances {
             .then(|| Arc::clone(&self.routable_id_set))
     }
 
+    fn dispatchable_instances(&self) -> DispatchableInstances {
+        DispatchableInstances {
+            unready: self
+                .unready_ids
+                .iter()
+                .copied()
+                .filter(|id| self.dispatchable_ids.binary_search(id).is_ok())
+                .collect(),
+            ids: self.dispatchable_ids.to_vec(),
+        }
+    }
+
     pub(crate) fn free_ids(&self) -> &[u64] {
         &self.free_ids
     }
@@ -204,6 +344,7 @@ impl RoutingInstances {
     pub(crate) fn counts(&self) -> RoutingInstanceCounts {
         RoutingInstanceCounts {
             discovered: self.discovered_ids.len(),
+            unready: self.unready_ids.len(),
             routable: self.routable_ids.len(),
             overloaded: self.overloaded_ids.len(),
             free: self.free_ids.len(),
@@ -222,8 +363,8 @@ impl RoutingInstances {
         Some(Arc::clone(&self.overloaded_ids))
     }
 
-    /// This rebuild of `previous`, sharing its overloaded and routable sets when the
-    /// rebuild left them unchanged.
+    /// This rebuild of `previous`, sharing its overloaded and routable sets when the rebuild
+    /// left them unchanged.
     fn sharing_unchanged_sets(mut self, previous: &Self) -> Self {
         if self.overloaded_ids == previous.overloaded_ids {
             self.overloaded_ids = Arc::clone(&previous.overloaded_ids);
@@ -234,7 +375,7 @@ impl RoutingInstances {
         self
     }
 
-    fn reconcile_discovered(&self, discovered_ids: Vec<u64>) -> Self {
+    fn reconcile_discovered(&self, discovered_ids: Vec<u64>, unready_ids: Vec<u64>) -> Self {
         let old_discovered_ids = self.discovered_ids.iter().copied().collect::<HashSet<_>>();
         let new_discovered_ids = discovered_ids.iter().copied().collect::<HashSet<_>>();
         let mut monitor_overloaded_ids = self.monitor_overloaded_ids.clone();
@@ -248,50 +389,45 @@ impl RoutingInstances {
         Self::from_parts(
             discovered_ids.clone(),
             discovered_ids,
+            unready_ids,
             monitor_overloaded_ids,
             request_overload_deadlines,
             availability_initialized,
         )
     }
 
-    fn report_instance_down(&self, instance_id: u64) -> Self {
-        let routable_ids: Vec<u64> = self
-            .routable_ids
-            .iter()
-            .copied()
-            .filter(|id| *id != instance_id)
-            .collect();
+    /// Apply a discovery update. An update that leaves the discovered IDs unchanged, such as
+    /// an instance turning ready, keeps an instance that `report_instance_down` removed out of
+    /// the dispatchable IDs: the periodic reconciliation restores it. A change in membership
+    /// restores every instance.
+    fn update_discovered(&self, mut discovered_ids: Vec<u64>, unready_ids: Vec<u64>) -> Self {
+        discovered_ids.sort_unstable();
+        discovered_ids.dedup();
+        if discovered_ids != *self.discovered_ids {
+            return self.reconcile_discovered(discovered_ids, unready_ids);
+        }
+        self.with_unready(unready_ids)
+    }
 
-        Self::from_parts(
-            self.discovered_ids.clone(),
-            routable_ids,
-            self.monitor_overloaded_ids.clone(),
-            self.request_overload_deadlines.clone(),
-            self.availability_initialized,
+    fn report_instance_down(&self, instance_id: u64) -> Self {
+        self.with_dispatchable(
+            self.dispatchable_ids
+                .iter()
+                .copied()
+                .filter(|id| *id != instance_id)
+                .collect(),
         )
     }
 
+    /// Replace the dispatchable set. Routable and free IDs are recomputed from it, so unready
+    /// instances stay out of both.
     #[cfg(any(test, feature = "testing"))]
-    fn override_routable_ids(&self, routable_ids: Vec<u64>) -> Self {
-        // Route through from_parts so `free_ids` is recomputed from the new
-        // routable set instead of carrying the stale value forward.
-        Self::from_parts(
-            self.discovered_ids.clone(),
-            routable_ids,
-            self.monitor_overloaded_ids.clone(),
-            self.request_overload_deadlines.clone(),
-            self.availability_initialized,
-        )
+    fn override_dispatchable_ids(&self, dispatchable_ids: Vec<u64>) -> Self {
+        self.with_dispatchable(dispatchable_ids)
     }
 
     fn set_overloaded(&self, overloaded_ids: HashSet<u64>) -> Self {
-        Self::from_parts(
-            self.discovered_ids.clone(),
-            self.routable_ids.clone(),
-            overloaded_ids,
-            HashMap::new(),
-            self.availability_initialized,
-        )
+        self.with_overload(overloaded_ids, HashMap::new())
     }
 
     /// Add a single instance to the overloaded set (immediate
@@ -300,12 +436,9 @@ impl RoutingInstances {
     fn mark_overloaded_until(&self, instance_id: u64, deadline: Instant) -> Self {
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines.insert(instance_id, deadline);
-        Self::from_parts(
-            self.discovered_ids.clone(),
-            self.routable_ids.clone(),
+        self.with_overload(
             self.monitor_overloaded_ids.clone(),
             request_overload_deadlines,
-            self.availability_initialized,
         )
     }
 
@@ -317,12 +450,9 @@ impl RoutingInstances {
     fn clear_expired_request_overloads(&self, now: Instant) -> Self {
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines.retain(|_, deadline| *deadline > now);
-        Self::from_parts(
-            self.discovered_ids.clone(),
-            self.routable_ids.clone(),
+        self.with_overload(
             self.monitor_overloaded_ids.clone(),
             request_overload_deadlines,
-            self.availability_initialized,
         )
     }
 
@@ -331,13 +461,29 @@ impl RoutingInstances {
         monitor_overloaded_ids.retain(|id| !removed_ids.contains(id));
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines.retain(|id, _| !removed_ids.contains(id));
-        Self::from_parts(
-            self.discovered_ids.clone(),
-            self.routable_ids.clone(),
-            monitor_overloaded_ids,
-            request_overload_deadlines,
-            self.availability_initialized,
-        )
+        self.with_overload(monitor_overloaded_ids, request_overload_deadlines)
+    }
+
+    /// The monitor-reported and the request-path overloaded IDs, combined.
+    fn effective_overloaded_ids(
+        monitor_overloaded_ids: &HashSet<u64>,
+        request_overload_deadlines: &HashMap<u64, Instant>,
+    ) -> HashSet<u64> {
+        let mut overloaded_ids = monitor_overloaded_ids.clone();
+        overloaded_ids.extend(request_overload_deadlines.keys().copied());
+        overloaded_ids
+    }
+
+    fn derive_routable_ids(dispatchable_ids: &[u64], unready_ids: &[u64]) -> Vec<u64> {
+        if unready_ids.is_empty() {
+            return dispatchable_ids.to_vec();
+        }
+
+        dispatchable_ids
+            .iter()
+            .copied()
+            .filter(|id| unready_ids.binary_search(id).is_err())
+            .collect()
     }
 
     fn derive_free_ids(routable_ids: &[u64], overloaded_ids: &HashSet<u64>) -> Vec<u64> {
@@ -358,26 +504,43 @@ struct RoutingInstancesState {
     snapshot: ArcSwap<RoutingInstances>,
     update_lock: StdMutex<()>,
     instance_avail_tx: tokio::sync::watch::Sender<Vec<u64>>,
+    instance_dispatch_tx: tokio::sync::watch::Sender<DispatchableInstances>,
 }
 
 impl RoutingInstancesState {
-    fn new(discovered_ids: Vec<u64>) -> (Self, tokio::sync::watch::Receiver<Vec<u64>>) {
-        let snapshot = RoutingInstances::new(discovered_ids);
+    fn new(
+        discovered_ids: Vec<u64>,
+        unready_ids: Vec<u64>,
+    ) -> (Self, tokio::sync::watch::Receiver<Vec<u64>>) {
+        let snapshot = RoutingInstances::new(discovered_ids, unready_ids);
         let (instance_avail_tx, instance_avail_rx) =
             tokio::sync::watch::channel(snapshot.routable_ids().to_vec());
+        let (instance_dispatch_tx, _) =
+            tokio::sync::watch::channel(snapshot.dispatchable_instances());
         (
             Self {
                 snapshot: ArcSwap::from_pointee(snapshot),
                 update_lock: StdMutex::new(()),
                 instance_avail_tx,
+                instance_dispatch_tx,
             },
             instance_avail_rx,
         )
     }
 
+    /// The latest snapshot as it is, without expiring request-path overload marks. For
+    /// readers of the instance lists, which an expiry never changes.
+    fn load(&self) -> arc_swap::Guard<Arc<RoutingInstances>> {
+        self.snapshot.load()
+    }
+
     fn snapshot(&self) -> arc_swap::Guard<Arc<RoutingInstances>> {
-        let now = Instant::now();
         let current = self.snapshot.load();
+        // The clock is read only while a request-path overload mark is pending.
+        if current.next_request_overload_expiry.is_none() {
+            return current;
+        }
+        let now = Instant::now();
         if !current.has_expired_request_overload(now) {
             return current;
         }
@@ -405,22 +568,43 @@ impl RoutingInstancesState {
     fn update(
         &self,
         update: impl FnOnce(&RoutingInstances) -> RoutingInstances,
-        publish_routable_ids: bool,
+        publish_instances: bool,
     ) -> Arc<RoutingInstances> {
         let _guard = self.update_lock.lock().unwrap();
         let current = self.snapshot.load();
         let next = Arc::new(update(&current).sharing_unchanged_sets(&current));
         self.snapshot.store(next.clone());
-        if publish_routable_ids {
-            self.publish_routable_ids(&next);
+        if publish_instances {
+            self.publish_instances(&next);
         }
         next
     }
 
-    fn publish_routable_ids(&self, routing_instances: &RoutingInstances) {
+    fn publish_instances(&self, routing_instances: &RoutingInstances) {
         let _ = self
             .instance_avail_tx
             .send(routing_instances.routable_ids().to_vec());
+        let dispatchable = routing_instances.dispatchable_instances();
+        self.instance_dispatch_tx.send_if_modified(|current| {
+            if *current == dispatchable {
+                return false;
+            }
+            *current = dispatchable;
+            true
+        });
+    }
+
+    /// Resolves once no receiver of either instance watch remains.
+    async fn watchers_closed(&self) {
+        tokio::join!(
+            self.instance_avail_tx.closed(),
+            self.instance_dispatch_tx.closed()
+        );
+    }
+
+    fn has_watchers(&self) -> bool {
+        self.instance_avail_tx.receiver_count() > 0
+            || self.instance_dispatch_tx.receiver_count() > 0
     }
 
     fn routable_ids(&self) -> Vec<u64> {
@@ -444,6 +628,16 @@ impl RoutingInstancesState {
     }
 
     fn report_instance_down(&self, instance_id: u64) {
+        // Every request that fails on a worker reports it. Only the first report changes the
+        // snapshot, so the others neither rebuild nor republish it.
+        if self
+            .load()
+            .dispatchable_ids()
+            .binary_search(&instance_id)
+            .is_err()
+        {
+            return;
+        }
         self.update(|current| current.report_instance_down(instance_id), true);
     }
 
@@ -501,16 +695,31 @@ impl RoutingInstancesState {
         );
     }
 
-    fn reconcile_discovered(&self, discovered_ids: Vec<u64>) -> Arc<RoutingInstances> {
+    fn reconcile_discovered(
+        &self,
+        discovered_ids: Vec<u64>,
+        unready_ids: Vec<u64>,
+    ) -> Arc<RoutingInstances> {
         self.update(
-            move |current| current.reconcile_discovered(discovered_ids),
+            move |current| current.reconcile_discovered(discovered_ids, unready_ids),
+            true,
+        )
+    }
+
+    fn update_discovered(
+        &self,
+        discovered_ids: Vec<u64>,
+        unready_ids: Vec<u64>,
+    ) -> Arc<RoutingInstances> {
+        self.update(
+            move |current| current.update_discovered(discovered_ids, unready_ids),
             true,
         )
     }
 
     #[cfg(any(test, feature = "testing"))]
-    fn override_routable_ids(&self, ids: Vec<u64>) {
-        self.update(move |current| current.override_routable_ids(ids), true);
+    fn override_dispatchable_ids(&self, ids: Vec<u64>) {
+        self.update(move |current| current.override_dispatchable_ids(ids), true);
     }
 }
 
@@ -530,6 +739,19 @@ pub struct Client {
     /// This ensures instances removed via `report_instance_down` are eventually restored.
     /// A zero value disables local worker inhibition.
     reconcile_interval: Duration,
+}
+
+fn instance_and_unready_ids(instances: &[Instance]) -> (Vec<u64>, Vec<u64>) {
+    let mut ids = Vec::with_capacity(instances.len());
+    let mut unready_ids = Vec::new();
+    for instance in instances {
+        let id = instance.id();
+        ids.push(id);
+        if !instance.ready {
+            unready_ids.push(id);
+        }
+    }
+    (ids, unready_ids)
 }
 
 impl Client {
@@ -591,12 +813,10 @@ impl Client {
         // callers who proceed immediately after wait_for_instances (which reads
         // instance_source directly) will also find instances in instance_avail
         // (which is read by the routing methods like random/round_robin).
-        let initial_ids: Vec<u64> = instance_source
-            .borrow()
-            .iter()
-            .map(|instance| instance.id())
-            .collect();
-        let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
+        let (initial_ids, initial_unready_ids) =
+            instance_and_unready_ids(&instance_source.borrow());
+        let (routing_instances, instance_avail_owner) =
+            RoutingInstancesState::new(initial_ids, initial_unready_ids);
         let client = Client {
             endpoint: endpoint.clone(),
             endpoint_discovery_source,
@@ -638,14 +858,28 @@ impl Client {
     /// Whether the latest discovery snapshot contains this instance, including inhibited workers.
     pub fn is_instance_discovered(&self, instance_id: u64) -> bool {
         self.routing_instances
-            .snapshot()
+            .load()
             .discovered_ids()
             .binary_search(&instance_id)
             .is_ok()
     }
 
+    /// Instances that automatic routing may select: discovered, not inhibited by local fault
+    /// detection and ready.
     pub fn instance_ids_avail(&self) -> Vec<u64> {
         self.routing_instances.routable_ids()
+    }
+
+    /// Instances a request that names its worker may be dispatched to. Unlike
+    /// [`Self::instance_ids_avail`], this includes unready instances.
+    pub fn instance_ids_dispatchable(&self) -> Vec<u64> {
+        self.routing_instances.load().dispatchable_ids().to_vec()
+    }
+
+    /// Whether the latest discovery snapshot marks this instance as unready, so out of automatic
+    /// routing.
+    pub fn is_instance_unready(&self, instance_id: u64) -> bool {
+        self.routing_instances.load().is_unready(instance_id)
     }
 
     /// Routable instance ids excluding those currently flagged overloaded — the set used
@@ -665,6 +899,14 @@ impl Client {
     /// Get a watcher for available instance IDs
     pub fn instance_avail_watcher(&self) -> tokio::sync::watch::Receiver<Vec<u64>> {
         self.instance_avail_owner.as_ref().clone()
+    }
+
+    /// Get a watcher for the dispatchable instances, with the unready ones marked.
+    ///
+    /// Use it where a request that names its worker must reach an unready instance. Automatic
+    /// routing should use [`Self::instance_avail_watcher`], which leaves unready instances out.
+    pub fn instance_dispatch_watcher(&self) -> tokio::sync::watch::Receiver<DispatchableInstances> {
+        self.routing_instances.instance_dispatch_tx.subscribe()
     }
 
     /// Create a client view whose routable instances are restricted by a caller-owned
@@ -697,7 +939,7 @@ impl Client {
             endpoint_instances.borrow().as_slice(),
             admitted_ids.borrow().as_slice(),
         );
-        let initial_ids = initial.iter().map(Instance::id).collect::<Vec<_>>();
+        let (initial_ids, initial_unready_ids) = instance_and_unready_ids(&initial);
         let (instance_tx, instance_rx) = tokio::sync::watch::channel(initial);
         let updater_cancel = cancel_token.clone();
 
@@ -729,7 +971,8 @@ impl Client {
             }
         });
 
-        let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
+        let (routing_instances, instance_avail_owner) =
+            RoutingInstancesState::new(initial_ids, initial_unready_ids);
         let client = Self {
             endpoint: self.endpoint.clone(),
             endpoint_discovery_source: self.endpoint_discovery_source.clone(),
@@ -766,7 +1009,10 @@ impl Client {
         }
     }
 
-    /// Wait for at least one Instance to be available for this Endpoint
+    /// Wait for at least one discovered instance of this endpoint, ready or not.
+    ///
+    /// To wait for an instance that automatic routing can select, use
+    /// [`Self::wait_for_routable_instances`], as the Python `Client.wait_for_instances` does.
     pub async fn wait_for_instances(&self) -> Result<Vec<Instance>> {
         tracing::trace!(
             "wait_for_instances: Starting wait for endpoint: {}",
@@ -791,7 +1037,8 @@ impl Client {
         Ok(instances)
     }
 
-    /// Wait for at least one discovered instance to be published as routable.
+    /// Wait for at least one discovered instance to be published as routable. An unready
+    /// instance does not end the wait.
     pub async fn wait_for_routable_instances(&self) -> Result<Vec<Instance>> {
         tracing::trace!(
             endpoint = %self.endpoint.id(),
@@ -802,12 +1049,14 @@ impl Client {
         loop {
             // Discovery and routing publish on separate tasks. Returning only
             // after their views overlap prevents a subsequent route seeing no workers.
+            // Discovery can already report an instance as unready while the routable IDs
+            // still list it, so the record has to be ready as well.
             let instances: Vec<Instance> = {
                 let available = available.borrow_and_update();
                 discovered
                     .borrow_and_update()
                     .iter()
-                    .filter(|instance| available.contains(&instance.id()))
+                    .filter(|instance| instance.ready && available.contains(&instance.id()))
                     .cloned()
                     .collect()
             };
@@ -880,23 +1129,24 @@ impl Client {
         self.routing_instances.overloaded_ids()
     }
 
-    /// Workers currently eligible for selection: discovered and not locally
-    /// inhibited by [`Self::report_instance_down`].
+    /// Workers currently eligible for automatic selection: discovered, not locally
+    /// inhibited by [`Self::report_instance_down`], and ready.
     ///
     /// This hard-availability snapshot is separate from transient overload.
     /// `None` means this client has not discovered an instance yet. After the
     /// first discovery, `Some` is authoritative, including `Some(empty)` when
-    /// the last previously discovered worker is removed.
+    /// the last previously discovered worker is removed or every discovered
+    /// worker is unready.
     pub fn available_instance_ids(&self) -> Option<Arc<HashSet<u64>>> {
         self.routing_instances.available_ids()
     }
 
     /// Monitor the key-value instance source and update instance_avail.
     ///
-    /// This function also performs periodic reconciliation: if `instance_source` hasn't
-    /// changed for `reconcile_interval`, we reset `instance_avail` to match
-    /// `instance_source`. This ensures instances removed via `report_instance_down`
-    /// are eventually restored even if the discovery source doesn't emit updates.
+    /// This function also performs periodic reconciliation: every `reconcile_interval`, we
+    /// reset `instance_avail` to match `instance_source`. This ensures instances removed via
+    /// `report_instance_down` are restored. A discovery update restores them earlier only
+    /// when it changes the membership: an instance that turns ready or unready does not.
     ///
     /// The spawned task runs until `cancel_token` cancels. A caller that wants
     /// this task to outlive nothing shorter than the process should pass
@@ -914,14 +1164,21 @@ impl Client {
         let endpoint_id = self.endpoint.id();
         tokio::task::spawn(async move {
             let mut rx = instance_source.as_ref().clone();
+            // The first pass and each periodic reconciliation restore the instances that
+            // `report_instance_down` removed. A discovery update in between restores them only
+            // when it changes the membership. The timer runs across those updates, so frequent
+            // ones cannot postpone the reconciliation.
+            let mut restore_inhibited = true;
+            let periodic_reconcile = tokio::time::sleep(reconcile_interval);
+            tokio::pin!(periodic_reconcile);
             while !cancel_token.is_cancelled() {
-                let instance_ids: Vec<u64> = rx
-                    .borrow_and_update()
-                    .iter()
-                    .map(|instance| instance.id())
-                    .collect();
+                let (instance_ids, unready_ids) = instance_and_unready_ids(&rx.borrow_and_update());
 
-                let snapshot = routing_instances.reconcile_discovered(instance_ids);
+                let snapshot = if std::mem::take(&mut restore_inhibited) {
+                    routing_instances.reconcile_discovered(instance_ids, unready_ids)
+                } else {
+                    routing_instances.update_discovered(instance_ids, unready_ids)
+                };
 
                 // Clean up stale occupancy counters for instances that no longer exist.
                 if prune_shared_occupancy {
@@ -936,7 +1193,12 @@ impl Client {
 
                 tokio::select! {
                     _ = cancel_token.cancelled() => break,
-                    _ = routing_instances.instance_avail_tx.closed() => break,
+                    _ = routing_instances.watchers_closed() => {
+                        // A watcher can subscribe while this wait is pending.
+                        if !routing_instances.has_watchers() {
+                            break;
+                        }
+                    }
                     result = rx.changed() => {
                         if let Err(err) = result {
                             tracing::error!(
@@ -945,10 +1207,12 @@ impl Client {
                             cancel_token.cancel();
                         }
                     }
-                    _ = tokio::time::sleep(reconcile_interval), if !reconcile_interval.is_zero() => {
+                    _ = &mut periodic_reconcile, if !reconcile_interval.is_zero() => {
                         tracing::trace!(
                             "monitor_instance_source: periodic reconciliation for endpoint={endpoint_id}",
                         );
+                        restore_inhibited = true;
+                        periodic_reconcile.set(tokio::time::sleep(reconcile_interval));
                     }
                 }
             }
@@ -962,14 +1226,23 @@ impl Client {
         self.reconcile_discovered_instances(ids);
     }
 
-    /// Override routable IDs for testing while preserving discovery membership.
+    /// Simulate a complete discovery snapshot for testing, with `unready_ids` marked as unready.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn override_discovered_instances_with_unready(&self, ids: Vec<u64>, unready_ids: Vec<u64>) {
+        self.routing_instances
+            .reconcile_discovered(ids, unready_ids);
+    }
+
+    /// Override the dispatchable IDs for testing while preserving discovery membership.
+    /// Unready instances stay out of the routable IDs.
     #[cfg(any(test, feature = "testing"))]
     pub fn override_instance_avail(&self, ids: Vec<u64>) {
-        self.routing_instances.override_routable_ids(ids);
+        self.routing_instances.override_dispatchable_ids(ids);
     }
 
     fn reconcile_discovered_instances(&self, discovered_ids: Vec<u64>) -> Arc<RoutingInstances> {
-        self.routing_instances.reconcile_discovered(discovered_ids)
+        self.routing_instances
+            .reconcile_discovered(discovered_ids, Vec::new())
     }
 
     async fn get_or_create_dynamic_discovery_source(
@@ -1179,6 +1452,7 @@ mod tests {
                 transport: TransportType::Tcp(format!("127.0.0.1:{}", 9000 + instance_id)),
                 device_type: None,
                 request_plane_codec: None,
+                ready: true,
             })
             .collect();
         let (tx, rx) = tokio::sync::watch::channel(instances.clone());
@@ -1237,6 +1511,18 @@ mod tests {
         .expect("expected instance availability state was not observed");
     }
 
+    /// The lookups of `DispatchableInstances` are binary searches, so the set keeps its IDs
+    /// sorted and its unready IDs a subset, whatever a caller builds it from.
+    #[test]
+    fn dispatchable_instances_keep_their_ids_sorted_and_their_unready_ids_a_subset() {
+        let instances = DispatchableInstances::new(vec![8, 7, 7], vec![9, 8]);
+        assert_eq!(instances.ids(), [7, 8]);
+        assert_eq!(instances.unready, [8]);
+        assert!(instances.contains(7) && instances.contains(8));
+        assert!(instances.is_unready(8));
+        assert!(!instances.contains(9) && !instances.is_unready(9));
+    }
+
     #[test]
     fn test_inhibited_duration_from_env() {
         assert_eq!(
@@ -1277,11 +1563,12 @@ mod tests {
             transport: TransportType::Nats("test.subject".into()),
             device_type: None,
             request_plane_codec: None,
+            ready: true,
         };
         let (source_tx, source_rx) = tokio::sync::watch::channel(vec![instance.clone()]);
         let source =
             EndpointDiscoverySource::new(source_rx.clone(), CancellationToken::new().drop_guard());
-        let (routing, available) = RoutingInstancesState::new(vec![]);
+        let (routing, available) = RoutingInstancesState::new(vec![], vec![]);
         let client = Client {
             endpoint,
             endpoint_discovery_source: Arc::new(source),
@@ -1299,11 +1586,26 @@ mod tests {
         let ready = client.wait_for_routable_instances();
         tokio::pin!(ready);
         assert!(futures::poll!(ready.as_mut()).is_pending());
-        client.routing_instances.reconcile_discovered(vec![1]);
-        assert_eq!(ready.await.unwrap(), vec![instance]);
+        client
+            .routing_instances
+            .reconcile_discovered(vec![1], vec![]);
+        assert_eq!(ready.await.unwrap(), vec![instance.clone()]);
         assert_eq!(client.instance_ids_avail(), vec![1]);
 
-        client.routing_instances.reconcile_discovered(vec![]);
+        // Discovery reports the instance as unready; the routing monitor still lists it.
+        let mut unready = instance.clone();
+        unready.ready = false;
+        source_tx.send(vec![unready]).unwrap();
+        assert_eq!(client.instance_ids_avail(), vec![1]);
+        let ready = client.wait_for_routable_instances();
+        tokio::pin!(ready);
+        assert!(futures::poll!(ready.as_mut()).is_pending());
+        source_tx.send(vec![instance.clone()]).unwrap();
+        assert_eq!(ready.await.unwrap(), vec![instance]);
+
+        client
+            .routing_instances
+            .reconcile_discovered(vec![], vec![]);
         drop(source_tx);
         assert!(client.wait_for_routable_instances().await.is_err());
         rt.shutdown();
@@ -1391,6 +1693,7 @@ mod tests {
             transport: TransportType::Tcp(format!("127.0.0.1:{}", 8000 + instance_id)),
             device_type: None,
             request_plane_codec: None,
+            ready: true,
         }
     }
 
@@ -1662,7 +1965,7 @@ mod tests {
 
     #[test]
     fn unrelated_rebuild_keeps_the_overloaded_snapshot() {
-        let (state, _rx) = RoutingInstancesState::new(vec![1, 2, 3]);
+        let (state, _rx) = RoutingInstancesState::new(vec![1, 2, 3], vec![]);
         assert!(state.set_overloaded_instances(&[1]));
         let before = state.overloaded_ids().unwrap();
 
@@ -1672,7 +1975,7 @@ mod tests {
 
     #[test]
     fn overload_updates_keep_the_available_snapshot() {
-        let (state, _rx) = RoutingInstancesState::new(vec![1, 2, 3]);
+        let (state, _rx) = RoutingInstancesState::new(vec![1, 2, 3], vec![]);
         let before = state.available_ids().unwrap();
 
         assert!(state.set_overloaded_instances(&[1]));
@@ -1681,6 +1984,104 @@ mod tests {
 
         state.report_instance_down(3);
         assert_eq!(*state.available_ids().unwrap(), HashSet::from([1, 2]));
+    }
+
+    #[test]
+    fn overload_updates_share_the_instance_lists() {
+        let instances = RoutingInstances::new(vec![1, 2, 3], vec![2]);
+        let now = Instant::now();
+        let rebuilds = [
+            instances.set_overloaded(HashSet::from([1])),
+            instances.mark_overloaded_until(3, now + Duration::from_secs(60)),
+            instances.clear_expired_request_overloads(now),
+            instances.clear_overloaded_for_removed(&HashSet::from([1])),
+        ];
+        for rebuilt in &rebuilds {
+            assert!(Arc::ptr_eq(
+                &instances.discovered_ids,
+                &rebuilt.discovered_ids
+            ));
+            assert!(Arc::ptr_eq(&instances.unready_ids, &rebuilt.unready_ids));
+            assert!(Arc::ptr_eq(
+                &instances.dispatchable_ids,
+                &rebuilt.dispatchable_ids
+            ));
+            assert!(Arc::ptr_eq(&instances.routable_ids, &rebuilt.routable_ids));
+            assert!(Arc::ptr_eq(
+                &instances.routable_id_set,
+                &rebuilt.routable_id_set
+            ));
+        }
+
+        // The free IDs still follow the new overload state.
+        assert_eq!(rebuilds[0].free_ids(), &[3]);
+        assert_eq!(rebuilds[1].free_ids(), &[1]);
+        assert_eq!(rebuilds[2].free_ids(), &[1, 3]);
+    }
+
+    /// Every request that fails on a worker reports it. Only the first report changes the
+    /// snapshot: a repeated one, or one for an instance that discovery does not list, neither
+    /// rebuilds nor republishes it.
+    #[test]
+    fn a_repeated_report_of_an_inhibited_instance_leaves_the_snapshot_alone() {
+        let (state, mut routable) = RoutingInstancesState::new(vec![1, 2], vec![]);
+        let mut dispatchable = state.instance_dispatch_tx.subscribe();
+
+        state.report_instance_down(2);
+        let inhibited = state.snapshot.load_full();
+        assert_eq!(inhibited.dispatchable_ids(), &[1]);
+        assert_eq!(*routable.borrow_and_update(), [1]);
+        assert_eq!(dispatchable.borrow_and_update().ids(), [1]);
+
+        for instance_id in [2, 9] {
+            state.report_instance_down(instance_id);
+            assert!(Arc::ptr_eq(&inhibited, &state.snapshot.load_full()));
+            assert!(!routable.has_changed().unwrap());
+            assert!(!dispatchable.has_changed().unwrap());
+        }
+    }
+
+    /// A worker that turns ready or unready changes no membership, so the update shares the
+    /// discovered and dispatchable lists and keeps the overload state and the inhibition.
+    #[test]
+    fn a_readiness_update_shares_the_discovered_and_dispatchable_lists() {
+        let instances = RoutingInstances::new(vec![1, 2, 3, 4], vec![2])
+            .set_overloaded(HashSet::from([3]))
+            .report_instance_down(4);
+        // The update names an ID twice and one that discovery does not list.
+        let now_ready = instances.update_discovered(vec![4, 3, 2, 1], vec![3, 3, 9]);
+
+        assert!(Arc::ptr_eq(
+            &instances.discovered_ids,
+            &now_ready.discovered_ids
+        ));
+        assert!(Arc::ptr_eq(
+            &instances.dispatchable_ids,
+            &now_ready.dispatchable_ids
+        ));
+        assert!(Arc::ptr_eq(
+            &instances.overloaded_ids,
+            &now_ready.overloaded_ids
+        ));
+        assert_eq!(&*now_ready.unready_ids, &[3]);
+        assert_eq!(now_ready.dispatchable_ids(), &[1, 2, 3]);
+        assert_eq!(now_ready.routable_ids(), &[1, 2]);
+        assert_eq!(now_ready.free_ids(), &[1, 2]);
+        assert_eq!(
+            *now_ready.routable_id_set,
+            HashSet::from([1, 2]),
+            "the availability set follows the routable IDs"
+        );
+        assert!(now_ready.is_overloaded(3));
+
+        // An update that changes nothing keeps the availability set that readers hold.
+        let unchanged = now_ready
+            .update_discovered(vec![1, 2, 3, 4], vec![3])
+            .sharing_unchanged_sets(&now_ready);
+        assert!(Arc::ptr_eq(
+            &now_ready.routable_id_set,
+            &unchanged.routable_id_set
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2205,6 +2606,316 @@ mod tests {
         );
         state.decrement(worker_id);
         assert_eq!(state.load(worker_id), 0);
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn unready_instances_are_dispatchable_but_never_routable() {
+        let instances = RoutingInstances::new(vec![3, 1, 2], vec![2]);
+
+        assert_eq!(instances.discovered_ids(), &[1, 2, 3]);
+        assert_eq!(instances.dispatchable_ids(), &[1, 2, 3]);
+        assert_eq!(instances.routable_ids(), &[1, 3]);
+        assert_eq!(instances.free_ids(), &[1, 3]);
+        assert!(instances.is_unready(2));
+        assert!(!instances.is_unready(1));
+        assert_eq!(
+            instances.dispatchable_instances(),
+            DispatchableInstances {
+                ids: vec![1, 2, 3],
+                unready: vec![2],
+            }
+        );
+        assert_eq!(
+            instances.counts(),
+            RoutingInstanceCounts {
+                discovered: 3,
+                unready: 1,
+                routable: 2,
+                overloaded: 0,
+                free: 2,
+            }
+        );
+
+        // Overload narrows the free set and leaves the unready instance out of it.
+        let overloaded = instances.set_overloaded(HashSet::from([1]));
+        assert_eq!(overloaded.routable_ids(), &[1, 3]);
+        assert_eq!(overloaded.free_ids(), &[3]);
+
+        // Fault inhibition removes an unready instance from the dispatchable set. It stays unready.
+        let inhibited = instances.report_instance_down(2);
+        assert_eq!(inhibited.dispatchable_ids(), &[1, 3]);
+        assert!(inhibited.is_unready(2));
+        assert!(inhibited.dispatchable_instances().unready.is_empty());
+
+        // A worker that turns ready is the same discovery snapshot without the unready mark.
+        let now_ready = instances.reconcile_discovered(vec![1, 2, 3], vec![]);
+        assert_eq!(now_ready.routable_ids(), &[1, 2, 3]);
+        assert_eq!(now_ready.free_ids(), &[1, 2, 3]);
+        assert!(!now_ready.is_unready(2));
+    }
+
+    #[test]
+    fn an_unready_mark_on_an_undiscovered_instance_is_ignored() {
+        let instances = RoutingInstances::new(vec![1], vec![1, 9]);
+
+        assert!(instances.is_unready(1));
+        assert!(!instances.is_unready(9));
+        assert_eq!(instances.counts().unready, 1);
+    }
+
+    #[tokio::test]
+    async fn unready_instance_from_discovery_stays_out_of_automatic_routing() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_unready_instance_from_discovery".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        drt.discovery()
+            .register(DiscoverySpec::Endpoint {
+                namespace: endpoint.component.namespace.name.clone(),
+                component: endpoint.component.name.clone(),
+                endpoint: endpoint.name.clone(),
+                transport: TransportType::Tcp("127.0.0.1:8000".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+                ready: false,
+            })
+            .await
+            .unwrap();
+
+        let client = endpoint.client().await.unwrap();
+        let instances = client.wait_for_instances().await.unwrap();
+        assert!(!instances[0].ready);
+        let worker_id = instances[0].id();
+        let mut dispatchable = client.instance_dispatch_watcher();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dispatchable.borrow_and_update().is_unready(worker_id) {
+                dispatchable.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the unready instance was not published as dispatchable");
+
+        assert!(client.is_instance_discovered(worker_id));
+        assert!(client.is_instance_unready(worker_id));
+        assert_eq!(client.instance_ids_dispatchable(), vec![worker_id]);
+        assert!(client.instance_ids_avail().is_empty());
+        assert!(client.instance_ids_free().is_empty());
+        assert!(client.instance_avail_watcher().borrow().is_empty());
+        assert!(client.available_instance_ids().unwrap().is_empty());
+        assert_eq!(
+            client.routing_instance_counts(),
+            RoutingInstanceCounts {
+                discovered: 1,
+                unready: 1,
+                routable: 0,
+                overloaded: 0,
+                free: 0,
+            }
+        );
+        // An unready instance is no reason to start routing.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                client.wait_for_routable_instances()
+            )
+            .await
+            .is_err()
+        );
+
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_instance_that_turns_ready_becomes_routable() {
+        // A long interval keeps the overrides below. See
+        // `round_robin_excludes_overloaded_workers_from_candidates` for why a real instance
+        // is registered first.
+        const TEST_RECONCILE_INTERVAL: Duration = Duration::from_secs(3600);
+
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_instance_turns_ready".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        let client = Client::with_reconcile_interval(endpoint.clone(), TEST_RECONCILE_INTERVAL)
+            .await
+            .unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        client.wait_for_routable_instances().await.unwrap();
+
+        client.override_discovered_instances_with_unready(vec![1, 2], vec![2]);
+        let mut dispatchable = client.instance_dispatch_watcher();
+        assert_eq!(
+            *dispatchable.borrow_and_update(),
+            DispatchableInstances {
+                ids: vec![1, 2],
+                unready: vec![2],
+            }
+        );
+        assert_eq!(client.instance_ids_avail(), vec![1]);
+        assert_eq!(client.instance_ids_free(), vec![1]);
+
+        client.override_discovered_instances_with_unready(vec![1, 2], vec![]);
+        assert!(dispatchable.has_changed().unwrap());
+        assert_eq!(
+            *dispatchable.borrow_and_update(),
+            DispatchableInstances {
+                ids: vec![1, 2],
+                unready: vec![],
+            }
+        );
+        assert_eq!(client.instance_ids_avail(), vec![1, 2]);
+        assert_eq!(client.instance_ids_free(), vec![1, 2]);
+        assert!(!client.is_instance_unready(2));
+
+        rt.shutdown();
+    }
+
+    /// An instance that turns ready or unready reaches the routing monitor as a discovery
+    /// update with the same instances. An instance that local fault detection has inhibited
+    /// stays out through such updates, however often they arrive, until the periodic
+    /// reconciliation restores it.
+    #[tokio::test]
+    async fn a_readiness_update_keeps_an_inhibited_instance_out() {
+        const TEST_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_readiness_update_keeps_inhibition".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        let mut unready = endpoint_instance(&endpoint, 2);
+        unready.ready = false;
+        let (source_tx, source_rx) =
+            tokio::sync::watch::channel(vec![endpoint_instance(&endpoint, 1), unready]);
+        let source =
+            EndpointDiscoverySource::new(source_rx.clone(), CancellationToken::new().drop_guard());
+        let (routing, available) = RoutingInstancesState::new(vec![1, 2], vec![2]);
+        let client = Client {
+            endpoint,
+            endpoint_discovery_source: Arc::new(source),
+            instance_source: Arc::new(source_rx),
+            routing_instances: Arc::new(routing),
+            instance_avail_owner: Arc::new(available),
+            reconcile_interval: TEST_RECONCILE_INTERVAL,
+        };
+        client.monitor_instance_source_with_cancellation(CancellationToken::new(), false);
+        // The monitor restores every instance on its first pass, so let it run first.
+        tokio::task::yield_now().await;
+
+        client.report_instance_down(1);
+        assert_eq!(client.instance_ids_dispatchable(), vec![2]);
+
+        // Instance 2 turns ready.
+        let mut routable = client.instance_avail_watcher();
+        source_tx.send_modify(|instances| instances[1].ready = true);
+        wait_for_watch_state(&mut routable, |ids| ids.contains(&2)).await;
+        assert_eq!(
+            client.instance_ids_dispatchable(),
+            vec![2],
+            "a readiness update restored the inhibited instance"
+        );
+        assert_eq!(client.instance_ids_avail(), vec![2]);
+
+        // Readiness keeps changing, four times per reconciliation interval. Time is paused, so
+        // each sleep runs the timers that are due in it.
+        tokio::time::pause();
+        for _ in 0..8 {
+            tokio::time::sleep(TEST_RECONCILE_INTERVAL / 4).await;
+            source_tx.send_modify(|instances| instances[1].ready = !instances[1].ready);
+        }
+        tokio::time::resume();
+        wait_for_watch_state(&mut routable, |ids| ids.contains(&1)).await;
+        assert_eq!(client.instance_ids_dispatchable(), vec![1, 2]);
+
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_watcher_keeps_routing_state_alive_without_a_client() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_dispatch_watcher_lifetime".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+
+        let client = endpoint.client().await.unwrap();
+        let mut dispatchable = client.instance_dispatch_watcher();
+        drop(client);
+
+        endpoint.register_endpoint_instance().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while dispatchable.borrow_and_update().ids.is_empty() {
+                dispatchable.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the dispatch watcher stopped receiving updates when its client dropped");
+
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn admitted_view_keeps_its_instances_unready() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_admitted_view_unready".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        drt.discovery()
+            .register(DiscoverySpec::Endpoint {
+                namespace: endpoint.component.namespace.name.clone(),
+                component: endpoint.component.name.clone(),
+                endpoint: endpoint.name.clone(),
+                transport: TransportType::Tcp("127.0.0.1:8000".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+                ready: false,
+            })
+            .await
+            .unwrap();
+        let endpoint_client = endpoint.client().await.unwrap();
+        let worker_id = endpoint_client.wait_for_instances().await.unwrap()[0].id();
+
+        let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![worker_id]);
+        let admitted_client = endpoint_client.with_admitted_instances(admission_rx);
+        let mut dispatchable = admitted_client.instance_dispatch_watcher();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dispatchable.borrow_and_update().is_unready(worker_id) {
+                dispatchable.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the admitted view lost the unready mark of its instance");
+        assert!(admitted_client.instance_ids_avail().is_empty());
 
         rt.shutdown();
     }

@@ -2709,6 +2709,7 @@ mod tests {
                 ),
                 device_type: None,
                 request_plane_codec: None,
+                ready: true,
             })
             .await
             .unwrap();

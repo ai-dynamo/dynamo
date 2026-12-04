@@ -88,6 +88,7 @@ async def test_client_instances_snapshot(request_plane, request_plane_client):
         assert instance.component == "backend"
         assert instance.endpoint == "generate"
         assert instance.device_type in (None, "cpu", "cuda")
+        assert instance.ready is True
         assert instance.transport.kind == expected_kind
         assert instance.transport.address  # populated on both planes
 
