@@ -822,17 +822,12 @@ mod tests {
     use crate::pipeline::network::ingress::unified_server::RequestPlaneServer;
     use crate::tls_utils::test_certs::self_signed_pair;
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     /// Mock handler that simulates slow request processing for testing
     struct SlowMockHandler {
-        /// Tracks if a request is currently being processed
-        request_in_flight: Arc<AtomicBool>,
         /// Notifies when request processing starts
         request_started: Arc<Notify>,
-        /// Notifies when request processing completes
-        request_completed: Arc<Notify>,
         /// Duration to simulate request processing
         processing_duration: Duration,
     }
@@ -840,9 +835,7 @@ mod tests {
     impl SlowMockHandler {
         fn new(processing_duration: Duration) -> Self {
             Self {
-                request_in_flight: Arc::new(AtomicBool::new(false)),
                 request_started: Arc::new(Notify::new()),
-                request_completed: Arc::new(Notify::new()),
                 processing_duration,
             }
         }
@@ -855,7 +848,6 @@ mod tests {
             _payload: Bytes,
             _request_id: Option<String>,
         ) -> Result<(), PipelineError> {
-            self.request_in_flight.store(true, Ordering::SeqCst);
             self.request_started.notify_one();
 
             tracing::debug!(
@@ -868,8 +860,6 @@ mod tests {
 
             tracing::debug!("SlowMockHandler: Request completed");
 
-            self.request_in_flight.store(false, Ordering::SeqCst);
-            self.request_completed.notify_one();
             Ok(())
         }
 
