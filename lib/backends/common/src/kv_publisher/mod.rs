@@ -734,6 +734,10 @@ impl KvEventPublisher {
         self.next_event_id.fetch_add(1, Ordering::SeqCst)
     }
 
+    pub fn worker_id(&self) -> WorkerId {
+        self.worker_id
+    }
+
     pub fn kv_block_size(&self) -> u32 {
         self.kv_block_size
     }

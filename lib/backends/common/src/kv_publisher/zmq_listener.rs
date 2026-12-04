@@ -215,7 +215,13 @@ pub(super) async fn start_zmq_listener(
                         .expect("synthetic clear event always normalizes");
                     events.push(event);
                 }
-                normalize_batch(batch, &mut normalizer, worker, &next_event_id, &mut events);
+                normalize_batch(
+                    batch,
+                    &mut normalizer,
+                    worker,
+                    || next_event_id.fetch_add(1, Ordering::SeqCst),
+                    &mut events,
+                );
                 if !events.is_empty() {
                     let event_count = events.len() as u64;
                     if tx.send(PublisherInput::Events(events)).is_err() {
@@ -240,12 +246,13 @@ pub(super) fn is_mismatched_rank(rank: Option<i32>, expected_rank: Option<u32>) 
     expected_rank.is_some_and(|expected_rank| rank.map(i32::cast_unsigned) != Some(expected_rank))
 }
 
-/// Shared by live and recovery ingestion so both use one normalizer and event ID allocator.
-pub(super) fn normalize_batch(
+/// Shared by ZMQ live/recovery ingestion and gRPC KV event translation so all
+/// use one normalizer and event ID allocator.
+pub(crate) fn normalize_batch(
     batch: KvEventBatch,
     normalizer: &mut ZmqEventNormalizer,
     worker: WorkerWithDpRank,
-    next_event_id: &AtomicU64,
+    mut next_event_id: impl FnMut() -> u64,
     events: &mut Vec<PlacementEvent>,
 ) {
     let metrics = kv_publisher_metrics();
@@ -267,7 +274,7 @@ pub(super) fn normalize_batch(
         if let Some(metrics) = &metrics {
             metrics.increment_zmq_event("accepted", event_type);
         }
-        let event_id = next_event_id.fetch_add(1, Ordering::SeqCst);
+        let event_id = next_event_id();
         let Some(event) = normalizer.normalize_preprocessed(raw_event, event_id, worker) else {
             if let Some(metrics) = &metrics {
                 metrics.increment_zmq_conversion_issue(event_type, "conversion_none");
