@@ -755,7 +755,7 @@ mod tests {
 
     const MODEL: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+        "/tests/data/mock-llama-3.1-8b-instruct"
     );
     const A: &str = "http://127.0.0.1:30001";
     #[tokio::test(start_paused = true)]
