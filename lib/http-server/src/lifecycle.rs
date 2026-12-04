@@ -214,6 +214,14 @@ pub struct InflightPermit {
     observer: Arc<ServiceObserver>,
 }
 
+impl InflightPermit {
+    /// Whether the service that issued this permit still admits requests. A holder
+    /// that outlives one request, such as a stream of them, asks this before each.
+    pub fn is_ready(&self) -> bool {
+        self.observer.is_ready()
+    }
+}
+
 impl Drop for InflightPermit {
     fn drop(&mut self) {
         if self

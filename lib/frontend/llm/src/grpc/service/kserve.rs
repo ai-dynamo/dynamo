@@ -691,10 +691,10 @@ impl GrpcInferenceService for KserveTransport {
         let (metadata, _extensions, request_stream) = request.into_parts();
         let mut request_stream = request_stream;
         let state = self.state.clone();
-        let lifecycle = self.lifecycle.clone();
         let template = self.request_template.clone();
         let output = async_stream::try_stream! {
-            let _permit = permit;
+            // Held until the stream ends, and asked for the stage before each message.
+            let permit = permit;
             // [gluo FIXME] should be able to demux request / response streaming
             // await requests in a separate task until cancellation / completion,
             // and passing AsyncEngineStream for each request to the response stream
@@ -717,7 +717,7 @@ impl GrpcInferenceService for KserveTransport {
                 // Each message is a new inference. A draining frontend takes none:
                 // the stream holds an in-flight permit, so serving on would keep
                 // the drain waiting until its timeout.
-                if !lifecycle.is_ready() {
+                if !permit.is_ready() {
                     Err::<(), Status>(Status::unavailable("Service is not ready"))?;
                 }
 
