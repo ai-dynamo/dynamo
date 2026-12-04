@@ -70,7 +70,6 @@ utoipa = { version = "5.3", features = ["axum_extras", "rc_schema", "preserve_or
 
 [dev-dependencies]
 dynamo-error = { workspace = true, features = ["http"] }
-dynamo-runtime = { workspace = true, features = ["testing"] }
 rstest = "0.18.2"
 tempfile = { workspace = true }
 tokenizers = { version = "0.23.2", default-features = false, features = [
