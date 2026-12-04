@@ -56,7 +56,7 @@ Safety and environment guardrails:
 export DYN_REPO=/path/to/dynamo          # checkout with built .venv
 # 0. one-time: request plane up, venv built, FlameGraph cloned (see Setup)
 sudo bash scripts/isolate.sh             # optional but recommended: CPU isolation
-BLOCK_SIZE=512 bash scripts/start.sh     # frontend (pinned) + N mockers (see Setup for optional jemalloc allocator)
+BLOCK_SIZE=512 bash scripts/start.sh     # frontend (pinned) + N mockers; set FRONTEND_LD_PRELOAD first for measured runs (Setup step 5)
 WARMUP_REQUESTS=512 bash scripts/run_aiperf.sh   # one measured run
 python3 scripts/extract_throughput.py $DYN_REPO/bench/results/aiperf-*  # robust numbers
 bash scripts/stop.sh                     # teardown + etcd drain
