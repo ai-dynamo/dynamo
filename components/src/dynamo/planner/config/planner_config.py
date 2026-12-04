@@ -2128,7 +2128,8 @@ class PlannerConfig(BaseModel):
             "decode passes that carried prefill, from the pass counts by kind "
             "that engines report in their forward pass metrics over recent "
             "load ticks. It falls back to 'worst_case' without counts, for "
-            "example for SGLang workers."
+            "example for SGLang workers, and for workers with several "
+            "data-parallel ranks."
         ),
     )
     load_scale_cooldown_seconds: float = Field(

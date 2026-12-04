@@ -235,8 +235,8 @@ class _AggPassMix:
         # worker: the ranks of one attention-DP worker finish a pass
         # together, so their FPMs of one tick describe the same pass.
         self._pass_mix: deque[_PassMixSample] = deque(maxlen=_PASS_MIX_WINDOW_TICKS)
-        # Latest (num_decode_only_passes, num_mixed_passes) per
-        # (worker_id, dp_rank), the baseline of the next tick's deltas.
+        # (num_decode_only_passes, num_mixed_passes) per (worker_id, dp_rank)
+        # counted on the latest tick, the baseline of the next tick's deltas.
         self._pass_totals: dict[tuple[str, int], tuple[int, int]] = {}
 
     def observe_load_tick(self, iterations: list[list[ForwardPassMetrics]]) -> None:
@@ -257,34 +257,44 @@ class _AggPassMix:
         self, iterations: list[list[ForwardPassMetrics]]
     ) -> tuple[int, int]:
         """``(decode_only, mixed)`` passes counted since the previous tick,
-        summed over workers. A worker contributes the deltas of its rank with
-        the highest mixed share: the ranks of an attention-DP worker step
-        together, so prefill on any rank slows the whole step.
+        summed over workers with one rank.
+
+        A worker with several data-parallel ranks adds nothing, so a pool of
+        such workers gets the default estimate. Its ranks step together, and
+        a step in which one rank decodes while another only prefills is a
+        mixed pass for the worker. Each rank's publisher counts its own
+        passes, though, so the decoding rank counts that step as decode-only
+        and the prefilling rank counts nothing, and the counts of one rank
+        cannot tell which steps the other ranks shared.
 
         A rank's first totals and totals below its previous ones (a restarted
         publisher) only set the baseline. Frames without totals add nothing.
+        Baselines of ranks absent from this tick are dropped.
         """
-        by_worker: dict[str, list[tuple[int, int]]] = {}
+        by_worker: dict[str, list[ForwardPassMetrics]] = {}
         for metrics_by_rank in iterations:
             for metrics in metrics_by_rank:
-                decode_only = metrics.num_decode_only_passes
-                mixed = metrics.num_mixed_passes
-                if decode_only is None or mixed is None:
-                    continue
-                key = (metrics.worker_id, metrics.dp_rank)
-                previous = self._pass_totals.get(key)
-                self._pass_totals[key] = (decode_only, mixed)
-                if previous is None or decode_only < previous[0] or mixed < previous[1]:
-                    continue
-                delta = (decode_only - previous[0], mixed - previous[1])
-                if sum(delta) > 0:
-                    by_worker.setdefault(metrics.worker_id, []).append(delta)
+                by_worker.setdefault(metrics.worker_id, []).append(metrics)
 
+        totals: dict[tuple[str, int], tuple[int, int]] = {}
         decode_only_total = mixed_total = 0
-        for deltas in by_worker.values():
-            decode_only, mixed = max(deltas, key=lambda d: d[1] / (d[0] + d[1]))
-            decode_only_total += decode_only
-            mixed_total += mixed
+        for ranks in by_worker.values():
+            # A tick has one frame per (worker, rank).
+            if len(ranks) != 1:
+                continue
+            metrics = ranks[0]
+            decode_only = metrics.num_decode_only_passes
+            mixed = metrics.num_mixed_passes
+            if decode_only is None or mixed is None:
+                continue
+            key = (metrics.worker_id, metrics.dp_rank)
+            previous = self._pass_totals.get(key)
+            totals[key] = (decode_only, mixed)
+            if previous is None or decode_only < previous[0] or mixed < previous[1]:
+                continue
+            decode_only_total += decode_only - previous[0]
+            mixed_total += mixed - previous[1]
+        self._pass_totals = totals
         return (decode_only_total, mixed_total)
 
     def counted_mixed_share(self) -> Optional[float]:
@@ -504,8 +514,9 @@ class AISCoreEnginePerfModel:
         ``s`` is ``counted_mixed_share`` scaled by ``prefill_share_scale`` (the
         consolidation factor) and clamped to ``[0, 1]``. Returns the default
         (worst-case) estimate while no counted decode pass is in the window
-        (publishers that do not count, such as SGLang's, and offline replay)
-        or the fit has no positive answer for either duration.
+        (publishers that do not count, such as SGLang's, offline replay, and
+        workers with several data-parallel ranks) or the fit has no positive
+        answer for either duration.
         """
         typical = self._prefill_workload.typical_prefill_for_mixed_itl()
         worst_case = self._decode_pass_seconds(metrics_by_rank, typical)
