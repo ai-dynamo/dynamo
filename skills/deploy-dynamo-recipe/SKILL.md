@@ -28,9 +28,9 @@ performance, or create new recipes.
 
 - **Standalone Mode (direct user invocation):** The user supplies a DGD YAML or recipe directory, Kubernetes context
   (`KUBE_CONTEXT`), and target namespace (`NAMESPACE`) with no experiment root. Compute the source DGD SHA256, create
-  `./deploy-runs/<dgd-name>-<UTC-timestamp>/` as `DEPLOY_ROOT`, run steps 1 through 7 (skipping step 3), and write
-  `smoke_test_artifact.json` and `deployment_ledger.json`. Ask before mutating a live cluster if the user only asked for
-  a plan or dry-run.
+  `./deploy-runs/<dgd-name>-<UTC-timestamp>/` as `DEPLOY_ROOT`, run steps 1 through 7 (skipping step 3 and the checks
+  marked **optimization-loop mode only**), and write `smoke_test_artifact.json` and `deployment_ledger.json`. Ask
+  before mutating a live cluster if the user only asked for a plan or dry-run.
 - **Optimization-Loop Mode (loop handoff):**
   - First optimization iteration (`0`): `user-interviewer` provides the canonical user-provided DGD path and SHA256.
   - Subsequent optimization iterations (`> 0`): `hypothesis-challenger` provides the candidate `deploy.yaml` or DGD.
@@ -55,6 +55,12 @@ Standalone mode required:
 
 - DGD YAML path or recipe directory (`recipes/<model>/<framework>/<mode>`)
 - target `kubectl` context (`KUBE_CONTEXT`) and namespace (`NAMESPACE`)
+
+When the standalone input is a recipe directory such as `recipes/qwen3-32b-fp8/vllm/disagg`, the DGD is that
+directory's `deploy.yaml`, and the recipe's documented prerequisite manifests (for example the sibling
+`recipes/qwen3-32b-fp8/model-cache/` cache and download manifests named in the recipe README) are part of the
+deployment. If the directory or its README offers more than one DGD or prerequisite variant and the choice is
+ambiguous, ask the user for the explicit file instead of guessing.
 
 Optimization-loop mode required:
 
@@ -108,6 +114,12 @@ variant-specific manifests (`recipes/deepseek-v4/*` ship `model-download-fp8.yam
 select the one matching the assigned DGD's precision and copy it as `model-download.yaml`. Few recipes ship a
 validation job at all. Copy what the handoff actually contains. Never modify the handed-off source files.
 
+In standalone recipe-directory mode, follow the recipe's documented prerequisites: stage copies of the prerequisite
+manifests it names (such as sibling `model-cache/model-cache.yaml` and `model-cache/model-download.yaml`) into
+`applied_manifests/` under the stable names above before step 2 evaluates missing PVCs, so a PVC the recipe itself
+creates is not reported as a missing prerequisite. Optimization-loop handoffs are unchanged: copy only what the
+handoff contains.
+
 Update these run-scoped copies in place when a compatibility fix is required, then reapply them. Record every change
 and reason in `deployment_ledger.json`; do not retain numbered intermediate copies. After a successful smoke test,
 `applied_manifests/` must contain exactly one final file per manifest type used, and those files must be the exact set
@@ -115,6 +127,10 @@ that produced the successful deployment. If the deployment is blocked, retain on
 the ledger blocked. Create `logs/` only when a targeted failure log must be retained.
 
 ### 2. Validate The Assigned DGD
+
+The cluster preflight, server dry-run, and ledger recording in this step apply in both modes. Checks against the
+workload contract (`resources.pinned`, `resources.gpu_ceiling`) are **optimization-loop mode only**; standalone mode
+has no contract.
 
 Run read-only checks first:
 
@@ -154,8 +170,9 @@ Review the assigned DGD and any support manifests explicitly included in the han
 - GPU requests, node selectors, tolerations, and GPU SKU expectations
 
 Stop before mutation if required namespace, CRDs, PVC prerequisites, secret names, storage class, images, or GPU
-capacity are missing. Also verify before mutation that the assigned manifest changes no knob listed in the
-contract's `resources.pinned` and that total concurrent GPU holdings stay within `resources.gpu_ceiling`.
+capacity are missing. **Optimization-loop mode only:** also verify before mutation that the assigned manifest changes
+no knob listed in the contract's `resources.pinned` and that total concurrent GPU holdings stay within
+`resources.gpu_ceiling`.
 
 When checking GPU capacity, count every pod that is bound to a node (`spec.nodeName` set) and not in a terminal phase
 (`Succeeded`/`Failed`) as holding its full GPU request. Do not filter on `phase == Running`: pods in
@@ -164,8 +181,8 @@ assigned manifest does not already tolerate, and never add new tolerations for o
 Evaluate fit by expanding the DGD into its full multiset of pod demands (every component, every replica) and placing
 them against per-node free blocks while decrementing remaining capacity — two pods cannot count the same free GPUs.
 Honor each pod's node selectors, required affinity/anti-affinity, and tolerations during placement. If the DGD cannot
-be faithfully expanded into pod demands, report capacity as unknown, not sufficient. When `resources.gpu_ceiling` is
-set in the workload contract, also verify the run's total concurrent GPU holdings stay within it.
+be faithfully expanded into pod demands, report capacity as unknown, not sufficient. **Optimization-loop mode only:**
+when `resources.gpu_ceiling` is set in the workload contract, also verify the run's total concurrent GPU holdings stay within it.
 
 If a manifest must change only to work with the target cluster, such as resolving a storage class placeholder or adding
 a required node-taint toleration, update only the copy under `applied_manifests/`. Preserve the handed-off source
@@ -194,8 +211,9 @@ new iteration directory. Preserve shared PVCs, model-cache jobs, namespaces, and
 
 Follow user-provided deployment instructions when they give a specific sequence. Otherwise:
 
-If the effective cluster context differs from what `<EXP_ROOT>/manifest.yaml` records, update the manifest's
-cluster-context entry before mutating anything.
+**Optimization-loop mode only:** if the effective cluster context differs from what `<EXP_ROOT>/manifest.yaml`
+records, update the manifest's cluster-context entry before mutating anything. Standalone mode has no `EXP_ROOT`;
+record the effective context in `deployment_ledger.json` instead.
 
 Read each support manifest's `kind` and `metadata.name`; never infer a Kubernetes resource name from its filename. Set
 `DOWNLOAD_JOB` and `VALIDATE_JOB` from the corresponding Job manifests. The run-scoped copies are already normalized to
@@ -354,16 +372,24 @@ response before validation and write it unchanged to `api_response`; on failure,
 
 ## Examples
 
-Standalone preflight, dry-run, and deploy of a DGD manifest in namespace `dynamo-demo`:
+Standalone preflight, dry-run, and deploy of the `recipes/qwen3-32b-fp8/vllm/disagg` recipe (vLLM backend,
+disaggregated topology: 2x TP2 prefill + 1x TP4 decode on 8 GPUs) in namespace `dynamo-demo`. The recipe README
+names the sibling `model-cache/` manifests as prerequisites, so stage them too and resolve the
+`storageClassName` placeholder in the run-scoped copy:
 
 ```bash
 export KUBE_CONTEXT="prod-gpu"
 export NAMESPACE="dynamo-demo"
-export DEPLOY_ROOT="./deploy-runs/qwen-vllm-agg-$(date -u +%Y%m%dT%H%M%SZ)"
+export DEPLOY_ROOT="./deploy-runs/qwen3-32b-fp8-vllm-disagg-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "${DEPLOY_ROOT}/applied_manifests"
-cp recipes/qwen3-32b-fp8/vllm/agg/deploy.yaml "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"
-kubectl --context "${KUBE_CONTEXT}" apply --dry-run=server -n "${NAMESPACE}" \
-  -f "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"
+cp recipes/qwen3-32b-fp8/vllm/disagg/deploy.yaml "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"
+cp recipes/qwen3-32b-fp8/model-cache/model-cache.yaml "${DEPLOY_ROOT}/applied_manifests/model-cache.yaml"
+cp recipes/qwen3-32b-fp8/model-cache/model-download.yaml "${DEPLOY_ROOT}/applied_manifests/model-download.yaml"
+for f in model-cache model-download deploy; do
+  kubectl --context "${KUBE_CONTEXT}" apply --dry-run=server -n "${NAMESPACE}" \
+    -f "${DEPLOY_ROOT}/applied_manifests/${f}.yaml"
+done
+# Run step 4 (model-cache.yaml, then the model-download Job to Complete) before applying the DGD.
 kubectl --context "${KUBE_CONTEXT}" apply -n "${NAMESPACE}" \
   -f "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"
 ```
@@ -389,7 +415,9 @@ Write `${DEPLOY_ROOT}/smoke_test_artifact.json`:
 - `success`: `1` when the smoke test passes, otherwise `0`.
 
 Also write `deployment_ledger.json`, including the DGD name, Kubernetes context and namespace, assigned source DGD
-path and SHA256, final applied-manifest paths, compatibility patches and their reasons, readiness state, concise
+path and SHA256, final applied-manifest paths, compatibility patches and their reasons, readiness state, `endpoint`
+(the frontend Service or worker pod and port the smoke test reached), `smoke_test_result` (success flag, both HTTP
+status codes, and the `smoke_test_artifact.json` path), concise
 diagnostics, blockers, cleanup commands, and the budget-accounting fields per `references/run-artifacts.md`:
 `gpus_requested`, `allocated_at` (first GPU pod scheduled), `torn_down_at` (write into the RETIRED iteration's
 ledger at teardown time; null while live), and `failed_attempts` (one entry per scheduling-impossible or crashed

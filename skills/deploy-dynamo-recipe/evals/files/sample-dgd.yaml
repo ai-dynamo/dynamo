@@ -15,8 +15,9 @@ spec:
       extraPodSpec:
         mainContainer:
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
-          args:
+          command:
             - python3
+          args:
             - -m
             - dynamo.frontend
             - --http-port
@@ -37,8 +38,9 @@ spec:
       extraPodSpec:
         mainContainer:
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0
-          args:
+          command:
             - python3
+          args:
             - -m
             - dynamo.vllm
             - --model

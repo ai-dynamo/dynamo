@@ -33,7 +33,12 @@ Canonical deployment artifact layout for `deploy-dynamo-recipe`.
 
 - **`deployment_ledger.json`**: assigned source DGD path and SHA256, Kubernetes context and namespace, DGD name,
   final `applied_manifests/` paths, compatibility patches and reasons, readiness state, config-engagement evidence
-  (pod-spec fields or startup-log lines), concise diagnostics, blockers, cleanup commands, and budget-accounting fields:
+  (pod-spec fields or startup-log lines), concise diagnostics, blockers, cleanup commands, the endpoint and
+  smoke-test result fields, and budget-accounting fields:
+  - `endpoint`: the OpenAI-compatible endpoint the smoke test reached (frontend Service, or the worker pod for
+    gateway-integrated `gaie` sidecar variants) with its namespace and port.
+  - `smoke_test_result`: the smoke-test result - `success` flag, HTTP status codes for `/v1/models` and
+    `/v1/chat/completions`, and the `smoke_test_artifact.json` path.
   - `gpus_requested`: total GPUs requested by the manifest.
   - `allocated_at`: timestamp when the first GPU pod scheduled.
   - `torn_down_at`: `null` while live; set by the retiring step inside the retired iteration's own ledger at teardown.

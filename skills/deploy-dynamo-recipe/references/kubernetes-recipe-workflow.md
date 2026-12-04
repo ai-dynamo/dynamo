@@ -36,15 +36,18 @@ Never print, decode, or persist secret values, and never inspect cluster credent
 
 1. In optimization-loop mode for iteration `> 0`, retire only the previous DGD by exact name, namespace, and context,
    and wait for its pods to terminate while preserving shared PVCs, namespaces, and secrets.
-2. Apply `model-cache.yaml` if the recipe uses one and verify the PVC binds.
+2. Apply `model-cache.yaml` if the recipe uses one and verify the PVC exists. Do not wait for `Bound` here: a storage
+   class with `volumeBindingMode: WaitForFirstConsumer` keeps the PVC `Pending` until a pod mounts it, so waiting
+   would deadlock.
 3. Apply `model-download.yaml` (and `model-validate.yaml` if shipped), reading each Job's `metadata.name` from the
    manifest (never infer from filename) and polling with a bounded loop that exits immediately on `Failed` and proceeds
-   on `Complete`.
-4. Apply `applied_manifests/deploy.yaml` and verify `DynamoGraphDeployment`, pod, and service readiness.
+   on `Complete`. The download Job is the PVC's first consumer; confirm the PVC reaches `Bound` while the Job runs.
+   With no download Job, the workload pods in step 4 are the first consumer.
+4. Apply `applied_manifests/deploy.yaml` and verify `DynamoGraphDeployment`, pod, service, and PVC `Bound` readiness.
 
 ## Readiness Signals
 
-- Model-cache PVCs are `Bound`.
+- Model-cache PVCs are `Bound` (checked after their first consumer pod is created, never as a precondition for it).
 - Required model download and validation jobs are `Complete`.
 - DGD reports no unresolved reconciliation errors.
 - Every component and replica declared by the DGD is `Running` and Ready.
