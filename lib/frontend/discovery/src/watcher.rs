@@ -21,10 +21,8 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
+use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
-use dynamo_frontend_protocols::types::generic::realtime::{
-    DynamoRealtimeClientEvent, RealtimeServerEvent,
-};
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 use dynamo_frontend_protocols::{
     openai::{
@@ -3836,7 +3834,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
         assert!(!spec.representative.card.is_systemone_serial_eligible());
@@ -3875,7 +3873,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
 
@@ -4488,7 +4486,7 @@ request_classifier:
 
     #[tokio::test]
     async fn parser_validation_respects_engine_factory_ownership() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+        use crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
         use std::sync::atomic::Ordering;
 
         const SCENARIO: &str = "DYNAMO_FACTORY_PARSER_SCENARIO";
