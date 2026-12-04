@@ -4999,6 +4999,13 @@ impl OpenAIPreprocessor {
                 );
                 return None;
             }
+            // The worker decodes `content_parts` URLs itself, even when the chat
+            // path decodes media in the frontend, so use the URL-passthrough policy.
+            let dimension_policy = routing_image_dimension_policy(
+                &self.runtime_config,
+                false,
+                self.routing_image_prompt_layout,
+            );
             let mut entries = Vec::with_capacity(data_urls.len());
             for url in data_urls {
                 let Some(rest) = url.strip_prefix("data:") else {
@@ -5008,7 +5015,7 @@ impl OpenAIPreprocessor {
                     );
                     return None;
                 };
-                match Self::data_url_image_dims(rest, self.routing_image_dimension_policy) {
+                match Self::data_url_image_dims(rest, dimension_policy) {
                     Ok((width, height)) => entries.push(MmRoutingEntry::Image {
                         mm_hash: Self::hash_image_url(url),
                         width,
@@ -14696,7 +14703,7 @@ mod tests {
 
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn exact_routing_rejects_image_placeholder_count_mismatch() {
+    fn exact_image_routing_counts_and_fails_closed() {
         let model_dir = mm_routing::dmm::tests::qwen3_vl_model_dir();
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
             "Qwen/Qwen3-VL-2B-Instruct",
