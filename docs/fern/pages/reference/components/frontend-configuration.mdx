@@ -918,7 +918,8 @@ OpenPI uses WebSockets and routes each client session to one policy replica.
   Clients connect to `/v1/realtime/robot/openpi?model=<name>`. They can omit `model` when the frontend serves a single policy.
   Set `--router-mode` to `round-robin` (the default) or `random`. Other modes fail at startup in direct OpenPI mode.
   Dynamo connects to one replica per session. If the connection fails, the client receives WebSocket close code 1011.
-  By default, Dynamo temporarily skips that replica for new sessions. Periodic reconciliation makes it eligible again.
+  Dynamo advertises a replica after a WebSocket probe receives valid OpenPI metadata.
+  It withdraws replicas that fail a probe and retries with backoff until they return valid metadata.
 
   Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
   command line replaces them.

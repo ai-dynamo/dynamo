@@ -3486,6 +3486,7 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-frontend-protocols",
  "dynamo-model-card",
+ "dynamo-protocols",
  "dynamo-router-protocol",
  "dynamo-runtime",
  "futures",

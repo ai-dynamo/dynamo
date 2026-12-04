@@ -81,4 +81,5 @@ Actions (1, 7) float32
 The frontend accepts client messages up to 16 MiB. Repeat `--engine-url` to
 serve replicas of the same policy. Dynamo selects one replica per client session.
 If Dynamo cannot connect to the selected replica, the session closes with code 1011.
-By default, new sessions skip that replica until the next routing reconciliation.
+Dynamo probes each replica over WebSocket. A replica that fails a probe stays out of
+rotation until it sends valid OpenPI metadata again.

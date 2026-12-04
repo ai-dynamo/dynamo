@@ -17,6 +17,7 @@ async-stream.workspace = true
 dynamo-backend-common.workspace = true
 dynamo-frontend-protocols.workspace = true
 dynamo-model-card.workspace = true
+dynamo-protocols = { workspace = true, features = ["experimental-openpi"] }
 dynamo-router-protocol.workspace = true
 dynamo-runtime.workspace = true
 futures.workspace = true

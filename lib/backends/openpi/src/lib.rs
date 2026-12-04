@@ -7,18 +7,23 @@ mod engine;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::{Context as _, ensure};
-use dynamo_backend_common::direct::{DirectEngineSpec, register_direct_records};
+use dynamo_backend_common::direct::{
+    DirectEngineLifecycle, DirectEngineSpec, ProbeError, supervise_direct_engine,
+};
 use dynamo_frontend_protocols::types::{ActionFrame, ActionResponse};
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_model_card::model_type::{ModelInput, ModelType};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::component::Instance;
+use dynamo_runtime::discovery::DiscoveryInstance;
 use dynamo_runtime::engine::{AsyncEngine, async_trait};
 use dynamo_runtime::error::{DynamoError, ErrorType};
 use dynamo_runtime::pipeline::{AddressedRequest, ManyIn, ManyOut, SingleIn, StreamingDispatch};
+use tracing::Instrument;
 use url::Url;
 
 use engine::DirectOpenPiEngine;
@@ -30,7 +35,31 @@ fn error(kind: ErrorType, message: impl Into<String>) -> DynamoError {
         .build()
 }
 
-struct ActionDispatch(HashMap<u64, DirectOpenPiEngine>);
+struct ActionDispatch(HashMap<u64, Arc<DirectOpenPiEngine>>);
+
+struct OpenPiReplica {
+    engine: Arc<DirectOpenPiEngine>,
+    records: [DiscoveryInstance; 2],
+}
+
+#[async_trait]
+impl DirectEngineLifecycle for OpenPiReplica {
+    type Serving = ();
+
+    async fn start(&self) -> Result<((), [DiscoveryInstance; 2]), ProbeError> {
+        self.engine.probe().await.map_err(ProbeError::NotServing)?;
+        self.engine.ready.store(true, Ordering::Relaxed);
+        Ok(((), self.records.clone()))
+    }
+
+    async fn engine_lost(&self, _: &()) -> DynamoError {
+        self.engine.engine_lost().await
+    }
+
+    async fn cleanup(&self, _: ()) {
+        self.engine.ready.store(false, Ordering::Relaxed);
+    }
+}
 
 type Responses = ManyOut<ActionResponse>;
 
@@ -55,12 +84,8 @@ impl StreamingDispatch<ActionFrame, ActionResponse> for ActionDispatch {
     ) -> anyhow::Result<Responses> {
         self.0
             .get(&instance.id())
-            .ok_or_else(|| {
-                error(
-                    ErrorType::WorkerUnavailable,
-                    "unknown OpenPI engine instance",
-                )
-            })?
+            .filter(|engine| engine.ready.load(Ordering::Relaxed))
+            .ok_or_else(|| error(ErrorType::WorkerUnavailable, "OpenPI engine is not serving"))?
             .generate(input)
             .await
     }
@@ -87,7 +112,7 @@ pub async fn serve_direct(
     card.model_input = ModelInput::Text;
     card.model_type = ModelType::Actions;
     let mut engines = HashMap::with_capacity(urls.len());
-    let mut records = Vec::with_capacity(2 * urls.len());
+    let mut replicas = Vec::with_capacity(urls.len());
     for value in urls {
         let url = Url::parse(&value).context("invalid OpenPI --engine-url")?;
         ensure!(
@@ -100,21 +125,31 @@ pub async fn serve_direct(
         );
         // URL paths (including trailing slashes) and queries select the policy route.
         let id = dynamo_runtime::discovery::hash_pod_name(url.as_str());
-        let engine = DirectOpenPiEngine::new(&url)?;
+        let engine = Arc::new(DirectOpenPiEngine::new(&url)?);
         ensure!(
-            engines.insert(id, engine).is_none(),
+            engines.insert(id, engine.clone()).is_none(),
             "OpenPI engine URL is listed twice"
         );
-        let (endpoint, model) = DirectEngineSpec { url: url.into() }.discovery_records(
+        let spec = DirectEngineSpec { url: url.into() };
+        let (endpoint, model) = spec.discovery_records(
             id,
             namespace.clone(),
             "openpi".into(),
             "generate".into(),
             &card,
         )?;
-        records.extend([endpoint, model]);
+        replicas.push((
+            spec,
+            OpenPiReplica {
+                engine,
+                records: [endpoint, model],
+            },
+        ));
     }
     drt.register_direct_dispatch::<ActionFrame, ActionResponse>(Arc::new(ActionDispatch(engines)))?;
-    register_direct_records(drt, records).await?;
+    let drain = dynamo_runtime::config::http_graceful_shutdown_timeout();
+    for (spec, replica) in replicas {
+        tokio::spawn(supervise_direct_engine(drt.clone(), spec, replica, drain).in_current_span());
+    }
     Ok(())
 }

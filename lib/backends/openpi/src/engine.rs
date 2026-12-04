@@ -4,11 +4,13 @@
 //! One upstream policy WebSocket per frontend action stream.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use async_stream::stream;
 use dynamo_frontend_protocols::types::{ActionFrame, ActionFrameKind, ActionResponse};
+use dynamo_protocols::experimental::openpi::PolicyServerConfig;
 use dynamo_runtime::engine::{
     AsyncEngine, AsyncEngineContextProvider, ResponseStream, async_trait,
 };
@@ -16,11 +18,12 @@ use dynamo_runtime::error::{DynamoError, ErrorType};
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 use dynamo_runtime::protocols::maybe_error::MaybeError;
 use futures::{Sink, SinkExt, Stream, StreamExt};
-use tokio::sync::oneshot;
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 use tokio_rustls::rustls;
 use tokio_tungstenite::{
-    Connector, connect_async_tls_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{Error as WebSocketError, Message, protocol::CloseFrame},
 };
 use tracing::Instrument;
@@ -29,6 +32,7 @@ use url::Url;
 use super::error;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -106,6 +110,9 @@ async fn write_requests(
 pub(crate) struct DirectOpenPiEngine {
     url: Url,
     connector: Connector,
+    check_health: Notify,
+    /// Also gate dispatches made against a stale discovery snapshot.
+    pub(super) ready: AtomicBool,
 }
 
 impl DirectOpenPiEngine {
@@ -129,7 +136,79 @@ impl DirectOpenPiEngine {
         Ok(Self {
             url: url.clone(),
             connector,
+            check_health: Notify::new(),
+            ready: AtomicBool::new(false),
         })
+    }
+
+    async fn connect(&self) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, DynamoError> {
+        let connect = connect_async_tls_with_config(
+            self.url.as_str(),
+            None,
+            true,
+            Some(self.connector.clone()),
+        );
+        let (socket, _) = timeout(HANDSHAKE_TIMEOUT, connect)
+            .await
+            .map_err(|_| {
+                error(
+                    ErrorType::ConnectionTimeout,
+                    "OpenPI engine handshake timed out",
+                )
+            })?
+            .map_err(|cause| {
+                error(
+                    ErrorType::CannotConnect,
+                    format!("OpenPI engine handshake failed: {cause}"),
+                )
+            })?;
+        Ok(socket)
+    }
+
+    pub(crate) async fn probe(&self) -> Result<(), DynamoError> {
+        let probe = async {
+            let mut socket = self.connect().await?;
+            let metadata = loop {
+                match socket
+                    .next()
+                    .await
+                    .context("engine closed before metadata")??
+                {
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Binary(data) => break data,
+                    _ => anyhow::bail!("expected binary OpenPI metadata"),
+                }
+            };
+            let result = PolicyServerConfig::decode(&metadata).context("invalid OpenPI metadata");
+            let _ = socket.close(None).await;
+            result.map(|_| ())
+        };
+        timeout(HANDSHAKE_TIMEOUT, probe)
+            .await
+            .map_err(|_| {
+                error(
+                    ErrorType::ConnectionTimeout,
+                    "OpenPI metadata probe timed out",
+                )
+            })?
+            .map_err(|cause| {
+                error(
+                    ErrorType::WorkerUnavailable,
+                    format!("OpenPI readiness probe: {cause:#}"),
+                )
+            })
+    }
+
+    pub(crate) async fn engine_lost(&self) -> DynamoError {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(HEALTH_CHECK_INTERVAL) => {}
+                _ = self.check_health.notified() => {}
+            }
+            if let Err(lost) = self.probe().await {
+                return lost;
+            }
+        }
     }
 }
 
@@ -144,18 +223,10 @@ impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, anyhow::Error>
         let (requests, context) = input.into_parts();
         let requests = requests.take().context("missing OpenPI request stream")?;
         let context = context.context();
-        let connect = connect_async_tls_with_config(
-            self.url.as_str(),
-            None,
-            true,
-            Some(self.connector.clone()),
-        );
-        let (socket, _) = tokio::select! {
+        let socket = tokio::select! {
             biased;
             _ = context.stopped() => return Err(cancelled().into()),
-            result = timeout(HANDSHAKE_TIMEOUT, connect) => result
-                .map_err(|_| error(ErrorType::ConnectionTimeout, "OpenPI engine handshake timed out"))?
-                .map_err(|cause| error(ErrorType::CannotConnect, format!("OpenPI engine handshake failed: {cause}")))?,
+            result = self.connect() => result.inspect_err(|_| self.check_health.notify_one())?,
         };
         let (sink, mut source) = socket.split();
         let (peer_closed, wait_for_close) = oneshot::channel();
@@ -202,6 +273,18 @@ impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, anyhow::Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_websocket_upgrade_reports_a_connection_fault() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let engine = DirectOpenPiEngine::new(&url).unwrap();
+        let refuse = async { drop(listener.accept().await.unwrap()) };
+        let (result, ()) = tokio::join!(engine.connect(), refuse);
+        assert_eq!(result.unwrap_err().error_type(), ErrorType::CannotConnect);
+    }
 
     #[tokio::test]
     async fn client_close_forwards_its_code_and_reason_and_marks_cancellation() {
