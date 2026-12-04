@@ -30,8 +30,8 @@ crate-type = ["cdylib", "staticlib"]
 cbindgen = "0.27"
 
 [dependencies]
-dynamo-kv-router = { path = "../../kv-router", version = "1.7.1" }
-dynamo-runtime = { path = "../../runtime", version = "1.7.1" }
+dynamo-kv-router = { path = "../../kv-router", version = "1.7.1+post1" }
+dynamo-runtime = { path = "../../runtime", version = "1.7.1+post1" }
 
 anyhow = { workspace = true }
 tokio = { workspace = true }

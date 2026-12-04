@@ -73,7 +73,7 @@ spec:
         - name: main
           # 1.4.0 or newer: the 1.3.0 router fails a disaggregated request
           # whose one-token prefill stops on EOS or a stop match.
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1.post1
 
   - name: TRTLLMPrefillWorker
     type: prefill
@@ -192,7 +192,7 @@ spec:
         initContainers:
         # Dynamo runtime starts first and receives discovery env and probes.
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1
+          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1.post1
           restartPolicy: Always
           command:
           - python3
@@ -290,7 +290,7 @@ spec:
           - /config/config.yaml
         initContainers:
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1
+          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1.post1
           restartPolicy: Always
           command:
           - python3

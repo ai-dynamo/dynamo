@@ -49,7 +49,7 @@ spec:
         spec:
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1
+              image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1.post1
               imagePullPolicy: IfNotPresent
     - name: TRTLLMWorker
       type: worker
@@ -82,7 +82,7 @@ spec:
                 type: CharDevice
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1
+              image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1.post1
               imagePullPolicy: IfNotPresent
               workingDir: /workspace/
               command:

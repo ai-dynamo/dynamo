@@ -2067,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-global-common"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "blake3",
  "serde",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-global-discovery-client"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "dynamo-global-common",
  "reqwest 0.12.28",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-kv-hashing"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "derive_builder",
  "dynamo-tokens",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-kv-router"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-llm"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "aligned-vec",
  "anyhow",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-memory"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "anyhow",
  "cudarc",
@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-mocker"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "aisim-core",
  "anyhow",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-rl"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-router-policies"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "async-trait",
  "dynamo-kv-router",
@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-runtime"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2534,7 +2534,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-tokens"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "bs58",
  "bytemuck",
@@ -2549,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "dynamo-truthy"
-version = "1.7.1"
+version = "1.7.1+post1"
 dependencies = [
  "anyhow",
 ]

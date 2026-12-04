@@ -93,7 +93,7 @@ podTemplate:
   spec:
     containers:
     - name: main
-      image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1
+      image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1.post1
       workingDir: /workspace/examples/backends/sglang
       command:
       - python3
@@ -126,7 +126,7 @@ Edit the template to match your environment:
 
 ```yaml
 # Update image registry and tag
-image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1
+image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1.post1
 
 # Configure your model
 args:

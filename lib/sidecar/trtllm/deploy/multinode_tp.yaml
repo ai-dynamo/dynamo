@@ -44,7 +44,7 @@ spec:
         containers:
         - name: main
           # Same Dynamo release as the sidecar below.
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1.post1
           env:
           - name: DYN_ROUTER_MODE
             value: kv
@@ -61,7 +61,7 @@ spec:
           initContainers:
           - name: runtime
             # Requires OpenEngine routing discovery (ai-dynamo/dynamo#15087), which is not in the 1.6.x releases.
-            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.7.1
+            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.7.1.post1
             restartPolicy: Always
             command:
             - dynamo-trtllm-sidecar
