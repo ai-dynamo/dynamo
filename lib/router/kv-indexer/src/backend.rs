@@ -1307,10 +1307,13 @@ mod tests {
     }
 
     /// A tagged event whose residency domain does not resolve is counted as
-    /// unsupported on the recovery ingest path. The checkpoint lanes do not
-    /// take it first and drop it uncounted.
+    /// unsupported: on the recovery ingest path, where the checkpoint lanes
+    /// do not take it first and drop it uncounted, and by a worker's own
+    /// index. Every indexer of the process counts into one total, so the two
+    /// cases run here one after the other: neither can pass on the other's
+    /// count.
     #[tokio::test]
-    async fn try_apply_event_counts_a_tagged_event_with_an_unresolved_domain() {
+    async fn a_tagged_event_with_an_unresolved_domain_is_counted() {
         use crate::prelude::{
             KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData, WireResidencyDomain,
         };
@@ -1335,14 +1338,26 @@ mod tests {
         tagged.residency_domain =
             WireResidencyDomain::Unknown("future_domain+kv_cache_group".into());
 
-        // Other tests count into the same total, so only its rise is checked.
+        // Other tests may count into the same total, so only its rise is
+        // checked, once per case.
         let before = crate::metrics::ignored_residency_events();
-        indexer.try_apply_event(tagged).await.unwrap();
-        assert!(crate::metrics::ignored_residency_events() > before);
+        indexer.try_apply_event(tagged.clone()).await.unwrap();
+        let after_router = crate::metrics::ignored_residency_events();
+        assert!(after_router > before);
         flush(&indexer).await;
         if let Indexer::Single { lower_tier, .. } = &indexer {
             assert!(!lower_tier.group_residency().is_active());
         }
+
+        let local = crate::LocalKvIndexer::new(
+            CancellationToken::new(),
+            4,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            16,
+        );
+        local.apply_event_with_buffer(tagged).await.unwrap();
+        assert!(crate::metrics::ignored_residency_events() > after_router);
+        assert!(local.dump_events().await.unwrap().is_empty());
     }
 
     /// Tagged events on the recovery ingest path go to recurrent presence,

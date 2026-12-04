@@ -1810,24 +1810,30 @@ impl KvCacheGroupResidency {
             .collect();
         let mut out = Vec::new();
         for (owner, state) in owners {
-            // One pass over the owner's checkpoints under its lock, which the
-            // owner's events wait for. The events are built once it is
-            // released.
-            let mut tier_blocks: [Vec<KvCacheStoredBlockData>; 4] = Default::default();
-            {
+            // The owner's checkpoints are copied out under its lock, which
+            // the owner's events wait for: one allocation, sized up front,
+            // and sixteen bytes per checkpoint. The per-tier blocks and the
+            // events are built once the lock is released.
+            let checkpoints: Vec<(u64, u8)> = {
                 let state = state.read();
                 if state.is_retired.load(Ordering::Relaxed) {
                     continue;
                 }
-                for (&hash, &mask) in &state.complete_checkpoints {
-                    for (blocks, tier) in tier_blocks.iter_mut().zip(TIERS) {
-                        if mask & tier_bit(tier) != 0 {
-                            blocks.push(KvCacheStoredBlockData {
-                                block_hash: ExternalSequenceBlockHash(hash),
-                                tokens_hash: LocalBlockHash(0),
-                                mm_extra_info: None,
-                            });
-                        }
+                state
+                    .complete_checkpoints
+                    .iter()
+                    .map(|(&hash, &mask)| (hash, mask))
+                    .collect()
+            };
+            let mut tier_blocks: [Vec<KvCacheStoredBlockData>; 4] = Default::default();
+            for (hash, mask) in checkpoints {
+                for (blocks, tier) in tier_blocks.iter_mut().zip(TIERS) {
+                    if mask & tier_bit(tier) != 0 {
+                        blocks.push(KvCacheStoredBlockData {
+                            block_hash: ExternalSequenceBlockHash(hash),
+                            tokens_hash: LocalBlockHash(0),
+                            mm_extra_info: None,
+                        });
                     }
                 }
             }

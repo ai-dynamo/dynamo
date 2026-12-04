@@ -877,31 +877,6 @@ mod tests {
         assert!(restored.is_hybrid(other));
     }
 
-    /// The worker's own table drops a tagged event whose residency domain
-    /// does not resolve, and the event is counted as unsupported first.
-    #[tokio::test]
-    async fn a_tagged_event_with_an_unresolved_domain_is_counted_and_registers_no_owner() {
-        use crate::prelude::{KvCacheGroupKind, KvCacheGroupTag, WireResidencyDomain};
-        let local = LocalKvIndexer::new(
-            CancellationToken::new(),
-            4,
-            Arc::new(KvIndexerMetrics::new_unregistered()),
-            16,
-        );
-        let mut event = lower_tier_store_event(7, 0, 1, 0, 0, 333, StorageTier::HostPinned)
-            .with_kv_cache_group(KvCacheGroupTag {
-                kind: KvCacheGroupKind::RecurrentCheckpoint,
-            });
-        event.residency_domain =
-            WireResidencyDomain::Unknown("future_domain+kv_cache_group".into());
-
-        // Other tests count into the same total, so only its rise is checked.
-        let before = crate::metrics::ignored_residency_events();
-        local.apply_event_with_buffer(event).await.unwrap();
-        assert!(crate::metrics::ignored_residency_events() > before);
-        assert!(local.dump_events().await.unwrap().is_empty());
-    }
-
     fn cache_owner_id() -> CacheOwnerId {
         CacheOwnerId::new(
             PoolId::new(
