@@ -506,6 +506,42 @@ pub fn resolve_request_priority(
     }
 }
 
+/// Instance IDs that can select an aggregated or decode worker.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct WorkerPin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_worker_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_instance_id: Option<u64>,
+}
+
+impl WorkerPin {
+    /// The selected field and ID, in routing precedence order.
+    pub fn target(self) -> Option<(&'static str, u64)> {
+        self.decode_worker_id
+            .map(|id| ("decode_worker_id", id))
+            .or_else(|| {
+                self.backend_instance_id
+                    .map(|id| ("backend_instance_id", id))
+            })
+    }
+}
+
+pub trait WorkerPinProvider {
+    fn worker_pin(&self) -> WorkerPin;
+}
+
+impl<T: NvExtProvider> WorkerPinProvider for T {
+    fn worker_pin(&self) -> WorkerPin {
+        self.nvext()
+            .map(|ext| WorkerPin {
+                decode_worker_id: ext.decode_worker_id,
+                backend_instance_id: ext.backend_instance_id,
+            })
+            .unwrap_or_default()
+    }
+}
+
 pub trait NvExtProvider {
     fn nvext(&self) -> Option<&NvExt>;
     fn raw_prompt(&self) -> Option<String>;

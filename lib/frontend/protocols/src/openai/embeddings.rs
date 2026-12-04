@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::nvext::{WorkerPin, WorkerPinProvider};
 use dynamo_runtime::protocols::annotated::AnnotationsProvider;
 use serde::{Deserialize, Serialize, Serializer, de::IgnoredAny};
 use serde_json::{Map, Value};
@@ -11,6 +12,15 @@ mod aggregator;
 mod nvext;
 
 pub use nvext::{NvExt, NvExtProvider};
+
+/// Embedding annotations and the aggregated worker that should serve the request.
+#[derive(ToSchema, Default, Serialize, Deserialize, Debug, Clone)]
+pub struct EmbeddingNvExt {
+    #[serde(flatten)]
+    pub common: NvExt,
+    #[serde(flatten)]
+    pub worker: WorkerPin,
+}
 
 /// `/v1/embeddings` request.
 ///
@@ -52,7 +62,7 @@ pub struct NvCreateEmbeddingRequest {
     pub messages: Option<EmbeddingMessages>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub nvext: Option<NvExt>,
+    pub nvext: Option<EmbeddingNvExt>,
 }
 
 /// One message of a chat-style embedding request. Roles and content parts are
@@ -135,7 +145,7 @@ struct RequestFields {
     dimensions: Option<u32>,
     add_special_tokens: Option<bool>,
     truncate_prompt_tokens: Option<i64>,
-    nvext: Option<NvExt>,
+    nvext: Option<EmbeddingNvExt>,
     // vLLM chat-request options the worker does not apply. They are read
     // only so that a non-default value is rejected rather than ignored.
     add_generation_prompt: Option<bool>,
@@ -222,7 +232,7 @@ struct InputRequestRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     truncate_prompt_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    nvext: Option<&'a NvExt>,
+    nvext: Option<&'a EmbeddingNvExt>,
 }
 
 /// Serialized form of a chat-style request: vLLM's request body, with
@@ -242,7 +252,7 @@ struct ChatRequestRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     truncate_prompt_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    nvext: Option<&'a NvExt>,
+    nvext: Option<&'a EmbeddingNvExt>,
 }
 
 impl Serialize for NvCreateEmbeddingRequest {
@@ -321,7 +331,16 @@ impl NvCreateEmbeddingResponse {
 impl NvExtProvider for NvCreateEmbeddingRequest {
     /// Returns a reference to the optional `NvExt` extension, if available.
     fn nvext(&self) -> Option<&NvExt> {
-        self.nvext.as_ref()
+        self.nvext.as_ref().map(|ext| &ext.common)
+    }
+}
+
+impl WorkerPinProvider for NvCreateEmbeddingRequest {
+    fn worker_pin(&self) -> WorkerPin {
+        self.nvext
+            .as_ref()
+            .map(|ext| ext.worker)
+            .unwrap_or_default()
     }
 }
 
@@ -330,9 +349,7 @@ impl NvExtProvider for NvCreateEmbeddingRequest {
 impl AnnotationsProvider for NvCreateEmbeddingRequest {
     /// Retrieves the list of annotations from `NvExt`, if present.
     fn annotations(&self) -> Option<Vec<String>> {
-        self.nvext
-            .as_ref()
-            .and_then(|nvext| nvext.annotations.clone())
+        self.nvext().and_then(|nvext| nvext.annotations.clone())
     }
 
     /// Checks whether a specific annotation exists in the request.
@@ -343,8 +360,7 @@ impl AnnotationsProvider for NvCreateEmbeddingRequest {
     /// # Returns
     /// `true` if the annotation exists, `false` otherwise.
     fn has_annotation(&self, annotation: &str) -> bool {
-        self.nvext
-            .as_ref()
+        self.nvext()
             .and_then(|nvext| nvext.annotations.as_ref())
             .map(|annotations| annotations.contains(&annotation.to_string()))
             .unwrap_or(false)

@@ -1400,12 +1400,21 @@ impl ModelManager {
         &self,
         model: &str,
     ) -> Result<OpenAIEmbeddingsStreamingEngine, ModelManagerError> {
+        self.get_named_embeddings_engine(model, NamedWorkers::default())
+    }
+
+    /// Looks up the embeddings engine with the worker pin used for readiness.
+    pub fn get_named_embeddings_engine(
+        &self,
+        model: &str,
+        named: NamedWorkers,
+    ) -> Result<OpenAIEmbeddingsStreamingEngine, ModelManagerError> {
         self.catalog
             .load()
             .models
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_embeddings_engine()
+            .get_named_embeddings_engine(named)
     }
 
     pub fn get_classify_engine(
