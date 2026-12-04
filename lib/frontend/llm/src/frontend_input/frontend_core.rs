@@ -59,9 +59,9 @@ pub(crate) struct SystemRoutes {
 
 /// Host-driven two-phase lifecycle handle shared with every frontend input.
 ///
-/// Phase 1 (drain): [`Self::drain_token`] cancels and [`Self::stage`] becomes
-/// [`ServiceStage::Draining`]. Inputs stop admitting or claiming new work while
-/// holding [`InflightPermit`]s for work already in flight.
+/// Phase 1 (drain): [`Self::drain_token`] cancels and the shared
+/// [`ServiceObserver`] stage becomes `Draining`. Inputs stop admitting or
+/// claiming new work while holding an in-flight permit for work already in flight.
 ///
 /// Phase 2 (stop): once inflight permits drop to zero (or the graceful shutdown
 /// timeout expires), [`Self::wait_for_drain_complete`] resolves with the

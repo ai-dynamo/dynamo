@@ -15,7 +15,7 @@ use crate::{
     grpc::service::kserve::{GrpcTuningConfig, KserveTransport},
 };
 
-/// The port the system routes are served on when `--http-metrics-port` is unset.
+/// The port the system routes are served on when `--grpc-metrics-port` is unset.
 const DEFAULT_HTTP_METRICS_PORT: u16 = 8788;
 
 /// Build and run a KServe gRPC service.

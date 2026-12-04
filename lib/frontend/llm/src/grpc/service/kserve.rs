@@ -1018,6 +1018,8 @@ impl GrpcInferenceService for KserveTransport {
     }
 }
 
+// Kept for callers that invoke a handler on `KserveService` directly. The server
+// registers the `KserveTransport`, so nothing added here runs for a served RPC.
 #[tonic::async_trait]
 impl GrpcInferenceService for KserveService {
     async fn model_infer(

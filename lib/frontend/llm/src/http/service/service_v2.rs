@@ -1336,7 +1336,11 @@ impl HttpServiceConfigBuilder {
     /// Build a lean HTTP transport backed by a frontend host.
     ///
     /// The host owns TLS, metrics registration, the model catalog, admin and RL
-    /// listeners, frontend load publishing, and two-phase graceful drain.
+    /// listeners, frontend load publishing, and two-phase graceful drain. The
+    /// builder's settings for those are not read here: the TLS paths, the metrics
+    /// config, route extensions, discovery, the cancel token, the runtime and its
+    /// metrics and discovery, the namespace, and the RL and admin settings. Set
+    /// them on the host.
     pub(crate) fn build_hosted(
         self,
         frontend: Arc<FrontendHandle>,

@@ -78,8 +78,8 @@ pub(crate) enum SystemRoutesMode {
     /// No HTTP system listener (e.g., interactive text/stdin).
     #[default]
     None,
-    /// The host binds and serves the system HTTP server (with host TLS when
-    /// configured) on this address.
+    /// The host binds and serves the system HTTP server on this address, in
+    /// plaintext: the TLS flags cover only a listener an input serves itself.
     HostServed(SystemRoutesAddr),
     /// The input serves the system routes on its own HTTP listener via
     /// [`InputHost::take_system_routes`].
