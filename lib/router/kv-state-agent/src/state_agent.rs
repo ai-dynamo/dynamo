@@ -2047,6 +2047,7 @@ mod tests {
                 ),
                 device_type: None,
                 request_plane_codec: None,
+                ready: true,
             },
             intent_incarnation: worker.worker_id,
             worker,

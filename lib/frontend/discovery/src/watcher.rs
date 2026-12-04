@@ -195,6 +195,15 @@ fn effective_worker_type(worker_type: Option<WorkerType>, model_type: ModelType)
     ModelDeploymentCard::resolve_worker_type(worker_type, model_type)
 }
 
+/// Whether a worker set for this card builds the routed chat and completions pipelines: the
+/// worker takes tokens, serves chat or completions, and is not a prefill worker. That build
+/// waits for `DYN_ROUTER_MIN_INITIAL_WORKERS` workers.
+fn builds_routed_token_pipelines(card: &ModelDeploymentCard) -> bool {
+    effective_worker_type(card.worker_type, card.model_type) != WorkerType::Prefill
+        && card.model_input == ModelInput::Tokens
+        && (card.model_type.supports_chat() || card.model_type.supports_completions())
+}
+
 #[derive(Debug, Clone)]
 pub enum ModelUpdate {
     Added(ModelDeploymentCard),
@@ -229,6 +238,9 @@ pub struct ModelWatcher {
     generate_engine_capabilities: Vec<&'static str>,
     systemone_enabled: bool,
     plugins: RouterPluginBuilder,
+    /// `DYN_ROUTER_MIN_INITIAL_WORKERS`, read once when the watcher is built. The discovery
+    /// controller asks for it on every turn for each group that waits for workers.
+    min_initial_workers: usize,
 }
 
 pub(crate) struct PreparedWorkerSet {
@@ -343,6 +355,9 @@ impl ModelWatcher {
             generate_engine_capabilities: Vec::new(),
             systemone_enabled: false,
             plugins,
+            // An invalid setting fails the build, which reports it.
+            min_initial_workers: dynamo_kv_router::config::min_initial_workers_from_env()
+                .unwrap_or(0),
         }
     }
 
@@ -589,9 +604,7 @@ impl ModelWatcher {
             &router_config,
         );
 
-        if card.model_input == ModelInput::Tokens
-            && (card.model_type.supports_chat() || card.model_type.supports_completions())
-        {
+        if builds_routed_token_pipelines(card) {
             // Case 1: Tokens + (Chat OR Completions OR Both)
             // A model that expects pre-processed requests meaning it's up to us whether we
             // handle Chat or Completions requests, so handle whatever the model supports.
@@ -1324,6 +1337,13 @@ impl ControllerHost for ModelWatcher {
     ) -> anyhow::Result<Self::Prepared> {
         self.prepare_worker_set(&spec, admitted_ids, cancellation)
             .await
+    }
+
+    fn min_initial_workers(&self, representative: &DesiredInstance) -> usize {
+        if !builds_routed_token_pipelines(&representative.card) {
+            return 0;
+        }
+        self.min_initial_workers
     }
 
     fn commit_group(

@@ -55,14 +55,17 @@ event-source membership, per-worker runtime configs) is kept up to date by the c
 `dynamo-state-sync` ([`lib/router/state-sync`](../../state-sync/AGENTS.md)), which is below this one and imports
 neither this crate nor `discovery`.
 
-An optional hosted candidate policy selects a worker before dispatch. The legacy LoRA policy intersects eligible workers with currently available capacity and keeps its attempt lease in the request guard; transport fallback stays within those candidates. Hosted requests without a policy selection continue through the usual affinity and occupancy paths. KV routing uses a separate admission policy in its availability callback; the KV routing host holds no hosted candidate policy.
+An optional hosted candidate policy selects a worker before dispatch. The legacy LoRA policy intersects eligible workers with currently available capacity and keeps its attempt lease in the request guard; transport fallback stays within those candidates. A request that names its worker keeps that worker as its only candidate, whether the worker is ready or not. Hosted requests without a policy selection continue through the usual affinity and occupancy paths. KV routing uses a separate admission policy in its availability callback; the KV routing host holds no hosted candidate policy.
+
+On the builtin plane, a request that names its worker is dispatched to that worker or fails: there is no transport fallback to another worker. When local fault detection has inhibited that worker, the routing host refuses the request as `CannotConnect` without sending it, except in Direct mode, whose caller selected the worker and cannot see the inhibition, so the request is sent. Direct mode selects no worker itself, so a session bound to an unready worker keeps its binding there, and a request of that session that names no worker fails as `Unavailable`.
 
 What a KV request does in `RoutingHost::generate` (call order):
 
 ```text
 1. validate request-supplied worker pins against discovery
 2. decode or aggregated: start, or resume after migration, the classifier lifecycle
-3. affinity: acquire the session's slot (hard mode pins the worker; soft mode prefers it)
+3. affinity: acquire the session's slot (hard mode pins the worker; soft mode prefers it);
+   a request that names no worker drops a binding to an unready worker and reacquires the session
 4. KvRouter → SelectionCore: select and book the worker (Lease admission)
 5. track: RequestGuard takes ownership of the booking and records the routing decision
 6. PushRouter: dispatch to the worker, stamped with `elapsed_since_arrival_ms` (time since the
