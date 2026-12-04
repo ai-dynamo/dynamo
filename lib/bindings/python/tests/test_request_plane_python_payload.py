@@ -213,8 +213,11 @@ async def test_every_client_routing_strategy(request_plane_client):
             async for _ in stream:
                 pass
 
-    with pytest.raises(Exception, match=f"instance_id={instance_id + 1} not found"):
+    with pytest.raises(
+        Exception, match=f"instance_id={instance_id + 1} not found"
+    ) as exc_info:
         await client.direct({"kind": "normal", "payload": payload}, instance_id + 1)
+    assert type(exc_info.value) is Exception
 
     # The request converts at the call, before anything is awaited.
     with pytest.raises(TypeError, match="unsupported type object"):

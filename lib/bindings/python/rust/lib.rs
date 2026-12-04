@@ -2452,8 +2452,8 @@ impl ClientRoute {
 }
 
 impl Client {
-    /// The request bridge shared by the routing methods. The request converts before the
-    /// future is created, so a conversion error raises at the call rather than at the await.
+    // The request converts before the future is created, so a conversion error raises
+    // at the call rather than at the await.
     fn route_request<'p>(
         &self,
         py: Python<'p>,
@@ -2466,7 +2466,6 @@ impl Client {
         let request_ctx = create_request_context(request, &context);
         let annotated = annotated.unwrap_or(false);
 
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
         let client = self.router.clone();
 
         crate::future_into_py(py, async move {
@@ -2481,13 +2480,13 @@ impl Client {
                 None => route.dispatch(&client, request_ctx).await,
             }
             .map_err(to_pyerr)?;
+            let (tx, rx) = tokio::sync::mpsc::channel(32);
             tokio::spawn(process_stream(stream, tx));
             Ok(AsyncResponseStream::new(rx, annotated))
         })
     }
 }
 
-/// Convert a response's data to a Python object, holding the GIL only for the conversion.
 pub(crate) fn pythonize_annotated<T: serde::Serialize>(
     response: RsAnnotated<T>,
 ) -> RsAnnotated<Py<PyAny>> {
@@ -2500,14 +2499,11 @@ pub(crate) fn pythonize_annotated<T: serde::Serialize>(
     })
 }
 
-/// Pump a response stream into the channel behind an `AsyncResponseStream`. `on_item` sees
-/// each response before it is converted. Stops after an error response, and returns the
-/// send error when the receiver is gone, so each caller decides whether to log it.
 pub(crate) async fn pump_responses<T, F>(
     mut stream: EngineStream<RsAnnotated<T>>,
     tx: tokio::sync::mpsc::Sender<RsAnnotated<Py<PyAny>>>,
     mut on_item: F,
-) -> Result<(), tokio::sync::mpsc::error::SendError<RsAnnotated<Py<PyAny>>>>
+) -> Result<(), ()>
 where
     T: serde::Serialize,
     F: FnMut(&mut RsAnnotated<T>),
@@ -2517,7 +2513,7 @@ where
         let annotated = pythonize_annotated(response);
         let is_error = annotated.is_error();
 
-        tx.send(annotated).await?;
+        tx.send(annotated).await.map_err(|_| ())?;
 
         if is_error {
             break;
@@ -2530,8 +2526,8 @@ async fn process_stream(
     stream: EngineStream<RsAnnotated<rmpv::Value>>,
     tx: tokio::sync::mpsc::Sender<RsAnnotated<Py<PyAny>>>,
 ) {
-    if let Err(e) = pump_responses(stream, tx, |_| {}).await {
-        tracing::error!("Failed to send response: {:?}", e);
+    if pump_responses(stream, tx, |_| {}).await.is_err() {
+        tracing::debug!(receiver_closed = true, "Stopped sending responses");
     }
 }
 
