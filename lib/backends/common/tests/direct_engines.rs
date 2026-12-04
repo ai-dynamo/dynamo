@@ -15,10 +15,10 @@ use dynamo_backend_common::direct::{
 };
 use dynamo_backend_common::testing::{FakeEngine, FakeEngineState as EngineState};
 use dynamo_backend_common::{LLMEngine, LLMEngineOutput, PreprocessedRequest, WorkerConfig};
-use dynamo_discovery::{ModelManager, ModelWatcher};
 use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
+use dynamo_discovery::{ModelManager, ModelWatcher};
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::router_config::RouterConfig;
 use dynamo_runtime::discovery::DiscoveryQuery;
