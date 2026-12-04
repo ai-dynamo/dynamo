@@ -39,6 +39,7 @@ use dynamo_discovery::{ModelManager, ModelUpdate, ModelWatcher, engines::Streami
 use dynamo_frontend_protocols::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_http_server::lifecycle::echo_request_id_header;
 use dynamo_http_server::server::{HttpServer, listen_socket_addr};
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_model_card::local_model::LocalModel;
@@ -501,7 +502,9 @@ async fn host_and_run(
         SystemRoutesMode::Embedded => (None, Some(frontend.build_system_routes(&all_extensions)?)),
         SystemRoutesMode::HostServed(addr) => {
             let system = frontend.build_system_routes(&all_extensions)?;
-            let router = system_trace_layer(system.router);
+            // Echo x-request-id, as an input does on the listener it embeds these on.
+            let router = system_trace_layer(system.router)
+                .layer(axum::middleware::from_fn(echo_request_id_header));
             // The TLS flags cover an input's own listener. A system listener the
             // host serves beside an input stays plaintext, as the KServe gRPC
             // frontend's metrics port always has: probes and scrapes use plain HTTP.
@@ -813,8 +816,18 @@ mod tests {
         let (frontend, drt, base, _stop_input) = start_host_served_input().await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let live = client.get(format!("{base}/live")).send().await.unwrap();
+        let live = client
+            .get(format!("{base}/live"))
+            .header("x-request-id", "probe-1")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(live.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            live.headers().get("x-request-id").map(|id| id.as_bytes()),
+            Some("probe-1".as_bytes()),
+            "the system listener echoes x-request-id"
+        );
         let metrics = client
             .get(format!("{base}/metrics"))
             .send()
