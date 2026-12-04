@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"maps"
 	"math/big"
 	"path"
 	"slices"
@@ -24,6 +23,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	consts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	componentdeployment "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/component"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	lpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
@@ -51,64 +51,31 @@ const (
 	identityMountPath = "/etc/lpx/identity"
 )
 
-// resolveWorkloads resolves every component group and finalizes its resource names.
+// resolveWorkloads resolves and names each workload using the selected checkpoint policy.
 // deployment and dgd must be non-nil; dgd must have passed admission.
-// Returned maps share conductor component keys. Inputs are not mutated.
+// Inputs are not mutated.
 func (r *graphReconciler) resolveWorkloads(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
 	dgd *v1beta1.DynamoGraphDeployment,
-) (map[string]*lpx.Workload, map[string]*lpx.MaterializationPlan, error) {
-	var (
-		workloads = make(map[string]*lpx.Workload)
-		plans     = make(map[string]*lpx.MaterializationPlan)
-		groups    = lpx.ComponentGroups(dgd)
-	)
-
-	for _, groupName := range slices.Sorted(maps.Keys(groups)) {
-		workload, err := lpx.ResolveWorkload(ctx, dgd, groups[groupName], r.modelRegistry)
-		if err != nil {
-			return nil, nil, err
-		}
-		workloads[groupName] = workload
-
-		plan, err := workload.PlanNodeLocalMaterialization(dynamo.PCSNameForLPX(deployment))
-		if err != nil {
-			return nil, nil, err
-		}
-
-		// Only independent workloads need additional names within the shared PCS.
-		if len(groups) > 1 {
-			plan, err = plan.WithGroup(groupName)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-
-		// Compare finalized identities only against previously resolved groups.
-		for previousGroup, previous := range plans {
-			if previous.ScalingGroupTemplate == plan.ScalingGroupTemplate || previous.ResourcePrefix == plan.ResourcePrefix {
-				return nil, nil, fmt.Errorf("LPX components %q and %q resolve to conflicting resource names; rename one component", previousGroup, groupName)
-			}
-		}
-		plans[groupName] = plan
+) ([]*lpx.Workload, error) {
+	registry := r.modelRegistry
+	if !adoptBuildCheckpoints(r.config.Infrastructure.ModelExpressURL, deployment) {
+		registry = lpx.WithoutBuildCheckpoints(registry)
 	}
-
-	return workloads, plans, nil
+	return lpx.ResolveWorkloads(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), registry)
 }
 
 // renderPodCliqueSet composes resolved workloads into one Grove envelope with
-// runtime ConfigMaps and, for Kubernetes discovery, serving Services.
+// serving Services for Kubernetes discovery.
 // Inputs must be non-nil except existingPCS, which is nil during creation.
 // Workloads must contain every component group.
-// Plans must have finalized names and use the same keys as workloads.
 // Inputs remain read-only.
 func (r *graphReconciler) renderPodCliqueSet(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
 	dgd *v1beta1.DynamoGraphDeployment,
-	workloads map[string]*lpx.Workload,
-	plans map[string]*lpx.MaterializationPlan,
+	workloads []*lpx.Workload,
 	existingPCS *grovev1alpha1.PodCliqueSet,
 ) (*grovev1alpha1.PodCliqueSet, []client.Object, error) {
 	// Shared defaults and queue resolution belong to the single PCS envelope.
@@ -119,26 +86,55 @@ func (r *graphReconciler) renderPodCliqueSet(
 
 	var resources []client.Object
 
-	for _, groupName := range slices.Sorted(maps.Keys(plans)) {
-		workload, plan := workloads[groupName], plans[groupName]
-
+	for _, workload := range workloads {
 		// Render this workload's roles using the full graph for shared defaults.
-		rendered, err := dynamo.RenderLPXWorkloadTemplates(dgd, r.config, r.runtimeConfig, r.dockerSecretRetriever, workload, plan)
+		rendered, err := dynamo.RenderLPXWorkloadTemplates(dgd, r.config, r.runtimeConfig, r.dockerSecretRetriever, workload)
 		if err != nil {
 			return nil, nil, err
 		}
 
-		// Discovery selects only this workload's conductor; all auxiliary roles stay private.
-		serving := plan.ConductorTemplate
-		if serving == "" {
-			serving = plan.CyborgTemplate
+		// Discovery selects only this workload's serving role; all auxiliary roles stay private.
+		// A workload whose component serves no Dynamo endpoint has no serving role.
+		component := dgd.GetComponentByName(workload.ServingComponentName())
+		serves := lpx.ServesEndpoint(component)
+		serving := workload.ServingTemplate()
+
+		placed, err := cyborgPlacementApplies(component, workload)
+		if err != nil {
+			return nil, nil, err
 		}
+		if placed && r.config.Namespace.Restricted != "" {
+			return nil, nil, fmt.Errorf("component %q: annotation %s needs cluster-wide Node access, which namespace-restricted mode does not have",
+				component.ComponentName, cyborgPlacementAnnotation)
+		}
+
+		// Grove refuses replica changes during a Coherent update, but each replaced
+		// replica starts with the template count and needs a Cyborg Pod in every fabric pod.
+		if placed && dynamo.GroveCoherentUpdateSelected(pcs) {
+			return nil, nil, fmt.Errorf("component %q: annotation %s is not supported with the Coherent update strategy, which defers the Cyborg capacity that a replaced replica needs",
+				component.ComponentName, cyborgPlacementAnnotation)
+		}
+
 		for _, clique := range rendered.Cliques {
 			if token := deployment.Annotations[dynamo.LPXRestartAnnotation]; token != "" {
 				clique.Annotations[consts.RestartAnnotation] = token
 			}
+			// Only this controller sets the placement label, the placement gate and the
+			// labels of a pin. An authored label would make a new Pod look placed, and no
+			// controller removes an authored gate. Kubernetes accepts a gate only at Pod
+			// creation, so the gate of a placed Cyborg is in its template.
+			for _, label := range []string{cyborgPlacementLabel, cyborgFabricPodLabel, cyborgFabricPodRankLabel, cyborgReplicaIndexLabel} {
+				delete(clique.Labels, label)
+			}
+			clique.Spec.PodSpec.SchedulingGates = slices.DeleteFunc(slices.Clone(clique.Spec.PodSpec.SchedulingGates), func(gate corev1.PodSchedulingGate) bool {
+				return gate.Name == cyborgPlacementGate
+			})
+			if placed && clique.Name == workload.ConductorTemplate() {
+				clique.Labels[cyborgPlacementLabel] = cyborgPlacementPerFabricPod
+				clique.Spec.PodSpec.SchedulingGates = append(clique.Spec.PodSpec.SchedulingGates, corev1.PodSchedulingGate{Name: cyborgPlacementGate})
+			}
 			delete(clique.Labels, dynamo.LPXServingLabel)
-			if clique.Name == serving {
+			if serves && clique.Name == serving {
 				clique.Labels[dynamo.LPXServingLabel] = consts.KubeLabelValueTrue
 			} else {
 				delete(clique.Labels, consts.KubeLabelDynamoDiscoveryEnabled)
@@ -150,13 +146,11 @@ func (r *graphReconciler) renderPodCliqueSet(
 		// Keep workload templates in canonical component order.
 		pcs.Spec.Template.Cliques = append(pcs.Spec.Template.Cliques, rendered.Cliques...)
 		pcs.Spec.Template.PodCliqueScalingGroupConfigs = append(pcs.Spec.Template.PodCliqueScalingGroupConfigs, rendered.ScalingGroup)
-		resources = append(resources, rendered.Resources...)
 
 		// Kubernetes discovery exposes only this workload's serving role within its PCS.
-		if commoncontroller.IsK8sDiscoveryEnabled(r.config.Discovery.Backend, dgd.Annotations) {
-			component := dgd.GetComponentByName(workload.ServingComponentName())
-			service, err := dynamo.GenerateComponentService(dynamo.ComponentServiceParams{
-				ServiceName: plan.ResourcePrefix + "-serve", Namespace: deployment.Namespace,
+		if serves && commoncontroller.IsK8sDiscoveryEnabled(r.config.Discovery.Backend, dgd.Annotations) {
+			service, err := componentdeployment.RenderService(componentdeployment.ServiceParams{
+				ServiceName: workload.ResourcePrefix() + "-serve", Namespace: deployment.Namespace,
 				ComponentType: string(component.ComponentType), ComponentName: component.ComponentName,
 				DynamoNamespace: dgd.GetDynamoNamespaceForComponent(component), IsK8sDiscovery: true,
 				Labels:      dynamo.GetDGDComponentResourceLabels(dgd, component.ComponentName, component),
@@ -230,11 +224,10 @@ func (r *graphReconciler) renderDesiredPodCliqueSet(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
 	dgd *v1beta1.DynamoGraphDeployment,
-	workloads map[string]*lpx.Workload,
-	plans map[string]*lpx.MaterializationPlan,
+	workloads []*lpx.Workload,
 	existingPCS *grovev1alpha1.PodCliqueSet,
 ) (*grovev1alpha1.PodCliqueSet, []client.Object, error) {
-	pcs, resources, err := r.renderPodCliqueSet(ctx, deployment, dgd, workloads, plans, existingPCS)
+	pcs, resources, err := r.renderPodCliqueSet(ctx, deployment, dgd, workloads, existingPCS)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -318,20 +311,19 @@ func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.
 		if slices.ContainsFunc(spec.Volumes, func(v corev1.Volume) bool { return v.Name == identityVolume }) {
 			return fmt.Errorf("LPX agent template %s already defines volume %q, which the operator adds", clique.Name, identityVolume)
 		}
-		spec.Volumes = append(spec.Volumes, corev1.Volume{Name: identityVolume, VolumeSource: corev1.VolumeSource{
-			Projected: &corev1.ProjectedVolumeSource{DefaultMode: ptr.To(int32(0o440)), Sources: []corev1.VolumeProjection{
+		spec.Volumes = append(spec.Volumes, corev1.Volume{Name: identityVolume,
+			Projected: &corev1.ProjectedVolumeSource{DefaultMode: new(int32(0o440)), Sources: []corev1.VolumeProjection{
 				{Secret: &corev1.SecretProjection{
-					LocalObjectReference: corev1.LocalObjectReference{Name: name},
-					Items:                []corev1.KeyToPath{{Key: "client.pem", Path: "client.pem"}, {Key: "client.key", Path: "client.key"}},
+					Name:  name,
+					Items: []corev1.KeyToPath{{Key: "client.pem", Path: "client.pem"}, {Key: "client.key", Path: "client.key"}},
 				}},
 				// Optional, so Pods start where the platform has not published it.
 				{Secret: &corev1.SecretProjection{
-					LocalObjectReference: corev1.LocalObjectReference{Name: "lpx-server-ca"},
-					Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.pem"}},
-					Optional:             ptr.To(true),
+					Name:     "lpx-server-ca",
+					Items:    []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.pem"}},
+					Optional: new(true),
 				}},
-			}},
-		}})
+			}}})
 		// Only the agent's main runtime authenticates to LPUD; a missing main must fail, never mount nowhere.
 		container := common.FindContainerByName(spec.Containers, consts.MainContainerName)
 		if container == nil {
@@ -380,10 +372,10 @@ func newClientIdentitySecret(namespace, name string) (*corev1.Secret, error) {
 		return nil, err
 	}
 	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
-		Type:       corev1.SecretTypeOpaque,
+		Name: name, Namespace: namespace,
+		Type: corev1.SecretTypeOpaque,
 		// The key is never rewritten, so nobody may swap it in place either.
-		Immutable: ptr.To(true),
+		Immutable: new(true),
 		Data: map[string][]byte{
 			"client.pem": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}),
 			"client.key": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
@@ -392,4 +384,32 @@ func newClientIdentitySecret(namespace, name string) (*corev1.Secret, error) {
 			"private.key.pub": sshPub,
 		},
 	}, nil
+}
+
+// markBuildCheckpointAdoption records that new input adopts hybrid builds' own
+// checkpoints. The record is the checkpointDownload status, which persists the
+// decision while build downloads hold rendering across reconciles that each
+// advance observedGeneration. Input counts as new until a reconcile
+// acknowledges its generation, including input that an earlier operator never
+// acknowledged: rendering that input changes the workload anyway, so adopting
+// its checkpoint adds no extra roll. A deployment whose generation is
+// acknowledged and that has no record keeps its workload across an
+// operator-only upgrade. deployment is non-nil.
+func markBuildCheckpointAdoption(modelExpressURL string, deployment *v1alpha1.LPXGraphDeployment) {
+	if modelExpressURL == "" || deployment.Status.CheckpointDownload != nil ||
+		deployment.Generation == deployment.Status.ObservedGeneration {
+		return
+	}
+	deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{}
+}
+
+// adoptBuildCheckpoints reports whether hybrid builds' own checkpoints reach the
+// Cyborg conductor: Model Express is configured and the deployment records
+// adoption. Without Model Express the operator cannot confirm that a checkpoint
+// is in model storage, so it projects none: removing the Model Express URL
+// renders the authored conductor environment again, and restoring the URL
+// resumes projection from the retained record after another download check.
+// deployment is non-nil.
+func adoptBuildCheckpoints(modelExpressURL string, deployment *v1alpha1.LPXGraphDeployment) bool {
+	return modelExpressURL != "" && deployment.Status.CheckpointDownload != nil
 }

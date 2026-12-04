@@ -210,8 +210,10 @@ main.fern-main:not(:has(> .fern-layout-content-wrapper ~ aside)) .fern-layout-gu
 #provider-lg:checked ~ .dynamo-recipe-browser label[for="provider-lg"],
 #provider-skt:checked ~ .dynamo-recipe-browser label[for="provider-skt"],
 #provider-upstage:checked ~ .dynamo-recipe-browser label[for="provider-upstage"],
+#provider-amazon:checked ~ .dynamo-recipe-browser label[for="provider-amazon"],
 #provider-meta:checked ~ .dynamo-recipe-browser label[for="provider-meta"],
 #provider-minimax:checked ~ .dynamo-recipe-browser label[for="provider-minimax"],
+#provider-mistral:checked ~ .dynamo-recipe-browser label[for="provider-mistral"],
 #provider-motif:checked ~ .dynamo-recipe-browser label[for="provider-motif"],
 #provider-reflection:checked ~ .dynamo-recipe-browser label[for="provider-reflection"],
 /* provider-chip-rules:end */
@@ -697,8 +699,10 @@ main.fern-main:not(:has(> .fern-layout-content-wrapper ~ aside)) .fern-layout-gu
 #provider-lg:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="lg"]),
 #provider-skt:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="skt"]),
 #provider-upstage:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="upstage"]),
+#provider-amazon:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="amazon"]),
 #provider-meta:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="meta"]),
 #provider-minimax:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="minimax"]),
+#provider-mistral:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="mistral"]),
 #provider-motif:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="motif"]),
 #provider-reflection:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="reflection"]),
 /* provider-filter-rules:end */
@@ -2263,7 +2267,8 @@ body:has(input[name="recipe-variant"][value="vllm-disagg"]:checked) [data-varian
 body:has(input[name="recipe-variant"][value="standard"]:checked) [data-variant]:not([data-variant~="standard"]),
 body:has(input[name="recipe-variant"][value="efa"]:checked) [data-variant]:not([data-variant~="efa"]),
 body:has(input[name="recipe-variant"][value="kv-router"]:checked) [data-variant]:not([data-variant~="kv-router"]),
-body:has(input[name="recipe-variant"][value="kvbm"]:checked) [data-variant]:not([data-variant~="kvbm"]) {
+body:has(input[name="recipe-variant"][value="round-robin"]:checked) [data-variant]:not([data-variant~="round-robin"]),
+body:has(input[name="recipe-variant"][value="session-affinity"]:checked) [data-variant]:not([data-variant~="session-affinity"]) {
     display: none;
 }
 
@@ -2281,8 +2286,7 @@ body:has(input[name="recipe-variant"][value="trtllm-disagg"]:checked) tr[data-va
 body:has(input[name="recipe-variant"][value="vllm-disagg"]:checked) tr[data-variant~="vllm-disagg"],
 body:has(input[name="recipe-variant"][value="standard"]:checked) tr[data-variant~="standard"],
 body:has(input[name="recipe-variant"][value="efa"]:checked) tr[data-variant~="efa"],
-body:has(input[name="recipe-variant"][value="kv-router"]:checked) tr[data-variant~="kv-router"],
-body:has(input[name="recipe-variant"][value="kvbm"]:checked) tr[data-variant~="kvbm"] {
+body:has(input[name="recipe-variant"][value="kv-router"]:checked) tr[data-variant~="kv-router"] {
     opacity: 1;
     font-weight: 600;
 }

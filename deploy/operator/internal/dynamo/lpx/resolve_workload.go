@@ -9,14 +9,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
+	"slices"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
 
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	dynamov1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
 )
 
 const (
@@ -34,21 +39,60 @@ var ErrUnsupportedRuntime = errors.New("unsupported LPX runtime")
 // immutable build snapshot from its backing store.
 var ErrBuildSnapshotAcquisition = errors.New("acquiring immutable LPX build snapshot")
 
-// BuildSnapshotSource acquires immutable build inputs by build reference.
-type BuildSnapshotSource interface {
-	// AcquireBuildSnapshot returns a complete snapshot for id or an error.
-	AcquireBuildSnapshot(context.Context, string) (*BuildSnapshot, error)
+// ResolveWorkloads resolves and names each LPX workload in serving-component order.
+// reader, dgd and registry must be non-nil, and dgd must have passed admission.
+// Inputs are not mutated.
+func ResolveWorkloads(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, error) {
+	// A component that serves no endpoint is the draft of the one serving component. With no serving
+	// component, it owns its workload.
+	components := Components(dgd)
+	serving := 0
+	for _, component := range components {
+		if ServesEndpoint(component) {
+			serving++
+		}
+	}
+	if serving != 0 && serving != len(components) && (len(components) != 2 || serving != 1) {
+		return nil, fmt.Errorf(
+			"%w: %d of %d LPX components serve an endpoint; a component with no conductor role and no agent %q sidecar requires exactly one serving component as its target, or none",
+			ErrUnsupportedRuntime, serving, len(components), commonconsts.RuntimeContainerName,
+		)
+	}
+
+	// Sorted serving-component names fix the workload order for every caller.
+	groups := ComponentGroups(dgd)
+	workloads := make([]*Workload, 0, len(groups))
+	for _, name := range slices.Sorted(maps.Keys(groups)) {
+		workload, err := resolveWorkload(ctx, reader, dgd, groups[name], registry, pcsName, len(groups) > 1)
+		if err != nil {
+			return nil, err
+		}
+
+		// Finalized names must be unique among all workloads in the same PCS.
+		for _, previous := range workloads {
+			if previous.ScalingGroup() == workload.ScalingGroup() || previous.ResourcePrefix() == workload.ResourcePrefix() {
+				return nil, fmt.Errorf("LPX components %q and %q resolve to conflicting resource names; rename one component", previous.ServingComponentName(), name)
+			}
+		}
+		workloads = append(workloads, workload)
+	}
+	return workloads, nil
 }
 
-// ResolveWorkload projects one admitted component group against immutable builds.
-// dgd and source must be non-nil. componentNames must contain exactly the members
+// resolveWorkload projects one admitted component group against immutable builds
+// and names it in its PodCliqueSet.
+// reader, dgd and registry must be non-nil. componentNames must contain exactly the members
 // of one ComponentGroups entry from the admitted dgd, in any order.
+// shared reports that the dgd has other component groups in the same PCS.
 // Inputs are read without mutation.
-func ResolveWorkload(
+func resolveWorkload(
 	ctx context.Context,
+	reader client.Reader,
 	dgd *dynamov1beta1.DynamoGraphDeployment,
 	componentNames []string,
-	source BuildSnapshotSource,
+	registry ModelRegistry,
+	pcsName string,
+	shared bool,
 ) (*Workload, error) {
 	// Resolve only this group's native components from the unchanged graph.
 	components := make([]*dynamov1beta1.DynamoComponentDeploymentSharedSpec, 0, len(componentNames))
@@ -57,13 +101,13 @@ func ResolveWorkload(
 	}
 
 	// Preserve draft-before-target runtime identities independently of authored order.
-	if len(components) == 2 && components[0].ComponentRole(dynamov1beta1.ComponentRoleLPXConductor) != nil {
+	if len(components) == 2 && ServesEndpoint(components[0]) {
 		components[0], components[1] = components[1], components[0]
 	}
 
 	// Acquire each build and expand its models in canonical runtime order.
 	var (
-		snapshot NormalizedBuildSnapshot
+		snapshot *Build
 		pipeline Pipeline
 
 		projections = make([]*ModelProjection, 0, len(components))
@@ -75,8 +119,13 @@ func ResolveWorkload(
 
 		// An admitted group has at most two components, so only its preceding component can share a build.
 		if len(projections) == 0 || projections[len(projections)-1].runtimeBuildRef != model.BuildID {
-			rawSnapshot, acquireErr := source.AcquireBuildSnapshot(ctx, model.BuildID)
+			acquired, acquireErr := registry.AcquireBuild(ctx, model.BuildID)
 			if acquireErr != nil {
+				// Keep compiler validation failures distinct from retryable acquisition failures.
+				if errors.Is(acquireErr, errInvalidBuildManifest) {
+					return nil, fmt.Errorf("invalid LPX build for model %q build %q: %w", configuredModel, model.BuildID, acquireErr)
+				}
+
 				return nil, fmt.Errorf(
 					"%w for model %q build %q: %w",
 					ErrBuildSnapshotAcquisition,
@@ -85,16 +134,7 @@ func ResolveWorkload(
 					acquireErr,
 				)
 			}
-			normalizedSnapshot, normalizeErr := normalizeBuildSnapshot(rawSnapshot)
-			if normalizeErr != nil {
-				return nil, fmt.Errorf(
-					"normalizing immutable LPX build snapshot for model %q build %q: %w",
-					configuredModel,
-					model.BuildID,
-					normalizeErr,
-				)
-			}
-			snapshot = normalizedSnapshot
+			snapshot = acquired
 		}
 
 		// Validated model cardinality fixes one runtime shape for the selected workload.
@@ -102,111 +142,128 @@ func ResolveWorkload(
 			pipeline = PipelineSingle
 			if len(components) == 2 {
 				pipeline = PipelineSpecDecode
-			} else if snapshot.build.HasCUDAPartitions {
-				pipeline = PipelineLPX
+			} else if snapshot.hasCUDAPartitions {
+				pipeline = PipelineHybrid
 			}
 		}
 
-		if err := validateWorkloadConductor(stage, pipeline, snapshot.build.HasCUDAPartitions); err != nil {
+		if err := validateWorkloadConductor(ctx, reader, dgd.Namespace, stage, pipeline, snapshot.hasCUDAPartitions); err != nil {
 			return nil, err
 		}
 
-		// Project the component once into the resolver-owned aggregate destination.
-		hasConductor := stage.ComponentRole(dynamov1beta1.ComponentRoleLPXConductor) != nil
-		modelNames := expandedModelNames(len(components), hasConductor, int(ptr.Deref(stage.Replicas, 1)))
+		// Project the component's models from its build once.
+		modelNames := expandedModelNames(len(components), ServesEndpoint(stage), int(ptr.Deref(stage.Replicas, 1)))
 		intent := ModelProjectionInput{
 			Pipeline:        pipeline,
 			Models:          modelNames,
+			Stage:           stage.ComponentName,
 			RuntimeBuildRef: model.BuildID,
-			BuildSnapshot:   snapshot,
+			Build:           snapshot,
 			LocalPartitions: model.LocalPartitions(),
 		}
-		projected, err := appendModelProjections(projections, intent)
+		projected, err := projectModels(intent)
 		if err != nil {
 			return nil, fmt.Errorf("project LPX model %q from build %q: %w", modelNames[0], model.BuildID, err)
 		}
 
 		// Component geometry fixes the Agent count independently of draft fanout.
-		componentProjections := projected[len(projections):]
-		if count := stage.ComponentRole(dynamov1beta1.ComponentRoleLPXAgent).Replicas; count != nil && int(*count) != componentProjections[0].agentReplicas {
-			return nil, fmt.Errorf("component %q agent replicas %d must match the compiled count %d", configuredModel, *count, componentProjections[0].agentReplicas)
+		if count := stage.ComponentRole(dynamov1beta1.ComponentRoleLPXAgent).Replicas; count != nil && int(*count) != projected[0].agentReplicas {
+			return nil, fmt.Errorf("component %q agent replicas %d must match the compiled count %d", configuredModel, *count, projected[0].agentReplicas)
 		}
-
-		// Retain the authored stage association before acquiring the next component.
-		for _, projection := range componentProjections {
-			projection.stage = stage.ComponentName
-		}
-		projections = projected
+		projections = append(projections, projected...)
 	}
 
-	// The conductor component owns explicit capacity or the initial native seed.
-	conductor := components[len(components)-1]
-	scalingGroupReplicas := ptr.Deref(conductor.Replicas, provideroverride.EffectiveGroveMinAvailable(conductor))
-
-	// Canonical roles expand into default or draft0..draft7 followed by target.
-	digest, err := workloadSetDigest(projections)
+	// The serving component owns explicit capacity or the initial native seed, and the conductor width.
+	serving := components[len(components)-1]
+	scalingGroupReplicas := ptr.Deref(serving.Replicas, provideroverride.EffectiveGroveMinAvailable(serving))
+	conductorReplicas, err := resolveConductorReplicas(serving.ComponentRole(dynamov1beta1.ComponentRoleLPXConductor), pipeline, snapshot)
 	if err != nil {
 		return nil, err
 	}
-	return &Workload{
-		modelProjections:     projections,
-		digest:               digest,
-		scalingGroupReplicas: scalingGroupReplicas,
-	}, nil
+	return newWorkload(pcsName, shared, projections, scalingGroupReplicas, conductorReplicas)
+}
+
+// resolveConductorReplicas returns the conductor width of a hybrid workload, and zero for any other
+// workload, which has no conductor. An omitted width starts with one complete compiled client
+// group. role is the validated conductor role of a hybrid workload; build is its non-nil build.
+func resolveConductorReplicas(role *dynamov1beta1.ComponentRoleSpec, pipeline Pipeline, build *Build) (int32, error) {
+	if pipeline != PipelineHybrid {
+		return 0, nil
+	}
+	minimum := int64(build.ioFPGACount) * int64(build.ioFanoutFactor)
+	if minimum > math.MaxInt32 {
+		return 0, fmt.Errorf("minimum Cyborg replicas %d exceeds the PodClique replica limit %d", minimum, math.MaxInt32)
+	}
+	return ptr.Deref(role.Replicas, int32(minimum)), nil
 }
 
 // validateWorkloadConductor checks role requirements that depend on the immutable build.
+// reader and component must be non-nil.
 func validateWorkloadConductor(
+	ctx context.Context,
+	reader client.Reader,
+	namespace string,
 	component *dynamov1beta1.DynamoComponentDeploymentSharedSpec,
 	pipeline Pipeline,
 	requiresGPU bool,
 ) error {
+	// An LPU-only engine runs in the Agent Pods with its runtime sidecar, alone or with its draft.
+	if agentRuntimeSidecar(component) != nil && pipeline == PipelineHybrid {
+		return fmt.Errorf(
+			"%w: component %q agent %q sidecar requires an LPU-only build; declare the conductor role instead",
+			ErrUnsupportedRuntime, component.ComponentName, commonconsts.RuntimeContainerName,
+		)
+	}
+
 	conductor := component.ComponentRole(dynamov1beta1.ComponentRoleLPXConductor)
+
 	// Validate the selected hybrid runtime's GPU resources and claim bindings.
 	if requiresGPU {
 		if pipeline == PipelineSpecDecode {
 			return fmt.Errorf("%w: the shared speculative runtime requires LPU-only builds", ErrUnsupportedRuntime)
 		}
+		if conductor == nil {
+			return fmt.Errorf("%w: component %q has a hybrid build, which requires the conductor role", ErrUnsupportedRuntime, component.ComponentName)
+		}
 		template := conductor.PodTemplate
+		// The hybrid GPU engine serves only through the LPX sidecar.
+		if common.FindContainerByName(template.Spec.InitContainers, commonconsts.RuntimeContainerName) == nil {
+			return fmt.Errorf("%w: component %q conductor of a hybrid build requires the LPX sidecar; declare the %q init container",
+				ErrUnsupportedRuntime, component.ComponentName, commonconsts.RuntimeContainerName)
+		}
 		container := common.FindContainerByName(template.Spec.Containers, commonconsts.MainContainerName)
-		count, err := EffectiveCyborgGPUCount(container.Resources)
+		count, err := dra.ResolveGPUCount(ctx, reader, namespace, &template.Spec, container.Resources)
 		if err != nil {
 			return fmt.Errorf("component %q conductor resources: %w", component.ComponentName, err)
 		}
 		if count > 0 {
 			return nil
 		}
-
-		// A Pod claim supplies devices only to containers that reference its local name.
-		for _, claim := range container.Resources.Claims {
-			for _, podClaim := range template.Spec.ResourceClaims {
-				if claim.Name == podClaim.Name {
-					return nil
-				}
-			}
-		}
-		return fmt.Errorf("component %q conductor main container requires a declared resourceClaim or a positive %s request", component.ComponentName, commonconsts.KubeResourceGPUNvidia)
+		return fmt.Errorf("component %q conductor main container requires a positive GPU count from scalar resources or resourceClaims", component.ComponentName)
 	}
 
-	// An LPU-only conductor is a singleton even when the workload replica count is larger.
-	if conductor != nil && ptr.Deref(conductor.Replicas, 1) != 1 {
-		return fmt.Errorf("%w: component %q conductor replicas must be one for LPU-only execution", ErrUnsupportedRuntime, component.ComponentName)
+	// Only a hybrid build has a conductor: Cyborg that runs its GPU engine.
+	if conductor != nil {
+		return fmt.Errorf(
+			"%w: component %q conductor requires a hybrid build; an LPU-only engine serves from its agent role through the %q sidecar",
+			ErrUnsupportedRuntime, component.ComponentName, commonconsts.RuntimeContainerName,
+		)
 	}
 
 	return nil
 }
 
-func expandedModelNames(componentCount int, hasConductor bool, draftCount int) []string {
-	// Component membership retains Nova's existing default/draft/target identities.
+func expandedModelNames(componentCount int, target bool, draftCount int) []string {
+	// Component membership retains the established default/draft/target identities.
 	if componentCount == 1 {
 		return []string{"default"}
 	}
-	if hasConductor {
+	if target {
 		return []string{runtimeModelTarget}
 	}
 	names := make([]string, draftCount)
 	for index := range names {
-		names[index] = fmt.Sprintf("draft%d", index)
+		names[index] = fmt.Sprintf("%s%d", runtimeModelDraft, index)
 	}
 	return names
 }
