@@ -23,33 +23,23 @@
 use dynamo_runtime::test_utils;
 
 mod adapter;
-/// The per-worker admission gate in front of the engine.
 pub mod admission_gate;
 pub(crate) mod args;
-/// Hosting engines directly in the frontend process.
 pub mod direct;
 pub(crate) mod disagg;
-/// The engine contract, request context, and registration types.
 pub mod engine;
-/// The shared error type and backend error constructors.
 pub mod error;
-/// Worker-side first-token notification.
 pub mod first_token;
-/// KV event and worker metrics publishers, the ZMQ listener, and recovery.
 pub mod kv_publisher;
-/// Engine metrics handles and per-rank component gauges.
 pub mod metrics;
 mod publisher;
 mod rl;
 pub(crate) mod run;
 pub(crate) mod snapshot_publisher;
-/// Structural-tag guided-decoding policy and parsing.
 pub mod structural_tag;
 #[cfg(any(test, feature = "testing"))]
-/// The conformance test kit and test helpers.
 pub mod testing;
 mod topology;
-/// Connections to an engine's native gRPC or HTTP server.
 pub mod transport;
 #[cfg(debug_assertions)]
 mod validate;

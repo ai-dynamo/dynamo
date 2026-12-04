@@ -5,7 +5,7 @@
 //!
 //! In sidecar mode a worker process beside the engine runs an [`LLMEngine`]: it
 //! registers the engine with discovery and serves the request plane through
-//! [`EngineAdapter`]. In direct mode the frontend runs that same engine
+//! `EngineAdapter`. In direct mode the frontend runs that same engine
 //! implementation and adapter itself. It registers each engine in its own
 //! discovery under the engine's own instance id as a `TransportType::Direct`
 //! worker, so model watching, routing and prefill activation run unchanged.

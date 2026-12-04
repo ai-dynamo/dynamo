@@ -515,7 +515,7 @@ impl WorkerAdmissionGate {
     ///
     /// `component` is the one the worker serves. It only labels the gate's
     /// metric family and exposes it, once, on that component's registry when
-    /// the gate is created (see [`metrics`]); it never selects a gate, and a
+    /// the gate is created (see `metrics`); it never selects a gate, and a
     /// later call through any endpoint of the worker returns the same one.
     pub fn get_or_create(
         &self,

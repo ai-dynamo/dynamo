@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! [`EngineMetrics`] — slim metrics-only handle for [`LLMEngine`](crate::LLMEngine) authors,
-//! plus [`LifecycleGauges`] — framework-owned gauges emitted independently
+//! plus `LifecycleGauges` — framework-owned gauges emitted independently
 //! of engine opt-in (cleanup_time, drain_time, model_load_time).
 //!
 //! `Worker` constructs an `EngineMetrics` from the endpoint's
