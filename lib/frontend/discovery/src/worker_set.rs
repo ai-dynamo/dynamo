@@ -198,6 +198,7 @@ pub struct WorkerSet {
 
     /// The model deployment card used to build this set's pipeline
     card: ModelDeploymentCard,
+    pub(crate) native_parser_overrides: dynamo_model_card::local_model::NativeParserOverrides,
 
     /// Image support belongs to the serving pool, including for adapter views.
     excludes_images: bool,
@@ -267,6 +268,7 @@ impl WorkerSet {
             topology_target: None,
             mdcsum,
             card,
+            native_parser_overrides: Default::default(),
             excludes_images,
             chat_engine: None,
             completions_engine: None,
@@ -649,7 +651,9 @@ impl WorkerSet {
     }
 
     /// Share base-set engines, admission, and lifecycle under a LoRA model card.
-    pub(crate) fn adapter_view(&self, card: ModelDeploymentCard) -> Self {
+    pub(crate) fn adapter_view(&self, mut card: ModelDeploymentCard) -> Self {
+        self.native_parser_overrides
+            .apply_parser_names(&mut card.runtime_config);
         let lora_name = card
             .lora
             .as_ref()
@@ -668,6 +672,7 @@ impl WorkerSet {
             topology_target: self.topology_target.clone(),
             mdcsum: self.mdcsum.clone(),
             card,
+            native_parser_overrides: Default::default(),
             excludes_images: self.excludes_images,
             chat_engine: lora_context_engine(&self.chat_engine, &lora_name),
             completions_engine: lora_context_engine(&self.completions_engine, &lora_name),
@@ -886,6 +891,29 @@ mod tests {
             assert_eq!(base.allows_image_omission(), expected);
             assert_eq!(adapter.allows_image_omission(), expected);
         }
+    }
+
+    #[test]
+    fn adapter_view_applies_base_parser_overrides_and_falls_back_to_adapter_card() {
+        let mut base = make_worker_set("ns1", "abc123");
+        base.native_parser_overrides = dynamo_model_card::local_model::NativeParserOverrides {
+            tool_call_parser: Some("glm47".to_string()),
+            reasoning_parser: None,
+        };
+
+        let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
+        adapter_card.runtime_config.tool_call_parser = Some("hermes".to_string());
+        adapter_card.runtime_config.reasoning_parser = Some("glm45".to_string());
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
+            name: "adapter-model".to_string(),
+            max_gpu_lora_count: Some(4),
+        });
+
+        let adapter = base.adapter_view(adapter_card);
+        let options = adapter.parsing_options();
+
+        assert_eq!(options.tool_call_parser.as_deref(), Some("glm47"));
+        assert_eq!(options.reasoning_parser.as_deref(), Some("glm45"));
     }
 
     #[tokio::test]

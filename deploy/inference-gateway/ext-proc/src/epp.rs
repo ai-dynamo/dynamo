@@ -3,9 +3,8 @@
 
 //! Wraps Dynamo's KV-aware router for use from the ext_proc server.
 //!
-//! This is the native-Rust equivalent of the CGO bridge in
-//! `lib/bindings/c/src/lib.rs`. Instead of crossing a C FFI boundary, the
-//! ext_proc server calls these types directly as async Rust.
+//! The ext_proc server calls these types directly as async Rust; no FFI boundary
+//! sits between it and the router.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};

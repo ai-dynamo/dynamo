@@ -15,9 +15,8 @@ use dynamo_backend_common::direct::{
     serve_direct_engines_with_shutdown_drain,
 };
 use dynamo_backend_common::{
-    BackendError, DisaggregationMode, DynamoError, EngineConfig, ErrorType, GenerateContext,
-    KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration,
-    PreprocessedRequest, WorkerConfig, chunk,
+    BackendError, DynamoError, EngineConfig, ErrorType, GenerateContext, KvEventSource, LLMEngine,
+    LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig, chunk,
 };
 use dynamo_discovery::{ModelManager, ModelWatcher};
 use dynamo_frontend_protocols::types::openai::chat_completions::{
@@ -32,16 +31,18 @@ use dynamo_runtime::pipeline::Context;
 use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::protocols::maybe_error::MaybeError;
 use dynamo_runtime::{DistributedRuntime, Runtime};
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use tokio::sync::Notify;
 
 const MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/data/sample-models/mock-llama-3.1-8b-instruct"
 );
-const A: &str = "http://engine-a:30001";
-const B: &str = "http://engine-b:30001";
+// Dialed on loopback, so the loopback KV publisher one test gives `A` is
+// subscribed to as it is reported.
+const A: &str = "http://127.0.0.1:30001";
+const B: &str = "http://127.0.0.1:30002";
 /// How long the hosted engines keep serving after shutdown, unless a test
 /// asks for longer.
 const SHUTDOWN_DRAIN: Duration = Duration::from_millis(200);
@@ -228,25 +229,25 @@ impl Frontend {
         let factory_states = states.clone();
         let factory_hold_next = hold_next.clone();
         let factory_held = held.clone();
-        let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
-            Ok(Arc::new(FakeEngine {
-                state: factory_states[spec.url.as_str()].clone(),
-                hold_next: factory_hold_next.clone(),
-                held: factory_held.clone(),
-            }) as Arc<dyn LLMEngine>)
-        });
-        let specs = [A, B]
-            .map(|url| DirectEngineSpec {
-                url: url.to_string(),
-                mode: DisaggregationMode::Aggregated,
-            })
-            .to_vec();
         let config = WorkerConfig {
             namespace: namespace.to_string(),
             ..WorkerConfig::default()
         };
+        let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
+            let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine {
+                state: factory_states[spec.url.as_str()].clone(),
+                hold_next: factory_hold_next.clone(),
+                held: factory_held.clone(),
+            });
+            futures::future::ready(Ok((engine, config.clone()))).boxed()
+        });
+        let specs = [A, B]
+            .map(|url| DirectEngineSpec {
+                url: url.to_string(),
+            })
+            .to_vec();
         let dispatch =
-            serve_direct_engines_with_shutdown_drain(&drt, config, specs, factory, shutdown_drain)
+            serve_direct_engines_with_shutdown_drain(&drt, specs, factory, shutdown_drain)
                 .await
                 .unwrap();
 
