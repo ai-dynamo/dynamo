@@ -90,10 +90,10 @@
       "baseline_image": "nvidia/cuda",
       "baseline_sbom": "cuda@0230b7f2-amd64.cdx.json",
       "baseline_tag": "13.0.3-cudnn-devel-ubuntu24.04",
-      "capture_note": "lmsysorg/sglang:v1.0.0-cu130 is built directly on nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04 (all 15 baseline layers match verbatim on amd64 and arm64); baseline SBOM cuda@0230b7f2 is unchanged.",
-      "from_digest": "sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97",
+      "capture_note": "lmsysorg/sglang:v1.0.0-cu130-runtime is built directly on nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04 (all 15 baseline layers match verbatim on amd64 and arm64); baseline SBOM cuda@0230b7f2 is unchanged.",
+      "from_digest": "sha256:3770a68e212566200004d4f526fc1d518762a59f281e83817b8e1220a61ebec0",
       "from_image": "lmsysorg/sglang",
-      "from_tag": "v1.0.0-cu130",
+      "from_tag": "v1.0.0-cu130-runtime",
       "platform": "linux/amd64"
     },
     {
@@ -101,10 +101,10 @@
       "baseline_image": "nvidia/cuda",
       "baseline_sbom": "cuda@0230b7f2-arm64.cdx.json",
       "baseline_tag": "13.0.3-cudnn-devel-ubuntu24.04",
-      "capture_note": "lmsysorg/sglang:v1.0.0-cu130 is built directly on nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04 (all 15 baseline layers match verbatim on amd64 and arm64); baseline SBOM cuda@0230b7f2 is unchanged.",
-      "from_digest": "sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97",
+      "capture_note": "lmsysorg/sglang:v1.0.0-cu130-runtime is built directly on nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04 (all 15 baseline layers match verbatim on amd64 and arm64); baseline SBOM cuda@0230b7f2 is unchanged.",
+      "from_digest": "sha256:3770a68e212566200004d4f526fc1d518762a59f281e83817b8e1220a61ebec0",
       "from_image": "lmsysorg/sglang",
-      "from_tag": "v1.0.0-cu130",
+      "from_tag": "v1.0.0-cu130-runtime",
       "platform": "linux/arm64"
     },
     {
