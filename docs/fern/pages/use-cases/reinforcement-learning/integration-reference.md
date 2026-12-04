@@ -198,7 +198,7 @@ The backends do not share one administration schema. Use the exact route returne
 | Stop and resume work | Python `pause_generation` / `resume_generation`; native-sidecar control routes reflect the installed vLLM RL API | `pause_generation` / `continue_generation` also remove / register the worker in discovery. Between them, `release_memory_occupation` / `resume_memory_occupation` free and restore GPU memory. |
 | Clear KV state | Python `flush_cache`; native-sidecar behavior follows the advertised lifecycle route and vLLM configuration | `clear_kv_blocks` is a Dynamo worker request-plane endpoint, not a built-in `/engine/control/*` route, and rejects active requests |
 | Apply weights | Python disk or distributed update routes and group lifecycle; native sidecar init/start/update/finish routes when weight transfer is enabled | Built-in disk, tensor, distributed, or IPC update routes using the installed SGLang request schemas |
-| Weight version | Python `get_weight_version` reads the last declared version; `set_weight_version` declares metadata without loading weights; native sidecar exposes get/update controls | `update_weight_version` changes metadata and can abort requests; it does not replace tensors |
+| Weight version | Python `get_weight_version` returns the last Dynamo declaration and the live engine label when supported. The native sidecar exposes get/update controls. | `update_weight_version` changes metadata and can abort requests without replacing tensors |
 | Custom controls | Python integrations can register and advertise trusted engine routes | Allowlist methods with `--engine-route` or `DYN_SGLANG_ENGINE_ROUTES` using <code>path[=method][:engine&#124;tm]</code> |
 | Success body | Python RL routes commonly return a `status` field; native-sidecar routes follow vLLM's RL schemas | Built-in update routes commonly return `success` and `message`; check both HTTP status and body |
 
@@ -206,7 +206,7 @@ Even two vLLM deployments can expose different route families because the Python
 
 ### Read and Declare the Weight Version
 
-A Python vLLM worker reports the last weight version declared to it through `get_weight_version`:
+Use `get_weight_version` on a Python vLLM worker to read the latest Dynamo declaration and, when supported, the live engine label.
 
 ```bash
 curl http://10.0.0.12:8081/engine/get_weight_version \
@@ -215,10 +215,10 @@ curl http://10.0.0.12:8081/engine/get_weight_version \
 ```
 
 ```json
-{"status": "ok", "version": "42", "version_declared": true}
+{"status": "ok", "version": "42", "version_declared": true, "engine_weight_version": "42"}
 ```
 
-A worker tracks only the versions declared to it. `version_declared` is `false`, with `version` set to `null`, until something declares one through a supported ModelExpress RL startup, a `/engine/` weight-update route that carries `weight_version`, or `set_weight_version`. Branch on `version_declared` rather than comparing `version` against a placeholder string: any string, including `"initial"`, is a legal version tag that a caller can declare.
+`version_declared` is `false`, with `version` set to `null`, until something declares a version through a supported ModelExpress RL startup, a `/engine/` weight-update route that carries `weight_version`, or `set_weight_version`. Use `version_declared` to check for a Dynamo declaration. Any string, including `"initial"`, is a legal version tag that a caller can declare.
 
 For each Python vLLM worker, check that `routes` from `GET /v1/rl/workers` includes `set_weight_version` before relying on `version_declared`. Older workers omit both that route and the response field; treat a missing `version_declared` as unsupported declaration tracking, not as `false`, because their `"initial"` version cannot distinguish an undeclared worker from an explicit declaration.
 
@@ -226,11 +226,9 @@ Version declarations accept any JSON value, including `null`. An explicit `{"wei
 
 A successful weight-update reply includes `version_declared` to indicate whether that update declared a version. If the request omits `weight_version`, the reply contains `"version": "unknown"` and `"version_declared": false`, and the previous declaration remains unchanged. An explicit `{"weight_version": "unknown"}` returns the same version with `"version_declared": true`. In an update reply, this flag describes the update; in `get_weight_version`, it describes the stored declaration. A worker with no previous declaration remains undeclared after an update that omits the version. Pass `weight_version` on every update whose version you want the worker to report.
 
-<Warning>
-A worker reports the last version declared to it, not the weights loaded in its GPU memory. Dynamo observes weight updates that traverse its own `/engine/` routes and supported ModelExpress RL startup. Loading weights by another path, such as calling `collective_rpc` on the engine object directly, leaves the reported version stale unless the loader declares the new version.
-</Warning>
+When `engine_weight_version` is present, it reports the engine's current string label. Updates to the engine label through its native API show up in this field while the Dynamo declaration fields retain their last values. A raw tensor update leaves the label unchanged until the caller publishes it. Engines without a version getter omit this field. A failed read from a supported engine fails the request.
 
-When an RL framework loads weights outside Dynamo, declare the resulting version so the worker reports it. `set_weight_version` records the version without loading weights:
+After an RL framework successfully loads weights through a raw RPC, publish the label while generation is paused. On Python vLLM workers, `set_weight_version` records the declaration and forwards the label to engines that support version spans.
 
 ```bash
 curl http://10.0.0.12:8081/engine/set_weight_version \
@@ -242,7 +240,7 @@ curl http://10.0.0.12:8081/engine/set_weight_version \
 {"status": "ok", "version": "43"}
 ```
 
-The route requires `weight_version` in the body and returns `{"status": "error"}` when it is missing. It neither pauses generation nor invalidates the prefix cache, so a caller that changed the weights must handle both itself.
+The route requires `weight_version` in the body and returns `{"status": "error"}` when it is missing. The caller owns pausing generation and invalidating stale cache entries. Check `engine_weight_version` before resuming generation when the engine supports readback.
 
 A worker that uses a ModelExpress build with the RL cold-start policy declares the loaded version at startup. With `--load-format modelexpress` (or `mx`), `MX_LOAD_STRATEGY_CHAIN=RL`, and `MX_REFIT_DESIRED_VERSION_UID` set, that policy fails engine startup unless every rank loaded the desired version, so the worker starts with `version_declared: true` and `version` set to that UID. With the default `INFERENCE` chain, or a ModelExpress build that does not expose the RL cold-start policy, the worker starts undeclared. Setting the RL environment variables alone does not declare a version.
 
