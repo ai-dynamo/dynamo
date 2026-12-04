@@ -25,6 +25,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate:** Unset `DYN_ENABLE_ANTHROPIC_API` and remove the flags or keyword from launch commands and Python callers. No replacement setting is needed.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Prometheus labels for discovery instance IDs now use lowercase hexadecimal.** This affects `worker_id` on frontend per-worker gauges and runtime-backed Planner per-engine gauges, and the `router_worker_id` and `router_id` labels ([#19460](https://github.com/ai-dynamo/dynamo/pull/19460)).
+
+  > **Migrate:** Update exact-match selectors in dashboards and alerts. For worker 123, change `worker_id="123"` to `worker_id="7b"`. During a rolling upgrade, scope per-worker queries to one exporter version because the same digit-only label can identify different workers. See [Metric Labels](../../observability/metric-labels.mdx#runtime-injected-labels).
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **The frontend rejects `--router-policy-config` combined with a `--router-mode` other than `kv`.** A policy file now selects each role's worker-selection policy without `--router-mode kv`. Previously, a policy file passed with `round-robin`, `random`, `least-loaded`, `direct`, or `device-aware-weighted` was silently ignored, and so was a policy file passed with no `--router-mode`: that frontend ran `round-robin` and now routes by the file. `--router-mode kv` still works, with or without a policy file.
 
   > **Migrate:** If you pass a policy file with a `--router-mode` other than `kv`, remove one of the two. If you set `--router-policy-config` or `DYN_ROUTER_POLICY_CONFIG` with no `--router-mode` and want to keep `round-robin`, remove the file. `--router-mode kv --router-policy-config <file>` can drop `--router-mode kv`.
@@ -160,7 +164,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or to `dynamo_llm::protocols` must also name `dynamo_frontend_protocols` or the new target, for example `dynamo_frontend_protocols=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
 
-  > **Migrate (Rust):** A crate that imported `dynamo_llm::protocols::...` or `dynamo_llm::types::...` adds `dynamo-frontend-protocols` to its `Cargo.toml` and imports `dynamo_frontend_protocols::...` or `dynamo_frontend_protocols::types::...`. The `PreprocessedRequest`, `BackendOutput` and `PreprocessedEmbeddingRequest` that `dynamo_llm::preprocessor` re-exported are under `dynamo_frontend_protocols::worker`, for example `dynamo_frontend_protocols::worker::llm_backend::{PreprocessedRequest, BackendOutput}`. `dynamo-llm` does not re-export any of them.
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::protocols::...` or `dynamo_llm::types::...` adds `dynamo-frontend-protocols` to its `Cargo.toml` and imports `dynamo_frontend_protocols::...` or `dynamo_frontend_protocols::types::...` for the request and response types. The engine type aliases in `dynamo_llm::types`, such as `OpenAIChatCompletionsStreamingEngine` and `OpenAICompletionsUnaryEngine`, are not in `dynamo-frontend-protocols`, which no longer depends on `dynamo-runtime`. Such a crate adds `dynamo-discovery` instead and imports `dynamo_discovery::types::...`, for example `dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine`. The `PreprocessedRequest`, `BackendOutput` and `PreprocessedEmbeddingRequest` that `dynamo_llm::preprocessor` re-exported are under `dynamo_frontend_protocols::worker`, for example `dynamo_frontend_protocols::worker::llm_backend::{PreprocessedRequest, BackendOutput}`. `dynamo-llm` does not re-export any of them.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Telemetry and tracing modules moved into `dynamo-telemetry`; Rust imports and log targets follow.** Request tracing, forward-pass metrics tracing, stream recorders, response logprob analysis, and the shared JSONL and bus helpers moved out of the `dynamo-llm` crate into `dynamo-telemetry`, so their module-path log lines report a `dynamo_telemetry` target and Rust code imports them from the new crate.
 
@@ -352,6 +356,12 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed the C bindings crate `libdynamo_llm` (`lib/bindings/c`)**, which built `libdynamo_llm_capi` and the `llm_engine.h` header. Its only consumer was the Go endpoint picker, which the Rust endpoint picker replaced. The crate was never published to a registry, and no current image ships the library.
 
   > **Migrate:** None in this repository. To publish KV cache events from a worker, use the Python bindings or the Rust crates directly.
+
+<a id="v171"></a>
+
+## v1.7.1 - Dec 3, 2026
+
+No breaking changes or deprecations.
 
 <a id="v170"></a>
 
@@ -690,7 +700,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** Launch live Mocker workers with `python3 -m dynamo.mocker`.
 
-<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Deprecated `DYN_ENABLE_EXPERIMENTAL_PARSERS_V2`** in favor of `DYN_PARSER_VERSION` ([#14950](https://github.com/ai-dynamo/dynamo/pull/14950)). The old variable still works with a warning, and a value that conflicts with `DYN_PARSER_VERSION` stops startup.
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Deprecated `DYN_ENABLE_EXPERIMENTAL_PARSERS_V2`** in favor of `DYN_PARSER_VERSION` ([#14950](https://github.com/ai-dynamo/dynamo/pull/14950)). The old variable still works with a warning, and a value that conflicts with `DYN_PARSER_VERSION` stops startup. The frontend checks both variables at startup (`run_input`); `dynamo-runtime` no longer does, so a worker or sidecar that does not run the frontend ignores a bad value. `RuntimeConfig::validate_parser_environment`, `dynamo_runtime::config::ParserVersion` and `dynamo_runtime::config::selected_parser_version` moved to `dynamo_frontend_protocols::parser_version`.
 
   > **Migrate:** Replace `DYN_ENABLE_EXPERIMENTAL_PARSERS_V2=1` with `DYN_PARSER_VERSION=2`, or leave both unset to use each model family's default.
 

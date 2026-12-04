@@ -2394,7 +2394,7 @@ impl KvRouter {
                 .await
                 .map_err(to_pyerr)?;
             let (tx, rx) =
-                tokio::sync::mpsc::channel::<RsAnnotated<Py<PyAny>>>(response_buffer_size);
+                tokio::sync::mpsc::channel::<RsAnnotated<crate::PendingPy>>(response_buffer_size);
 
             let mut first_item = true;
             // The receiver going away is normal for a KV router stream, so it is not logged.

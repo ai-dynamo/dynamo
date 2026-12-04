@@ -6,6 +6,7 @@
 mod cache;
 pub mod config;
 pub mod controller;
+mod demand;
 mod downloader;
 pub mod filter;
 mod huggingface;
@@ -22,6 +23,7 @@ pub mod state_tracker;
 pub use cache::LoRACache;
 pub use config::{LoraAllocationConfig, McfConfig};
 pub use controller::LoraController;
+pub use demand::{DemandEvent, DemandKind};
 pub use downloader::LoRADownloader;
 pub use filter::LoraFilter;
 pub use id::lora_name_to_id;

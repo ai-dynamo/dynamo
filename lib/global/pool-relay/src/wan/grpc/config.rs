@@ -12,26 +12,46 @@ const MAX_TIMER_DURATION_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 // allocation up to a power of two. Keep the operator-controlled allocation bounded.
 const MAX_LOAD_FANOUT_CAPACITY: usize = 65_536;
 
+/// Plaintext gRPC transport tuning for the Relay publication server.
 #[derive(Debug, Clone)]
 pub struct PoolRelayGrpcConfig {
+    /// Address the gRPC server listens on.
     pub bind: SocketAddr,
+    /// Largest gRPC message accepted or sent.
     pub max_message_bytes: usize,
+    /// Interval between HTTP/2 keepalive pings, in milliseconds.
     pub keepalive_interval_ms: u64,
+    /// Time to wait for a keepalive acknowledgement, in milliseconds.
     pub keepalive_timeout_ms: u64,
+    /// How often an idle catalog stream repeats its last pool catalog, in milliseconds.
     pub pool_heartbeat_interval_ms: u64,
+    /// How often readiness is repeated to an idle subscriber, in milliseconds.
     pub readiness_heartbeat_interval_ms: u64,
+    /// Time allowed for a snapshot to make progress, in milliseconds.
     pub snapshot_progress_timeout_ms: u64,
+    /// Length of one serving-load aggregation window, in milliseconds.
     pub load_window_ms: u64,
+    /// Per-subscriber serving-load channel capacity.
     pub load_fanout_capacity: usize,
+    /// Frames buffered per publication subscriber.
     pub publication_queue_capacity: usize,
+    /// Bytes buffered per publication subscriber.
     pub publication_queue_bytes: usize,
+    /// Snapshot encodes allowed to run at once.
     pub publication_encoding_concurrency: usize,
+    /// Concurrent catalog subscribers.
     pub max_catalog_subscribers: usize,
+    /// Concurrent pool publication streams.
     pub max_pool_streams_total: usize,
+    /// Subscribers per pool publication.
     pub max_subscribers_per_pool: usize,
+    /// Pools with an initialized publication hub.
     pub max_initialized_pool_hubs: usize,
+    /// Concurrent readiness subscribers.
     pub max_readiness_subscribers: usize,
+    /// Concurrent KV load subscribers.
     pub max_load_subscribers: usize,
+    /// Concurrent serving-load subscribers.
     pub max_serving_load_subscribers: usize,
 }
 
@@ -61,7 +81,7 @@ impl PoolRelayGrpcConfig {
         }
     }
 
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
         let now = tokio::time::Instant::now();
         for (name, millis) in [
             ("keepalive_interval_ms", self.keepalive_interval_ms),

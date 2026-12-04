@@ -17,8 +17,7 @@ use dynamo_runtime::protocols::EndpointId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
-use dynamo_frontend_protocols::types::{
+use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
@@ -31,6 +30,7 @@ use dynamo_frontend_protocols::types::{
         videos::OpenAIVideosStreamingEngine,
     },
 };
+use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_router_host::{
@@ -38,7 +38,10 @@ use dynamo_router_host::{
     prefill_router::PrefillRouterLifecycle,
     worker_set_target::{CommittedWorkerSetTarget, RouterTargetState, WorkerSetTarget},
 };
-use dynamo_state_sync::load::{LoadThresholdHandle, RoutingLoadContext};
+use dynamo_state_sync::{
+    load::{LoadThresholdHandle, RoutingLoadContext},
+    runtime_configs::RuntimeConfigWatch,
+};
 
 type StreamingEngine<Req, Resp> = Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error>>;
 
@@ -134,7 +137,7 @@ impl
     AsyncEngine<
         SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         ManyOut<
-            dynamo_frontend_protocols::types::Annotated<
+            crate::types::Annotated<
                 dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
             >,
         >,
@@ -146,7 +149,7 @@ impl
         mut request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
     ) -> Result<
         ManyOut<
-            dynamo_frontend_protocols::types::Annotated<
+            crate::types::Annotated<
                 dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
             >,
         >,
@@ -240,6 +243,8 @@ pub struct WorkerSet {
     /// None for in-process models (http/grpc) which don't have a discovery client.
     instance_count_rx: Option<watch::Receiver<Vec<u64>>>,
 
+    runtime_configs: Option<RuntimeConfigWatch>,
+
     /// Cancels background work created while materializing this WorkerSet.
     lifecycle_cancellation: Option<CancellationToken>,
 
@@ -290,6 +295,7 @@ impl WorkerSet {
             prefill_router: None,
             encoder_router: None,
             instance_count_rx: None,
+            runtime_configs: None,
             lifecycle_cancellation: None,
             allocator_trim: None,
             allocator_trim_wrapped: false,
@@ -331,7 +337,7 @@ impl WorkerSet {
         self.topology_target.as_ref()
     }
 
-    pub(super) fn allows_image_omission(&self) -> bool {
+    pub(crate) fn allows_image_omission(&self) -> bool {
         self.excludes_images
             && self
                 .prefill_router
@@ -551,6 +557,16 @@ impl WorkerSet {
         self.chat_engine = Some(engine);
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_completions_engine(&mut self, engine: OpenAICompletionsStreamingEngine) {
+        self.completions_engine = Some(engine);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_chat_engine_parses_output(&mut self, parses_output: bool) {
+        self.chat_engine_parses_output = parses_output;
+    }
+
     /// Install the System One generate pipeline directly, for frontend tests that skip discovery.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_generate_engine(&mut self, engine: GenerateStreamingEngine) {
@@ -573,6 +589,19 @@ impl WorkerSet {
     /// Must be called before the WorkerSet is wrapped in Arc.
     pub fn set_instance_watcher(&mut self, rx: watch::Receiver<Vec<u64>>) {
         self.instance_count_rx = Some(rx);
+    }
+
+    pub(crate) fn set_runtime_config_watcher(&mut self, rx: RuntimeConfigWatch) {
+        self.runtime_configs = Some(rx);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_test_runtime_config_watcher(&mut self, rx: RuntimeConfigWatch) {
+        self.set_runtime_config_watcher(rx);
+    }
+
+    pub(crate) fn runtime_configs(&self) -> Option<&RuntimeConfigWatch> {
+        self.runtime_configs.as_ref()
     }
 
     pub(crate) fn decision_admissions(&self) -> Option<&watch::Receiver<Vec<u64>>> {
@@ -696,6 +725,7 @@ impl WorkerSet {
             prefill_router: self.prefill_router.clone(),
             encoder_router: self.encoder_router.clone(),
             instance_count_rx: self.instance_count_rx.clone(),
+            runtime_configs: self.runtime_configs.clone(),
             lifecycle_cancellation: self
                 .lifecycle_cancellation
                 .as_ref()
@@ -726,41 +756,25 @@ impl Drop for WorkerSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
-    use dynamo_frontend_protocols::types::Annotated;
-    use dynamo_frontend_protocols::types::generic::tensor::{
-        NvCreateTensorRequest, NvCreateTensorResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::audios::{
-        NvAudioSpeechResponse, NvCreateAudioSpeechRequest,
-    };
-    use dynamo_frontend_protocols::types::openai::chat_completions::{
+    use crate::types::Annotated;
+    use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
+    use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
+    use crate::types::openai::chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
     };
-    use dynamo_frontend_protocols::types::openai::classify::{
-        NvCreateClassifyRequest, NvCreateClassifyResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::completions::{
+    use crate::types::openai::classify::{NvCreateClassifyRequest, NvCreateClassifyResponse};
+    use crate::types::openai::completions::{
         NvCreateCompletionRequest, NvCreateCompletionResponse,
     };
-    use dynamo_frontend_protocols::types::openai::embeddings::{
-        NvCreateEmbeddingRequest, NvCreateEmbeddingResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::images::{
-        NvCreateImageRequest, NvImagesResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::pooling::{
-        NvCreatePoolingRequest, NvCreatePoolingResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::rerank::{
-        NvCreateRerankRequest, NvCreateRerankResponse,
-    };
-    use dynamo_frontend_protocols::types::openai::transcriptions::{
+    use crate::types::openai::embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse};
+    use crate::types::openai::images::{NvCreateImageRequest, NvImagesResponse};
+    use crate::types::openai::pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse};
+    use crate::types::openai::rerank::{NvCreateRerankRequest, NvCreateRerankResponse};
+    use crate::types::openai::transcriptions::{
         NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
     };
-    use dynamo_frontend_protocols::types::openai::videos::{
-        NvCreateVideoRequest, NvVideosResponse,
-    };
+    use crate::types::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
+    use async_trait::async_trait;
     use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_model_card::model_card::ModelDeploymentCard;

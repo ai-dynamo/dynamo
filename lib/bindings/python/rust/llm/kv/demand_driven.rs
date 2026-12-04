@@ -33,7 +33,7 @@ impl KvDemandStream {
     fn process_response(
         &mut self,
         mut response: RsAnnotated<LLMEngineOutput>,
-    ) -> RsAnnotated<Py<PyAny>> {
+    ) -> RsAnnotated<LLMEngineOutput> {
         if self.first_item {
             self.first_item = false;
             if let (Some(tracker), Some(data)) = (&self.tracker, &mut response.data) {
@@ -49,7 +49,6 @@ impl KvDemandStream {
             tracker.record_finish();
             inject_timing_from_tracker(data, tracker);
         }
-        let response = crate::pythonize_annotated(response);
 
         if terminal || response.is_error() {
             self.finished = true;
@@ -61,7 +60,7 @@ impl KvDemandStream {
 }
 
 impl Stream for KvDemandStream {
-    type Item = RsAnnotated<Py<PyAny>>;
+    type Item = RsAnnotated<LLMEngineOutput>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.finished {
@@ -149,11 +148,11 @@ impl<T: 'static> Drop for DemandDrivenOwner<T> {
 
 #[pyclass]
 struct DemandDrivenResponseStream {
-    source: DemandDrivenOwner<RsAnnotated<Py<PyAny>>>,
+    source: DemandDrivenOwner<RsAnnotated<LLMEngineOutput>>,
 }
 
 impl DemandDrivenResponseStream {
-    fn new(stream: Pin<Box<dyn Stream<Item = RsAnnotated<Py<PyAny>>> + Send>>) -> Self {
+    fn new(stream: Pin<Box<dyn Stream<Item = RsAnnotated<LLMEngineOutput>> + Send>>) -> Self {
         Self {
             source: DemandDrivenOwner::new(stream),
         }
@@ -178,7 +177,7 @@ impl DemandDrivenResponseStream {
                     .ok_or_else(|| PyStopAsyncIteration::new_err("Stream exhausted"))?;
                 let response = response.ok().map_err(PyValueError::new_err)?;
                 if let Some(data) = response.data {
-                    return Ok(data);
+                    return Ok(crate::PendingPy::EngineOutput(data));
                 }
             }
         })

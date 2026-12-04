@@ -71,7 +71,7 @@ async fn fixture(mode: DisaggregationMode) -> (Fixture, Controller<Adapter>) {
         supports_text_input: Some(true),
         supports_token_ids_input: Some(true),
         extra: Some(
-            dynamo_backend_common::transport::json_to_struct(
+            dynamo_backend_common::transport::json_to_struct_v14(
                 json!({"trtllm_supported_modalities": ["image"]}),
                 "test capabilities",
             )
@@ -97,9 +97,7 @@ fn server_info(encoder: bool) -> pb::ServerInfo {
             max_batched_tokens: Some(4096),
             ..Default::default()
         }),
-        schema_release: include_str!("../../../backends/trtllm/proto/SCHEMA_RELEASE")
-            .trim()
-            .into(),
+        schema_release: dynamo_trtllm::TESTED_SCHEMA_RELEASES[0].into(),
         ..Default::default()
     }
 }
@@ -111,7 +109,7 @@ fn node_info(leader: bool) -> pb::ServerInfo {
         ..Default::default()
     });
     info.extra = Some(
-        dynamo_backend_common::transport::json_to_struct(
+        dynamo_backend_common::transport::json_to_struct_v14(
             json!({"trtllm_node": {
                 "version": 1, "engine_id": "encoder-engine",
                 "node_id": if leader { "leader" } else { "follower" },
@@ -126,7 +124,7 @@ fn node_info(leader: bool) -> pb::ServerInfo {
 }
 
 fn restart(fixture: &Fixture) {
-    let mut value = dynamo_backend_common::transport::struct_to_json(
+    let mut value = dynamo_backend_common::transport::struct_to_json_v14(
         fixture
             .discovery
             .server_info
@@ -150,7 +148,7 @@ fn restart(fixture: &Fixture) {
         .as_mut()
         .unwrap()
         .extra =
-        Some(dynamo_backend_common::transport::json_to_struct(value, "test node").unwrap());
+        Some(dynamo_backend_common::transport::json_to_struct_v14(value, "test node").unwrap());
 }
 
 #[tokio::test]
@@ -212,17 +210,61 @@ async fn encode_uses_unary_rpc_and_consumer_forwards_opaque_reference() {
     encoder_fixture.shutdown().await;
 }
 
+/// The EPD launcher cannot read `lib/backends`, so its preflight repeats the
+/// tested releases. A release the launcher accepts and the sidecar rejects
+/// would fail only after the engines have loaded the model.
+#[test]
+fn epd_launcher_accepts_exactly_the_tested_schema_releases() {
+    let launcher = include_str!("../../trtllm/launch/disagg_multimodal_e_pd.sh");
+    let (_, rest) = launcher
+        .split_once("\ntested = (\n")
+        .expect("the launcher preflight defines a `tested` tuple");
+    let (tuple, _) = rest
+        .split_once("\n)\n")
+        .expect("the `tested` tuple is closed");
+    let mut listed: Vec<&str> = tuple
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            line.strip_prefix('"')
+                .and_then(|line| line.strip_suffix("\","))
+                .unwrap_or_else(|| panic!("unrecognized `tested` entry: {line}"))
+        })
+        .collect();
+    listed.sort_unstable();
+    let mut tested = dynamo_trtllm::TESTED_SCHEMA_RELEASES.to_vec();
+    tested.sort_unstable();
+    assert_eq!(
+        listed, tested,
+        "disagg_multimodal_e_pd.sh and TESTED_SCHEMA_RELEASES differ"
+    );
+}
+
 #[tokio::test]
 async fn encoder_rejects_wrong_schema_or_role_before_dispatch() {
+    // Every tested release starts, so the rejections below are about the release itself.
+    for release in dynamo_trtllm::TESTED_SCHEMA_RELEASES {
+        let (mut fixture, _) = fixture(DisaggregationMode::Encode).await;
+        let mut info = server_info(true);
+        info.schema_release = release.into();
+        *fixture.discovery.server_info.lock().unwrap() = Some(info);
+        let (encoder, _) = TrtllmEngine::connect(fixture.engine_options(None, &[]))
+            .await
+            .unwrap_or_else(|error| panic!("tested release {release} must connect: {error}"));
+        encoder.start(0).await.unwrap();
+        encoder.cleanup().await.unwrap();
+        fixture.shutdown().await;
+    }
     for (role, release, expected) in [
         (
             true,
             "old-generation-contract",
-            "pinned OpenEngine schema release",
+            "pinned OpenEngine schema release: the engine reports \"old-generation-contract\"",
         ),
         (
             false,
-            include_str!("../../../backends/trtllm/proto/SCHEMA_RELEASE").trim(),
+            dynamo_trtllm::TESTED_SCHEMA_RELEASES[0],
             "sidecar role",
         ),
     ] {
@@ -759,7 +801,7 @@ async fn encoder_leader_publishes_and_monitors_identity_without_kv_telemetry() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (mut fixture, _) = fixture(DisaggregationMode::Encode).await;
         let info = node_info(true);
-        let node = dynamo_backend_common::transport::struct_to_json(info.extra.clone().unwrap(), "test", "node").unwrap()["trtllm_node"].clone();
+        let node = dynamo_backend_common::transport::struct_to_json_v14(info.extra.clone().unwrap(), "test", "node").unwrap()["trtllm_node"].clone();
         *fixture.discovery.server_info.lock().unwrap() = Some(info);
         let encoder = fixture.engine().await;
         let config = encoder.start(0).await.unwrap();

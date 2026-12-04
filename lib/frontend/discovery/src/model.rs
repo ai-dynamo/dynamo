@@ -24,7 +24,7 @@ use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_preprocessor::OpenAIPreprocessor;
 
-use dynamo_frontend_protocols::types::{
+use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
@@ -1059,7 +1059,7 @@ impl Model {
     /// Return the appropriate error when no servable WorkerSet was found.
     /// If the engine exists but no WorkerSet can serve (zero workers, prefill not activated,
     /// etc.), return ModelUnavailable (maps to 503). Otherwise ModelNotFound (maps to 404).
-    fn engine_error(&self, engine_exists: bool) -> ModelManagerError {
+    pub(crate) fn engine_error(&self, engine_exists: bool) -> ModelManagerError {
         if engine_exists {
             ModelManagerError::ModelUnavailable(self.name.clone())
         } else {
@@ -1097,7 +1097,7 @@ impl Model {
         self.select_worker_set_with_projection(extract, count_workers, |value, _| value)
     }
 
-    fn select_worker_set_with_projection<T, U, F, C, M>(
+    pub(crate) fn select_worker_set_with_projection<T, U, F, C, M>(
         &self,
         extract: F,
         count_workers: C,
@@ -2818,7 +2818,7 @@ mod tests {
 
     /// Build a chat completions engine backed by the in-tree echo engine.
     fn make_test_chat_engine()
-    -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
+    -> crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine {
         Arc::new(crate::engines::StreamingEngineAdapter::new(
             crate::engines::make_echo_engine(),
         ))

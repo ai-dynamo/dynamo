@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_model_card::local_model::{
     LocalModel, register_model_card, update_model_taints as update_model_taints_rs,
 };
@@ -2490,30 +2491,18 @@ impl Client {
     }
 }
 
-pub(crate) fn pythonize_annotated<T: serde::Serialize>(
-    response: RsAnnotated<T>,
-) -> RsAnnotated<Py<PyAny>> {
-    response.map_data(|data| {
-        Python::attach(|py| {
-            pythonize::pythonize(py, &data)
-                .map(|obj| obj.unbind())
-                .map_err(|e| e.to_string())
-        })
-    })
-}
-
 pub(crate) async fn pump_responses<T, F>(
     mut stream: EngineStream<RsAnnotated<T>>,
-    tx: tokio::sync::mpsc::Sender<RsAnnotated<Py<PyAny>>>,
+    tx: tokio::sync::mpsc::Sender<RsAnnotated<PendingPy>>,
     mut on_item: F,
 ) -> Result<(), ()>
 where
-    T: serde::Serialize,
+    T: Into<PendingPy>,
     F: FnMut(&mut RsAnnotated<T>),
 {
     while let Some(mut response) = stream.next().await {
         on_item(&mut response);
-        let annotated = pythonize_annotated(response);
+        let annotated = response.map_data(|data| Ok(data.into()));
         let is_error = annotated.is_error();
 
         tx.send(annotated).await.map_err(|_| ())?;
@@ -2527,16 +2516,93 @@ where
 
 async fn process_stream(
     stream: EngineStream<RsAnnotated<rmpv::Value>>,
-    tx: tokio::sync::mpsc::Sender<RsAnnotated<Py<PyAny>>>,
+    tx: tokio::sync::mpsc::Sender<RsAnnotated<PendingPy>>,
 ) {
     if pump_responses(stream, tx, |_| {}).await.is_err() {
         tracing::debug!(receiver_closed = true, "Stopped sending responses");
     }
 }
 
+/// A response that becomes a Python object only when it is handed to Python.
+///
+/// A response stream's `__anext__` future returns it. pyo3-async-runtimes converts a future's
+/// result on a blocking task, so the conversion takes the GIL there and not on a runtime
+/// worker, which must not wait for it (see `engine::invoke_generator`).
+// Boxing the larger variant would cost an allocation per streamed item.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum PendingPy {
+    Value(rmpv::Value),
+    EngineOutput(LLMEngineOutput),
+}
+
+impl From<rmpv::Value> for PendingPy {
+    fn from(value: rmpv::Value) -> Self {
+        Self::Value(value)
+    }
+}
+
+impl From<LLMEngineOutput> for PendingPy {
+    fn from(output: LLMEngineOutput) -> Self {
+        Self::EngineOutput(output)
+    }
+}
+
+impl<'py> IntoPyObject<'py> for PendingPy {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        match self {
+            Self::Value(value) => pythonize::pythonize(py, &value),
+            Self::EngineOutput(output) => pythonize::pythonize(py, &output),
+        }
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+}
+
+/// What [`AsyncResponseStream`] yields: the response's data, or the whole response as an
+/// [`Annotated`].
+enum StreamItem {
+    Data(PendingPy),
+    Annotated(RsAnnotated<PendingPy>),
+}
+
+impl<'py> IntoPyObject<'py> for StreamItem {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        match self {
+            Self::Data(data) => data.into_pyobject(py),
+            Self::Annotated(response) => {
+                let RsAnnotated {
+                    data,
+                    id,
+                    event,
+                    comment,
+                    error,
+                } = response;
+                let data = data
+                    .map(|data| data.into_pyobject(py).map(Bound::unbind))
+                    .transpose()?;
+                let inner = RsAnnotated {
+                    data,
+                    id,
+                    event,
+                    comment,
+                    error,
+                };
+                Ok(Bound::new(py, Annotated { inner })?.into_any())
+            }
+        }
+    }
+}
+
 #[pyclass]
 pub(crate) struct AsyncResponseStream {
-    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>>>,
+    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<RsAnnotated<PendingPy>>>>,
     annotated: bool,
     /// The stream of a `RoutedEngine`, whose errors raise `RoutedEngineError`.
     routed_engine: bool,
@@ -2544,7 +2610,7 @@ pub(crate) struct AsyncResponseStream {
 
 impl AsyncResponseStream {
     pub(crate) fn new(
-        rx: tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>,
+        rx: tokio::sync::mpsc::Receiver<RsAnnotated<PendingPy>>,
         annotated: bool,
     ) -> Self {
         Self {
@@ -2555,7 +2621,7 @@ impl AsyncResponseStream {
     }
 
     /// The annotated response stream of a `RoutedEngine`.
-    pub(crate) fn routed_engine(rx: tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>) -> Self {
+    pub(crate) fn routed_engine(rx: tokio::sync::mpsc::Receiver<RsAnnotated<PendingPy>>) -> Self {
         Self {
             routed_engine: true,
             ..Self::new(rx, true)
@@ -2581,16 +2647,15 @@ impl AsyncResponseStream {
             loop {
                 let value = rx.lock().await.recv().await;
                 match value {
-                    Some(pyobj) => {
-                        let pyobj = crate::errors::check_response_error(pyobj, routed_engine)?;
+                    Some(response) => {
+                        let response =
+                            crate::errors::check_response_error(response, routed_engine)?;
 
                         if annotated {
-                            let object = Annotated { inner: pyobj };
-                            let object = Python::attach(|py| object.into_py_any(py))?;
-                            return Ok(object);
+                            return Ok(StreamItem::Annotated(response));
                         } else {
-                            match pyobj.data {
-                                Some(data) => return Ok(data),
+                            match response.data {
+                                Some(data) => return Ok(StreamItem::Data(data)),
                                 None => continue,
                             }
                         }
