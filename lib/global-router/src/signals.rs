@@ -116,15 +116,31 @@ impl PoolSignals {
 
     /// Capture report receipt before its discovery-dependent projection is known.
     pub fn receive_report(&self, pool: &PoolId) -> ReportReceipt {
+        self.receive_report_at(pool, Instant::now())
+    }
+
+    /// Virtual-clock variant of [`receive_report`](Self::receive_report).
+    pub fn receive_report_at(&self, pool: &PoolId, now: Instant) -> ReportReceipt {
         ReportReceipt {
-            received: Instant::now(),
+            received: now,
             ours: self.in_flight.get(pool),
         }
     }
 
     /// Records what a pool's Relay reported.
     pub fn record_load(&self, pool: &PoolId, source: RelaySource, report: LoadReport) {
-        let receipt = self.receive_report(pool);
+        self.record_load_at(pool, source, report, Instant::now());
+    }
+
+    /// Virtual-clock variant of [`record_load`](Self::record_load).
+    pub fn record_load_at(
+        &self,
+        pool: &PoolId,
+        source: RelaySource,
+        report: LoadReport,
+        now: Instant,
+    ) {
+        let receipt = self.receive_report_at(pool, now);
         let mut sources = self.reports.entry(pool.clone()).or_default();
         prune(&mut sources, receipt.received);
         sources.entry(source).or_default().load = Some(Report::new(report, receipt));
@@ -139,7 +155,19 @@ impl PoolSignals {
         total: u64,
         window: Duration,
     ) {
-        let now = Instant::now();
+        self.record_kv_at(pool, source, used, total, window, Instant::now());
+    }
+
+    /// Virtual-clock variant of [`record_kv`](Self::record_kv).
+    pub fn record_kv_at(
+        &self,
+        pool: &PoolId,
+        source: RelaySource,
+        used: u64,
+        total: u64,
+        window: Duration,
+        now: Instant,
+    ) {
         let mut sources = self.reports.entry(pool.clone()).or_default();
         prune(&mut sources, now);
         sources.entry(source).or_default().kv = Some(KvReport {
@@ -157,6 +185,18 @@ impl PoolSignals {
         load: Option<(LoadReport, ReportReceipt)>,
         kv: Option<(u64, u64, Duration, ReportReceipt)>,
     ) {
+        self.project_source_at(pool, source, load, kv, Instant::now());
+    }
+
+    /// Virtual-clock variant of [`project_source`](Self::project_source).
+    pub fn project_source_at(
+        &self,
+        pool: &PoolId,
+        source: RelaySource,
+        load: Option<(LoadReport, ReportReceipt)>,
+        kv: Option<(u64, u64, Duration, ReportReceipt)>,
+        now: Instant,
+    ) {
         let mut sources = self.reports.entry(pool.clone()).or_default();
         let report = SourceReport {
             load: load.map(|(report, receipt)| Report::new(report, receipt)),
@@ -167,7 +207,7 @@ impl PoolSignals {
             }),
         };
         sources.insert(source, report);
-        prune(&mut sources, Instant::now());
+        prune(&mut sources, now);
     }
 
     /// Drops what a pool's Relay reported, for when the pool leaves or its
@@ -194,7 +234,11 @@ impl PoolSignals {
     /// Workers report KV only when it changes, so a pool without traffic may
     /// have no KV view yet; its slots alone then say how full it is.
     pub fn occupancy(&self, pool: &PoolId) -> Option<PoolOccupancy> {
-        let now = Instant::now();
+        self.occupancy_at(pool, Instant::now())
+    }
+
+    /// Virtual-clock variant of [`occupancy`](Self::occupancy).
+    pub fn occupancy_at(&self, pool: &PoolId, now: Instant) -> Option<PoolOccupancy> {
         let sources = self.reports.get(pool)?;
         let (source, current) = sources
             .iter()

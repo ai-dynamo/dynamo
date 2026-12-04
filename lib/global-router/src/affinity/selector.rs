@@ -70,7 +70,7 @@ impl Default for AffinityConfig {
 /// wait for the deadline. The first request after the cooldown is a probe: it
 /// consults storage, and its result closes or reopens the breaker. Any success
 /// closes it and resets the count.
-struct Breaker {
+pub(crate) struct Breaker {
     config: BreakerConfig,
     /// Consecutive failures while closed.
     failures: AtomicU32,
@@ -81,7 +81,7 @@ struct Breaker {
 }
 
 impl Breaker {
-    fn new(config: BreakerConfig) -> Self {
+    pub(crate) fn new(config: BreakerConfig) -> Self {
         Self {
             config,
             failures: AtomicU32::new(0),
@@ -100,12 +100,16 @@ impl Breaker {
 
     /// Whether this request should consult storage.
     fn admit(&self) -> bool {
+        self.admit_at(self.now_millis())
+    }
+
+    /// Virtual-clock variant of [`admit`](Self::admit).
+    pub(crate) fn admit_at(&self, now_millis: u64) -> bool {
         let open_until = self.open_until.load(Ordering::Relaxed);
         if open_until == 0 {
             return true;
         }
-        let now = self.now_millis();
-        if now < open_until {
+        if now_millis < open_until {
             return false;
         }
         // The cooldown has passed, so one request probes the backend. Claiming
@@ -115,7 +119,7 @@ impl Breaker {
         self.open_until
             .compare_exchange(
                 open_until,
-                now + self.cooldown_millis(),
+                now_millis + self.cooldown_millis(),
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             )
@@ -123,13 +127,18 @@ impl Breaker {
     }
 
     /// Returns whether this closed a breaker that had been open.
-    fn succeeded(&self) -> bool {
+    pub(crate) fn succeeded(&self) -> bool {
         self.failures.store(0, Ordering::Relaxed);
         self.open_until.swap(0, Ordering::Relaxed) != 0
     }
 
     /// Returns whether this opened a breaker that had been closed.
     fn failed(&self) -> bool {
+        self.failed_at(self.now_millis())
+    }
+
+    /// Virtual-clock variant of [`failed`](Self::failed).
+    pub(crate) fn failed_at(&self, now_millis: u64) -> bool {
         let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
         if failures < self.config.failures {
             return false;
@@ -137,7 +146,7 @@ impl Breaker {
         // Counting restarts, so the count cannot run away during an outage;
         // while open it is `admit` that keeps storage out of the path.
         self.failures.store(0, Ordering::Relaxed);
-        let until = self.now_millis() + self.cooldown_millis();
+        let until = (now_millis + self.cooldown_millis()).max(1);
         self.open_until.swap(until, Ordering::Relaxed) == 0
     }
 }
@@ -311,21 +320,31 @@ impl PoolSelector for AffinitySelector {
 
 /// A reachable pool, with what the affinity selector weighs.
 #[derive(Debug)]
-struct Candidate<'a> {
-    pool: &'a Pool,
+pub struct Candidate<'a> {
+    pub pool: &'a Pool,
     /// How full the pool is against its own capacity, 1 being full (see
     /// [`PoolSignals::occupancy`]). `None` without a fresh report.
-    load: Option<f64>,
+    pub load: Option<f64>,
     /// Round trip to the pool's region: zero for the region the request
     /// entered, otherwise as last measured. `None` until measured.
-    distance: Option<Duration>,
+    pub distance: Option<Duration>,
 }
 
 /// The candidates that have a frontend, for a request entering `region`,
 /// from least to most expensive: nearest region first, then less full, then
 /// catalog order. Pools whose distance or load is unknown come after those
 /// whose is known.
-fn place<'a>(candidates: &[&'a Pool], region: &str, signals: &PoolSignals) -> Vec<Candidate<'a>> {
+pub fn place<'a>(candidates: &[&'a Pool], region: &str, signals: &PoolSignals) -> Vec<Candidate<'a>> {
+    place_at(candidates, region, signals, std::time::Instant::now())
+}
+
+/// Virtual-clock variant of [`place`].
+pub fn place_at<'a>(
+    candidates: &[&'a Pool],
+    region: &str,
+    signals: &PoolSignals,
+    now: std::time::Instant,
+) -> Vec<Candidate<'a>> {
     let round_trips = signals.region_round_trips();
     let mut placed = candidates
         .iter()
@@ -333,7 +352,7 @@ fn place<'a>(candidates: &[&'a Pool], region: &str, signals: &PoolSignals) -> Ve
         .filter(|pool| reachable(pool))
         .map(|pool| Candidate {
             pool,
-            load: signals.occupancy(&pool.id).map(|occupancy| occupancy.load),
+            load: signals.occupancy_at(&pool.id, now).map(|occupancy| occupancy.load),
             distance: if pool.location.region == region {
                 Some(Duration::ZERO)
             } else {
@@ -356,7 +375,7 @@ fn place<'a>(candidates: &[&'a Pool], region: &str, signals: &PoolSignals) -> Ve
 /// capacity (1 minus its load); then the first such pool in `candidates`'
 /// order. A default whose load is unknown counts as full. Without a default,
 /// the first candidate.
-fn headroom<'a, 'b>(
+pub fn headroom<'a, 'b>(
     candidates: &'b [Candidate<'a>],
     default: Option<&'b Candidate<'a>>,
     factor: f64,
