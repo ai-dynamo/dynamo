@@ -854,6 +854,12 @@ jobs:
       # 24 GiB admits all profiled vLLM tests on the smallest GPU fallback.
       run_gpu_parallel_tests: true
       gpu_parallel_max_vram_gib: '24'
+      # The one unprofiled test in this pool is the vLLM-Omni audio test
+      # (omni_audio in tests/serve/test_vllm_omni.py). vLLM-Omni has no release
+      # for the Python 3.14 of the Qwen4 vLLM image, so that module is skipped
+      # and the sequential stage selects nothing, which pytest reports as exit
+      # code 5. Turn the stage back on when the image has vLLM-Omni again.
+      run_gpu_sequential_tests: false
     secrets: inherit
 
   vllm-multi-gpu-test:

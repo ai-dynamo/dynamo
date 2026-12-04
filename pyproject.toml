@@ -271,6 +271,11 @@ filterwarnings = [
     # Python 3.14 deprecates. Without this entry the deploy test directories
     # cannot be collected on a Python 3.14 image.
     "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:kr8s",
+    # nats-py 2.12.0 makes the same call when a subscription with a callback
+    # starts, which the first request on a connection does. The NATS readiness
+    # check of the tests asks JetStream for its account info, so on Python 3.14
+    # a JetStream server never reads as ready without this entry.
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:nats",
     # DGDR still uses AISimulate's supported legacy sweep API until its
     # migration to the new Sweeper API is implemented.
     'ignore:`aisim\.sdk\.sweep\.sweep_(agg|disagg)\(\)` is a deprecated sweep API:DeprecationWarning',

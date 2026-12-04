@@ -122,6 +122,11 @@ on:
         required: false
         type: string
         default: ''
+      run_gpu_sequential_tests:
+        description: 'Whether to run the sequential GPU stage. Turn it off only when run_gpu_parallel_tests=true and gpu_test_markers has no unprofiled test left for it: pytest exits with code 5 on an empty selection, which fails the job.'
+        required: false
+        type: boolean
+        default: true
       verify_gpu:
         description: 'Check the GPU through torch before the GPU stages. Set false for runtime images that ship without torch, leaving the suite to check the GPU it needs.'
         required: false
@@ -469,7 +474,7 @@ jobs:
         # but require checkout to have succeeded so an infra/prereq failure (e.g. the
         # container/pod never coming online) skips this step cleanly instead of trying
         # to run pytest-local against an un-checked-out workspace.
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && matrix.platform == 'amd64' && inputs.run_gpu_tests }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && matrix.platform == 'amd64' && inputs.run_gpu_tests && inputs.run_gpu_sequential_tests }}
         shell: bash
         env:
           # When the parallel stage runs, exclude profiled tests here so they don't run twice.
