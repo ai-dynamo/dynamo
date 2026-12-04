@@ -353,11 +353,8 @@ impl TrtllmEngine {
                     "encoder routing requires a nonempty OpenEngine instance_id",
                 ));
             }
-            if !crate::is_tested_schema_release(&server.schema_release) {
-                return Err(client::invalid_argument(
-                    "encoder routing requires the pinned OpenEngine schema release",
-                ));
-            }
+            crate::check_schema_release(&server.schema_release)
+                .map_err(client::invalid_argument)?;
             if (server.engine_role == pb::EngineRole::Encoder as i32) != self.mode.is_encode() {
                 return Err(client::invalid_argument(
                     "sidecar role does not match native encoder role",

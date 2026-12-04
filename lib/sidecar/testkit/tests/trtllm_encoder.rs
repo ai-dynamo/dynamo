@@ -210,18 +210,35 @@ async fn encode_uses_unary_rpc_and_consumer_forwards_opaque_reference() {
     encoder_fixture.shutdown().await;
 }
 
-/// The EPD launcher cannot read `lib/backends`, so it repeats the tested
-/// releases. An `openengine` bump that changes `SCHEMA_RELEASE` fails here
-/// until the launcher lists the new release too.
+/// The EPD launcher cannot read `lib/backends`, so its preflight repeats the
+/// tested releases. A release the launcher accepts and the sidecar rejects
+/// would fail only after the engines have loaded the model.
 #[test]
-fn epd_launcher_lists_every_tested_schema_release() {
+fn epd_launcher_accepts_exactly_the_tested_schema_releases() {
     let launcher = include_str!("../../trtllm/launch/disagg_multimodal_e_pd.sh");
-    for release in dynamo_trtllm::TESTED_SCHEMA_RELEASES {
-        assert!(
-            launcher.contains(release),
-            "disagg_multimodal_e_pd.sh does not accept tested schema release {release}"
-        );
-    }
+    let (_, rest) = launcher
+        .split_once("\ntested = (\n")
+        .expect("the launcher preflight defines a `tested` tuple");
+    let (tuple, _) = rest
+        .split_once("\n)\n")
+        .expect("the `tested` tuple is closed");
+    let mut listed: Vec<&str> = tuple
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            line.strip_prefix('"')
+                .and_then(|line| line.strip_suffix("\","))
+                .unwrap_or_else(|| panic!("unrecognized `tested` entry: {line}"))
+        })
+        .collect();
+    listed.sort_unstable();
+    let mut tested = dynamo_trtllm::TESTED_SCHEMA_RELEASES.to_vec();
+    tested.sort_unstable();
+    assert_eq!(
+        listed, tested,
+        "disagg_multimodal_e_pd.sh and TESTED_SCHEMA_RELEASES differ"
+    );
 }
 
 #[tokio::test]
@@ -243,7 +260,7 @@ async fn encoder_rejects_wrong_schema_or_role_before_dispatch() {
         (
             true,
             "old-generation-contract",
-            "pinned OpenEngine schema release",
+            "pinned OpenEngine schema release: the engine reports \"old-generation-contract\"",
         ),
         (
             false,

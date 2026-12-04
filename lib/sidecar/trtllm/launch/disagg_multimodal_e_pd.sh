@@ -89,7 +89,7 @@ fi
 TRTLLM_PYTHON="${TRTLLM_PYTHON:-python3}"
 # The preflight repeats TESTED_SCHEMA_RELEASES from lib/backends/trtllm/src/lib.rs,
 # because the launchers ship without lib/backends. A sidecar testkit test fails
-# when a release listed there is missing here.
+# when the two lists differ.
 "$TRTLLM_PYTHON" -c '
 from tensorrt_llm.grpc.openengine.bindings import (
     SCHEMA_RELEASE, encoding_pb2, openengine_pb2
@@ -97,8 +97,6 @@ from tensorrt_llm.grpc.openengine.bindings import (
 tested = (
     # OpenEngine v0.2.0, as a legacy Buf module commit.
     "b7001e32713d4b8abc70d49dd1be6113",
-    # The openengine 0.2.2 crate, as an OpenEngine Git commit.
-    "0166d57b0601eba4e6a8b20c5012e2ce9f916ddd",
 )
 service = openengine_pb2.DESCRIPTOR.services_by_name.get("Encoder")
 if (
