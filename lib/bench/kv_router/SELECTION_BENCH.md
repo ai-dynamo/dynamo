@@ -15,7 +15,7 @@ does not react to where a request lands.
 ## What runs
 
 The selection service is built as the frontend builds its embedded selection
-(`lib/llm/src/kv_router/embedded.rs`): the worker-selection policy the router
+(`lib/router/host/src/embedded.rs`): the worker-selection policy the router
 config names (the builtin default unless it names another policy Dynamo ships),
 host-managed request lifecycle, lazy replica registration, and the concurrent
 indexer. Each
@@ -134,6 +134,13 @@ cargo bench -p dynamo-bench --no-default-features --features selection-replay \
   `harness_wait_share` flags a run, raise those counts.
 - `--perf-ctl-fifo` and `--perf-ack-fifo` bracket the measured window for
   `perf record --control fifo:CTL,ACK`; divide by `admitted` for per-admission costs.
+  For events or cache blocks per admission, divide the counters under `window`,
+  which cover that same interval; its prompt hit rate is
+  `window.cache.prompt_hits / prompt_blocks`. `cache`, `index_events_applied` and
+  `prompt_hit_rate` cover the whole run, including the warmup that fills the caches.
+  In saturation the window follows trace time: after a stall moves trace time across
+  a window boundary (`stall_advances`), `admitted` and the `window` counters cover
+  slightly different requests.
 
 ## A/B protocol
 
