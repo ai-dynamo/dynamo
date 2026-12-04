@@ -372,9 +372,9 @@ Pick the tab for the stack you plan to use.
 
     The container must be named `main`, because the `gpu-compute.mode` annotation names the container it applies to. The chart creates `default-queue` for you.
 
-    Run three checks. All three must pass:
+    Run three checks:
 
-    ```bash
+    ```bash title="Command"
     # 1. Which GPU each pod got, and the share and memory the scheduler recorded
     for n in a b; do
       kubectl get pod fraction-smoke-$n -o jsonpath='{.metadata.annotations}' \
@@ -392,11 +392,37 @@ Pick the tab for the stack you plan to use.
       nvidia-cuda-mps-control -p 3 namespace list --server=shared
     ```
 
-    | Check | Pass condition |
-    |---|---|
-    | 1 | Both pods show a `gpu-compute.portion` and a `gpu-memory.request`, and the same `gpus.devices` GPU UUID, so they share one GPU. An empty UUID means the scheduler and node agent don't match |
-    | 2 | `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50`, and `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=<N>M`, where N is half of the GPU's memory in MiB after a 1 GiB reserve for the MPS server |
-    | 3 | Two `kai_*` namespaces at `50.00`, plus `default` at `10.00` |
+    All three must pass:
+
+    1. **Both pods share one GPU.** Each pod shows a `gpu-compute.portion` and a `gpu-memory.request`, and both show the same `gpus.devices` GPU UUID. An empty UUID means the scheduler and node agent don't match.
+
+       ```text title="Example output" {4,8}
+       "nvidia.com/container.main.gpu-compute.mode":"sm-sharing"
+       "nvidia.com/container.main.gpu-compute.portion":"0.5"
+       "nvidia.com/container.main.gpu-memory.request":"48431Mi"
+       "nvidia.com/container.main.gpus.devices":"GPU-cc97390c-c189-71f5-1bb7-5b0af481fa0d"
+       "nvidia.com/container.main.gpu-compute.mode":"sm-sharing"
+       "nvidia.com/container.main.gpu-compute.portion":"0.5"
+       "nvidia.com/container.main.gpu-memory.request":"48431Mi"
+       "nvidia.com/container.main.gpus.devices":"GPU-cc97390c-c189-71f5-1bb7-5b0af481fa0d"
+       ```
+
+    2. **The container got its share and memory cap.** `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` is `50`, and `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` is `0=<N>M`, where N is half of the GPU's memory in MiB after a 1 GiB reserve for the MPS server. On a 97,887 MiB GPU, N is 48431.
+
+       ```text title="Example output (excerpt)"
+       CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50
+       CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=48431M
+       NVIDIA_VISIBLE_DEVICES=GPU-cc97390c-c189-71f5-1bb7-5b0af481fa0d
+       ```
+
+    3. **The MPS server enforces the shares.** Two `kai_*` namespaces show `50.00` active thread percentage, plus `default` at `10.00`.
+
+       ```text title="Example output"
+       NAME             SERVER   SERVER STATUS  PINNED MEMORY LIMIT  ACTIVE THREAD PERCENTAGE
+       kai_1cd8e3e4...  shared   Ready          unlimited            50.00
+       kai_e0f55779...  shared   Ready          unlimited            50.00
+       default          shared   Ready          unlimited            10.00
+       ```
 
     Delete the pods:
 
