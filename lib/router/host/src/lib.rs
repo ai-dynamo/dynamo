@@ -1986,8 +1986,16 @@ impl KvRouter {
 
         let (shared_hits, shared_error) = if include_shared && lora_name.is_none_or(str::is_empty) {
             if let Some(shared_cache) = self.shared_cache.as_ref() {
+                // Engines also key a block by its multimodal items, so the lookup stops
+                // before the first block that holds one.
+                let shared_tokens = match block_mm_infos
+                    .and_then(|block_mm_infos| block_mm_infos.iter().position(Option::is_some))
+                {
+                    Some(block) => &tokens[..tokens.len().min(block * self.block_size as usize)],
+                    None => tokens,
+                };
                 match shared_cache
-                    .check_blocks(tokens, self.block_size, cache_namespace)
+                    .check_blocks(shared_tokens, self.block_size, cache_namespace)
                     .await
                 {
                     Ok(hits) => (Some(hits), None),
@@ -4022,6 +4030,58 @@ mod tests {
                 .iter()
                 .all(|worker| worker.shared_beyond_device_blocks.is_none())
         );
+    }
+
+    /// Reports every full block of the queried tokens as a shared-cache hit.
+    struct EveryBlockSharedCache;
+
+    #[async_trait]
+    impl SharedKvCache for EveryBlockSharedCache {
+        async fn check_blocks(
+            &self,
+            tokens: &[u32],
+            block_size: u32,
+            _cache_namespace: Option<&str>,
+        ) -> Result<dynamo_worker_selection::host::SharedCacheHits, KvRouterError> {
+            Ok(dynamo_worker_selection::host::SharedCacheHits::from_hits(
+                &vec![true; tokens.len() / block_size as usize],
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_overlap_scores_stops_shared_hits_before_multimodal_block() {
+        use dynamo_kv_hashing::multimodal::BlockMmObjectInfo;
+
+        let router = make_test_router(
+            fixed_policy(None, WorkerWithDpRank::from_worker_id(0)),
+            Some(Arc::new(EveryBlockSharedCache)),
+        )
+        .await;
+        let image = BlockExtraInfo {
+            mm_objects: vec![BlockMmObjectInfo {
+                mm_hash: 7,
+                offsets: vec![(0, 2)],
+            }],
+        };
+
+        let scores = router
+            .get_overlap_scores(
+                &[11, 12, 21, 22],
+                Some(&[None, Some(image)]),
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(scores.shared_cache.ranges, vec![(0, 1)]);
+
+        let scores = router
+            .get_overlap_scores(&[11, 12, 21, 22], None, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(scores.shared_cache.ranges, vec![(0, 2)]);
     }
 
     #[tokio::test]

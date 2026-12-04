@@ -26,7 +26,9 @@ pub use vllm_proto as proto;
 
 /// The transport types of [`VllmEngineOptions`].
 pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
-pub use engine::{VllmEngine, VllmEngineOptions};
+pub use engine::{
+    VllmEngine, VllmEngineOptions, VllmMooncakeStoreConfig, parse_vllm_mooncake_store_config,
+};
 
 #[cfg(test)]
 mod tests;

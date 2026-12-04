@@ -1570,6 +1570,39 @@ async fn shared_cache_hits_reach_worker_selection() {
 }
 
 #[tokio::test]
+async fn shared_cache_lookup_stops_before_first_multimodal_block() {
+    use dynamo_kv_hashing::multimodal::{BlockExtraInfo, BlockMmObjectInfo};
+
+    let calls: SharedCacheCalls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let core = core_with_host_and_policy(
+        SelectionHost {
+            cache: HostCache {
+                shared: Some(Arc::new(RecordingSharedCache {
+                    calls: Arc::clone(&calls),
+                })),
+                ..HostCache::default()
+            },
+            ..SelectionHost::default()
+        },
+        None,
+    );
+    core.upsert_worker(worker(1)).await.expect("worker upsert");
+
+    let image = BlockExtraInfo {
+        mm_objects: vec![BlockMmObjectInfo {
+            mm_hash: 7,
+            offsets: vec![(1, 4)],
+        }],
+    };
+    let mut request = select_request();
+    request.prompt.token_ids = Some((1..=12).collect());
+    request.prompt.block_mm_infos = Some(vec![None, Some(image), None]);
+    core.select(request).await.expect("select");
+
+    assert_eq!(calls.lock().as_slice(), &[(vec![1, 2, 3, 4], 4, None)]);
+}
+
+#[tokio::test]
 async fn session_context_reaches_worker_selection() {
     use super::super::types::SelectionSessionContext;
 

@@ -42,6 +42,7 @@ pub use watcher::{ModelUpdate, ModelWatcher};
 pub mod chat_input;
 pub mod engines;
 pub mod shared_cache;
+pub mod vllm_block_hash;
 
 #[cfg(test)]
 #[path = "../../../runtime/src/test_utils.rs"]

@@ -15,6 +15,8 @@ use dynamo_backend_common::{
     LLMEngineOutput, LLMEngineOutputExt, ModelInput, RlAdminBaseUrl, WorkerConfig,
 };
 use dynamo_lora::{LoRADownloader, lora_serving_enabled};
+use dynamo_model_card::local_model::runtime_config::VLLM_MOONCAKE_STORE_RUNTIME_KEY;
+pub use dynamo_model_card::local_model::runtime_config::VllmMooncakeStoreConfig;
 use dynamo_runtime::component::Endpoint;
 use futures::stream::BoxStream;
 use serde_json::{Map, Value, json};
@@ -50,6 +52,30 @@ pub struct VllmEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
+    /// Optional vLLM MooncakeStoreConnector layout metadata advertised in runtime config.
+    mooncake_store_config: Option<VllmMooncakeStoreConfig>,
+}
+
+/// Parse and validate a `--vllm-mooncake-store-config` value (inline JSON or `@path`).
+pub fn parse_vllm_mooncake_store_config(raw: &str) -> Result<VllmMooncakeStoreConfig, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("MooncakeStore config must not be empty".to_string());
+    }
+    let json = if let Some(path) = trimmed.strip_prefix('@') {
+        if path.trim().is_empty() {
+            return Err("MooncakeStore config file path after '@' must not be empty".to_string());
+        }
+        std::fs::read_to_string(path).map_err(|error| {
+            format!("failed to read MooncakeStore config file `{path}`: {error}")
+        })?
+    } else {
+        trimmed.to_string()
+    };
+    let config: VllmMooncakeStoreConfig = serde_json::from_str(&json)
+        .map_err(|error| format!("invalid vLLM MooncakeStore config JSON: {error}"))?;
+    config.validate()?;
+    Ok(config)
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -72,6 +98,9 @@ pub struct VllmEngineOptions {
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
+    /// Optional vLLM `MooncakeStoreConnector` layout metadata published in
+    /// runtime config for Dynamo's shared KV cache router.
+    pub mooncake_store_config: Option<VllmMooncakeStoreConfig>,
     /// The caller's worker settings, including its disaggregation role, which
     /// vLLM does not report. [`VllmEngine::connect`] replaces `model_name`
     /// and `served_model_name` with what vLLM reports, sets `model_input` to
@@ -92,6 +121,7 @@ impl VllmEngineOptions {
             http_endpoint: None,
             rl_world_size: None,
             structural_tag: None,
+            mooncake_store_config: None,
             worker: WorkerConfig::default(),
         }
     }
@@ -102,6 +132,13 @@ impl VllmEngineOptions {
         // engine deadline starts only when discovery starts.
         self.transport.validate()?;
         self.rl_admin_base_url()?;
+        if let Some(config) = &self.mooncake_store_config {
+            config.validate().map_err(|error| {
+                client::invalid_argument(format!(
+                    "invalid `mooncake_store_config` (`--vllm-mooncake-store-config` on the sidecar): {error}"
+                ))
+            })?;
+        }
         Ok(())
     }
 
@@ -142,6 +179,7 @@ impl VllmEngine {
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
             engine_gates_reasoning: false,
+            mooncake_store_config: None,
         }
     }
 
@@ -170,6 +208,7 @@ impl VllmEngine {
             http_endpoint: _,
             rl_world_size,
             structural_tag,
+            mooncake_store_config,
             worker,
         } = options;
         let dynamo_reasoning_parser = worker.reasoning_parser.is_some();
@@ -225,6 +264,7 @@ impl VllmEngine {
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
+        engine.mooncake_store_config = mooncake_store_config;
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
         let structural_tag =
             resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
@@ -777,6 +817,15 @@ impl LLMEngine for VllmEngine {
             engine_config.runtime_data.insert(
                 dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY.to_string(),
                 Value::Bool(true),
+            );
+        }
+        if !self.mode.is_encode()
+            && let Some(mooncake_config) = &self.mooncake_store_config
+        {
+            engine_config.runtime_data.insert(
+                VLLM_MOONCAKE_STORE_RUNTIME_KEY.to_string(),
+                serde_json::to_value(mooncake_config)
+                    .expect("vLLM MooncakeStore config is serializable"),
             );
         }
         let routing_image_token_id =

@@ -805,7 +805,7 @@ impl SelectionCore {
             .then_some(self.host.cache.shared.as_deref())
             .flatten()
             .filter(|_| prompt.lora_name.is_none_or(str::is_empty))
-            .zip(prompt.token_ids);
+            .zip(prompt.shared_cache_tokens(entry.block_size));
         // `(hits, duration, failed)`; all `None`/`false` without a shared cache.
         let shared_cache_lookup = async {
             let Some((shared_cache, tokens)) = shared_cache else {

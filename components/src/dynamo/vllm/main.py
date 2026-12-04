@@ -103,6 +103,7 @@ from .instrumented_scheduler import ENV_FPM_BENCHMARK_OUTPUT_PATH, ENV_FPM_WORKE
 from .kv_connector_protocols import (
     disable_hybrid_kv_cache_manager_for_incompatible_pd_connector,
 )
+from .mooncake_store import publish_vllm_mooncake_store_config
 from .multimodal_utils.cache_config import configure_multimodal_embedding_cache
 from .multimodal_utils.media_config import create_frontend_media_config
 from .multimodal_utils.models.nemotron_video_routing import (
@@ -1069,6 +1070,14 @@ async def register_vllm_model(
             SPEC_DECODE_RUNTIME_KEY, json.dumps(spec_decode)
         )
         logging.info("Published vLLM spec decode runtime metadata: %s", spec_decode)
+
+    if model_type != ModelType.Embedding and worker_type != WorkerType.Encode:
+        await publish_vllm_mooncake_store_config(
+            runtime_config,
+            engine_client,
+            vllm_config,
+            block_size=runtime_values["kv_event_block_size"],
+        )
 
     # Set topology and KV transfer policy for topology-aware routing
     apply_topology_config(runtime_config, _worker_topology_config())
