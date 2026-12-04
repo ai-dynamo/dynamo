@@ -81,7 +81,7 @@ Relay application errors include the ASCII trailing metadata key `kv-relay-error
 Its value is the exact protobuf `RelayErrorReason` name, for example
 `RELAY_ERROR_REASON_PRODUCER_CHANGED`. This is a custom trailer, not `google.rpc.Status`
 inside `grpc-status-details-bin`; no error payload is inserted into the data stream.
-Rust callers can use `relay_error_reason(&tonic::Status)`. Diagnostic message text is not stable.
+Diagnostic message text is not stable.
 
 The table omits the common `RELAY_ERROR_REASON_` prefix:
 

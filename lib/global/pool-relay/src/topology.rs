@@ -530,8 +530,11 @@ mod tests {
             generation: 1,
             domain: Some(domain),
             namespace: endpoint.namespace,
-            registrations: vec![CanonicalModelRegistration::new(
-                model(canonical_model),
+            registrations: vec![CanonicalModelRegistration::with_target(
+                model(canonical_model).clone(),
+                ModelTarget::Base {
+                    base_model: model(canonical_model),
+                },
                 Vec::new(),
             )],
             models: vec![canonical_model.to_string()],
@@ -937,7 +940,7 @@ mod tests {
         ]);
         let complete_catalog = catalog(&view, 1);
         let catalog_without_encode = PoolCatalogSnapshot::new(
-            complete_catalog.identity(),
+            PoolRelayIdentity::new(7, 11),
             complete_catalog.revision(),
             complete_catalog
                 .pools()

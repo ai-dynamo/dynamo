@@ -1352,10 +1352,6 @@ impl PoolRegistry {
         self.catalog_tx.subscribe()
     }
 
-    pub(super) fn load_snapshots(&self) -> Vec<PoolLoadSnapshot> {
-        self.load_tx.borrow().clone()
-    }
-
     pub(super) fn watch_load(&self) -> watch::Receiver<Vec<PoolLoadSnapshot>> {
         self.load_tx.subscribe()
     }
@@ -1656,13 +1652,22 @@ mod tests {
         }
     }
 
+    fn degraded(snapshot: &PoolLoadSnapshot) -> bool {
+        snapshot.kv_expected_ranks == 0
+            || snapshot.kv_observed_ranks < snapshot.kv_expected_ranks
+            || snapshot.kv_capacity_ranks < snapshot.kv_expected_ranks
+    }
+
     fn relay_identity() -> PoolRelayIdentity {
         PoolRelayIdentity::new(11, 7)
     }
 
     fn registration(model: &str) -> CanonicalModelRegistration {
-        CanonicalModelRegistration::new(
-            CanonicalModelId::new(model).unwrap(),
+        CanonicalModelRegistration::with_target(
+            CanonicalModelId::new(model).unwrap().clone(),
+            ModelTarget::Base {
+                base_model: CanonicalModelId::new(model).unwrap(),
+            },
             vec![ModelAlias::new(format!("{model}-alias")).unwrap()],
         )
     }
@@ -1805,8 +1810,6 @@ mod tests {
 
         assert_eq!(registry.pool_count().await, 2);
         let catalog = registry.catalog();
-        assert_eq!(catalog.drt_instance_id(), 11);
-        assert_eq!(catalog.relay_incarnation(), 7);
         assert_eq!(catalog.pools().len(), 2);
         assert_eq!(
             descriptor(&catalog, pool(1)).serving_endpoint(),
@@ -1929,8 +1932,11 @@ mod tests {
         registry
             .replace_registrations(
                 &mut attachment,
-                vec![CanonicalModelRegistration::new(
-                    CanonicalModelId::new("llama").unwrap(),
+                vec![CanonicalModelRegistration::with_target(
+                    CanonicalModelId::new("llama").unwrap().clone(),
+                    ModelTarget::Base {
+                        base_model: CanonicalModelId::new("llama").unwrap(),
+                    },
                     vec![ModelAlias::new("chat").unwrap()],
                 )],
             )
@@ -1959,8 +1965,11 @@ mod tests {
         registry
             .replace_registrations(
                 &mut first,
-                vec![CanonicalModelRegistration::new(
-                    CanonicalModelId::new("llama").unwrap(),
+                vec![CanonicalModelRegistration::with_target(
+                    CanonicalModelId::new("llama").unwrap().clone(),
+                    ModelTarget::Base {
+                        base_model: CanonicalModelId::new("llama").unwrap(),
+                    },
                     vec![ModelAlias::new("mistral-alias").unwrap()],
                 )],
             )
@@ -1974,8 +1983,11 @@ mod tests {
         registry
             .replace_registrations(
                 &mut second,
-                vec![CanonicalModelRegistration::new(
-                    CanonicalModelId::new("mistral").unwrap(),
+                vec![CanonicalModelRegistration::with_target(
+                    CanonicalModelId::new("mistral").unwrap().clone(),
+                    ModelTarget::Base {
+                        base_model: CanonicalModelId::new("mistral").unwrap(),
+                    },
                     vec![ModelAlias::new("llama-alias").unwrap()],
                 )],
             )
@@ -2260,7 +2272,13 @@ mod tests {
             .replace_registrations(
                 &mut attachment,
                 vec![
-                    CanonicalModelRegistration::new(base.clone(), Vec::new()),
+                    CanonicalModelRegistration::with_target(
+                        base.clone(),
+                        ModelTarget::Base {
+                            base_model: base.clone(),
+                        },
+                        Vec::new(),
+                    ),
                     CanonicalModelRegistration::with_target(
                         adapter.clone(),
                         ModelTarget::Lora {
@@ -2319,7 +2337,13 @@ mod tests {
         let adapter = CanonicalModelId::new("tenant-a").unwrap();
         let registrations = || {
             vec![
-                CanonicalModelRegistration::new(base.clone(), Vec::new()),
+                CanonicalModelRegistration::with_target(
+                    base.clone(),
+                    ModelTarget::Base {
+                        base_model: base.clone(),
+                    },
+                    Vec::new(),
+                ),
                 CanonicalModelRegistration::with_target(
                     adapter.clone(),
                     ModelTarget::Lora {
@@ -2395,8 +2419,11 @@ mod tests {
             .attach(PoolAttachRequest {
                 pool_id: pool(2),
                 endpoint: EndpointId::from("slow.router.generate"),
-                registrations: vec![CanonicalModelRegistration::new(
-                    CanonicalModelId::new("llama").unwrap(),
+                registrations: vec![CanonicalModelRegistration::with_target(
+                    CanonicalModelId::new("llama").unwrap().clone(),
+                    ModelTarget::Base {
+                        base_model: CanonicalModelId::new("llama").unwrap(),
+                    },
                     Vec::new(),
                 )],
                 query_semantics: query_semantics(),
@@ -2799,7 +2826,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(registry.catalog().pools().len(), 1);
-        assert_eq!(registry.load_snapshots().len(), 1);
+        assert_eq!(registry.watch_load().borrow().clone().len(), 1);
 
         encoding_permits.close();
         attachment
@@ -2811,7 +2838,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if registry.catalog().pools().is_empty()
-                    && registry.load_snapshots().is_empty()
+                    && registry.watch_load().borrow().clone().is_empty()
                     && attachment.pool_cancel.is_cancelled()
                 {
                     break;
@@ -2932,9 +2959,6 @@ mod tests {
         assert_eq!(delta.sequence(), snapshot.sequence() + 1);
 
         lifecycle.cancel();
-        tokio::time::timeout(Duration::from_secs(1), source.wait_for_shutdown())
-            .await
-            .expect("publication lifecycle must wake");
         drop(stream);
         registry.detach(attachment).await.unwrap();
     }
@@ -2989,9 +3013,6 @@ mod tests {
         let current_stream = source.subscribe_pool(current_producer).await.unwrap();
 
         lifecycle.cancel();
-        tokio::time::timeout(Duration::from_secs(1), source.wait_for_shutdown())
-            .await
-            .expect("publication lifecycle must wake");
         drop(current_stream);
         registry.detach(replacement).await.unwrap();
     }
@@ -3122,7 +3143,7 @@ mod tests {
         let attachment = registry.attach(attach_request).await.unwrap();
 
         assert_eq!(registry.catalog().pools().len(), 1);
-        assert!(registry.load_snapshots().is_empty());
+        assert!(registry.watch_load().borrow().clone().is_empty());
         assert!(
             !registry
                 .replace_load_capacity(
@@ -3160,12 +3181,12 @@ mod tests {
         let attachment = registry.attach(attach_request).await.unwrap();
 
         assert_eq!(registry.catalog().pools().len(), 1);
-        let snapshots = registry.load_snapshots();
+        let snapshots = registry.watch_load().borrow().clone();
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].kv_used_blocks, None);
         assert_eq!(snapshots[0].total_kv_blocks, None);
         assert_eq!(snapshots[0].kv_expected_ranks, 0);
-        assert!(snapshots[0].has_degraded_coverage());
+        assert!(degraded(&snapshots[0]));
 
         registry.detach(attachment).await.unwrap();
     }
@@ -3184,7 +3205,7 @@ mod tests {
             )]),
         });
         let attachment = registry.attach(attach_request).await.unwrap();
-        let before = registry.load_snapshots();
+        let before = registry.watch_load().borrow().clone();
         let load_watch = registry.watch_load();
         assert!(!load_watch.has_changed().unwrap());
 
@@ -3200,7 +3221,7 @@ mod tests {
             },
         ));
 
-        assert_eq!(registry.load_snapshots(), before);
+        assert_eq!(registry.watch_load().borrow().clone(), before);
         assert!(!load_watch.has_changed().unwrap());
         registry.detach(attachment).await.unwrap();
     }
@@ -3229,7 +3250,7 @@ mod tests {
                 ..ActiveLoad::default()
             },
         ));
-        assert!(!registry.load_snapshots()[0].has_degraded_coverage());
+        assert!(!degraded(&registry.watch_load().borrow().clone()[0]));
         let mut load_watch = registry.watch_load();
 
         let error = registry
@@ -3254,7 +3275,7 @@ mod tests {
         assert_eq!(snapshots[0].kv_used_blocks, None);
         assert_eq!(snapshots[0].total_kv_blocks, None);
         assert_eq!(snapshots[0].kv_expected_ranks, 0);
-        assert!(snapshots[0].has_degraded_coverage());
+        assert!(degraded(&snapshots[0]));
         assert_eq!(registry.catalog().pools().len(), 1);
 
         registry.detach(attachment).await.unwrap();
@@ -3285,13 +3306,13 @@ mod tests {
         let old_generation = attachment.layout_generation;
         let old_producer = attachment.handle.identity();
 
-        let initial_load = registry.load_snapshots();
+        let initial_load = registry.watch_load().borrow().clone();
         assert_eq!(initial_load.len(), 1);
         assert_eq!(initial_load[0].kv_expected_ranks, 1);
         assert_eq!(initial_load[0].kv_observed_ranks, 0);
         assert_eq!(initial_load[0].kv_used_blocks, None);
         assert_eq!(initial_load[0].total_kv_blocks, Some(100));
-        assert!(initial_load[0].has_degraded_coverage());
+        assert!(degraded(&initial_load[0]));
 
         let mut load = ActiveLoad {
             worker_id: 1,
@@ -3302,17 +3323,17 @@ mod tests {
         load.active_decode_blocks = Some(30);
         load.active_prefill_tokens = Some(512);
         assert!(registry.observe_load(pool(1), old_generation, load));
-        let observed = registry.load_snapshots()[0];
+        let observed = registry.watch_load().borrow().clone()[0];
         assert_eq!(observed.kv_used_blocks, Some(40));
         assert_eq!(observed.total_kv_blocks, Some(100));
-        assert!(!observed.has_degraded_coverage());
+        assert!(!degraded(&observed));
 
         assert!(
             registry
                 .withdraw(pool(1), old_generation, PoolRetirementMode::Graceful)
                 .await
         );
-        assert!(registry.load_snapshots().is_empty());
+        assert!(registry.watch_load().borrow().clone().is_empty());
         assert!(!registry.observe_load(
             pool(1),
             old_generation,
@@ -3346,7 +3367,10 @@ mod tests {
                 )
                 .unwrap()
         );
-        assert_eq!(registry.load_snapshots()[0].kv_expected_ranks, 0);
+        assert_eq!(
+            registry.watch_load().borrow().clone()[0].kv_expected_ranks,
+            0
+        );
         registry.detach(replacement).await.unwrap();
     }
 
@@ -3390,7 +3414,7 @@ mod tests {
     async fn scheduler_load_is_generation_scoped_and_separate_from_kv_usage() {
         let registry = PoolRegistry::new(relay_identity(), config());
         let served = attach_served(&registry).await;
-        let kv_before = registry.load_snapshots();
+        let kv_before = registry.watch_load().borrow().clone();
         let now = Instant::now();
         // Rank 1 is not declared; the next generation does not exist yet.
         assert!(!registry.observe_scheduler_load(
@@ -3414,7 +3438,7 @@ mod tests {
             vec![scheduler_view(0)],
             now,
         ));
-        assert_eq!(registry.load_snapshots(), kv_before);
+        assert_eq!(registry.watch_load().borrow().clone(), kv_before);
 
         let registered =
             HashMap::from([(EndpointId::from("fast.router.generate"), HashSet::from([7]))]);

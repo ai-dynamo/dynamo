@@ -12,7 +12,6 @@ pub(crate) mod v1 {
 pub(crate) mod wire;
 
 mod errors;
-pub(crate) use errors::{RELAY_ERROR_REASON_HEADER, relay_error_reason};
 
 pub use v1::kv_event_relay_server::{KvEventRelay, KvEventRelayServer};
 pub use v1::{
@@ -27,6 +26,7 @@ pub use v1::{
     TopologyMember, WatchKvPoolCatalogRequest, WorkerRole,
     kv_event_relay_client::KvEventRelayClient, model_target,
 };
+pub(crate) use wire::validate_pool_id;
 pub use wire::{
     ProducerKey, WireIdentityError, validate_model_registration, validate_model_serving_load,
     validate_pool_descriptor, validate_pool_serving_load, validate_protocol_envelope,
@@ -34,10 +34,6 @@ pub use wire::{
 };
 
 pub(crate) use v1::{AdapterReadiness, FilterUpdateKind, IdentitySource, RelayErrorReason};
-pub(crate) use wire::{
-    validate_ckf_format, validate_contract_marker, validate_endpoint_id, validate_pool_id,
-    validate_producer_identity, validate_query_semantics, validate_worker_roles,
-};
 
 /// Compatibility major; additive v1 changes do not increment this value.
 pub const RELAY_PROTOCOL_VERSION: u32 = 1;
@@ -55,6 +51,7 @@ mod tests {
     use bytes::Bytes;
     use prost::Message as _;
 
+    use super::wire::{validate_contract_marker, validate_query_semantics, validate_worker_roles};
     use super::*;
 
     fn relay_identity() -> RelayIdentity {

@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use dynamo_kv_indexer::cuckoo::ProducerIdentity;
-use dynamo_router_protocol::identity::{IdentitySource, PoolId};
+use dynamo_router_protocol::identity::PoolId;
 use dynamo_runtime::protocols::EndpointId;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -121,13 +121,6 @@ pub(crate) struct CanonicalModelRegistration {
 }
 
 impl CanonicalModelRegistration {
-    pub(crate) fn new(model: CanonicalModelId, aliases: Vec<ModelAlias>) -> Self {
-        let target = ModelTarget::Base {
-            base_model: model.clone(),
-        };
-        Self::with_target(model, target, aliases)
-    }
-
     pub(crate) fn with_target(
         model: CanonicalModelId,
         target: ModelTarget,
@@ -173,13 +166,6 @@ impl ModelTarget {
             Self::Base { base_model } | Self::Lora { base_model, .. } => base_model,
         }
     }
-
-    pub(crate) const fn adapter(&self) -> Option<&CanonicalModelId> {
-        match self {
-            Self::Base { .. } => None,
-            Self::Lora { adapter, .. } => Some(adapter),
-        }
-    }
 }
 
 /// Complete token-to-sequence-hash pipeline used to query one Relay pool.
@@ -212,10 +198,6 @@ impl KvQueryHashFormat {
             Self::DynamoStandardV1 => 1,
             Self::DynamoEagleV1 => 2,
         }
-    }
-
-    pub(crate) const fn is_eagle(self) -> bool {
-        matches!(self, Self::DynamoEagleV1)
     }
 }
 
@@ -295,6 +277,7 @@ impl WorkerRole {
         }
     }
 
+    #[cfg(feature = "ckf-diagnostics")]
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Prefill => "prefill",
@@ -447,18 +430,6 @@ impl PoolCatalogSnapshot {
         self.pools.ordered.take();
     }
 
-    pub(crate) const fn identity(&self) -> PoolRelayIdentity {
-        self.identity
-    }
-
-    pub(crate) const fn drt_instance_id(&self) -> u64 {
-        self.identity.drt_instance_id()
-    }
-
-    pub(crate) const fn relay_incarnation(&self) -> u64 {
-        self.identity.relay_incarnation()
-    }
-
     pub(crate) const fn revision(&self) -> u64 {
         self.revision
     }
@@ -519,55 +490,9 @@ impl Serialize for PoolCatalogSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PoolIdentitySources {
-    cache_semantics: IdentitySource,
-    routing_scope: IdentitySource,
-}
-
-impl PoolIdentitySources {
-    pub(crate) const fn from_pool(pool_id: PoolId) -> Self {
-        Self {
-            cache_semantics: pool_id.indexer_domain().cache_semantics().source(),
-            routing_scope: pool_id.indexer_domain().routing_scope().source(),
-        }
-    }
-
-    pub(crate) const fn cache_semantics(self) -> IdentitySource {
-        self.cache_semantics
-    }
-
-    pub(crate) const fn routing_scope(self) -> IdentitySource {
-        self.routing_scope
-    }
-
-    pub(crate) const fn relies_on_defaults(self) -> bool {
-        self.is_derived()
-    }
-
-    pub(crate) const fn is_derived(self) -> bool {
-        matches!(self.cache_semantics, IdentitySource::DefaultDerived)
-            || matches!(self.routing_scope, IdentitySource::DefaultDerived)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use dynamo_router_protocol::identity::{
-        CacheSemanticsId, ClusterId, IndexerDomainId, RoutingScopeId,
-    };
-
     use super::*;
-
-    fn pool(cache_source: IdentitySource, routing_source: IdentitySource) -> PoolId {
-        PoolId::new(
-            IndexerDomainId::new(
-                CacheSemanticsId::new([1; 16], cache_source),
-                RoutingScopeId::new([2; 16], routing_source),
-            ),
-            ClusterId::new(3),
-        )
-    }
 
     #[test]
     fn canonical_model_id_rejects_ambiguous_text() {
@@ -581,8 +506,11 @@ mod tests {
     #[test]
     fn canonical_registration_normalizes_aliases_without_creating_self_alias() {
         let model = CanonicalModelId::new("llama").unwrap();
-        let registration = CanonicalModelRegistration::new(
+        let registration = CanonicalModelRegistration::with_target(
             model.clone(),
+            ModelTarget::Base {
+                base_model: model.clone(),
+            },
             vec![
                 ModelAlias::new("chat").unwrap(),
                 ModelAlias::new("llama").unwrap(),
@@ -607,28 +535,7 @@ mod tests {
         assert_eq!(eagle, KvQueryHashFormat::DynamoEagleV1);
         assert_eq!(standard.identity_version(), 1);
         assert_eq!(eagle.identity_version(), 2);
-        assert!(!standard.is_eagle());
-        assert!(eagle.is_eagle());
-    }
-
-    #[test]
-    fn pool_identity_sources_report_derived_components() {
-        let explicit = PoolIdentitySources::from_pool(pool(
-            IdentitySource::Explicit,
-            IdentitySource::Explicit,
-        ));
-        assert_eq!(explicit.cache_semantics(), IdentitySource::Explicit);
-        assert_eq!(explicit.routing_scope(), IdentitySource::Explicit);
-        assert!(!explicit.is_derived());
-        assert!(!explicit.relies_on_defaults());
-
-        let derived = PoolIdentitySources::from_pool(pool(
-            IdentitySource::Explicit,
-            IdentitySource::DefaultDerived,
-        ));
-        assert_eq!(derived.cache_semantics(), IdentitySource::Explicit);
-        assert_eq!(derived.routing_scope(), IdentitySource::DefaultDerived);
-        assert!(derived.is_derived());
-        assert!(derived.relies_on_defaults());
+        assert_ne!(standard, KvQueryHashFormat::DynamoEagleV1);
+        assert_eq!(eagle, KvQueryHashFormat::DynamoEagleV1);
     }
 }

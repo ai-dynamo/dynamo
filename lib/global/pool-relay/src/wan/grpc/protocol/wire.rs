@@ -7,11 +7,14 @@ mod identity;
 pub(crate) mod images;
 mod load;
 
+pub(crate) use identity::validate_pool_id;
 pub use identity::{
-    ProducerKey, WireIdentityError, validate_ckf_format, validate_contract_marker,
-    validate_endpoint_id, validate_model_registration, validate_pool_descriptor, validate_pool_id,
-    validate_producer_identity, validate_protocol_envelope, validate_query_semantics,
-    validate_topology_entry, validate_worker_roles,
+    ProducerKey, WireIdentityError, validate_model_registration, validate_pool_descriptor,
+    validate_protocol_envelope, validate_topology_entry,
+};
+#[cfg(test)]
+pub(crate) use identity::{
+    validate_contract_marker, validate_query_semantics, validate_worker_roles,
 };
 pub use load::{
     validate_model_serving_load, validate_pool_serving_load, validate_serving_load_update,

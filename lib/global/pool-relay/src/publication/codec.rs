@@ -297,7 +297,11 @@ mod tests {
                 vec![ModelAlias::new("tenant-chat").unwrap()],
             )
         } else {
-            CanonicalModelRegistration::new(base_model, Vec::new())
+            CanonicalModelRegistration::with_target(
+                base_model.clone(),
+                ModelTarget::Base { base_model },
+                Vec::new(),
+            )
         };
         let requested_model = if via_lora_alias {
             "tenant-chat"
@@ -306,11 +310,14 @@ mod tests {
         };
         let registrations = [registration];
         let resolved = resolve_registration(&registrations, requested_model);
-        let canonical_lora = resolved.target().adapter().map(CanonicalModelId::as_str);
+        let canonical_lora = match resolved.target() {
+            ModelTarget::Lora { adapter, .. } => Some(adapter.as_str()),
+            ModelTarget::Base { .. } => None,
+        };
         let hash_options = BlockHashOptions {
             lora_name: canonical_lora,
             cache_namespace: Some("tenant-ns"),
-            is_eagle: Some(semantics.hash_format().is_eagle()),
+            is_eagle: Some(semantics.hash_format() == KvQueryHashFormat::DynamoEagleV1),
             ..Default::default()
         };
         let initial_tokens = (0..13).collect::<Vec<u32>>();
