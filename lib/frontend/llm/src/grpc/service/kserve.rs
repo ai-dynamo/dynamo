@@ -999,11 +999,13 @@ impl GrpcInferenceService for KserveTransport {
         request: Request<inference::ModelReadyRequest>,
     ) -> Result<Response<inference::ModelReadyResponse>, Status> {
         let request_model_name = &request.into_inner().name;
+        // A draining frontend admits no inference, so no model on it is ready.
         Ok(Response::new(inference::ModelReadyResponse {
-            ready: self
-                .state
-                .manager()
-                .is_model_ready_to_serve(request_model_name),
+            ready: self.lifecycle.is_ready()
+                && self
+                    .state
+                    .manager()
+                    .is_model_ready_to_serve(request_model_name),
         }))
     }
 }
@@ -1111,11 +1113,6 @@ mod readiness_gate_tests {
         })
     }
 
-    /// KServe `ModelReady` / `ServerReady` must reflect the namespace
-    /// completeness gate: a live decode-only WorkerSet with a chat engine but no
-    /// prefill peer reports NOT ready (even though an engine is attached), and
-    /// flips to ready once the prefill peer joins the same namespace. Drives the
-    /// real gRPC handlers end to end through `is_model_ready_to_serve`.
     #[tokio::test]
     async fn hosted_transport_rejects_inference_and_reports_not_ready_while_draining() {
         let core = crate::frontend_input::FrontendCore::new(Default::default()).unwrap();
@@ -1126,15 +1123,41 @@ mod readiness_gate_tests {
             None,
             GrpcTuningConfig::default(),
         );
+        // A servable model, so only the lifecycle stage can make readiness false.
+        core.catalog().add_worker_set(
+            "llama",
+            "dep1",
+            chat_ws_with_role("dep1", "mdc", WorkerType::Aggregated, vec![]),
+        );
+        let server_ready = || async {
+            transport
+                .server_ready(Request::new(ServerReadyRequest {}))
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        };
+        let model_ready = || async {
+            transport
+                .model_ready(model_ready_req("llama"))
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        };
+        assert!(server_ready().await, "server_ready before draining");
+        assert!(model_ready().await, "model_ready before draining");
+
         core.lifecycle_controller().start_draining();
 
-        let ready = transport
-            .server_ready(Request::new(inference::ServerReadyRequest {}))
-            .await
-            .unwrap()
-            .into_inner()
-            .ready;
-        assert!(!ready, "server_ready must be false while draining");
+        assert!(
+            !server_ready().await,
+            "server_ready must be false while draining"
+        );
+        assert!(
+            !model_ready().await,
+            "model_ready must be false while draining"
+        );
 
         let status = transport
             .model_infer(Request::new(ModelInferRequest {
@@ -1146,6 +1169,11 @@ mod readiness_gate_tests {
         assert_eq!(status.code(), tonic::Code::Unavailable);
     }
 
+    /// KServe `ModelReady` / `ServerReady` must reflect the namespace
+    /// completeness gate: a live decode-only WorkerSet with a chat engine but no
+    /// prefill peer reports NOT ready (even though an engine is attached), and
+    /// flips to ready once the prefill peer joins the same namespace. Drives the
+    /// real gRPC handlers end to end through `is_model_ready_to_serve`.
     #[tokio::test]
     async fn model_ready_reflects_worker_set_completeness() {
         let svc = KserveService::builder().build().unwrap();
