@@ -2621,6 +2621,46 @@ class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup f
         )
         assert guided is None
 
+    @pytest.mark.parametrize("structural_tag_mode", ["off", "on"])
+    @pytest.mark.parametrize(
+        "capability,budget,expect_ebnf",
+        [(None, None, False), (True, 0, False), (True, None, True)],
+    )
+    def test_glm47_full_assistant_guidance_respects_worker_and_budget(
+        self, tokenizer, structural_tag_mode, capability, budget, expect_ebnf
+    ):
+        tool = parity_tool()
+        tool["function"]["strict"] = False
+        request = {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [tool],
+            "tool_choice": "required",
+        }
+        if budget is not None:
+            request["thinking_token_budget"] = budget
+        worker_options = {}
+        if capability is not None:
+            worker_options["full_assistant_ebnf_supported"] = capability
+        pre = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name="glm47",
+            reasoning_parser_name="glm45",
+            structural_tag_mode=structural_tag_mode,
+            structural_tag_scope="always",
+            **worker_options,
+        )
+
+        if expect_ebnf:
+            assert pre.guided_decoding["ebnf_full_assistant"] is True
+        else:
+            assert set(pre.guided_decoding) == {"json"}
+        if budget is not None:
+            assert _guided_output_requires_reasoning(
+                request, pre.force_reasoning, "glm45", pre.guided_decoding
+            )
+
     @pytest.mark.parametrize("schema_mode", ["auto", "strict"])
     def test_glm47_native_guidance_preserves_enabled_schema_policy(self, schema_mode):
         raw_tools = [
@@ -7903,6 +7943,77 @@ class TestGlmNativeOutput:
             {"city": f"City{index}"} for index in range(call_count)
         ]
 
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize("calls", [(), ("Paris",), ("Tokyo",)])
+    def test_only_dedicated_token_ids_open_glm_tools(self, tokenizer, stream, calls):
+        raw_tools = [parity_tool()]
+        tool_parser, _ = create_parsers(
+            {"tools": raw_tools},
+            tool_call_parser_name="glm47",
+            reasoning_parser_name=None,
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=tool_parser,
+            reasoning_parser=None,
+            sglang_tools=convert_tools(raw_tools),
+            tool_call_parser_name="glm47",
+            native_glm_stream=stream,
+        )
+        marker_ids = sglang_prepost_module.tool_call_marker_token_ids(
+            tokenizer, "glm47"
+        )
+        assert len(marker_ids) == 2
+        pieces = ["Here is an XML example: "]
+        token_ids = tokenizer.encode(pieces[0], add_special_tokens=False)
+        for city in ("Paris", "Tokyo"):
+            body = f"get_weather<arg_key>city</arg_key><arg_value>{city}</arg_value>"
+            frame = f"<tool_call>{body}</tool_call>"
+            native_ids = tokenizer.encode(frame, add_special_tokens=False)
+            assert set(marker_ids) <= set(native_ids)
+            literal_ids = [
+                token
+                for piece in ("<", "tool_call", ">", body, "</", "tool_call", ">")
+                for token in tokenizer.encode(piece, add_special_tokens=False)
+            ]
+            assert not set(marker_ids).intersection(literal_ids)
+            assert (
+                tokenizer.decode(native_ids) == tokenizer.decode(literal_ids) == frame
+            )
+            token_ids.extend(native_ids if city in calls else literal_ids)
+            if city not in calls:
+                pieces.append(frame)
+
+        # Spread ordinary and dedicated markers across engine chunks as well.
+        choices = []
+        for index in range(0, len(token_ids), 3):
+            end = index + 3
+            result = post.process_output(
+                {
+                    "token_ids": token_ids[index:end],
+                    "finish_reason": "stop" if end >= len(token_ids) else None,
+                }
+            )
+            choices.extend(
+                result if isinstance(result, list) else [result] if result else []
+            )
+        assert "".join(
+            choice["delta"].get("content", "") for choice in choices
+        ) == "".join(pieces)
+        assembled = self._assembled(
+            {
+                "tool_calls": [
+                    call
+                    for choice in choices
+                    for call in choice["delta"].get("tool_calls", [])
+                ]
+            }
+        )
+        assert [
+            json.loads(call["arguments"])["city"] for call in assembled.values()
+        ] == list(calls)
+        assert choices[-1]["finish_reason"] == ("tool_calls" if calls else "stop")
+
     @pytest.mark.asyncio
     async def test_terminal_drain_preserves_event_order_and_metadata(self, tokenizer):
         assert sglang_prepost_module.tool_call_marker_token_ids(tokenizer, "glm47")
@@ -7913,13 +8024,15 @@ class TestGlmNativeOutput:
             " done."
         )
         token_ids = tokenizer.encode(text, add_special_tokens=False)
+        earlier_ids = tokenizer.encode("Checking. ", add_special_tokens=False)
         engine = FakeRoutedEngine(
             items=[
+                {"token_ids": earlier_ids, "finish_reason": None},
                 {
                     "token_ids": token_ids,
                     "finish_reason": "stop",
                     "completion_usage": {"prompt_tokens": 1},
-                }
+                },
             ]
         )
         processor = SglangProcessor(
@@ -7938,7 +8051,13 @@ class TestGlmNativeOutput:
             "stream_options": {"include_usage": True},
             "nvext": {"extra_fields": ["completion_token_ids"]},
         }
-        frames = [frame["data"] async for frame in processor._generator_inner(request)]
+        frames = [
+            frame["data"]
+            async for frame in processor._generator_inner(
+                request, context=FakeContext()
+            )
+        ]
+        assert {frame["id"] for frame in frames} == {"chatcmpl-ctx-request"}
         events = []
         for frame in frames:
             delta = frame["choices"][0]["delta"]
@@ -7948,6 +8067,7 @@ class TestGlmNativeOutput:
                 if name := call["function"].get("name"):
                     events.append(("tool", name))
         assert events == [
+            ("content", "Checking. "),
             ("tool", "get_weather"),
             ("content", " then "),
             ("tool", "get_weather"),
@@ -7958,12 +8078,15 @@ class TestGlmNativeOutput:
             frame["choices"][0]["finish_reason"] is None for frame in frames[:-1]
         )
         assert frames[-1]["choices"][0]["finish_reason"] == "tool_calls"
-        assert not any("usage" in frame or "nvext" in frame for frame in frames[:-1])
-        assert frames[-1]["usage"]["completion_tokens"] == len(token_ids)
+        assert not any("usage" in frame or "nvext" in frame for frame in frames[1:-1])
+        assert frames[0]["nvext"]["completion_token_ids"] == earlier_ids
+        assert frames[-1]["usage"]["completion_tokens"] == len(earlier_ids) + len(
+            token_ids
+        )
         assert frames[-1]["nvext"]["completion_token_ids"] == token_ids
         assert sum(
             frame.get("llm_metrics", {}).get("chunk_tokens", 0) for frame in frames
-        ) == len(token_ids)
+        ) == len(earlier_ids) + len(token_ids)
 
     @pytest.mark.skipif(
         sys.get_int_max_str_digits() == 0,

@@ -888,6 +888,7 @@ class SglangProcessor:
         token_count = 0
         post_proc_total_ms = 0.0
         created_ts = int(time.time())
+        chat_completion_id = f"chatcmpl-{request_id}"
         stream_interval = self.stream_interval
         prompt_logprobs = PromptLogprobsAccumulator(request)
         logprobs_count = _request_logprobs_count(request)
@@ -982,7 +983,7 @@ class SglangProcessor:
                 envelope: dict[str, Any] = {"_dynamo_annotated": True}
                 if choice:
                     dynamo_out: dict[str, Any] = {
-                        "id": f"chatcmpl-{request_id}",
+                        "id": chat_completion_id,
                         "choices": [choice],
                         "created": created_ts,
                         "model": request["model"],
@@ -1050,7 +1051,7 @@ class SglangProcessor:
                         {
                             "_dynamo_annotated": True,
                             "data": {
-                                "id": request_id,
+                                "id": chat_completion_id,
                                 "choices": [earlier],
                                 "created": created_ts,
                                 "model": request["model"],

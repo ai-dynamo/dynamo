@@ -7,8 +7,9 @@ import copy
 import json
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, TypeAlias, cast
+from typing import Any, TypeAlias
 
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.protocol import Function as SglangFunction
@@ -645,11 +646,12 @@ def build_tool_call_guided_decoding(
         ),
     )
 
-    if (
+    allow_full_assistant_ebnf = (
         full_assistant_ebnf_supported
         and _normalize_sglang_parser_name(tool_call_parser_name) == "glm47"
         and resolve_thinking_token_budget(request) is None
-    ):
+    )
+    if allow_full_assistant_ebnf:
         native_tools = (
             convert_tools(raw_tools, structural_tag_schema=structural_tag_schema)
             if attempt_structural_tag
@@ -680,7 +682,9 @@ def build_tool_call_guided_decoding(
             ),
         )
         return _serialize_tool_constraint(
-            constraint, stop_after_first=parallel_tool_calls is False
+            constraint,
+            stop_after_first=parallel_tool_calls is False,
+            allow_full_assistant_ebnf=allow_full_assistant_ebnf,
         )
 
     if attempt_structural_tag and tool_call_parser_name:
@@ -728,7 +732,9 @@ def build_tool_call_guided_decoding(
             constraint = None
 
     guided_decoding = _serialize_tool_constraint(
-        constraint, stop_after_first=parallel_tool_calls is False
+        constraint,
+        stop_after_first=parallel_tool_calls is False,
+        allow_full_assistant_ebnf=allow_full_assistant_ebnf,
     )
     if guided_decoding is not None:
         return guided_decoding
@@ -754,7 +760,10 @@ def build_tool_call_guided_decoding(
 
 
 def _serialize_tool_constraint(
-    constraint: Any, *, stop_after_first: bool = False
+    constraint: Any,
+    *,
+    stop_after_first: bool = False,
+    allow_full_assistant_ebnf: bool = False,
 ) -> dict[str, Any] | None:
     """Serialize tool guidance for RPC, preserving schemas and single-call limits."""
     if not (isinstance(constraint, tuple) and len(constraint) == 2):
@@ -762,6 +771,8 @@ def _serialize_tool_constraint(
     if constraint[0] == "json_schema":
         return {"json": constraint[1]}
     if constraint[0] == "full_assistant_ebnf":
+        if not allow_full_assistant_ebnf:
+            return None
         return {
             "grammar": constraint[1],
             "ebnf_full_assistant": True,
@@ -1256,17 +1267,6 @@ class SglangStreamingPostProcessor:
             for parser in (tool_call_parser, reasoning_parser)
         )
         self._is_json_array_parser = isinstance(tool_call_parser, JsonArrayParser)
-        self._glm_output = (
-            GlmOutputParser(
-                reasoning_parser=reasoning_parser,
-                tool_parser=tool_call_parser,
-                tools=self._sglang_tools,
-                stream=native_glm_stream,
-            )
-            if native_glm_stream is not None
-            and not isinstance(tool_call_parser, JsonArrayParser)
-            else None
-        )
         # Required/named guided output may be either bare JSON or
         # reasoning followed by JSON. Delay only the ambiguous bracket-leading
         # prefix so bare JSON does not get trapped as reasoning.
@@ -1333,6 +1333,17 @@ class SglangStreamingPostProcessor:
         # finish, so holding the body changes nothing the client sees.
         self._call_pieces: list[tuple[str, list[str]]] = []
         self._released_whole_call = False
+        self._glm_output = (
+            GlmOutputParser(
+                reasoning_parser=reasoning_parser,
+                tool_parser=tool_call_parser,
+                tools=self._sglang_tools,
+                stream=native_glm_stream,
+            )
+            if native_glm_stream is not None
+            and not isinstance(tool_call_parser, JsonArrayParser)
+            else None
+        )
 
     def _strip_matched_stop_token_ids(
         self, token_ids: list[int], stop_reason: Any
@@ -1777,11 +1788,8 @@ class SglangStreamingPostProcessor:
             token_ids = self._strip_matched_stop_token_ids(list(token_ids), stop_reason)
         hidden_ids = generated_ids[len(token_ids) :]
 
-        # Native GLM preserves the detector's streaming and batch semantics.
-        if (
-            self._glm_output is not None
-            or not self._marker_by_id
-            or not any(t in self._marker_by_id for t in token_ids)
+        if not self._marker_by_id or not any(
+            t in self._marker_by_id for t in token_ids
         ):
             return self._process_segment(
                 token_ids,
@@ -1821,6 +1829,7 @@ class SglangStreamingPostProcessor:
         ):
             scored_count = len(log_probs)
         merged: dict[str, Any] | None = None
+        glm_parts: list[tuple[str, list[tuple[int | None, str]]]] = []
         offset = 0
         for index, (ids, marker) in enumerate(segments):
             last = index == len(segments) - 1
@@ -1845,9 +1854,12 @@ class SglangStreamingPostProcessor:
                 generated_ids=segment_generated,
                 trailing_ids=token_ids[offset:],
                 hidden_count=len(hidden_ids),
+                glm_parts=glm_parts if self._glm_output is not None else None,
             )
-            # Native GLM's multi-choice result takes the early return above.
-            merged = self._merge_choices(merged, cast(dict[str, Any] | None, choice))
+            if self._glm_output is not None and (last or self._locally_finished):
+                return choice
+            assert not isinstance(choice, list)
+            merged = self._merge_choices(merged, choice)
             if self._locally_finished:
                 break
         return merged
@@ -1920,6 +1932,17 @@ class SglangStreamingPostProcessor:
             return "", ""
         return "", normal_text
 
+    def _gate_glm_tool_text(
+        self, text: str, positions: list[tuple[int, str]], finish_reason: str | None
+    ) -> list[tuple[str, str]]:
+        pieces = self._split_at_markers(text, positions)
+        return [
+            self._gate_tool_parser_text(
+                piece, markers, finish_reason if index == len(pieces) - 1 else None
+            )
+            for index, (piece, markers) in enumerate(pieces)
+        ]
+
     def _release_tool_call(self) -> tuple[str, str]:
         """Hand the held call to the parser, or to content if any delimiter
         inside it was spelled from sub-words rather than emitted as its id."""
@@ -1962,6 +1985,7 @@ class SglangStreamingPostProcessor:
         generated_ids: list[int],
         trailing_ids: list[int],
         hidden_count: int,
+        glm_parts: list[tuple[str, list[tuple[int | None, str]]]] | None = None,
     ) -> dict[str, Any] | list[dict[str, Any]] | None:
         """Run one run of token ids through the stateful text pipeline.
 
@@ -2009,7 +2033,28 @@ class SglangStreamingPostProcessor:
             )
 
         if self._glm_output is not None:
-            glm_deltas = self._glm_output.parse(delta_text, finish_reason)
+            if glm_parts is not None:
+                # Keep the original chunk boundary for native reasoning while
+                # retaining the delimiter positions from token-level decoding.
+                glm_parts.append((delta_text, positions))
+                if trailing_ids and not self._locally_finished:
+                    return None
+                positions = []
+                offset = 0
+                for text, markers in glm_parts:
+                    positions.extend(
+                        (offset + index, delimiter)
+                        for index, delimiter in markers
+                        if index is not None
+                    )
+                    offset += len(text)
+                delta_text = "".join(text for text, _ in glm_parts)
+            glm_deltas = self._glm_output.parse(
+                delta_text,
+                finish_reason,
+                positions=positions,
+                gate=self._gate_glm_tool_text if self._marker_by_id else None,
+            )
             effective_finish = finish_reason
             if finish_reason == "stop" and self._glm_output.has_calls:
                 effective_finish = "tool_calls"
@@ -2053,7 +2098,7 @@ class SglangStreamingPostProcessor:
 
     @staticmethod
     def _split_at_markers(
-        text: str, positions: list[tuple[int | None, str]]
+        text: str, positions: Sequence[tuple[int | None, str]]
     ) -> list[tuple[str, list[str]]]:
         """Cut *text* so each delimiter is its own piece.
 

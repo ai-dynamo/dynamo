@@ -5,6 +5,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 from jsonschema.exceptions import SchemaError
@@ -15,12 +16,21 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 
 
 class GlmOutputParser:
-    def __init__(self, *, reasoning_parser, tool_parser, tools, stream: bool):
+    def __init__(
+        self,
+        *,
+        reasoning_parser,
+        tool_parser,
+        tools,
+        stream: bool,
+    ):
         self.reasoning_parser = reasoning_parser
         self.tool_parser = tool_parser
         self.tools = {tool.function.name: tool for tool in tools or []}
         self.stream = stream
         self._text: list[str] = []
+        self._text_length = 0
+        self._positions: list[tuple[int, str]] = []
         self._tool_text: list[str] = []
         self._names: dict[int, str] = {}
         self._arguments: dict[int, list[str]] = {}
@@ -148,50 +158,120 @@ class GlmOutputParser:
                 recovered.append(call)
         return self._calls(recovered)
 
-    def parse(self, text: str, finish_reason: str | None) -> list[dict[str, Any]]:
+    def parse(
+        self,
+        text: str,
+        finish_reason: str | None,
+        *,
+        positions: list[tuple[int | None, str]] | None = None,
+        gate: Callable[[str, list[tuple[int, str]], str | None], list[tuple[str, str]]]
+        | None = None,
+    ) -> list[dict[str, Any]]:
+        located = [
+            (offset, marker) for offset, marker in positions or () if offset is not None
+        ]
         if not self.stream:
             self._text.append(text)
+            self._positions.extend(
+                (self._text_length + offset, marker) for offset, marker in located
+            )
+            self._text_length += len(text)
             if not finish_reason:
                 return []
             text = "".join(self._text)
-            reasoning = ""
-            if self.reasoning_parser:
+            located = self._positions
+
+        raw_text = text
+        reasoning = ""
+        if self.reasoning_parser:
+            if self.stream:
+                reasoning, text = self.reasoning_parser.parse_stream_chunk(text)
+            else:
                 reasoning, text = self.reasoning_parser.parse_non_stream(text)
+        text = text or ""
+
+        normal_positions = []
+        if located and text:
+            # GLM reasoning leaves the answer as a slice of the input.
+            offset = raw_text.rfind(text)
+            if offset < 0 and self.stream and self.reasoning_parser:
+                # The native streaming detector can remove its first opening
+                # reasoning tag even when that tag occurs inside the answer.
+                detector = getattr(self.reasoning_parser, "detector", None)
+                opening = getattr(detector, "think_start_token", "")
+                if opening and (index := raw_text.find(opening)) >= 0:
+                    stripped = raw_text[:index] + raw_text[index + len(opening) :]
+                    offset = stripped.rfind(text)
+                    if offset >= 0:
+                        located = [
+                            (pos - len(opening) if pos > index else pos, marker)
+                            for pos, marker in located
+                        ]
+            if offset >= 0:
+                normal_positions = [
+                    (index - offset, marker)
+                    for index, marker in located
+                    if offset <= index and index + len(marker) <= offset + len(text)
+                ]
+            elif text.endswith(raw_text):
+                # Streaming reasoning can prepend a buffered text prefix.
+                normal_positions = [
+                    (len(text) - len(raw_text) + index, marker)
+                    for index, marker in located
+                ]
+
+        if (
+            self.stream
+            and finish_reason
+            and self.reasoning_parser
+            and (flush := getattr(self.reasoning_parser, "parse_stream_end", None))
+        ):
+            last_reasoning, last_text = flush()
+            reasoning = (reasoning or "") + (last_reasoning or "")
+            text += last_text or ""
+
+        pieces = gate(text, normal_positions, finish_reason) if gate else [(text, "")]
+        if not self.stream:
+            content = []
             calls = []
-            if self.tool_parser and self.tool_parser.has_tool_call(text or ""):
-                text, calls = self.tool_parser.parse_non_stream(text)
-                for index, call in enumerate(calls):
-                    call.tool_index = index
+            for parser_text, literal_text in pieces:
+                if (
+                    parser_text
+                    and self.tool_parser
+                    and self.tool_parser.has_tool_call(parser_text)
+                ):
+                    parser_text, parsed = self.tool_parser.parse_non_stream(parser_text)
+                    calls.extend(parsed)
+                content.append(literal_text + (parser_text or ""))
+            for index, call in enumerate(calls):
+                call.tool_index = index
             delta: dict[str, Any] = {}
             if reasoning:
                 delta["reasoning_content"] = reasoning
-            if text:
-                delta["content"] = text
+            if normal_text := "".join(content):
+                delta["content"] = normal_text
             if projected := self._calls(calls):
                 delta["tool_calls"] = projected
             return [delta] if delta else []
 
-        reasoning = ""
-        if self.reasoning_parser:
-            reasoning, text = self.reasoning_parser.parse_stream_chunk(text)
-            if finish_reason and (
-                flush := getattr(self.reasoning_parser, "parse_stream_end", None)
-            ):
-                last_reasoning, last_text = flush()
-                reasoning = (reasoning or "") + (last_reasoning or "")
-                text = (text or "") + (last_text or "")
-        calls = []
-        if self.tool_parser and (text or finish_reason):
-            self._tool_text.append(text or "")
-            text, calls = self.tool_parser.parse_stream_chunk(text or "")
         delta = {}
         if reasoning:
             delta["reasoning_content"] = reasoning
-        if text:
-            delta["content"] = text
-        if projected := self._calls(calls):
-            delta["tool_calls"] = projected
-        deltas = [delta] if delta else []
+        deltas = []
+        for parser_text, literal_text in pieces:
+            calls = []
+            if self.tool_parser and (parser_text or (finish_reason and not gate)):
+                self._tool_text.append(parser_text)
+                parser_text, calls = self.tool_parser.parse_stream_chunk(parser_text)
+            if content := literal_text + (parser_text or ""):
+                delta["content"] = content
+            if projected := self._calls(calls):
+                delta["tool_calls"] = projected
+            if delta:
+                deltas.append(delta)
+                delta = {}
+        if delta:
+            deltas.append(delta)
         if finish_reason and self.tool_parser:
             malformed = self._has_malformed_arguments()
             # Preserve each detector result's text-before-calls order.
