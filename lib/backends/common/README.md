@@ -355,9 +355,10 @@ async_stream::stream! { ... }
 
 **Dynamic name → the OTel API directly.** The `tracing` macro requires
 compile-time names. Start an OTel span from
-`tracing::Span::current().context()` with your own `tracing-opentelemetry`
-dependency; it inherits the bridged parent context, so both paths land in the
-same OTel trace tree and the same JSONL trace_id.
+`tracing::Span::current().context()` (import
+`tracing_opentelemetry::OpenTelemetrySpanExt`) with your own
+`tracing-opentelemetry` dependency; it inherits the bridged parent context, so
+both paths land in the same OTel trace tree and the same JSONL trace_id.
 
 Two footguns to remember:
 - Prefer `.instrument(span)` on futures / streams over
