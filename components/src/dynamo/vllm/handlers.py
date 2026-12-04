@@ -6,6 +6,7 @@ import base64
 import binascii
 import functools
 import importlib
+import inspect
 import logging
 import math
 import os
@@ -4697,7 +4698,7 @@ class EmbeddingWorkerHandler:
             _, engine_prompts = await renderer.render_chat_async(
                 conversations,
                 chat_params,
-                chat_request.build_tok_params(model_config),
+                _chat_embedding_tok_params(chat_request, model_config, renderer),
             )
         except VLLMClientError as e:
             raise vllm_client_error_to_http_error(e) from e
@@ -5010,6 +5011,21 @@ _CHAT_EMBEDDING_REQUEST_FIELDS = (
     "add_special_tokens",
     "truncate_prompt_tokens",
 )
+
+
+def _chat_embedding_tok_params(
+    chat_request: Any, model_config: Any, renderer: Any
+) -> Any:
+    """vLLM's tokenization parameters for a chat-style embedding request.
+
+    vLLM up to 0.34 derives them from the model config alone. Later vLLM also
+    takes the renderer's default chat tokenization parameters, as its own
+    embedding serving code passes them.
+    """
+    build = chat_request.build_tok_params
+    if "default_tok_params" in inspect.signature(build).parameters:
+        return build(model_config, renderer.default_chat_tok_params)
+    return build(model_config)
 
 
 def _is_token_id(x: Any) -> bool:

@@ -76,6 +76,28 @@ fn allowed_tools_keep_declared_catalog_in_legacy_prompt() {
     );
 }
 
+/// Native renderers read the raw tool view; it carries the same declared catalog.
+#[test]
+fn allowed_tools_keep_declared_catalog_in_raw_tool_view() {
+    use dynamo_renderer::OAIChatLikeRequest;
+    let req: NvCreateResponse = serde_json::from_value(json!({"model":"m","input":"hi",
+        "tools":[func("alpha"), func("beta")],
+        "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"alpha"}]}}))
+    .unwrap();
+    let mut chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+    let f = formatter("{{ tools | tojson }}");
+    chat.normalize_responses_tools(f.supports_native_tools(&chat))
+        .unwrap();
+    let raw = serde_json::to_value(chat.raw_tools().unwrap()).unwrap();
+    let names: Vec<_> = raw
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].clone())
+        .collect();
+    assert_eq!(names, vec![json!("alpha"), json!("beta")]);
+}
+
 #[test]
 fn tool_less_responses_do_not_enable_template_tool_instructions() {
     use dynamo_renderer::OAIChatLikeRequest;

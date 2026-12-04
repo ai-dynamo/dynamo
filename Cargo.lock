@@ -2557,8 +2557,7 @@ dependencies = [
 [[package]]
 name = "dynamo-decisions"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab35380d796b86efaff685d6a7622c81ec92dff683b651be13d113dff47f71d4"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=83cce2ea700f1b24e233186eab33d618a5019c63#83cce2ea700f1b24e233186eab33d618a5019c63"
 dependencies = [
  "dynamo-protocols",
  "serde",
@@ -3481,13 +3480,13 @@ dependencies = [
 
 [[package]]
 name = "dynamo-multimodal"
-version = "0.2.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4359b2852dfeab3f718e8f2ec88df9f75df88eb3456fb332d6aca141a580c3ce"
+version = "0.2.31"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=83cce2ea700f1b24e233186eab33d618a5019c63#83cce2ea700f1b24e233186eab33d618a5019c63"
 dependencies = [
  "blake3",
  "gif",
  "image",
+ "libwebp-sys",
  "png",
  "serde",
  "serde_json",
@@ -3497,9 +3496,8 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers"
-version = "11.0.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a0fa6957ba756c85d50c84e7d4fcf2be80737c2447b1e049bfec0eb19b16c7"
+version = "11.0.17"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=83cce2ea700f1b24e233186eab33d618a5019c63#83cce2ea700f1b24e233186eab33d618a5019c63"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3522,9 +3520,8 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.10.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6db80bf048ec6d68d8bd35cd7e2d109c3f0609a876c2ca3afffb203dafa35f94"
+version = "0.10.14"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=83cce2ea700f1b24e233186eab33d618a5019c63#83cce2ea700f1b24e233186eab33d618a5019c63"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
@@ -3653,9 +3650,8 @@ dependencies = [
 
 [[package]]
 name = "dynamo-protocols"
-version = "10.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5b09675775fb8bcc5a4dc03ae5cd44724693ec00121309351000eb72d66668a"
+version = "10.1.0"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=83cce2ea700f1b24e233186eab33d618a5019c63#83cce2ea700f1b24e233186eab33d618a5019c63"
 dependencies = [
  "async-openai",
  "derive_builder",
@@ -3673,8 +3669,7 @@ dependencies = [
 [[package]]
 name = "dynamo-renderer"
 version = "10.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2c8426227ac6b90de3236f6d8f610004ae457802575086fa9f87dec7f91d15d"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=83cce2ea700f1b24e233186eab33d618a5019c63#83cce2ea700f1b24e233186eab33d618a5019c63"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4134,8 +4129,7 @@ dependencies = [
 [[package]]
 name = "dynamo-structural-tag"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8350d3089f5f140c6f8dfcdbdf77b2c1e97b0bcc1b67b4d32a06a41426ea7085"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=83cce2ea700f1b24e233186eab33d618a5019c63#83cce2ea700f1b24e233186eab33d618a5019c63"
 dependencies = [
  "anyhow",
  "jsonschema 0.29.1",
@@ -4185,8 +4179,7 @@ dependencies = [
 [[package]]
 name = "dynamo-tokenizers"
 version = "4.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fadd50afb636289cf15024f577011252837a4458a0bca26357deb91d6cbff8f1"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=83cce2ea700f1b24e233186eab33d618a5019c63#83cce2ea700f1b24e233186eab33d618a5019c63"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -6617,6 +6610,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f02ab6bace2054fb888a3c16f990117b579d14a3088e472d63c6011fa185c9d3"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "libwebp-sys"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9f5fb44f18054c7f3ceaab5c75ee33077edc79a25de3420eb8d7efda7b3de0e"
+dependencies = [
+ "cc",
+ "glob",
+ "pkg-config",
 ]
 
 [[package]]

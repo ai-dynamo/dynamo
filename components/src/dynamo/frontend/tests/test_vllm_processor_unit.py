@@ -635,6 +635,18 @@ class TestMultimodalFeatureMetadata:
             "audio": [(20, 6)],
         }
 
+    def test_forwarded_hashes_carry_no_content_domain_tag(self):
+        """vLLM after 0.34 reports a content hash as ``content:<digest>``."""
+        from dynamo.frontend.vllm_processor import _group_mm_feature_metadata
+
+        digest = "abcdef0123456789" + "0" * 48
+        features = [self._feature("image", "content:" + digest, 4, 8)]
+
+        flat_hashes, _, hashes_by_modality, _ = _group_mm_feature_metadata(features)
+
+        assert flat_hashes == [digest]
+        assert hashes_by_modality == {"image": [digest]}
+
     def test_image_only_metadata_keeps_legacy_flat_fields(self):
         from dynamo.frontend.vllm_processor import _group_mm_feature_metadata
 
@@ -3331,7 +3343,9 @@ class TestRoutedEnginePath:
             frames.append({"index": 1, "token_ids": [], "finish_reason": "length"})
         engine = _FakeRoutedEngine(frames)
         processor = _make_processor(module, engine)
-        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+        processor.output_processor = module.OutputProcessor(
+            tokenizer, **module._output_processor_stats_off()
+        )
         response_stream = processor._generate_and_stream(
             "external", request, _base_preproc(), tokens, vllm_preproc, posts
         )
@@ -3585,7 +3599,9 @@ class TestRoutedEnginePath:
         items.append({"token_ids": [42], "index": 0})
         routed_engine = _FakeRoutedEngine(items)
         processor = _make_processor(module, routed_engine)
-        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+        processor.output_processor = module.OutputProcessor(
+            tokenizer, **module._output_processor_stats_off()
+        )
         if other_request:
             processor.output_processor.add_request(
                 module.msgspec_replace(
@@ -6733,9 +6749,13 @@ def test_prepare_request_preserves_responses_native_tools(native, choice, exclud
     default = "DEFAULT {{ tools | tojson }}"
     tokenizer = SimpleNamespace(
         chat_template=template,
+        name_or_path="test-model",
         get_chat_template=lambda chat_template=None, tools=None: chat_template
         or (template if tools else default),
     )
+    # Later vLLM looks up a predefined template override by model type before it
+    # asks the tokenizer, so template resolution needs a model config.
+    model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="test"))
     function = {"name": "read", "parameters": {"type": "object"}}
     flat = [{"type": "function", "function": function}]
     catalog = [
@@ -6763,6 +6783,7 @@ def test_prepare_request_preserves_responses_native_tools(native, choice, exclud
         request,
         tokenizer=tokenizer,
         tool_parser_class=None,
+        model_config=model_config,
         exclude_tools_when_tool_choice_none=exclude,
     )
     excluded = choice == "none" and exclude
