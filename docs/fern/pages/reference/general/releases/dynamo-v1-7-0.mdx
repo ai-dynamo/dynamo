@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Dynamo v1.7.0
-subtitle: Release notes for Dynamo v1.7.0 (GA Nov 23, 2026)
+subtitle: Release notes for Dynamo v1.7.0 (GA Nov 23, 2026), including patch release v1.7.1
 ---
 
 import { ReferenceStyles } from "@/components/ReferenceStyles";
@@ -528,3 +528,49 @@ Between v1.6.2 and v1.7.0 the project merged 763 PRs from 150 contributors, 54 o
 For how to contribute code, docs, and recipes, see the [Contribution Guide](../../../community/contributing/overview.md).
 
 </Accordion>
+
+## Patch releases
+
+<a id="v171"></a>
+
+### v1.7.1 - Dec 3, 2026
+
+#### Summary
+
+Dynamo v1.7.1 is a patch release on top of v1.7.0. It fixes **response framing** for oversized uploads to the Frontend, corrects the **migration metrics**, keeps the **old prefill workers** serving during an Operator rollout, adds a **TLS option for S3 LoRA downloads**, and moves **Dynamo Enterprise** to the 20261201 certified NIM vLLM base image.
+
+**Base Branch**: `release/1.7.1`
+
+#### Dependency Changes
+
+- **Transformers Ceiling:** Capped `transformers` below 5.25.0 ([#19605](https://github.com/ai-dynamo/dynamo/pull/19605)). Transformers 5.25.0 requires `huggingface-hub>=2.4`, and the images install `huggingface-hub` 1.x.
+- **AISim 0.14.0:** Moved from the `0.14.0b1` beta to the published AISim 0.14.0 Python package and `aisim-core` crate ([#19697](https://github.com/ai-dynamo/dynamo/pull/19697)). The Operator schema is unchanged apart from the version string.
+- **Dynamo Enterprise Base Image:** Moved `vllm-runtime-enterprise` to the 20261201 certified NIM vLLM base image ([#19882](https://github.com/ai-dynamo/dynamo/pull/19882)). The base still carries vLLM `v0.33.0`, and the image keeps the `dynamo` user at UID 1000.
+
+#### Bug Fixes
+
+- **Frontend Response Framing:** The Frontend now keeps the body length and trailers when it tracks in-flight requests ([#19298](https://github.com/ai-dynamo/dynamo/pull/19298)). An oversized audio upload now returns a readable HTTP 413 error instead of a client-side `connection error`.
+- **Migration Metrics:** The migration-limit gauge now reports the Frontend setting, and the migration counter records each permitted retry once, when it starts ([#19097](https://github.com/ai-dynamo/dynamo/pull/19097)). The initial request and blocked retries are no longer counted.
+- **Prefill Rollout:** The Operator keeps the old prefill workers until the new worker generation can serve, so a rolling update no longer drops prefill capacity early ([#19500](https://github.com/ai-dynamo/dynamo/pull/19500)).
+
+#### Features
+
+- **S3 LoRA TLS Option:** Added `DYN_LORA_S3_TLS_INSECURE` for LoRA downloads from S3-compatible endpoints with private-CA or self-signed certificates ([#19085](https://github.com/ai-dynamo/dynamo/pull/19085)). TLS verification stays on by default, and opting out logs a warning. Use it only on trusted internal networks.
+
+#### Recipes
+
+- **Nemotron 3.5 Super VL Certified Recipes:** Moved the B200 vLLM aggregated and disaggregated recipes to the `vllm-runtime-enterprise:1.7.1` and `dynamo-frontend-enterprise:1.7.1` images, enabled image and video serving, and recorded the 1.7.1 NIM Factory performance and accuracy results ([#19918](https://github.com/ai-dynamo/dynamo/pull/19918)).
+
+#### Build and Test
+
+- **Release Version Update:** Set the package versions, Helm charts, and image references to 1.7.1 ([#19926](https://github.com/ai-dynamo/dynamo/pull/19926)).
+- **Operator Test Origin:** The Operator integration tests now take their version origin from the chart `appVersion` instead of Git tags, so publishing a release tag no longer changes test results ([#19818](https://github.com/ai-dynamo/dynamo/pull/19818)).
+- **Enterprise Image Publishing:** Release-branch pushes now publish the enterprise vLLM runtime to `vllm-runtime-enterprise-nightly` ([#19924](https://github.com/ai-dynamo/dynamo/pull/19924)).
+- **Test Requirements:** Capped `redis` below 8.2 in the test requirements, because `fakeredis` cannot build a client on redis-py 8.2.0 ([#19882](https://github.com/ai-dynamo/dynamo/pull/19882)).
+- **Crate Versions:** Pinned the internal dev dependencies and stamped the KVBM and runtime-example crates to 1.7.1, so the crates publish at one version ([#19934](https://github.com/ai-dynamo/dynamo/pull/19934), [#19940](https://github.com/ai-dynamo/dynamo/pull/19940)).
+
+#### Known Issues
+
+- **Carried Forward from v1.7.0:** The [v1.7.0 known issues](known-issues.mdx#v170) still apply, except the misreported migration metrics and the HTTP 503 during a rolling update, which v1.7.1 fixes.
+
+Backend runtime versions (SGLang v0.5.23, TensorRT-LLM v1.4.0rc2, vLLM v0.33.0), NIXL refs and UCX v1.22.0 are unchanged from v1.7.0. CUDA variants are 13.0 for SGLang, 13.1 for TensorRT-LLM, and 13.0 for vLLM.
