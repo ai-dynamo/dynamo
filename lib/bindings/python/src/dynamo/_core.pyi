@@ -1403,6 +1403,10 @@ class KvEventPublisher:
                 so every event token at or above 1,000,000 is excluded from the index.
                 Otherwise only values that do not fit in 32 bits are.
             idempotent_stores: Do not refcount repeated stores. Set for SGLang.
+            recurrent_groups: KV cache group indexes of the model's recurrent state.
+                When set, the publisher joins the events of these groups into one
+                tagged event per complete checkpoint. When None, events of recurrent
+                groups are filtered.
         """
 
     def publish_stored(

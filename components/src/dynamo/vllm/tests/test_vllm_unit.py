@@ -884,6 +884,14 @@ def test_recurrent_layout_is_advertised_only_after_publisher_setup(monkeypatch):
     vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
     runtime_config.set_engine_specific.assert_not_called()
 
+    # Neither does a worker whose publisher could not be constructed.
+    publisher.side_effect = RuntimeError("publisher setup failed")
+    with pytest.raises(RuntimeError, match="publisher setup failed"):
+        vllm_main.setup_kv_event_publisher(config, SimpleNamespace(), vllm_config)
+    vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
+    runtime_config.set_engine_specific.assert_not_called()
+    publisher.side_effect = None
+
     publishers = vllm_main.setup_kv_event_publisher(
         config, SimpleNamespace(), vllm_config
     )

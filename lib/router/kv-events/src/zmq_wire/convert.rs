@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -14,6 +13,7 @@ use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
+use rustc_hash::FxHashSet;
 
 use super::types::{BlockHashValue, Locality, RawKvEvent};
 
@@ -36,7 +36,7 @@ pub(super) fn has_duplicate_block_hashes(
                     .any(|earlier| earlier.into_u64() == hash)
         });
     }
-    let mut seen = HashSet::with_capacity(block_hashes.len() + 1);
+    let mut seen = FxHashSet::with_capacity_and_hasher(block_hashes.len() + 1, Default::default());
     if let Some(parent) = parent_block_hash {
         seen.insert(parent.into_u64());
     }
@@ -216,12 +216,14 @@ pub(super) fn convert_recurrent_event(
     let (data, session_id) = match raw {
         RawKvEvent::BlockStored {
             block_hashes,
-            parent_block_hash,
             block_size,
             session_id,
             ..
         } => {
-            if block_size == 0 || has_duplicate_block_hashes(&block_hashes, parent_block_hash) {
+            // The join of the recurrent groups keeps the hashes whose
+            // checkpoint became complete, and leaves none in a store that
+            // repeated a hash: checked once there, not again here.
+            if block_size == 0 || block_hashes.is_empty() {
                 return Some(PlacementEvent::new(
                     Placement::local_worker(worker.worker_id, worker.dp_rank, tier),
                     KvCacheEvent {

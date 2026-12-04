@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use super::forward_prefix::{ForwardDeviceEvaluator, MatchedChain, Pending};
-use super::kv_cache_groups::tier_index;
+use super::kv_cache_groups::{CheckpointReadView, tier_index};
 use super::{
-    CheckpointLayout, CheckpointReadView, KvCacheGroupResidency, LowerTierContinuation,
-    LowerTierMatchDetails, MatchDetails, MatchEdge, MatchObserver,
+    KvCacheGroupResidency, LowerTierContinuation, LowerTierMatchDetails, MatchDetails, MatchEdge,
+    MatchObserver,
 };
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
 use crate::prelude::{
@@ -33,7 +33,9 @@ impl Checkpoint {
 }
 
 struct DeviceWorkerState {
-    captured: Option<CheckpointLayout>,
+    /// Whether the worker was hybrid when the query first read it. It stays
+    /// that for the rest of the query.
+    is_hybrid: bool,
     checkpoint: Checkpoint,
     resume_cap: Option<usize>,
     /// The worker's shallowest predicted position, as `prepare_device` read
@@ -43,9 +45,9 @@ struct DeviceWorkerState {
 }
 
 impl DeviceWorkerState {
-    fn new(captured: Option<CheckpointLayout>) -> Self {
+    fn new(is_hybrid: bool) -> Self {
         Self {
-            captured,
+            is_hybrid,
             checkpoint: Checkpoint::ZERO,
             resume_cap: None,
             predicted_from: None,
@@ -53,7 +55,9 @@ impl DeviceWorkerState {
     }
 
     fn checkpoint(&self, end: usize, floor: usize) -> Option<Checkpoint> {
-        self.captured?;
+        if !self.is_hybrid {
+            return None;
+        }
         Some(
             if self.checkpoint.position <= end && self.checkpoint.position > floor {
                 self.checkpoint
@@ -240,7 +244,7 @@ impl HybridPrefixEvaluator {
     fn worker_state(&mut self, worker: WorkerWithDpRank) -> &mut DeviceWorkerState {
         self.workers.entry(worker).or_insert_with(|| {
             // Read, not tracked in the view: this map answers for the worker.
-            DeviceWorkerState::new(self.view.capture_layout(ResidencyOwner::worker(worker)))
+            DeviceWorkerState::new(self.view.capture_hybrid(ResidencyOwner::worker(worker)))
         })
     }
 
@@ -249,13 +253,15 @@ impl HybridPrefixEvaluator {
         self.size_tier(tier);
     }
 
-    fn layout(&self, owner: ResidencyOwner) -> Option<CheckpointLayout> {
+    /// Whether the query knows `owner` as hybrid: a worker as the query
+    /// first read it, and any other owner as the view tracked it.
+    fn is_hybrid(&self, owner: ResidencyOwner) -> bool {
         if let Some(worker) = owner.as_worker()
             && let Some(state) = self.workers.get(&worker)
         {
-            return state.captured;
+            return state.is_hybrid;
         }
-        self.view.layout(owner)
+        self.view.is_hybrid(owner)
     }
 
     fn checkpoint(
@@ -272,7 +278,7 @@ impl HybridPrefixEvaluator {
             {
                 return state.checkpoint(end, floor);
             }
-            return self.layout(owner).map(|_| Checkpoint::ZERO);
+            return self.is_hybrid(owner).then_some(Checkpoint::ZERO);
         }
         // On a lower tier: the deepest visited block in `(floor, end]` where
         // the owner holds a complete checkpoint. A source that was settled
@@ -283,8 +289,8 @@ impl HybridPrefixEvaluator {
         {
             return Some(self.lower_queries[index][slot as usize].point);
         }
-        self.layout(owner)?;
-        Some(self.settle_alone(owner, tier, end, floor))
+        self.is_hybrid(owner)
+            .then(|| self.settle_alone(owner, tier, end, floor))
     }
 
     /// The asker that stands for `owner` in a query: any worker, and a cache
@@ -377,8 +383,8 @@ impl HybridPrefixEvaluator {
             // Only a known hybrid owner is capped at a checkpoint.
             let asker = match source {
                 KvTransferCandidateSource::Worker(worker) => self
-                    .layout(ResidencyOwner::worker(worker))
-                    .map(|_| Asker::Worker(worker)),
+                    .is_hybrid(ResidencyOwner::worker(worker))
+                    .then_some(Asker::Worker(worker)),
                 KvTransferCandidateSource::CacheOwner(key) => self
                     .view
                     .hybrid_cache_owner(key)
@@ -576,11 +582,11 @@ impl HybridPrefixEvaluator {
             let state = self.workers.entry(worker).or_insert_with(|| match read {
                 Some(read) => DeviceWorkerState {
                     predicted_from: Some(read.predicted_from),
-                    ..DeviceWorkerState::new(read.layout)
+                    ..DeviceWorkerState::new(read.is_hybrid)
                 },
-                None => DeviceWorkerState::new(view.layout(ResidencyOwner::worker(worker))),
+                None => DeviceWorkerState::new(view.is_hybrid(ResidencyOwner::worker(worker))),
             });
-            if state.captured.is_none() {
+            if !state.is_hybrid {
                 continue;
             }
             state.checkpoint = Checkpoint::ZERO;
@@ -648,7 +654,7 @@ impl HybridPrefixEvaluator {
         for (&worker, &blocks) in &raw.overlap_scores.scores {
             let state = self.workers.get(&worker);
             let blocks = state
-                .filter(|state| state.captured.is_some())
+                .filter(|state| state.is_hybrid)
                 .map(|state| state.checkpoint.position)
                 .unwrap_or(blocks as usize);
             if blocks == 0 {
@@ -712,7 +718,7 @@ impl HybridPrefixEvaluator {
                     continue;
                 };
                 // Only a known hybrid worker is capped.
-                if self.layout(ResidencyOwner::worker(*worker)).is_none() {
+                if !self.is_hybrid(ResidencyOwner::worker(*worker)) {
                     continue;
                 }
                 if queries.capacity() == 0 {
@@ -750,7 +756,7 @@ impl HybridPrefixEvaluator {
         }
         device.overlap_scores.scores.retain(|worker, blocks| {
             let state = self.worker_state(*worker);
-            if state.captured.is_none() {
+            if !state.is_hybrid {
                 return true;
             }
             state.resume_cap.get_or_insert(0);
@@ -878,7 +884,7 @@ impl HybridPrefixEvaluator {
                 )
             }
             KvTransferCandidateSource::CacheOwner(key) => (
-                // Only a hybrid cache owner the view tracks has a layout.
+                // The view answers only for a hybrid cache owner it tracks.
                 self.view
                     .hybrid_cache_owner(key)
                     .and_then(|owner| self.checkpoint(owner, tier, end, floor)),
@@ -1363,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_absent_layout_is_not_relearned_when_entering_lower_tiers() {
+    fn a_worker_first_read_as_dense_stays_dense_when_entering_lower_tiers() {
         use crate::LowerTierContinuation;
         let worker = WorkerWithDpRank::new(7, 0);
         let residency = KvCacheGroupResidency::new();
@@ -1396,7 +1402,7 @@ mod tests {
         evaluator.finish(&mut raw, &mut lower, &Default::default());
         assert_eq!(raw.overlap_scores.scores.get(&worker), Some(&3));
         assert_eq!(lower[&StorageTier::HostPinned].hits[&worker], 3);
-        assert!(evaluator.workers[&worker].captured.is_none());
+        assert!(!evaluator.workers[&worker].is_hybrid);
     }
 
     #[test]

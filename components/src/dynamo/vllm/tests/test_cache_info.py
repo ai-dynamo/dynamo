@@ -81,7 +81,7 @@ def test_supported_geometry_publishes_its_groups(unit, explicit_prefix_unit):
         config.cache_config.prefix_match_unit = unit
     layout = recurrent_kv_layout(config, enabled=True)
     assert layout is not None
-    # The router reads exactly this key (reconcile_recurrent_layouts).
+    # The router reads exactly this key from the worker's runtime config.
     assert layout.runtime_metadata() == {"recurrent_groups": [0, 1]}
 
 
@@ -206,6 +206,9 @@ def test_unknown_engine_capability_is_not_assumed():
             "blocks_per_chunk": 1,
             "spec_name": "TieringOffloadingSpec",
         },
+        # No extra config at all, or one that is not a mapping.
+        None,
+        "self_describing_kv_events",
     ],
 )
 def test_unknown_offload_geometry_is_not_advertised(extra):

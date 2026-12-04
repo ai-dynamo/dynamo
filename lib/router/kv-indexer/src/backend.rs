@@ -27,6 +27,13 @@ use crate::{
 use super::lookup::{HashInput, merge_side_or_warn};
 use super::session_updates::{SessionMutation, SessionUpdateSender};
 
+/// Whether the event has a part in recurrent checkpoint presence: a tagged
+/// event belongs to it, and a clear resets it. An untagged store or removal,
+/// which is almost every event, has none and stays off the checkpoint lanes.
+fn changes_checkpoints(event: &RouterEvent) -> bool {
+    event.kv_cache_group.is_some() || matches!(event.event.data, KvCacheEventData::Cleared)
+}
+
 /// Wait until the checkpoint lanes have applied a queued change.
 async fn checkpoints_applied(
     queued: Result<LaneBarrier, KvRouterError>,
@@ -348,14 +355,17 @@ impl Indexer {
     /// already determined this is a device-tier event. Most callers should
     /// use [`Self::apply_event_routed`]. A group-tagged event still goes to
     /// the presence table, never to the attention tree.
-    pub async fn apply_event(&self, event: RouterEvent) {
-        let (event, checkpoints) = self.queue_checkpoint_change(event);
-        if let Err(error) = checkpoints {
-            tracing::error!(%error, "Failed to queue a recurrent checkpoint change");
+    pub async fn apply_event(&self, mut event: RouterEvent) {
+        if changes_checkpoints(&event) {
+            let (rest, checkpoints) = self.queue_checkpoint_change(event);
+            if let Err(error) = checkpoints {
+                tracing::error!(%error, "Failed to queue a recurrent checkpoint change");
+            }
+            let Some(rest) = rest else {
+                return;
+            };
+            event = rest;
         }
-        let Some(event) = event else {
-            return;
-        };
         match self {
             Indexer::Single { primary, .. } => primary.apply_event(event).await,
             Indexer::Concurrent { primary, .. } => primary.apply_event(event).await,
@@ -370,7 +380,7 @@ impl Indexer {
     /// indexer otherwise. `Cleared` events fan out to their applicable physical
     /// indexes according to the event's reset scope. Failures are logged and
     /// the first one is returned after every tier was attempted.
-    pub async fn apply_event_routed(&self, event: RouterEvent) -> Result<(), KvRouterError> {
+    pub async fn apply_event_routed(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
         let targets_primary = match event.targets_primary() {
             Ok(targets_primary) => targets_primary,
             Err(_) => {
@@ -384,15 +394,18 @@ impl Indexer {
             }
         };
         let is_clear = matches!(&event.event.data, KvCacheEventData::Cleared);
-        let (event, checkpoints) = self.queue_checkpoint_change(event);
-        let Some(event) = event else {
-            return checkpoints_applied(checkpoints).await;
-        };
-        // Only a clear leaves something to wait for.
         let mut reset_error = None;
-        if let Err(error) = checkpoints_applied(checkpoints).await {
-            tracing::warn!(%error, "Failed to reset recurrent checkpoint presence");
-            reset_error = Some(error);
+        if changes_checkpoints(&event) {
+            let (rest, checkpoints) = self.queue_checkpoint_change(event);
+            let Some(rest) = rest else {
+                return checkpoints_applied(checkpoints).await;
+            };
+            // Only a clear leaves something to wait for.
+            if let Err(error) = checkpoints_applied(checkpoints).await {
+                tracing::warn!(%error, "Failed to reset recurrent checkpoint presence");
+                reset_error = Some(error);
+            }
+            event = rest;
         }
         match self {
             Indexer::Single {
@@ -507,7 +520,8 @@ impl Indexer {
     /// A tagged event belongs to presence alone, never to the attention
     /// indexes, so `None` comes back in its place. An untagged event comes
     /// back; an untagged clear invalidates both, and the barrier completes
-    /// once the lanes have applied its checkpoint part.
+    /// once the lanes have applied its checkpoint part. Callers pass only an
+    /// event that [`changes_checkpoints`].
     fn queue_checkpoint_change(
         &self,
         event: RouterEvent,
@@ -525,7 +539,7 @@ impl Indexer {
     /// device event waits for the primary's queue to accept it, and a lower-tier
     /// or recurrent checkpoint event is enqueued. Unlike
     /// [`Self::apply_event_routed`], the first failure stops the fan-out.
-    pub async fn try_apply_event(&self, event: RouterEvent) -> Result<(), KvRouterError> {
+    pub async fn try_apply_event(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
         // Checked before the checkpoint lanes take a tagged event, so that
         // one whose domain does not resolve is counted and not dropped there.
         let targets_primary = match event.targets_primary() {
@@ -542,12 +556,15 @@ impl Indexer {
                 return Ok(());
             }
         };
-        let (event, checkpoints) = self.queue_checkpoint_change(event);
-        // Only a clear leaves something to wait for.
-        checkpoints_applied(checkpoints).await?;
-        let Some(event) = event else {
-            return Ok(());
-        };
+        if changes_checkpoints(&event) {
+            let (rest, checkpoints) = self.queue_checkpoint_change(event);
+            // Only a clear leaves something to wait for.
+            checkpoints_applied(checkpoints).await?;
+            let Some(rest) = rest else {
+                return Ok(());
+            };
+            event = rest;
+        }
         let session_update = match self {
             Self::Single {
                 session_updates, ..
