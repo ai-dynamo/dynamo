@@ -70,6 +70,7 @@ fn kv_transfer_constraints_for_missing_worker(
     configs: &HashMap<WorkerId, ModelRuntimeConfig>,
 ) -> anyhow::Result<()> {
     tracing::debug!(
+        target: "dynamo_discovery::model_manager",
         %endpoint_id,
         worker_id,
         num_workers = configs.len(),
@@ -93,6 +94,7 @@ fn kv_transfer_routing_constraints(
 ) -> anyhow::Result<Option<RoutingConstraints>> {
     let Some(domain) = config.kv_transfer_domain.as_deref() else {
         tracing::debug!(
+            target: "dynamo_discovery::model_manager",
             %endpoint_id,
             worker_id,
             topology_domains = ?config.topology_domains,
