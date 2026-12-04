@@ -541,7 +541,7 @@ class EncodeWorkerHandler:
                         (transfer_request[1], transfer_tensor)
                     )
 
-            payload = request.model_dump_json()
+            payload = request.encode_payload()
 
             time_end = time.perf_counter()
             self._accumulated_time += time_end - time_start

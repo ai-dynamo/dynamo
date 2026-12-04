@@ -18,14 +18,7 @@ import json
 from typing import Any, List, Literal, Optional, Tuple, Union
 
 import torch
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    SerializerFunctionWrapHandler,
-    field_serializer,
-    field_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import NotRequired
 from vllm.inputs import TokensPrompt  # noqa: F401
 from vllm.logprobs import PromptLogprobs
@@ -81,30 +74,7 @@ class vLLMGenerateRequest(BaseModel):
     def parse_sampling_params(cls, v: Any) -> Any:
         if isinstance(v, str):
             v = json.loads(v)
-        if isinstance(v, dict):
-            # vLLM's schema ignores extra keys. Keep rejecting misspelled
-            # public options, while accepting private fields from older workers.
-            for key in v:
-                if (
-                    not key.startswith("_")
-                    and key not in SamplingParams.__struct_fields__
-                ):
-                    raise ValueError(f"Unknown sampling parameter: {key}")
         return v
-
-    @field_serializer("sampling_params", mode="wrap")
-    def serialize_sampling_params(
-        self, value: SamplingParams, handler: SerializerFunctionWrapHandler
-    ) -> dict[str, Any]:
-        params = handler(value)
-        # vLLM filters private SamplingParams fields at the top level only.
-        # Backend selection is worker-local. Leave user JSON schemas intact.
-        structured = params.get("structured_outputs")
-        if isinstance(structured, dict):
-            params["structured_outputs"] = {
-                key: item for key, item in structured.items() if not key.startswith("_")
-            }
-        return params
 
     model_config = ConfigDict(
         arbitrary_types_allowed=True,
@@ -172,6 +142,7 @@ class MultiModalGroup(BaseModel):
 
 class vLLMMultimodalRequest(vLLMGenerateRequest):
     model_config = ConfigDict(arbitrary_types_allowed=True)
+    sampling_params: SamplingParams = Field(default_factory=SamplingParams)
     # LoRA adapter name (matches the name used in load_lora)
     model: Optional[str] = None
     # Decode-only worker can have None for multimodal_inputs
@@ -181,6 +152,14 @@ class vLLMMultimodalRequest(vLLMGenerateRequest):
     embeddings_shape: Optional[List[int]] = None
     # Opaque frontend-derived scope for encoded/decoded image caches.
     image_cache_scope: Optional[str] = None
+
+    def encode_payload(self) -> str:
+        # Older prefill workers also validate the encode reply. Echo the field
+        # when the sender supplied it, and omit it in both directions otherwise.
+        exclude = (
+            None if "sampling_params" in self.model_fields_set else {"sampling_params"}
+        )
+        return self.model_dump_json(exclude=exclude)
 
 
 class MyRequestOutput(BaseModel):

@@ -7,7 +7,6 @@ import os
 from typing import Any, Dict, List
 
 import torch
-from vllm.sampling_params import SamplingParams as VllmSamplingParams
 
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     CachedEmbedding,
@@ -93,6 +92,8 @@ def _image_item_cache_key(
 
 
 SPLIT_ENCODE = int(os.getenv("DYN_SPLIT_ENCODE", 1))
+# Set on prefill workers only after all encode workers accept fieldless requests.
+OMIT_ENCODE_SAMPLING_PARAMS = os.getenv("DYN_ENCODE_OMIT_SAMPLING_PARAMS") == "1"
 
 
 # ── Internal helpers (all underscore-prefixed) ───────────────────────
@@ -287,12 +288,16 @@ async def _fetch_from_encode_workers(
 
     encode_request = vLLMMultimodalRequest(
         engine_prompt=PatchedTokensPrompt(prompt_token_ids=[]),
-        sampling_params=VllmSamplingParams(),
         request_id=request_id,
         multimodal_inputs=[],
         image_cache_scope=cache_scope,
     )
 
+    dump_encode_request = (
+        encode_request.encode_payload
+        if OMIT_ENCODE_SAMPLING_PARAMS
+        else encode_request.model_dump_json
+    )
     with time_and_log_code_section(f"[PREFILL] request: {request_id} dispatch encode"):
         batch: List[MultiModalGroup] = []
         encode_response_streams = []
@@ -305,7 +310,7 @@ async def _fetch_from_encode_workers(
 
             if len(batch) >= encode_batch_size:
                 encode_request.multimodal_inputs = batch
-                payload = encode_request.model_dump_json()
+                payload = dump_encode_request()
                 encode_response_streams.append(
                     await encode_worker_client.round_robin(payload, context=context)  # type: ignore[arg-type]
                 )
@@ -313,7 +318,7 @@ async def _fetch_from_encode_workers(
 
         if batch:
             encode_request.multimodal_inputs = batch
-            payload = encode_request.model_dump_json()
+            payload = dump_encode_request()
             encode_response_streams.append(
                 await encode_worker_client.round_robin(payload, context=context)  # type: ignore[arg-type]
             )

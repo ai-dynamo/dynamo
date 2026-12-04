@@ -90,8 +90,12 @@ def test_attach_coalesced_embedding_rejects_token_count_mismatch():
 
 
 @pytest.mark.asyncio
-async def test_encode_worker_request_carries_image_cache_scope():
+@pytest.mark.parametrize("omit_sampling", [False, True])
+async def test_encode_worker_request_carries_image_cache_scope(
+    monkeypatch, omit_sampling
+):
     """The prefill-to-encode hop must preserve frontend cache isolation."""
+    monkeypatch.setattr(mod, "OMIT_ENCODE_SAMPLING_PARAMS", omit_sampling)
     captured_payloads = []
 
     class _Response:
@@ -134,7 +138,9 @@ async def test_encode_worker_request_carries_image_cache_scope():
 
     assert len(groups) == 1
     assert pending is not None
-    assert json.loads(captured_payloads[0])["image_cache_scope"] == "session-42"
+    sent = json.loads(captured_payloads[0])
+    assert sent["image_cache_scope"] == "session-42"
+    assert ("sampling_params" in sent) == (not omit_sampling)
     pending.release_all()
     receiver.release_tensor.assert_called_once_with(7)
 

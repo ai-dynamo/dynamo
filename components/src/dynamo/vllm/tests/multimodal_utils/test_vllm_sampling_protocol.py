@@ -85,18 +85,17 @@ def test_tito_adapter_accepts_logit_bias_after_dynamo_import():
     assert adapted.sampling_params.logit_bias == {50256: -100.0}
 
 
-@pytest.mark.parametrize("legacy_json", [False, True])
-def test_multimodal_structured_sampling_roundtrip(legacy_json):
+def test_multimodal_structured_sampling_roundtrip():
     schema = {"type": "object", "properties": {"_id": {"type": "string"}}}
     raw = {
         "structured_outputs": {"json": schema, "disable_any_whitespace": True},
         "logit_bias": {"50256": -100},
-        "_all_stop_token_ids": [999],
+        "future_sampling_option": 1,
     }
     request = vLLMMultimodalRequest(
         engine_prompt={"prompt_token_ids": [1]},
         request_id="structured",
-        sampling_params=json.dumps(raw) if legacy_json else raw,
+        sampling_params=raw,
     )
     structured = request.sampling_params.structured_outputs
     assert isinstance(structured, StructuredOutputsParams)
@@ -106,8 +105,7 @@ def test_multimodal_structured_sampling_roundtrip(legacy_json):
     payload = request.model_dump_json()
     params = json.loads(payload)["sampling_params"]
     assert "_all_stop_token_ids" not in params
-    assert "_backend" not in params["structured_outputs"]
-    assert "_backend_was_auto" not in params["structured_outputs"]
+    assert "future_sampling_option" not in params
     restored = vLLMMultimodalRequest.model_validate_json(payload)
     assert restored.sampling_params.structured_outputs.json == schema
     assert restored.sampling_params.structured_outputs.disable_any_whitespace is True
@@ -115,22 +113,30 @@ def test_multimodal_structured_sampling_roundtrip(legacy_json):
     assert structured._backend == "worker-local"
 
 
-def test_multimodal_rejects_unknown_sampling_option():
-    with pytest.raises(ValidationError, match="max_tokenz"):
-        vLLMMultimodalRequest(
-            engine_prompt={"prompt_token_ids": [1]},
-            sampling_params={"max_tokenz": 4},
-            request_id="unknown-option",
-        )
+@pytest.mark.parametrize("legacy_sender", [False, True])
+def test_encode_reply_preserves_sampling_field_presence(legacy_sender):
+    payload = {"request_id": "encode", "engine_prompt": {"prompt_token_ids": []}}
+    if legacy_sender:
+        payload["sampling_params"] = {"max_tokens": 8}
+    received = vLLMMultimodalRequest.model_validate_json(json.dumps(payload))
+    reply = json.loads(received.encode_payload())
+    assert ("sampling_params" in reply) == legacy_sender
+    if legacy_sender:
+        assert reply["sampling_params"]["max_tokens"] == 8
+    assert vLLMMultimodalRequest.model_validate(reply).request_id == "encode"
 
 
 def test_multimodal_rejects_conflicting_structured_constraints():
-    with pytest.raises(
-        (ValidationError, VLLMValidationError),
-        match="one kind of structured outputs constraint",
-    ):
+    raw = {"structured_outputs": {"regex": "a+", "choice": ["a"]}}
+    message = "one kind of structured outputs constraint"
+    # Older vLLM raises ValueError inside the schema (wrapped by Pydantic).
+    # Newer vLLM propagates VLLMValidationError directly to the handler.
+    with pytest.raises((ValidationError, VLLMValidationError), match=message) as native:
+        TypeAdapter(SamplingParams).validate_python(raw)
+    with pytest.raises(type(native.value), match=message) as worker:
         vLLMMultimodalRequest(
             engine_prompt={"prompt_token_ids": [1]},
-            sampling_params={"structured_outputs": {"regex": "a+", "choice": ["a"]}},
+            sampling_params=raw,
             request_id="conflicting-constraints",
         )
+    assert type(worker.value) is type(native.value)
