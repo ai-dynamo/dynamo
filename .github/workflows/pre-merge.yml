@@ -479,6 +479,9 @@ jobs:
       run: |
         cargo-deny --version || cargo install cargo-deny@0.19.0
         cargo-deny -L error --all-features check licenses bans --config ${{ github.workspace }}/deny.toml
+    - name: Prepare Rust test logs
+      shell: bash
+      run: mkdir -p rust-test-results
     # Have an explicit step to build tests first to separate time spent on build vs execution.
     - name: Compile Tests
       working-directory: ${{ matrix.dir }}
@@ -488,7 +491,11 @@ jobs:
       run: cargo doc --no-deps && cargo test --locked --doc
     - name: Run Unit Tests
       working-directory: ${{ matrix.dir }}
-      run: cargo test --locked --lib --bins --tests --examples
+      shell: bash
+      env:
+        RUSTC_BOOTSTRAP: '1'
+      run: |
+        cargo test --locked --tests --examples -- -Z unstable-options --format json --report-time | tee "$GITHUB_WORKSPACE/rust-test-results/unit.jsonl"
     - name: Generate frontend OpenAPI specification
       if: matrix.dir == '.'
       # The preceding integration-test build also builds the normal binary.
@@ -516,7 +523,20 @@ jobs:
     - name: Run Python bindings AIS feature tests
       if: matrix.dir == 'lib/bindings/python'
       working-directory: ${{ matrix.dir }}
-      run: cargo test --locked --features ais-forward-pass -- --nocapture
+      shell: bash
+      env:
+        RUSTC_BOOTSTRAP: '1'
+      run: |
+        cargo test --locked --features ais-forward-pass -- -Z unstable-options --format json --report-time --show-output | tee "$GITHUB_WORKSPACE/rust-test-results/ais-forward-pass.jsonl"
+
+    - name: Publish Rust test reports
+      if: always()
+      continue-on-error: true
+      uses: ./.github/actions/rust-test-report
+      with:
+        api-key: ${{ secrets.DD_API_KEY }}
+        workspace: ${{ matrix.dir }}
+        artifact-name: rust-pre-merge-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   rust-feature-builds:
     needs: changed-files
@@ -533,6 +553,9 @@ jobs:
         lfs: true
     - name: Set up Rust CI
       uses: ./.github/actions/setup-rust-ci
+    - name: Prepare Rust test logs
+      shell: bash
+      run: mkdir -p rust-test-results
     - name: Check isolated kv-router feature builds
       # Workspace feature unification hides these; check each feature on its own.
       run: |
@@ -540,15 +563,23 @@ jobs:
         cargo hack check --locked -p dynamo-kv-router --each-feature --all-targets
     - name: Run kv-router adapter feature tests
       # No workspace member enables the http adapter, so these tests run only here.
-      run: cargo test --locked -p dynamo-kv-router --features http,ingest-zmq,replica-sync-zmq,peer-recovery,metrics --lib --tests
+      shell: bash
+      env:
+        RUSTC_BOOTSTRAP: '1'
+      run: |
+        cargo test --locked -p dynamo-kv-router --features http,ingest-zmq,replica-sync-zmq,peer-recovery,metrics --lib --tests -- -Z unstable-options --format json --report-time | tee "$GITHUB_WORKSPACE/rust-test-results/router-adapters.jsonl"
     - name: Run canonical replay feature tests
+      shell: bash
       run: |
         cargo test --locked -p dynamo-bench --features replay-bench \
           --bench offline_replay_bench -- \
           testdata/mooncake_trace_tiny.jsonl \
           --iterations 2 \
-          --canonical-reports-jsonl "$RUNNER_TEMP/canonical-replay.jsonl"
+          --canonical-reports-jsonl "$RUNNER_TEMP/canonical-replay.jsonl" 2>&1 | tee "$GITHUB_WORKSPACE/rust-test-results/canonical-replay.log"
     - name: Compile feature-gated benchmark entrypoints
+      shell: bash
+      env:
+        RUSTC_BOOTSTRAP: '1'
       run: |
         compile_bench() {
           feature="$1"
@@ -568,9 +599,9 @@ jobs:
         compile_bench selection-replay --bench selection_replay_bench
 
         cargo test --locked --no-default-features -p dynamo-bench \
-          --features request-trace-to-mooncake --test request_trace_to_mooncake
+          --features request-trace-to-mooncake --test request_trace_to_mooncake -- -Z unstable-options --format json --report-time | tee "$GITHUB_WORKSPACE/rust-test-results/request-trace-to-mooncake.jsonl"
         cargo test --locked --no-default-features -p dynamo-bench \
-          --features selection-replay --test selection_replay
+          --features selection-replay --test selection_replay -- -Z unstable-options --format json --report-time | tee "$GITHUB_WORKSPACE/rust-test-results/selection-replay.jsonl"
 
         cargo test --locked -p dynamo-llm --no-default-features \
           --features kv-router-stress --bench kv_router_bench --no-run
@@ -580,10 +611,23 @@ jobs:
       # step is the only one that runs the feature-on tests in lib/runtime/src/nvtx.rs,
       # the NVTX half of the logging callsite test, and lib/runtime/tests/nvtx_payload.rs,
       # which records what reaches NVTX.
+      shell: bash
+      env:
+        RUSTC_BOOTSTRAP: '1'
       run: |
-        cargo test --locked -p dynamo-runtime --features nvtx --lib -- nvtx:: \
-          logging::tests::disabled_callsites_stay_never_with_and_without_the_nvtx_layer
-        cargo test --locked -p dynamo-runtime --features nvtx --test nvtx_payload
+        cargo test --locked -p dynamo-runtime --features nvtx --lib -- \
+          -Z unstable-options --format json --report-time nvtx:: \
+          logging::tests::disabled_callsites_stay_never_with_and_without_the_nvtx_layer \
+          | tee "$GITHUB_WORKSPACE/rust-test-results/nvtx-unit.jsonl"
+        cargo test --locked -p dynamo-runtime --features nvtx --test nvtx_payload -- -Z unstable-options --format json --report-time | tee "$GITHUB_WORKSPACE/rust-test-results/nvtx-payload.jsonl"
+    - name: Publish Rust test reports
+      if: always()
+      continue-on-error: true
+      uses: ./.github/actions/rust-test-report
+      with:
+        api-key: ${{ secrets.DD_API_KEY }}
+        workspace: root
+        artifact-name: rust-features-${{ github.run_id }}-${{ github.run_attempt }}
 
   rust-clippy:
     needs: changed-files
