@@ -690,7 +690,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** Launch live Mocker workers with `python3 -m dynamo.mocker`.
 
-<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Deprecated `DYN_ENABLE_EXPERIMENTAL_PARSERS_V2`** in favor of `DYN_PARSER_VERSION` ([#14950](https://github.com/ai-dynamo/dynamo/pull/14950)). The old variable still works with a warning, and a value that conflicts with `DYN_PARSER_VERSION` stops startup.
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **Deprecated `DYN_ENABLE_EXPERIMENTAL_PARSERS_V2`** in favor of `DYN_PARSER_VERSION` ([#14950](https://github.com/ai-dynamo/dynamo/pull/14950)). The old variable still works with a warning, and a value that conflicts with `DYN_PARSER_VERSION` stops startup. The frontend checks both variables at startup (`run_input`); `dynamo-runtime` no longer does, so a worker or sidecar that does not run the frontend ignores a bad value. `RuntimeConfig::validate_parser_environment`, `dynamo_runtime::config::ParserVersion` and `dynamo_runtime::config::selected_parser_version` moved to `dynamo_frontend_protocols::parser_version`.
 
   > **Migrate:** Replace `DYN_ENABLE_EXPERIMENTAL_PARSERS_V2=1` with `DYN_PARSER_VERSION=2`, or leave both unset to use each model family's default.
 

@@ -16,10 +16,6 @@ pub mod env_config;
 /// The environment variable name registry, which lives in `dynamo-env-names`.
 pub use dynamo_env_names as environment_names;
 
-/// Parser selection lives in `dynamo-frontend-env`, so the frontend's protocol crates
-/// read it without linking the runtime.
-pub use dynamo_frontend_env::{ParserVersion, selected_parser_version};
-
 /// Default system host for health and metrics endpoints
 const DEFAULT_SYSTEM_HOST: &str = "0.0.0.0";
 
@@ -324,7 +320,6 @@ impl RuntimeConfig {
     /// Environment variables are prefixed with `DYN_RUNTIME_` and `DYN_SYSTEM`
     pub fn from_settings() -> Result<RuntimeConfig> {
         use environment_names::runtime::system as env_system;
-        Self::validate_parser_environment()?;
         // The endpoint list overrides health check payload targets; make that visible.
         if std::env::var(env_system::DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS).is_ok() {
             tracing::warn!(
@@ -346,10 +341,6 @@ impl RuntimeConfig {
         let config: RuntimeConfig = Self::figment().extract()?;
         config.validate()?;
         Ok(config)
-    }
-
-    pub fn validate_parser_environment() -> Result<()> {
-        selected_parser_version().map(|_| ())
     }
 
     /// Check if System server should be enabled
@@ -595,193 +586,6 @@ mod tests {
             assert_eq!(config.num_worker_threads, Some(7), "{WORKERS} was not read");
             assert_eq!(config.max_blocking_threads, 11, "{BLOCKING} was not read");
         });
-    }
-
-    #[test]
-    fn parser_selection_configuration_table() {
-        const CHILD: &str = "DYNAMO_PARSER_SELECTION_TEST_CHILD";
-        const EXPECTED: &str = "DYNAMO_PARSER_SELECTION_EXPECTED";
-        use environment_names::llm::{DYN_ENABLE_EXPERIMENTAL_PARSERS_V2, DYN_PARSER_VERSION};
-
-        if std::env::var_os(CHILD).is_some() {
-            let expected = std::env::var(EXPECTED).expect("expected selection");
-            let result = selected_parser_version();
-            match expected.as_str() {
-                "Auto" => assert_eq!(result.unwrap(), ParserVersion::Auto),
-                "V1" => assert_eq!(result.unwrap(), ParserVersion::V1),
-                "V2" => assert_eq!(result.unwrap(), ParserVersion::V2),
-                "conflict" => {
-                    let error = result.unwrap_err().to_string();
-                    assert!(error.contains(DYN_ENABLE_EXPERIMENTAL_PARSERS_V2));
-                    assert!(error.contains(DYN_PARSER_VERSION));
-                }
-                "invalid" => {
-                    assert!(result.is_err());
-                    assert!(RuntimeConfig::from_settings().is_err());
-                }
-                other => panic!("unexpected expected selection: {other}"),
-            }
-            return;
-        }
-
-        let cases = [
-            (None, None, "Auto"),
-            (Some("false"), None, "Auto"),
-            (Some("0"), None, "Auto"),
-            (Some("off"), None, "Auto"),
-            (Some("no"), None, "Auto"),
-            (Some(""), None, "Auto"),
-            (Some("true"), None, "V2"),
-            (Some("1"), None, "V2"),
-            (Some("on"), None, "V2"),
-            (Some("yes"), None, "V2"),
-            (None, Some("auto"), "Auto"),
-            (None, Some("1"), "V1"),
-            (None, Some("v1"), "invalid"),
-            (None, Some("2"), "V2"),
-            (None, Some("v2"), "invalid"),
-            (Some("false"), Some("auto"), "Auto"),
-            (Some("true"), Some("auto"), "V2"),
-            (Some("false"), Some("1"), "V1"),
-            (Some("false"), Some("2"), "conflict"),
-            (Some("true"), Some("1"), "conflict"),
-            (Some("true"), Some("2"), "V2"),
-            (Some("false"), Some("v1"), "invalid"),
-            (Some("false"), Some("v2"), "invalid"),
-            (Some("true"), Some("v1"), "invalid"),
-            (Some("true"), Some("v2"), "invalid"),
-            (Some("perhaps"), None, "invalid"),
-            (None, Some(""), "invalid"),
-            (None, Some("3"), "invalid"),
-        ];
-        for (experimental, version, expected) in cases {
-            let mut command = crate::test_utils::isolated_command(
-                "config::tests::parser_selection_configuration_table",
-            );
-            command.env(CHILD, "1").env(EXPECTED, expected).env(
-                DYN_ENABLE_EXPERIMENTAL_PARSERS_V2,
-                experimental.unwrap_or(""),
-            );
-            if experimental.is_none() {
-                command.env_remove(DYN_ENABLE_EXPERIMENTAL_PARSERS_V2);
-            }
-            if let Some(version) = version {
-                command.env(DYN_PARSER_VERSION, version);
-            } else {
-                command.env_remove(DYN_PARSER_VERSION);
-            }
-            let output = command
-                .output()
-                .expect("run isolated parser selection test");
-            crate::test_utils::assert_isolated_success(&output);
-        }
-    }
-
-    #[test]
-    fn parser_selection_is_cached_for_process_lifetime() {
-        const CHILD: &str = "DYNAMO_PARSER_SELECTION_CACHE_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = crate::test_utils::isolated_command(
-                "config::tests::parser_selection_is_cached_for_process_lifetime",
-            )
-            .env(CHILD, "1")
-            .env(
-                environment_names::llm::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2,
-                "true",
-            )
-            .output()
-            .expect("run isolated parser cache test");
-            crate::test_utils::assert_isolated_success(&output);
-            return;
-        }
-
-        assert_eq!(selected_parser_version().unwrap(), ParserVersion::V2);
-        temp_env::with_vars(
-            [
-                (
-                    environment_names::llm::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2,
-                    None,
-                ),
-                (environment_names::llm::DYN_PARSER_VERSION, Some("1")),
-            ],
-            || {
-                assert_eq!(selected_parser_version().unwrap(), ParserVersion::V2);
-            },
-        );
-    }
-
-    #[test]
-    fn parser_selection_warning_is_emitted_once_and_startup_rejects_conflicts() {
-        const CHILD: &str = "DYNAMO_PARSER_SELECTION_WARNING_CHILD";
-        const MODE: &str = "DYNAMO_PARSER_SELECTION_WARNING_MODE";
-        if std::env::var_os(CHILD).is_none() {
-            let warning = crate::test_utils::isolated_command(
-                "config::tests::parser_selection_warning_is_emitted_once_and_startup_rejects_conflicts",
-            )
-            .env(CHILD, "1")
-            .env(MODE, "warning")
-            .env(environment_names::llm::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2, "true")
-            .output()
-            .expect("run isolated parser warning test");
-            crate::test_utils::assert_isolated_success(&warning);
-            let stderr = String::from_utf8_lossy(&warning.stderr);
-            assert_eq!(
-                stderr
-                    .matches("experimental V2 parser routing setting is present")
-                    .count(),
-                1,
-                "{stderr}"
-            );
-            assert!(stderr.contains("value=\"true\""), "{stderr}");
-            assert!(stderr.contains("resolved_selection=V2"), "{stderr}");
-
-            let conflict = crate::test_utils::isolated_command(
-                "config::tests::parser_selection_warning_is_emitted_once_and_startup_rejects_conflicts",
-            )
-            .env(CHILD, "1")
-            .env(MODE, "conflict")
-            .env(environment_names::llm::DYN_ENABLE_EXPERIMENTAL_PARSERS_V2, "true")
-            .env(environment_names::llm::DYN_PARSER_VERSION, "1")
-            .output()
-            .expect("run isolated parser startup conflict test");
-            crate::test_utils::assert_isolated_success(&conflict);
-            let stderr = String::from_utf8_lossy(&conflict.stderr);
-            assert_eq!(
-                stderr
-                    .matches("experimental V2 parser routing setting is present")
-                    .count(),
-                1,
-                "{stderr}"
-            );
-            return;
-        }
-
-        match std::env::var(MODE).as_deref() {
-            Ok("warning") => {
-                let _interest_guard = crate::test_utils::tracing_interest_guard();
-                let subscriber = tracing_subscriber::fmt()
-                    .with_ansi(false)
-                    .with_writer(std::io::stderr)
-                    .finish();
-                tracing::subscriber::with_default(subscriber, || {
-                    assert_eq!(selected_parser_version().unwrap(), ParserVersion::V2);
-                    assert_eq!(selected_parser_version().unwrap(), ParserVersion::V2);
-                });
-            }
-            Ok("conflict") => {
-                let _interest_guard = crate::test_utils::tracing_interest_guard();
-                let subscriber = tracing_subscriber::fmt()
-                    .with_ansi(false)
-                    .with_writer(std::io::stderr)
-                    .finish();
-                tracing::subscriber::with_default(subscriber, || {
-                    let error = RuntimeConfig::from_settings().unwrap_err().to_string();
-                    assert!(error.contains("DYN_ENABLE_EXPERIMENTAL_PARSERS_V2"));
-                    assert!(error.contains("DYN_PARSER_VERSION"));
-                });
-            }
-            value => panic!("unexpected test mode: {value:?}"),
-        }
     }
 
     /// The builder given to the pyo3 bridge must carry the configured worker count.

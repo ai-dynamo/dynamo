@@ -2709,16 +2709,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-frontend-env"
-version = "1.8.0"
-dependencies = [
- "anyhow",
- "dynamo-env-names",
- "dynamo-truthy",
- "tracing",
-]
-
-[[package]]
 name = "dynamo-frontend-protocols"
 version = "1.8.0"
 dependencies = [
@@ -2732,7 +2722,6 @@ dependencies = [
  "dynamo-admission",
  "dynamo-env-names",
  "dynamo-error",
- "dynamo-frontend-env",
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
  "dynamo-lora",
@@ -2755,12 +2744,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "temp-env",
  "tempfile",
  "thiserror 2.0.18",
  "tokenizers",
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "url",
  "utoipa 5.5.0",
  "uuid",
@@ -3825,7 +3816,6 @@ dependencies = [
  "derive_builder",
  "dynamo-env-names",
  "dynamo-error",
- "dynamo-frontend-env",
  "dynamo-metrics",
  "dynamo-router-protocol",
  "dynamo-truthy",

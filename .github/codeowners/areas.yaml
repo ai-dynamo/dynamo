@@ -35,7 +35,6 @@ areas:
   - lib/frontend/preprocessor/src/lib.rs
   - lib/frontend/preprocessor/src/
   - lib/frontend/preprocessor/src/tools/
-  - lib/frontend-env/
   - lib/frontend/protocols/
   - lib/frontend/protocols/src/lib.rs
   - lib/frontend/protocols/src/

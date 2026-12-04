@@ -58,10 +58,10 @@ fn v2_family(parser: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) use dynamo_frontend_env::ParserVersion;
+pub(crate) use crate::parser_version::ParserVersion;
 
 pub fn selected_version() -> anyhow::Result<ParserVersion> {
-    dynamo_frontend_env::selected_parser_version()
+    crate::parser_version::selected_parser_version()
 }
 
 #[cfg(test)]
