@@ -503,8 +503,17 @@ impl Indexer {
     /// Forget the layout of a worker rank that left discovery. A remote
     /// primary's table hears of a worker only through declarations, so no
     /// removal reaches it another way, and the rank would stay hybrid for the
-    /// life of the router. A local indexer keeps the rank listed: a reset of
-    /// the rank clears its checkpoints, and a removal unlists it.
+    /// life of the router.
+    ///
+    /// A local indexer keeps the rank listed. A reset of the rank clears its
+    /// checkpoints, and only the standalone indexer service issues the
+    /// removal that unlists it. In a frontend the rank therefore stays
+    /// listed for the life of the router. It holds no checkpoint, so no
+    /// lookup credits it, but its registration is kept, the table stays
+    /// active after the last hybrid worker leaves, and a dump announces the
+    /// rank with an empty store. It is not retired here: a tagged store of
+    /// the departed worker that arrives later would register the rank again,
+    /// with its checkpoints.
     pub fn retire_recurrent_layout(&self, worker: WorkerWithDpRank) {
         if let Self::Remote {
             recurrent_layouts, ..
@@ -2125,8 +2134,9 @@ mod tests {
         assert!(!layouts.is_active());
     }
 
-    /// A local indexer keeps a departed rank's layout: its checkpoint table
-    /// is cleared by the rank's reset and unlisted by its removal.
+    /// A local indexer keeps a departed rank's layout: the rank's reset
+    /// clears its checkpoints, and only a removal, which the standalone
+    /// indexer service issues, unlists it.
     #[tokio::test]
     async fn retiring_a_recurrent_layout_leaves_a_local_indexer_s_table_alone() {
         let indexer = create_indexer(4, 1);

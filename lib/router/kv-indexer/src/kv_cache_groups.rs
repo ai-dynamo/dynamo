@@ -593,18 +593,23 @@ struct PredictedCheckpoint {
 const PREDICTED_PER_WORKER: usize = 64;
 
 impl CheckpointDirectory {
-    /// `shallowest` is the worker's [`WorkerSummary::predicted_from`]. It is
-    /// written only under the worker's `predicted` shard guard, here and in
-    /// [`Self::forget_predictions`]. `is_retired` is the registration's
-    /// [`WorkerSummary::is_retired`].
+    /// `workers` is the registry's worker summaries. A worker's
+    /// [`WorkerSummary::predicted_from`] is written only under the worker's
+    /// `predicted` shard guard, here and in [`Self::forget_predictions`].
+    ///
+    /// The prediction shard is taken first, and the worker's summary is read
+    /// under it, each time for one load or store. The summary's registry
+    /// shard, which every lookup reads, is then not held while the worker's
+    /// predictions are scanned, and a decision writes no reference count.
+    /// Nothing takes a prediction shard while it holds a registry shard, so
+    /// the order has no inverse.
     fn predict(
         &self,
+        workers: &DashMap<WorkerWithDpRank, WorkerSummary, FxBuildHasher>,
         worker: WorkerWithDpRank,
         position: usize,
         hash: ExternalSequenceBlockHash,
         ttl: Duration,
-        shallowest: &AtomicUsize,
-        is_retired: &AtomicBool,
     ) {
         if ttl.is_zero() || position == 0 {
             return;
@@ -612,12 +617,18 @@ impl CheckpointDirectory {
         // Read before the shard guard is taken: lookups read the same shard.
         let now = Instant::now();
         let points = self.predicted.entry(worker);
-        // Under the shard guard: a registration that was retired set this
+        // Under the shard guard: a registration that was retired set its
         // flag first and drops its predictions under this guard afterwards,
-        // so none lands behind that.
-        if is_retired.load(Ordering::Relaxed) {
+        // so none lands behind that. For the same reason a registration
+        // that is read here as live is not unlisted before the guard is
+        // dropped, so the store below reaches the same one.
+        let live = workers.get(&worker).and_then(|summary| {
+            (!summary.is_retired.load(Ordering::Relaxed))
+                .then(|| summary.predicted_from.load(Ordering::Relaxed))
+        });
+        let Some(shallowest) = live else {
             return;
-        }
+        };
         // Lookups read this flag's cache line; write it once.
         if !self.predicts.load(Ordering::Relaxed) {
             self.predicts.store(true, Ordering::Relaxed);
@@ -647,8 +658,12 @@ impl CheckpointDirectory {
             hash,
             expires: now + ttl,
         });
-        if shallowest.load(Ordering::Relaxed) != from {
-            shallowest.store(from, Ordering::Relaxed);
+        // Lookups read the summary's cache line: it is written only when
+        // the shallowest position changes.
+        if shallowest != from
+            && let Some(summary) = workers.get(&worker)
+        {
+            summary.predicted_from.store(from, Ordering::Relaxed);
         }
     }
 
@@ -1898,19 +1913,8 @@ impl KvCacheGroupResidency {
         if !self.is_active() {
             return;
         }
-        // The worker's handles are copied out. Its registry shard, which
-        // every lookup reads, is released before the prediction takes the
-        // prediction map's shard and scans the worker's predictions.
-        let handles = self
-            .registry
-            .load()
-            .workers
-            .get(&worker)
-            .map(|summary| (summary.predicted_from.clone(), summary.is_retired.clone()));
-        if let Some((predicted_from, is_retired)) = handles {
-            self.checkpoints
-                .predict(worker, position, hash, ttl, &predicted_from, &is_retired);
-        }
+        self.checkpoints
+            .predict(&self.registry.load().workers, worker, position, hash, ttl);
     }
 }
 
@@ -3724,33 +3728,43 @@ mod tests {
         assert!(Arc::ptr_eq(&view.registry.checkpoints, &table.checkpoints));
     }
 
-    /// A registration that was retired takes no prediction, even from a
-    /// caller that read its summary before the removal.
+    /// A registration that was retired takes no prediction: neither while
+    /// its removal still lists it, nor once it is unlisted.
     #[test]
     fn a_retired_registration_takes_no_prediction() {
         let table = KvCacheGroupResidency::new();
         let worker = hybrid_worker(&table, 1);
+        let owner = ResidencyOwner::worker(worker);
         let ttl = Duration::from_secs(60);
-        // What `predict_checkpoint` reads from the registry before it
-        // inserts into the prediction map.
-        let summary = table
+        let predicted_from = table
             .registry
             .load()
             .workers
             .get(&worker)
-            .map(|summary| summary.clone())
+            .map(|summary| summary.predicted_from.clone())
             .unwrap();
-        table.remove_worker_rank(worker);
+        // A live registration takes one, and its summary says from where.
+        table.predict_checkpoint(worker, 4, ExternalSequenceBlockHash(40), ttl);
+        assert_eq!(predicted_from.load(Ordering::Relaxed), 4);
+
+        // A removal between its two steps: the worker is retired and its
+        // registry entry is still there to read.
+        let retired = [(owner, table.owner(owner).unwrap())];
+        table.retire(&retired);
+        assert!(table.checkpoints.predicted.is_empty());
+        table.predict_checkpoint(worker, 4, ExternalSequenceBlockHash(40), ttl);
+        assert!(table.checkpoints.predicted.is_empty());
+        assert_eq!(predicted_from.load(Ordering::Relaxed), 0);
+
+        table.unlist(&retired);
         table.checkpoints.predict(
+            &table.registry.load().workers,
             worker,
             4,
             ExternalSequenceBlockHash(40),
             ttl,
-            &summary.predicted_from,
-            &summary.is_retired,
         );
         assert!(table.checkpoints.predicted.is_empty());
-        assert_eq!(summary.predicted_from.load(Ordering::Relaxed), 0);
     }
 
     /// A publish that cannot change a Device set does not wait for a filter
