@@ -315,6 +315,47 @@ impl NativeHttp {
         }
     }
 
+    /// Refuses an engine started with `--language-only`. SGLang's Rust server,
+    /// through v1.0.0, ignores the flag and encodes images itself, so its
+    /// `--encoder-urls` are never called (sgl-project/sglang#48705). An
+    /// unreadable `/server_info` leaves the topology unknown, so startup goes
+    /// on with a warning.
+    // A sidecar that hands images to the encoder itself (ai-dynamo/dynamo#19246)
+    // is the supported way to run a language-only engine and skips this check.
+    pub(crate) async fn refuse_language_only(&self, deadline: Instant) -> Result<(), DynamoError> {
+        let endpoint = self.endpoint.with_path("/server_info");
+        let info = async {
+            self.client
+                .get(endpoint.clone())
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await
+        };
+        let info = match tokio::time::timeout_at(deadline, info).await {
+            Ok(Ok(info)) => info,
+            Ok(Err(error)) => {
+                tracing::warn!(%endpoint, %error, "could not read SGLang /server_info; not checking for --language-only");
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::warn!(%endpoint, "SGLang /server_info exceeded the startup deadline; not checking for --language-only");
+                return Ok(());
+            }
+        };
+        if info.get("language_only").and_then(Value::as_bool) != Some(true) {
+            return Ok(());
+        }
+        Err(client::invalid_argument(
+            "the SGLang engine was started with --language-only (native E/PD with --encoder-urls), \
+             which the SGLang sidecar does not support: SGLang's Rust server encodes images locally \
+             in this mode and never calls the encoder (sgl-project/sglang#48705). Remove \
+             --language-only and --encoder-urls to serve multimodal requests aggregated, or use the \
+             in-process dynamo.sglang E/PD workers",
+        ))
+    }
+
     async fn open(self, body: Value) -> Result<Response, DynamoError> {
         let response = self
             .client
@@ -973,6 +1014,28 @@ mod tests {
             .await
             .unwrap_err();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_a_language_only_engine() {
+        for language_only in [true, false] {
+            let body = json!({"language_only": language_only}).to_string();
+            let (port, server) = serve_once(body, "200 OK").await;
+            let result = native_http(port)
+                .refuse_language_only(tokio::time::Instant::now() + Duration::from_secs(1))
+                .await;
+            server.await.unwrap();
+            if !language_only {
+                result.unwrap();
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            assert!(error.to_string().contains("--language-only"), "{error}");
+        }
     }
 
     #[tokio::test]
