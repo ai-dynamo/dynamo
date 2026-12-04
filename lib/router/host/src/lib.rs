@@ -489,7 +489,8 @@ fn start_recurrent_layout_reconciler(
             // The borrow ends with this statement, before the indexer is touched.
             let changes = recurrent_rank_changes(&workers.borrow_and_update(), &mut seen);
             // One call each: the first pass names the whole fleet, and the
-            // indexer copies its worker summaries per call, not per rank.
+            // indexer copies its worker summaries once per call, or once per
+            // checkpoint lane on a local indexer, not once per rank.
             indexer.retire_recurrent_layouts(&changes.departed);
             indexer.declare_recurrent_layouts(&changes.undeclared);
             tokio::select! {
