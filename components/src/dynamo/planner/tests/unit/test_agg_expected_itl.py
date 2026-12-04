@@ -137,10 +137,8 @@ def _mean(share: float, decode_only_s: float, mixed_s: float) -> float:
 def test_expected_itl_is_the_pass_weighted_mean_over_decode_only_and_mixed_passes():
     model, forward_pass_model = _model()
 
-    # Two load ticks of four workers: one decode pass that also carried 2
-    # prefill requests of 300 tokens, three decode-only passes. The first
-    # tick sets the baseline of the counts; since then w0 counted one mixed
-    # pass and the others one decode-only pass each.
+    # After the baseline tick, w0 counted one mixed pass (2 prefill requests,
+    # 300 tokens) and w1-w3 one decode-only pass each.
     def tick(counted: int) -> list[list[ForwardPassMetrics]]:
         mixed = _pass("w0", prefill_tokens=300, prefill_requests=2, counts=(0, counted))
         return [[mixed]] + [[_clean(f"w{i}", counts=(counted, 0))] for i in (1, 2, 3)]
@@ -175,10 +173,8 @@ def test_expected_itl_is_the_pass_weighted_mean_over_decode_only_and_mixed_passe
 def test_mixed_passes_are_averaged_per_pass_over_their_ranks_with_prefill():
     # Two load ticks of five two-rank workers. w0: both ranks carry prefill
     # (1 request of 200 tokens, 3 requests of 400 tokens); w1: one rank
-    # carries 4 requests of 600 tokens; w2 and w3 decode only. Each rank
-    # counts the kind of its pass after the first tick. w4: rank 0 decodes,
-    # rank 1 only prefills, so the step is mixed for the worker, but rank 0
-    # counts it as decode-only and rank 1 does not count it.
+    # carries 4 requests of 600 tokens; w2 and w3 decode only. w4: rank 0 decodes
+    # and rank 1 only prefills, a mixed step that neither rank counts as mixed.
     def tick(n: int) -> list[list[ForwardPassMetrics]]:
         mixed, clean = (0, n), (n, 0)
         prefill_only = _pass(
@@ -251,9 +247,8 @@ def test_pass_mix_is_sampled_per_worker():
 
 
 def test_expected_itl_is_the_mean_over_counted_passes_not_sampled_ones():
-    # One worker. Each load tick samples a mixed pass (300 prefill tokens),
-    # but between the ticks the worker counted 30 decode-only passes and 10
-    # mixed ones. The fit prices them at 10 ms and 45 ms.
+    # Each tick samples a mixed pass, but the worker counted 30 decode-only and
+    # 10 mixed passes between ticks, priced by the fit at 10 ms and 45 ms.
     model, _ = _model()
     for counts in [(0, 0), (30, 10)]:
         _load_tick(

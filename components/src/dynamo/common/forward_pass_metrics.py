@@ -202,10 +202,8 @@ class ForwardPassMetrics(
     # read as one iteration.
     iteration_id: int | None = None
 
-    # Cumulative passes this publisher has completed, per (worker_id, dp_rank),
-    # that ran decode requests and computed no prefill tokens. A pass is a
-    # message with wall_time > 0. Heartbeats carry the current total. None when
-    # the publisher does not count passes (e.g. SGLang, older workers).
+    # Cumulative completed passes (wall_time > 0) per (worker_id, dp_rank) that ran
+    # decode and no prefill. Heartbeats repeat it; None if uncounted (e.g. SGLang).
     num_decode_only_passes: int | None = None
 
     # Cumulative completed passes that ran decode requests and also computed

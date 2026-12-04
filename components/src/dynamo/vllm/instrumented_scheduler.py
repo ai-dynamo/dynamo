@@ -2670,9 +2670,8 @@ class _FpmPublisherThread:
 
     def _send(self, metrics: ForwardPassMetrics) -> bool:
         """Serialize and send one frame, returning whether it reached ZMQ."""
-        # Count a pass even if ZMQ drops its frame below, so the next frame
-        # still carries it. A frame dropped on a full queue in publish() never
-        # gets here and is not counted. Heartbeats only repeat the totals.
+        # Count before sending, so a frame ZMQ drops is still in the next frame's
+        # totals; frames dropped on a full queue in publish() are not counted.
         scheduled = metrics.scheduled_requests
         if metrics.wall_time > 0 and scheduled.num_decode_requests > 0:
             if scheduled.sum_prefill_tokens > 0:
