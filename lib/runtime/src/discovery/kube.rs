@@ -146,6 +146,8 @@ pub struct KubeDiscoveryClient {
     event_tx: broadcast::Sender<DiscoveryEvent>,
     /// The daemon's readiness; `list` and `list_and_watch` wait for `Ready` on it.
     daemon_state: watch::Receiver<DaemonState>,
+    /// Shared with the daemon; see [`Discovery::include_starting_model_cards`].
+    starting_model_cards: watch::Sender<bool>,
     kube_client: KubeClient,
     pod_info: PodInfo,
 }
@@ -254,8 +256,14 @@ impl KubeDiscoveryClient {
         let list_state: ListState = Arc::new(RwLock::new(HashMap::new()));
         let (event_tx, _) = broadcast::channel::<DiscoveryEvent>(4096);
         let (state_tx, daemon_state) = watch::channel(DaemonState::Pending);
+        let (starting_model_cards, starting_model_cards_rx) = watch::channel(false);
 
-        let daemon = DiscoveryDaemon::new(kube_client.clone(), pod_info.clone(), cancel_token)?;
+        let daemon = DiscoveryDaemon::new(
+            kube_client.clone(),
+            pod_info.clone(),
+            cancel_token,
+            starting_model_cards_rx,
+        )?;
         tokio::spawn(daemon.run(DaemonOutputs {
             list_state: list_state.clone(),
             event_tx: event_tx.clone(),
@@ -271,6 +279,7 @@ impl KubeDiscoveryClient {
             list_state,
             event_tx,
             daemon_state,
+            starting_model_cards,
             kube_client,
             pod_info,
         })
@@ -616,6 +625,22 @@ impl Discovery for KubeDiscoveryClient {
             tokio_stream::wrappers::UnboundedReceiverStream::new(out_rx),
         ))
     }
+
+    fn include_starting_model_cards(&self) {
+        if self.pod_info.mode != KubeDiscoveryMode::Pod {
+            return;
+        }
+        let turned_on = self.starting_model_cards.send_if_modified(|include| {
+            let turned_on = !*include;
+            *include = true;
+            turned_on
+        });
+        if turned_on {
+            tracing::debug!(
+                "Kubernetes discovery now includes the model cards of starting workers"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -685,6 +710,7 @@ mod tests {
             list_state: Arc::new(RwLock::new(HashMap::new())),
             event_tx: broadcast::channel(1).0,
             daemon_state: watch::channel(DaemonState::Pending).1,
+            starting_model_cards: watch::channel(false).0,
             kube_client,
             pod_info: PodInfo {
                 pod_name: "worker".into(),
@@ -811,6 +837,7 @@ mod tests {
             list_state: Arc::new(RwLock::new(list_state)),
             event_tx,
             daemon_state,
+            starting_model_cards: watch::channel(false).0,
             kube_client,
             pod_info: PodInfo {
                 pod_name: "worker-a".to_string(),
@@ -822,6 +849,33 @@ mod tests {
             },
         };
         (client, state_tx)
+    }
+
+    #[tokio::test]
+    async fn including_starting_model_cards_notifies_the_daemon_once() {
+        let (client, _state_tx) = client_with(&[]);
+        let mut daemon_flag = client.starting_model_cards.subscribe();
+        let discovery: Arc<dyn Discovery> = Arc::new(client);
+
+        discovery.include_starting_model_cards();
+        assert!(daemon_flag.has_changed().unwrap());
+        assert!(*daemon_flag.borrow_and_update());
+
+        discovery.include_starting_model_cards();
+        assert!(!daemon_flag.has_changed().unwrap());
+        assert!(*daemon_flag.borrow());
+    }
+
+    #[tokio::test]
+    async fn container_mode_does_not_include_starting_model_cards() {
+        let (mut client, _state_tx) = client_with(&[]);
+        client.pod_info.mode = KubeDiscoveryMode::Container;
+        let daemon_flag = client.starting_model_cards.subscribe();
+        let discovery: Arc<dyn Discovery> = Arc::new(client);
+
+        discovery.include_starting_model_cards();
+        assert!(!daemon_flag.has_changed().unwrap());
+        assert!(!*daemon_flag.borrow());
     }
 
     #[tokio::test]
