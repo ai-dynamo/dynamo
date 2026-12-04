@@ -338,6 +338,12 @@ impl PushFrame {
         }
     }
 
+    /// Whether the frame carries a generated token; see
+    /// [`python_payload::frame_carries_output`].
+    pub(crate) fn carries_output(&self) -> Option<bool> {
+        python_payload::frame_carries_output(self.codec, &self.bytes)
+    }
+
     /// Hand the frame to the ingress for the codec this request is addressed
     /// with. Normally a move; see the type docs for when it is not.
     pub(crate) fn into_encoded(

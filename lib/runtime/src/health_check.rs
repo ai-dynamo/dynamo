@@ -143,8 +143,9 @@ impl HealthCheckManager {
                         // Activity detected - reset timer for this endpoint only.
                         // A notification marks a non-error response chunk or clean
                         // stream completion, even for an empty stream. Neither path
-                        // requires a successful publish. Frames and stream ends after a
-                        // stop or kill do not notify; the backend's abort produces them.
+                        // requires a successful publish. After a stop or kill, only a
+                        // frame that carries output notifies; the backend's abort
+                        // yields a frame without any.
                         debug!("Activity detected for {}, resetting health check timer", endpoint_subject);
                         manager.drt.system_health().lock().set_endpoint_health_status(
                             &endpoint_subject,

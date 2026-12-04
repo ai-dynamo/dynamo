@@ -1315,6 +1315,22 @@ where
             Ok(frame.map(drop))
         }
     }
+
+    /// Whether `response` carries generated output, such as a token, or
+    /// `None` when this encoder cannot tell.
+    ///
+    /// The ingress asks only about responses that arrive after the request was
+    /// stopped or killed, to decide whether they reset the health-check
+    /// canary: a backend's abort answers a cancel with a terminal frame that
+    /// carries no output, even when the engine is frozen. A frame then is
+    /// rare, so an implementation may parse the response here.
+    fn response_carries_output(
+        &self,
+        _payload_codec: RequestPlanePayloadCodec,
+        _response: &U,
+    ) -> Option<bool> {
+        None
+    }
 }
 
 /// Complete request/response payload adapter for an ingress engine.

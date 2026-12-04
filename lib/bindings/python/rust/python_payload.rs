@@ -392,6 +392,15 @@ impl IngressResponseEncoder<EncodedPythonResponse> for PythonIngressPayloadAdapt
             })?
             .frame
     }
+
+    fn response_carries_output(
+        &self,
+        payload_codec: RequestPlanePayloadCodec,
+        response: &EncodedPythonResponse,
+    ) -> Option<bool> {
+        let frame = response.frame.as_ref().ok()?;
+        frame_carries_output(payload_codec, &frame.bytes)
+    }
 }
 
 /// Response encoder for the push egress path (`push_egress.rs`).
@@ -426,6 +435,14 @@ impl IngressResponseEncoder<crate::push_egress::PushFrame> for PythonIngressPayl
             )
         })?;
         frame.into_encoded(payload_codec)
+    }
+
+    fn response_carries_output(
+        &self,
+        _payload_codec: RequestPlanePayloadCodec,
+        response: &crate::push_egress::PushFrame,
+    ) -> Option<bool> {
+        response.carries_output()
     }
 }
 
@@ -642,6 +659,45 @@ fn choices_output(response: &Bound<'_, PyDict>, py: Python<'_>) -> ResponseOutpu
     output
 }
 
+/// Whether an encoded non-terminal frame carries a generated token, by the
+/// rule [`response_output`] applies to the Python object: a non-empty
+/// `token_ids`, or a choice with non-empty string `delta.content`. `None` when
+/// the bytes do not decode as `codec`.
+///
+/// It parses the frame again, so the ingress calls it only for the rare frame
+/// that arrives after its request was stopped or killed.
+pub(crate) fn frame_carries_output(codec: RequestPlanePayloadCodec, bytes: &[u8]) -> Option<bool> {
+    let wrapper: NetworkStreamWrapper<Annotated<rmpv::Value>> = codec.decode(bytes).ok()?;
+    let Some(data) = wrapper.data.and_then(|annotated| annotated.data) else {
+        return Some(false);
+    };
+    let token = map_value(&data, "token_ids")
+        .and_then(rmpv::Value::as_array)
+        .is_some_and(|token_ids| !token_ids.is_empty());
+    let text = || {
+        map_value(&data, "choices")
+            .and_then(rmpv::Value::as_array)
+            .is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    map_value(choice, "delta")
+                        .and_then(|delta| map_value(delta, "content"))
+                        .and_then(rmpv::Value::as_str)
+                        .is_some_and(|content| !content.is_empty())
+                })
+            })
+    };
+    Some(token || text())
+}
+
+/// The value at string `key` of a decoded map.
+fn map_value<'a>(value: &'a rmpv::Value, key: &str) -> Option<&'a rmpv::Value> {
+    value
+        .as_map()?
+        .iter()
+        .find(|(k, _)| k.as_str() == Some(key))
+        .map(|(_, v)| v)
+}
+
 /// The value at `key`, when present and not `None`.
 fn non_null_item<'py>(
     dict: &Bound<'py, PyDict>,
@@ -736,7 +792,7 @@ mod tests {
 
     use super::{
         Annotated, NetworkStreamWrapper, RequestPlanePayloadCodec, encode_annotated_response,
-        terminal_frame_bytes,
+        frame_carries_output, terminal_frame_bytes,
     };
 
     /// Each codec's terminal frame must decode back to `data: None,
@@ -1034,5 +1090,50 @@ mod tests {
             matches!(img, rmpv::Value::Binary(b) if b == &[0xDE, 0xAD, 0xBE, 0xEF]),
             "msgpack must preserve bytes as Binary, got {img:?}"
         );
+    }
+
+    /// The ingress asks this about frames that arrive after a cancel: only a
+    /// frame with a token or generated text counts as engine output. A
+    /// backend's `cancelled` abort frame has neither.
+    #[test]
+    fn frame_carries_output_reads_tokens_and_text() {
+        let cases = [
+            (serde_json::json!({ "token_ids": [7, 8] }), true),
+            (
+                serde_json::json!({ "token_ids": [], "finish_reason": "cancelled" }),
+                false,
+            ),
+            (
+                serde_json::json!({ "choices": [{ "delta": { "content": "hi" } }] }),
+                true,
+            ),
+            (
+                serde_json::json!({ "choices": [{ "delta": { "role": "assistant", "content": "" } }] }),
+                false,
+            ),
+            (serde_json::json!({ "finish_reason": "cancelled" }), false),
+        ];
+        for codec in [
+            RequestPlanePayloadCodec::Json,
+            RequestPlanePayloadCodec::Msgpack,
+        ] {
+            for (data, expected) in &cases {
+                let (bytes, _) =
+                    encode_annotated_response(codec, Annotated::from_data(data.clone())).unwrap();
+                assert_eq!(
+                    frame_carries_output(codec, &bytes),
+                    Some(*expected),
+                    "codec={} data={data}",
+                    codec.name()
+                );
+            }
+            let (error, _) = encode_annotated_response(
+                codec,
+                Annotated::<serde_json::Value>::from_error("boom".to_string()),
+            )
+            .unwrap();
+            assert_eq!(frame_carries_output(codec, &error), Some(false));
+            assert_eq!(frame_carries_output(codec, b"not a frame"), None);
+        }
     }
 }

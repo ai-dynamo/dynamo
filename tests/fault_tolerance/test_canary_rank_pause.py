@@ -8,8 +8,8 @@ DYN_HEALTH_CHECK_ENABLED=false and re-run one scenario locally: /health
 should stay 200 after SIGSTOP.
 
 The `client_timeouts` scenario also sends requests that time out while the rank
-is paused (DYN-5850). Each timeout cancels the request, and the backend's abort
-yields a `cancelled` frame; that frame must not reset the canary timer.
+is paused. Each timeout cancels the request, and the backend's abort yields a
+`cancelled` frame; that frame must not reset the canary timer.
 """
 
 from __future__ import annotations
@@ -37,8 +37,9 @@ logger = logging.getLogger(__name__)
 PAUSE_DETECT_BUDGET_S = 45
 RESUME_RECOVER_BUDGET_S = 30
 STARTUP_READY_BUDGET_S = 120
-# Client-timeout traffic: the request interval is shorter than the canary wait,
-# so a reset on every cancelled request would keep the canary from firing.
+# Client-timeout traffic: requests start every interval, which is shorter than
+# the canary wait, so a reset on every cancelled request would keep the canary
+# from firing.
 CLIENT_TIMEOUT_CANARY_WAIT_S = 6
 CLIENT_TIMEOUT_INTERVAL_S = 3.0
 CLIENT_TIMEOUT_S = 2.0
@@ -150,28 +151,45 @@ def _health_status(url: str, timeout: float = 2.0) -> int:
         return 0
 
 
-def _send_timing_out_requests(url: str, model: str, stop: threading.Event) -> None:
-    """Send a streaming chat request every interval until `stop` is set.
-
-    The engine is paused, so each request hits the client timeout and the
-    frontend cancels it upstream.
-    """
-    payload = {
+def _chat_payload(model: str, stream: bool) -> dict[str, Any]:
+    return {
         "model": model,
         "messages": [{"role": "user", "content": "Hello"}],
         "max_tokens": 16,
-        "stream": True,
+        "stream": stream,
     }
+
+
+def _send_timing_out_requests(
+    url: str, model: str, stop: threading.Event, outcomes: list[str]
+) -> None:
+    """Start a streaming chat request every interval until `stop` is set.
+
+    The engine is paused, so each request hits the client timeout and the
+    frontend cancels it upstream. Appends one outcome per request: `timeout`,
+    `completed`, `http <status>`, or the exception type.
+    """
+    payload = _chat_payload(model, stream=True)
     while not stop.is_set():
+        started = time.monotonic()
         try:
             with requests.post(
                 url, json=payload, stream=True, timeout=CLIENT_TIMEOUT_S
             ) as resp:
-                for _ in resp.iter_lines():
-                    pass
-        except requests.exceptions.RequestException:
-            pass
-        stop.wait(CLIENT_TIMEOUT_INTERVAL_S)
+                if resp.status_code != 200:
+                    outcomes.append(f"http {resp.status_code}")
+                else:
+                    for _ in resp.iter_lines():
+                        pass
+                    outcomes.append("completed")
+        except requests.exceptions.Timeout:
+            outcomes.append("timeout")
+        except requests.exceptions.ConnectionError as exc:
+            # A read timeout while streaming the body surfaces as ConnectionError.
+            outcomes.append(
+                "timeout" if "timed out" in str(exc) else type(exc).__name__
+            )
+        stop.wait(max(0.0, CLIENT_TIMEOUT_INTERVAL_S - (time.monotonic() - started)))
 
 
 def _wait_for_status(url: str, target: int, deadline_s: float) -> int:
@@ -236,18 +254,27 @@ def test_canary_detects_rank_pause(
         rank_pid = _find_engine_rank_pid(
             proc.proc.pid, _RANK_PATTERNS[scenario.backend], target_port
         )
+        chat_url = (
+            f"http://localhost:{dynamo_dynamic_ports.frontend_port}/v1/chat/completions"
+        )
+        if scenario.client_timeouts:
+            # A completed request resets the canary timer just before the pause.
+            # Otherwise a canary already due could fire before the first
+            # cancellation and flip /health to 503 even if cancellations reset
+            # the timer.
+            resp = requests.post(
+                chat_url, json=_chat_payload(config.model, stream=False), timeout=30
+            )
+            assert resp.status_code == 200, f"warm-up request failed: {resp.text}"
         logger.info("[%s] SIGSTOP rank pid=%d", scenario.label, rank_pid)
         os.kill(rank_pid, signal.SIGSTOP)
         stop_traffic = threading.Event()
         traffic = None
+        outcomes: list[str] = []
         if scenario.client_timeouts:
             traffic = threading.Thread(
                 target=_send_timing_out_requests,
-                args=(
-                    f"http://localhost:{dynamo_dynamic_ports.frontend_port}/v1/chat/completions",
-                    config.model,
-                    stop_traffic,
-                ),
+                args=(chat_url, config.model, stop_traffic, outcomes),
                 daemon=True,
             )
             traffic.start()
@@ -263,6 +290,16 @@ def test_canary_detects_rank_pause(
                 os.kill(rank_pid, signal.SIGCONT)
             except ProcessLookupError:
                 pass
+
+        if scenario.client_timeouts:
+            logger.info("[%s] client request outcomes: %s", scenario.label, outcomes)
+            # Requests started after the worker went unhealthy may be refused
+            # with a 5xx; anything else means the cancel path was not exercised.
+            assert outcomes.count("timeout") >= 2, outcomes
+            unexpected = [
+                o for o in outcomes if o != "timeout" and not o.startswith("http 5")
+            ]
+            assert not unexpected, f"unexpected request outcomes: {outcomes}"
 
         assert (
             _wait_for_status(health_url, 200, RESUME_RECOVER_BUDGET_S) == 200

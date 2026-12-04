@@ -348,8 +348,9 @@ where
     /// upstream response transport, plus the terminal complete-final
     /// frame. Captures the per-frame metrics, the publish-failure error
     /// classification (client-side disconnect vs. real failure), and the
-    /// health-check notifier policy (notify only on non-error chunks and
-    /// at clean stream end, and only while the request context is live).
+    /// health-check notifier policy (notify on non-error chunks and at
+    /// clean stream end; after a stop or kill, only on chunks that carry
+    /// output).
     async fn pump_response_stream<U>(
         &self,
         mut stream: ManyOut<U>,
@@ -374,6 +375,20 @@ where
             // a separate, currently unannotated cost; do not attribute it here.)
             let _nvtx_chunk = dynamo_nvtx_keyed_range!("worker.egress.chunk", nvtx_key);
             tracing::trace!("Sending response: {:?}", resp);
+            // After a stop or kill, a non-error frame resets the canary only if
+            // it carries output. The backend's abort answers a cancel with a
+            // `cancelled` frame that has no tokens, even when the engine is
+            // frozen, but a busy engine may still emit real tokens before its
+            // abort lands. Read before encoding, which consumes `resp`.
+            let resets_canary = match self.endpoint_health_check_notifier.get() {
+                Some(notifier) if !context.is_stopped() => Some(notifier),
+                Some(notifier) => self
+                    .payload_adapter
+                    .response_carries_output(payload_codec, &resp)
+                    .unwrap_or(false)
+                    .then_some(notifier),
+                None => None,
+            };
             let nvtx_encode = dynamo_nvtx_keyed_range!("worker.egress.encode", nvtx_key);
             // Inline, not a helper: its future would first move each ~1 KB response into itself.
             let frame = match publisher.new_item() {
@@ -407,12 +422,7 @@ where
             saw_error_response |= is_error;
             // Notify before the publish: engine progress counts even if the send fails.
             // Error chunks do not prove health, so they never reset the canary.
-            // Nor do frames that arrive after a stop or kill: the backend's abort
-            // produces them (a `cancelled` frame with no tokens), not a forward pass.
-            if !is_error
-                && !context.is_stopped()
-                && let Some(notifier) = self.endpoint_health_check_notifier.get()
-            {
+            if !is_error && let Some(notifier) = resets_canary {
                 notifier.notify_one();
             }
             let payload = encoded.bytes;
@@ -529,8 +539,8 @@ where
             // and the request was not cancelled: a cancelled stream ends cleanly
             // after the backend's abort, which proves no engine progress.
             if !saw_error_response
-                && !context.is_stopped()
                 && let Some(notifier) = self.endpoint_health_check_notifier.get()
+                && !context.is_stopped()
             {
                 notifier.notify_one();
             }
@@ -1264,7 +1274,10 @@ pub(crate) fn typed_error_from_pipeline_error(e: &PipelineError) -> DynamoError 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::network::{Ingress, RequestPlanePayloadCodec, StreamSender};
+    use crate::pipeline::network::{
+        EncodedResponseFrame, Ingress, IngressResponseEncoder, RequestPlanePayloadCodec,
+        SerdeIngressPayloadAdapter, StreamSender,
+    };
     use crate::pipeline::{Context, ManyOut, ResponseStream, SingleIn};
     use crate::protocols::annotated::Annotated;
     use futures::{FutureExt, Stream, stream};
@@ -1824,22 +1837,50 @@ mod tests {
         );
     }
 
+    /// Serde encoding, plus the output check a backend's encoder makes on a
+    /// frame that arrives after a stop or kill: it carries output when its
+    /// `token_ids` is non-empty.
+    struct TokenAwareAdapter;
+
+    impl IngressResponseEncoder<TestResponse> for TokenAwareAdapter {
+        fn encode_response(
+            &self,
+            payload_codec: RequestPlanePayloadCodec,
+            response: Option<TestResponse>,
+            complete_final: bool,
+        ) -> impl std::future::Future<Output = Result<EncodedResponseFrame, PipelineError>> + Send
+        {
+            SerdeIngressPayloadAdapter.encode_response(payload_codec, response, complete_final)
+        }
+
+        fn response_carries_output(
+            &self,
+            _payload_codec: RequestPlanePayloadCodec,
+            response: &TestResponse,
+        ) -> Option<bool> {
+            let token_ids = response.data.as_ref()?.get("token_ids")?.as_array()?;
+            Some(!token_ids.is_empty())
+        }
+    }
+
     /// Run the pump with a health-check notifier set. `teardown` sets the
     /// request context before the pump runs: `TransportOnly` leaves it live,
     /// the others stop or kill it as the upstream cancellation would.
     /// With `receiver_alive` false the receiver is already gone, so every
-    /// `send` fails; this models a client that left before the engine
-    /// produced its first chunk.
+    /// `send` fails, as after a client leaves.
     /// Returns whether the pump left a notification permit for the canary.
     async fn pump_resets_canary(
         engine: impl Stream<Item = TestResponse> + Send + 'static,
         teardown: Teardown,
         receiver_alive: bool,
     ) -> bool {
-        let ingress = TestIngress::new();
+        let ingress = Ingress::<SingleIn<TestRequest>, ManyOut<TestResponse>, _>::new_with_adapter(
+            TokenAwareAdapter,
+        );
         let notifier = Arc::new(tokio::sync::Notify::new());
         ingress
-            .set_endpoint_health_check_notifier(notifier.clone())
+            .endpoint_health_check_notifier
+            .set(notifier.clone())
             .unwrap();
 
         let (tx, rx) = tokio::sync::mpsc::channel(8);
@@ -1864,9 +1905,9 @@ mod tests {
         notifier.notified().now_or_never().is_some()
     }
 
-    /// Issue #15707: under overload the client often leaves before the engine
-    /// sends its first chunk, so every publish fails. The engine is still
-    /// making progress, so the canary timer must be reset.
+    /// A transport failure while the request context is still live: the
+    /// publish fails, but the chunk is engine progress, so the canary timer
+    /// must be reset.
     #[tokio::test]
     async fn publish_failure_with_engine_progress_still_resets_canary() {
         let chunk = TestResponse::from_data(serde_json::json!({ "token": 0 }));
@@ -1891,7 +1932,7 @@ mod tests {
         );
     }
 
-    /// DYN-5850: when a client times out, the backend aborts the request and
+    /// When a client times out, the backend aborts the request and
     /// yields a non-error `cancelled` frame with no tokens. A frozen engine
     /// produces that frame too, so neither it nor the clean end of the
     /// cancelled stream may reset the canary timer. Covers both a failed
@@ -1909,5 +1950,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Issue #15707: under overload a client times out, so its request is
+    /// killed and the publish fails, while the busy engine still produces
+    /// tokens before its abort lands. Those chunks are engine progress, so
+    /// they must reset the canary timer.
+    #[tokio::test]
+    async fn real_chunks_after_kill_still_reset_canary() {
+        for teardown in [Teardown::Kill, Teardown::Stop] {
+            let chunks = [
+                TestResponse::from_data(serde_json::json!({ "token_ids": [7] })),
+                TestResponse::from_data(
+                    serde_json::json!({ "token_ids": [], "finish_reason": "cancelled" }),
+                ),
+            ];
+            assert!(
+                pump_resets_canary(stream::iter(chunks), teardown, false).await,
+                "{teardown:?}: a chunk with tokens must reset the canary after cancellation"
+            );
+        }
+    }
+
+    /// A live stream that ends cleanly resets the canary at end of stream,
+    /// even with no chunks.
+    #[tokio::test]
+    async fn clean_end_of_live_stream_resets_canary() {
+        assert!(
+            pump_resets_canary(
+                stream::iter(Vec::<TestResponse>::new()),
+                Teardown::TransportOnly,
+                true,
+            )
+            .await,
+            "the end of a live stream must reset the canary"
+        );
     }
 }
