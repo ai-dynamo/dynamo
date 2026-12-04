@@ -1677,7 +1677,8 @@ mod tests {
     }
 
     /// A routing decision predicts a checkpoint at the routed prompt's end.
-    /// Only a request that contains the whole routed prompt reaches it.
+    /// Only a request that contains the whole routed prompt reaches it, and
+    /// only within the blocks its engine can reuse.
     #[tokio::test]
     async fn predicted_checkpoint_credits_a_repeat_and_a_continuation_of_the_routed_prompt() {
         let (indexer, side) = predicting_indexer(Duration::from_secs(60));
@@ -1722,6 +1723,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(scores.scores.get(&hybrid).copied(), Some(3));
+
+        // An engine's prefix lookup leaves out the final prompt token. A
+        // repeat of a prompt that ends exactly at its third block can reuse
+        // two, so it stops short of the predicted checkpoint. A repeat of a
+        // prompt that goes on into a fourth block can reuse all three.
+        for (limit, expected) in [(2, None), (3, Some(3))] {
+            let limited = indexer
+                .find_matches_by_tier_with_limit(
+                    routed.clone(),
+                    LowerTierQueryOptions::default(),
+                    Some(limit),
+                )
+                .await
+                .unwrap();
+            let scores = &limited.device.overlap_scores.scores;
+            assert_eq!(scores.get(&hybrid).copied(), expected, "limit {limit}");
+            // The limit caps hybrid workers only.
+            assert_eq!(scores.get(&dense).copied(), Some(3), "limit {limit}");
+        }
 
         // A prompt that shares only a shorter prefix reaches no predicted
         // checkpoint. The dense worker keeps its predicted blocks.

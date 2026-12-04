@@ -16,6 +16,10 @@ pub(crate) struct Pending {
     pub(crate) bound: u32,
     /// Index into the recorded chain of the settled checkpoint.
     pub(crate) resolved: Option<u32>,
+    /// The score the walk gave a worker it dropped, with the worker's last
+    /// matched hash at that position. `None` for a worker the walk has not
+    /// scored.
+    pub(crate) scored: Option<u32>,
 }
 
 /// A matched chain in ascending one-based positions, as
@@ -42,10 +46,13 @@ impl MatchedChain for [(usize, ExternalSequenceBlockHash)] {
     }
 }
 
-/// One bit per candidate slot. Up to 256 slots stay on the stack, and a larger
-/// set is sized up front, so marking a slot never allocates.
+/// Words of a [`SlotBitmap`] that stay on the stack: 2,048 slots.
+const SLOT_BITMAP_INLINE_WORDS: usize = 32;
+
+/// One bit per candidate slot. Up to 2,048 slots stay on the stack, and a
+/// larger set is sized up front, so marking a slot never allocates.
 struct SlotBitmap {
-    inline: [u64; 4],
+    inline: [u64; SLOT_BITMAP_INLINE_WORDS],
     spilled: Vec<u64>,
     marked: usize,
 }
@@ -54,8 +61,8 @@ impl SlotBitmap {
     fn new(slots: usize) -> Self {
         let words = slots.div_ceil(64);
         Self {
-            inline: [0; 4],
-            spilled: if words > 4 {
+            inline: [0; SLOT_BITMAP_INLINE_WORDS],
+            spilled: if words > SLOT_BITMAP_INLINE_WORDS {
                 vec![0; words]
             } else {
                 Vec::new()
@@ -129,9 +136,12 @@ impl<'a> ForwardDeviceEvaluator<'a> {
     }
 
     /// Size the chain for a query of `blocks` blocks before the walk takes
-    /// any tree guard.
+    /// any tree guard. The walk records no block on a table that has never
+    /// held a Device checkpoint, so nothing is reserved there.
     pub(crate) fn reserve_blocks(&mut self, blocks: usize) {
-        self.chain.reserve(blocks.min(self.max_blocks));
+        if self.residency.has_held_device_checkpoints() {
+            self.chain.reserve(blocks.min(self.max_blocks));
+        }
     }
 
     fn start(&mut self) {
@@ -185,7 +195,8 @@ impl<'a> ForwardDeviceEvaluator<'a> {
             pending.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.bound));
         }
         let deepest = pending[0].bound as usize;
-        // Slots that have reached their bound; settled ones are dropped lazily.
+        // Slots that have reached their bound. A read that settles some
+        // drops the settled ones.
         let mut open: Vec<u32> = Vec::with_capacity(pending.len());
         let mut unsettled = 0usize;
         // Filter bits of the open slots: a superset once some have settled,
@@ -267,11 +278,17 @@ impl<'a> ForwardDeviceEvaluator<'a> {
                 );
             }
             if unsettled != before {
-                open_bits = open
-                    .iter()
-                    .map(|&slot| &pending[slot as usize])
-                    .filter(|entry| entry.resolved.is_none())
-                    .fold(0, |bits, entry| bits | entry.bit);
+                // The settled slots leave in this pass, so that no later
+                // block visits them again.
+                open_bits = 0;
+                open.retain(|&slot| {
+                    let entry = &pending[slot as usize];
+                    let is_open = entry.resolved.is_none();
+                    if is_open {
+                        open_bits |= entry.bit;
+                    }
+                    is_open
+                });
             }
             index -= 1;
         }
@@ -320,11 +337,17 @@ impl<'a> ForwardDeviceEvaluator<'a> {
                 if bound == 0 || !recorded {
                     uncredited.push(worker);
                 } else {
+                    // With a shared prefix nearly every scored worker is a
+                    // dropped hybrid one: sized once, when the first is found.
+                    if pending.is_empty() {
+                        pending.reserve(details.overlap_scores.scores.len());
+                    }
                     pending.push(Pending {
                         worker,
                         bit,
                         bound,
                         resolved: None,
+                        scored: Some(blocks),
                     });
                 }
             }
@@ -406,6 +429,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
                             bit,
                             bound: below,
                             resolved: None,
+                            scored: None,
                         });
                     }
                     // Otherwise the worker has no checkpoint, or none below
@@ -421,6 +445,13 @@ impl<'a> ForwardDeviceEvaluator<'a> {
             match entry.resolved {
                 Some(index) => {
                     let (position, hash) = self.chain[index as usize];
+                    // A dropped worker that holds a checkpoint where its
+                    // coverage ended keeps the score and the hash the walk
+                    // gave it: nothing to write.
+                    if entry.scored == Some(position as u32) {
+                        debug_assert_eq!(last_hashes.get(&entry.worker), Some(&hash));
+                        continue;
+                    }
                     scores.insert(entry.worker, position as u32);
                     last_hashes.insert(entry.worker, hash);
                 }
@@ -566,8 +597,15 @@ mod tests {
     /// to its deepest checkpoint within what it holds of the query and the
     /// limit; a dense worker keeps its attention match. With 640 workers, half
     /// of them holding the whole query, the walk shares filter bits between
-    /// workers, carries more than 256 survivors to the end and reads the
+    /// workers, carries several hundred survivors to the end and reads the
     /// bound they share.
+    ///
+    /// A position below the end of the match is pinned (`PINNED`): every
+    /// hybrid worker that holds the whole query has a checkpoint there and no
+    /// other worker does. Under a limit at that position the record there
+    /// holds exactly the hybrid survivors. One run has only hybrid workers, so
+    /// that record settles every survivor at once; the others have dense
+    /// survivors beside them, which keep the whole match.
     #[tokio::test]
     async fn forward_device_through_the_tree_matches_an_independent_oracle() {
         use crate::prelude::{LocalBlockHash, compute_seq_hash_for_block};
@@ -575,7 +613,8 @@ mod tests {
 
         const WORKERS: u64 = 640;
         const DEPTH: usize = 24;
-        for seed in 0u64..3 {
+        const PINNED: usize = 7;
+        for (seed, all_hybrid) in [(0u64, false), (1, false), (2, false), (0, true)] {
             let mut state = 0x9e37_79b9_7f4a_7c15 ^ (seed + 1);
             let mut next = |bound: u64| {
                 state ^= state << 13;
@@ -613,12 +652,18 @@ mod tests {
                     ))
                     .await
                     .unwrap();
-                let hybrid = next(8) != 0;
+                let hybrid = next(8) != 0 || all_hybrid;
                 let mut points = Vec::new();
                 if hybrid {
                     residency.declare_layout(ResidencyOwner::worker(worker));
                     for position in 1..=DEPTH {
-                        if next(5) == 0 {
+                        let random = next(5) == 0;
+                        let stored = if position == PINNED {
+                            held == DEPTH
+                        } else {
+                            random
+                        };
+                        if stored {
                             store_device_checkpoint(&residency, worker, chain[position - 1]);
                             points.push(position);
                         }
@@ -627,8 +672,17 @@ mod tests {
                 }
                 workers.push((worker, held, hybrid, points));
             }
+            // The surviving set is the one the run is for.
+            let survivors = |hybrid: bool| {
+                workers
+                    .iter()
+                    .filter(|(_, held, is_hybrid, _)| *held == DEPTH && *is_hybrid == hybrid)
+                    .count()
+            };
+            assert!(survivors(true) > 0);
+            assert_eq!(survivors(false) == 0, all_hybrid);
 
-            for limit in [None, Some(0), Some(7), Some(DEPTH)] {
+            for limit in [None, Some(0), Some(PINNED), Some(DEPTH)] {
                 let mut forward = ForwardDeviceEvaluator::new(&residency, limit);
                 let mut actual = primary.backend().find_match_details_impl_with_observer(
                     &query_hashes,
@@ -650,8 +704,8 @@ mod tests {
                         *held
                     };
                     let context = format!(
-                        "seed={seed} limit={limit:?} worker={worker:?} held={held} \
-                         hybrid={hybrid} points={points:?}"
+                        "seed={seed} all_hybrid={all_hybrid} limit={limit:?} worker={worker:?} \
+                         held={held} hybrid={hybrid} points={points:?}"
                     );
                     assert_eq!(
                         actual
@@ -1032,7 +1086,7 @@ mod tests {
         use crate::prelude::{LocalBlockHash, compute_seq_hash_for_block};
         use crate::{ConcurrentRadixTreeCompressed, ThreadPoolIndexer};
 
-        // More than the 256 slots the missed-survivor bitmap keeps inline.
+        // More survivors than the Device filter has bits.
         const SURVIVORS: u64 = 300;
         let query: Vec<u64> = (1..=6).collect();
         let hashes: Vec<LocalBlockHash> = query.iter().copied().map(LocalBlockHash).collect();
@@ -1106,6 +1160,24 @@ mod tests {
         assert_credit(&details, lapsed, 4);
         for &worker in &survivors[1..] {
             assert_credit(&details, worker, 6);
+        }
+    }
+
+    /// A bitmap marks and reads its slots the same way on the stack and
+    /// spilled to the heap.
+    #[test]
+    fn slot_bitmap_marks_slots_on_the_stack_and_spilled() {
+        let inline = SLOT_BITMAP_INLINE_WORDS * 64;
+        for slots in [1, inline, inline + 1, 3 * inline] {
+            let mut bitmap = SlotBitmap::new(slots);
+            assert_eq!(bitmap.spilled.is_empty(), slots <= inline);
+            for slot in (0..slots).step_by(7) {
+                bitmap.mark(slot);
+            }
+            for slot in 0..slots {
+                assert_eq!(bitmap.is_marked(slot), slot % 7 == 0, "{slots} {slot}");
+            }
+            assert_eq!(bitmap.marked(), slots.div_ceil(7));
         }
     }
 

@@ -472,6 +472,8 @@ worker keeps its attention match.
 **Predicted checkpoints.** With a predict-on-route side indexer, a routing
 decision predicts that the chosen hybrid worker keeps a checkpoint at the last
 full block of the routed prompt. The prediction lives as long as the side
-indexer keeps the decision, and a worker holds at most 64 of them. A repeat or
-a continuation of that prompt is credited up to the predicted block; a request
-that shares only a shorter prefix is not.
+indexer keeps the decision, and a worker holds at most 64 of them. A
+continuation of that prompt is credited up to the predicted block. So is a
+repeat of it, unless the prompt ends exactly at a block boundary: the limit
+above then stops the repeat one block short of the prediction. A request that
+shares only a shorter prefix is not credited.

@@ -173,8 +173,9 @@ type HintQuery = (Asker, usize, usize);
 
 /// Caps hybrid workers at their checkpoints across the Device and lower tiers.
 ///
-/// The tier walks only note which blocks they visited. Checkpoint records are
-/// read afterwards, outside the tree guards. Workers are settled together
+/// The tier walks only note which blocks they visited, and only on a tier
+/// that holds a checkpoint. Checkpoint records are read afterwards, outside
+/// the tree guards. Workers are settled together
 /// from the deepest block downward: one record read serves every worker
 /// waiting at that block, and reading stops when no worker is waiting. Workers
 /// that hold a checkpoint where their match ends therefore cost one read,
@@ -190,6 +191,9 @@ pub(crate) struct HybridPrefixEvaluator {
     device_prepared: bool,
     /// Blocks each tier's walks visited, indexed like `StorageTier`.
     visited: [TierBlocks; 4],
+    /// Whether each tier's walks note their blocks, decided once for the
+    /// query: see [`Self::notes_tier`].
+    notes_blocks: [Option<bool>; 4],
     /// Each lower tier's settled queries: its hybrid workers' hits, then what
     /// its transfer hints ask about their sources. One pass down the tier's
     /// blocks settles them together, before the hints are trimmed.
@@ -212,6 +216,7 @@ impl HybridPrefixEvaluator {
             workers: FxHashMap::default(),
             device_prepared: false,
             visited: Default::default(),
+            notes_blocks: [None; 4],
             lower_queries: Default::default(),
             hint_slots: Default::default(),
             cache_askers: Vec::new(),
@@ -223,7 +228,7 @@ impl HybridPrefixEvaluator {
     /// takes any tree guard.
     pub(crate) fn reserve_blocks(&mut self, blocks: usize) {
         self.blocks = blocks.min(self.max_blocks);
-        self.size_tier(StorageTier::Device);
+        self.notes_tier(StorageTier::Device);
     }
 
     /// See [`CheckpointReadView::release_guard`].
@@ -231,14 +236,33 @@ impl HybridPrefixEvaluator {
         self.view.release_guard();
     }
 
-    /// Reserve the tier's block index for the whole query without filling
-    /// it. A walk extends it to the depth it reaches, with no allocation
-    /// under a tree guard.
-    fn size_tier(&mut self, tier: StorageTier) {
-        let first = &mut self.visited[tier_index(tier)].first;
-        if self.blocks > 0 {
+    /// Whether the walks of `tier` note their blocks: only if the tier holds
+    /// a checkpoint, the one thing its blocks are read for. A lower tier
+    /// answers for itself, and Device for whether the table has ever held a
+    /// Device checkpoint. A tier without one costs the query a load and no
+    /// block index.
+    ///
+    /// The query decides when it first asks, and then reserves the tier's
+    /// block index for the whole query without filling it. A walk extends
+    /// it to the depth it reaches, with no allocation under a tree guard.
+    /// A checkpoint that reaches a tier after the query decided against it
+    /// is not found, as by a query that ended before it.
+    fn notes_tier(&mut self, tier: StorageTier) -> bool {
+        let index = tier_index(tier);
+        if let Some(notes) = self.notes_blocks[index] {
+            return notes;
+        }
+        let notes = if tier == StorageTier::Device {
+            self.view.has_held_device_checkpoints()
+        } else {
+            self.view.tier_has_checkpoints(tier)
+        };
+        self.notes_blocks[index] = Some(notes);
+        if notes && self.blocks > 0 {
+            let first = &mut self.visited[index].first;
             first.reserve((self.blocks + 1).saturating_sub(first.len()));
         }
+        notes
     }
 
     fn worker_state(&mut self, worker: WorkerWithDpRank) -> &mut DeviceWorkerState {
@@ -250,7 +274,7 @@ impl HybridPrefixEvaluator {
 
     pub(crate) fn on_tier(&mut self, tier: StorageTier) {
         self.tier = tier;
-        self.size_tier(tier);
+        self.notes_tier(tier);
     }
 
     /// Whether the query knows `owner` as hybrid: a worker as the query
@@ -598,6 +622,7 @@ impl HybridPrefixEvaluator {
                     bit,
                     bound: u32::try_from(bound).unwrap_or(u32::MAX),
                     resolved: None,
+                    scored: None,
                 });
             }
         }
@@ -709,8 +734,10 @@ impl HybridPrefixEvaluator {
         let now: OnceCell<Instant> = OnceCell::new();
         let request_chain: OnceCell<Vec<SequenceHash>> = OnceCell::new();
         let mut predictions = Vec::new();
-        // Each hybrid worker's deepest checkpoint within its hits on a tier.
-        let mut lower_points = FxHashMap::default();
+        // How many of each tier's settled queries are its hybrid workers'
+        // hits. They come first, and each holds the worker's deepest
+        // checkpoint within its hits on the tier.
+        let mut worker_queries = [0usize; 4];
         for (tier, details) in tiers.iter() {
             let mut queries = Vec::new();
             for (worker, hits) in &details.hits {
@@ -743,7 +770,6 @@ impl HybridPrefixEvaluator {
                 let Asker::Worker(worker) = query.asker else {
                     continue;
                 };
-                lower_points.insert((*tier, worker), query.point);
                 let state = self.worker_state(worker);
                 let cap = state.resume_cap.unwrap_or(0);
                 state.resume_cap = Some(if query.point.position > query.floor {
@@ -752,6 +778,7 @@ impl HybridPrefixEvaluator {
                     cap
                 });
             }
+            worker_queries[tier_index(*tier)] = workers;
             self.lower_queries[tier_index(*tier)] = queries;
         }
         device.overlap_scores.scores.retain(|worker, blocks| {
@@ -825,13 +852,24 @@ impl HybridPrefixEvaluator {
                 next.start_pos = end;
                 if end == 0 {
                     next.last_matched_hash = None;
-                } else if let Some(point) = lower_points.get(&(*tier, *worker)) {
-                    // The cap is at or past this checkpoint, so it is also the
-                    // deepest one within the capped hits; no second read.
-                    // Continuations are no longer consumed after finalization.
-                    if point.position == end {
-                        next.last_matched_hash = Some(point.hash);
-                    }
+                }
+            }
+            // A worker whose hits now end at its deepest checkpoint on the
+            // tier continues from that checkpoint's hash. The cap is at or
+            // past the checkpoint, so it is also the deepest one within the
+            // capped hits; no second read. Continuations are no longer
+            // consumed after finalization.
+            let index = tier_index(*tier);
+            for query in &self.lower_queries[index][..worker_queries[index]] {
+                // Each of these queries was made for a worker.
+                let Asker::Worker(worker) = query.asker else {
+                    continue;
+                };
+                if query.point.position > 0
+                    && let Some(next) = details.next_continuations.get_mut(&worker)
+                    && next.start_pos == query.point.position
+                {
+                    next.last_matched_hash = Some(query.point.hash);
                 }
             }
             trim_candidates(&mut details.kv_transfer_candidates, self, *tier);
@@ -912,6 +950,9 @@ impl MatchObserver for HybridPrefixEvaluator {
     /// note the edge's blocks in one pass. `prepare_device` registers its
     /// candidates after the walk.
     fn observe_edge(&mut self, edge: MatchEdge<'_>) {
+        if !self.notes_tier(self.tier) {
+            return;
+        }
         let visited = &mut self.visited[tier_index(self.tier)];
         for (offset, &(_, hash)) in edge.blocks.iter().enumerate() {
             let position = edge.first_position + offset;
@@ -936,7 +977,7 @@ impl MatchObserver for HybridPrefixEvaluator {
     }
 
     fn observe_block(&mut self, position: usize, hash: ExternalSequenceBlockHash) {
-        if position > self.max_blocks {
+        if position > self.max_blocks || !self.notes_tier(self.tier) {
             return;
         }
         self.visited[tier_index(self.tier)].record(position, hash);
@@ -1095,6 +1136,10 @@ mod tests {
     #[test]
     fn device_candidates_are_registered_after_the_walk() {
         let residency = KvCacheGroupResidency::new();
+        // The table holds a Device checkpoint, so the walk notes its blocks.
+        let holder = WorkerWithDpRank::new(100, 0);
+        residency.declare_layout(ResidencyOwner::worker(holder));
+        store_device_checkpoint(&residency, holder, 1);
         let workers: Vec<_> = (0..64).map(|id| WorkerWithDpRank::new(id, 0)).collect();
         let full = rustc_hash::FxHashSet::from_iter(workers.iter().copied());
         let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
@@ -1136,9 +1181,50 @@ mod tests {
         );
     }
 
+    /// A tier that holds no checkpoint is not noted: nothing reads its
+    /// blocks, so its walk reserves no block index and fills none. Device
+    /// is noted from the table's first Device checkpoint on, and a lower
+    /// tier while it holds a checkpoint of its own.
+    #[test]
+    fn a_tier_without_a_checkpoint_notes_no_block() {
+        let residency = KvCacheGroupResidency::new();
+        let worker = WorkerWithDpRank::new(7, 0);
+        residency.declare_layout(ResidencyOwner::worker(worker));
+        // For Device and the host tier: the blocks noted, and whether the
+        // index was reserved for the whole query.
+        let walk = || {
+            let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
+            evaluator.reserve_blocks(1_000);
+            evaluator.observe_block(1, ExternalSequenceBlockHash(1));
+            evaluator.on_tier(StorageTier::HostPinned);
+            evaluator.observe_block(2, ExternalSequenceBlockHash(2));
+            [StorageTier::Device, StorageTier::HostPinned].map(|tier| {
+                let first = &evaluator.visited[tier_index(tier)].first;
+                (first.len(), first.capacity() > 1_000)
+            })
+        };
+        assert_eq!(walk(), [(0, false), (0, false)]);
+
+        store_device_checkpoint(&residency, worker, 1);
+        assert_eq!(walk(), [(2, true), (0, false)]);
+
+        residency.apply(&crate::testing::recurrent_store(
+            worker,
+            StorageTier::HostPinned,
+            2,
+        ));
+        assert_eq!(walk(), [(2, true), (3, true)]);
+    }
+
     #[test]
     fn a_tier_s_block_index_is_filled_only_to_the_depth_its_walk_reaches() {
         let residency = KvCacheGroupResidency::new();
+        // Both tiers hold a checkpoint, so both are noted.
+        let holder = WorkerWithDpRank::new(7, 0);
+        residency.declare_layout(ResidencyOwner::worker(holder));
+        for tier in [StorageTier::Device, StorageTier::HostPinned] {
+            residency.apply(&crate::testing::recurrent_store(holder, tier, 1));
+        }
         let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
         evaluator.reserve_blocks(1_000);
         for position in 1..=3 {
