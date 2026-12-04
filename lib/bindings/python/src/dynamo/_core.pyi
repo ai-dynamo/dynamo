@@ -3207,6 +3207,8 @@ class EntrypointArgs:
         default_chat_template_kwargs: Optional[Mapping[str, Any]] = None,
         direct_backend: Optional[str] = None,
         engine_urls: Optional[List[str]] = None,
+        native_tool_call_parser: Optional[str] = None,
+        native_reasoning_parser: Optional[str] = None,
     ) -> None:
         """
         Create EntrypointArgs.
@@ -3255,6 +3257,8 @@ class EntrypointArgs:
                 engines listed in engine_urls instead of discovered workers
             engine_urls: Engine gRPC endpoints in --direct mode; each engine
                 reports its own role
+            native_tool_call_parser: Tool call parser override for the native chat processor
+            native_reasoning_parser: Reasoning parser override for the native chat processor
         """
         ...
 
