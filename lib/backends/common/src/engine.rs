@@ -20,6 +20,7 @@ use futures::stream::BoxStream;
 use tokio::sync::watch;
 
 use crate::error::DynamoError;
+pub use dynamo_model_card::local_model::runtime_config::NixlPushEndpoint;
 
 pub use crate::first_token::FirstTokenNotifier;
 pub use crate::kv_publisher::KvEventPublisher;
@@ -161,6 +162,11 @@ pub struct LlmRegistration {
     pub bootstrap_host: Option<String>,
     /// Bootstrap port for disaggregated KV transfer. See `bootstrap_host`.
     pub bootstrap_port: Option<u16>,
+    /// Side-channel coordinates of a prefill engine that runs a push-mode
+    /// NIXL connector. When set, `Worker` publishes them, and the frontend's
+    /// `PrefillRouter` routes decode while prefill runs. Other roles leave it
+    /// `None`.
+    pub nixl_push: Option<NixlPushEndpoint>,
 }
 
 /// Registration metadata returned by an engine's `start()`.

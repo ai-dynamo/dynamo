@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use dynamo_backend_common::NixlPushEndpoint;
 use dynamo_backend_common::transport::HttpEndpoint;
 use dynamo_sidecar_common::SidecarArgs;
 use dynamo_vllm::VllmEngineOptions;
@@ -33,18 +34,61 @@ pub struct Args {
     /// The value includes tensor, pipeline, prefill-context, and data parallelism.
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
+
+    /// Engine ID of a prefill engine that runs vLLM's `NixlPushConnector`
+    /// (`engine_id` in `--kv-transfer-config`).
+    ///
+    /// When set on a prefill worker, the sidecar publishes the engine's NIXL
+    /// side-channel coordinates, and the frontend routes decode while prefill
+    /// runs. vLLM does not report these values, so they must agree with the
+    /// engine's configuration. When unset, the handoff is sequential.
+    #[arg(
+        long,
+        env = "DYN_VLLM_NIXL_PUSH_ENGINE_ID",
+        requires = "nixl_push_host"
+    )]
+    pub nixl_push_engine_id: Option<String>,
+
+    /// NIXL side-channel host of the engine, as decode engines reach it.
+    #[arg(long, env = "VLLM_NIXL_SIDE_CHANNEL_HOST")]
+    pub nixl_push_host: Option<String>,
+
+    /// NIXL side-channel port of the engine.
+    #[arg(long, env = "VLLM_NIXL_SIDE_CHANNEL_PORT", default_value_t = 5600)]
+    pub nixl_push_port: u16,
+
+    /// Tensor-parallel size of the engine.
+    #[arg(long, env = "DYN_VLLM_NIXL_PUSH_TP_SIZE", default_value_t = 1)]
+    pub nixl_push_tensor_parallel_size: u32,
+
+    /// Pipeline-parallel size of the engine.
+    #[arg(long, env = "DYN_VLLM_NIXL_PUSH_PP_SIZE", default_value_t = 1)]
+    pub nixl_push_pipeline_parallel_size: u32,
 }
 
 impl Args {
     /// The engine options these arguments describe.
     pub fn engine_options(self) -> VllmEngineOptions {
         let mut common = self.sidecar.common;
+        // The host alone enables nothing: the engine container commonly has
+        // `VLLM_NIXL_SIDE_CHANNEL_HOST` for the pull-mode connector also.
+        let nixl_push =
+            self.nixl_push_engine_id
+                .zip(self.nixl_push_host)
+                .map(|(engine_id, host)| NixlPushEndpoint {
+                    engine_id,
+                    host,
+                    port: self.nixl_push_port,
+                    tensor_parallel_size: self.nixl_push_tensor_parallel_size,
+                    pipeline_parallel_size: self.nixl_push_pipeline_parallel_size,
+                });
         VllmEngineOptions {
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
             structural_tag: common.dyn_structural_tag.take(),
+            nixl_push,
             worker: common.worker_config(),
         }
     }
@@ -149,5 +193,49 @@ mod tests {
         assert_eq!(options.structural_tag, None);
         assert_eq!(options.http_endpoint, None);
         assert_eq!(options.rl_world_size, None);
+        assert_eq!(options.nixl_push, None);
+    }
+
+    #[test]
+    fn nixl_push_coordinates_need_an_engine_id_and_a_host() {
+        let options = Args::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            "worker.example:12345",
+            "--disaggregation-mode",
+            "prefill",
+            "--nixl-push-engine-id",
+            "prefill-0",
+            "--nixl-push-host",
+            "10.0.0.5",
+            "--nixl-push-port",
+            "5601",
+            "--nixl-push-tensor-parallel-size",
+            "4",
+        ])
+        .unwrap()
+        .engine_options();
+        assert_eq!(
+            options.nixl_push,
+            Some(NixlPushEndpoint {
+                engine_id: "prefill-0".to_string(),
+                host: "10.0.0.5".to_string(),
+                port: 5601,
+                tensor_parallel_size: 4,
+                pipeline_parallel_size: 1,
+            })
+        );
+
+        // The host alone, which the pull-mode connector uses also, publishes nothing.
+        let options = Args::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            "worker.example:12345",
+            "--nixl-push-host",
+            "10.0.0.5",
+        ])
+        .unwrap()
+        .engine_options();
+        assert_eq!(options.nixl_push, None);
     }
 }

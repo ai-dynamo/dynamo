@@ -121,12 +121,19 @@ pub(crate) fn build_generate_request(
         }
     }
 
-    // As in the Python worker, the decode leg of a prefill handoff gets no hint.
+    // As in the Python worker, the decode leg of a prefill handoff gets no
+    // KV cache hint. Actions for the decode engine itself (`specdec.*`, which
+    // names the draft of a speculative decoding verifier) stay.
     let kv_hints = match mode {
         DisaggregationMode::Aggregated | DisaggregationMode::Prefill => {
             request.kv_hint.take().map(kv_hint_to_proto)
         }
-        DisaggregationMode::Decode | DisaggregationMode::Encode => None,
+        DisaggregationMode::Decode => request
+            .kv_hint
+            .take()
+            .and_then(decode_leg_kv_hint)
+            .map(kv_hint_to_proto),
+        DisaggregationMode::Encode => None,
     };
 
     let has_raw_media = request_has_raw_media(&request);
@@ -317,6 +324,16 @@ pub(crate) fn build_generate_request(
 // TODO(karenc): Once vllm-proto ships vllm-project/vllm#71018, send each
 // payload as `payload_json` so u64 values such as block hashes pass exactly,
 // and stop dropping actions.
+/// Action type prefix of the hints that a decode engine receives.
+const DECODE_LEG_ACTION_PREFIX: &str = "specdec.";
+
+/// The part of a hint that the decode leg of a prefill handoff forwards.
+fn decode_leg_kv_hint(mut hint: KvHint) -> Option<KvHint> {
+    hint.actions
+        .retain(|action| action.action_type.starts_with(DECODE_LEG_ACTION_PREFIX));
+    (!hint.actions.is_empty()).then_some(hint)
+}
+
 fn kv_hint_to_proto(hint: KvHint) -> pb::KvHintsEnvelope {
     let KvHint {
         protocol_version,
@@ -1237,6 +1254,17 @@ fn build_kv_parameters(
                     )
                 })?
                 .disaggregated_params;
+            // A handoff that the frontend makes from published NIXL push
+            // coordinates has the Python worker's shape, with the parameters
+            // under `kv_transfer_params`. A sidecar prefill worker returns
+            // the bare object.
+            if let Some(wrapped) = params
+                .as_object_mut()
+                .filter(|object| object.len() == 1)
+                .and_then(|object| object.remove(KV_TRANSFER_PARAMS))
+            {
+                params = wrapped;
+            }
             // The prefill handoff carries the NIXL side-channel port; normalize it
             // so vLLM builds a valid ZMQ URL (see stringify_remote_port).
             stringify_remote_port(&mut params);

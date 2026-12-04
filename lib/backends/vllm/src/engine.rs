@@ -12,7 +12,8 @@ use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structura
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, GenerateContext, KvEventSource, LLMEngine,
-    LLMEngineOutput, LLMEngineOutputExt, ModelInput, RlAdminBaseUrl, WorkerConfig,
+    LLMEngineOutput, LLMEngineOutputExt, ModelInput, NixlPushEndpoint, RlAdminBaseUrl,
+    WorkerConfig,
 };
 use dynamo_lora::{LoRADownloader, lora_serving_enabled};
 use dynamo_runtime::component::Endpoint;
@@ -50,6 +51,9 @@ pub struct VllmEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
+    /// Push-mode NIXL coordinates to publish; set by `from_discovered` for a
+    /// prefill worker only.
+    nixl_push: Option<NixlPushEndpoint>,
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -72,6 +76,11 @@ pub struct VllmEngineOptions {
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
+    /// Side-channel coordinates of this engine's push-mode NIXL connector
+    /// (`NixlPushConnector`), which vLLM does not report. A prefill worker
+    /// publishes them so that the frontend routes decode while prefill runs.
+    /// The other roles ignore them.
+    pub nixl_push: Option<NixlPushEndpoint>,
     /// The caller's worker settings, including its disaggregation role, which
     /// vLLM does not report. [`VllmEngine::connect`] replaces `model_name`
     /// and `served_model_name` with what vLLM reports, sets `model_input` to
@@ -92,6 +101,7 @@ impl VllmEngineOptions {
             http_endpoint: None,
             rl_world_size: None,
             structural_tag: None,
+            nixl_push: None,
             worker: WorkerConfig::default(),
         }
     }
@@ -142,6 +152,7 @@ impl VllmEngine {
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
             engine_gates_reasoning: false,
+            nixl_push: None,
         }
     }
 
@@ -170,6 +181,7 @@ impl VllmEngine {
             http_endpoint: _,
             rl_world_size,
             structural_tag,
+            nixl_push,
             worker,
         } = options;
         let dynamo_reasoning_parser = worker.reasoning_parser.is_some();
@@ -223,6 +235,18 @@ impl VllmEngine {
             .then(|| model.rl_worker_metadata(rl_admin_base_url, rl_world_size))
             .transpose()?;
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
+        // Only the prefill side of a push transfer is named by its peer.
+        engine.nixl_push = match nixl_push {
+            Some(nixl_push) if mode.is_prefill() => Some(nixl_push),
+            Some(_) => {
+                tracing::warn!(
+                    %mode,
+                    "NIXL push coordinates are set on a worker that is not a prefill worker; they are not published"
+                );
+                None
+            }
+            None => None,
+        };
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
@@ -771,6 +795,9 @@ impl LLMEngine for VllmEngine {
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;
         let mut engine_config = observed.engine_config(!self.mode.is_encode())?;
+        if let Some(nixl_push) = &self.nixl_push {
+            engine_config.llm.get_or_insert_default().nixl_push = Some(nixl_push.clone());
+        }
         if self.engine_gates_reasoning {
             // vLLM applies the tool grammar after reasoning ends, so the
             // frontend must not include a second reasoning phase in it.
@@ -1554,6 +1581,28 @@ mod tests {
         info.supports_multimodal = true;
         let model = DiscoveredModel::from_proto(info, server_info()).unwrap();
         VllmEngine::from_discovered(options(mode), model).unwrap()
+    }
+
+    #[test]
+    fn only_a_prefill_worker_keeps_nixl_push_coordinates() {
+        let nixl_push = NixlPushEndpoint {
+            engine_id: "prefill-0".to_string(),
+            host: "10.0.0.5".to_string(),
+            port: 5600,
+            tensor_parallel_size: 4,
+            pipeline_parallel_size: 1,
+        };
+        for (mode, expected) in [
+            ("prefill", Some(nixl_push.clone())),
+            ("decode", None),
+            ("agg", None),
+        ] {
+            let mut options = options(mode);
+            options.nixl_push = Some(nixl_push.clone());
+            let model = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
+            let (engine, _) = VllmEngine::from_discovered(options, model).unwrap();
+            assert_eq!(engine.nixl_push, expected, "mode {mode}");
+        }
     }
 
     #[test]

@@ -2252,21 +2252,26 @@ pub(crate) async fn build_local_model(
     // reads this from `model_manager.prefill_worker_info(...)` to
     // take its optimised "Bootstrap path" (route decode concurrent with
     // prefill instead of waiting for prefill to drain).
-    let disaggregated_endpoint = match (&llm.bootstrap_host, llm.bootstrap_port) {
-        (Some(host), Some(port)) => {
-            tracing::info!(
-                bootstrap_host = %host,
-                bootstrap_port = port,
-                "Publishing disaggregated_endpoint for prefill worker"
-            );
-            Some(DisaggregatedEndpoint {
-                bootstrap_host: Some(host.clone()),
-                bootstrap_port: Some(port),
-                nixl_push: None,
-            })
-        }
+    let bootstrap = match (&llm.bootstrap_host, llm.bootstrap_port) {
+        (Some(host), Some(port)) => Some((host.clone(), port)),
         _ => None,
     };
+    // A push-mode NIXL prefill engine has no bootstrap pair. It publishes
+    // its side-channel coordinates, and the `PrefillRouter` makes the decode
+    // handoff from them (the "NIXL push path").
+    let disaggregated_endpoint = (bootstrap.is_some() || llm.nixl_push.is_some()).then(|| {
+        tracing::info!(
+            bootstrap = ?bootstrap,
+            nixl_push = ?llm.nixl_push,
+            "Publishing disaggregated_endpoint for prefill worker"
+        );
+        let (bootstrap_host, bootstrap_port) = bootstrap.unzip();
+        DisaggregatedEndpoint {
+            bootstrap_host,
+            bootstrap_port,
+            nixl_push: llm.nixl_push.clone(),
+        }
+    });
 
     let mut runtime_data = engine_config.runtime_data.clone();
     if config.route_to_encoder {
@@ -3111,6 +3116,42 @@ mod tests {
             .expect("disaggregated_endpoint must be published");
         assert_eq!(endpoint.bootstrap_host.as_deref(), Some("10.0.0.5"));
         assert_eq!(endpoint.bootstrap_port, Some(12345));
+        assert_eq!(endpoint.nixl_push, None);
+    }
+
+    #[tokio::test]
+    async fn build_local_model_publishes_nixl_push_without_a_bootstrap_pair() {
+        let config = WorkerConfig {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..WorkerConfig::default()
+        };
+        let nixl_push = crate::engine::NixlPushEndpoint {
+            engine_id: "prefill-0".to_string(),
+            host: "10.0.0.5".to_string(),
+            port: 5600,
+            tensor_parallel_size: 4,
+            pipeline_parallel_size: 1,
+        };
+        let engine_config = EngineConfig {
+            model: "test/model".to_string(),
+            llm: Some(crate::engine::LlmRegistration {
+                nixl_push: Some(nixl_push.clone()),
+                ..Default::default()
+            }),
+            ..EngineConfig::default()
+        };
+
+        let local_model = build_local_model(&config, &engine_config, false, None)
+            .await
+            .unwrap();
+        let endpoint = local_model
+            .runtime_config()
+            .disaggregated_endpoint
+            .as_ref()
+            .expect("disaggregated_endpoint must be published");
+        assert_eq!(endpoint.bootstrap_host, None);
+        assert_eq!(endpoint.bootstrap_port, None);
+        assert_eq!(endpoint.nixl_push.as_ref(), Some(&nixl_push));
     }
 
     #[tokio::test]

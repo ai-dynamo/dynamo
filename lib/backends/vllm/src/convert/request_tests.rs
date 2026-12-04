@@ -723,6 +723,46 @@ fn top_k_preserves_default_and_explicit_limits() {
 }
 
 #[test]
+fn decode_unwraps_a_handoff_made_from_nixl_push_coordinates() {
+    // The frontend makes this handoff from the coordinates that a push-mode
+    // prefill worker published, in the Python worker's shape.
+    let mut request = minimal_request();
+    request.prefill_result = Some(PrefillResult {
+        disaggregated_params: json!({"kv_transfer_params": {
+            "do_remote_decode": false,
+            "do_remote_prefill": true,
+            "remote_engine_id": "prefill-0",
+            "remote_request_id": "req-42",
+            "remote_host": "10.0.0.5",
+            "remote_port": 5600,
+            "tp_size": 4,
+            "pp_size": 1,
+        }}),
+        prompt_tokens_details: None,
+    });
+    let wire =
+        build_generate_request(request, "decode".into(), DisaggregationMode::Decode).unwrap();
+    assert_eq!(
+        struct_to_json_v14(
+            wire.kv.unwrap().kv_transfer_params.unwrap(),
+            PEER,
+            KV_TRANSFER_PARAMS
+        )
+        .unwrap(),
+        json!({
+            "do_remote_decode": false,
+            "do_remote_prefill": true,
+            "remote_engine_id": "prefill-0",
+            "remote_request_id": "req-42",
+            "remote_host": "10.0.0.5",
+            "remote_port": "5600",
+            "tp_size": 4,
+            "pp_size": 1,
+        }),
+    );
+}
+
+#[test]
 fn decode_requires_and_preserves_valid_handoff_metadata() {
     let mut request = minimal_request();
     request.prefill_result = Some(PrefillResult {
@@ -1423,6 +1463,56 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         encode_prompt_request::<TokenIdsPrompt>(text.clone()),
         text.encode_to_vec()
     );
+}
+
+#[test]
+fn decode_leg_forwards_only_the_actions_for_the_decode_engine() {
+    let draft = KvHintAction {
+        action_id: "a2".to_string(),
+        action_type: "specdec.draft".to_string(),
+        action_version: "1.0".to_string(),
+        payload: BTreeMap::from([
+            ("worker_id".to_string(), json!("7587893940424129537")),
+            ("session_endpoint".to_string(), json!("10.0.0.9:49121")),
+            ("transport_endpoint".to_string(), json!("10.0.0.9:49120")),
+        ]),
+    };
+    let handoff = PrefillResult {
+        disaggregated_params: json!({"remote_engine_id": "prefill-0"}),
+        prompt_tokens_details: None,
+    };
+
+    let mut request = minimal_request();
+    request.prefill_result = Some(handoff.clone());
+    request.kv_hint = Some(KvHint::new(
+        "msg-1",
+        vec![kv_fetch("a1", vec![11]), draft.clone()],
+    ));
+    let wire =
+        build_generate_request(request, "decode".into(), DisaggregationMode::Decode).unwrap();
+    let hints = wire.kv_hints.expect("kv_hints");
+    assert_eq!(hints.message_id, "msg-1");
+    let [action] = hints.actions.as_slice() else {
+        panic!("expected only the draft action, got {:?}", hints.actions);
+    };
+    assert_eq!(action.action_id, "a2");
+    assert_eq!(action.action_type, "specdec.draft");
+    assert_eq!(
+        struct_to_json_v14(action.payload.clone().unwrap(), PEER, KV_HINT_PAYLOAD).unwrap(),
+        json!({
+            "worker_id": "7587893940424129537",
+            "session_endpoint": "10.0.0.9:49121",
+            "transport_endpoint": "10.0.0.9:49120",
+        })
+    );
+
+    // A hint with KV cache actions only does not reach the decode engine.
+    let mut request = minimal_request();
+    request.prefill_result = Some(handoff);
+    request.kv_hint = Some(KvHint::new("msg-2", vec![kv_fetch("a1", vec![11])]));
+    let wire =
+        build_generate_request(request, "decode".into(), DisaggregationMode::Decode).unwrap();
+    assert_eq!(wire.kv_hints, None);
 }
 
 fn kv_fetch(action_id: &str, block_hashes: Vec<u64>) -> KvHintAction {

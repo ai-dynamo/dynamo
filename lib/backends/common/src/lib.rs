@@ -57,9 +57,9 @@ pub use engine::{
     KV_HINT_TRANSFER_CAPABILITY_KEY, KvEventPublisher, KvEventSource, KvHint, KvHintAction,
     KvSourceLocationsPayload, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration,
     LogProbs, Metrics, MetricsBindings, MetricsCtx, MultimodalData, MultimodalItemRef,
-    OnPublisherReady, OnSnapshotPublisherReady, OutputOptions, PrefillResult, PreprocessedRequest,
-    PromptTokensDetails, RawEngine, SamplingOptions, StopConditions, StopReason, TopLogprob,
-    TopLogprobs, chunk, usage,
+    NixlPushEndpoint, OnPublisherReady, OnSnapshotPublisherReady, OutputOptions, PrefillResult,
+    PreprocessedRequest, PromptTokensDetails, RawEngine, SamplingOptions, StopConditions,
+    StopReason, TopLogprob, TopLogprobs, chunk, usage,
 };
 pub use error::{BackendError, DynamoError, ErrorType};
 pub use metrics::{ComponentGauges, EngineMetrics, LifecycleGauges};
