@@ -247,7 +247,8 @@ this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
 **Change:** A relay without `clusterId` uses the operator's new `multiCluster.clusterId`
 (`dynamo-operator.dynamo.multiCluster.clusterId`), or, with `multiCluster.mcsImplementation: mcs`,
-the cluster's ID in its ClusterSet from the About API.
+the cluster's ID in its ClusterSet from the About API. A relay whose main container sets
+`DYN_RELAY_ROUTING_POOL` itself still needs `clusterId`.
 
 **Existing deployments:** Nothing changes. Every existing relay has a `clusterId`, and the chart
 renders the operator configuration as before while the new value is empty.

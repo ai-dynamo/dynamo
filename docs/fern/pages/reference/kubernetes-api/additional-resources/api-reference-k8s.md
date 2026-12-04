@@ -4600,7 +4600,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `mcsImplementation` _[MCSImplementation](#mcsimplementation)_ | MCSImplementation is the MCS implementation that imports the exports. Empty,<br />the default, exports nothing: Global Router pools are then discovered without<br />Kubernetes. Clearing it leaves earlier exports in place until their<br />DynamoPoolRelays are deleted. |  | Optional: \{\} <br /> |
-| `clusterId` _string_ | ClusterID is this cluster's ID for every DynamoPoolRelay that omits its<br />clusterId, in every Global Discovery mode: a stable name, unique per cluster.<br />Empty, such a Relay uses the cluster's ID in its ClusterSet from the About API,<br />with mcsImplementation mcs. |  | Optional: \{\} <br /> |
+| `clusterId` _string_ | ClusterID is this cluster's ID for every DynamoPoolRelay that omits its<br />clusterId, in every Global Discovery mode: a stable name, unique per cluster.<br />Empty, such a Relay uses the cluster's ID in its ClusterSet from the About API,<br />with mcsImplementation mcs. A Relay that sets DYN_RELAY_ROUTING_POOL itself<br />needs its own clusterId. |  | Optional: \{\} <br /> |
 
 
 #### NamespaceConfiguration

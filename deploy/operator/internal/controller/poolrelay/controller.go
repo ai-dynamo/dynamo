@@ -763,7 +763,7 @@ func render(
 	probeHandler := corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: relayPort, Service: new("dynamo.kvrelay.v1.KvEventRelay")}}
 	container := *main.DeepCopy()
 	container.Command = []string{"python3", "-m", "dynamo.pool_relay"}
-	container.Args = []string{"--cluster-id", clusterID, "--sources-file", sourcesFilePath, "--bind", fmt.Sprintf("0.0.0.0:%d", relayPort)}
+	container.Args = []string{"--cluster-id", literal(clusterID), "--sources-file", sourcesFilePath, "--bind", fmt.Sprintf("0.0.0.0:%d", relayPort)}
 	container.Env = env
 	container.Ports = append(container.Ports, corev1.ContainerPort{Name: "grpc", ContainerPort: relayPort, Protocol: corev1.ProtocolTCP}, corev1.ContainerPort{Name: "system", ContainerPort: systemPort, Protocol: corev1.ProtocolTCP}, corev1.ContainerPort{Name: "recovery", ContainerPort: recoveryPort, Protocol: corev1.ProtocolTCP})
 	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: "relay-sources", MountPath: "/var/run/dynamo-relay/sources", ReadOnly: true})
@@ -822,22 +822,28 @@ func registrationEnv(
 		return nil, errGlobalDiscoveryNotConfigured
 	}
 	env := []corev1.EnvVar{
-		{Name: "DYN_RELAY_GLOBAL_DISCOVERY_URL", Value: settings.URL},
-		{Name: "DYN_RELAY_ROUTING_POOL", Value: clusterID + "/" + relay.Namespace + "/" + relay.Name},
+		{Name: "DYN_RELAY_GLOBAL_DISCOVERY_URL", Value: literal(settings.URL)},
+		{Name: "DYN_RELAY_ROUTING_POOL", Value: literal(clusterID + "/" + relay.Namespace + "/" + relay.Name)},
 	}
 
 	// The Relay refuses an empty region, which it needs only to register the pool.
 	if settings.Region != "" {
-		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_REGION", Value: settings.Region})
+		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_REGION", Value: literal(settings.Region)})
 	}
 
 	// The schema keeps commas, white space and repeats out of the frontends, a set
 	// whose order must not roll the Relay.
 	if frontends := relay.Spec.GlobalDiscovery.Frontends; len(frontends) > 0 {
 		sorted := slices.Sorted(slices.Values(frontends))
-		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_FRONTENDS", Value: strings.Join(sorted, ",")})
+		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_FRONTENDS", Value: literal(strings.Join(sorted, ","))})
 	}
 	return env, nil
+}
+
+// literal escapes each $ in value, so that Kubernetes passes it to the Relay as it is
+// rather than expanding $(NAME) to one of the container's variables, such as POD_NAME.
+func literal(value string) string {
+	return strings.ReplaceAll(value, "$", "$$")
 }
 
 func validateRelayPodTemplate(podTemplate *corev1.PodTemplateSpec, reserved map[string]bool) (int, []corev1.EnvVar, error) {

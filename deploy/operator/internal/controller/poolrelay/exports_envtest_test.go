@@ -702,7 +702,8 @@ func TestRelayWithoutAClusterIDFollowsTheClusterSetID(t *testing.T) {
 				return false, err
 			}
 			ready := meta.FindStatusCondition(current.Status.Conditions, "Ready")
-			return ready != nil && ready.Reason == "ClusterIDUnavailable" && strings.Contains(ready.Message, cause), nil
+			return ready != nil && ready.Status == metav1.ConditionFalse && ready.Reason == "ClusterIDUnavailable" &&
+				strings.Contains(ready.Message, cause), nil
 		}
 	}
 	eventually(t, "the Relay held for want of a cluster ID", heldFor("does not exist"))

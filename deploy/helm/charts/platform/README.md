@@ -247,7 +247,8 @@ this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
 **Change:** A relay without `clusterId` uses the operator's new `multiCluster.clusterId`
 (`dynamo-operator.dynamo.multiCluster.clusterId`), or, with `multiCluster.mcsImplementation: mcs`,
-the cluster's ID in its ClusterSet from the About API.
+the cluster's ID in its ClusterSet from the About API. A relay whose main container sets
+`DYN_RELAY_ROUTING_POOL` itself still needs `clusterId`.
 
 **Existing deployments:** Nothing changes. Every existing relay has a `clusterId`, and the chart
 renders the operator configuration as before while the new value is empty.
@@ -1130,7 +1131,7 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.dynamo.serviceMesh.istio.privateKey | string | `""` | Path (in the istio-proxy sidecar's filesystem) to the client TLS private key used for mTLS. REQUIRED when tlsMode is "MUTUAL"; ignored for other modes. |
 | dynamo-operator.dynamo.serviceMesh.istio.caCertificates | string | `""` | Optional path (in the istio-proxy sidecar's filesystem) to CA certificates used to verify the EPP server certificate. Used only when tlsMode is "MUTUAL". |
 | dynamo-operator.dynamo.multiCluster.mcsImplementation | string | `""` | MCS implementation that imports the exports: "mcs" for the SIG Multicluster API or "karmada". For each DGD with a DynamoPoolRelay of the same name, the operator then creates a ServiceExport for `<DGD name>-pool-relay` and for each frontend component's Service. Needs the multicluster.x-k8s.io/v1alpha1 ServiceExport API in this cluster. Empty exports nothing; clearing it leaves earlier exports in place until their DynamoPoolRelays are deleted. |
-| dynamo-operator.dynamo.multiCluster.clusterId | string | `""` | This cluster's ID for every DynamoPoolRelay that omits its clusterId, in every Global Discovery mode: a stable name, unique per cluster. With "karmada", the cluster's member name in Karmada. Empty, with "mcs", such a Relay uses the cluster's ID in its ClusterSet from the About API. |
+| dynamo-operator.dynamo.multiCluster.clusterId | string | `""` | This cluster's ID for every DynamoPoolRelay that omits its clusterId, in every Global Discovery mode: a stable name, unique per cluster. With "karmada", the cluster's member name in Karmada. Empty, with "mcs", such a Relay uses the cluster's ID in its ClusterSet from the About API. A Relay that sets DYN_RELAY_ROUTING_POOL itself needs its own clusterId. |
 | dynamo-operator.dynamo.globalDiscovery.url | string | `""` | Root URL of the Global Discovery Service. Format: `http://host:8080/` |
 | dynamo-operator.dynamo.globalDiscovery.region | string | `""` | This cluster's region, which the pools register in. Needs url. Only a Global Discovery Service run with --pool-discovery registrations needs it. |
 | dynamo-operator.dynamo.metrics.prometheusEndpoint | string | `""` | Endpoint that services can use to retrieve metrics. If set, dynamo operator will automatically inject the PROMETHEUS_ENDPOINT environment variable into services it manages. Users can override the value of the PROMETHEUS_ENDPOINT environment variable by modifying the corresponding deployment's environment variables |

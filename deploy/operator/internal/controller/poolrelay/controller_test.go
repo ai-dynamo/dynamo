@@ -981,6 +981,8 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 		settings        configv1alpha1.GlobalDiscoveryConfiguration
 		// want are the registration settings that the Relay gets.
 		want map[string]string
+		// wantArg is the Relay's --cluster-id argument; it defaults to the cluster ID.
+		wantArg string
 		// wantErr says render fails, and held that it fails only for want of the
 		// operator's settings.
 		wantErr, held bool
@@ -1027,6 +1029,21 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 			},
 		},
 		{
+			name:      "a $ reaches the Relay as it is, not as a reference to a variable such as POD_NAME",
+			clusterID: "$(POD_NAME)",
+			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
+				Frontends: []string{"http://green.example.com/$(POD_UID)"},
+			},
+			settings: configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/$(POD_NAMESPACE)/", Region: "$(POD_UID)"},
+			want: map[string]string{
+				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/$$(POD_NAMESPACE)/",
+				"DYN_RELAY_ROUTING_POOL":           "$$(POD_NAME)/inference/green",
+				"DYN_RELAY_ROUTING_POOL_REGION":    "$$(POD_UID)",
+				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green.example.com/$$(POD_UID)",
+			},
+			wantArg: "$$(POD_NAME)",
+		},
+		{
 			name:            "the operator has no settings",
 			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{},
 			wantErr:         true,
@@ -1071,9 +1088,12 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 				t.Fatalf("render: %v", err)
 			}
 
-			t.Log("Check the registration settings that the Relay gets")
+			t.Log("Check the registration settings and the cluster ID that the Relay gets")
 			if got := registrationEnvOf(t, deployment); !maps.Equal(got, tc.want) {
 				t.Fatalf("registration settings = %v, want %v", got, tc.want)
+			}
+			if got, want := deployment.Spec.Template.Spec.Containers[0].Args[:2], []string{"--cluster-id", cmp.Or(tc.wantArg, relay.Spec.ClusterID)}; !slices.Equal(got, want) {
+				t.Fatalf("Relay args start %q, want %q", got, want)
 			}
 		})
 	}

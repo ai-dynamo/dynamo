@@ -46,8 +46,8 @@ can create a `<dgd>-pool-relay` Service.
 
 Save the following as `pool-relay-operator.yaml`. Replace the image and cluster ID, then match the
 transport settings to the DGD's workers. You can leave `clusterId` out when the operator sets
-`multiCluster.clusterId`, or with standard MCS; see
-[Export to Other Clusters with MCS](#export-to-other-clusters-with-mcs). The [operator sample](https://github.com/ai-dynamo/dynamo/blob/main/deploy/operator/samples/dynamo-pool-relay.yaml)
+`multiCluster.clusterId`, or with standard MCS when the cluster's `ClusterProperty` holds a valid ID;
+see [Export to Other Clusters with MCS](#export-to-other-clusters-with-mcs). The [operator sample](https://github.com/ai-dynamo/dynamo/blob/main/deploy/operator/samples/dynamo-pool-relay.yaml)
 has the same fields.
 
 ```yaml
@@ -479,8 +479,9 @@ A relay's cluster ID is, in this order, with every Global Discovery mode:
 
 With MCS, the ID must be the name that the MCS implementation gives this cluster, because the Global
 Discovery Service lists the pool under that name, and Global Routers match the relay's state streams,
-which name the pool by its ID, to that listing: with `mcs`, leave both settings empty to use the About
-API, and with `karmada`, use this cluster's member cluster name in Karmada. With
+which name the pool by its ID, to that listing: with `mcs`, omit `clusterId` and leave
+`multiCluster.clusterId` unset to use the About API, and with `karmada`, use this cluster's member
+cluster name in Karmada. With
 `--pool-discovery registrations`, any stable name that is unique per cluster works.
 
 A relay that sets `DYN_RELAY_ROUTING_POOL` itself needs its own `clusterId`, since that variable
@@ -504,7 +505,7 @@ shows both.
 | `ServiceNameTooLong` | With `karmada`, a Service name is longer than 55 characters, which Karmada cannot import, so that Service is not exported. |
 | `NoFrontend` | The DGD has no frontend component, so the Global Router has nowhere to send the pool's requests. |
 | `ClusterIDMismatch` | With `mcs`, the relay's cluster ID, from its `clusterId` or the operator's `multiCluster.clusterId`, differs from the cluster's ID in its ClusterSet. The Global Discovery Service lists the pool only when they match. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
-| `ExportFailed` | Listing, creating, repairing or deleting an export, reading one of the pool's Services, or reading the cluster's ID in its ClusterSet failed. The operator retries with backoff. |
+| `ExportFailed` | Listing, creating, repairing or deleting an export, reading one of the pool's Services, or reading the cluster's ID in its ClusterSet for the `ClusterIDMismatch` check failed. The operator retries with backoff. |
 
 ## Optional mTLS Sidecar
 

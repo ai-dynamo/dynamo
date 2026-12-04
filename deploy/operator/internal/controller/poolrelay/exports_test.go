@@ -1333,6 +1333,7 @@ func TestRelayWithoutAClusterIDRunsUnderTheClusterSetID(t *testing.T) {
 				g.Expect(err).NotTo(gomega.HaveOccurred())
 				g.Expect(apierrors.IsNotFound(deploymentErr)).To(gomega.BeTrue())
 				g.Expect(ready).NotTo(gomega.BeNil())
+				g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(ready.Reason).To(gomega.Equal("ClusterIDUnavailable"))
 				g.Expect(ready.Message).To(gomega.ContainSubstring(tc.wantHeld))
 			default:
@@ -1430,6 +1431,7 @@ func TestARelayStaysAsItIsWhileItsClusterIDIsUnavailable(t *testing.T) {
 	g.Expect(fakeClient.Get(ctx, request.NamespacedName, relay)).To(gomega.Succeed())
 	ready := meta.FindStatusCondition(relay.Status.Conditions, "Ready")
 	g.Expect(ready).NotTo(gomega.BeNil())
+	g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
 	g.Expect(ready.Reason).To(gomega.Equal("ClusterIDUnavailable"))
 	g.Expect(ready.Message).To(gomega.ContainSubstring("does not exist"))
 	g.Expect(relay.Status.Endpoint).To(gomega.Equal(running.Endpoint))
