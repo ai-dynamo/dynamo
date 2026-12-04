@@ -2161,7 +2161,7 @@ dependencies = [
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
  "dynamo-model-card",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-rl",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -2169,9 +2169,14 @@ dependencies = [
  "dynamo-slot-tracker",
  "dynamo-state-sync",
  "futures",
+ "hyper-util",
  "opentelemetry",
  "parking_lot",
  "prometheus",
+ "prost 0.13.5",
+ "prost 0.14.4",
+ "prost-types 0.13.5",
+ "prost-types 0.14.4",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -2179,18 +2184,21 @@ dependencies = [
  "tmq",
  "tokio",
  "tokio-util",
+ "tonic 0.13.1",
+ "tonic 0.14.6",
  "tracing",
  "tracing-opentelemetry",
+ "url",
  "zmq",
 ]
 
 [[package]]
 name = "dynamo-decisions"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45fccc7c4e78332eca3b9d1580bed699db2dea71d0b67a6ae1232472dd6b71f"
+checksum = "ab35380d796b86efaff685d6a7622c81ec92dff683b651be13d113dff47f71d4"
 dependencies = [
- "dynamo-protocols 8.5.0",
+ "dynamo-protocols",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -2217,7 +2225,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-router-host",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -2240,6 +2248,10 @@ dependencies = [
  "tracing",
  "uuid",
 ]
+
+[[package]]
+name = "dynamo-env-names"
+version = "1.8.0"
 
 [[package]]
 name = "dynamo-error"
@@ -2287,7 +2299,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-parsers",
  "dynamo-parsers-v2",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-renderer",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -2322,7 +2334,6 @@ dependencies = [
  "dynamo-error",
  "dynamo-frontend-protocols",
  "dynamo-metrics",
- "dynamo-runtime",
  "mime",
  "serde",
  "serde_json",
@@ -2555,7 +2566,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-rl",
  "dynamo-router-host",
  "dynamo-router-protocol",
@@ -2606,10 +2617,12 @@ dependencies = [
  "aws-types",
  "blake3",
  "dashmap",
+ "dynamo-env-names",
+ "dynamo-error",
  "dynamo-router-protocol",
- "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-slot-tracker",
+ "dynamo-truthy",
  "dynamo-worker-selection",
  "futures",
  "hf-hub",
@@ -2647,6 +2660,7 @@ name = "dynamo-metrics"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "dynamo-env-names",
  "dynamo-error",
  "once_cell",
  "parking_lot",
@@ -2712,7 +2726,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-mocker",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-runtime",
  "futures",
  "prometheus",
@@ -2788,14 +2802,14 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers"
-version = "11.0.15"
+version = "11.0.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df915a32fd59141b7a1b85fbba179016b5dc8b3683860794e627cf26a40e8ff8"
+checksum = "01a0fa6957ba756c85d50c84e7d4fcf2be80737c2447b1e049bfec0eb19b16c7"
 dependencies = [
  "aho-corasick",
  "anyhow",
  "async-stream",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-structural-tag",
  "futures",
  "num-traits",
@@ -2813,9 +2827,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.10.12"
+version = "0.10.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a9a49222ec0337684c29694d390095c252e21c5fd35bf0bfb35cf35e191fa42"
+checksum = "6db80bf048ec6d68d8bd35cd7e2d109c3f0609a876c2ca3afffb203dafa35f94"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
@@ -2891,7 +2905,7 @@ dependencies = [
  "dynamo-multimodal",
  "dynamo-parsers",
  "dynamo-parsers-v2",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-renderer",
  "dynamo-runtime",
  "dynamo-telemetry",
@@ -2923,25 +2937,6 @@ dependencies = [
  "uuid",
  "video-rs",
  "xxhash-rust",
-]
-
-[[package]]
-name = "dynamo-protocols"
-version = "8.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "834c27ac7acebd32a223e36eec6e17d39abb4b1fc4db7610748d245f51af6b26"
-dependencies = [
- "async-openai",
- "derive_builder",
- "futures",
- "indexmap 2.14.0",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tracing",
- "url",
- "utoipa 5.5.0",
- "uuid",
 ]
 
 [[package]]
@@ -3000,6 +2995,7 @@ dependencies = [
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-scheduler",
+ "dynamo-sglang",
  "dynamo-sglang-sidecar",
  "dynamo-sidecar-common",
  "dynamo-state-sync",
@@ -3035,14 +3031,14 @@ dependencies = [
 
 [[package]]
 name = "dynamo-renderer"
-version = "10.4.3"
+version = "10.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f19978746d8472c58fb380960e51c72aa963d30e0b441227f9d8d15961854eb7"
+checksum = "b2c8426227ac6b90de3236f6d8f610004ae457802575086fa9f87dec7f91d15d"
 dependencies = [
  "aho-corasick",
  "anyhow",
  "chrono",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-tokenizers",
  "either",
  "memchr",
@@ -3087,7 +3083,7 @@ dependencies = [
  "dynamo-lora",
  "dynamo-metrics",
  "dynamo-model-card",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-router-policies",
  "dynamo-router-protocol",
  "dynamo-runtime",
@@ -3155,8 +3151,10 @@ dependencies = [
  "dashmap",
  "derive-getters",
  "derive_builder",
+ "dynamo-env-names",
  "dynamo-error",
  "dynamo-metrics",
+ "dynamo-router-protocol",
  "dynamo-truthy",
  "educe",
  "either",
@@ -3285,9 +3283,8 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-runtime",
- "dynamo-sidecar-common",
  "futures",
  "rand 0.9.4",
  "reqwest 0.12.28",
@@ -3319,17 +3316,9 @@ dependencies = [
  "clap",
  "dynamo-backend-common",
  "dynamo-runtime",
- "futures",
- "hyper-util",
- "prost-types 0.13.5",
- "prost-types 0.14.4",
- "serde_json",
  "tokio",
  "tokio-util",
- "tonic 0.13.1",
- "tonic 0.14.6",
  "tracing",
- "url",
 ]
 
 [[package]]
@@ -3414,7 +3403,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-hashing",
  "dynamo-model-card",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-runtime",
  "dynamo-tokens",
  "dynamo-worker-selection",
@@ -3436,9 +3425,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-tokenizers"
-version = "4.3.1"
+version = "4.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a733cf7d77e9ce3c12e38b514ef50ffdcb68f0e7c54b2ea6d384a88338e8b14"
+checksum = "fadd50afb636289cf15024f577011252837a4458a0bca26357deb91d6cbff8f1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3480,12 +3469,12 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "dynamo-backend-common",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-model-card",
  "dynamo-runtime",
- "dynamo-sidecar-common",
  "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
@@ -3540,9 +3529,8 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
- "dynamo-protocols 10.0.2",
+ "dynamo-protocols",
  "dynamo-runtime",
- "dynamo-sidecar-common",
  "futures",
  "pep440_rs",
  "prost-types 0.14.4",
