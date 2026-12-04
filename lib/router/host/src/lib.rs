@@ -52,8 +52,8 @@ use dynamo_runtime::{
 };
 use dynamo_scheduler::host::{
     BookingHandle, CacheHitEstimates, CacheHitWeights, KvSchedulerError, OverlapAnalysis,
-    OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator, PromptView,
-    RejectThresholdsProvider, RouterConfigOverride, RoutingConstraints, Selected,
+    OverlapScoresResponse, OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator,
+    PromptView, RejectThresholdsProvider, RouterConfigOverride, RoutingConstraints, Selected,
     SelectionAdmission, SelectionError, SelectionOperation, SelectionOutcome, SelectionRun,
     SessionBinding, SharedKvCache, TrackingHashAlgorithm, TrackingHashContext, TrackingHashScope,
     WorkerAvailabilityProvider, WorkerConfigLike, WorkerInfoExt,
@@ -61,8 +61,6 @@ use dynamo_scheduler::host::{
 };
 use dynamo_slot_tracker::host::{PrefillLoadHint, SchedulerBookingDescriptor};
 use dynamo_worker_selection::host::SelectionConfig;
-
-pub use dynamo_scheduler::host::OverlapScoresResponse;
 
 pub(crate) mod embedded;
 pub(crate) mod encoder_router;
@@ -83,9 +81,6 @@ pub mod lora_routing;
 /// The pipeline operator that retries a failed request on another worker.
 pub mod migration;
 mod routing_policy;
-pub use routing_policy::{
-    AttemptLease, CandidateSelection, HostedCandidatePolicy, KvAdmissionPolicy,
-};
 mod scheduler_load;
 /// Session affinity: pinning or preferring a session's worker.
 pub mod session_affinity;

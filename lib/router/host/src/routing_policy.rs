@@ -14,25 +14,13 @@ use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
 /// A policy's hold on the worker it selected.
-pub type AttemptLease = Box<dyn Send + Sync>;
+pub(crate) type AttemptLease = Box<dyn Send + Sync>;
 
 /// The worker a hosted candidate policy selected.
 pub struct CandidateSelection {
     pub(crate) worker: u64,
     pub(crate) fallback: HashSet<u64>,
     pub(crate) lease: Option<AttemptLease>,
-}
-
-impl CandidateSelection {
-    /// A selection of `worker`, with the workers to fall back to and the
-    /// policy's hold on the selected one.
-    pub fn new(worker: u64, fallback: HashSet<u64>, lease: Option<AttemptLease>) -> Self {
-        Self {
-            worker,
-            fallback,
-            lease,
-        }
-    }
 }
 
 /// A policy that can choose a worker before dispatch on a hosted (non-KV) router.
