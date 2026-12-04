@@ -1054,10 +1054,6 @@ shared:
   owners:
   - runtime
   - observability
-- glob: lib/backends/common/src/telemetry.rs
-  owners:
-  - runtime
-  - observability
 - glob: lib/bench/kv_router/
   owners:
   - performance
