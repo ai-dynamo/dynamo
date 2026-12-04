@@ -74,6 +74,7 @@ from dynamo.sglang.gateway import (
 )
 from dynamo.sglang.kv_hints import publish_kvcr_hint_capabilities
 from dynamo.sglang.state_agent import inventory_sources
+from dynamo.sglang.swa_window_events import swa_window_events_enabled, swa_window_layout
 from dynamo.sglang.video_routing import publish_sglang_qwen_video_processor_contract
 
 SGLANG_HICACHE_MOONCAKE_RUNTIME_KEY = "sglang_hicache_mooncake"
@@ -733,6 +734,12 @@ async def get_runtime_config(
         dynamo_args.enable_local_indexer and not is_decode_worker
     )
     runtime_config.kv_event_publishing_enabled = dynamo_args.use_kv_events
+    if dynamo_args.use_kv_events and swa_window_events_enabled():
+        # Marks the worker as one whose cached prefix is credited only up to a
+        # published window checkpoint; parse_args checked the prerequisites.
+        runtime_config.set_engine_specific(
+            "kv_cache_group_layout_v1", json.dumps(swa_window_layout())
+        )
 
     start_dp_rank, end_dp_rank = model_card_dp_rank_bounds(server_args)
     registered_dp_size = end_dp_rank - start_dp_rank
