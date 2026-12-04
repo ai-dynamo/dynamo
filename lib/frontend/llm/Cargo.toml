@@ -111,9 +111,6 @@ dynamo-runtime = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 dynamo-parsers = { workspace = true }
-rayon = "1"
-rmp-serde = { workspace = true }
-zmq = { workspace = true }
 reqwest = { workspace = true, features = ["http2"] }
 rcgen = { workspace = true }
 rustls = { workspace = true }
@@ -121,8 +118,6 @@ rstest = "0.18.2"
 serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 tempfile = { workspace = true }
-dynamo-kv-events = { workspace = true }
-dynamo-kv-hashing = { workspace = true }
 dynamo-renderer = { workspace = true }
 dynamo-router-policies = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
@@ -138,7 +133,6 @@ insta = { version = "1.41", features = [
   "redactions",
   "filters",
 ] }
-proptest = "1.5"
 
 mockito = "1.7.0"
 tokio-tungstenite = "0.26"

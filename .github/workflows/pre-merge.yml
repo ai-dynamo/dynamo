@@ -541,6 +541,9 @@ jobs:
     - name: Run kv-router adapter feature tests
       # No workspace member enables the http adapter, so these tests run only here.
       run: cargo test --locked -p dynamo-kv-router --features http,ingest-zmq,replica-sync-zmq,peer-recovery,metrics --lib --tests
+    - name: Run direct-engine hosting tests
+      # The test target needs the testing feature for the explicit shutdown drain.
+      run: cargo test --locked -p dynamo-backend-common --features testing --test direct_engines
     - name: Run canonical replay feature tests
       run: |
         cargo test --locked -p dynamo-bench --features replay-bench \
