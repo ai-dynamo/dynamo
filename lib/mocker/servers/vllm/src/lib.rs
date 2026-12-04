@@ -3,6 +3,7 @@
 
 //! CPU-only vLLM gRPC test server backed by the Dynamo Mocker scheduler.
 
+mod kv_events;
 mod server;
 
 pub use server::{MockerServerConfig, ServerMode, VllmMockerService};

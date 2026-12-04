@@ -17,6 +17,7 @@ name = "dynamo-vllm-mocker-server"
 path = "src/main.rs"
 
 [dependencies]
+dynamo-kv-events = { workspace = true }
 dynamo-mocker = { workspace = true, features = ["zmq-events"] }
 dynamo-backend-common = { workspace = true }
 dynamo-vllm = { workspace = true }
@@ -36,7 +37,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 serde_json = { workspace = true }
-dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-kv-indexer = { workspace = true }
 dynamo-runtime = { workspace = true }

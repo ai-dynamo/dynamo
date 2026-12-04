@@ -44,22 +44,22 @@ async fn generate(engine: &impl LLMEngine, tokens: Vec<u32>) {
     }
 }
 
+#[allow(dead_code)]
 pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32) {
-    let sources = engine.kv_event_sources().await.unwrap();
+    check_kv_events_with_clear(engine, block_size, None).await;
+}
+
+/// Verifies that the engine's KV events reach a router index through either a
+/// push (gRPC) or ZMQ source: stores, evictions, and an optional cache clear.
+#[allow(dead_code)]
+pub async fn check_kv_events_with_clear(
+    engine: &impl LLMEngine,
+    block_size: u32,
+    clear_cache: Option<&dyn Fn()>,
+) {
+    let mut sources = engine.kv_event_sources().await.unwrap();
     assert_eq!(sources.len(), 1);
-    let KvEventSource::Zmq {
-        endpoint: source_endpoint,
-        topic,
-        dp_rank,
-        ..
-    } = &sources[0]
-    else {
-        panic!("expected a native ZMQ source");
-    };
-    assert_eq!(*dp_rank, 0);
-    assert!(topic.is_empty());
-    assert!(source_endpoint.starts_with("tcp://127.0.0.1:"));
-    assert_ne!(source_endpoint.rsplit(':').next(), Some("0"));
+    let source = sources.remove(0);
 
     let drt = DistributedRuntime::new(
         Runtime::from_current().unwrap(),
@@ -77,25 +77,51 @@ pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32) {
         .await
         .unwrap()
         .typed::<Vec<RouterEvent>>();
-    let mut relay = KvEventPublisher::new_with_local_indexer(
-        endpoint,
-        block_size,
-        Some(KvEventSourceConfig::Zmq {
-            endpoint: source_endpoint.clone(),
-            topic: topic.clone(),
-            image_token_id: None,
-            video_token_id: None,
-            liveness: None,
-            expected_rank: None,
-            engine_owned_mm_identity: false,
-            idempotent_stores: false,
-            recovery: None,
-        }),
-        false,
-        *dp_rank,
-        None,
-    )
-    .unwrap();
+    let relay = match source {
+        KvEventSource::Zmq {
+            endpoint: source_endpoint,
+            topic,
+            dp_rank,
+            ..
+        } => {
+            assert_eq!(dp_rank, 0);
+            assert!(topic.is_empty());
+            assert!(source_endpoint.starts_with("tcp://127.0.0.1:"));
+            assert_ne!(source_endpoint.rsplit(':').next(), Some("0"));
+            Arc::new(
+                KvEventPublisher::new_with_local_indexer(
+                    endpoint,
+                    block_size,
+                    Some(KvEventSourceConfig::Zmq {
+                        endpoint: source_endpoint,
+                        topic,
+                        image_token_id: None,
+                        video_token_id: None,
+                        liveness: None,
+                        expected_rank: None,
+                        engine_owned_mm_identity: false,
+                        idempotent_stores: false,
+                        recovery: None,
+                    }),
+                    false,
+                    dp_rank,
+                    None,
+                )
+                .unwrap(),
+            )
+        }
+        KvEventSource::Push { on_ready, dp_rank } => {
+            assert_eq!(dp_rank, 0);
+            let publisher = Arc::new(
+                KvEventPublisher::new_with_local_indexer(
+                    endpoint, block_size, None, false, dp_rank, None,
+                )
+                .unwrap(),
+            );
+            on_ready(publisher.clone()).unwrap();
+            publisher
+        }
+    };
 
     // Exercise both real ZMQ subscription handshakes. Distinct warmup prompts
     // produce fresh stores even if an earlier event was dropped before connect.
@@ -191,7 +217,25 @@ pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32) {
     })
     .await
     .expect("eviction did not remove the prompt from the router index");
-    relay.shutdown();
-    cancel.cancel();
+
+    // Only the gRPC stream carries a clear, so this also proves which transport ran.
+    if let Some(clear_cache) = clear_cache {
+        clear_cache();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, events) = subscriber.next().await.unwrap().unwrap();
+                if events
+                    .iter()
+                    .any(|event| matches!(event.event.data, KvCacheEventData::Cleared))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the cache clear did not reach the router");
+    }
     engine.cleanup().await.unwrap();
+    relay.stop_and_wait().await.unwrap();
+    cancel.cancel();
 }

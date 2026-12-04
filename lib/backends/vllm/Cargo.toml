@@ -50,6 +50,8 @@ vllm-proto = { workspace = true }
 
 [dev-dependencies]
 prost-v14 = { workspace = true }
+rmp-serde = { workspace = true }
+serde_bytes = { workspace = true }
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-router-protocol = { workspace = true }
 tempfile = { workspace = true }

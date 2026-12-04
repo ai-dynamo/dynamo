@@ -8,6 +8,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
+use dynamo_backend_common::kv_events::{Subscribe, grpc_batches};
 use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
 use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
@@ -26,6 +27,8 @@ pub(crate) use dynamo_backend_common::transport::v14::{status_to_dynamo, stream_
 
 use crate::convert::TokenIdsPrompt;
 use crate::proto as pb;
+
+mod kv_event_proto;
 
 pub(crate) const CONTROL_SERVICE: &str = "vllm.Control";
 pub(crate) const INFERENCE_SERVICE: &str = "vllm.Inference";
@@ -198,6 +201,22 @@ impl VllmClient {
             .map(tonic::Response::into_inner)
             .map(|response| response.sources)
             .map_err(|status| status_to_dynamo("GetKvEventSources", status))
+    }
+
+    /// Opens rank `dp_rank`'s `SubscribeKvEvents` stream on each call.
+    pub(crate) fn kv_event_subscription(&self, dp_rank: u32) -> Subscribe {
+        let channel = self.pool.next_channel();
+        Box::new(move || {
+            let mut client = pb::kv_events_client::KvEventsClient::new(channel.clone())
+                .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE);
+            Box::pin(async move {
+                let request = pb::SubscribeKvEventsRequest {
+                    data_parallel_rank: dp_rank,
+                };
+                let response = client.subscribe_kv_events(request).await?;
+                Ok(grpc_batches(response.into_inner(), kv_event_proto::batch))
+            })
+        })
     }
 
     /// Abort by caller request ID. vLLM's GenerateStream producer does not
