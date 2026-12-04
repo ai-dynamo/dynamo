@@ -28,7 +28,7 @@ use crate::{
     RoutingHost, SelectionPolicySource,
     encoder_router::EncoderResultReleaseSupported,
     routing_host::{PrefillDispatch, cancelled_error},
-    session_affinity::{AffinityTarget, SessionAffinityMode},
+    session_affinity::{AffinityTarget, SessionAffinityMode, explicit_target_of},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
 };
 use dynamo_frontend_protocols::response_merge::{
@@ -39,7 +39,9 @@ use dynamo_frontend_protocols::{
     request_state::tracker::RequestPhase,
     worker::{
         llm_backend::{LLMEngineOutput, PreprocessedRequest},
-        preprocessor::{BootstrapInfo, ENCODER_RESULT_RELEASE_SUPPORTED, PrefillResult, TraceLink},
+        preprocessor::{
+            BootstrapInfo, ENCODER_RESULT_RELEASE_SUPPORTED, PrefillResult, RoutingHints, TraceLink,
+        },
     },
 };
 
@@ -203,6 +205,20 @@ fn prefill_activation_pending_error(model_name: &str, namespace: &str) -> anyhow
         .into()
 }
 
+/// Build the retryable error for a request that names a prefill worker and reaches a router
+/// with no prefill target. Engine selection checks the target first, and topology
+/// reconciliation can clear it before the request arrives here.
+fn prefill_target_missing_error(model_name: &str, namespace: &str) -> anyhow::Error {
+    DynamoError::builder()
+        .class(ErrorClass::WorkerUnavailable)
+        .message(format!(
+            "prefill routing for model {model_name} in namespace {namespace} has no target for \
+             the prefill worker that the request names"
+        ))
+        .build()
+        .into()
+}
+
 fn extract_bootstrap_info(params: &serde_json::Value) -> Option<BootstrapInfo> {
     let bootstrap_host = params.get("bootstrap_host")?.as_str()?.to_string();
     let bootstrap_port = u16::try_from(params.get("bootstrap_port")?.as_u64()?).ok()?;
@@ -331,12 +347,65 @@ struct PrefillBuildContext {
     task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
 }
 
+/// Limit routing hints to what the prefill hop reads: `prefill_worker_id` alone names its
+/// worker.
+///
+/// `backend_instance_id` names the decode worker here: the worker header sets it together
+/// with `decode_worker_id`. The prefill host falls back to it when the request names no
+/// prefill worker, so a request that names only its decode worker would pin the prefill
+/// hop to that ID as well, while engine selection treats the prefill worker as unnamed. A
+/// rank that came without a prefill worker belongs to the decode worker too.
+///
+/// The hop's request, the load probe that previews the hop and the retry check for a
+/// failed hop all read the hints through this one rule.
+fn prefill_hop_hints(routing: &mut RoutingHints) {
+    routing.backend_instance_id = None;
+    if routing.prefill_worker_id.is_none() {
+        routing.dp_rank = None;
+    }
+}
+
+/// The request of the prefill hop: the decode request, limited to one token, with the
+/// routing hints of [`prefill_hop_hints`].
+fn prefill_hop_request(req: &PreprocessedRequest) -> PreprocessedRequest {
+    let mut prefill_req = req.clone();
+    prefill_req.stop_conditions.max_tokens = Some(1);
+    if let Some(routing) = prefill_req.routing.as_mut() {
+        prefill_hop_hints(routing);
+    }
+    prefill_req
+}
+
+/// The worker that the prefill hop of `request` is pinned to, read from the request as the
+/// client sent it. `None` when the router selects the prefill worker.
+pub(crate) fn prefill_hop_target(request: &PreprocessedRequest) -> Result<Option<AffinityTarget>> {
+    let Some(routing) = request.routing.as_ref() else {
+        return Ok(None);
+    };
+    let mut hop = RoutingHints {
+        backend_instance_id: routing.backend_instance_id,
+        prefill_worker_id: routing.prefill_worker_id,
+        decode_worker_id: routing.decode_worker_id,
+        dp_rank: routing.dp_rank,
+        prefill_dp_rank: routing.prefill_dp_rank,
+        ..Default::default()
+    };
+    prefill_hop_hints(&mut hop);
+    explicit_target_of(Some(&hop), RequestPhase::Prefill)
+}
+
 pub trait PrefillRouterLifecycle: Send + Sync {
     fn set_target(&self, target: Option<WorkerSetTarget>);
     fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
         inspect(RouterTargetState::Pending)
     }
 
+    /// Whether the prefill hop of this router is bound to the group, whatever the state of
+    /// its binding. The default reads [`Self::available_worker_ids_for`], which answers
+    /// `Some` for a group the router targets, also while its binding is pending.
+    fn targets_group(&self, group_id: &str, endpoint: &EndpointId) -> bool {
+        self.available_worker_ids_for(group_id, endpoint).is_some()
+    }
     /// Returns `None` when this router does not target the group, and an empty
     /// set when it targets the endpoint but its binding is not yet available.
     fn available_worker_ids_for(
@@ -364,6 +433,13 @@ impl PrefillRouterLifecycle for PrefillRouter {
             Some(target_tx) => inspect(RouterTargetState::Active(target_tx.borrow().as_ref())),
             None => inspect(RouterTargetState::Active(None)),
         }
+    }
+
+    fn targets_group(&self, group_id: &str, endpoint: &EndpointId) -> bool {
+        self.target
+            .lock()
+            .as_ref()
+            .is_some_and(|target| target.matches_group(group_id, endpoint))
     }
 
     fn available_worker_ids_for(
@@ -489,13 +565,12 @@ impl
             && !requires_prefill
             && !(req.encoder_result.is_some() && engine_ctx.is_stopped())
         {
-            let conditional_request = context.map(|_| req);
+            let mut conditional_request = context.map(|_| req);
             match self
-                .plan_conditional_disagg_decode(&conditional_request, &request_id)
+                .plan_conditional_disagg_decode(&mut conditional_request, &request_id)
                 .await
             {
                 Ok(Some(decision)) => {
-                    let mut conditional_request = conditional_request;
                     conditional_request.ensure_tracker();
                     if let Some(ref tracker) = conditional_request.tracker {
                         let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
@@ -591,6 +666,20 @@ impl PrefillRouter {
         request: &PreprocessedRequest,
         encoder_result_requires_prefill: bool,
     ) -> Result<()> {
+        // The decode backend would answer without the prefill worker that the request names.
+        // Engine selection checks the prefill target first, and topology reconciliation can
+        // clear it before the request arrives here or while it waits at the phase barrier.
+        if !self.is_query_only(request)
+            && request
+                .routing
+                .as_ref()
+                .is_some_and(|routing| routing.prefill_worker_id.is_some())
+        {
+            return Err(prefill_target_missing_error(
+                &self.model_name,
+                &self.namespace,
+            ));
+        }
         if encoder_result_requires_prefill
             && request.encoder_result.is_some()
             && !self.is_query_only(request)
@@ -776,8 +865,7 @@ impl PrefillRouter {
         let prefill_phase_barrier = tracker.set_phase(RequestPhase::Prefill).await;
         handoff.check_cancellation(engine_ctx.as_ref())?;
 
-        let mut prefill_req = req.clone();
-        prefill_req.stop_conditions.max_tokens = Some(1);
+        let prefill_req = prefill_hop_request(&req);
         let mut prefill_context = independent_prefill_context(prefill_req, &context)?;
         if let Some(session_affinity) = session_affinity {
             prefill_context.insert(
@@ -1242,6 +1330,43 @@ mod tests {
         assert_eq!(host.requests.load(Ordering::Relaxed), 1);
     }
 
+    /// Engine selection checks that the prefill hop targets the named prefill worker's
+    /// WorkerSet, and topology reconciliation can clear the target before the request
+    /// reaches this router. The decode backend would then answer without that worker.
+    #[tokio::test]
+    async fn cleared_target_refuses_a_request_that_names_a_prefill_worker() {
+        let router = fresh_decode_router();
+        mark_target_pending(&router);
+        router.set_target(None);
+        assert!(matches!(
+            router.activation_snapshot(),
+            ActivationSnapshot::Untargeted
+        ));
+
+        let host = Arc::new(CountingDecodeHost::default());
+        let mut request = inference_request();
+        request.routing_mut().prefill_worker_id = Some(8);
+        let error = router
+            .generate(SingleIn::new(request), host.clone())
+            .await
+            .expect_err("decode must not answer for the named prefill worker");
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::WorkerUnavailable], &[]),
+            "expected WorkerUnavailable so the error maps to a retryable 503, got: {error}"
+        );
+        assert!(crate::migration::is_migratable(error.as_ref()));
+        assert_eq!(host.requests.load(Ordering::Relaxed), 0);
+
+        // The generic worker ID names no prefill worker, so the request passes through.
+        let mut request = inference_request();
+        request.routing_mut().backend_instance_id = Some(7);
+        router
+            .generate(SingleIn::new(request), host.clone())
+            .await
+            .expect("a request with no named prefill worker passes through");
+        assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test]
     async fn pending_target_still_serves_query_only_requests() {
         // Only KV routing interprets the annotation as a worker lookup.
@@ -1294,6 +1419,90 @@ mod tests {
             "expected WorkerUnavailable after a mid-flight target replacement, got: {error}"
         );
         assert_eq!(host.requests.load(Ordering::Relaxed), 0);
+    }
+
+    /// The same gap, with the target cleared instead of replaced. A request that names a
+    /// prefill worker must not be answered by the decode backend alone, and a request that
+    /// names none still passes through.
+    #[tokio::test(start_paused = true)]
+    async fn target_cleared_mid_flight_refuses_a_request_that_names_a_prefill_worker() {
+        for names_prefill_worker in [true, false] {
+            let router = fresh_decode_router();
+            router.lifecycle.store(
+                PrefillLifecycleState::Active as u8,
+                std::sync::atomic::Ordering::Release,
+            );
+            let tracker = Arc::new(RequestTracker::new());
+            let barrier = tracker.set_phase(RequestPhase::Prefill).await;
+            let mut request = inference_request();
+            request.tracker = Some(tracker.clone());
+            if names_prefill_worker {
+                request.routing_mut().prefill_worker_id = Some(8);
+            }
+
+            let host = Arc::new(CountingDecodeHost::default());
+            let in_flight = tokio::spawn({
+                let router = router.clone();
+                let host = host.clone();
+                async move { router.generate(SingleIn::new(request), host).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+            router.set_target(None);
+            assert!(matches!(
+                router.activation_snapshot(),
+                ActivationSnapshot::Untargeted
+            ));
+            drop(barrier);
+
+            let result = in_flight.await.unwrap();
+            if names_prefill_worker {
+                let error = match result {
+                    Ok(_) => panic!("decode answered for the named prefill worker"),
+                    Err(error) => error,
+                };
+                assert!(
+                    match_error_chain(error.as_ref(), &[ErrorType::WorkerUnavailable], &[]),
+                    "expected WorkerUnavailable, got: {error}"
+                );
+                assert_eq!(host.requests.load(Ordering::Relaxed), 0);
+            } else {
+                result.expect("a request that names no prefill worker passes through");
+                assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
+    /// A request that names only its decode worker leaves the prefill hop unpinned, as engine
+    /// selection reads it. The worker header sets `backend_instance_id` too, and the prefill
+    /// host would take that as its own target.
+    #[test]
+    fn prefill_hop_request_names_a_prefill_worker_with_prefill_worker_id_alone() {
+        use crate::session_affinity::explicit_target;
+
+        let mut request = inference_request();
+        let routing = request.routing_mut();
+        routing.backend_instance_id = Some(7);
+        routing.decode_worker_id = Some(7);
+        routing.dp_rank = Some(1);
+
+        let hop = prefill_hop_request(&request);
+        assert_eq!(hop.stop_conditions.max_tokens, Some(1));
+        assert_eq!(explicit_target(&hop, RequestPhase::Prefill).unwrap(), None);
+        // The decode request still names its worker and rank.
+        let decode = explicit_target(&request, RequestPhase::Decode)
+            .unwrap()
+            .unwrap();
+        assert_eq!((decode.worker_id, decode.dp_rank), (7, Some(1)));
+
+        // A prefill worker that the request names stays, with its own rank.
+        let routing = request.routing_mut();
+        routing.prefill_worker_id = Some(8);
+        routing.prefill_dp_rank = Some(2);
+        let prefill = explicit_target(&prefill_hop_request(&request), RequestPhase::Prefill)
+            .unwrap()
+            .unwrap();
+        assert_eq!((prefill.worker_id, prefill.dp_rank), (8, Some(2)));
     }
 
     #[test]

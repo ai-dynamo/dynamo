@@ -88,6 +88,7 @@ pub async fn completion_response_stream(
     // todo - error handling should be more robust
     let (engine, parsing_options) = state
         .manager()
+        // A KServe request cannot name a worker, because its conversion sets no `nvext`.
         .get_completions_engine_with_parsing(model)
         .map_err(|e| match e {
             dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {

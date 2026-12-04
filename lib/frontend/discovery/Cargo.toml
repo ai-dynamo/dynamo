@@ -45,6 +45,7 @@ dynamo-decisions = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-tokenizers = { workspace = true }
 futures = { workspace = true }
+http = { workspace = true }
 libc = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }

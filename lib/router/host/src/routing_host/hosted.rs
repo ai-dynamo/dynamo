@@ -160,14 +160,7 @@ impl RoutingHost {
             && !is_direct
             && self.inner.client.is_instance_discovered(pin.worker_id)
         {
-            self.inner
-                .ensure_dispatchable(pin.worker_id)
-                .map_err(|error| {
-                    DynamoError::builder()
-                        .error_type(ErrorType::CannotConnect)
-                        .message(error.to_string())
-                        .build()
-                })?;
+            self.inner.ensure_dispatchable(pin.worker_id)?;
         }
         // A request that names its worker reaches that worker whether it is ready or not. Its
         // candidates come from the dispatchable instances, and the named worker is free unless

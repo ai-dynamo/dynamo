@@ -57,6 +57,7 @@ use super::{
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
+use dynamo_discovery::NamedWorkers;
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
     agent_context_header_values_for_session,
@@ -641,6 +642,9 @@ impl ErrorMessage {
             dynamo_discovery::ModelManagerError::ModelUnavailable(model) => {
                 Self::service_unavailable_with_body(model_not_ready_message(model))
             }
+            // The request names a worker that the model does not have. The routing host
+            // answers the same for a discovered worker set.
+            dynamo_discovery::ModelManagerError::UnknownWorker { .. } => Self::bad_request(e),
             _ => Self::model_not_found(),
         }
     }
@@ -1372,7 +1376,11 @@ async fn handler_completions(
 
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
-    check_model_serving_ready(&state, &request.inner.model)?;
+    check_model_serving_ready_for(
+        &state,
+        &request.inner.model,
+        NamedWorkers::from_request(request.nvext.as_ref(), &headers, state.nvext_enabled()),
+    )?;
 
     if !state.nvext_enabled() {
         warn_nvext_disabled(
@@ -1517,7 +1525,10 @@ async fn completions_single(
     let nvtx_lookup = dynamo_nvtx_range!("frontend.http.completions.engine_lookup");
     let (engine, parsing_options) = state
         .manager()
-        .get_completions_engine_with_parsing(&model)
+        .get_named_completions_engine_with_parsing(
+            &model,
+            NamedWorkers::from_nvext(request.nvext.as_ref()),
+        )
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -1837,7 +1848,10 @@ async fn completions_batch(
     let nvtx_lookup = dynamo_nvtx_range!("frontend.http.completions.engine_lookup");
     let (engine, parsing_options) = state
         .manager()
-        .get_completions_engine_with_parsing(&model)
+        .get_named_completions_engine_with_parsing(
+            &model,
+            NamedWorkers::from_nvext(request.nvext.as_ref()),
+        )
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -2796,7 +2810,11 @@ async fn handler_chat_completions(
     }
     let resolved_model = resolve_request_model(&request.inner.model, template.as_ref());
     if !resolved_model.is_empty()
-        && let Err(error) = check_model_serving_ready(&state, resolved_model)
+        && let Err(error) = check_model_serving_ready_for(
+            &state,
+            resolved_model,
+            NamedWorkers::from_request(request.nvext.as_ref(), &headers, state.nvext_enabled()),
+        )
     {
         lifecycle_request.record_session(&request_id, None);
         terminal.finish(terminal_outcome_for_error_response(&error));
@@ -4394,14 +4412,18 @@ async fn chat_completions(
     let (model, engine_selection) = if dynamo_preprocessor::has_custom_content(request.content()) {
         state
             .manager()
-            .get_chat_completions_selection_for_capability(
+            .get_named_chat_completions_selection_for_capability(
                 &model,
                 dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
+                NamedWorkers::from_nvext(request.nvext.as_ref()),
             )
     } else {
         state
             .manager()
-            .get_chat_completions_selection(&model)
+            .get_named_chat_completions_selection(
+                &model,
+                NamedWorkers::from_nvext(request.nvext.as_ref()),
+            )
             .map(Some)
     }
     .map_err(|e| ErrorMessage::from_model_error(&e))
@@ -5072,7 +5094,11 @@ async fn handler_responses(
         template.as_ref(),
     );
     if !resolved_model.is_empty() {
-        check_model_serving_ready(&state, resolved_model)?;
+        check_model_serving_ready_for(
+            &state,
+            resolved_model,
+            NamedWorkers::from_request(request.nvext.as_ref(), &headers, state.nvext_enabled()),
+        )?;
     }
 
     if !state.nvext_enabled() {
@@ -5216,7 +5242,10 @@ async fn responses(
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
-    let engine_selection = state.manager().get_chat_completions_selection(&model);
+    let engine_selection = state.manager().get_named_chat_completions_selection(
+        &model,
+        NamedWorkers::from_nvext(request.nvext.as_ref()),
+    );
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
     }
@@ -5779,12 +5808,22 @@ pub(crate) fn check_model_serving_ready(
     state: &Arc<service_v2::State>,
     model_name: &str,
 ) -> Result<(), ErrorResponse> {
+    check_model_serving_ready_for(state, model_name, NamedWorkers::default())
+}
+
+/// [`check_model_serving_ready`] for a request that may name its worker. Such a request is
+/// served while the named worker is unready, when no worker of the model is routable yet.
+pub(crate) fn check_model_serving_ready_for(
+    state: &Arc<service_v2::State>,
+    model_name: &str,
+    named: NamedWorkers,
+) -> Result<(), ErrorResponse> {
     let Some(model) = state.manager().get_committed_model(model_name) else {
         // Not committed — let the per-endpoint engine accessor produce the
         // canonical 404. The readiness gate has nothing to say.
         return Ok(());
     };
-    if model.has_ready_workers() {
+    if model.has_ready_workers_for(named) {
         return Ok(());
     }
     Err(ErrorMessage::service_unavailable_with_body(
@@ -9732,6 +9771,22 @@ mod tests {
         );
     }
 
+    /// A request that names a worker that local fault detection has inhibited, or that
+    /// leaves before dispatch, fails with `CannotConnect` before anything is sent. The
+    /// client gets a retryable 503, not a 500.
+    #[test]
+    fn test_unreachable_named_worker_is_service_unavailable() {
+        use dynamo_runtime::error::{DynamoError, ErrorType};
+
+        let error: anyhow::Error = DynamoError::builder()
+            .error_type(ErrorType::CannotConnect)
+            .message("instance_id=7 not found for endpoint ns/workers/generate")
+            .build()
+            .into();
+        let response = ErrorMessage::from_anyhow(error, BACKUP_ERROR_MESSAGE);
+        assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     /// A transport wrapper and its typed backend cause both use semantic classes.
     /// EngineShutdown and the untyped CannotConnect wrapper normalize to Unavailable.
     #[test]
@@ -11577,6 +11632,16 @@ mod tests {
         assert_eq!(
             ErrorMessage::from_model_error(&unavailable).0,
             StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // A request that names a worker the model does not have is the client's error.
+        let unknown_worker = ModelManagerError::UnknownWorker {
+            model: "x".to_string(),
+            worker: 999,
+        };
+        assert_eq!(
+            ErrorMessage::from_model_error(&unknown_worker).0,
+            StatusCode::BAD_REQUEST
         );
     }
 

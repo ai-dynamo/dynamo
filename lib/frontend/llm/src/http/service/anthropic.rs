@@ -485,12 +485,13 @@ async fn handler_anthropic_messages(
             .into_marked_response(&mut inflight_guard));
         }
     }
-    let engine_selection = state
-        .manager()
-        .get_chat_completions_selection(resolved_model);
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
+    let engine_selection = state.manager().get_named_chat_completions_selection(
+        resolved_model,
+        named_workers(&request, &headers, state.nvext_enabled()),
+    );
     if engine_selection
         .as_ref()
         .is_ok_and(|(_, selected)| selected.omit_images)
@@ -648,6 +649,11 @@ async fn anthropic_messages(
             ErrorType::Unavailable,
         )
         .into_marked_response(&mut inflight_guard),
+        // The request names a worker that the model does not have.
+        error @ dynamo_discovery::ModelManagerError::UnknownWorker { .. } => {
+            AnthropicHandlerError::validation(error.to_string())
+                .into_marked_response(&mut inflight_guard)
+        }
         _ => AnthropicHandlerError::new(
             ErrorClass::NotFound,
             StatusCode::NOT_FOUND,
@@ -1378,6 +1384,43 @@ fn apply_anthropic_template_args(
     }
 }
 
+/// The workers the request names, read before its `nvext` is converted. Only the worker IDs
+/// are read: the rest of the extension, which can carry every prompt token, is neither
+/// copied nor parsed here. A malformed `nvext` names nothing and is rejected by the
+/// conversion that follows. A positional `nvext` is parsed whole, so the lookup names the
+/// worker that the conversion dispatches to.
+fn named_workers(
+    request: &AnthropicCreateMessageRequest,
+    headers: &HeaderMap,
+    nvext_enabled: bool,
+) -> dynamo_discovery::NamedWorkers {
+    use dynamo_frontend_protocols::nvext::{NvExt, parse_nvext};
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct WorkerIds {
+        backend_instance_id: Option<u64>,
+        decode_worker_id: Option<u64>,
+        prefill_worker_id: Option<u64>,
+    }
+
+    let nvext = request.nvext.as_ref().and_then(|nvext| {
+        // The two structs agree on a JSON object. They read a positional `nvext` by field
+        // order, which differs, so that rare shape is parsed whole, as the conversion does.
+        if !nvext.is_object() {
+            return parse_nvext(Some(nvext.clone())).ok().flatten();
+        }
+        let ids = WorkerIds::deserialize(nvext).ok()?;
+        Some(NvExt {
+            backend_instance_id: ids.backend_instance_id,
+            decode_worker_id: ids.decode_worker_id,
+            prefill_worker_id: ids.prefill_worker_id,
+            ..Default::default()
+        })
+    });
+    dynamo_discovery::NamedWorkers::from_request(nvext.as_ref(), headers, nvext_enabled)
+}
+
 fn apply_anthropic_nvext_policy(
     request: &mut NvCreateChatCompletionRequest,
     headers: &HeaderMap,
@@ -1699,6 +1742,88 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn named_workers_reads_the_worker_ids_alone() {
+        use dynamo_discovery::NamedWorkers;
+
+        let headers = HeaderMap::new();
+        // No worker is named, whatever else the extension carries.
+        assert_eq!(
+            named_workers(&request_with_nvext(), &headers, true),
+            NamedWorkers::default()
+        );
+
+        let mut request = request_with_nvext();
+        request.nvext = Some(serde_json::json!({
+            "token_data": vec![42u32; 1024],
+            "decode_worker_id": 7,
+            "prefill_worker_id": 8,
+            "backend_instance_id": 9,
+        }));
+        let named = NamedWorkers {
+            worker: Some(7),
+            prefill: Some(8),
+        };
+        assert_eq!(named_workers(&request, &headers, true), named);
+        // The IDs are the ones the conversion that follows gives the request.
+        let nvext = dynamo_frontend_protocols::nvext::parse_nvext(request.nvext.clone()).unwrap();
+        assert_eq!(NamedWorkers::from_nvext(nvext.as_ref()), named);
+        assert_eq!(
+            named_workers(&request, &headers, false),
+            NamedWorkers::default()
+        );
+
+        // The routing headers win, as they do in the merge that follows.
+        let mut worker_header = HeaderMap::new();
+        worker_header.insert(
+            dynamo_frontend_protocols::nvext::HEADER_WORKER_INSTANCE_ID,
+            "9".parse().unwrap(),
+        );
+        assert_eq!(
+            named_workers(&request, &worker_header, true),
+            NamedWorkers {
+                worker: Some(9),
+                prefill: Some(8),
+            }
+        );
+
+        // A malformed extension names nothing here; the conversion rejects it.
+        request.nvext = Some(serde_json::json!({"backend_instance_id": "seven"}));
+        assert_eq!(
+            named_workers(&request, &headers, true),
+            NamedWorkers::default()
+        );
+        request.nvext = Some(serde_json::json!("not an object"));
+        assert_eq!(
+            named_workers(&request, &headers, true),
+            NamedWorkers::default()
+        );
+
+        // A positional `nvext` names the worker that the conversion will dispatch to. Its
+        // fourth element is `backend_instance_id`.
+        request.nvext = Some(serde_json::json!([null, null, null, 42]));
+        let nvext = dynamo_frontend_protocols::nvext::parse_nvext(request.nvext.clone()).unwrap();
+        assert_eq!(nvext.as_ref().unwrap().backend_instance_id, Some(42));
+        assert_eq!(
+            named_workers(&request, &headers, true),
+            NamedWorkers::from_nvext(nvext.as_ref())
+        );
+        assert_eq!(
+            named_workers(&request, &headers, true),
+            NamedWorkers {
+                worker: Some(42),
+                prefill: None,
+            }
+        );
+        // One the conversion rejects names nothing.
+        request.nvext = Some(serde_json::json!([7, null, null]));
+        assert!(dynamo_frontend_protocols::nvext::parse_nvext(request.nvext.clone()).is_err());
+        assert_eq!(
+            named_workers(&request, &headers, true),
+            NamedWorkers::default()
+        );
     }
 
     #[tokio::test]

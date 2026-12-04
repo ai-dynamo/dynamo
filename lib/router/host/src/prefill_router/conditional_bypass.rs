@@ -49,7 +49,7 @@ impl PrefillRouter {
     /// chooses local decode.
     pub(super) async fn plan_conditional_disagg_decode(
         &self,
-        request: &SingleIn<PreprocessedRequest>,
+        request: &mut SingleIn<PreprocessedRequest>,
         request_id: &str,
     ) -> Result<Option<ConditionalDisaggDecodeDecision>> {
         let has_raw_media = request.encoder_result.is_none()
@@ -194,9 +194,15 @@ impl PrefillRouter {
         Ok(None)
     }
 
-    async fn peek_prefill_chosen_worker_busy(
+    /// Whether the prefill worker the hop would select is busy.
+    ///
+    /// The probe previews the prefill hop, so it reads the hints of the hop's request: a
+    /// generic worker ID, and a rank that came without a prefill worker, name the decode
+    /// worker and leave the hop unpinned. The decode route that follows reads those hints,
+    /// so they are put back.
+    pub(super) async fn peek_prefill_chosen_worker_busy(
         &self,
-        request: &SingleIn<PreprocessedRequest>,
+        request: &mut SingleIn<PreprocessedRequest>,
     ) -> Result<Option<bool>> {
         let Some(threshold) = self.conditional_disagg_prefill_busy_threshold else {
             return Ok(None);
@@ -204,12 +210,19 @@ impl PrefillRouter {
         let Some(binding) = self.binding() else {
             return Ok(None);
         };
-        Ok(Some(
-            binding
-                .router
-                .prefill_worker_busy(request, threshold)
-                .await?,
-        ))
+        let decode_hints = request.routing.as_mut().map(|routing| {
+            let hints = (routing.backend_instance_id, routing.dp_rank);
+            super::prefill_hop_hints(routing);
+            hints
+        });
+        let busy = binding.router.prefill_worker_busy(request, threshold).await;
+        if let (Some(routing), Some((backend_instance_id, dp_rank))) =
+            (request.routing.as_mut(), decode_hints)
+        {
+            routing.backend_instance_id = backend_instance_id;
+            routing.dp_rank = dp_rank;
+        }
+        Ok(Some(busy?))
     }
 }
 

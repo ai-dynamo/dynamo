@@ -1027,6 +1027,56 @@ pub(crate) async fn reject_stale_media_plan(
     error
 }
 
+/// The prefill load probe previews the prefill hop, so a request that names only its decode
+/// worker leaves it unpinned. The worker header sets `backend_instance_id` and the rank too,
+/// which the prefill host reads as its own target on the request the client sent.
+#[tokio::test]
+async fn prefill_load_probe_reads_the_hints_of_the_prefill_hop() {
+    let fixture = ConditionalFixture::new("prefill-probe-hop-hints").await;
+    let router = active_conditional_router_with(KvRouterConfig {
+        conditional_disagg_enabled: true,
+        conditional_disagg_prefill_busy_threshold: Some(0.5),
+        ..Default::default()
+    });
+    router.set_test_binding(Some(fixture.binding(false)));
+
+    let mut request = SingleIn::new(inference_request());
+    let decode_hints = RoutingHints {
+        backend_instance_id: Some(u64::MAX),
+        decode_worker_id: Some(u64::MAX),
+        dp_rank: Some(0),
+        ..Default::default()
+    };
+    request.routing = Some(decode_hints.clone());
+
+    // The prefill host does not know the decode worker, so a probe of the request as the
+    // client sent it reports no load.
+    assert!(
+        fixture
+            .host
+            .prefill_worker_busy(&request, 0.5)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        router
+            .peek_prefill_chosen_worker_busy(&mut request)
+            .await
+            .unwrap(),
+        Some(false)
+    );
+
+    // The decode route that follows still reads the hints of the caller.
+    let routing = request.routing.as_ref().unwrap();
+    assert_eq!(
+        routing.backend_instance_id,
+        decode_hints.backend_instance_id
+    );
+    assert_eq!(routing.decode_worker_id, decode_hints.decode_worker_id);
+    assert_eq!(routing.dp_rank, decode_hints.dp_rank);
+    fixture.runtime.shutdown();
+}
+
 #[tokio::test]
 async fn changed_prefill_binding_after_decode_tracking_aborts_before_dispatch() {
     for encoded in [false, true] {
@@ -1053,9 +1103,10 @@ async fn changed_prefill_binding_after_decode_tracking_aborts_before_dispatch() 
         {
             let _permit = tracker.set_phase(RequestPhase::Decode).await;
         }
+        let request_id = request.id().to_string();
         let decision = fixture
             .router
-            .plan_conditional_disagg_decode(&request, request.id())
+            .plan_conditional_disagg_decode(&mut request, &request_id)
             .await
             .unwrap()
             .expect("optional Prefill permits a media bypass");

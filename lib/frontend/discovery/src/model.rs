@@ -183,6 +183,112 @@ struct NamespaceReadinessEval {
 
 type WorkerSetMap = HashMap<String, Arc<WorkerSet>>;
 
+/// The workers a request names, through `nvext` or the routing headers.
+///
+/// A request that names a worker is served by the worker set that owns it, even while the
+/// worker is unready and so adds nothing to that set's weight or
+/// readiness.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NamedWorkers {
+    /// The decode or aggregated worker: `decode_worker_id`, else `backend_instance_id`.
+    pub worker: Option<u64>,
+    /// The prefill worker: `prefill_worker_id`. The generic `backend_instance_id` names no
+    /// prefill worker. The worker header sets it on every request that names a decode
+    /// worker, and the prefill router reads `prefill_worker_id` alone when it decides
+    /// whether a request has a preselected prefill worker.
+    pub prefill: Option<u64>,
+}
+
+impl NamedWorkers {
+    /// The workers `nvext` names, once the frontend has merged the routing headers into it.
+    pub fn from_nvext(nvext: Option<&dynamo_frontend_protocols::nvext::NvExt>) -> Self {
+        let Some(nvext) = nvext else {
+            return Self::default();
+        };
+        Self {
+            worker: nvext.decode_worker_id.or(nvext.backend_instance_id),
+            prefill: nvext.prefill_worker_id,
+        }
+    }
+
+    /// The workers a request names before the frontend has merged the routing headers into
+    /// its `nvext`. Headers win, as they do in that merge. Names nothing when client `nvext`
+    /// is disabled.
+    pub fn from_request(
+        nvext: Option<&dynamo_frontend_protocols::nvext::NvExt>,
+        headers: &http::HeaderMap,
+        nvext_enabled: bool,
+    ) -> Self {
+        if !nvext_enabled {
+            return Self::default();
+        }
+        let body = Self::from_nvext(nvext);
+        let (worker, prefill) = dynamo_frontend_protocols::nvext::worker_id_headers(headers);
+        Self {
+            worker: worker.or(body.worker),
+            prefill: prefill.or(body.prefill),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.worker.is_none() && self.prefill.is_none()
+    }
+
+    /// The worker the request names for the role of `worker_set`: the prefill worker for a
+    /// Prefill WorkerSet, the decode or aggregated worker for any other. An instance ID
+    /// belongs to a runtime, and one runtime can serve both roles, so the ID alone does not
+    /// say which role the request names.
+    fn named_for(&self, worker_set: &WorkerSet) -> Option<u64> {
+        if is_prefill_set(worker_set) {
+            self.prefill
+        } else {
+            self.worker
+        }
+    }
+
+    /// Whether `worker_set` owns the worker the request names for its role. Ownership is
+    /// discovery membership, so a worker that local fault detection has inhibited keeps its
+    /// owner: the owner refuses the request, and no WorkerSet that does not know the worker
+    /// is selected in its place.
+    fn owned_by(&self, worker_set: &WorkerSet) -> bool {
+        self.named_for(worker_set)
+            .is_some_and(|worker_id| worker_set.owns_worker(worker_id))
+    }
+
+    /// Whether the request names, for the role of `worker_set`, a worker of that set it can
+    /// be dispatched to.
+    fn names(&self, worker_set: &WorkerSet) -> bool {
+        self.named_for(worker_set)
+            .is_some_and(|worker_id| worker_set.has_dispatchable_worker(worker_id))
+    }
+
+    /// How many workers of `worker_set` this request can use: the routable ones, and the
+    /// unready ones too when the request names a worker of the set. A worker type the request
+    /// does not name is selected automatically, so its unready workers do not count.
+    fn usable_workers(&self, worker_set: &WorkerSet) -> usize {
+        if self.names(worker_set) {
+            worker_set.dispatchable_worker_count()
+        } else {
+            worker_set.worker_count()
+        }
+    }
+}
+
+fn is_prefill_set(worker_set: &WorkerSet) -> bool {
+    worker_set.card().effective_worker_type()
+        == dynamo_router_protocol::worker_type::WorkerType::Prefill
+}
+
+/// How a request that names workers is served. See [`Model::resolve_named`].
+enum NamedSelection<'a> {
+    /// The request names no prefill worker, and no WorkerSet owns the decode or aggregated
+    /// worker it names, so the request is selected as any other.
+    Unowned,
+    /// The WorkerSets that serve the request. Empty when the WorkerSets that own the named
+    /// workers cannot serve it, as when local fault detection has inhibited a named worker.
+    Owned(Vec<&'a WorkerSet>),
+}
+
 /// A named model backed by one or more WorkerSets.
 pub struct Model {
     name: String,
@@ -519,17 +625,28 @@ impl Model {
     /// the same `needs`). A legacy card (no `worker_type`) bypasses the strict
     /// check: ready iff any worker is live. Empty `wsets` is not ready.
     fn evaluate_namespace(&self, wsets: &[&WorkerSet]) -> NamespaceReadinessEval {
+        self.evaluate_namespace_counting(wsets, WorkerSet::worker_count)
+    }
+
+    /// [`Self::evaluate_namespace`] with `count_workers` deciding how many workers of a
+    /// WorkerSet are live. Automatic routing counts the routable workers. A request that
+    /// names its worker also counts the unready ones.
+    fn evaluate_namespace_counting(
+        &self,
+        wsets: &[&WorkerSet],
+        count_workers: impl Fn(&WorkerSet) -> usize,
+    ) -> NamespaceReadinessEval {
         let units = wsets
             .iter()
             .map(|ws| match Self::ws_type_and_needs(ws) {
                 Some((worker_type, needs)) => dynamo_model_card::readiness::ReadinessUnit {
                     worker_type: Some(worker_type),
-                    live_count: ws.worker_count(),
+                    live_count: count_workers(ws),
                     needs,
                 },
                 None => dynamo_model_card::readiness::ReadinessUnit {
                     worker_type: None,
-                    live_count: ws.worker_count(),
+                    live_count: count_workers(ws),
                     needs: Vec::new(),
                 },
             })
@@ -562,6 +679,123 @@ impl Model {
     /// serve traffic.
     pub fn has_ready_workers(&self) -> bool {
         self.first_ready_workers().is_some()
+    }
+
+    /// Whether this model can serve a request that names `named`.
+    ///
+    /// A request that names a worker some WorkerSet owns is served by that worker's namespace
+    /// or not at all: another namespace that is ready does not make the request servable. A
+    /// request that names a prefill worker that no WorkerSet owns is not servable either. A
+    /// request that names no worker, or a decode or aggregated worker that no WorkerSet
+    /// owns, is ready as any other.
+    pub fn has_ready_workers_for(&self, named: NamedWorkers) -> bool {
+        if named.is_empty() {
+            return self.has_ready_workers();
+        }
+        match self.resolve_named(&self.worker_sets.load(), named) {
+            NamedSelection::Unowned => self.has_ready_workers(),
+            NamedSelection::Owned(serving) => serving.iter().any(|ws| named.usable_workers(ws) > 0),
+        }
+    }
+
+    /// Find the WorkerSets that serve a request that names `named`.
+    ///
+    /// One pass over the WorkerSets finds the owners of the named workers and groups the
+    /// WorkerSets by namespace. An instance ID
+    /// belongs to a runtime, so several WorkerSets can own one worker, one for each endpoint
+    /// that the runtime serves. All of them stay candidates, and the engine lookup chooses
+    /// the ones with the requested endpoint.
+    ///
+    /// A WorkerSet owns a worker it has discovered. It is a candidate only while it can
+    /// dispatch to that worker. A named worker that local fault detection has inhibited in
+    /// every owner leaves the request with no candidate: its owner refuses it, and it is not
+    /// selected as a request for a worker nothing owns.
+    ///
+    /// Readiness is evaluated in the owners' namespaces alone, with the unready workers of the
+    /// named WorkerSets counted. See [`NamedWorkers::usable_workers`]. The WorkerSets that
+    /// own the named decode or aggregated worker serve the request. A request that names
+    /// only a prefill worker is served by any WorkerSet of that worker's namespace.
+    ///
+    /// Either way, a request that names a prefill worker is served only through a prefill
+    /// hop that is bound to a WorkerSet that owns that worker. An aggregated pipeline, and a
+    /// decode pipeline whose prefill target topology reconciliation has cleared, answer
+    /// without the prefill worker. Neither is a candidate, and neither is a pipeline of any
+    /// kind when no WorkerSet owns the named prefill worker.
+    fn resolve_named<'a>(
+        &self,
+        worker_sets: &'a WorkerSetMap,
+        named: NamedWorkers,
+    ) -> NamedSelection<'a> {
+        // The owners that can dispatch to the worker the request names for their role.
+        let mut serving_owners = Vec::new();
+        let mut prefill_owners = Vec::new();
+        // Whether a WorkerSet owns the named decode or aggregated worker, dispatchable or not.
+        let mut worker_is_owned = false;
+        // Grouped in the same traversal that finds the owners, for the readiness of the
+        // owners' namespaces below.
+        let mut by_namespace: HashMap<&str, Vec<&WorkerSet>> = HashMap::new();
+        for ws in worker_sets.values().map(Arc::as_ref) {
+            by_namespace.entry(ws.namespace()).or_default().push(ws);
+            if !named.owned_by(ws) {
+                continue;
+            }
+            let prefill = is_prefill_set(ws);
+            worker_is_owned |= !prefill;
+            if !named.names(ws) {
+                continue;
+            }
+            if prefill {
+                prefill_owners.push(ws);
+            } else {
+                serving_owners.push(ws);
+            }
+        }
+        if named.prefill.is_some() && prefill_owners.is_empty() {
+            return NamedSelection::Owned(Vec::new());
+        }
+        if worker_is_owned && serving_owners.is_empty() {
+            return NamedSelection::Owned(Vec::new());
+        }
+        let owners = if serving_owners.is_empty() {
+            &prefill_owners
+        } else {
+            &serving_owners
+        };
+        let mut namespaces: Vec<&str> = owners.iter().map(|ws| ws.namespace()).collect();
+        if namespaces.is_empty() {
+            return NamedSelection::Unowned;
+        }
+        namespaces.sort_unstable();
+        namespaces.dedup();
+
+        let mut serving = Vec::new();
+        for namespace in namespaces {
+            let in_namespace = by_namespace.remove(namespace).unwrap_or_default();
+            if !self
+                .evaluate_namespace_counting(&in_namespace, |ws| named.usable_workers(ws))
+                .ready
+            {
+                continue;
+            }
+            // A decode worker and a prefill worker of two namespaces are not one pipeline.
+            let reaches_prefill = |ws: &WorkerSet| {
+                named.prefill.is_none()
+                    || prefill_owners.iter().any(|prefill| {
+                        prefill.namespace() == namespace && ws.prefill_hop_targets(prefill)
+                    })
+            };
+            let candidates = if serving_owners.is_empty() {
+                in_namespace
+            } else {
+                serving_owners
+                    .iter()
+                    .copied()
+                    .filter(|ws| ws.namespace() == namespace)
+                    .collect()
+            };
+            serving.extend(candidates.into_iter().filter(|ws| reaches_prefill(ws)));
+        }
+        NamedSelection::Owned(serving)
     }
 
     /// Structured per-namespace worker readiness for this model — the data
@@ -911,12 +1145,21 @@ impl Model {
     pub fn get_chat_engine_with_parsing(
         &self,
     ) -> Result<(OpenAIChatCompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
-        self.get_chat_engine_with_input_policy()
+        self.get_named_chat_engine_with_parsing(NamedWorkers::default())
+    }
+
+    /// [`Self::get_chat_engine_with_parsing`] for a request that may name its worker.
+    pub fn get_named_chat_engine_with_parsing(
+        &self,
+        named: NamedWorkers,
+    ) -> Result<(OpenAIChatCompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
+        self.get_chat_engine_with_input_policy(named)
             .map(|(engine, parsing, _)| (engine, parsing))
     }
 
     pub(crate) fn get_chat_engine_with_input_policy(
         &self,
+        named: NamedWorkers,
     ) -> Result<
         (
             OpenAIChatCompletionsStreamingEngine,
@@ -925,25 +1168,27 @@ impl Model {
         ),
         ModelManagerError,
     > {
-        self.select_worker_set_with(|ws| {
+        self.select_worker_set_for(named, |ws| {
             ws.chat_engine
                 .clone()
                 .map(|engine| (engine, ws.parsing_options(), ws.input_policy()))
         })
-        .ok_or_else(|| self.engine_error(self.has_chat_engine()))
+        .ok_or_else(|| self.named_engine_error(named, self.has_chat_engine()))
     }
 
     /// Keep omission aligned with the selected deployment, including its media-processing peers.
     pub(crate) fn get_chat_engine_with_image_policy(
         &self,
+        named: NamedWorkers,
     ) -> Result<ChatEngineSelection, ModelManagerError> {
-        self.get_chat_engine_with_image_policy_for_capability(None)?
-            .ok_or_else(|| self.engine_error(self.has_chat_engine()))
+        self.get_chat_engine_with_image_policy_for_capability(None, named)?
+            .ok_or_else(|| self.named_engine_error(named, self.has_chat_engine()))
     }
 
     pub(crate) fn get_chat_engine_with_image_policy_for_capability(
         &self,
         capability: Option<&str>,
+        named: NamedWorkers,
     ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
         if let Some(capability) = capability
             && !self.has_chat_engine_for_capability(capability)
@@ -954,7 +1199,8 @@ impl Model {
                 Err(self.engine_error(false))
             };
         }
-        self.select_worker_set_with_projection(
+        self.select_worker_set_for_with_projection(
+            named,
             |ws| {
                 if capability.is_some_and(|capability| !ws.supports_runtime_capability(capability))
                 {
@@ -964,7 +1210,6 @@ impl Model {
                     .clone()
                     .map(|engine| (engine, ws.parsing_options()))
             },
-            WorkerSet::worker_count,
             |(engine, parsing_options), selected| ChatEngineSelection {
                 engine,
                 parsing_options,
@@ -974,7 +1219,9 @@ impl Model {
         )
         .map(Some)
         // A capable WorkerSet existed when the filter passed.
-        .ok_or_else(|| self.engine_error(capability.is_some() || self.has_chat_engine()))
+        .ok_or_else(|| {
+            self.named_engine_error(named, capability.is_some() || self.has_chat_engine())
+        })
     }
 
     /// Select a chat engine from a WorkerSet that advertises `capability`.
@@ -984,20 +1231,39 @@ impl Model {
         capability: &str,
     ) -> Result<Option<(OpenAIChatCompletionsStreamingEngine, ParsingOptions)>, ModelManagerError>
     {
+        self.get_named_chat_engine_with_parsing_for_capability(capability, NamedWorkers::default())
+    }
+
+    /// [`Self::get_chat_engine_with_parsing_for_capability`] for a request that may name its
+    /// worker.
+    pub fn get_named_chat_engine_with_parsing_for_capability(
+        &self,
+        capability: &str,
+        named: NamedWorkers,
+    ) -> Result<Option<(OpenAIChatCompletionsStreamingEngine, ParsingOptions)>, ModelManagerError>
+    {
         Ok(self
-            .get_chat_engine_with_image_policy_for_capability(Some(capability))?
+            .get_chat_engine_with_image_policy_for_capability(Some(capability), named)?
             .map(|selection| (selection.engine, selection.parsing_options)))
     }
 
     pub fn get_completions_engine_with_parsing(
         &self,
     ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
-        self.select_worker_set_with(|ws| {
+        self.get_named_completions_engine_with_parsing(NamedWorkers::default())
+    }
+
+    /// [`Self::get_completions_engine_with_parsing`] for a request that may name its worker.
+    pub fn get_named_completions_engine_with_parsing(
+        &self,
+        named: NamedWorkers,
+    ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
+        self.select_worker_set_for(named, |ws| {
             ws.completions_engine
                 .clone()
                 .map(|e| (e, ws.parsing_options()))
         })
-        .ok_or_else(|| self.engine_error(self.has_completions_engine()))
+        .ok_or_else(|| self.named_engine_error(named, self.has_completions_engine()))
     }
 
     pub fn get_generate_engine_with_parsing(
@@ -1067,6 +1333,28 @@ impl Model {
         }
     }
 
+    /// [`Self::engine_error`] for a request that may name its worker.
+    ///
+    /// A request that names a decode or aggregated worker that no WorkerSet owns is selected
+    /// among the discovered WorkerSets, whose routing host rejects the name. When the model
+    /// has the engine but no discovered WorkerSet offers it, nothing can check the name, and
+    /// the request names a worker this model does not have.
+    fn named_engine_error(&self, named: NamedWorkers, engine_exists: bool) -> ModelManagerError {
+        if let Some(worker) = named.worker
+            && engine_exists
+            && matches!(
+                self.resolve_named(&self.worker_sets.load(), named),
+                NamedSelection::Unowned
+            )
+        {
+            return ModelManagerError::UnknownWorker {
+                model: self.name.clone(),
+                worker,
+            };
+        }
+        self.engine_error(engine_exists)
+    }
+
     // -- Internal selection --
 
     /// Select a WorkerSet and extract a value from it.
@@ -1083,6 +1371,64 @@ impl Model {
         F: Fn(&WorkerSet) -> Option<T>,
     {
         self.select_worker_set_with_worker_count(extract, WorkerSet::worker_count)
+    }
+
+    /// [`Self::select_worker_set_with`] for a request that may name its worker.
+    ///
+    /// A request that names a worker some WorkerSet owns is served by the WorkerSets
+    /// [`Self::resolve_named`] finds, with the unready workers of a named WorkerSet counted, or
+    /// by none: it never falls back to a WorkerSet that cannot reach the named worker. A
+    /// request that names no worker, or a decode or aggregated worker that no WorkerSet
+    /// owns, is selected as usual. The routing host then rejects a name it does not know.
+    fn select_worker_set_for<T, F>(&self, named: NamedWorkers, extract: F) -> Option<T>
+    where
+        F: Fn(&WorkerSet) -> Option<T>,
+    {
+        self.select_worker_set_for_with_projection(named, extract, |value, _| value)
+    }
+
+    /// [`Self::select_worker_set_for`] with `project` applied to the selected WorkerSet.
+    fn select_worker_set_for_with_projection<T, U, F, M>(
+        &self,
+        named: NamedWorkers,
+        extract: F,
+        project: M,
+    ) -> Option<U>
+    where
+        F: Fn(&WorkerSet) -> Option<T>,
+        M: Fn(T, &WorkerSet) -> U,
+    {
+        if named.is_empty() {
+            return self.select_worker_set_with_projection(
+                extract,
+                WorkerSet::worker_count,
+                project,
+            );
+        }
+        let worker_sets = self.worker_sets.load();
+        match self.resolve_named(&worker_sets, named) {
+            // A discovered WorkerSet routes through a host that rejects a worker it does not
+            // know. An in-process engine has no such host and would answer for a worker it
+            // is not, so it is no candidate for a request that names one.
+            NamedSelection::Unowned => self.select_worker_set_with_projection(
+                |ws| ws.is_discovered().then(|| extract(ws)).flatten(),
+                WorkerSet::worker_count,
+                project,
+            ),
+            NamedSelection::Owned(serving) => Self::pick_weighted(
+                serving
+                    .into_iter()
+                    .filter_map(|ws| {
+                        let count = named.usable_workers(ws);
+                        (count > 0)
+                            .then(|| extract(ws))
+                            .flatten()
+                            .map(|val| ((val, ws), count))
+                    })
+                    .collect(),
+            )
+            .map(|(val, ws)| project(val, ws)),
+        }
     }
 
     fn select_worker_set_with_worker_count<T, F, C>(
@@ -1143,34 +1489,36 @@ impl Model {
         // a namespace whose worker set is incomplete.
         // In-process models (no discovery watcher) return count=1, so they always participate.
         // Discovery models with count=0 have no available workers and are skipped.
-        let eligible: Vec<(T, usize, &WorkerSet)> = snapshot
+        let eligible: Vec<((T, &WorkerSet), usize)> = snapshot
             .iter()
             .filter_map(|&ws| {
                 let count = count_workers(ws);
                 if count == 0 || !ready_namespaces.contains(ws.namespace()) {
                     return None;
                 }
-                extract(ws).map(|val| (val, count, ws))
+                extract(ws).map(|val| ((val, ws), count))
             })
             .collect();
 
+        Self::pick_weighted(eligible).map(|(val, ws)| project(val, ws))
+    }
+
+    /// Pick one value at random, weighted by its worker count.
+    fn pick_weighted<T>(eligible: Vec<(T, usize)>) -> Option<T> {
         if eligible.is_empty() {
             return None;
         }
 
         if eligible.len() == 1 {
-            return eligible
-                .into_iter()
-                .next()
-                .map(|(val, _, ws)| project(val, ws));
+            return eligible.into_iter().next().map(|(val, _)| val);
         }
 
         // Weighted random selection proportional to worker count
-        let total_weight: usize = eligible.iter().map(|(_, w, _)| w).sum();
+        let total_weight: usize = eligible.iter().map(|(_, w)| w).sum();
         let mut pick = rand::rng().random_range(0..total_weight);
-        for (val, weight, ws) in eligible {
+        for (val, weight) in eligible {
             if pick < weight {
-                return Some(project(val, ws));
+                return Some(val);
             }
             pick -= weight;
         }
@@ -1521,7 +1869,9 @@ mod tests {
         for native_active in [false, true] {
             standard_tx.send_replace(if native_active { vec![] } else { vec![1] });
             native_tx.send_replace(if native_active { vec![2] } else { vec![] });
-            let (engine, parsing, policy) = model.get_chat_engine_with_input_policy().unwrap();
+            let (engine, parsing, policy) = model
+                .get_chat_engine_with_input_policy(NamedWorkers::default())
+                .unwrap();
             assert!(Arc::ptr_eq(
                 &engine,
                 if native_active {
@@ -1596,8 +1946,10 @@ mod tests {
         ));
 
         assert!(matches!(
-            model
-                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY)),
+            model.get_chat_engine_with_image_policy_for_capability(
+                Some(JSON_MULTIMODAL_CAPABILITY),
+                NamedWorkers::default(),
+            ),
             Err(ModelManagerError::ModelNotFound(_))
         ));
         model.add_worker_set("text".to_string(), chat_set("text", false));
@@ -1610,7 +1962,10 @@ mod tests {
 
         assert!(
             model
-                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY))
+                .get_chat_engine_with_image_policy_for_capability(
+                    Some(JSON_MULTIMODAL_CAPABILITY),
+                    NamedWorkers::default(),
+                )
                 .unwrap()
                 .is_none()
         );
@@ -1631,8 +1986,10 @@ mod tests {
         ));
 
         assert!(matches!(
-            model
-                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY)),
+            model.get_chat_engine_with_image_policy_for_capability(
+                Some(JSON_MULTIMODAL_CAPABILITY),
+                NamedWorkers::default(),
+            ),
             Err(ModelManagerError::ModelUnavailable(_))
         ));
         let flagged = chat_set("vllm", true);
@@ -1645,7 +2002,10 @@ mod tests {
                 .unwrap();
             assert!(Arc::ptr_eq(&engine, &flagged_engine));
             let selected = model
-                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY))
+                .get_chat_engine_with_image_policy_for_capability(
+                    Some(JSON_MULTIMODAL_CAPABILITY),
+                    NamedWorkers::default(),
+                )
                 .unwrap()
                 .unwrap();
             assert!(Arc::ptr_eq(&selected.engine, &flagged_engine));
@@ -3004,7 +3364,7 @@ mod tests {
         model.add_worker_set("text".into(), Arc::new(text));
         assert!(
             model
-                .get_chat_engine_with_image_policy()
+                .get_chat_engine_with_image_policy(NamedWorkers::default())
                 .unwrap()
                 .omit_images
         );
@@ -3014,9 +3374,10 @@ mod tests {
         vision.chat_engine = Some(vision_engine.clone());
         model.add_worker_set("vision".into(), Arc::new(vision));
         let selected = model
-            .get_chat_engine_with_image_policy_for_capability(Some(
-                dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
-            ))
+            .get_chat_engine_with_image_policy_for_capability(
+                Some(dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY),
+                NamedWorkers::default(),
+            )
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&selected.engine, &text_engine));
@@ -3027,7 +3388,9 @@ mod tests {
         {
             text_workers.send_replace(text_ids);
             vision_workers.send_replace(vision_ids);
-            let selected = model.get_chat_engine_with_image_policy().unwrap();
+            let selected = model
+                .get_chat_engine_with_image_policy(NamedWorkers::default())
+                .unwrap();
             let expected_engine = if text_selected {
                 &text_engine
             } else {
@@ -3050,7 +3413,7 @@ mod tests {
         model.add_worker_set("text:idle".into(), Arc::new(inactive));
         assert!(
             model
-                .get_chat_engine_with_image_policy()
+                .get_chat_engine_with_image_policy(NamedWorkers::default())
                 .unwrap()
                 .omit_images
         );
@@ -3089,7 +3452,7 @@ mod tests {
             model.add_worker_set("text:peer".into(), Arc::new(peer));
             assert!(
                 model
-                    .get_chat_engine_with_image_policy()
+                    .get_chat_engine_with_image_policy(NamedWorkers::default())
                     .unwrap()
                     .omit_images
             );
@@ -3101,7 +3464,7 @@ mod tests {
             // The current-thread runtime has not run asynchronous activation yet.
             assert!(
                 !model
-                    .get_chat_engine_with_image_policy()
+                    .get_chat_engine_with_image_policy(NamedWorkers::default())
                     .unwrap()
                     .omit_images,
                 "a pending {role:?} target must preserve images"
@@ -3127,7 +3490,7 @@ mod tests {
             .expect("committed peer target must become active");
             assert_eq!(
                 model
-                    .get_chat_engine_with_image_policy()
+                    .get_chat_engine_with_image_policy(NamedWorkers::default())
                     .unwrap()
                     .omit_images,
                 omit_images,
@@ -3300,4 +3663,7 @@ mod tests {
             assert_eq!(set.allows_image_omission(), expected);
         }
     }
+
+    /// Selection and readiness for a request that names its worker.
+    mod named_workers;
 }
