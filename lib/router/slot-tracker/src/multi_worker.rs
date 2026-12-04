@@ -7,7 +7,7 @@
 //!
 //! The two traits [`SequencePublisher`] and [`SequenceSubscriber`] abstract the runtime-specific
 //! transport (e.g., NATS EventPublisher, Prometheus gauges) so that all business logic lives in
-//! this crate while the runtime glue stays in `lib/llm`.
+//! this crate while the runtime glue stays in `lib/frontend/llm`.
 
 use dynamo_tokens::SequenceHash;
 use parking_lot::Mutex;
@@ -96,8 +96,8 @@ fn active_request_expiry_duration_from_lookup(
 
 /// Complete scheduler-owned load for one worker rank.
 ///
-/// This is an in-process snapshot rather than the event-plane `ActiveLoad` message in lib/llm
-/// (`dynamo_llm::kv_router::ActiveLoad`). Scheduler publishers always own both active-load fields,
+/// This is an in-process snapshot rather than the event-plane `ActiveLoad` message
+/// (`dynamo_state_sync::load::ActiveLoad`). Scheduler publishers always own both active-load fields,
 /// while remote wire updates may contain only a subset of fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedulerLoadSnapshot {
@@ -266,6 +266,10 @@ impl SequencePublisher for NoopSequencePublisher {
 }
 
 /// Abstraction over event subscription for replica sync.
+///
+/// The apply loop does not yield between events. A subscriber that can stay
+/// ready indefinitely must spend tokio's cooperative budget on each receive,
+/// as a tokio channel does.
 pub trait SequenceSubscriber: Send {
     /// Receive the next replica-sync event, or `None` if the stream is closed.
     fn next_event(
@@ -332,7 +336,6 @@ pub struct SequenceRequest {
     pub expected_output_tokens: Option<u32>,
     pub prefill_load_hint: Option<PrefillLoadHint>,
     pub worker: WorkerWithDpRank,
-    pub lora_name: Option<String>,
 }
 
 /// Whether a lifecycle operation changed the tracked request state.
@@ -529,11 +532,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             self.request_index.is_empty(),
             "expected no active request-to-worker mappings, found {}",
             self.request_index.worker_len(),
-        );
-        assert!(
-            self.get_active_lora_counts().is_empty(),
-            "expected no active LoRA counts, found {:?}",
-            self.get_active_lora_counts(),
         );
         assert!(
             self.prompt_registry.is_block_index_empty(),
@@ -851,7 +849,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             },
             router_id: self.router_id,
             origin: Default::default(),
-            lora_name: req.lora_name.clone(),
         });
         let attempt_id = self.add_request_local(req, decay_now, lazily_register_worker)?;
         if let Some(event) = event {
@@ -937,7 +934,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             data: ActiveSequenceEventData::MarkPrefillCompleted,
             router_id: self.router_id,
             origin: Default::default(),
-            lora_name: self.request_index.lora_for(&booking.request_id),
         });
     }
 
@@ -978,7 +974,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             }
             Err(error) => return Err(error),
         };
-        let Some(removed) = self
+        let Some(()) = self
             .request_index
             .remove_request_if_worker(request_id, worker)
         else {
@@ -990,7 +986,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             data: ActiveSequenceEventData::Free,
             router_id: self.router_id,
             origin: Default::default(),
-            lora_name: removed.lora_name,
         });
         Ok(LifecycleMutationOutcome::Applied)
     }
@@ -1092,7 +1087,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             self.publish_worker_load_snapshot(worker, load, decay_now);
         }
         let booking_removed = removed.is_some();
-        if let Some(removed) = removed
+        if let Some(()) = removed
             && matches!(visibility, BookingReleaseVisibility::Publish)
         {
             self.enqueue_publish_event(|| ActiveSequenceEvent {
@@ -1101,7 +1096,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                 data: ActiveSequenceEventData::Free,
                 router_id: self.router_id,
                 origin: Default::default(),
-                lora_name: removed.lora_name,
             });
         }
         Ok(if state_changed || booking_removed {
@@ -1177,7 +1171,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         decay_now: Instant,
     ) -> Result<PrefillCompletion, SequenceError> {
         let expected = RequestBooking { worker, attempt_id };
-        let (completion, load, lora_name) = {
+        let (completion, load) = {
             let table = self.workers.read();
             let Some(&idx) = table.index.get(&worker) else {
                 drop(table);
@@ -1195,11 +1189,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             }
             let load = seq.worker_load_snapshot();
             self.prompt_registry.replace_worker_load_state(worker, load);
-            let lora_name = self
-                .replica_sync
-                .then(|| self.request_index.lora_for(request_id))
-                .flatten();
-            (completion, load, lora_name)
+            (completion, load)
         };
 
         self.settle_prefill_completion(worker, completion, load, decay_now);
@@ -1209,7 +1199,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             data: ActiveSequenceEventData::MarkPrefillCompleted,
             router_id: self.router_id,
             origin: Default::default(),
-            lora_name,
         });
         Ok(completion)
     }
@@ -1229,7 +1218,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             data: ActiveSequenceEventData::MarkPrefillCompleted,
             router_id: self.router_id,
             origin: Default::default(),
-            lora_name: self.request_index.lora_for(request_id),
         });
     }
 
@@ -1481,10 +1469,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             .any_worker_matches_active_tokens(decay_now, predicate)
     }
 
-    pub fn get_active_lora_counts(&self) -> HashMap<String, usize> {
-        self.request_index.active_lora_counts()
-    }
-
     pub fn active_request_counts(&self) -> HashMap<WorkerWithDpRank, usize> {
         self.prompt_registry.active_request_counts()
     }
@@ -1626,7 +1610,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             expected_output_tokens,
             prefill_load_hint,
             worker,
-            lora_name,
         } = req;
 
         let mut attempted_lazy_registration = false;
@@ -1644,7 +1627,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             };
             let attempt_id = self
                 .request_index
-                .try_insert_request(request_id.clone(), worker, lora_name, None)
+                .try_insert_request(request_id.clone(), worker, None)
                 .map_err(|existing_worker| SequenceError::DuplicateRequest {
                     request_id: request_id.clone(),
                     worker: existing_worker,
@@ -2191,7 +2174,6 @@ mod tests {
             },
             router_id: 99,
             origin: Default::default(),
-            lora_name: None,
         }
     }
 
@@ -2205,7 +2187,6 @@ mod tests {
             data: ActiveSequenceEventData::Free,
             router_id: 99,
             origin: Default::default(),
-            lora_name: None,
         }
     }
 
@@ -2219,7 +2200,6 @@ mod tests {
             data: ActiveSequenceEventData::MarkPrefillCompleted,
             router_id: 99,
             origin: Default::default(),
-            lora_name: None,
         }
     }
 
@@ -2231,7 +2211,6 @@ mod tests {
             expected_output_tokens: None,
             prefill_load_hint: tracking_hint(12),
             worker,
-            lora_name: None,
         }
     }
 
@@ -2613,7 +2592,6 @@ mod tests {
             expected_output_tokens: None,
             prefill_load_hint: None,
             worker,
-            lora_name: None,
         };
 
         sequences.add_request(req(worker_a), decay_now).unwrap();
@@ -2644,7 +2622,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker: booked_worker,
-                    lora_name: None,
                 },
                 decay_now,
             )
@@ -2674,7 +2651,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: modeled_hint(100, 10),
                     worker,
-                    lora_name: None,
                 },
                 start,
             )
@@ -2688,7 +2664,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: modeled_hint(40, 4),
                     worker,
-                    lora_name: None,
                 },
                 start,
             )
@@ -2736,7 +2711,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker,
-                    lora_name: None,
                 },
                 now,
             )
@@ -2769,7 +2743,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: tracking_hint(12),
                     worker: worker_a,
-                    lora_name: None,
                 },
                 decay_now,
             )
@@ -2790,7 +2763,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: tracking_hint(12),
                     worker: worker_b,
-                    lora_name: None,
                 },
                 decay_now,
             )
@@ -2848,7 +2820,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker,
-                    lora_name: None,
                 },
                 decay_now,
             )
@@ -2881,7 +2852,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker: worker_a,
-                    lora_name: None,
                 },
                 decay_now,
             )
@@ -2895,7 +2865,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker: worker_b,
-                    lora_name: None,
                 },
                 decay_now,
             )
@@ -2953,7 +2922,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: tracking_hint(12),
                     worker,
-                    lora_name: None,
                 },
                 Instant::now(),
             )
@@ -3074,7 +3042,6 @@ mod tests {
                         expected_output_tokens: None,
                         prefill_load_hint: tracking_hint(4),
                         worker,
-                        lora_name: None,
                     },
                     Instant::now(),
                 )
@@ -3109,7 +3076,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: tracking_hint(12),
                     worker,
-                    lora_name: None,
                 },
                 Instant::now(),
             )
@@ -3126,7 +3092,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: tracking_hint(12),
                     worker,
-                    lora_name: None,
                 },
                 Instant::now(),
             )
@@ -3838,6 +3803,24 @@ mod tests {
         assert_eq!(sequences.remote_state_update_count(), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn replica_sync_keeps_draining_after_a_capped_batch() {
+        let worker = WorkerWithDpRank::new(1, 0);
+        let (sequences, _publisher) =
+            make_recording_sequences(HashMap::from([(1_u64, (0_u32, 1_u32))]));
+        let events = (0..300)
+            .map(|i| Ok(replica_add(format!("req-{i}"), worker, vec![i])))
+            .collect();
+
+        let mut sync = std::pin::pin!(
+            sequences.run_replica_sync(VecSubscriber { events }, CancellationToken::new())
+        );
+        let first_poll = future::poll_fn(|cx| Poll::Ready(sync.as_mut().poll(cx))).await;
+
+        assert!(matches!(first_poll, Poll::Ready(Ok(()))));
+        assert_eq!(sequences.request_index.worker_for("req-299"), Some(worker));
+    }
+
     #[tokio::test]
     async fn replica_sync_flushes_sparse_event_without_waiting_for_another() {
         let worker = WorkerWithDpRank::new(1, 0);
@@ -3942,7 +3925,6 @@ mod tests {
                     },
                     router_id: 99,
                     origin: Default::default(),
-                    lora_name: None,
                 }),
                 Ok(ActiveSequenceEvent {
                     request_id: "req-1".to_string(),
@@ -3950,7 +3932,6 @@ mod tests {
                     data: ActiveSequenceEventData::Free,
                     router_id: 99,
                     origin: Default::default(),
-                    lora_name: None,
                 }),
             ]),
         };
@@ -3994,7 +3975,6 @@ mod tests {
                             },
                             router_id: 99,
                             origin: Default::default(),
-                            lora_name: None,
                         }),
                         Ok(ActiveSequenceEvent {
                             request_id: later.clone(),
@@ -4007,7 +3987,6 @@ mod tests {
                             },
                             router_id: 99,
                             origin: Default::default(),
-                            lora_name: None,
                         }),
                     ]),
                 },
@@ -4035,7 +4014,6 @@ mod tests {
                         data: ActiveSequenceEventData::Free,
                         router_id: 99,
                         origin: Default::default(),
-                        lora_name: None,
                     })]),
                 },
                 CancellationToken::new(),
@@ -4075,7 +4053,6 @@ mod tests {
                 },
                 router_id: 99,
                 origin: Default::default(),
-                lora_name: None,
             })]),
         };
 
@@ -4133,7 +4110,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker,
-                    lora_name: None,
                 },
                 decay_now,
             )
@@ -4175,7 +4151,6 @@ mod tests {
                     expected_output_tokens: None,
                     prefill_load_hint: None,
                     worker,
-                    lora_name: None,
                 },
                 Instant::now(),
             )
@@ -4200,11 +4175,9 @@ mod tests {
         let worker = WorkerWithDpRank::new(1, 0);
         let request_id = "stale-request".to_string();
 
-        sequences.request_index.set_request(
-            request_id.clone(),
-            worker,
-            Some("adapter".to_string()),
-        );
+        sequences
+            .request_index
+            .set_request(request_id.clone(), worker);
         {
             let mut table = sequences.workers.write();
             *table = WorkerTable::new(sequences.block_size, &HashMap::new());
@@ -4233,7 +4206,6 @@ mod tests {
                         expected_prefill_duration: Some(Duration::from_secs(10)),
                     }),
                     worker,
-                    lora_name: None,
                 },
                 start,
             )

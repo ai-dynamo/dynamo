@@ -138,7 +138,7 @@ features:
     enable_throughput_scaling: true
 ```
 
-`optimization_target` must be set to `sla` for `enable_throughput_scaling` and the planner's `ttft_ms`/`itl_ms` SLA targets to take effect. The `PlannerConfig` default is `throughput`, which uses static queue/utilization thresholds: it silently flips `enable_throughput_scaling` to `false` (so pre-deployment profiling is skipped and `planner-profile-data-XXXX` is not emitted) and ignores any `features.planner.ttft_ms`/`itl_ms` values. `enable_load_scaling` is unaffected (easy-mode keeps load scaling enabled). See the [Planner Guide](../planner/planner-guide.md#optimization-target) for the full explanation of each `optimization_target` value.
+`optimization_target` must be set to `sla` for `enable_throughput_scaling` and the planner's `ttft_ms`/`itl_ms` SLA targets to take effect. The `PlannerConfig` default is `throughput`, which uses static queue/utilization thresholds: it silently flips `enable_throughput_scaling` to `false` (so pre-deployment profiling is skipped and `planner-profile-data-XXXX` is not emitted) and ignores any `features.planner.ttft_ms`/`itl_ms` values. `enable_load_scaling` is unaffected (easy-mode keeps load scaling enabled). See [Choose the Optimization Target](../planner/choose-planner-mode.md#choose-the-optimization-target) for the full explanation of each `optimization_target` value.
 
 - **rapid**: Uses AIC simulation to generate interpolation curves (~30s, no GPUs). Consumers use AIS performance-model flags, planner `ais_perf_model`, or in-process interpolation, so `planner-profile-data-XXXX` is not emitted.
 - **thorough**: Deploys the selected engine config on real GPUs and sweeps across ISL/concurrency ranges (2-4h). When profile data is needed, the profiler packages it into `planner-profile-data-XXXX`.
@@ -148,7 +148,7 @@ The generated DGD can include these ConfigMaps:
 - **planner-config-XXXX**: Serialized `PlannerConfig` JSON (with `ais_perf_model` when available and `profile_results_dir` pointing to the profiling data mount)
 - **planner-profile-data-XXXX**: Prefill and decode interpolation data (JSON). Only emitted when `pre_deployment_sweeping_mode: thorough` and either `optimization_target: sla` is set alongside `enable_throughput_scaling: true`, or mocker is enabled. Rapid mode does not emit this ConfigMap.
 
-See the [Planner Guide](../planner/planner-guide.md) for the full `PlannerConfig` reference.
+See the [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) for every `PlannerConfig` field.
 
 ## Mocker
 
@@ -514,7 +514,7 @@ features:
 ```
 
 > [!NOTE]
-> Planner arguments use the `PlannerConfig` field names consumed by the planner service. See [SLA Planner documentation](../planner/planner-guide.md) for full list.
+> Planner arguments use the `PlannerConfig` field names consumed by the planner service. See the [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) for the full list.
 
 ### Model Cache PVC (Advanced)
 
@@ -800,5 +800,5 @@ Ensure image pull secrets are configured in your namespace for the container reg
 
 - [Profiler README](overview.md) — Quick overview and feature matrix
 - [Profiler Examples](profiler-examples.md) — Complete DGDR YAML examples
-- [Planner Guide](../planner/planner-guide.md) — PlannerConfig reference and scaling modes
+- [Configure Planner](../planner/planner-guide.md) — Where each Planner setting is documented
 - [DGDR API Reference](../../../../reference/kubernetes-api/full-api-reference.mdx) — Full DGDR specification
