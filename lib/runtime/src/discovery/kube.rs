@@ -627,14 +627,18 @@ impl Discovery for KubeDiscoveryClient {
     }
 
     fn include_starting_model_cards(&self) {
-        // Notify the daemon only on the first call; it then re-joins every worker.
+        if self.pod_info.mode != KubeDiscoveryMode::Pod {
+            return;
+        }
         let turned_on = self.starting_model_cards.send_if_modified(|include| {
             let turned_on = !*include;
             *include = true;
             turned_on
         });
         if turned_on {
-            tracing::info!("Kubernetes discovery now includes the model cards of starting workers");
+            tracing::debug!(
+                "Kubernetes discovery now includes the model cards of starting workers"
+            );
         }
     }
 }
@@ -860,6 +864,18 @@ mod tests {
         discovery.include_starting_model_cards();
         assert!(!daemon_flag.has_changed().unwrap());
         assert!(*daemon_flag.borrow());
+    }
+
+    #[tokio::test]
+    async fn container_mode_does_not_include_starting_model_cards() {
+        let (mut client, _state_tx) = client_with(&[]);
+        client.pod_info.mode = KubeDiscoveryMode::Container;
+        let daemon_flag = client.starting_model_cards.subscribe();
+        let discovery: Arc<dyn Discovery> = Arc::new(client);
+
+        discovery.include_starting_model_cards();
+        assert!(!daemon_flag.has_changed().unwrap());
+        assert!(!*daemon_flag.borrow());
     }
 
     #[tokio::test]

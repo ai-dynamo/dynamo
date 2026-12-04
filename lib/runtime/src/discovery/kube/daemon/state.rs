@@ -22,15 +22,15 @@ pub(super) struct ReadinessEntry {
     pub(super) pod_uid: String,
     /// False for a starting Pod (not ready, not terminating), which publishes only its model
     /// cards, and only once the client includes starting model cards.
-    pub(super) ready: bool,
+    pub(super) is_ready: bool,
 }
 
 impl ReadinessEntry {
-    pub(super) fn new(instance_id: u64, pod_uid: String) -> Self {
+    pub(super) fn ready(instance_id: u64, pod_uid: String) -> Self {
         Self {
             instance_id,
             pod_uid,
-            ready: true,
+            is_ready: true,
         }
     }
 
@@ -38,7 +38,7 @@ impl ReadinessEntry {
         Self {
             instance_id,
             pod_uid,
-            ready: false,
+            is_ready: false,
         }
     }
 }
@@ -46,7 +46,7 @@ impl ReadinessEntry {
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct ReadinessContribution {
     cr_key: String,
-    ready: ReadinessEntry,
+    entry: ReadinessEntry,
 }
 
 /// Tracks the readiness entries contributed by each watched Kubernetes object.
@@ -70,7 +70,7 @@ impl ReadinessIndex {
         let mut affected = self.remove_object(&object_key);
         let contributions: HashSet<_> = entries
             .into_iter()
-            .map(|(cr_key, ready)| ReadinessContribution { cr_key, ready })
+            .map(|(cr_key, entry)| ReadinessContribution { cr_key, entry })
             .collect();
 
         for contribution in &contributions {
@@ -79,7 +79,7 @@ impl ReadinessIndex {
                 .by_cr_key
                 .entry(contribution.cr_key.clone())
                 .or_default()
-                .entry(contribution.ready.clone())
+                .entry(contribution.entry.clone())
                 .or_default() += 1;
         }
 
@@ -99,10 +99,10 @@ impl ReadinessIndex {
             affected.insert(contribution.cr_key.clone());
             let remove_cr_key = if let Some(entries) = self.by_cr_key.get_mut(&contribution.cr_key)
             {
-                if let Some(count) = entries.get_mut(&contribution.ready) {
+                if let Some(count) = entries.get_mut(&contribution.entry) {
                     *count -= 1;
                     if *count == 0 {
-                        entries.remove(&contribution.ready);
+                        entries.remove(&contribution.entry);
                     }
                 }
                 entries.is_empty()
@@ -120,8 +120,8 @@ impl ReadinessIndex {
         let entries = self.by_cr_key.get(cr_key)?;
         // Starting contributions count only when no contribution is ready, so a ready Pod
         // resolves exactly as it does when starting Pods are not listed.
-        let ready = entries.keys().any(|entry| entry.ready);
-        let mut incarnations = entries.keys().filter(|entry| entry.ready == ready);
+        let is_ready = entries.keys().any(|entry| entry.is_ready);
+        let mut incarnations = entries.keys().filter(|entry| entry.is_ready == is_ready);
         let resolved = incarnations.next()?;
         let others = incarnations.count();
         if others != 0 {
@@ -138,7 +138,7 @@ impl ReadinessIndex {
     pub(super) fn resolved_entries(&self) -> HashMap<String, ReadinessEntry> {
         self.by_cr_key
             .keys()
-            .filter_map(|cr_key| self.resolved(cr_key).map(|ready| (cr_key.clone(), ready)))
+            .filter_map(|cr_key| self.resolved(cr_key).map(|entry| (cr_key.clone(), entry)))
             .collect()
     }
 }
@@ -181,22 +181,22 @@ impl JoinTable {
     pub(super) fn set_readiness(
         &mut self,
         cr_key: String,
-        ready: Option<ReadinessEntry>,
+        entry: Option<ReadinessEntry>,
         changes: &mut BatchChanges,
     ) {
-        if self.left.get(&cr_key) == ready.as_ref() {
+        if self.left.get(&cr_key) == entry.as_ref() {
             return;
         }
 
         if let Some(old) = self.left.get(&cr_key) {
             changes.capture(old.instance_id, &self.known);
         }
-        if let Some(new) = ready.as_ref() {
+        if let Some(new) = entry.as_ref() {
             changes.capture(new.instance_id, &self.known);
         }
 
-        let old = match ready {
-            Some(ready) => self.left.insert(cr_key.clone(), ready),
+        let old = match entry {
+            Some(entry) => self.left.insert(cr_key.clone(), entry),
             None => self.left.remove(&cr_key),
         };
         if let Some(old) = old
@@ -217,8 +217,8 @@ impl JoinTable {
         cached: Option<CachedCrMetadata>,
         changes: &mut BatchChanges,
     ) {
-        if let Some(ready) = self.left.get(&cr_key) {
-            changes.capture(ready.instance_id, &self.known);
+        if let Some(entry) = self.left.get(&cr_key) {
+            changes.capture(entry.instance_id, &self.known);
         }
 
         match cached {
@@ -262,7 +262,7 @@ impl JoinTable {
         let next = next
             .into_iter()
             .map(|(cr_key, (instance_id, pod_uid))| {
-                (cr_key, ReadinessEntry::new(instance_id, pod_uid))
+                (cr_key, ReadinessEntry::ready(instance_id, pod_uid))
             })
             .collect();
         let mut changes = BatchChanges::default();
@@ -288,32 +288,34 @@ impl JoinTable {
     fn is_starting(&self, instance_id: u64) -> bool {
         self.left
             .values()
-            .any(|entry| entry.instance_id == instance_id && !entry.ready)
+            .any(|entry| entry.instance_id == instance_id && !entry.is_ready)
     }
 
     fn reconcile_key(&mut self, cr_key: &str) {
-        let Some(ready) = self.left.get(cr_key) else {
+        let Some(entry) = self.left.get(cr_key) else {
             return;
         };
 
         let Some(cached) = self
             .right
             .get(cr_key)
-            .filter(|cached| cached.owner_pod_uid.as_deref() == Some(ready.pod_uid.as_str()))
+            .filter(|cached| cached.owner_pod_uid.as_deref() == Some(entry.pod_uid.as_str()))
         else {
-            self.known.remove(&ready.instance_id);
+            self.known.remove(&entry.instance_id);
             return;
         };
 
-        let metadata = if ready.ready {
+        let metadata = if entry.is_ready {
             cached.metadata.clone()
-        } else if self.include_starting_model_cards {
-            Arc::new(cached.metadata.model_cards_only())
+        } else if self.include_starting_model_cards
+            && let Some(model_cards) = cached.metadata.model_cards_only()
+        {
+            Arc::new(model_cards)
         } else {
-            self.known.remove(&ready.instance_id);
+            self.known.remove(&entry.instance_id);
             return;
         };
-        self.known.insert(ready.instance_id, metadata);
+        self.known.insert(entry.instance_id, metadata);
     }
 }
 
@@ -416,7 +418,7 @@ mod tests {
     const TEST_POD_UID: &str = "pod-uid-test";
 
     fn ready(instance_id: u64, pod_uid: &str) -> ReadinessEntry {
-        ReadinessEntry::new(instance_id, pod_uid.to_string())
+        ReadinessEntry::ready(instance_id, pod_uid.to_string())
     }
 
     fn cached(cr_uid: &str, owner_pod_uid: &str) -> CachedCrMetadata {
@@ -769,7 +771,6 @@ mod tests {
         let mut table = JoinTable::new();
         let readiness = |entry: ReadinessEntry| HashMap::from([("worker".to_string(), entry)]);
 
-        // Starting, with its CR: nothing yet.
         apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)));
         let publication = apply_crs(
             &mut table,
@@ -804,6 +805,29 @@ mod tests {
         // Terminating: extraction drops the entry, and the card goes too.
         let publication = apply_readiness(&mut table, HashMap::new());
         assert_eq!(record_changes(&publication), ["-model"]);
+        assert!(matches!(
+            publication.state_changes.as_slice(),
+            [StateChange::Remove(1)]
+        ));
+    }
+
+    #[test]
+    fn starting_pod_without_model_cards_is_not_known() {
+        let mut table = JoinTable::new();
+        include_starting_model_cards(&mut table);
+        let readiness = |entry: ReadinessEntry| HashMap::from([("worker".to_string(), entry)]);
+
+        apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)));
+        let publication = apply_crs(
+            &mut table,
+            HashMap::from([("worker".to_string(), cached("C1", TEST_POD_UID))]),
+        );
+        assert!(publication.events.is_empty());
+        assert!(!table.known.contains_key(&1));
+
+        apply_readiness(&mut table, readiness(ready(1, TEST_POD_UID)));
+        let publication = apply_readiness(&mut table, readiness(starting(1, TEST_POD_UID)));
+        assert_eq!(record_changes(&publication), ["-endpoint"]);
         assert!(matches!(
             publication.state_changes.as_slice(),
             [StateChange::Remove(1)]

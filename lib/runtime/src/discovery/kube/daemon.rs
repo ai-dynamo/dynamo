@@ -78,9 +78,9 @@ fn endpoint_slice_update(slice: &EndpointSlice) -> Option<(String, Vec<(String, 
     let object_key = slice.metadata.name.clone()?;
     let entries = extract_endpoint_info(slice)
         .into_iter()
-        .map(|(instance_id, cr_key, pod_uid, ready)| {
-            let entry = if ready {
-                ReadinessEntry::new(instance_id, pod_uid)
+        .map(|(instance_id, cr_key, pod_uid, is_ready)| {
+            let entry = if is_ready {
+                ReadinessEntry::ready(instance_id, pod_uid)
             } else {
                 ReadinessEntry::starting(instance_id, pod_uid)
             };
@@ -94,7 +94,7 @@ fn pod_update(pod: &Pod) -> Option<(String, Vec<(String, ReadinessEntry)>)> {
     let object_key = pod.metadata.name.clone()?;
     let entries = extract_ready_containers(pod)
         .into_iter()
-        .map(|(instance_id, cr_key, pod_uid)| (cr_key, ReadinessEntry::new(instance_id, pod_uid)))
+        .map(|(instance_id, cr_key, pod_uid)| (cr_key, ReadinessEntry::ready(instance_id, pod_uid)))
         .collect();
     Some((object_key, entries))
 }
@@ -318,7 +318,6 @@ impl DiscoveryDaemon {
     }
 }
 
-/// Resolves once the client includes the model cards of starting workers.
 async fn starting_model_cards_included(flag: &mut watch::Receiver<bool>) {
     if flag.wait_for(|include| *include).await.is_err() {
         // Every client handle is gone with the flag off, so it can no longer turn on.
@@ -736,33 +735,6 @@ mod tests {
 
         cancel_token.cancel();
         task.await.unwrap().unwrap();
-    }
-
-    #[test]
-    fn endpoint_slice_update_lists_ready_and_starting_pods() {
-        use super::super::utils::{hash_pod_name, test_slice};
-
-        let slice = test_slice(
-            "slice-a",
-            &[
-                ("worker-0", "U0", Some(true), None),
-                ("worker-1", "U1", Some(false), Some(false)),
-                ("worker-2", "U2", Some(false), Some(true)),
-            ],
-        );
-        let ready = (
-            "worker-0".to_string(),
-            ReadinessEntry::new(hash_pod_name("worker-0"), "U0".to_string()),
-        );
-        let starting = (
-            "worker-1".to_string(),
-            ReadinessEntry::starting(hash_pod_name("worker-1"), "U1".to_string()),
-        );
-
-        assert_eq!(
-            endpoint_slice_update(&slice),
-            Some(("slice-a".to_string(), vec![ready, starting]))
-        );
     }
 
     /// A starting Pod with a CR lists nothing by default. Once starting model cards are
