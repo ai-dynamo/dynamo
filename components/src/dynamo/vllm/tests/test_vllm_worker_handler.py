@@ -949,11 +949,12 @@ async def test_engine_data_uses_effective_engine_prompt(
 
 
 @pytest.mark.asyncio
-async def test_tito_images_take_the_multimodal_path():
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_tito_images_take_the_multimodal_path(rejected):
     from vllm.multimodal.inputs import PlaceholderRange
 
     handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
-    tito = {"sampling_params": {"max_tokens": 2}, "return_token_ids": True}
+    tito = {"sampling_params": {}, "return_token_ids": True}
     request = {
         "token_ids": [1, 99, 2],
         "multi_modal_data": {"image_url": [{"Url": "data:image/png;base64,AAAA"}]},
@@ -964,20 +965,52 @@ async def test_tito_images_take_the_multimodal_path():
         return_value=PreparedMultimodalInput(request, None, None, prompt)
     )
     placeholders = {"image": [PlaceholderRange(offset=1, length=3)]}
-    rendered = {"type": "multimodal", "mm_placeholders": placeholders}
+    rendered = {
+        "type": "multimodal",
+        "prompt_token_ids": [1, 7, 7, 7, 2],
+        "mm_hashes": {"image": ["image-hash"]},
+        "mm_placeholders": placeholders,
+    }
+    renderer = SimpleNamespace(
+        render_cmpl_async=AsyncMock(return_value=[rendered]),
+        queue_mm_cache_invalidations=MagicMock(),
+    )
     handler.engine_client = SimpleNamespace(
-        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=1)),
-        renderer=SimpleNamespace(render_cmpl_async=AsyncMock(return_value=[rendered])),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=1),
+            model_config=SimpleNamespace(
+                max_model_len=16,
+                generation_config="vllm",
+                override_generation_config={},
+            ),
+        ),
+        renderer=renderer,
     )
     handler._resolve_lora_request = MagicMock(return_value=None)
     handler._abort_monitor = MagicMock(return_value=nullcontext())
+    seen_max_tokens = []
 
-    async def generate_tokens(*args, **kwargs):
+    async def generate_tokens(prompt, sampling_params, *args, **kwargs):
+        seen_max_tokens.append(sampling_params.max_tokens)
+        if rejected:
+            # e.g. LoRA admission refused after the render cached the image.
+            raise InvalidArgument("rejected before the engine")
         yield {"token_ids": [11]}
         yield {"token_ids": [12], "finish_reason": "stop"}
 
     handler.generate_tokens = generate_tokens
-    chunks = [c async for c in handler._generate_token_mode(request, MagicMock(), "r")]
+    gen = handler._generate_token_mode(request, MagicMock(), "r")
+
+    # The default max_tokens counts the expanded image tokens: 16 - 5.
+    if rejected:
+        with pytest.raises(InvalidArgument):
+            [c async for c in gen]
+        assert seen_max_tokens == [11]
+        renderer.queue_mm_cache_invalidations.assert_called_once_with(["image-hash"])
+        return
+    chunks = [c async for c in gen]
+    assert seen_max_tokens == [11]
+    renderer.queue_mm_cache_invalidations.assert_not_called()
 
     # The token-only TITO prompt would drop the images.
     prepare_input.assert_awaited_once()

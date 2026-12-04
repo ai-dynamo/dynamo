@@ -483,6 +483,21 @@ def test_tito_adapter_resolves_omitted_max_tokens_from_server_limits():
 
     assert adapted is not None
     assert adapted.sampling_params.max_tokens == 17
+    assert not adapted.max_tokens_after_render
+
+    # Images expand when rendered, so the handler sizes the default then.
+    request = _request(token_ids=[1, 2, 3], sampling_params={})
+    request["multi_modal_data"] = {"image_url": [{"Url": "https://a/b.png"}]}
+    adapted = adapt_engine_generate_request(
+        request,
+        enable_multimodal=True,
+        decode_capable=True,
+        vllm_config=_vllm_config(max_model_len=20),
+        default_sampling_params={},
+    )
+    assert adapted is not None
+    assert adapted.max_tokens_after_render
+    assert adapted.sampling_params.max_tokens != 17
 
 
 def test_response_mm_placeholders_match_vllm_generate_api():

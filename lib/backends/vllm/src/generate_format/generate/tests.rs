@@ -993,7 +993,16 @@ fn content_parts_follow_the_chat_media_rules() {
         Ok(())
     );
 
+    // One byte over the default 16 MiB DYN_MM_MAX_DATA_URL_MB limit; the
+    // scheme is case-insensitive, as in the chat path.
+    let oversized = |scheme: &str| {
+        let prefix = format!("{scheme}image/png;base64,");
+        let url = prefix.clone() + &"A".repeat(16 * 1024 * 1024 + 1 - prefix.len());
+        json!([{"type": "image_url", "url": url}])
+    };
     for (content_parts, extra, expected) in [
+        (oversized("data:"), json!({}), "DYN_MM_MAX_DATA_URL_MB"),
+        (oversized("DATA:"), json!({}), "DYN_MM_MAX_DATA_URL_MB"),
         (
             json!([{"type": "image", "url": "https://a/b.png"}]),
             json!({}),

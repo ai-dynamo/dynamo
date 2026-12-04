@@ -359,9 +359,9 @@ impl ContentMedia {
         let mut uuids = MultimodalUuidMap::new();
         let mut order = Vec::with_capacity(parts.len());
         for part in parts {
-            let uuid = part
-                .uuid
-                .or_else(|| part.url.as_deref().and_then(data_url_identity));
+            // Only identities the client supplied. Without one the worker uses
+            // the same identity the chat path gives that image.
+            let uuid = part.uuid;
             let slots = data.entry(part.kind.clone()).or_default();
             order.push(MultimodalItemRef {
                 modality: part.kind.clone(),
@@ -381,19 +381,6 @@ impl ContentMedia {
             order: Some(order),
         })
     }
-}
-
-/// Content-addressed identity of an inline `data:` URL. Identical payloads
-/// share vLLM's processor, encoder, and prefix caches across turns, and the
-/// worker skips hashing decoded pixels. A remote URL can change content, so
-/// vLLM keeps hashing those.
-fn data_url_identity(url: &str) -> Option<String> {
-    url.starts_with("data:").then(|| {
-        format!(
-            "xxh3-128:{:032x}",
-            xxhash_rust::xxh3::xxh3_128(url.as_bytes())
-        )
-    })
 }
 
 fn preprocessed_from_generate(

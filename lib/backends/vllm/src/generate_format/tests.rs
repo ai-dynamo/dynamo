@@ -701,11 +701,7 @@ fn content_parts_become_the_workers_multimodal_input() {
         preprocessed.multi_modal_uuids,
         Some(std::collections::HashMap::from([(
             "image_url".to_string(),
-            vec![
-                data_url_identity(screenshot),
-                Some("seen-before".to_string()),
-                None,
-            ],
+            vec![None, Some("seen-before".to_string()), None],
         )]))
     );
 

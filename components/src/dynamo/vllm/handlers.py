@@ -119,6 +119,7 @@ from .constants import MX_LOAD_FORMATS, DisaggregationMode, EmbeddingTransferMod
 from .dp_topology import get_dp_range_for_worker
 from .engine_generate import (
     adapt_engine_generate_request,
+    default_max_tokens,
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
     response_mm_placeholders,
@@ -4202,10 +4203,22 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         return_token_ids = (
             engine_generate_input is not None and engine_generate_input.return_token_ids
         )
-        if return_token_ids and prompt.get("multi_modal_data"):
-            # Expand the images to return their token positions in the prompt.
-            # This caches the images, so only do it once all checks passed.
+        resolve_max_tokens = (
+            engine_generate_input is not None
+            and engine_generate_input.max_tokens_after_render
+        )
+        # Keep this the only render call site, so every rendered prompt gets the
+        # same checks before it reaches the engine.
+        rendered_mm_hashes: list[str] = []
+        if (return_token_ids or resolve_max_tokens) and prompt.get("multi_modal_data"):
+            # Expand the images to return their token positions in the prompt
+            # and to size the default max_tokens. This caches the images, so
+            # only do it once all checks passed.
             (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+            rendered_mm_hashes = [
+                mm_hash for hashes in prompt["mm_hashes"].values() for mm_hash in hashes
+            ]
+        engine_output_seen = False
 
         with (
             closing(artifact_session) if artifact_session is not None else nullcontext()
@@ -4232,6 +4245,18 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
+                    if resolve_max_tokens:
+                        # A CustomEncoder may hand back an EmbedsPrompt.
+                        prompt_len = (
+                            len(prompt["prompt_token_ids"])
+                            if "prompt_token_ids" in prompt
+                            else len(prompt["prompt_embeds"])
+                        )
+                        sampling_params.max_tokens = default_max_tokens(
+                            self.engine_client.vllm_config,
+                            self.default_sampling_params,
+                            prompt_len,
+                        )
                     async for tok in self.generate_tokens(
                         prompt,
                         sampling_params,
@@ -4256,6 +4281,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
                     ):
+                        engine_output_seen = True
                         if artifact_forced_logprobs:
                             if client_logprob_width is None:
                                 tok = {
@@ -4292,6 +4318,15 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     self.runtime.shutdown()
                     os._exit(1)
                 finally:
+                    if rendered_mm_hashes and not engine_output_seen:
+                        # The render marked these images as sent in vLLM's
+                        # sender cache, but the engine may never have received
+                        # them (admission rejected, input rejected, cancelled).
+                        # Resend their data next time instead of letting a
+                        # later request hit a multimodal cache miss.
+                        self.engine_client.renderer.queue_mm_cache_invalidations(
+                            rendered_mm_hashes
+                        )
                     if artifact_session is not None:
                         artifact_session.close()
 
