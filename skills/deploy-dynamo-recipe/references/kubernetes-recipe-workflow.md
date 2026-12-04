@@ -31,12 +31,14 @@ Never print, decode, or persist secret values, and never inspect cluster credent
 ## Apply Sequence
 
 1. In optimization-loop mode for iteration `> 0`, retire only the previous DGD by exact name, namespace, and context.
-   Deletion is destructive and irreversible: skip teardown when the previous ledger already has non-null `torn_down_at`;
-   otherwise require its `dgd_uid` and verify the live DGD name, namespace, context, and `metadata.uid` match the ledger
-   and active contract. Require operator-sourced authorization for the exact context, namespace, and DGD name, either
-   an interactive user yes echoing those values or an explicit pre-authorized retirement approval recorded in the
-   operator's experiment contract or handoff for those values. If authorization is absent or any scope/UID check fails,
-   refuse deletion. Then wait for its pods to terminate while preserving shared PVCs, namespaces, and secrets.
+   Deletion is destructive and irreversible: skip teardown when the previous ledger already has non-null `torn_down_at`.
+   Otherwise follow the Step 3 checks in `SKILL.md`: a null `dgd_uid` falls through to the live lookup, `NotFound` means
+   nothing remains to retire, an existing DGD with a null ledger UID is a blocker, and a live DGD may be deleted only
+   when its name, namespace, context, and `metadata.uid` match the ledger and active contract. Require operator-sourced
+   authorization for the exact context, namespace, and target, either an interactive user yes echoing those values or
+   a scoped unattended-loop retirement statement quoted from the contract `notes` or loop launch instruction. If
+   authorization is absent or any scope/UID check fails, refuse deletion. Otherwise delete it, then wait for its pods
+   to terminate while preserving shared PVCs, namespaces, and secrets.
 2. Apply `model-cache.yaml` if the recipe uses one and verify the PVC exists. Do not wait for `Bound` here: a storage
    class with `volumeBindingMode: WaitForFirstConsumer` keeps the PVC `Pending` until a pod mounts it, so waiting
    would deadlock.

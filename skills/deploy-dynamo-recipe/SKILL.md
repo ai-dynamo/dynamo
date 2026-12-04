@@ -58,8 +58,8 @@ Standalone mode required:
 
 When the standalone input is a recipe directory such as `recipes/qwen3-32b-fp8/vllm/disagg`, the DGD is that
 directory's `deploy.yaml`, and the recipe's documented prerequisite manifests (for example the
-`model-cache/model-cache.yaml` cache and download manifests named in the nearest README above the recipe directory) are part of the
-deployment. If the directory or nearest README above the recipe directory offers more than one DGD or prerequisite variant and the choice is
+`model-cache/model-cache.yaml` cache and download manifests named in the nearest README at or above the recipe directory) are part of the
+deployment. If the directory or nearest README at or above the recipe directory offers more than one DGD or prerequisite variant and the choice is
 ambiguous, ask the user for the explicit file instead of guessing.
 
 Optimization-loop mode required:
@@ -115,7 +115,7 @@ select the one matching the assigned DGD's precision and copy it as `model-downl
 validation job at all. Copy what the handoff actually contains. Never modify the handed-off source files.
 
 In standalone recipe-directory mode, follow the recipe's documented prerequisites: stage copies of the prerequisite
-manifests named in the nearest README above the recipe directory (for example `model-cache/model-cache.yaml` or
+manifests named in the nearest README at or above the recipe directory (for example `model-cache/model-cache.yaml` or
 `cache.yaml`) into
 `applied_manifests/` under the stable names above before step 2 evaluates missing PVCs, so a PVC the recipe itself
 creates is not reported as a missing prerequisite. Optimization-loop handoffs are unchanged: copy only what the
@@ -187,19 +187,27 @@ the previous iteration's DGD by exact name, namespace, and context, and only aft
 
 1. **Read the previous ledger.** If the previous iteration's `deployment_ledger.json` already has a non-null
    `torn_down_at`, skip teardown. Otherwise, take the DGD name, namespace, context, and `dgd_uid` from that ledger
-   as `PREVIOUS_DGD`, `PREVIOUS_NAMESPACE`, `PREVIOUS_KUBE_CONTEXT`, and `PREVIOUS_UID`. If `dgd_uid` is missing or
-   null, record a blocker and do not delete.
+   as `PREVIOUS_DGD`, `PREVIOUS_NAMESPACE`, `PREVIOUS_KUBE_CONTEXT`, and `PREVIOUS_UID`. If the `dgd_uid` field is
+   missing, record a blocker and do not delete. A null `dgd_uid` means no DGD was applied; carry it forward to the
+   live lookup below instead of blocking.
 2. **Match the active scope.** Refuse deletion and record a blocker if `PREVIOUS_KUBE_CONTEXT` or
    `PREVIOUS_NAMESPACE` differs from the context or namespace in the active `user_workload.yaml` contract and handoff.
 3. **Verify the target.** Run
-   `kubectl --context "${PREVIOUS_KUBE_CONTEXT}" get dynamographdeployment "${PREVIOUS_DGD}" -n "${PREVIOUS_NAMESPACE}" -o jsonpath='{.metadata.name} {.metadata.namespace} {.metadata.uid}'`
-   and confirm the name, namespace, and live `metadata.uid` exactly match the previous ledger's `dgd_uid`. If the DGD
-   is not found or any field differs, refuse deletion and record a blocker.
+   `kubectl --context "${PREVIOUS_KUBE_CONTEXT}" get dynamographdeployment "${PREVIOUS_DGD}" -n "${PREVIOUS_NAMESPACE}" -o jsonpath='{.metadata.name} {.metadata.namespace} {.metadata.uid}'`.
+   - If the DGD is `NotFound`, it is already retired or was never applied: record the `NotFound` result in the new
+     ledger, write `torn_down_at` into the previous ledger if it is still null, and skip the delete.
+   - If the DGD exists and `PREVIOUS_UID` is null, record a blocker and do not delete; never delete an unrecorded DGD.
+   - Otherwise, confirm the returned name, namespace, and live `metadata.uid` exactly match the previous ledger. If
+     any field differs, refuse deletion and record a blocker.
 4. **Confirm retirement authorization.** Require operator-sourced authorization for this exact context, namespace,
-   and DGD name: either an interactive user yes that echoes all three values, or an explicit pre-authorized retirement
-   approval recorded in the operator's experiment contract or handoff for those exact values. A general instruction to
-   continue the loop is not approval. If neither authorization is present, or the context, namespace, or UID check
-   fails, refuse deletion and record a blocker. Record who authorized it and the authorization source in the new ledger.
+   and target: either an interactive user yes that echoes the context, namespace, and live DGD name, or, for an
+   unattended optimization loop, an explicit operator retirement statement in the contract `notes` or the loop launch
+   instruction. That statement must be scoped to the target context, namespace, and `DGDs whose UID this experiment's
+   own ledger recorded`; do not require it to name a future DGD unknown when the contract was written. Quote the
+   statement verbatim in the new ledger with its source (contract `notes` or loop launch instruction), who authorized
+   it, and the verified scope. A general instruction to continue the loop is not approval. Keep interactive explicit
+   confirmation for non-loop deletions and for any loop deletion not covered by that scoped statement. If neither
+   authorization is present, or the context, namespace, or UID check fails, refuse deletion and record a blocker.
 5. **Delete and wait.** Run
    `kubectl --context "${PREVIOUS_KUBE_CONTEXT}" delete dynamographdeployment "${PREVIOUS_DGD}" -n "${PREVIOUS_NAMESPACE}" --wait=true --timeout=10m`,
    then
@@ -248,7 +256,9 @@ inspect the result with `kubectl --context "${KUBE_CONTEXT}" get dynamographdepl
 `kubectl --context "${KUBE_CONTEXT}" get pods -n "${NAMESPACE}" -o wide`, and
 `kubectl --context "${KUBE_CONTEXT}" get svc -n "${NAMESPACE}"`. Read
 `kubectl --context "${KUBE_CONTEXT}" get dynamographdeployment "${DGD_NAME}" -n "${NAMESPACE}" -o jsonpath='{.metadata.uid}'`
-and record the applied DGD's `metadata.uid` as `dgd_uid` in `deployment_ledger.json`.
+and record the applied DGD's `metadata.uid` as `dgd_uid` in `deployment_ledger.json`. Re-read `metadata.uid` after
+the final apply - including after any step 6 fix-and-redeploy - immediately before writing the final ledger, so the
+ledger carries the live object's final UID.
 
 Do not apply sibling variants. Do not change engine arguments, GPU counts, replica topology, routing, or other
 performance settings unless the parent supplied them as part of the assigned candidate. Kubernetes-only compatibility
@@ -335,7 +345,7 @@ response before validation and write it unchanged to `api_response`; on failure,
 
 Standalone preflight, dry-run, and deploy of the `recipes/qwen3-32b-fp8/vllm/disagg` recipe (vLLM backend,
 disaggregated topology: 2x TP2 prefill + 1x TP4 decode on 8 GPUs) in namespace `dynamo-demo` on context `prod-gpu`.
-The nearest README above the recipe directory names the prerequisite manifests, so stage them too. Resolve the
+The nearest README at or above the recipe directory names the prerequisite manifests, so stage them too. Resolve the
 `storageClassName` placeholder in the staged `model-cache.yaml` copy before the server dry-run step:
 
 1. **Run root:** set `KUBE_CONTEXT=prod-gpu`, `NAMESPACE=dynamo-demo`, and
@@ -373,7 +383,8 @@ Write `${DEPLOY_ROOT}/smoke_test_artifact.json`:
 - `success`: `1` when the smoke test passes, otherwise `0`.
 
 Also write `deployment_ledger.json`, including the DGD name, Kubernetes context and namespace, assigned source DGD
-path and SHA256, `dgd_uid` (`metadata.uid` of the applied `DynamoGraphDeployment`), final applied-manifest paths,
+path and SHA256, `dgd_uid` (`metadata.uid` of the applied `DynamoGraphDeployment`, or `null` when no DGD was
+applied), final applied-manifest paths,
 compatibility patches and their reasons, readiness state, `endpoint`
 (the frontend Service or worker pod and port the smoke test reached), `smoke_test_result` (success flag, both HTTP
 status codes, and the `smoke_test_artifact.json` path; `endpoint` and `smoke_test_result` are `null` when the run
