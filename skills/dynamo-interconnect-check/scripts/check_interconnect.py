@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Read-only checks that a Dynamo deployment's interconnect is disagg-ready.
+"""Non-mutating checks that a Dynamo deployment's interconnect is disagg-ready.
 
 A deployment can come up and answer ``/v1/models`` while disaggregated serving
 is silently wrong, because nothing has exercised the NIXL/UCX transport that
@@ -10,8 +10,8 @@ moves KV cache between prefill and decode workers. This tool inspects the three
 things that decide whether that transport will actually work:
 
 * ``env``  - the NIXL/UCX/NCCL transport env vars set on a recipe or pod
-* ``node`` - host/pod RDMA + GPUDirect + NVLink capabilities (read-only)
-* ``nixl`` - NIXL Python module / nixlbench binary presence inside a worker pod
+* ``node`` - host/pod RDMA + GPUDirect + NVLink capabilities (non-mutating)
+* ``nixl`` - NIXL test tooling and install presence inside a worker pod
 
 Everything is non-mutating and degrades gracefully when a tool, pod, or cluster is
 not available, emitting structured JSON instead of crashing.
@@ -103,7 +103,7 @@ ENV_CATALOG: dict[str, dict[str, str]] = {
 
 @dataclass
 class Check:
-    """One read-only probe result.
+    """One non-mutating probe result.
 
     ``status`` is one of ok / warn / fail / skipped / unknown so callers can
     triage without parsing free text.
@@ -115,7 +115,7 @@ class Check:
 
 
 def run(cmd: list[str], timeout: int = DEFAULT_PROBE_TIMEOUT_SEC) -> dict[str, Any]:
-    """Run a command read-only, never raising on failure or a missing binary."""
+    """Run a non-mutating probe command, never raising on failure or a missing binary."""
     try:
         proc = subprocess.run(
             cmd, text=True, capture_output=True, timeout=timeout, check=False
@@ -208,7 +208,7 @@ def check_env(target: Path) -> list[Check]:
     return checks
 
 
-# Read-only capability probes: (check name, argv, how to read the result).
+# Non-mutating capability probes: (check name, argv, how to read the result).
 NODE_PROBES: list[tuple[str, list[str]]] = [
     ("ib-devices", ["ls", "/dev/infiniband"]),
     ("ibv-devinfo", ["ibv_devinfo", "-l"]),
@@ -265,10 +265,10 @@ def check_nixl(
 ) -> list[Check]:
     """Check NIXL tooling presence inside a worker pod.
 
-    Uses non-mutating in-pod probes for the NIXL Python module / nixlbench
-    binary presence. It does not run a pairwise transfer or print a pairwise
-    transfer command; that validation remains a separate follow-up once tooling
-    is confirmed.
+    Uses non-mutating in-pod probes for NIXL test tooling and install
+    presence. It does not run a pairwise transfer or print a pairwise transfer
+    command; that validation remains a separate follow-up once tooling is
+    confirmed.
     """
     if not pod:
         return [
@@ -340,7 +340,7 @@ def summarize(checks: list[Check]) -> dict[str, Any]:
         )
     else:
         fast_path_status = "fast-path-signals-ok"
-        verdict = "read-only transport signals look healthy; confirm pairwise NIXL transfer before trusting disagg"
+        verdict = "non-mutating transport signals look healthy; confirm pairwise NIXL transfer before trusting disagg"
     return {
         "checks": [asdict(c) for c in checks],
         "counts": counts,
@@ -361,7 +361,7 @@ def main() -> int:
         ("node", "Check RDMA/GPUDirect/NVLink capabilities (local or in a pod)"),
         (
             "nixl",
-            "Check NIXL Python module / nixlbench binary presence in a worker pod",
+            "Check NIXL test tooling and install presence in a worker pod",
         ),
     ]:
         p = sub.add_parser(name, help=helptext)

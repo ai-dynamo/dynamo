@@ -54,7 +54,7 @@ or run `check_interconnect.py`. Name the correct sibling skill, explain why
 - Never read cluster credential files, mounted service-account token paths, or kernel process-information filesystems, and never dump a pod's or host's full process environment. Never print secrets or credentials.
 - Use `scripts/check_interconnect.py` subcommands `env`, `node`, and `nixl` for all transport checks.
 - If a manifest/recipe file is provided in the workspace, run `scripts/check_interconnect.py env <path>` immediately so real manifest evidence is included in the report.
-- If `kubectl`, worker pods, or fabric hardware are unavailable in the current environment, stop probing the host immediately, state the exact missing probes honestly, and still emit the full Required Final Report Template with `Fast-Path Verdict: Unverified / Inconclusive`, unless manifest or captured probe evidence already shows a warn or fail, in which case apply the Step 5 mapping.
+- If `kubectl`, worker pods, or fabric hardware are unavailable in the current environment, stop probing the host immediately, state the exact missing probes honestly, and still emit the full Required Final Report Template with `Fast-Path Verdict: Unverified / Inconclusive`, unless captured `node` or `nixl` probe evidence already shows a warn or fail, in which case apply the Step 5 mapping.
 
 ## When To Use
 
@@ -114,6 +114,10 @@ Template below. Map the script's `fast_path_status` as follows:
 | `fallback-or-blocker` or `fallback-suspected` | Fallback Suspected (TCP / Staged Host Copy) |
 | `inconclusive` | Unverified / Inconclusive |
 | `fast-path-signals-ok` | Fast Path Confirmed only after a pairwise NIXL transfer passes; otherwise Unverified / Inconclusive |
+
+A lone `env:disagg-transport` warn with no `node` or `nixl` evidence gives `Unverified / Inconclusive`, because the missing variables may be baked into the image. When multiple subcommand statuses exist, `node` and `nixl` evidence decides the verdict.
+
+A probe whose `detail` is a `kubectl` or API error counts as missing cluster access, so the verdict is `Unverified / Inconclusive`.
 
 A lone `nixl:binary` warn means NIXL tooling is absent in the image, so the verdict is `Unverified / Inconclusive` rather than `Fallback Suspected`.
 
