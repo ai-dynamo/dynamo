@@ -89,6 +89,15 @@ If workers do not publish KV events, configure the frontend with `--no-router-kv
 - The worker's local indexer must stay on. It is on by default, and `dynamo.vllm` has no flag or environment variable that turns it off. A worker built in code with `enable_local_indexer=False` fails at startup with `Recurrent KV events require the local recovery indexer`.
 - A worker of a dense model, and any worker with the setting off, publishes attention events only.
 
+### Sliding-window checkpoints
+
+**Experimental.** A model with sliding-window attention, such as gpt-oss, can resume a cached prefix only at a block whose whole window is still cached. To publish those resume points as checkpoints, set `DYN_VLLM_SWA_KV_EVENTS=1` on the worker. The Router then credits the worker's cached prefix only up to one, as for recurrent checkpoints. The setting is read from the environment only and has no CLI flag.
+
+- The requirements above apply, except `mamba_cache_mode`, which only matters for a model with recurrent groups. Every sliding-window group must report its window size.
+- A model with both recurrent and sliding-window groups needs both `DYN_VLLM_RECURRENT_KV_EVENTS=1` and `DYN_VLLM_SWA_KV_EVENTS=1`; either alone fails at startup.
+- Checkpoints are published for the GPU tier only. With CPU offload, offloaded prefixes of the model are not credited.
+- Sliding-window MLA and chunked-local attention groups fail at startup.
+
 ## Native KV transfer configuration
 
 `--kv-transfer-config` is a native vLLM engine argument rather than a `DynamoVllmConfig` field, so it has no `DYN_VLLM_*` environment variable. It selects the KV connector that moves cache blocks between prefill and decode workers.

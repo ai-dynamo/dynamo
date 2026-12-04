@@ -22,6 +22,8 @@ MAIN_ATTENTION_KV_CACHE_KINDS = {
     "mla_attention",
     "sink_full_attention",
 }
+RECURRENT_KV_CACHE_KIND = "mamba"
+SLIDING_WINDOW_KV_CACHE_KIND = "sliding_window"
 # Width of the per-checkpoint group mask in the Rust event normalizer.
 MAX_RECURRENT_KV_GROUPS = 32
 
@@ -30,7 +32,9 @@ MAX_RECURRENT_KV_GROUPS = 32
 class RecurrentKvLayout:
     """What the publisher and the router need to know about a hybrid worker."""
 
-    # The engine's recurrent cache groups, which the publisher joins.
+    # Every cache group the publisher joins into checkpoints: the recurrent
+    # groups, and the sliding-window groups when those are published too. The
+    # router and the publisher read the whole list as "recurrent_groups".
     recurrent_groups: list[int]
 
     def runtime_metadata(self) -> dict[str, Any]:
@@ -93,15 +97,20 @@ async def configure_kv_event_block_size(
 
 
 def recurrent_kv_layout(
-    vllm_config: VllmConfig, *, enabled: bool = False
+    vllm_config: VllmConfig, *, enabled: bool = False, window_enabled: bool = False
 ) -> RecurrentKvLayout | None:
     """Validate the supported engine resume geometry before enabling publication.
+
+    ``enabled`` publishes the recurrent (Mamba) groups' checkpoints and
+    ``window_enabled`` the sliding-window groups'. The publisher derives a
+    window group's checkpoints from its per-block events: a block where the
+    group still holds the whole window ending there.
 
     The group utility reports physical block sizes, not the coordinator's resolved
     hash and hit units. Equal group sizes plus the explicit configuration checks
     below make those units identical; unsupported or unknown geometries fail closed.
     """
-    if not enabled:
+    if not enabled and not window_enabled:
         return None
     metadata = (vllm_config.additional_config or {}).get(DYNAMO_KV_CACHE_GROUPS_KEY)
     if not isinstance(metadata, list) or not metadata:
@@ -114,26 +123,63 @@ def recurrent_kv_layout(
     ) or len(set(groups)) != len(groups):
         raise ValueError("KV cache group ids must be unique unsigned integers")
     recurrent_groups = [
-        group["group_idx"] for group in metadata if group.get("kind") == "mamba"
+        group["group_idx"]
+        for group in metadata
+        if group.get("kind") == RECURRENT_KV_CACHE_KIND
     ]
-    # A model without recurrent state is left alone, whatever its other groups.
-    if not recurrent_groups:
+    window_groups = [
+        group["group_idx"]
+        for group in metadata
+        if group.get("kind") == SLIDING_WINDOW_KV_CACHE_KIND
+    ]
+    # A model with neither kind the options name is left alone, whatever its
+    # other groups.
+    if not (enabled and recurrent_groups) and not (window_enabled and window_groups):
         return None
-    supported_kinds = MAIN_ATTENTION_KV_CACHE_KINDS | {"mamba"}
+    # A checkpoint is where every group can resume: one published without a
+    # group the engine has would credit blocks the engine cannot resume from.
+    if recurrent_groups and not enabled:
+        raise ValueError(
+            "The model has recurrent cache groups: sliding-window KV events "
+            "(DYN_VLLM_SWA_KV_EVENTS) also require DYN_VLLM_RECURRENT_KV_EVENTS"
+        )
+    if window_groups and not window_enabled:
+        raise ValueError(
+            "The model has sliding-window cache groups: recurrent KV events "
+            "(DYN_VLLM_RECURRENT_KV_EVENTS) also require DYN_VLLM_SWA_KV_EVENTS"
+        )
+    supported_kinds = MAIN_ATTENTION_KV_CACHE_KINDS | {
+        RECURRENT_KV_CACHE_KIND,
+        SLIDING_WINDOW_KV_CACHE_KIND,
+    }
     if any(
         not isinstance(group.get("kind"), str) or group["kind"] not in supported_kinds
         for group in metadata
     ):
         raise ValueError(
-            "Recurrent KV events support only full-attention and Mamba groups; "
-            "sliding-window, chunked-local, and unknown groups are unsupported"
+            "Recurrent KV events support only full-attention, Mamba, and "
+            "sliding-window groups; chunked-local, sliding-window MLA, and unknown "
+            "groups are unsupported"
         )
+    # The publisher learns a window group's size from its events; the engine
+    # must report it here too, or the group is not one it can resume from.
+    if any(
+        type(group.get("sliding_window")) is not int or group["sliding_window"] <= 0
+        for group in metadata
+        if group["kind"] == SLIDING_WINDOW_KV_CACHE_KIND
+    ):
+        raise ValueError(
+            "Sliding-window KV events require a positive window size for every "
+            "sliding-window group"
+        )
+    checkpoint_groups = sorted(recurrent_groups + window_groups)
     # The publisher joins the groups into one event per complete checkpoint and
     # tracks which groups are resident in a 32-bit mask per checkpoint and tier.
-    if len(recurrent_groups) > MAX_RECURRENT_KV_GROUPS:
+    if len(checkpoint_groups) > MAX_RECURRENT_KV_GROUPS:
         raise ValueError(
             f"Recurrent KV events support at most {MAX_RECURRENT_KV_GROUPS} "
-            f"recurrent cache groups; the engine has {len(recurrent_groups)}"
+            f"recurrent and sliding-window cache groups; the engine has "
+            f"{len(checkpoint_groups)}"
         )
     if not any(group["kind"] in MAIN_ATTENTION_KV_CACHE_KINDS for group in metadata):
         raise ValueError("Recurrent KV events require a full-attention cache group")
@@ -165,7 +211,9 @@ def recurrent_kv_layout(
             "Recurrent KV events require vLLM prefix-match, cache-mode, parallel, "
             "speculation, and connector capability fields"
         ) from error
-    if prefix_caching is not True or mamba_cache_mode != "align":
+    if prefix_caching is not True:
+        raise ValueError("Recurrent KV events require prefix caching")
+    if recurrent_groups and mamba_cache_mode != "align":
         raise ValueError(
             "Recurrent KV events require prefix caching and mamba_cache_mode='align'"
         )
@@ -178,6 +226,8 @@ def recurrent_kv_layout(
         )
     if dcp_size != 1 or pcp_size != 1:
         raise ValueError("Recurrent KV events do not yet support context parallelism")
+    # With EAGLE a sliding-window hit also needs one more block, which the
+    # events do not say.
     if speculative is not None:
         raise ValueError(
             "Recurrent KV events do not yet support EAGLE or speculative decoding"
@@ -201,6 +251,8 @@ def recurrent_kv_layout(
 
     # With no CP, no speculative tail, equal physical group sizes and no finer
     # prefix-match override, vLLM's scheduler LCM, hash GCD and hit alignment
-    # are all the indexer block, so the engine can resume at every block.
-    # This is intentionally narrower than general HMA.
-    return RecurrentKvLayout(recurrent_groups=recurrent_groups)
+    # are all the indexer block, so the engine can resume at every block
+    # whose groups hold their state there. This is intentionally narrower
+    # than general HMA. Window checkpoints are joined in the device tier
+    # only; the publisher filters a window worker's offload-tier group events.
+    return RecurrentKvLayout(recurrent_groups=checkpoint_groups)
