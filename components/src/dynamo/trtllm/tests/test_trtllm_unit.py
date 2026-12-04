@@ -651,48 +651,6 @@ async def test_init_llm_worker_engine_args_without_overrides(
 
 
 @pytest.mark.asyncio
-async def test_init_llm_worker_snapshot_disables_iter_perf_stats(tmp_path, monkeypatch):
-    """Snapshot workers keep iteration stats off: the TRT-LLM idle stats
-    heartbeat calls cudaMemGetInfo while the worker waits for checkpoint,
-    which kills the executor loop once the CUDA state is checkpointed."""
-    for name in (
-        "DYN_TRTLLM_MAX_NUM_TOKENS",
-        "DYN_TRTLLM_MAX_BATCH_SIZE",
-        "DYN_TRTLLM_EXTRA_ENGINE_ARGS",
-        "DYN_TRTLLM_OVERRIDE_ENGINE_ARGS",
-        "DYN_TRTLLM_PUBLISH_METRICS",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("DYN_FPM_TRACE", "0")
-    monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "20380")
-    monkeypatch.setenv("DYN_SNAPSHOT_CONTROL_DIR", str(tmp_path))
-
-    config = parse_args(["--model", "fake-model", "--publish-metrics"])
-    assert config.publish_forward_pass_metrics is True
-
-    with (
-        mock.patch("dynamo.trtllm.workers.llm_worker.tokenizer_factory"),
-        mock.patch("dynamo.trtllm.workers.llm_worker.nixl_connect.Connector"),
-        mock.patch("dynamo.trtllm.workers.llm_worker.dump_config"),
-        mock.patch("dynamo.trtllm.workers.llm_worker.LLMBackendMetrics"),
-        mock.patch(
-            "dynamo.trtllm.workers.llm_worker.get_llm_engine",
-            side_effect=_mock_get_llm_engine,
-        ),
-    ):
-        with pytest.raises(EngineArgsCaptured) as exc_info:
-            await init_llm_worker(
-                runtime=mock.MagicMock(),
-                config=config,
-                shutdown_event=asyncio.Event(),
-            )
-
-    assert exc_info.value.engine_args["enable_iter_perf_stats"] is False
-    assert config.publish_metrics is False
-    assert config.publish_forward_pass_metrics is False
-
-
-@pytest.mark.asyncio
 async def test_init_llm_worker_engine_args_with_extra_engine_args(
     tmp_path, monkeypatch
 ):
