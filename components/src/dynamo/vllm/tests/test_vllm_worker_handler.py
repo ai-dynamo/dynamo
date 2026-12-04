@@ -954,7 +954,8 @@ async def test_tito_images_take_the_multimodal_path(rejected):
     from vllm.multimodal.inputs import PlaceholderRange
 
     handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
-    tito = {"sampling_params": {}, "return_token_ids": True}
+    # The rejected case renders only because max_tokens is omitted.
+    tito = {"sampling_params": {}, "return_token_ids": not rejected}
     request = {
         "token_ids": [1, 99, 2],
         "multi_modal_data": {"image_url": [{"Url": "data:image/png;base64,AAAA"}]},
@@ -980,6 +981,7 @@ async def test_tito_images_take_the_multimodal_path(rejected):
             scheduler_config=SimpleNamespace(max_num_seqs=1),
             model_config=SimpleNamespace(
                 max_model_len=16,
+                is_encoder_decoder=False,
                 generation_config="vllm",
                 override_generation_config={},
             ),

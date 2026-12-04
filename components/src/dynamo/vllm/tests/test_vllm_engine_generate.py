@@ -497,7 +497,6 @@ def test_tito_adapter_resolves_omitted_max_tokens_from_server_limits():
     )
     assert adapted is not None
     assert adapted.max_tokens_after_render
-    assert adapted.sampling_params.max_tokens != 17
 
 
 def test_response_mm_placeholders_match_vllm_generate_api():

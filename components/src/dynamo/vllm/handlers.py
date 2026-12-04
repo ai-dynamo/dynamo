@@ -42,6 +42,7 @@ from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput
 from vllm.renderers.embed_utils import safe_load_prompt_embeds
+from vllm.renderers.inputs.preprocess import extract_prompt_len
 from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
@@ -4246,16 +4247,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
                     if resolve_max_tokens:
-                        # A CustomEncoder may hand back an EmbedsPrompt.
-                        prompt_len = (
-                            len(prompt["prompt_token_ids"])
-                            if "prompt_token_ids" in prompt
-                            else len(prompt["prompt_embeds"])
-                        )
+                        vllm_config = self.engine_client.vllm_config
                         sampling_params.max_tokens = default_max_tokens(
-                            self.engine_client.vllm_config,
+                            vllm_config,
                             self.default_sampling_params,
-                            prompt_len,
+                            extract_prompt_len(vllm_config.model_config, prompt),
                         )
                     async for tok in self.generate_tokens(
                         prompt,
@@ -4321,9 +4317,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     if rendered_mm_hashes and not engine_output_seen:
                         # The render marked these images as sent in vLLM's
                         # sender cache, but the engine may never have received
-                        # them (admission rejected, input rejected, cancelled).
-                        # Resend their data next time instead of letting a
-                        # later request hit a multimodal cache miss.
+                        # them (admission rejected, input rejected, cancelled
+                        # after the render returned). Resend their data next
+                        # time instead of letting a later request hit a
+                        # multimodal cache miss. A cancellation during the
+                        # render itself is not covered: the hashes are not
+                        # known yet.
                         self.engine_client.renderer.queue_mm_cache_invalidations(
                             rendered_mm_hashes
                         )

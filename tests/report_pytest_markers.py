@@ -301,6 +301,8 @@ STUB_MODULES = [
     "vllm.renderers.chat_utils.tool_call",
     "vllm.renderers.embed_utils",
     "vllm.renderers.hf",
+    "vllm.renderers.inputs",
+    "vllm.renderers.inputs.preprocess",
     "vllm.sampling_params",
     "vllm.tokenizers",
     "vllm.tokenizers.mistral",
