@@ -958,6 +958,9 @@ navigation:
             skip-slug: true
             collapsed: true
             contents:
+              - page: Qwen4-35B-A3B
+                path: pages/recipes/model-recipes/qwen4-35b-a3b.mdx
+                slug: qwen4-35b-a3b
               - page: Qwen3.8-Flash-Next
                 path: pages/recipes/model-recipes/qwen-3-8-flash-next.mdx
                 slug: qwen-3-8-flash-next
