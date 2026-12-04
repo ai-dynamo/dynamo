@@ -100,9 +100,9 @@ use dynamo_frontend_protocols::worker::unique_json::UniqueJsonValue;
 use dynamo_frontend_protocols::{
     nvext::{
         AGENT_CONTEXT_CONTEXT_KEY, NvExt as CommonNvExt, SESSION_AFFINITY_CONTEXT_KEY,
-        SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY, agent_context_from_headers,
-        apply_frontend_nvext_policy, has_non_cache_salt_routing_headers,
-        upstream_elapsed_from_headers,
+        SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY, WorkerPinProvider,
+        agent_context_from_headers, apply_frontend_nvext_policy,
+        has_non_cache_salt_routing_headers, upstream_elapsed_from_headers, worker_id_headers,
     },
     worker::preprocessor::{AgentContext, InputTrigger},
 };
@@ -2081,6 +2081,34 @@ async fn completions_batch(
     }
 }
 
+fn embedding_named_worker(
+    request: &mut NvCreateEmbeddingRequest,
+    headers: &HeaderMap,
+    enabled: bool,
+) -> NamedWorkers {
+    let header_worker = worker_id_headers(headers).0;
+    if enabled {
+        if let Some(id) = header_worker {
+            let pin = &mut request.nvext.get_or_insert_with(Default::default).worker;
+            pin.decode_worker_id = Some(id);
+            pin.backend_instance_id = Some(id);
+        }
+    } else {
+        warn_nvext_disabled(
+            "embeddings",
+            header_worker.is_some()
+                || request.nvext.as_ref().is_some_and(|ext| {
+                    ext.common.annotations.is_some() || ext.worker.target().is_some()
+                }),
+        );
+        request.nvext = None;
+    }
+    NamedWorkers {
+        worker: request.worker_pin().target().map(|(_, id)| id),
+        prefill: None,
+    }
+}
+
 #[tracing::instrument(skip_all)]
 async fn embeddings(
     State(state): State<Arc<service_v2::State>>,
@@ -2091,18 +2119,8 @@ async fn embeddings(
     let mut request: NvCreateEmbeddingRequest = parse_json_request("embeddings", &body)?;
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
-    check_model_serving_ready(&state, &request.inner.model)?;
-
-    if !state.nvext_enabled() {
-        warn_nvext_disabled(
-            "embeddings",
-            request
-                .nvext
-                .as_ref()
-                .is_some_and(|nvext| nvext.annotations.is_some()),
-        );
-        request.nvext = None;
-    }
+    let named = embedding_named_worker(&mut request, &headers, state.nvext_enabled());
+    check_model_serving_ready_for(&state, &request.inner.model, named)?;
 
     // Resolve alias → primary served name before wrapping the request, so
     // engine routing, metrics, and the response model all use the canonical
@@ -2156,11 +2174,14 @@ async fn embeddings(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     // todo - error handling should be more robust
-    let engine = state.manager().get_embeddings_engine(model).map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
-        inflight.mark_error(extract_error_type_from_response(&err_response));
-        err_response
-    })?;
+    let engine = state
+        .manager()
+        .get_named_embeddings_engine(model, named)
+        .map_err(|e| {
+            let err_response = ErrorMessage::from_model_error(&e);
+            inflight.mark_error(extract_error_type_from_response(&err_response));
+            err_response
+        })?;
 
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
@@ -9774,6 +9795,39 @@ mod tests {
     /// A request that names a worker that local fault detection has inhibited, or that
     /// leaves before dispatch, fails with `CannotConnect` before anything is sent. The
     /// client gets a retryable 503, not a 500.
+    #[test]
+    fn embedding_worker_header_overrides_body_only_when_enabled() {
+        let mut request = serde_json::from_value(serde_json::json!({
+            "model":"embed", "input":"hello",
+            "nvext":{"annotations":["token_ids"], "decode_worker_id":7, "backend_instance_id":8}
+        }))
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            embedding_named_worker(&mut request, &headers, true).worker,
+            Some(7)
+        );
+        headers.insert("x-worker-instance-id", "9".parse().unwrap());
+        assert_eq!(
+            embedding_named_worker(&mut request, &headers, true),
+            NamedWorkers {
+                worker: Some(9),
+                prefill: None
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["nvext"],
+            serde_json::json!({
+                "decode_worker_id":9, "backend_instance_id":9, "annotations":["token_ids"]
+            })
+        );
+        assert_eq!(
+            embedding_named_worker(&mut request, &headers, false),
+            NamedWorkers::default()
+        );
+        assert!(request.nvext.is_none());
+    }
+
     #[test]
     fn test_unreachable_named_worker_is_service_unavailable() {
         use dynamo_runtime::error::{DynamoError, ErrorType};

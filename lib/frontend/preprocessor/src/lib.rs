@@ -98,7 +98,7 @@ use dynamo_runtime::protocols::annotated::{Annotated, AnnotationsProvider};
 
 use dynamo_frontend_protocols::{
     TokenIdType,
-    nvext::{NvExtProvider, merge_response_nvext},
+    nvext::{NvExtProvider, WorkerPinProvider, merge_response_nvext},
     openai::{
         DeltaGeneratorExt, ParsingOptions,
         chat_completions::{
@@ -5834,6 +5834,7 @@ impl OpenAIPreprocessor {
             EncodingFormat::Base64 => "base64".to_string(),
         }));
         builder.truncate_prompt_tokens(request.truncate_prompt_tokens);
+        builder.worker_pin(request.worker_pin());
         builder.dimensions(request.inner.dimensions);
 
         builder.annotations(request.annotations().unwrap_or_default());

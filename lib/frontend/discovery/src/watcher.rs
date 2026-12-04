@@ -23,8 +23,8 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 use serde::{Deserialize, Serialize};
 
-use crate::{NamedWorkers, WorkerSet};
-use dynamo_frontend_protocols::nvext::NvExtProvider;
+use crate::WorkerSet;
+use dynamo_frontend_protocols::nvext::WorkerPinProvider;
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::generic::realtime::{
     DynamoRealtimeClientEvent, RealtimeServerEvent,
@@ -179,7 +179,7 @@ fn supports_enabled_engine_generate(card: &ModelDeploymentCard, capabilities: &[
         .any(|capability| supports_generate_capability(card, capability))
 }
 
-/// A text-input engine that sends a request to the worker it names.
+/// Sends a request to the worker it names, or uses the configured router for automatic traffic.
 ///
 /// `PushRouter::generate` selects a worker by router mode and does not read the request, so
 /// another worker of the set could answer a request that names its worker. A request that
@@ -194,20 +194,16 @@ where
 #[async_trait]
 impl<Req, Resp> AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error> for NamedWorkerEngine<Req, Resp>
 where
-    Req: Data + Serialize + NvExtProvider,
+    Req: Data + Serialize + WorkerPinProvider,
     Resp: Data + for<'de> Deserialize<'de> + MaybeError,
 {
     async fn generate(&self, request: SingleIn<Req>) -> Result<ManyOut<Resp>, Error> {
-        let Some(worker_id) = NamedWorkers::from_nvext(request.nvext()).worker else {
+        let Some((field, worker_id)) = request.worker_pin().target() else {
             return self.0.generate(request).await;
         };
         // Exact dispatch answers `CannotConnect` for any worker it cannot reach. A worker
         // discovery never listed is the caller's error, not an unavailable worker.
         if !self.0.client.is_instance_discovered(worker_id) {
-            let field = match request.nvext() {
-                Some(nvext) if nvext.decode_worker_id.is_some() => "decode_worker_id",
-                _ => "backend_instance_id",
-            };
             return Err(DynamoError::builder()
                 .error_type(ErrorType::InvalidArgument)
                 .message(format!(
@@ -1050,7 +1046,7 @@ impl ModelWatcher {
                     dynamo_router_host::plugins::push_router_options(),
                 )
                 .await?;
-                worker_set.embeddings_engine = Some(Arc::new(push_router));
+                worker_set.embeddings_engine = Some(Arc::new(NamedWorkerEngine(push_router)));
             }
 
             if card.model_type.supports_classify() {
@@ -1229,7 +1225,7 @@ impl ModelWatcher {
             .await?;
 
             // Note: Embeddings don't need KV routing complexity or load monitoring
-            let service_backend = ServiceBackend::from_engine(Arc::new(router));
+            let service_backend = ServiceBackend::from_engine(Arc::new(NamedWorkerEngine(router)));
 
             // Link the pipeline: frontend -> preprocessor -> backend -> service_backend -> backend -> preprocessor -> frontend
             let embedding_engine = frontend
@@ -4957,6 +4953,46 @@ request_classifier:
     /// and to no other. `PushRouter::generate` alone would pick a worker by router mode.
     #[tokio::test]
     async fn a_text_input_engine_sends_a_named_request_to_its_worker() {
+        check_named_worker_dispatch::<
+            NvCreateCompletionRequest,
+            Annotated<NvCreateCompletionResponse>,
+        >(|nvext| {
+            SingleIn::new(
+                serde_json::from_value(
+                    serde_json::json!({"model":"model", "prompt":"hello", "nvext":nvext}),
+                )
+                .unwrap(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn embedding_engines_dispatch_to_the_requested_worker() {
+        check_named_worker_dispatch::<NvCreateEmbeddingRequest, Annotated<NvCreateEmbeddingResponse>>(|nvext| {
+            SingleIn::new(serde_json::from_value(serde_json::json!({"model":"model", "input":"hello", "nvext":nvext})).unwrap())
+        }).await;
+        check_named_worker_dispatch::<
+            PreprocessedEmbeddingRequest,
+            Annotated<EmbeddingsEngineOutput>,
+        >(|nvext| {
+            let mut request: PreprocessedEmbeddingRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model":"model", "token_ids":[[42]], "dimensions":null, "annotations":[]
+                }))
+                .unwrap();
+            request.worker_pin = serde_json::from_value(nvext).unwrap();
+            SingleIn::new(request)
+        })
+        .await;
+    }
+
+    async fn check_named_worker_dispatch<Req, Reply>(
+        request: fn(serde_json::Value) -> SingleIn<Req>,
+    ) where
+        Req: Data + Serialize + WorkerPinProvider,
+        Reply: Data + for<'de> Deserialize<'de> + MaybeError,
+    {
         use dynamo_runtime::component::{Instance, TransportType};
         use dynamo_runtime::distributed::DistributedConfig;
         use dynamo_runtime::engine::AsyncEngineContextProvider;
@@ -4964,17 +5000,19 @@ request_classifier:
             AddressedRequest, ManyIn, PushRouterOptions, ResponseStream, StreamingDispatch,
         };
 
-        type Reply = Annotated<NvCreateCompletionResponse>;
-
         /// Records the worker each request is addressed to.
         #[derive(Default)]
         struct Destinations(std::sync::Mutex<Vec<u64>>);
 
         #[async_trait]
-        impl StreamingDispatch<NvCreateCompletionRequest, Reply> for Destinations {
+        impl<Req, Reply> StreamingDispatch<Req, Reply> for Destinations
+        where
+            Req: Data + Serialize,
+            Reply: Data + for<'de> Deserialize<'de> + MaybeError,
+        {
             async fn generate(
                 &self,
-                request: SingleIn<AddressedRequest<NvCreateCompletionRequest>>,
+                request: SingleIn<AddressedRequest<Req>>,
             ) -> Result<ManyOut<Reply>, Error> {
                 let (addressed, context) = request.transfer(());
                 let (_, _, instance) = addressed.into_parts();
@@ -4989,7 +5027,7 @@ request_classifier:
                 &self,
                 _: Instance,
                 _: String,
-                _: ManyIn<NvCreateCompletionRequest>,
+                _: ManyIn<Req>,
             ) -> Result<ManyOut<Reply>, Error> {
                 unreachable!("text completions are not bidirectional")
             }
@@ -5027,7 +5065,7 @@ request_classifier:
         client.override_discovered_instances_with_unready(vec![7, 8], vec![7]);
 
         let destinations = Arc::new(Destinations::default());
-        let engine = NamedWorkerEngine(
+        let engine = NamedWorkerEngine::<Req, Reply>(
             PushRouter::from_client_with_options(
                 client.clone(),
                 RouterMode::RoundRobin,
@@ -5039,14 +5077,6 @@ request_classifier:
             .await
             .unwrap(),
         );
-        let request = |nvext: serde_json::Value| -> SingleIn<NvCreateCompletionRequest> {
-            SingleIn::new(
-                serde_json::from_value(serde_json::json!({
-                    "model": "model", "prompt": "hello", "nvext": nvext
-                }))
-                .unwrap(),
-            )
-        };
         let sent = |nvext: serde_json::Value| {
             let (engine, destinations) = (&engine, &destinations);
             async move {
@@ -5144,7 +5174,7 @@ request_classifier:
         // The open streams of named requests count toward the load of their worker. With
         // four open on worker 7, least-loaded selection sends automatic requests to worker 8.
         client.override_discovered_instances_with_unready(vec![7, 8], vec![]);
-        let least_loaded = NamedWorkerEngine(
+        let least_loaded = NamedWorkerEngine::<Req, Reply>(
             PushRouter::from_client_with_options(
                 client.clone(),
                 RouterMode::LeastLoaded,

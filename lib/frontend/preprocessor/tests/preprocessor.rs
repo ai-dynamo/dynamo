@@ -1559,6 +1559,26 @@ mod embedding_without_chat_template {
     }
 
     #[tokio::test]
+    async fn embedding_worker_pin_survives_frontend_tokenization() {
+        let preprocessor = embedding_preprocessor_without_template();
+        let request = serde_json::from_value(json!({
+            "model": "test-model", "input": "hello",
+            "nvext": {"backend_instance_id": 7}
+        }))
+        .unwrap();
+        let (preprocessed, _) = preprocessor
+            .preprocess_embedding_request(&request)
+            .await
+            .unwrap();
+        assert_eq!(
+            preprocessed.worker_pin.target(),
+            Some(("backend_instance_id", 7))
+        );
+        let wire = serde_json::to_value(preprocessed).unwrap();
+        assert!(wire.get("worker_pin").is_none());
+    }
+
+    #[tokio::test]
     #[serial]
     async fn request_add_special_tokens_defaults_to_true() {
         temp_env::async_with_vars([(ADD_SPECIAL_TOKENS_ENV, None::<&str>)], async {
