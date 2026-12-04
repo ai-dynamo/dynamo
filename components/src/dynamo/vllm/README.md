@@ -25,8 +25,9 @@ The supported resume contract is deliberately limited to full-attention and
 Mamba groups that all use the same positive block size as the indexer, with
 prefix caching in `align` mode, no context parallelism, and no speculative
 decoding. `prefix_match_unit` must be unset or equal that common block size.
-Sliding-window, chunked-local, mixed-size, and finer-than-indexer layouts fail
-at startup when recurrent publication is enabled. So does a hybrid worker whose
+Chunked-local, mixed-size, and finer-than-indexer layouts fail at startup when
+recurrent publication is enabled, and so do sliding-window layouts unless
+`DYN_VLLM_SWA_KV_EVENTS=1` is also set (see below). So does a hybrid worker whose
 role publishes KV events but has them off (no `--kv-events-config`, or
 `enable_kv_cache_events=false`): a router would wait for checkpoints that never
 arrive. Roles that publish no KV events at all (realtime, embedding,
@@ -78,3 +79,31 @@ the matched path, in the tier that restores it. Transfer hints also require a
 checkpoint belonging to their exact source and restoring tier. The lookup is
 described in the indexer's
 [README](../../../../lib/router/kv-indexer/src/README.md#hybrid-workers-recurrent-checkpoints).
+
+## Sliding-window checkpoint events
+
+A model with sliding-window attention groups, such as gpt-oss, can resume a
+cached prefix only at a block where each window group still holds the window
+ending there: vLLM needs the last `ceil((window - 1) / block_size)` blocks of
+the group cached. Its other cached attention blocks are not resume points.
+`DYN_VLLM_SWA_KV_EVENTS=1` publishes these points as checkpoints, with the same
+upgrade requirement as recurrent checkpoints.
+
+vLLM already reports each window group's blocks on its own, with the window
+size. The worker's publisher keeps each block's parent and publishes a block as
+a checkpoint once the group holds the `ceil(window / block_size)` blocks ending
+there, or every block back to the start of the sequence; it withdraws the
+checkpoint when one of those blocks leaves. It uses one block more than vLLM
+when the window minus one is a multiple of the block size, so it never credits
+a block vLLM cannot resume from. The router is unchanged: it sees one
+checkpoint per hash and advertises the window groups in
+`kv_cache_group_layout_v1` as checkpoint groups.
+
+The same restrictions as recurrent checkpoints apply, except that a model
+without recurrent groups does not need `mamba_cache_mode='align'`. Speculative
+decoding is rejected: with EAGLE vLLM needs one more window block, which the
+events do not say. A model with both recurrent and sliding-window groups needs
+both options, since its checkpoints need both. Window checkpoints are published
+in the GPU tier only; the cache group events of such a worker's CPU offload
+tier are dropped, so offloaded prefixes are not credited. Sliding-window MLA and
+chunked-local groups fail at startup.
