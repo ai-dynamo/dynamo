@@ -192,7 +192,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             "bootstrap_room": bootstrap_room,
         }
 
-        input_param = self._get_input_param(inner_request)
+        input_param = await self._get_input_param_async(inner_request)
         # Native requests forward client stop IDs to the prefill engine; rejecting here
         # also avoids staging KV for a decode leg that would refuse the request.
         _validate_stop_token_ids(self, inner_request)
