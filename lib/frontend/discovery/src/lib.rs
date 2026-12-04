@@ -45,5 +45,4 @@ pub mod shared_cache;
 pub mod types;
 
 #[cfg(test)]
-#[path = "../../../runtime/src/test_utils.rs"]
-mod test_utils;
+use dynamo_runtime::test_utils;
