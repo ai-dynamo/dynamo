@@ -1238,6 +1238,19 @@ impl ModelManager {
         })
     }
 
+    /// The model types at least one registered model has an engine for: the units
+    /// [`Self::has_models_of_type`] answers true for, from one pass over one
+    /// catalog snapshot.
+    pub fn served_model_types(&self) -> ModelType {
+        self.catalog
+            .load()
+            .models
+            .values()
+            .fold(ModelType::empty(), |types, model| {
+                types | model.engine_model_types()
+            })
+    }
+
     pub fn get_embeddings_engine(
         &self,
         model: &str,
@@ -5277,5 +5290,32 @@ mod tests {
                  would retract that endpoint while a model of that type is still registered"
             );
         }
+    }
+
+    /// `served_model_types` lists the same units by hand a second time, so it must give
+    /// the answer the per-unit scan gives as a model of each type registers.
+    #[test]
+    fn served_model_types_matches_the_per_unit_scan() {
+        let per_unit_scan = |manager: &ModelManager| {
+            ModelType::all()
+                .units()
+                .into_iter()
+                .filter(|unit| manager.has_models_of_type(*unit))
+                .fold(ModelType::empty(), |types, unit| types | unit)
+        };
+        let manager = ModelManager::new();
+        assert_eq!(manager.served_model_types(), ModelType::empty());
+        let mut registered = ModelType::empty();
+        for unit in ModelType::all().units() {
+            if register_model_occupying(&manager, unit) {
+                registered |= unit;
+            }
+            assert_eq!(
+                manager.served_model_types(),
+                per_unit_scan(&manager),
+                "after registering {unit:?}"
+            );
+        }
+        assert_eq!(manager.served_model_types(), registered);
     }
 }

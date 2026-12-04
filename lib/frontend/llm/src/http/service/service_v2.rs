@@ -1205,12 +1205,9 @@ fn enable_endpoint_for_state(
 }
 
 fn sync_model_endpoints_for_state(state: &State, served: &mut ModelType) -> Result<()> {
-    let manager = state.manager();
-    let present = ModelType::all()
-        .units()
-        .into_iter()
-        .filter(|unit| manager.has_models_of_type(*unit))
-        .fold(ModelType::empty(), |present, unit| present | unit);
+    // One pass over the catalog per model update: a per-type scan here costs a
+    // full catalog walk for each model type no model serves.
+    let present = state.manager().served_model_types();
     let wanted = present.as_endpoint_types();
     let current = served.as_endpoint_types();
     for endpoint_type in current.iter().filter(|e| !wanted.contains(e)) {
