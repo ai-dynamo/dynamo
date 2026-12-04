@@ -29,7 +29,7 @@ use dynamo_runtime::telemetry::{
     LIFECYCLE_TRACE_CONTEXT_KEY, LifecycleStage, LifecycleTerminal, LifecycleTrace, TerminalOutcome,
 };
 use dynamo_runtime::{
-    dynamo_nvtx_mark, dynamo_nvtx_range,
+    dynamo_nvtx_keyed_mark, dynamo_nvtx_keyed_range,
     engine::AsyncEngineContext,
     pipeline::{AsyncEngineContextProvider, Context},
     protocols::annotated::AnnotationsProvider,
@@ -57,6 +57,8 @@ use super::{
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
+use dynamo_discovery::types::Annotated;
+use dynamo_discovery::{CommittedCatalog, WorkerSet, lora::catalog};
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
     agent_context_header_values_for_session,
@@ -93,8 +95,8 @@ use dynamo_frontend_protocols::openai::{
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
-use dynamo_frontend_protocols::types::Annotated;
 use dynamo_frontend_protocols::unified::UnifiedRequest;
+use dynamo_frontend_protocols::worker::lora_errors;
 use dynamo_frontend_protocols::worker::unique_json::UniqueJsonValue;
 use dynamo_frontend_protocols::{
     nvext::{
@@ -106,11 +108,14 @@ use dynamo_frontend_protocols::{
     worker::preprocessor::{AgentContext, InputTrigger},
 };
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
+#[cfg(test)]
+use dynamo_lora::runtime::resolve_runtime_lora_model;
+use dynamo_lora::runtime::{RuntimeLoraConfig, RuntimeLoraError, RuntimeLoraSelection};
 use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 use dynamo_preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
-    decode_base64_to_floats,
+    RUNTIME_LORA_CONTEXT_KEY, decode_base64_to_floats,
 };
 use dynamo_protocols::types::ChatCompletionMessageContent;
 use dynamo_protocols::types::ChatCompletionMessageToolCallChunk;
@@ -145,8 +150,8 @@ static LEGACY_REASONING_REPLAY: LazyLock<bool> =
 
 use dynamo_error::http::{
     BackendStatusAction, ClientErrorAction, ContextLengthDetails, HttpError, Protocol,
-    SanitizedError, find_canonical_error_in_chain, http_action_for_error, overload_status_code,
-    public_message_for,
+    SanitizedError, error_class_for_http_status, find_canonical_error_in_chain,
+    http_action_for_error, overload_status_code, public_message_for,
 };
 
 pub(super) fn rl_router(
@@ -251,6 +256,9 @@ fn terminal_outcome_for_error_type(error_type: ErrorType) -> TerminalOutcome {
     }
 }
 
+const OVERLOADED_ERROR_TYPE: &str = "Overloaded";
+const CLIENT_CLOSED_REQUEST_TYPE: &str = "Client Closed Request";
+
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
 pub(crate) struct ErrorMessage {
     message: String,
@@ -278,7 +286,8 @@ impl ErrorMessage {
     }
 
     pub(crate) fn is_overload(&self) -> bool {
-        self.metric_error_type == Some(ErrorType::Overload)
+        // The metrics bucket also includes rate limits.
+        self.error_type == OVERLOADED_ERROR_TYPE
     }
 }
 
@@ -290,20 +299,20 @@ fn map_error_code_to_error_type(code: StatusCode) -> String {
     // 529 never showed that, because IANA does not register it and
     // `canonical_reason()` returns `None`.
     if code == overload_status_code() {
-        return "Overloaded".to_string();
+        return OVERLOADED_ERROR_TYPE.to_string();
     }
     match code.canonical_reason() {
         Some(reason) => reason.to_string(),
         // 499 is not IANA-registered (nginx convention for client-closed-request),
         // so canonical_reason() returns None. Use the de facto standard name.
-        None if code.as_u16() == 499 => "Client Closed Request".to_string(),
+        None if code.as_u16() == 499 => CLIENT_CLOSED_REQUEST_TYPE.to_string(),
         None => "UnknownError".to_string(),
     }
 }
 
 fn semantic_error_type(class: ErrorClass, status: StatusCode) -> String {
     if class.normalized() == ErrorClass::CapacityExhausted {
-        "Overloaded".to_string()
+        OVERLOADED_ERROR_TYPE.to_string()
     } else {
         status
             .canonical_reason()
@@ -409,6 +418,14 @@ pub(super) fn metric_error_type_for_class(class: dynamo_runtime::error::ErrorCla
             ErrorType::Internal
         }
         _ => ErrorType::Internal,
+    }
+}
+
+pub(super) fn semantic_error_metric(error: &DynamoError) -> ErrorType {
+    if lora_errors::is_resolver_timeout(error) {
+        ErrorType::ResponseTimeout
+    } else {
+        metric_error_type_for_class(error.class())
     }
 }
 
@@ -551,11 +568,25 @@ fn responses_error_code(status_code: StatusCode) -> ResponseErrorCode {
     }
 }
 
+fn is_classified_error(error: &DynamoError) -> bool {
+    error.public_message().is_some()
+        || !matches!(
+            error.reason().as_str(),
+            "backend.unknown" | "runtime.unclassified"
+        )
+}
+
 fn stream_error_type(error: &dynamo_runtime::error::DynamoError) -> ErrorType {
     use dynamo_error::{
         request_was_cancelled, request_was_rejected, request_was_timed_out, request_was_unavailable,
     };
 
+    if lora_errors::is_resolver_timeout(error) {
+        return ErrorType::ResponseTimeout;
+    }
+    if is_classified_error(error) && error.class() != ErrorClass::DeadlineExceeded {
+        return metric_error_type_for_class(error.class());
+    }
     if request_was_timed_out(error) {
         ErrorType::ResponseTimeout
     } else if find_queue_rejection_in_chain(error).is_some() || request_was_rejected(error) {
@@ -701,7 +732,7 @@ impl ErrorMessage {
     /// is gone. See [`until_client_disconnects`].
     pub fn client_disconnected() -> ErrorResponse {
         let code = StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST);
-        let reason = map_error_code_to_error_type(code);
+        let reason = CLIENT_CLOSED_REQUEST_TYPE.to_string();
         (
             code,
             Json(ErrorMessage {
@@ -759,7 +790,7 @@ impl ErrorMessage {
     }
 
     /// Internal Server Error with sanitized client message.
-    /// Logs `details` server-side and returns only `public_msg` to the client.
+    /// Logs `details` at ERROR but returns only `public_msg` to the client.
     /// Use this whenever the detail could carry an anyhow chain, JoinError
     /// debug output, or anything else that may leak file paths, library
     /// versions, or other internal implementation details.
@@ -818,6 +849,10 @@ impl ErrorMessage {
         // `unavailable_error_type`/`internal_error_type`), so the variant, not
         // just the status, decides error_type/metric_error_type here.
         let (error_type, metric_error_type) = match err {
+            SanitizedError::Cancelled => (
+                CLIENT_CLOSED_REQUEST_TYPE.to_string(),
+                Some(ErrorType::Cancelled),
+            ),
             SanitizedError::Unavailable => (unavailable_error_type(), Some(ErrorType::Unavailable)),
             SanitizedError::Internal => (internal_error_type(), Some(ErrorType::Internal)),
             _ => (map_error_code_to_error_type(status), None),
@@ -976,7 +1011,7 @@ impl ErrorMessage {
                 context_length: error
                     .public_details()
                     .and_then(ContextLengthDetails::from_public_details),
-                metric_error_type: Some(metric_error_type_for_class(error.class())),
+                metric_error_type: Some(semantic_error_metric(error)),
             }),
         ))
     }
@@ -1066,7 +1101,7 @@ impl ErrorMessage {
 
     /// Parse first, so a code outside the HTTP status space cannot reach the
     /// response, then let [`BackendStatusAction::triage`] decide. A 5xx keeps
-    /// its own status only when it is 503 or the configured overload code,
+    /// its own status only when it is 503, 504 or the configured overload code,
     /// which is what makes a deliberate load shed distinguishable from an
     /// internal error. The body text is sanitized either way.
     pub fn from_http_error(class: ErrorClass, err: HttpError) -> ErrorResponse {
@@ -1079,7 +1114,7 @@ impl ErrorMessage {
             );
         };
         record_local_failure(class);
-        match BackendStatusAction::triage(status) {
+        match backend_status_action(status, class) {
             BackendStatusAction::Sanitize(variant) => {
                 ErrorMessage::sanitized_with_details_recording(variant, err.message, false)
             }
@@ -1090,11 +1125,11 @@ impl ErrorMessage {
                 status,
                 Json(ErrorMessage {
                     message: err.message,
-                    error_type: map_error_code_to_error_type(status),
+                    error_type: semantic_error_type(class, status),
                     code: status.as_u16(),
                     details: None,
                     context_length: None,
-                    metric_error_type: None,
+                    metric_error_type: Some(metric_error_type_for_class(class)),
                 }),
             ),
         }
@@ -1107,24 +1142,44 @@ impl ErrorMessage {
         let Ok(status) = StatusCode::from_u16(err.code) else {
             return ErrorMessage::sanitized_with_details(SanitizedError::Internal, err.message);
         };
-        if status.is_client_error() && status.as_u16() != 499 && status != overload_status_code() {
+        let class = backend_http_error_class(status, Some(&err.message));
+        if status.is_client_error()
+            && status.as_u16() != 499
+            && class != ErrorClass::CapacityExhausted
+        {
             tracing::debug!(status = %status, "Backend client error: {}", err.message);
-            err.message = status
-                .canonical_reason()
+            err.message = dynamo_lora::runtime::public_error_code(err.code, &err.message)
+                .or_else(|| status.canonical_reason())
                 .unwrap_or("Client error")
                 .to_string();
         }
-        Self::from_http_error(backend_http_error_class(status), err)
+        Self::from_http_error(class, err)
     }
 }
 
-fn backend_http_error_class(status: StatusCode) -> ErrorClass {
-    if status == overload_status_code() {
+fn backend_status_action(status: StatusCode, class: ErrorClass) -> BackendStatusAction {
+    if status.is_client_error() && class.normalized() != ErrorClass::CapacityExhausted {
+        if status.as_u16() == 499 {
+            return BackendStatusAction::Sanitize(SanitizedError::Cancelled);
+        }
+        return BackendStatusAction::ForwardClientError;
+    }
+    BackendStatusAction::triage(status)
+}
+
+fn backend_http_error_class(status: StatusCode, message: Option<&str>) -> ErrorClass {
+    if status.as_u16() == 499 {
+        return ErrorClass::Cancelled;
+    }
+    if status == overload_status_code()
+        && !message.is_some_and(|message| {
+            dynamo_lora::runtime::public_error_code(status.as_u16(), message).is_some()
+        })
+    {
         return ErrorClass::CapacityExhausted;
     }
 
     match status {
-        status if status.as_u16() == 499 => ErrorClass::Cancelled,
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorClass::InvalidRequest,
         StatusCode::UNAUTHORIZED => ErrorClass::Unauthenticated,
         StatusCode::FORBIDDEN => ErrorClass::PermissionDenied,
@@ -1198,7 +1253,8 @@ pub async fn smart_json_error_middleware(request: Request<Body>, next: Next) -> 
 /// Return the request ID for the current request.
 ///
 /// The canonical request ID is minted by `make_inference_request_span()` and stored
-/// in the `DistributedTraceContext` via `DistributedTraceIdLayer`. This function
+/// in the `DistributedTraceContext` via `DistributedTraceIdLayer` (when installed) and in
+/// the span's own registry data. This function
 /// retrieves it, or generates a new UUID when no request span is active.
 ///
 /// Client-supplied ids never become the internal request id: in-flight request state
@@ -1221,6 +1277,12 @@ pub(super) fn get_or_create_request_id(headers: &HeaderMap) -> String {
     if let Some(trace_context) = get_distributed_tracing_context()
         && let Some(request_id) = trace_context.request_id
     {
+        return request_id;
+    }
+
+    // Without `DistributedTraceIdLayer` (no OTLP/JSONL logging) the span still carries
+    // the id it minted; reuse it rather than minting a second one.
+    if let Some(request_id) = dynamo_runtime::logging::current_span_request_id() {
         return request_id;
     }
 
@@ -1335,8 +1397,131 @@ fn copy_context_metadata<T: Send + Sync + 'static, U: Send + Sync + 'static>(
             session_affinity.as_ref().clone(),
         );
     }
+    if let Ok(runtime_lora) = source.get::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY) {
+        target.insert(RUNTIME_LORA_CONTEXT_KEY, runtime_lora.as_ref().clone());
+    }
     if let Ok(upstream_elapsed) = source.get::<std::time::Duration>(UPSTREAM_ELAPSED_CONTEXT_KEY) {
         target.insert(UPSTREAM_ELAPSED_CONTEXT_KEY, *upstream_elapsed);
+    }
+}
+
+fn request_id_annotation<T>(
+    annotations: Option<Vec<String>>,
+    request_id: &str,
+) -> Option<Annotated<T>> {
+    if !annotations?
+        .iter()
+        .any(|annotation| annotation == ANNOTATION_REQUEST_ID)
+    {
+        return None;
+    }
+    Annotated::from_annotation(ANNOTATION_REQUEST_ID, &request_id).ok()
+}
+
+fn runtime_lora_error_response(error: RuntimeLoraError) -> ErrorResponse {
+    match error {
+        RuntimeLoraError::InvalidModelId => ErrorMessage::from_http_error(
+            ErrorClass::InvalidRequest,
+            HttpError {
+                code: 400,
+                message: "invalid_lora_model_id".to_string(),
+            },
+        ),
+        RuntimeLoraError::BaseModelRequired => ErrorMessage::from_http_error(
+            ErrorClass::InvalidRequest,
+            HttpError {
+                code: 400,
+                message: "runtime_lora_base_model_required".to_string(),
+            },
+        ),
+        RuntimeLoraError::BaseModelNotFound => ErrorMessage::model_not_found(),
+        RuntimeLoraError::BaseModelUnsupported(_) => ErrorMessage::from_http_error(
+            ErrorClass::InvalidRequest,
+            HttpError {
+                code: 400,
+                message: "runtime_lora_unsupported".to_string(),
+            },
+        ),
+        RuntimeLoraError::InvalidConfiguration(message) => {
+            ErrorMessage::internal_server_error_with_details(
+                "Runtime LoRA configuration is invalid",
+                message,
+            )
+        }
+    }
+}
+
+fn runtime_lora_selection(
+    catalog: &CommittedCatalog,
+    config: &RuntimeLoraConfig,
+    requested_model: &str,
+    supports_surface: fn(&WorkerSet) -> bool,
+) -> Result<Option<RuntimeLoraSelection>, ErrorResponse> {
+    catalog::resolve_model(catalog, config, requested_model, supports_surface)
+        .map_err(runtime_lora_error_response)
+}
+
+fn engine_error_response(error: anyhow::Error, runtime_lora: bool, message: &str) -> ErrorResponse {
+    if !runtime_lora
+        || find_queue_rejection_in_chain(error.as_ref()).is_some()
+        || dynamo_error::queue_deadline_error(error.as_ref()).is_some()
+    {
+        return ErrorMessage::from_anyhow(error, message);
+    }
+    if dynamo_error::request_was_cancelled(error.as_ref()) {
+        return ErrorMessage::sanitized_with_details(
+            SanitizedError::Cancelled,
+            lora_errors::FAILURE_MESSAGE,
+        );
+    }
+    if let Some(error) = find_canonical_error_in_chain(error.as_ref()) {
+        return ErrorMessage::from_anyhow(lora_errors::project_error(error).into(), message);
+    }
+    match error.downcast::<HttpError>() {
+        Ok(error) => {
+            if let Some(timeout) =
+                lora_errors::legacy_resolution_timeout(error.code, &error.message)
+            {
+                return ErrorMessage::from_anyhow(timeout.into(), message);
+            }
+            let message = dynamo_lora::runtime::public_error_code(error.code, &error.message)
+                .unwrap_or(lora_errors::FAILURE_MESSAGE);
+            ErrorMessage::from_backend_http_error(HttpError {
+                code: error.code,
+                message: message.to_owned(),
+            })
+        }
+        Err(_) => {
+            ErrorMessage::internal_server_error_with_details(message, lora_errors::FAILURE_MESSAGE)
+        }
+    }
+}
+
+fn model_engine_error_response(
+    error: &dynamo_discovery::ModelManagerError,
+    runtime_lora: bool,
+) -> ErrorResponse {
+    runtime_readiness_error(
+        ErrorMessage::from_model_error(error),
+        runtime_lora
+            && matches!(
+                error,
+                dynamo_discovery::ModelManagerError::ModelUnavailable(_)
+            ),
+    )
+}
+
+fn runtime_readiness_error(error: ErrorResponse, runtime_lora: bool) -> ErrorResponse {
+    if runtime_lora {
+        (
+            error.0,
+            Json(ErrorMessage {
+                message: "runtime_lora_capability_unavailable".into(),
+                ..error.1.0
+            }),
+        )
+    } else {
+        error
     }
 }
 
@@ -1370,9 +1555,33 @@ async fn handler_completions(
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
 
-    // return a 503 if the service or model is not ready
+    // Match chat-completions precedence: process readiness is authoritative
+    // before model parsing or runtime-LoRA selection.
     check_ready(&state)?;
-    check_model_serving_ready(&state, &request.inner.model)?;
+    let runtime_catalog = state
+        .runtime_lora_config()
+        .enabled
+        .then(|| state.manager().catalog_snapshot());
+    let runtime_lora = runtime_catalog
+        .as_deref()
+        .map(|catalog| {
+            runtime_lora_selection(
+                catalog,
+                state.runtime_lora_config(),
+                &request.inner.model,
+                WorkerSet::has_completions_engine,
+            )
+        })
+        .transpose()?
+        .flatten();
+    let serving_model = runtime_lora
+        .as_ref()
+        .map(|selection| selection.base_model_name.as_str())
+        .unwrap_or(&request.inner.model);
+
+    // return a 503 if the selected base model is not ready
+    check_model_serving_ready(&state, serving_model)
+        .map_err(|error| runtime_readiness_error(error, runtime_lora.is_some()))?;
 
     if !state.nvext_enabled() {
         warn_nvext_disabled(
@@ -1391,7 +1600,7 @@ async fn handler_completions(
     let request_id = get_or_create_request_id(&headers);
     let streaming = request.inner.stream.unwrap_or(false);
     // Canonicalize alias → primary for the metric label.
-    let canonical_model = state.manager().resolve_canonical_name(&request.inner.model);
+    let canonical_model = state.manager().resolve_canonical_name(serving_model);
     let cancellation_labels = CancellationLabels {
         model: state
             .manager()
@@ -1404,6 +1613,9 @@ async fn handler_completions(
         context_from_headers_with_input_trigger(request, request_id, &headers, |request| {
             Some(classify_completion_request(request))
         })?;
+    if let Some(runtime_lora) = runtime_lora {
+        request.insert(RUNTIME_LORA_CONTEXT_KEY, runtime_lora);
+    }
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     let context = request.context();
 
@@ -1417,14 +1629,15 @@ async fn handler_completions(
 
     // possibly long running task
     // if this returns a streaming response, the stream handle will be armed and captured by the response stream
-    let response = tokio::spawn(completions(state, request, stream_handle).in_current_span())
-        .await
-        .map_err(|e| {
-            ErrorMessage::internal_server_error_with_details(
-                "Failed to await chat completions task",
-                format!("{e:?}"),
-            )
-        })?;
+    let response =
+        tokio::spawn(completions(state, request, stream_handle, runtime_catalog).in_current_span())
+            .await
+            .map_err(|e| {
+                ErrorMessage::internal_server_error_with_details(
+                    "Failed to await chat completions task",
+                    format!("{e:?}"),
+                )
+            })?;
 
     // if we got here, then we will return a response and the potentially long running task has completed successfully
     // without need to be cancelled.
@@ -1438,6 +1651,7 @@ async fn completions(
     state: Arc<service_v2::State>,
     request: Context<NvCreateCompletionRequest>,
     stream_handle: ConnectionHandle,
+    runtime_catalog: Option<Arc<CommittedCatalog>>,
 ) -> Result<Response, ErrorResponse> {
     use dynamo_frontend_protocols::openai::completions::get_prompt_batch_size;
 
@@ -1447,8 +1661,26 @@ async fn completions(
     // Validate stream_options is only used when streaming (NVBug 5662680)
     validate_completion_stream_options(&request)?;
 
-    let max_logprobs = request_max_logprobs(&state, &request.inner.model, request.inner.logprobs);
-    validate_completion_fields_generic(&request, max_logprobs)?;
+    let runtime_lora = request
+        .get_optional::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY)
+        .ok()
+        .flatten();
+    let validation_model = runtime_lora
+        .as_deref()
+        .map(|selection| selection.base_model_name.as_str())
+        .unwrap_or(&request.inner.model);
+    let max_logprobs = request_max_logprobs(&state, validation_model, request.inner.logprobs);
+    validate_completion_fields_generic(&request, max_logprobs).inspect_err(|response| {
+        let canonical = state.manager().resolve_canonical_name(validation_model);
+        let metric_model = state.manager().metric_model_for(&canonical);
+        let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+            metric_model,
+            Endpoint::Completions,
+            request.inner.stream.unwrap_or(false),
+            request.id(),
+        );
+        inflight_guard.mark_error(extract_error_type_from_response(response));
+    })?;
 
     // Detect batch prompts
     let batch_size = get_prompt_batch_size(&request.inner.prompt);
@@ -1456,11 +1688,19 @@ async fn completions(
 
     // If single prompt or single-element batch, use original flow
     if batch_size == 1 {
-        return completions_single(state, request, stream_handle).await;
+        return completions_single(state, request, stream_handle, runtime_catalog).await;
     }
 
     // Batch processing: handle multiple prompts
-    completions_batch(state, request, stream_handle, batch_size, n).await
+    completions_batch(
+        state,
+        request,
+        stream_handle,
+        batch_size,
+        n,
+        runtime_catalog,
+    )
+    .await
 }
 
 /// Handle single prompt completions (original logic)
@@ -1469,9 +1709,11 @@ async fn completions_single(
     state: Arc<service_v2::State>,
     mut request: Context<NvCreateCompletionRequest>,
     stream_handle: ConnectionHandle,
+    runtime_catalog: Option<Arc<CommittedCatalog>>,
 ) -> Result<Response, ErrorResponse> {
     // Handler body only; for a streaming request the SSE stream outlives this range.
-    let _nvtx = dynamo_nvtx_range!("frontend.http.completions.handler");
+    let nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
+    let _nvtx = dynamo_nvtx_keyed_range!("frontend.http.completions.handler", nvtx_key);
 
     let request_id = request.id().to_string();
 
@@ -1485,11 +1727,19 @@ async fn completions_single(
     // canonical primary (matching vLLM/SGLang, where an alias request still
     // responds with the primary served name). Non-aliases pass through, so
     // metric_model_for still applies its unknown-model cardinality guard.
-    let canonical = state.manager().resolve_canonical_name(&request.inner.model);
-    if canonical != request.inner.model {
-        request.inner.model = canonical;
-    }
-    let model = request.inner.model.clone();
+    let runtime_lora = request
+        .get_optional::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY)
+        .ok()
+        .flatten();
+    let model = if let Some(selection) = runtime_lora.as_deref() {
+        selection.base_model_name.clone()
+    } else {
+        let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+        if canonical != request.inner.model {
+            request.inner.model = canonical.clone();
+        }
+        canonical
+    };
     let metric_model = state.manager().metric_model_for(&model).to_string();
 
     // Create inflight_guard early to ensure all errors are counted
@@ -1504,15 +1754,20 @@ async fn completions_single(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     // todo - error handling should be more robust
-    let nvtx_lookup = dynamo_nvtx_range!("frontend.http.completions.engine_lookup");
-    let (engine, parsing_options) = state
-        .manager()
-        .get_completions_engine_with_parsing(&model)
-        .map_err(|e| {
-            let err_response = ErrorMessage::from_model_error(&e);
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-            err_response
-        })?;
+    let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
+    let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
+        .as_deref()
+        .filter(|_| runtime_lora.is_some())
+    {
+        catalog::completions_selection(catalog, &model)
+    } else {
+        state.manager().get_completions_engine_with_parsing(&model)
+    }
+    .map_err(|e| {
+        let err_response = model_engine_error_response(&e, runtime_lora.is_some());
+        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        err_response
+    })?;
     drop(nvtx_lookup);
 
     let mut response_collector = inflight_guard.response_collector();
@@ -1523,55 +1778,42 @@ async fn completions_single(
 
     // issue the generate call on the engine
     // Covers preprocessing, routing and the wire handoff to the worker.
-    let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
+    let nvtx_generate = dynamo_nvtx_keyed_range!("frontend.http.completions.generate", nvtx_key);
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
         }
-        let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
+        let err_response =
+            engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         err_response
     })?;
     drop(nvtx_generate);
 
-    // capture the context to cancel the stream if the client disconnects
+    // Capture cancellation context before adapting the engine stream.
     let ctx = stream.context();
 
-    let annotations = annotations.map_or(Vec::new(), |annotations| {
-        annotations
-            .iter()
-            .filter_map(|annotation| {
-                if annotation == ANNOTATION_REQUEST_ID {
-                    Annotated::<NvCreateCompletionResponse>::from_annotation(
-                        ANNOTATION_REQUEST_ID,
-                        &request_id,
-                    )
-                    .ok()
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-    });
+    let annotations = request_id_annotation(annotations, &request_id);
 
     // apply any annotations to the front of the stream
     let stream = stream::iter(annotations).chain(stream);
 
     if streaming {
-        // Same pre-commit check as chat_completions: a backend error before
-        // the first item maps to its HTTP status instead of an SSE frame
-        // behind an HTTP 200.
-        let stream = until_client_disconnects(
-            check_for_backend_error_info(stream, state.streaming_backend_error_check()),
-            &ctx,
-        )
-        .await
-        .inspect_err(|error_response| {
-            log_pre_commit_error(&request_id, error_response);
-            inflight_guard.mark_error(extract_error_type_from_response(error_response));
-        })?;
+        // Runtime adapter resolution/load errors must precede HTTP 200.
+        let error_check = if runtime_lora.is_some() {
+            BackendErrorCheck::UntilFirstEvent
+        } else {
+            state.streaming_backend_error_check()
+        };
+        let stream =
+            until_client_disconnects(check_for_backend_error_info(stream, error_check), &ctx)
+                .await
+                .inspect_err(|error_response| {
+                    log_pre_commit_error(&request_id, error_response);
+                    inflight_guard.mark_error(extract_error_type_from_response(error_response));
+                })?;
 
         // For streaming, we'll drop the http_queue_guard on the first token
         let mut http_queue_guard = Some(http_queue_guard);
@@ -1590,7 +1832,8 @@ async fn completions_single(
                 // Frontend-side SSE conversion for one chunk. The gaps between
                 // consecutive ranges cover both worker time and the frontend's
                 // own unannotated receive/decode path.
-                let _nvtx_chunk = dynamo_nvtx_range!("frontend.http.completions.sse_chunk");
+                let _nvtx_chunk =
+                    dynamo_nvtx_keyed_range!("frontend.http.completions.sse_chunk", nvtx_key);
                 // `echo` rides the chunk as typed metadata up to this boundary.
                 if let Some(data) = response.data.as_mut() {
                     data.fold_echo();
@@ -1662,7 +1905,8 @@ async fn completions_single(
             })?;
 
         // Spans the whole fold, so it includes worker time.
-        let _nvtx_aggregate = dynamo_nvtx_range!("frontend.http.completions.aggregate");
+        let _nvtx_aggregate =
+            dynamo_nvtx_keyed_range!("frontend.http.completions.aggregate", nvtx_key);
         let response = NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
             .await
             .map_err(|e| {
@@ -1795,22 +2039,32 @@ async fn completions_batch(
     stream_handle: ConnectionHandle,
     batch_size: usize,
     n: u8,
+    runtime_catalog: Option<Arc<CommittedCatalog>>,
 ) -> Result<Response, ErrorResponse> {
     use dynamo_protocols::types::Prompt;
     use futures::stream::{self, StreamExt};
 
     // Same range names as completions_single, so a capture aggregates single and
     // batch requests together. For a streaming request the SSE stream outlives this range.
-    let _nvtx = dynamo_nvtx_range!("frontend.http.completions.handler");
+    let nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
+    let _nvtx = dynamo_nvtx_keyed_range!("frontend.http.completions.handler", nvtx_key);
 
     let request_id = request.id().to_string();
     let streaming = request.inner.stream.unwrap_or(false);
     // Resolve alias → primary served name (see completions_single).
-    let canonical = state.manager().resolve_canonical_name(&request.inner.model);
-    if canonical != request.inner.model {
-        request.inner.model = canonical;
-    }
-    let model = request.inner.model.clone();
+    let runtime_lora = request
+        .get_optional::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY)
+        .ok()
+        .flatten();
+    let model = if let Some(selection) = runtime_lora.as_deref() {
+        selection.base_model_name.clone()
+    } else {
+        let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+        if canonical != request.inner.model {
+            request.inner.model = canonical.clone();
+        }
+        canonical
+    };
     let metric_model = state.manager().metric_model_for(&model).to_string();
 
     // Create inflight_guard early to ensure all errors are counted
@@ -1824,15 +2078,20 @@ async fn completions_batch(
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
-    let nvtx_lookup = dynamo_nvtx_range!("frontend.http.completions.engine_lookup");
-    let (engine, parsing_options) = state
-        .manager()
-        .get_completions_engine_with_parsing(&model)
-        .map_err(|e| {
-            let err_response = ErrorMessage::from_model_error(&e);
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-            err_response
-        })?;
+    let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
+    let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
+        .as_deref()
+        .filter(|_| runtime_lora.is_some())
+    {
+        catalog::completions_selection(catalog, &model)
+    } else {
+        state.manager().get_completions_engine_with_parsing(&model)
+    }
+    .map_err(|e| {
+        let err_response = model_engine_error_response(&e, runtime_lora.is_some());
+        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        err_response
+    })?;
     drop(nvtx_lookup);
 
     let mut response_collector = inflight_guard.response_collector();
@@ -1878,14 +2137,16 @@ async fn completions_batch(
 
         // Generate stream for this prompt. One range per prompt: each covers that
         // prompt's preprocessing, routing and wire handoff.
-        let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
+        let nvtx_generate =
+            dynamo_nvtx_keyed_range!("frontend.http.completions.generate", nvtx_key);
         let stream = engine.generate(single_request_context).await.map_err(|e| {
             if dynamo_error::request_was_rejected(e.as_ref()) {
                 state
                     .metrics_clone()
                     .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
             }
-            let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
+            let err_response =
+                engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -1912,10 +2173,10 @@ async fn completions_batch(
         all_streams.push(remapped_stream);
     }
 
-    let check = if streaming {
-        state.streaming_backend_error_check()
-    } else {
+    let check = if !streaming || runtime_lora.is_some() {
         BackendErrorCheck::UntilFirstEvent
+    } else {
+        state.streaming_backend_error_check()
     };
     let all_streams = until_client_disconnects(
         check_completion_batch_streams(all_streams, check),
@@ -1941,25 +2202,10 @@ async fn completions_batch(
     // monitor kills, so the monitor below observes the same stop signal.
     let ctx = parent_ctx;
 
-    let annotations_vec = annotations.map_or(Vec::new(), |annotations| {
-        annotations
-            .iter()
-            .filter_map(|annotation| {
-                if annotation == ANNOTATION_REQUEST_ID {
-                    Annotated::<NvCreateCompletionResponse>::from_annotation(
-                        ANNOTATION_REQUEST_ID,
-                        &request_id,
-                    )
-                    .ok()
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-    });
+    let annotations = request_id_annotation(annotations, &request_id);
 
     // apply any annotations to the front of the stream
-    let merged_stream = stream::iter(annotations_vec).chain(merged_stream);
+    let merged_stream = stream::iter(annotations).chain(merged_stream);
 
     if streaming {
         // For streaming, we'll drop the http_queue_guard on the first token
@@ -1977,7 +2223,8 @@ async fn completions_batch(
             })
             .map(move |mut response| {
                 // Frontend-side SSE conversion for one chunk of the merged stream.
-                let _nvtx_chunk = dynamo_nvtx_range!("frontend.http.completions.sse_chunk");
+                let _nvtx_chunk =
+                    dynamo_nvtx_keyed_range!("frontend.http.completions.sse_chunk", nvtx_key);
                 // `echo` rides the chunk as typed metadata up to this boundary.
                 if let Some(data) = response.data.as_mut() {
                     data.fold_echo();
@@ -2035,7 +2282,8 @@ async fn completions_batch(
         });
 
         // Spans the whole fold across every prompt, so it includes worker time.
-        let _nvtx_aggregate = dynamo_nvtx_range!("frontend.http.completions.aggregate");
+        let _nvtx_aggregate =
+            dynamo_nvtx_keyed_range!("frontend.http.completions.aggregate", nvtx_key);
         let response = NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
             .await
             .map_err(|e| {
@@ -2785,8 +3033,37 @@ async fn handler_chat_completions(
         return Err(error);
     }
     let resolved_model = resolve_request_model(&request.inner.model, template.as_ref());
-    if !resolved_model.is_empty()
-        && let Err(error) = check_model_serving_ready(&state, resolved_model)
+    let runtime_catalog = state
+        .runtime_lora_config()
+        .enabled
+        .then(|| state.manager().catalog_snapshot());
+    let runtime_lora = match runtime_catalog
+        .as_deref()
+        .map(|catalog| {
+            runtime_lora_selection(
+                catalog,
+                state.runtime_lora_config(),
+                resolved_model,
+                catalog::has_chat_surface,
+            )
+        })
+        .transpose()
+        .map(Option::flatten)
+    {
+        Ok(selection) => selection,
+        Err(error) => {
+            lifecycle_request.record_session(&request_id, None);
+            terminal.finish(terminal_outcome_for_error_response(&error));
+            return Err(error);
+        }
+    };
+    let serving_model = runtime_lora
+        .as_ref()
+        .map(|selection| selection.base_model_name.as_str())
+        .unwrap_or(resolved_model);
+    if !serving_model.is_empty()
+        && let Err(error) = check_model_serving_ready(&state, serving_model)
+            .map_err(|error| runtime_readiness_error(error, runtime_lora.is_some()))
     {
         lifecycle_request.record_session(&request_id, None);
         terminal.finish(terminal_outcome_for_error_response(&error));
@@ -2808,9 +3085,8 @@ async fn handler_chat_completions(
 
     // create the context for the request
     let streaming = request.inner.stream.unwrap_or(false);
-    let resolved_model = resolve_request_model(&request.inner.model, template.as_ref());
     // Canonicalize alias → primary for the metric label.
-    let canonical_model = state.manager().resolve_canonical_name(resolved_model);
+    let canonical_model = state.manager().resolve_canonical_name(serving_model);
     let cancellation_labels = CancellationLabels {
         model: state
             .manager()
@@ -2829,6 +3105,10 @@ async fn handler_chat_completions(
                 return Err(error);
             }
         };
+    let has_runtime_lora = runtime_lora.is_some();
+    if let Some(runtime_lora) = runtime_lora {
+        request.insert(RUNTIME_LORA_CONTEXT_KEY, runtime_lora);
+    }
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     if let Some(captured) = dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
     {
@@ -2841,7 +3121,10 @@ async fn handler_chat_completions(
     // only when the engine's stream is read before the response is committed;
     // otherwise the engine would race the commit.
     let response_headers = ResponseHeaders::default();
-    if !streaming || state.streaming_backend_error_check() != BackendErrorCheck::Skip {
+    if !streaming
+        || has_runtime_lora
+        || state.streaming_backend_error_check() != BackendErrorCheck::Skip
+    {
         request.insert(RESPONSE_HEADERS_CONTEXT_KEY, response_headers.clone());
     }
     let context = request.context();
@@ -2877,7 +3160,7 @@ async fn handler_chat_completions(
             chat_completions(
                 state,
                 template,
-                (request, allowed_tools),
+                (request, allowed_tools, runtime_catalog),
                 stream_handle,
                 lifecycle,
                 request_lifecycle.clone(),
@@ -3163,7 +3446,7 @@ pub(super) fn set_stream_semantic_error<T>(
     else {
         return false;
     };
-    let error_type = metric_error_type_for_class(error.class());
+    let error_type = semantic_error_metric(error);
     error_signal.set_semantic(error_type, error);
     true
 }
@@ -3172,6 +3455,7 @@ pub(super) fn set_stream_semantic_error<T>(
 pub(super) struct BackendErrorInfo {
     message: String,
     status: StatusCode,
+    has_explicit_status: bool,
     semantic: Option<dynamo_runtime::error::DynamoError>,
     /// Classification already established from the error chain, when the
     /// status alone is not enough to recover it. `None` means "derive it from
@@ -3188,6 +3472,7 @@ impl BackendErrorInfo {
         Self {
             message,
             status,
+            has_explicit_status: false,
             semantic: None,
             sanitized: None,
             metric_error_type: None,
@@ -3263,10 +3548,13 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
         // own status (503), which a client cannot tell from a real outage, so the
         // error chain wins over the payload code — admission-path and worker-path
         // rejections then surface identically. See DYN_HTTP_OVERLOAD_STATUS_CODE.
-        let overloaded = event
-            .error
-            .as_ref()
-            .is_some_and(|error| dynamo_error::request_was_rejected(error));
+        let overloaded = semantic.is_some_and(|error| {
+            if is_classified_error(error) {
+                error.class() == ErrorClass::CapacityExhausted
+            } else {
+                dynamo_error::request_was_rejected(error)
+            }
+        });
         let metric_error_type = event
             .error
             .as_ref()
@@ -3283,32 +3571,27 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
         if let Ok(error_payload) = serde_json::from_str::<ErrorPayload>(status_message) {
             // Preserve explicit HTTP-like statuses (for example 415); Python
             // 4xx exceptions share the Backend(InvalidArgument) category.
+            let explicit_status = error_payload
+                .code
+                .and_then(|code| StatusCode::from_u16(code).ok());
             let code = if overloaded {
                 overload_status_code()
+            } else if let Some(status) = explicit_status {
+                status
+            } else if error_payload.code.is_none() && invalid_argument.is_some() {
+                StatusCode::BAD_REQUEST
             } else {
-                match error_payload.code {
-                    Some(code) => {
-                        StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-                    }
-                    None if invalid_argument.is_some() => StatusCode::BAD_REQUEST,
-                    None => StatusCode::INTERNAL_SERVER_ERROR,
-                }
+                StatusCode::INTERNAL_SERVER_ERROR
             };
             let message = error_payload
                 .message
                 .unwrap_or_else(|| status_message.to_string());
-            // Keep the typed error when it carries a public message, so the
-            // unary response renders it. Other messages stay diagnostic.
-            let keep_semantic =
-                overloaded || semantic.is_some_and(|error| error.public_message().is_some());
             return Some(BackendErrorInfo {
                 message,
                 status: code,
-                semantic: if keep_semantic {
-                    semantic.cloned()
-                } else {
-                    None
-                },
+                has_explicit_status: explicit_status
+                    .is_some_and(|status| status.is_client_error() || status.is_server_error()),
+                semantic: semantic.cloned(),
                 sanitized: overloaded.then_some(SanitizedError::Overloaded),
                 metric_error_type,
             });
@@ -3329,6 +3612,7 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
             return Some(BackendErrorInfo {
                 message: error_str,
                 status: overload_status_code(),
+                has_explicit_status: false,
                 semantic: semantic.cloned(),
                 sanitized: Some(SanitizedError::Overloaded),
                 metric_error_type,
@@ -3401,7 +3685,7 @@ fn is_annotation_frame<T>(e: &Annotated<T>) -> bool {
 }
 
 /// Cap on how many leading annotation frames `check_for_backend_error`
-/// will buffer before giving up the inspection. A pathological backend
+/// will buffer before dropping overflow annotations. A pathological backend
 /// (or attacker who can influence the engine output) that emits only
 /// annotation frames must not be able to pin unbounded memory per
 /// request. The handful of real annotations a frontend prepends
@@ -3421,10 +3705,12 @@ const MAX_LEADING_ANNOTATIONS: usize = 16;
 ///
 /// Returns `Err(BackendErrorInfo)` if the first non-annotation event is a backend
 /// error, `Ok(stream)` otherwise.
+type BackendResponseStream<T> = std::pin::Pin<Box<dyn futures::Stream<Item = Annotated<T>> + Send>>;
+
 pub(super) async fn check_for_backend_error_info<T>(
     stream: impl futures::Stream<Item = Annotated<T>> + Send + 'static,
     check: BackendErrorCheck,
-) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Annotated<T>> + Send>>, BackendErrorInfo>
+) -> Result<BackendResponseStream<T>, BackendErrorInfo>
 where
     T: serde::Serialize + Send + 'static,
 {
@@ -3439,13 +3725,14 @@ where
         BackendErrorCheck::UntilFirstEvent => None,
     };
     let mut buffered: Vec<Annotated<T>> = Vec::new();
+    let mut dropped_annotations = 0usize;
 
-    loop {
+    let result: Result<BackendResponseStream<T>, _> = loop {
         let next = match deadline {
             Some(d) => tokio::select! {
                 item = stream.next() => item,
                 _ = tokio::time::sleep_until(d) => {
-                    return Ok(Box::pin(futures::stream::iter(buffered).chain(stream)));
+                    break Ok(Box::pin(futures::stream::iter(buffered).chain(stream)));
                 }
             },
             None => stream.next().await,
@@ -3454,23 +3741,34 @@ where
         let Some(event) = next else {
             // Backend closed before yielding any non-annotation event; replay
             // buffered annotations so downstream sees them.
-            return Ok(Box::pin(futures::stream::iter(buffered)));
+            break Ok(Box::pin(futures::stream::iter(buffered)));
         };
 
-        if is_annotation_frame(&event) && buffered.len() < MAX_LEADING_ANNOTATIONS {
-            buffered.push(event);
+        if is_annotation_frame(&event) {
+            if buffered.len() < MAX_LEADING_ANNOTATIONS {
+                buffered.push(event);
+            } else {
+                dropped_annotations = dropped_annotations.saturating_add(1);
+            }
             continue;
         }
 
         if let Some(backend_error) = extract_backend_error_if_present(&event) {
-            return Err(backend_error);
+            break Err(backend_error);
         }
 
         // First non-annotation, non-error event — hand back for downstream
         // consumption with original ordering preserved.
         buffered.push(event);
-        return Ok(Box::pin(futures::stream::iter(buffered).chain(stream)));
+        break Ok(Box::pin(futures::stream::iter(buffered).chain(stream)));
+    };
+    if dropped_annotations > 0 {
+        tracing::debug!(
+            dropped_annotations,
+            "Dropped excess leading backend annotations"
+        );
     }
+    result
 }
 
 pub(super) async fn check_for_backend_error<T>(
@@ -3529,7 +3827,7 @@ pub(super) fn log_pre_commit_error(request_id: &str, error_response: &ErrorRespo
         tracing::error!(
             request_id,
             status = %error_response.0,
-            error = ?error_response.1.0,
+            error_type = %error_response.1.error_type,
             "Backend error detected"
         );
     }
@@ -3564,6 +3862,7 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
     let BackendErrorInfo {
         message,
         status,
+        has_explicit_status,
         semantic,
         sanitized,
         metric_error_type,
@@ -3585,12 +3884,26 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
     }
 
     if let Some(error) = &semantic {
-        let is_classified = error.public_message().is_some()
-            || !matches!(
-                error.reason().as_str(),
-                "backend.unknown" | "runtime.unclassified"
-            );
+        let is_classified = is_classified_error(error);
+        // Keep the legacy client status or required 5xx coercion. Otherwise,
+        // use the safe typed message for statuses that already agree.
+        let class = error.class().normalized();
+        let legacy_status = has_explicit_status
+            && class != ErrorClass::CapacityExhausted
+            && error.public_message().is_none()
+            && error.public_details().is_none()
+            && (status.is_client_error()
+                || (status != StatusCode::INTERNAL_SERVER_ERROR
+                    && matches!(
+                        BackendStatusAction::triage(status),
+                        BackendStatusAction::CoerceToInternal(_)
+                    )))
+            && (class == error_class_for_http_status(status.as_u16())
+                // Older workers use one invalid-argument class for many 4xx errors.
+                || (status.is_client_error() && status.as_u16() != 499
+                    && class == ErrorClass::InvalidRequest));
         if is_classified
+            && !legacy_status
             && let Some(response) =
                 ErrorMessage::from_semantic_error_with_recording(error, record_failure)
         {
@@ -3605,9 +3918,20 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
         }
     }
 
-    let render_record_failure = record_failure;
-    let action = BackendStatusAction::triage(status);
-    let mut response = match action {
+    let semantic = semantic.filter(|error| {
+        !matches!(
+            error.reason().as_str(),
+            "backend.unknown" | "runtime.unclassified"
+        )
+    });
+    let mut render_record_failure = record_failure;
+    if render_record_failure && let Some(error) = &semantic {
+        dynamo_metrics::request::record_failure(error);
+        render_record_failure = false;
+    }
+    let fallback_class = backend_http_error_class(status, Some(&message));
+    let class = semantic.as_ref().map_or(fallback_class, DynamoError::class);
+    let mut response = match backend_status_action(status, class) {
         BackendStatusAction::Sanitize(variant) => {
             ErrorMessage::sanitized_with_details_recording(variant, message, render_record_failure)
         }
@@ -3616,21 +3940,21 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
         }
         BackendStatusAction::ForwardClientError => {
             if render_record_failure {
-                record_local_failure(backend_http_error_class(status));
+                record_local_failure(fallback_class);
             }
-            let message = status
-                .canonical_reason()
+            let message = dynamo_lora::runtime::public_error_code(status.as_u16(), &message)
+                .or_else(|| status.canonical_reason())
                 .unwrap_or("Client error")
                 .to_string();
             (
                 status,
                 Json(ErrorMessage {
                     message,
-                    error_type: map_error_code_to_error_type(status),
+                    error_type: semantic_error_type(class, status),
                     code: status.as_u16(),
                     details: None,
                     context_length: None,
-                    metric_error_type: None,
+                    metric_error_type: Some(metric_error_type_for_class(class)),
                 }),
             )
         }
@@ -4064,6 +4388,10 @@ fn update_tool_call_assembly(
     }
 }
 
+fn is_tool_call_finish(reason: FinishReason) -> bool {
+    matches!(reason, FinishReason::ToolCalls | FinishReason::Stop)
+}
+
 /// Terminal pass for one choice. `finish_reason` ends the *choice*, not each
 /// individual call, so this is the only point at which a call that never
 /// produced a self-delimiting root value can be resolved.
@@ -4095,7 +4423,7 @@ fn finalize_choice_assemblies(
         // never reaches `RootClosed`, so it depends on this pass. `length`, a
         // backend error, and a content filter stay fail-closed; the `usable`
         // check below still rejects incomplete arguments.
-        if !matches!(finish_reason, FinishReason::ToolCalls | FinishReason::Stop) {
+        if !is_tool_call_finish(finish_reason) {
             entry.state = AssemblyState::Invalid;
             continue;
         }
@@ -4141,9 +4469,11 @@ fn finalize_choice_assemblies(
 /// Chat Completions has no per-tool-call `done` bit — `finish_reason` ends the
 /// choice, not each call — so JSON closure is a Dynamo early-dispatch
 /// convention rather than proof supplied by the OpenAI protocol. A call is
-/// dispatched as soon as its accumulated `function.arguments` form a
+/// eligible for early dispatch once its accumulated `function.arguments` form a
 /// self-delimiting root value that `serde_json` accepts and its id and name are
-/// known, and otherwise at the terminal `finish_reason: "tool_calls"` pass.
+/// known. The terminal pass can also dispatch usable calls on `tool_calls` or
+/// `stop`. A chunk with any other finish reason cannot trigger dispatch, even
+/// if it completes the JSON.
 ///
 /// State is keyed by `(choice.index, tool_call_chunk.index)`, not by id: with
 /// `n > 1` the backend may reuse both the same id and the same inner index
@@ -4155,7 +4485,7 @@ fn finalize_choice_assemblies(
 /// re-aggregates the ordinary deltas, which continue through `EventConverter`
 /// untouched.
 fn streaming_tool_dispatch_events(
-    response: &dynamo_frontend_protocols::types::Annotated<NvCreateChatCompletionStreamResponse>,
+    response: &dynamo_discovery::types::Annotated<NvCreateChatCompletionStreamResponse>,
     assemblies: &mut ToolCallAssemblies,
     out: &mut Vec<Result<Event, axum::Error>>,
 ) {
@@ -4164,7 +4494,10 @@ fn streaming_tool_dispatch_events(
     };
 
     for choice in &data.inner.choices {
-        if let Some(tool_calls) = &choice.delta.tool_calls {
+        let failed_finish = choice
+            .finish_reason
+            .is_some_and(|reason| !is_tool_call_finish(reason));
+        if !failed_finish && let Some(tool_calls) = &choice.delta.tool_calls {
             for chunk in tool_calls {
                 update_tool_call_assembly(choice.index, chunk, assemblies, out);
             }
@@ -4182,7 +4515,7 @@ fn streaming_tool_dispatch_events(
 /// The buffer is maintained across chunks by the caller (captured in the flat_map closure).
 /// Flushing also occurs when `finish_reason` is set, to handle max_tokens during reasoning.
 fn accumulate_reasoning_dispatch(
-    response: &dynamo_frontend_protocols::types::Annotated<NvCreateChatCompletionStreamResponse>,
+    response: &dynamo_discovery::types::Annotated<NvCreateChatCompletionStreamResponse>,
     buffers: &mut HashMap<u32, String>,
     out: &mut Vec<Result<Event, axum::Error>>,
 ) {
@@ -4250,9 +4583,10 @@ fn apply_chat_completions_request_template(
 async fn chat_completions(
     state: Arc<service_v2::State>,
     template: Option<RequestTemplate>,
-    (mut request, allowed_tools): (
+    (mut request, allowed_tools, runtime_catalog): (
         Context<NvCreateChatCompletionRequest>,
         Option<ToolAllowlist>,
+        Option<Arc<CommittedCatalog>>,
     ),
     stream_handle: ConnectionHandle,
     lifecycle: LifecycleTrace,
@@ -4262,7 +4596,8 @@ async fn chat_completions(
     // Covers the handler body only: template resolution, validation, engine
     // dispatch and response commit. For a streaming request the SSE stream
     // outlives this range, and each chunk is annotated separately below.
-    let _nvtx = dynamo_nvtx_range!("frontend.http.chat.handler");
+    let nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
+    let _nvtx = dynamo_nvtx_keyed_range!("frontend.http.chat.handler", nvtx_key);
 
     // return a 503 if the service is not ready
     check_ready(&state)?;
@@ -4283,14 +4618,30 @@ async fn chat_completions(
     // engine routing, metrics, and the OpenAI response.model all use the
     // canonical primary (matching vLLM/SGLang). Non-aliases pass through so
     // metric_model_for still applies its unknown-model cardinality guard.
-    let canonical = state.manager().resolve_canonical_name(&request.inner.model);
-    if canonical != request.inner.model {
-        request.inner.model = canonical;
-    }
-    let model = request.inner.model.clone();
+    let runtime_lora = request
+        .get_optional::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY)
+        .ok()
+        .flatten();
+    let model = if let Some(selection) = runtime_lora.as_deref() {
+        selection.base_model_name.clone()
+    } else {
+        let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+        if canonical != request.inner.model {
+            request.inner.model = canonical.clone();
+        }
+        canonical
+    };
     let metric_model = state.manager().metric_model_for(&model).to_string();
 
-    tracing::trace!("Received chat completions request: {:?}", request.content());
+    if let Some(selection) = runtime_lora.as_deref() {
+        tracing::trace!(
+            model = %selection.base_model_name,
+            lora = %selection.adapter_key,
+            "Received runtime LoRA chat completions request"
+        );
+    } else {
+        tracing::trace!("Received chat completions request: {:?}", request.content());
+    }
 
     // Create inflight_guard early to ensure all errors (including validation) are counted
     let mut inflight_guard = state.metrics_clone().create_inflight_guard(
@@ -4300,7 +4651,7 @@ async fn chat_completions(
         &request_id,
     );
 
-    let nvtx_validate = dynamo_nvtx_range!("frontend.http.chat.validate");
+    let nvtx_validate = dynamo_nvtx_keyed_range!("frontend.http.chat.validate", nvtx_key);
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut request);
     if allowed_tools.is_some()
         && request
@@ -4368,24 +4719,28 @@ async fn chat_completions(
     // worker set when one served name fronts Beam and non-Beam pools.
     // The lookup sits inside validation, so this range nests in
     // frontend.http.chat.validate, whose duration includes it.
-    let nvtx_lookup = dynamo_nvtx_range!("frontend.http.chat.engine_lookup");
+    let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.chat.engine_lookup", nvtx_key);
     // Text-input WorkerSets never run the preprocessor gate, so admit custom
     // content only where a WorkerSet advertises it. Image omission follows the
     // same selection.
-    let (model, engine_selection) = if dynamo_preprocessor::has_custom_content(request.content()) {
+    let capability = dynamo_preprocessor::has_custom_content(request.content())
+        .then_some(dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY);
+    let (model, engine_selection) = if let Some(catalog) = runtime_catalog
+        .as_deref()
+        .filter(|_| runtime_lora.is_some())
+    {
+        catalog::chat_selection(catalog, &model, capability)
+    } else if let Some(capability) = capability {
         state
             .manager()
-            .get_chat_completions_selection_for_capability(
-                &model,
-                dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
-            )
+            .get_chat_completions_selection_for_capability(&model, capability)
     } else {
         state
             .manager()
             .get_chat_completions_selection(&model)
             .map(Some)
     }
-    .map_err(|e| ErrorMessage::from_model_error(&e))
+    .map_err(|e| model_engine_error_response(&e, runtime_lora.is_some()))
     .and_then(|selected| {
         selected.ok_or_else(|| {
             ErrorMessage::from_anyhow(
@@ -4398,7 +4753,9 @@ async fn chat_completions(
         inflight_guard.mark_error(extract_error_type_from_response(err_response));
     })?;
     drop(nvtx_lookup);
-    request.inner.model = model.clone();
+    if runtime_lora.is_none() {
+        request.inner.model = model.clone();
+    }
     if engine_selection.omit_images {
         let replaced_images = super::image_omission::omit_chat_images(&mut request.inner.messages);
         super::image_omission::log_image_omission(&model, replaced_images);
@@ -4479,35 +4836,25 @@ async fn chat_completions(
     // issue the generate call on the engine
     // Covers preprocessing, routing and the wire handoff to the worker — everything
     // between the validated request and a live response stream.
-    let nvtx_generate = dynamo_nvtx_range!("frontend.http.chat.generate");
+    let nvtx_generate = dynamo_nvtx_keyed_range!("frontend.http.chat.generate", nvtx_key);
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::ChatCompletions);
         }
-        let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
+        let err_response =
+            engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         err_response
     })?;
     drop(nvtx_generate);
 
-    // capture the context to cancel the stream if the client disconnects
+    // Capture cancellation context before adapting the engine stream.
     let ctx = stream.context();
 
     // prepare any requested annotations
-    let annotations = annotations.map_or(Vec::new(), |annotations| {
-        annotations
-            .iter()
-            .filter_map(|annotation| {
-                if annotation == ANNOTATION_REQUEST_ID {
-                    Annotated::from_annotation(ANNOTATION_REQUEST_ID, &request_id).ok()
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-    });
+    let annotations = request_id_annotation(annotations, &request_id);
 
     // apply any annotations to the front of the stream
     let stream = stream::iter(annotations).chain(stream);
@@ -4520,34 +4867,37 @@ async fn chat_completions(
         // error (e.g. `Backend(InvalidArgument)` from a text-only model
         // receiving image content) before committing HTTP 200, so we can
         // return the typed 4xx that the non-streaming path returns. How long
-        // to wait is service configuration; with a bounded window and no
+        // to wait is service configuration, except runtime LoRA always waits
+        // for the first event. With a bounded window and no
         // signal, fall through to SSE, and `monitor_for_disconnects` owns the
         // long backend-inactivity timeout from there. That monitor arms only
         // once the response is built, so it does not bound this wait:
         // `UntilFirstEvent` ends on the first event or on the client
         // disconnecting, and on nothing else.
         let stream = custom_tools.stream(stream);
-        // Reassembling delayed tool identity can put partial arguments in the
-        // same delta as the name. Only regular SSE is safe for these requests.
-        let tool_dispatch_enabled =
-            state.streaming_tool_dispatch_enabled() && allowed_tools.is_none();
+        // Feed dispatch only the chunks that passed the allowlist, including
+        // any argument fragments buffered while waiting for the tool name.
         let stream = match allowed_tools {
             Some(allowlist) => {
                 futures::future::Either::Left(allowlist.stream(stream, enforce_single_tool_call))
             }
             None => futures::future::Either::Right(stream),
         };
-        let stream = until_client_disconnects(
-            check_for_backend_error_info(stream, state.streaming_backend_error_check()),
-            &ctx,
-        )
-        .await
-        .inspect_err(|err_response| {
-            log_pre_commit_error(&request_id, err_response);
-            inflight_guard.mark_error(extract_error_type_from_response(err_response));
-        })?;
+        let error_check = if runtime_lora.is_some() {
+            BackendErrorCheck::UntilFirstEvent
+        } else {
+            state.streaming_backend_error_check()
+        };
+        let stream =
+            until_client_disconnects(check_for_backend_error_info(stream, error_check), &ctx)
+                .await
+                .inspect_err(|err_response| {
+                    log_pre_commit_error(&request_id, err_response);
+                    inflight_guard.mark_error(extract_error_type_from_response(err_response));
+                })?;
 
         let mut http_queue_guard = Some(http_queue_guard);
+        let tool_dispatch_enabled = state.streaming_tool_dispatch_enabled();
         let reasoning_dispatch_enabled = state.streaming_reasoning_dispatch_enabled();
         let reasoning_field = state.reasoning_field();
         let mut reasoning_buffer: HashMap<u32, String> = HashMap::new();
@@ -4573,7 +4923,7 @@ async fn chat_completions(
                 // consecutive `sse_chunk` ranges cover both the worker producing
                 // the next token and the frontend's own receive/decode path,
                 // which is not annotated — do not read them as pure worker time.
-                let nvtx_chunk = dynamo_nvtx_range!("frontend.http.chat.sse_chunk");
+                let nvtx_chunk = dynamo_nvtx_keyed_range!("frontend.http.chat.sse_chunk", nvtx_key);
                 events.clear();
                 let semantic_error =
                     set_stream_semantic_error(&response, &producer_error_signal);
@@ -4606,7 +4956,7 @@ async fn chat_completions(
                 // prefixed with annotation events (`data: None`) and opens with a
                 // role-only delta, neither of which is a generated token.
                 if first_chunk && response.data.as_ref().is_some_and(chunk_has_generated_tokens) {
-                    dynamo_nvtx_mark!("frontend.http.chat.first_chunk");
+                    dynamo_nvtx_keyed_mark!("frontend.http.chat.first_chunk", nvtx_key);
                     first_chunk = false;
                 }
 
@@ -4754,7 +5104,7 @@ async fn chat_completions(
 
         // Spans the whole fold, so it includes worker time; the per-token frontend
         // cost on this path is not separable from the wait for the next token.
-        let _nvtx_aggregate = dynamo_nvtx_range!("frontend.http.chat.aggregate");
+        let _nvtx_aggregate = dynamo_nvtx_keyed_range!("frontend.http.chat.aggregate", nvtx_key);
         let mut response =
             NvCreateChatCompletionResponse::from_annotated_stream(stream, parsing_options.clone())
                 .await
@@ -5787,7 +6137,7 @@ pub(crate) fn check_model_serving_ready(
 ///    },
 ///    ]
 /// }
-async fn list_models_openai(
+pub(super) async fn list_models_openai(
     State(state): State<Arc<service_v2::State>>,
 ) -> Result<Response, ErrorResponse> {
     check_ready(&state)?;
@@ -6064,7 +6414,7 @@ pub fn list_models_router(
 ///
 /// Per the OpenAI API spec: `GET /v1/models/{model}` returns a model object.
 /// Uses wildcard path to support model IDs with slashes (e.g. `Qwen/Qwen3.5-35B-A3B-FP8`).
-async fn get_model_openai(
+pub(super) async fn get_model_openai(
     State(state): State<Arc<service_v2::State>>,
     axum::extract::Path(model_id): axum::extract::Path<String>,
 ) -> Result<Response, ErrorResponse> {
@@ -8047,6 +8397,16 @@ mod tests {
 
         let mut source = context_from_headers((), "request-2".to_string(), &headers).unwrap();
         attach_upstream_elapsed(&mut source, &headers, true);
+        let runtime_lora = resolve_runtime_lora_model(
+            "base|custom:///adapter",
+            &RuntimeLoraConfig { enabled: true },
+            |name| name == "base",
+            |name| Some(name.to_string()),
+            || Ok("base".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        source.insert(RUNTIME_LORA_CONTEXT_KEY, runtime_lora.clone());
         let mut target = Context::new(());
         copy_context_metadata(&source, &mut target);
         for context in [&source, &target] {
@@ -8055,6 +8415,13 @@ mod tests {
                     .get::<Duration>(UPSTREAM_ELAPSED_CONTEXT_KEY)
                     .unwrap(),
                 Duration::from_millis(1500)
+            );
+            assert_eq!(
+                context
+                    .get::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY)
+                    .unwrap()
+                    .adapter_key,
+                runtime_lora.adapter_key,
             );
         }
     }
@@ -8141,6 +8508,61 @@ mod tests {
         let (message, already_recorded) = unprocessable_error_message(b"raw validator rejection");
         assert_eq!(message, "raw validator rejection");
         assert!(!already_recorded);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
+    async fn json_error_middleware_preserves_handler_422_and_normalizes_extractors() {
+        use tower::ServiceExt;
+
+        let router = Router::new()
+            .route(
+                "/http",
+                axum::routing::get(|| async {
+                    ErrorMessage::from_backend_http_error(HttpError {
+                        code: 422,
+                        message: "private token=secret".to_string(),
+                    })
+                }),
+            )
+            .route(
+                "/extractor",
+                axum::routing::post(|Json(_): Json<Vec<u32>>| async {}),
+            )
+            .route(
+                "/raw",
+                axum::routing::get(|| async {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "raw validator rejection")
+                }),
+            )
+            .layer(middleware::from_fn(smart_json_error_middleware));
+
+        for (path, expected) in [("/http", 422), ("/extractor", 400), ("/raw", 400)] {
+            let mut request = Request::builder().uri(path);
+            let body = if path == "/extractor" {
+                request = request
+                    .method("POST")
+                    .header("content-type", "application/json");
+                Body::from("{\"valid\":true}")
+            } else {
+                Body::empty()
+            };
+            let response = router
+                .clone()
+                .oneshot(request.body(body).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), expected, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), get_body_limit())
+                .await
+                .unwrap();
+            let body: ErrorMessage = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body.code, expected, "{path}");
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("secret"),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -8287,6 +8709,7 @@ mod tests {
             BackendErrorInfo {
                 message: "unsupported image format".to_string(),
                 status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                has_explicit_status: true,
                 semantic: Some(dynamo_runtime::error::DynamoError::from(
                     &backend_payload as &(dyn std::error::Error + 'static),
                 )),
@@ -8307,6 +8730,7 @@ mod tests {
             BackendErrorInfo {
                 message: "backend unavailable".to_string(),
                 status: StatusCode::SERVICE_UNAVAILABLE,
+                has_explicit_status: true,
                 semantic: Some(
                     dynamo_runtime::error::DynamoError::builder()
                         .class(dynamo_runtime::error::ErrorClass::Internal)
@@ -8401,7 +8825,7 @@ mod tests {
         // The client sees a generic 500 while the asserted status survives in
         // `details`. 507 is a WebDAV code no Dynamo component emits; 501 is
         // what the previous blanket pass-through forwarded verbatim.
-        for code in [501u16, 502, 504, 507] {
+        for code in [501u16, 502, 507] {
             let response = ErrorMessage::from_http_error(
                 ErrorClass::InvalidRequest,
                 HttpError {
@@ -8631,6 +9055,53 @@ mod tests {
     }
 
     #[test]
+    fn overload_causes_are_used_only_without_a_classified_outer_error() {
+        for (class, expected_status, expected_type) in [
+            (
+                ErrorClass::Unknown,
+                overload_status_code(),
+                ErrorType::Overload,
+            ),
+            (
+                ErrorClass::InvalidRequest,
+                StatusCode::BAD_REQUEST,
+                ErrorType::Validation,
+            ),
+            (
+                ErrorClass::Internal,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorType::Internal,
+            ),
+        ] {
+            let error = DynamoError::builder()
+                .class(class)
+                .diagnostic("private source")
+                .cause(
+                    DynamoError::builder()
+                        .class(ErrorClass::WorkerOverloaded)
+                        .build(),
+                )
+                .build();
+            let event: Annotated<serde_json::Value> = Annotated {
+                data: None,
+                id: None,
+                event: Some("error".into()),
+                comment: None,
+                error: Some(error),
+            };
+            let response =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            assert_eq!(response.0, expected_status);
+            assert_eq!(extract_error_type_from_response(&response), expected_type);
+            assert_eq!(
+                stream_error_type(event.error.as_ref().unwrap()),
+                expected_type
+            );
+            assert!(!response.1.message.contains("private"));
+        }
+    }
+
+    #[test]
     fn backend_overload_is_sanitized_at_a_non_5xx_overload_status() {
         // DYN_HTTP_OVERLOAD_STATUS_CODE accepts 200-999. Deriving the category
         // from the status alone sends a 4xx overload down the forward-verbatim
@@ -8642,6 +9113,7 @@ mod tests {
             BackendErrorInfo {
                 message: "Worker local total request limit reached (32/32)".to_string(),
                 status: StatusCode::TOO_MANY_REQUESTS,
+                has_explicit_status: false,
                 semantic: None,
                 sanitized: Some(SanitizedError::Overloaded),
                 metric_error_type: Some(ErrorType::Overload),
@@ -8665,6 +9137,7 @@ mod tests {
             BackendErrorInfo {
                 message: "backend stopped".to_string(),
                 status: StatusCode::INTERNAL_SERVER_ERROR,
+                has_explicit_status: false,
                 semantic: Some(cancelled),
                 sanitized: None,
                 metric_error_type: None,
@@ -8687,6 +9160,7 @@ mod tests {
             BackendErrorInfo {
                 message: "backend stopped".to_string(),
                 status: StatusCode::INTERNAL_SERVER_ERROR,
+                has_explicit_status: false,
                 semantic: Some(cancelled),
                 sanitized: None,
                 metric_error_type: None,
@@ -8696,6 +9170,413 @@ mod tests {
 
         assert_eq!(response.0.as_u16(), 499);
         assert_eq!(response.1.message, "Request cancelled");
+    }
+
+    #[test]
+    #[serial_test::serial(failure_metrics)]
+    fn explicit_backend_status_survives_semantic_wire_and_legacy_rendering() {
+        use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, ErrorType};
+
+        let message = "private backend detail token=secret";
+        for (code, class) in [
+            (400, ErrorClass::InvalidRequest),
+            (404, ErrorClass::NotFound),
+            (429, ErrorClass::RateLimited),
+            (503, ErrorClass::Unavailable),
+            (504, ErrorClass::DeadlineExceeded),
+            (500, ErrorClass::Internal),
+        ] {
+            let diagnostic = serde_json::json!({"message": message, "code": code}).to_string();
+            let builder = DynamoError::builder().class(class).diagnostic(&diagnostic);
+            let wire = serde_json::to_value(builder.build()).unwrap();
+            let semantic: DynamoError = serde_json::from_value(wire).unwrap();
+            let unary = ErrorMessage::from_anyhow(anyhow::Error::new(semantic.clone()), "failed");
+            let streaming = |error| {
+                let event = Annotated::<NvCreateChatCompletionStreamResponse> {
+                    data: None,
+                    id: None,
+                    event: Some("error".to_string()),
+                    comment: None,
+                    error: Some(error),
+                };
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false)
+            };
+            let legacy = DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::Unknown))
+                .message(diagnostic)
+                .build();
+            let direct = ErrorMessage::from_backend_http_error(HttpError {
+                code,
+                message: message.to_string(),
+            });
+            for (path, response) in [
+                ("semantic unary", unary),
+                ("semantic streaming", streaming(semantic)),
+                ("legacy streaming", streaming(legacy)),
+                ("direct HTTP", direct),
+            ] {
+                assert_eq!(response.0.as_u16(), code, "{path} {code}");
+                assert_eq!(response.1.code, code, "{path} {code}");
+                assert!(
+                    !serde_json::to_string(&response.1.0)
+                        .unwrap()
+                        .contains("secret"),
+                    "{path} {code}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn private_worker_envelopes_preserve_legacy_status_policy() {
+        for (code, class, expected_status, expected_message) in [
+            (408, ErrorClass::DeadlineExceeded, 408, "Request Timeout"),
+            (
+                431,
+                ErrorClass::PayloadTooLarge,
+                431,
+                "Request Header Fields Too Large",
+            ),
+            (
+                501,
+                ErrorClass::NotImplemented,
+                500,
+                "Internal server error",
+            ),
+            (
+                502,
+                ErrorClass::BackendProtocol,
+                500,
+                "Internal server error",
+            ),
+            (
+                503,
+                ErrorClass::Unavailable,
+                503,
+                "Service temporarily unavailable",
+            ),
+            (
+                504,
+                ErrorClass::DeadlineExceeded,
+                504,
+                "Request deadline exceeded",
+            ),
+        ] {
+            let event = Annotated::<serde_json::Value> {
+                data: None,
+                id: None,
+                event: Some("error".into()),
+                comment: None,
+                error: Some(
+                    DynamoError::builder()
+                        .class(class)
+                        .diagnostic(
+                            serde_json::json!({"code": code, "message": "private worker detail"})
+                                .to_string(),
+                        )
+                        .build(),
+                ),
+            };
+            let response =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            assert_eq!(response.0.as_u16(), expected_status, "worker status {code}");
+            assert_eq!(response.1.message, expected_message, "worker status {code}");
+        }
+    }
+
+    #[test]
+    fn public_message_keeps_semantic_status_over_legacy_envelope() {
+        for status in [415, 422] {
+            let error = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .diagnostic(
+                    serde_json::json!({"code": status, "message": "private token=secret"})
+                        .to_string(),
+                )
+                .public_message("Invalid input")
+                .build();
+            let event = Annotated::<serde_json::Value> {
+                data: None,
+                id: None,
+                event: Some("error".to_string()),
+                comment: None,
+                error: Some(error),
+            };
+            let response =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            assert_eq!(response.0, StatusCode::BAD_REQUEST);
+            assert_eq!(response.1.message, "Invalid input");
+            assert!(
+                !serde_json::to_string(&response.1.0)
+                    .unwrap()
+                    .contains("secret")
+            );
+        }
+    }
+
+    #[test]
+    fn projected_legacy_errors_keep_status_without_promoting_incompatible_identity() {
+        use dynamo_runtime::error::{BackendError, ErrorType as RuntimeErrorType};
+        for (kind, expected_status, expected_message) in [
+            (
+                RuntimeErrorType::Backend(BackendError::Unknown),
+                422,
+                "invalid_lora_adapter",
+            ),
+            (
+                RuntimeErrorType::Unavailable,
+                503,
+                "Service temporarily unavailable",
+            ),
+            (
+                RuntimeErrorType::InvalidRequest,
+                400,
+                "invalid_lora_adapter",
+            ),
+        ] {
+            let error = DynamoError::builder()
+                .error_type(kind)
+                .diagnostic(r#"{"code":422,"message":"invalid_lora_adapter"}"#)
+                .cause(std::io::Error::other("opaque:///private?token=secret"))
+                .build();
+            let event: Annotated<serde_json::Value> = Annotated {
+                data: None,
+                id: None,
+                event: Some("error".into()),
+                comment: None,
+                error: Some(dynamo_frontend_protocols::worker::lora_errors::project_error(&error)),
+            };
+            let response =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            assert_eq!(response.0.as_u16(), expected_status);
+            assert_eq!(response.1.message, expected_message);
+            assert!(
+                !serde_json::to_string(&response.1.0)
+                    .unwrap()
+                    .contains("secret")
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_engine_diagnostics_are_projected_before_logging() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let base = engine_error_response(anyhow::anyhow!("tokenizer detail"), false, "Failed");
+            let runtime = engine_error_response(
+                anyhow::anyhow!("private adapter diagnostic"),
+                true,
+                "Failed",
+            );
+            assert_eq!(base.0, runtime.0);
+            assert_eq!(base.1.message, runtime.1.message);
+            for error in [
+                anyhow::Error::new(HttpError {
+                    code: 500,
+                    message: "private adapter diagnostic".into(),
+                }),
+                DynamoError::builder()
+                    .class(ErrorClass::Internal)
+                    .diagnostic("private adapter diagnostic")
+                    .build()
+                    .into(),
+            ] {
+                let response = engine_error_response(error, true, "Failed");
+                assert_eq!(response.0, StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            let cancelled = engine_error_response(
+                DynamoError::builder()
+                    .class(ErrorClass::Cancelled)
+                    .diagnostic("private adapter diagnostic")
+                    .build()
+                    .into(),
+                true,
+                "Failed",
+            );
+            assert_eq!(cancelled.0.as_u16(), 499);
+        });
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        assert!(logs.contains("tokenizer detail"), "{logs}");
+        assert!(!logs.contains("private adapter diagnostic"), "{logs}");
+    }
+
+    #[test]
+    fn runtime_legacy_timeout_keeps_safe_symbol_and_timeout_metric() {
+        let timeout = || HttpError {
+            code: 504,
+            message: "runtime_lora_resolve_timeout".into(),
+        };
+        let generic = engine_error_response(timeout().into(), false, "Failed");
+        assert_eq!(generic.0, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(generic.1.message, "Internal server error");
+        let unary = engine_error_response(timeout().into(), true, "Failed");
+        assert_eq!(unary.0, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(unary.1.message, "runtime_lora_resolve_timeout");
+        assert_eq!(
+            extract_error_type_from_response(&unary),
+            ErrorType::ResponseTimeout
+        );
+
+        let mut event = Annotated::<dynamo_frontend_protocols::worker::llm_backend::BackendOutput> {
+            data: None,
+            id: None,
+            comment: Some(vec![
+                r#"{"code":504,"message":"runtime_lora_resolve_timeout"}"#.into(),
+            ]),
+            event: Some("error".into()),
+            error: None,
+        };
+        lora_errors::project_backend_output(&mut event);
+        let stream =
+            backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+        assert_eq!(stream.0, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(stream.1.message, "runtime_lora_resolve_timeout");
+        assert_eq!(
+            extract_error_type_from_response(&stream),
+            ErrorType::ResponseTimeout
+        );
+    }
+
+    #[test]
+    fn public_runtime_symbols_survive_legacy_envelope_rendering() {
+        use dynamo_runtime::error::{DynamoError, ErrorClass};
+
+        for (status, class, symbol) in [
+            (400, ErrorClass::InvalidRequest, "invalid_lora_model_id"),
+            (404, ErrorClass::NotFound, "lora_not_found"),
+            (429, ErrorClass::RateLimited, "lora_capacity_exceeded"),
+            (500, ErrorClass::Internal, "lora_plugin_error"),
+            (503, ErrorClass::Unavailable, "lora_resolver_unavailable"),
+            (
+                504,
+                ErrorClass::DeadlineExceeded,
+                "runtime_lora_resolve_timeout",
+            ),
+        ] {
+            let builder = DynamoError::builder()
+                .class(class)
+                .diagnostic(
+                    serde_json::json!({
+                        "code": status,
+                        "message": "private token=secret provider:///path",
+                    })
+                    .to_string(),
+                )
+                .public_message(symbol);
+            let error =
+                serde_json::from_value(serde_json::to_value(builder.build()).unwrap()).unwrap();
+            let event = Annotated::<serde_json::Value> {
+                data: None,
+                id: None,
+                event: Some("error".to_string()),
+                comment: None,
+                error: Some(error),
+            };
+            let response =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            assert_eq!(response.0.as_u16(), status);
+            assert_eq!(response.1.message, symbol);
+            assert!(
+                !serde_json::to_string(&response.1.0)
+                    .unwrap()
+                    .contains("secret")
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(failure_metrics)]
+    fn legacy_runtime_symbols_require_exact_status_and_message() {
+        use dynamo_runtime::error::{BackendError, ErrorType};
+
+        for (status, message, expected) in [
+            (422, "invalid_lora_adapter", "invalid_lora_adapter"),
+            (
+                422,
+                "invalid_lora_adapter token=secret",
+                "Unprocessable Entity",
+            ),
+            (400, "invalid_lora_adapter", "Bad Request"),
+        ] {
+            let direct = ErrorMessage::from_backend_http_error(HttpError {
+                code: status,
+                message: message.to_string(),
+            });
+            let event = Annotated::<serde_json::Value> {
+                data: None,
+                id: None,
+                event: Some("error".to_string()),
+                comment: None,
+                error: Some(
+                    DynamoError::builder()
+                        .error_type(ErrorType::Backend(BackendError::Unknown))
+                        .message(
+                            serde_json::json!({"code": status, "message": message}).to_string(),
+                        )
+                        .build(),
+                ),
+            };
+            let legacy =
+                backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
+            for response in [direct, legacy] {
+                assert_eq!(response.0.as_u16(), status);
+                assert_eq!(response.1.message, expected);
+                assert!(
+                    !serde_json::to_string(&response.1.0)
+                        .unwrap()
+                        .contains("secret")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backend_resolver_timeout_keeps_sanitized_gateway_status() {
+        use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
+
+        let message = "private timeout at /srv/provider.py token=secret";
+        let unary = ErrorMessage::from_backend_http_error(HttpError {
+            code: 504,
+            message: message.to_string(),
+        });
+        let event = Annotated::<NvCreateChatCompletionStreamResponse> {
+            data: None,
+            id: None,
+            event: Some("error".to_string()),
+            comment: None,
+            error: Some(
+                DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Unknown))
+                    .message(serde_json::json!({"message": message, "code": 504}).to_string())
+                    .build(),
+            ),
+        };
+        let streaming = backend_error_response(
+            extract_backend_error_if_present(&event).expect("backend timeout envelope"),
+            false,
+        );
+        for response in [unary, streaming] {
+            assert_eq!(response.0, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(response.1.code, 504);
+            assert_eq!(response.1.error_type, "Gateway Timeout");
+            assert_eq!(response.1.message, "Internal server error");
+            assert!(response.1.details.is_none());
+            assert!(
+                !serde_json::to_string(&response.1.0)
+                    .unwrap()
+                    .contains("secret")
+            );
+        }
     }
 
     #[test]
@@ -9210,6 +10091,99 @@ mod tests {
     }
 
     #[test]
+    fn runtime_error_projection_preserves_cancellation_and_queue_context() {
+        use dynamo_admission::host::{QueueLimitKind, QueueRejection};
+        let disconnected = DynamoError::builder()
+            .class(ErrorClass::Disconnected)
+            .diagnostic("opaque:///private?token=secret")
+            .build();
+        let cancelled = DynamoError::builder()
+            .class(ErrorClass::Cancelled)
+            .cause(disconnected)
+            .build();
+        let response = engine_error_response(cancelled.into(), true, "failed");
+        assert_eq!(response.0.as_u16(), 499);
+        assert_eq!(
+            extract_error_type_from_response(&response),
+            ErrorType::Cancelled
+        );
+        let rejection = QueueRejection {
+            policy_class: "latency".into(),
+            limit_kind: QueueLimitKind::CachedTokens,
+            current: 2048,
+            limit: 1024,
+        };
+        let error = anyhow::Error::new(rejection).context("opaque:///private?token=secret");
+        let response = engine_error_response(error, true, "failed");
+        assert_eq!(response.0, overload_status_code());
+        assert_eq!(
+            response.1.details.as_deref(),
+            Some(&serde_json::json!({
+                "policy_class":"latency", "limit_kind":"cached_tokens", "current":2048, "limit":1024,
+            }))
+        );
+        assert!(
+            !serde_json::to_string(&response.1.0)
+                .unwrap()
+                .contains("secret")
+        );
+        let deadline = DynamoError::builder()
+            .class(ErrorClass::DeadlineExceeded)
+            .reason(
+                dynamo_runtime::error::ErrorReason::new("router.queue_deadline_exceeded").unwrap(),
+            )
+            .diagnostic("opaque:///private?token=secret")
+            .build();
+        let response = engine_error_response(deadline.into(), true, "failed");
+        assert_eq!(response.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            extract_error_type_from_response(&response),
+            ErrorType::Cancelled
+        );
+    }
+
+    #[test]
+    fn runtime_legacy_projection_matches_normal_http_classification() {
+        let mut statuses = vec![
+            400, 404, 409, 413, 415, 422, 429, 499, 500, 501, 502, 503, 504, 529,
+        ];
+        statuses.push(overload_status_code().as_u16());
+        for code in statuses {
+            let normal: Annotated<serde_json::Value> = Annotated {
+                data: None,
+                id: None,
+                event: Some("error".into()),
+                error: None,
+                comment: Some(vec![
+                    serde_json::json!({"code":code,"message":"opaque:///private?token=secret"})
+                        .to_string(),
+                ]),
+            };
+            let before =
+                backend_error_response(extract_backend_error_if_present(&normal).unwrap(), false);
+            let mut projected = normal
+                .transfer::<dynamo_frontend_protocols::worker::llm_backend::BackendOutput>(None);
+            dynamo_frontend_protocols::worker::lora_errors::project_backend_output(&mut projected);
+            let after = backend_error_response(
+                extract_backend_error_if_present(&projected).unwrap(),
+                false,
+            );
+            assert_eq!(after.0, before.0, "status {code}");
+            assert_eq!(after.1.error_type, before.1.error_type, "type {code}");
+            assert_eq!(
+                extract_error_type_from_response(&after),
+                extract_error_type_from_response(&before),
+                "metric {code}"
+            );
+            assert!(
+                !serde_json::to_string(&after.1.0)
+                    .unwrap()
+                    .contains("secret")
+            );
+        }
+    }
+
+    #[test]
     fn test_nested_invalid_argument_response_from_anyhow() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 
@@ -9454,19 +10428,19 @@ mod tests {
     #[test]
     fn backend_http_status_derives_the_recorded_semantic_class() {
         assert_eq!(
-            backend_http_error_class(StatusCode::BAD_REQUEST),
+            backend_http_error_class(StatusCode::BAD_REQUEST, None),
             ErrorClass::InvalidRequest
         );
         assert_eq!(
-            backend_http_error_class(StatusCode::TOO_MANY_REQUESTS),
+            backend_http_error_class(StatusCode::TOO_MANY_REQUESTS, None),
             ErrorClass::RateLimited
         );
         assert_eq!(
-            backend_http_error_class(overload_status_code()),
+            backend_http_error_class(overload_status_code(), None),
             ErrorClass::CapacityExhausted
         );
         assert_eq!(
-            backend_http_error_class(StatusCode::SERVICE_UNAVAILABLE),
+            backend_http_error_class(StatusCode::SERVICE_UNAVAILABLE, None),
             ErrorClass::Unavailable
         );
     }
@@ -10687,7 +11661,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_error_event() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an error event
@@ -10719,7 +11693,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_typed_invalid_argument() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use futures::stream;
 
@@ -10775,7 +11749,7 @@ mod tests {
 
     #[tokio::test]
     async fn wire_roundtripped_transport_subtypes_keep_semantic_status() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, ErrorType};
         use futures::stream;
 
@@ -10837,7 +11811,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_preserves_timeout_outcome() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
         use futures::stream;
 
@@ -11012,7 +11986,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_json_error_and_code() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an error event with JSON payload containing error code in comment
@@ -11043,7 +12017,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_non_client_error_code() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // A backend asserting a non-4xx code (here 399) must not be able to
@@ -11074,7 +12048,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_503_preserves_status() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Backend 5xx status codes must round-trip so clients can distinguish
@@ -11112,7 +12086,7 @@ mod tests {
     /// point: the two lists must not drift apart again.
     #[tokio::test]
     async fn test_check_for_backend_error_matches_unary_triage() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         for (code, expected) in [
@@ -11121,6 +12095,7 @@ mod tests {
             (501, 500),
             (507, 500),
             (503, 503),
+            (504, 504),
         ] {
             let error_json =
                 format!(r#"{{"message":"engine failed at /srv/engine.py:88","code":{code}}}"#);
@@ -11153,7 +12128,7 @@ mod tests {
     /// and reports as an overload rather than by its registered reason.
     #[tokio::test]
     async fn test_check_for_backend_error_preserves_overload_status() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         let overload = overload_status_code();
@@ -11204,7 +12179,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_499_sanitizes_cancellation() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // 499 falls inside is_client_error(); ensure cancellation text from
@@ -11234,7 +12209,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_skips_leading_annotation_frames() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Streams prepend a request_id annotation before forwarding engine
@@ -11272,8 +12247,229 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_request_id_annotations_do_not_hide_backend_error() {
+        use futures::stream;
+
+        let annotations = request_id_annotation::<serde_json::Value>(
+            Some(vec![ANNOTATION_REQUEST_ID.to_string(); 32]),
+            "req-123",
+        )
+        .into_iter()
+        .collect::<Vec<_>>();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].event.as_deref(), Some(ANNOTATION_REQUEST_ID));
+        assert_eq!(
+            annotations[0].comment,
+            Some(vec![r#""req-123""#.to_string()])
+        );
+        let error = Annotated {
+            data: None,
+            id: None,
+            event: Some("error".to_string()),
+            comment: Some(vec![r#"{"message":"private","code":400}"#.to_string()]),
+            error: None,
+        };
+        let events = stream::iter(annotations).chain(stream::once(async { error }));
+        let response =
+            match check_for_backend_error(events, BackendErrorCheck::UntilFirstEvent).await {
+                Err(response) => response,
+                Ok(_) => panic!("duplicate annotations must not hide the backend error"),
+            };
+        assert_eq!(response.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_check_for_backend_error_sees_failure_after_excess_annotations() {
+        use futures::stream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for check in [
+            BackendErrorCheck::UntilFirstEvent,
+            BackendErrorCheck::Bounded(std::time::Duration::from_secs(1)),
+        ] {
+            let polled = Arc::new(AtomicUsize::new(0));
+            let annotations = stream::iter((0..MAX_LEADING_ANNOTATIONS + 1).map(|_| {
+                Annotated::<serde_json::Value>::from_annotation(ANNOTATION_REQUEST_ID, &"req-123")
+                    .expect("request-id annotation")
+            }));
+            let errors = stream::once(async {
+                Annotated::<serde_json::Value>::from_error("private backend failure")
+            });
+            let events = annotations.chain(errors).inspect({
+                let polled = polled.clone();
+                move |_| {
+                    polled.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+            let response = match check_for_backend_error(events, check).await {
+                Err(response) => response,
+                Ok(_) => panic!("annotation overflow must not commit HTTP success"),
+            };
+            assert_eq!(response.0, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(polled.load(Ordering::Relaxed), MAX_LEADING_ANNOTATIONS + 2);
+            assert!(!response.1.0.message.contains("private"));
+        }
+    }
+
+    #[tokio::test]
+    async fn excess_loading_annotations_do_not_fail_success_or_lose_request_id() {
+        for check in [
+            BackendErrorCheck::UntilFirstEvent,
+            BackendErrorCheck::Bounded(std::time::Duration::from_secs(1)),
+        ] {
+            let request_id = Annotated::<serde_json::Value>::from_annotation(
+                ANNOTATION_REQUEST_ID,
+                &"req-retained",
+            )
+            .unwrap();
+            let loading = (0..64)
+                .map(|_| Annotated::from_annotation("event.dynamo.test.loading", &true).unwrap());
+            let data = Annotated::from_data(serde_json::json!({"text":"ok"}));
+            let events =
+                futures::stream::iter(std::iter::once(request_id).chain(loading).chain([data]));
+            let returned: Vec<_> = check_for_backend_error(events, check)
+                .await
+                .unwrap()
+                .collect()
+                .await;
+            assert_eq!(returned.len(), MAX_LEADING_ANNOTATIONS + 1);
+            assert_eq!(returned[0].event.as_deref(), Some(ANNOTATION_REQUEST_ID));
+            assert_eq!(returned[0].comment, Some(vec![r#""req-retained""#.into()]));
+            assert_eq!(
+                returned.last().unwrap().data,
+                Some(serde_json::json!({"text":"ok"}))
+            );
+        }
+    }
+
+    #[test]
+    fn typed_validation_is_not_overload_when_status_collides() {
+        const CHILD: &str = "DYNAMO_TEST_LORA_422_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "http::service::openai::tests::typed_validation_is_not_overload_when_status_collides", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DYN_HTTP_OVERLOAD_STATUS_CODE", "422")
+                .output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use dynamo_runtime::error::{DynamoError, ErrorReason};
+        assert_eq!(overload_status_code().as_u16(), 422);
+        let validation = DynamoError::builder()
+            .class(ErrorClass::InvalidRequest)
+            .reason(ErrorReason::new("request.invalid_argument").unwrap())
+            .public_message("invalid_lora_adapter")
+            .diagnostic(
+                r#"{"message":"private-source://user:secret@host/path?token=private","code":422}"#,
+            )
+            .build();
+        let failures = &dynamo_metrics::request::DYNAM_FAILURES_TOTAL;
+        let overload_before = failures
+            .with_label_values(&["capacity_exhausted", "capacity.exhausted"])
+            .get();
+        let event: Annotated<serde_json::Value> = Annotated {
+            data: None,
+            id: None,
+            event: Some("error".into()),
+            comment: None,
+            error: Some(validation.clone()),
+        };
+        let info = extract_backend_error_if_present(&event).unwrap();
+        assert_eq!(
+            info.semantic.as_ref().unwrap().class(),
+            ErrorClass::InvalidRequest
+        );
+        let response = backend_error_response(info, true);
+        assert_eq!(response.0, StatusCode::BAD_REQUEST);
+        assert_eq!(response.1.message, "invalid_lora_adapter");
+        assert_eq!(
+            extract_error_type_from_response(&response),
+            ErrorType::Validation
+        );
+        let unary = ErrorMessage::from_anyhow(validation.into(), "Failed to generate");
+        assert_eq!(unary.0, StatusCode::BAD_REQUEST);
+        assert_eq!(unary.1.message, "invalid_lora_adapter");
+        assert_eq!(
+            extract_error_type_from_response(&unary),
+            ErrorType::Validation
+        );
+        let local = ErrorMessage::from_http_error(
+            ErrorClass::InvalidRequest,
+            HttpError {
+                code: 422,
+                message: "invalid_lora_adapter".into(),
+            },
+        );
+        assert_eq!(local.0.as_u16(), 422);
+        assert_eq!(local.1.message, "invalid_lora_adapter");
+        assert_eq!(
+            extract_error_type_from_response(&local),
+            ErrorType::Validation
+        );
+        let direct = ErrorMessage::from_backend_http_error(HttpError {
+            code: 422,
+            message: "invalid_lora_adapter".into(),
+        });
+        assert_eq!(direct.0.as_u16(), 422);
+        assert_eq!(direct.1.message, "invalid_lora_adapter");
+        assert_eq!(
+            extract_error_type_from_response(&direct),
+            ErrorType::Validation
+        );
+        let legacy: Annotated<serde_json::Value> = Annotated {
+            data: None,
+            id: None,
+            event: Some("error".into()),
+            error: None,
+            comment: Some(vec![
+                r#"{"code":422,"message":"invalid_lora_adapter"}"#.into(),
+            ]),
+        };
+        let legacy =
+            backend_error_response(extract_backend_error_if_present(&legacy).unwrap(), true);
+        assert_eq!(legacy.0.as_u16(), 422);
+        assert_eq!(legacy.1.message, "invalid_lora_adapter");
+        assert_eq!(
+            extract_error_type_from_response(&legacy),
+            ErrorType::Validation
+        );
+        assert_eq!(
+            failures
+                .with_label_values(&["capacity_exhausted", "capacity.exhausted"])
+                .get(),
+            overload_before
+        );
+        let overloaded: Annotated<serde_json::Value> = Annotated {
+            error: Some(
+                DynamoError::builder()
+                    .class(ErrorClass::CapacityExhausted)
+                    .diagnostic("private worker source")
+                    .build(),
+            ),
+            ..event
+        };
+        let response =
+            backend_error_response(extract_backend_error_if_present(&overloaded).unwrap(), true);
+        assert_eq!(response.0.as_u16(), 422);
+        assert_eq!(
+            extract_error_type_from_response(&response),
+            ErrorType::Overload
+        );
+        assert!(!response.1.message.contains("private"));
+    }
+
+    #[tokio::test]
     async fn test_check_for_backend_error_replays_leading_annotation_frames() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
@@ -11309,16 +12505,21 @@ mod tests {
             error: None,
         };
 
-        let test_stream = stream::iter(vec![annotation, normal_event]);
+        let test_stream = stream::iter(vec![annotation; MAX_LEADING_ANNOTATIONS])
+            .chain(stream::once(async { normal_event }));
         let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
 
         assert!(result.is_ok());
         let mut returned: Vec<_> = result.unwrap().collect().await;
-        assert_eq!(returned.len(), 2, "annotation + data event must replay");
+        assert_eq!(returned.len(), MAX_LEADING_ANNOTATIONS + 1);
         let first = returned.remove(0);
         assert_eq!(first.event.as_deref(), Some(ANNOTATION_REQUEST_ID));
-        let second = returned.remove(0);
-        assert_eq!(second.id, Some("msg-1".to_string()));
+        assert!(
+            returned[..MAX_LEADING_ANNOTATIONS - 1]
+                .iter()
+                .all(|event| event.event.as_deref() == Some(ANNOTATION_REQUEST_ID))
+        );
+        assert_eq!(returned.last().unwrap().id.as_deref(), Some("msg-1"));
     }
 
     /// The timeout branch of a `Bounded` check is the one path that hands back
@@ -11327,7 +12528,7 @@ mod tests {
     /// looks healthy.
     #[tokio::test]
     async fn test_check_for_backend_error_bounded_replays_annotations_after_window() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::StreamExt;
 
         let annotation = Annotated::<NvCreateChatCompletionStreamResponse>::from_annotation(
@@ -11372,8 +12573,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_precommit_preserves_late_backend_error_for_sse() {
+        use futures::StreamExt;
+
+        let stream = async_stream::stream! {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            yield Annotated::<serde_json::Value>::from_error("backend failure");
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            check_for_backend_error_info(
+                stream,
+                BackendErrorCheck::Bounded(std::time::Duration::from_millis(5)),
+            ),
+        )
+        .await
+        .expect("bounded precommit must return before a silent backend");
+        let Ok(mut stream) = result else {
+            panic!("the late error must be delivered in the stream");
+        };
+        assert!(stream.next().await.unwrap().error.is_some());
+    }
+
+    #[tokio::test]
     async fn test_check_for_backend_error_with_normal_event() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
@@ -11419,7 +12643,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_empty_stream() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
         // Create an empty stream
@@ -11438,7 +12662,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_comment_but_no_event_type() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an event with comment but no event type and no data (error indicator)
@@ -11511,6 +12735,207 @@ mod tests {
             classify_error_for_metrics(StatusCode::FORBIDDEN),
             ErrorType::Validation
         );
+    }
+
+    #[test]
+    fn runtime_lora_unknown_base_does_not_echo_source_prefix() {
+        let error = resolve_runtime_lora_model(
+            "opaque-secret-reference|provider-reference",
+            &dynamo_lora::runtime::RuntimeLoraConfig { enabled: true },
+            |_| false,
+            |_| None,
+            || Err(RuntimeLoraError::BaseModelRequired),
+        )
+        .expect_err("unknown base must fail");
+        assert!(!error.to_string().contains("opaque-secret-reference"));
+        assert!(!format!("{error:?}").contains("opaque-secret-reference"));
+        let response = runtime_lora_error_response(error);
+        assert_eq!(response.0, StatusCode::NOT_FOUND);
+        let body = serde_json::to_value(response.1.0).unwrap();
+        assert_eq!(
+            body,
+            serde_json::to_value(ErrorMessage::model_not_found().1.0).unwrap()
+        );
+        assert!(!body.to_string().contains("opaque-secret-reference"));
+    }
+
+    #[test]
+    fn runtime_lora_rejects_custom_chat_processors_without_affecting_completions() {
+        use dynamo_discovery::ModelManager;
+        use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
+        use dynamo_model_card::model_card::ModelDeploymentCard;
+        use dynamo_model_card::model_type::{ModelInput, ModelType};
+        use dynamo_router_protocol::worker_type::WorkerType;
+
+        for custom_processor in [false, true] {
+            let manager = ModelManager::new();
+            let mut card = ModelDeploymentCard::default();
+            card.model_input = ModelInput::Tokens;
+            card.model_type = ModelType::Chat | ModelType::Completions;
+            card.worker_type = Some(WorkerType::Aggregated);
+            card.runtime_config
+                .taints
+                .insert("dynamo.runtime-lora/v2".into());
+            for (key, value) in [
+                ("supports_runtime_lora_resolution", serde_json::json!(true)),
+                ("runtime_lora_protocol_versions", serde_json::json!([2])),
+                ("runtime_lora_schemes", serde_json::json!(["custom"])),
+            ] {
+                card.runtime_config.set_engine_specific(key, value).unwrap();
+            }
+            let mut workers = WorkerSet::new("workers".into(), "checksum".into(), card.clone());
+            workers.set_chat_engine(Arc::new(StreamingEngineAdapter::new(make_echo_engine())));
+            workers
+                .set_completions_engine(Arc::new(StreamingEngineAdapter::new(make_echo_engine())));
+            workers.set_chat_engine_parses_output(custom_processor);
+            let (_instances, instance_rx) = tokio::sync::watch::channel(vec![1]);
+            let (_configs, config_rx) = tokio::sync::watch::channel(
+                std::collections::HashMap::from([(1, card.runtime_config)]),
+            );
+            workers.set_instance_watcher(instance_rx);
+            workers.set_test_runtime_config_watcher(config_rx);
+            assert!(manager.add_worker_set("base", "workers", workers));
+            let config = RuntimeLoraConfig { enabled: true };
+            let catalog = manager.catalog_snapshot();
+            let chat_surface = catalog::has_chat_surface;
+            let result =
+                runtime_lora_selection(&catalog, &config, "base|custom:///adapter", chat_surface);
+            if custom_processor {
+                let error = result.unwrap_err();
+                assert_eq!(error.0, StatusCode::BAD_REQUEST);
+                assert_eq!(error.1.0.message, "runtime_lora_unsupported");
+            } else {
+                assert!(result.unwrap().is_some());
+            }
+            assert!(
+                runtime_lora_selection(&catalog, &config, "base", chat_surface)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                runtime_lora_selection(
+                    &catalog,
+                    &config,
+                    "base|custom:///adapter",
+                    WorkerSet::has_completions_engine,
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_lora_unsupported_base_maps_to_bad_request() {
+        let response = runtime_lora_error_response(RuntimeLoraError::BaseModelUnsupported(
+            "known-base".to_string(),
+        ));
+
+        assert_eq!(response.0, StatusCode::BAD_REQUEST);
+        assert_eq!(response.1.0.message, "runtime_lora_unsupported");
+    }
+
+    #[test]
+    fn runtime_lora_selection_recovers_after_capability_loss() {
+        use dynamo_discovery::ModelManager;
+        use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
+        use dynamo_model_card::model_card::ModelDeploymentCard;
+        use dynamo_model_card::model_type::{ModelInput, ModelType};
+        use dynamo_router_protocol::worker_type::WorkerType;
+
+        let manager = ModelManager::new();
+        let mut card = ModelDeploymentCard::default();
+        card.model_input = ModelInput::Tokens;
+        card.model_type = ModelType::Chat | ModelType::Completions;
+        card.worker_type = Some(WorkerType::Aggregated);
+        card.runtime_config
+            .taints
+            .insert("dynamo.runtime-lora/v2".into());
+        for (key, value) in [
+            ("supports_runtime_lora_resolution", serde_json::json!(true)),
+            ("runtime_lora_protocol_versions", serde_json::json!([2])),
+            ("runtime_lora_schemes", serde_json::json!(["custom"])),
+        ] {
+            card.runtime_config.set_engine_specific(key, value).unwrap();
+        }
+        let mut worker_set = WorkerSet::new("workers".into(), "checksum".into(), card.clone());
+        worker_set.set_chat_engine(Arc::new(StreamingEngineAdapter::new(make_echo_engine())));
+        worker_set
+            .set_completions_engine(Arc::new(StreamingEngineAdapter::new(make_echo_engine())));
+        let (instances, instance_rx) = tokio::sync::watch::channel(vec![1]);
+        let (configs, config_rx) = tokio::sync::watch::channel(std::collections::HashMap::new());
+        worker_set.set_instance_watcher(instance_rx);
+        worker_set.set_test_runtime_config_watcher(config_rx);
+        assert!(manager.add_worker_set("base", "workers", worker_set));
+        assert!(manager.register_alias("base-alias", "base"));
+        let config = RuntimeLoraConfig { enabled: true };
+        let catalog = manager.catalog_snapshot();
+        let requests = [
+            "base|opaque-private-reference",
+            "base-alias|opaque-private-reference",
+            "opaque-private-reference",
+        ];
+
+        for (worker_ids, advertised) in [
+            (vec![1], false),
+            (vec![1], true),
+            (Vec::new(), true),
+            (vec![1], true),
+        ] {
+            let available = !worker_ids.is_empty() && advertised;
+            instances.send_replace(worker_ids);
+            configs.send_replace(if advertised {
+                std::collections::HashMap::from([(1, card.runtime_config.clone())])
+            } else {
+                std::collections::HashMap::new()
+            });
+            for surface in [
+                WorkerSet::has_chat_engine as fn(&WorkerSet) -> bool,
+                WorkerSet::has_completions_engine,
+            ] {
+                assert!(
+                    runtime_lora_selection(&catalog, &config, "base", surface)
+                        .unwrap()
+                        .is_none()
+                );
+                for requested in requests {
+                    let selection = runtime_lora_selection(&catalog, &config, requested, surface)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(selection.base_model_name, "base");
+                    assert_eq!(selection.source_uri.as_str(), "opaque-private-reference");
+                    let result =
+                        catalog::completions_selection(&catalog, &selection.base_model_name);
+                    if available {
+                        assert!(result.is_ok());
+                    } else {
+                        let response = model_engine_error_response(&result.err().unwrap(), true);
+                        assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+                        assert_eq!(response.1.message, "runtime_lora_capability_unavailable");
+                        assert_eq!(
+                            extract_error_type_from_response(&response),
+                            ErrorType::Unavailable
+                        );
+                        assert!(
+                            !serde_json::to_string(&response.1.0)
+                                .unwrap()
+                                .contains("opaque-private-reference")
+                        );
+                    }
+                }
+            }
+        }
+        for requested in requests {
+            let response = runtime_lora_selection(
+                &catalog,
+                &config,
+                requested,
+                WorkerSet::has_embeddings_engine,
+            )
+            .unwrap_err();
+            assert_eq!(response.0, StatusCode::BAD_REQUEST);
+            assert_eq!(response.1.0.message, "runtime_lora_unsupported");
+        }
     }
 
     #[test]
