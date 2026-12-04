@@ -798,8 +798,7 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
     );
 
     // The worker expands each placeholder and tags each block's images with
-    // the forwarded hash in marker form, as the Python worker and the sidecar
-    // do. Block 3 holds the end of the second image, after the first image.
+    // the forwarded hash. Block 3 holds the end of the second image.
     let worker_prompt = [10, 99, 99, 99, 11, 12, 99, 99, 99, 13, 14, 15];
     let block_images = [vec![0], vec![1], vec![1]];
     let mm = routed

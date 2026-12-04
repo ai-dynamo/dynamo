@@ -4990,9 +4990,8 @@ impl OpenAIPreprocessor {
         }
         #[cfg(feature = "mm-routing")]
         {
-            // The chat path prepends BOS to match the worker's rendered chat
-            // prompt. Generate runs the client's `token_ids`, and whether vLLM
-            // adds BOS to them is unverified, so these models fall back.
+            // The chat path prepends BOS for the rendered chat prompt; whether
+            // vLLM adds BOS to Generate's `token_ids` is unverified, so fall back.
             if self.routing_prepend_bos.is_some() {
                 tracing::debug!(
                     target: "mm_routing",

@@ -488,9 +488,7 @@ fn preprocessed_from_generate(
     let mut media = ContentMedia::new(content_parts)?;
     if content_routing.is_some() {
         // The worker prefers `multi_modal_uuids` to `extra_args.mm_hashes`,
-        // and publishes a derived uuid in a form its KV events cannot carry.
-        // The routing hash is content-addressed too (xxh3-64 of the URL, as
-        // on the chat path), so identical images still share vLLM's caches.
+        // and its KV events cannot carry the uuid it derives from them.
         media.uuids = None;
     }
     request.request_id = Some(request_id.to_string());
