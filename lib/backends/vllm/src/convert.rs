@@ -314,6 +314,9 @@ pub(crate) fn build_generate_request(
 /// doubles, so an integer above 2^53, such as a 64-bit block hash, cannot pass
 /// exactly. A hint is advisory, so such an action is dropped and the request
 /// runs without it.
+// TODO(karenc): Once vllm-proto ships vllm-project/vllm#71018, send each
+// payload as `payload_json` so u64 values such as block hashes pass exactly,
+// and stop dropping actions.
 fn kv_hint_to_proto(hint: KvHint) -> pb::KvHintsEnvelope {
     let KvHint {
         protocol_version,
