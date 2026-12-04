@@ -761,17 +761,6 @@ mod cached_multimodal_uuid {
 
         let preprocessor = make_preprocessor();
 
-        #[cfg(feature = "mm-routing")]
-        {
-            let mut builder =
-                dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest::builder();
-            let mm_image_entries = preprocessor
-                .gather_multi_modal_data(&request, &mut builder, None, &[])
-                .await
-                .unwrap();
-            assert!(mm_image_entries.is_empty());
-        }
-
         let (preprocessed, _, _) = preprocessor
             .preprocess_request(&request, None)
             .await

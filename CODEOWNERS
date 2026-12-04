@@ -545,7 +545,6 @@ requirements.txt                                                                
 /lib/frontend/llm/src/http/service.rs                                                                   @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/preprocessor/src/lib.rs                                                                   @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/preprocessor/src/media/                                                                   @ai-dynamo/dynamo-multimodal-codeowners
-/lib/frontend/preprocessor/src/tools/                                                                   @ai-dynamo/dynamo-frontend-codeowners
 /lib/router/state-sync/src/metrics.rs                                                                   @ai-dynamo/dynamo-router-codeowners
 /components/src/dynamo/artifacts/vllm/                                                                  @ai-dynamo/dynamo-backend-vllm-codeowners
 /dev/observability/xpu-alert-rules.yml                                                                  @ai-dynamo/dynamo-xpu-codeowners
