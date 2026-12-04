@@ -977,6 +977,97 @@ mod tests {
             .expect("host exit must initiate runtime shutdown");
     }
 
+    /// An input that holds one in-flight permit until `release` fires, then waits
+    /// for the host to stop it. It hands the host's drain and shutdown tokens to
+    /// the test.
+    struct BusyInput {
+        tokens: tokio::sync::oneshot::Sender<(CancellationToken, CancellationToken)>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    #[async_trait]
+    impl FrontendInput for BusyInput {
+        fn name(&self) -> &'static str {
+            "busy"
+        }
+
+        fn configure(&self, _config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
+            setup
+                .disable_frontend_load_publishing()
+                .disable_rl_worker_discovery();
+            Ok(())
+        }
+
+        async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
+            let lifecycle = host.lifecycle();
+            let permit = lifecycle.acquire_inflight();
+            let stop = lifecycle.shutdown_token();
+            let _ = self.tokens.send((lifecycle.drain_token(), stop.clone()));
+            let _ = self.release.await;
+            drop(permit);
+            stop.cancelled().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn the_host_holds_the_shutdown_token_until_an_in_flight_permit_is_dropped() {
+        let model = LocalModelBuilder::default()
+            .model_name(Some("busy".to_string()))
+            .build()
+            .await
+            .unwrap();
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let (tokens, started) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let frontend = tokio::spawn(run_frontend_input(
+            BusyInput {
+                tokens,
+                release: released,
+            },
+            drt.clone(),
+            EngineConfig::InProcessText {
+                engine: make_echo_engine(),
+                model: Box::new(model),
+            },
+            RouterPlugins::default(),
+            Vec::new(),
+        ));
+        let (drain, stop) = tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .expect("the input must start")
+            .unwrap();
+
+        drt.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), drain.cancelled())
+            .await
+            .expect("a runtime shutdown must start the drain");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), stop.cancelled())
+                .await
+                .is_err(),
+            "the shutdown token must wait for the in-flight permit"
+        );
+
+        release.send(()).unwrap();
+        // Well inside the graceful shutdown timeout, so it is the dropped permit
+        // that ends the wait.
+        tokio::time::timeout(Duration::from_secs(2), stop.cancelled())
+            .await
+            .expect("the shutdown token must fire once the permit is dropped");
+        tokio::time::timeout(Duration::from_secs(10), frontend)
+            .await
+            .expect("the host must return once the input stops")
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn missing_tls_files_fail_fast_before_starting_input() {
         let model = LocalModelBuilder::default()
