@@ -1716,6 +1716,10 @@ class TestDecodeWorkerMultimodalBranching:
 
         # Should reach _build_prompt_from_request (not error at decode guard)
         handler._build_prompt_from_request.assert_called_once()
+        computed_mm_uuids = handler._build_prompt_from_request.call_args.kwargs[
+            "computed_mm_uuids"
+        ]
+        assert [len(uuid) for uuid in computed_mm_uuids["image"]] == [64]
 
     async def test_aggregated_mode_calls_extract_multimodal_data(self):
         """Aggregated mode delegates media loading to the shared processor."""
@@ -2098,12 +2102,14 @@ async def test_prefill_delegates_mode_policy_to_shared_processor():
     prepared_request = {"token_ids": [9, 10]}
     multi_modal_data = {"image": object()}
     mm_processor_kwargs = {"max_pixels": 4096}
+    computed_mm_uuids = {"image": ["a" * 64]}
     processor = SimpleNamespace(
         prepare_input=AsyncMock(
             return_value=PreparedMultimodalInput(
                 request=prepared_request,
                 multi_modal_data=multi_modal_data,
                 mm_processor_kwargs=mm_processor_kwargs,
+                computed_mm_uuids=computed_mm_uuids,
             )
         )
     )
@@ -2130,6 +2136,7 @@ async def test_prefill_delegates_mode_policy_to_shared_processor():
         multi_modal_data,
         log_prefix="Prefill ",
         mm_processor_kwargs=mm_processor_kwargs,
+        computed_mm_uuids=computed_mm_uuids,
     )
 
 

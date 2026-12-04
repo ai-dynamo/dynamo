@@ -11,6 +11,7 @@ multimodal UUIDs, and the model-specific prefill/decode handoff.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -324,6 +325,7 @@ class PreparedMultimodalInput:
     pre_rendered_prompt: Any = None
     # Custom JSON by engine modality; kept apart so media policy never reads it.
     custom_data: Optional[dict[str, Any]] = None
+    computed_mm_uuids: Optional[dict[str, list[str | None]]] = None
 
 
 class MissingMultimodalHandoffError(ValueError):
@@ -978,16 +980,12 @@ class VllmMultimodalRequestProcessor:
         finally:
             _nvtx.end_range(rng)
 
-    def build_tokens_prompt(
+    def _supplied_mm_uuids(
         self,
         request: dict[str, Any],
-        multi_modal_data: Optional[dict[str, Any]],
         mm_processor_kwargs: Optional[dict[str, Any]],
-        *,
-        custom_data: Optional[dict[str, Any]] = None,
-    ) -> TokensPrompt:
-        """Create a TokensPrompt with stable multimodal UUIDs."""
-        extra_args = request.get("extra_args") or {}
+    ) -> Optional[dict[str, list[str | None]]]:
+        """Return the UUIDs that the client or the frontend supplied."""
         raw_mm_data = request.get("multi_modal_data") or {}
         mm_uuids = _build_user_mm_uuids(
             request.get("multi_modal_uuids"),
@@ -1001,11 +999,26 @@ class VllmMultimodalRequestProcessor:
         )
         if mm_uuids is None:
             mm_uuids = _build_forwarded_mm_uuids(
-                extra_args,
+                request.get("extra_args") or {},
                 self.use_unified_vision_chunk,
             )
+        return mm_uuids
+
+    def build_tokens_prompt(
+        self,
+        request: dict[str, Any],
+        multi_modal_data: Optional[dict[str, Any]],
+        mm_processor_kwargs: Optional[dict[str, Any]],
+        *,
+        custom_data: Optional[dict[str, Any]] = None,
+        computed_mm_uuids: Optional[dict[str, list[str | None]]] = None,
+    ) -> TokensPrompt:
+        """Create a TokensPrompt with stable multimodal UUIDs."""
+        mm_uuids = self._supplied_mm_uuids(request, mm_processor_kwargs)
         if mm_uuids is None and self.embedding_loader is None:
-            mm_uuids = compute_mm_uuids(multi_modal_data)
+            mm_uuids = computed_mm_uuids
+            if mm_uuids is None:
+                mm_uuids = compute_mm_uuids(multi_modal_data)
             if mm_uuids is not None:
                 logger.warning(
                     "No frontend multimodal hashes were provided; recomputed "
@@ -1181,10 +1194,23 @@ class VllmMultimodalRequestProcessor:
             raise InvalidArgument(
                 "Custom JSON cannot be merged into frontend-processed multimodal kwargs"
             )
+
+        computed_mm_uuids = None
+        if (
+            multi_modal_data
+            and self.embedding_loader is None
+            and not request.get("prompt_embeds")
+            and self._supplied_mm_uuids(request_for_prompt, mm_processor_kwargs) is None
+        ):
+            computed_mm_uuids = await asyncio.to_thread(
+                compute_mm_uuids, multi_modal_data
+            )
+
         return PreparedMultimodalInput(
             request=request_for_prompt,
             multi_modal_data=multi_modal_data,
             mm_processor_kwargs=mm_processor_kwargs,
             pre_rendered_prompt=pre_rendered,
             custom_data=custom_data or None,
+            computed_mm_uuids=computed_mm_uuids,
         )

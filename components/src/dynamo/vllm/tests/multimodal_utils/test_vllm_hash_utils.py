@@ -9,6 +9,9 @@ tests also pin the RGB uint8 canonicalization contract and the on-disk
 preimage format via a known-digest stability anchor.
 """
 
+import struct
+
+import blake3
 import numpy as np
 import pytest
 from PIL import Image
@@ -101,3 +104,15 @@ def test_known_digest_stability():
 
     [uuid] = compute_mm_uuids_from_images([arr])
     assert uuid == "1a53ddd0d1539154841e71befde56e9d90661e41b2256223f9ab9ed3fc7c02d5"
+
+
+def test_large_image_digest_matches_single_threaded_blake3():
+    height, width = 1024, 1024
+    pixels = np.random.default_rng(0).integers(
+        0, 256, size=(height, width, 3), dtype=np.uint8
+    )
+    header = struct.pack("<BBBBII", 1, 0, 0, 3, height, width)
+
+    [uuid] = compute_mm_uuids_from_images([pixels])
+
+    assert uuid == blake3.blake3(header + pixels.tobytes()).hexdigest()

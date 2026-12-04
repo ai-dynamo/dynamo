@@ -3258,6 +3258,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         log_prefix: str = "",
         mm_processor_kwargs: Dict[str, Any] | None = None,
         custom_data: Dict[str, Any] | None = None,
+        computed_mm_uuids: Dict[str, list[str | None]] | None = None,
     ) -> TokensPrompt | EmbedsPrompt:
         """
         Build a prompt from request, handling both prompt_embeds and token_ids.
@@ -3269,6 +3270,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             log_prefix: Prefix for log messages (e.g., "Prefill " for prefill requests)
             mm_processor_kwargs: Optional multimodal processor kwargs (e.g.
                 use_audio_in_video) forwarded to the vLLM engine.
+            computed_mm_uuids: Optional image UUIDs that prepare_input computed
+                from the loaded images.
 
         Returns:
             The vLLM prompt built from prompt embeddings or token IDs.
@@ -3319,6 +3322,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             multi_modal_data,
             mm_processor_kwargs,
             custom_data=custom_data,
+            computed_mm_uuids=computed_mm_uuids,
         )
         return prompt
 
@@ -3960,6 +3964,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             return
         has_mm_data = request.get("multi_modal_data") is not None
         assembled_prompt: EmbedsPrompt | TokensPrompt | None = None
+        computed_mm_uuids: Dict[str, list[str | None]] | None = None
         engine_generate_input = None
         extra_args = request.get("extra_args")
         if isinstance(extra_args, dict) and "vllm_tito" in extra_args:
@@ -4024,6 +4029,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             mm_processor_kwargs = prepared_input.mm_processor_kwargs
             pre_rendered = prepared_input.pre_rendered_prompt
             custom_data = prepared_input.custom_data
+            computed_mm_uuids = prepared_input.computed_mm_uuids
 
         # Build prompt from request. `prompt` is either a pre-rendered
         # MultiModalInput dict (fast path) or a TokensPrompt/EmbedsPrompt from
@@ -4049,6 +4055,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     multi_modal_data,
                     mm_processor_kwargs=mm_processor_kwargs,
                     custom_data=custom_data,
+                    computed_mm_uuids=computed_mm_uuids,
                 )
 
         _apply_nvext_cache_salt(request, prompt)
@@ -4537,6 +4544,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             multi_modal_data,
             log_prefix="Prefill ",
             mm_processor_kwargs=mm_processor_kwargs,
+            computed_mm_uuids=prepared_input.computed_mm_uuids,
         )
 
         _apply_nvext_cache_salt(request, prompt)

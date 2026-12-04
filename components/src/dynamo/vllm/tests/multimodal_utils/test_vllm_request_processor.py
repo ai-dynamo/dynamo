@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+import threading
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -91,13 +92,87 @@ async def _prepare_prompt(processor, request, request_id, context, mode):
         prepared.multi_modal_data,
         prepared.mm_processor_kwargs,
         custom_data=prepared.custom_data,
+        computed_mm_uuids=prepared.computed_mm_uuids,
     )
     return SimpleNamespace(
         prompt=prompt,
         request=prepared.request,
         multi_modal_data=prepared.multi_modal_data,
         mm_processor_kwargs=prepared.mm_processor_kwargs,
+        computed_mm_uuids=prepared.computed_mm_uuids,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        DisaggregationMode.PREFILL,
+        DisaggregationMode.DECODE,
+        DisaggregationMode.AGGREGATED,
+    ],
+)
+async def test_image_uuids_are_computed_once_off_the_event_loop(monkeypatch, mode):
+    processor = _processor(model="llava-hf/llava-1.5-7b-hf")
+    processor.try_receive_mm_kwargs = AsyncMock(return_value=None)
+    image = Image.new("RGB", (2, 2), color=(1, 2, 3))
+    processor.image_loader.load_image_batch.return_value = [image]
+    compute_mm_uuids = mod.compute_mm_uuids
+    compute_threads = []
+
+    def record_thread(multi_modal_data):
+        compute_threads.append(threading.get_ident())
+        return compute_mm_uuids(multi_modal_data)
+
+    monkeypatch.setattr(mod, "compute_mm_uuids", record_thread)
+
+    prepared = await _prepare_prompt(
+        processor,
+        {
+            "token_ids": [1, 2],
+            "multi_modal_data": {"image_url": [{"Url": "https://image"}]},
+        },
+        "request-uuids",
+        None,
+        mode,
+    )
+
+    expected = {"image": mod.compute_mm_uuids_from_images([image])}
+    assert prepared.computed_mm_uuids == expected
+    assert prepared.prompt["multi_modal_uuids"] == expected
+    assert len(compute_threads) == 1
+    assert compute_threads[0] != threading.get_ident()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "supplied",
+    [
+        {"extra_args": {"mm_hashes": ["a1b2c3d4e5f60718"]}},
+        {"multi_modal_uuids": {"image_url": ["sku-image-a"]}},
+    ],
+)
+async def test_supplied_image_uuids_skip_hashing(monkeypatch, supplied):
+    processor = _processor(model="llava-hf/llava-1.5-7b-hf")
+    processor.image_loader.load_image_batch.return_value = [Image.new("RGB", (2, 2))]
+    compute_mm_uuids = MagicMock()
+    monkeypatch.setattr(mod, "compute_mm_uuids", compute_mm_uuids)
+
+    prepared = await _prepare_prompt(
+        processor,
+        {
+            "token_ids": [1, 2],
+            "multi_modal_data": {"image_url": [{"Url": "https://image"}]},
+            **supplied,
+        },
+        "request-supplied-uuids",
+        None,
+        DisaggregationMode.PREFILL,
+    )
+
+    assert prepared.computed_mm_uuids is None
+    assert "multi_modal_uuids" in prepared.prompt
+    compute_mm_uuids.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -34,6 +34,7 @@ _VERSION_BYTE = 0x01
 _MODE_RGB = 0x00
 _DTYPE_UINT8 = 0x00
 _CHANNELS_RGB = 3
+_BLAKE3_MAX_THREADS = 4
 
 
 def _header(height: int, width: int) -> bytes:
@@ -88,7 +89,7 @@ def compute_mm_uuids_from_images(images: Sequence[ImageInput]) -> list[str]:
     uuids: list[str] = []
     for img in images:
         header, pixels = _image_preimage_parts(img)
-        h = blake3.blake3()
+        h = blake3.blake3(max_threads=_BLAKE3_MAX_THREADS)
         h.update(header)
         h.update(pixels)
         uuids.append(h.hexdigest())
