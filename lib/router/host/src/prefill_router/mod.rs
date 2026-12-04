@@ -884,6 +884,8 @@ impl PrefillRouter {
 
         let mut prefill_req = req.clone();
         prefill_req.stop_conditions.max_tokens = Some(1);
+        // The draft of a speculative decoding request is for its verifier.
+        crate::draft_router::release_from_draft(&mut prefill_req, &context);
         let mut prefill_context = independent_prefill_context(prefill_req, &context)?;
         if let Some(session_affinity) = session_affinity {
             prefill_context.insert(

@@ -2758,6 +2758,9 @@ impl ModelManager {
         if let Some(router) = &worker_set.encoder_router {
             router.set_target(None);
         }
+        if let Some(router) = &worker_set.draft_router {
+            router.set_target(None);
+        }
     }
 
     /// Derive routing targets exclusively from committed WorkerSets. The
@@ -2787,6 +2790,23 @@ impl ModelManager {
         for worker_set in &decode_consumers {
             if let Some(router) = &worker_set.prefill_router {
                 router.set_target(prefill_target.clone().map(WorkerSetTarget::Committed));
+            }
+        }
+
+        // A verifier (a decode or an aggregated worker set) selects among the draft workers of
+        // its model's namespace. Two draft endpoints are ambiguous, as two prefill sets are.
+        let draft_providers = worker_sets
+            .iter()
+            .filter(|worker_set| {
+                worker_set.card().worker_type == Some(WorkerType::Draft)
+                    && worker_set.card().model_type.is_empty()
+            })
+            .filter_map(|worker_set| worker_set.topology_target().cloned())
+            .collect::<Vec<_>>();
+        let draft_target = (draft_providers.len() == 1).then(|| draft_providers[0].clone());
+        for worker_set in &worker_sets {
+            if let Some(router) = &worker_set.draft_router {
+                router.set_target(draft_target.clone().map(WorkerSetTarget::Committed));
             }
         }
 

@@ -58,7 +58,7 @@ use dynamo_model_card::{
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_preprocessor::backend::Backend;
 use dynamo_router_host::{
-    EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing,
+    DraftRouter, EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing,
     worker_set_target::CommittedWorkerSetTarget,
 };
 use dynamo_router_protocol::worker_type::WorkerType;
@@ -535,7 +535,8 @@ impl ModelWatcher {
         // A surface-less Encode worker is reached only through EncoderRouter.
         // Register it for serving readiness, publish its endpoint to any
         // waiting token pipeline, and do not build a public OpenAI surface.
-        // A Draft worker is the same: it takes no requests.
+        // A Draft worker is the same, with DraftRouter: it takes no requests,
+        // and the router names it to the verifier that a request goes to.
         let worker_type = effective_worker_type(card.worker_type, card.model_type);
         if matches!(worker_type, WorkerType::Encode | WorkerType::Draft)
             && card.model_type.is_empty()
@@ -767,6 +768,23 @@ impl ModelWatcher {
             });
             worker_set.encoder_router = encoder_chooser.clone();
 
+            // A decode or an aggregated worker can be the verifier of a
+            // speculative decoding request. Its pipeline names a draft worker
+            // to it once discovery finds one for the model's namespace.
+            let draft_chooser = (needs_preprocessed_routing
+                && matches!(
+                    effective_worker_type(card.worker_type, card.model_type),
+                    WorkerType::Decode | WorkerType::Aggregated
+                ))
+            .then(|| {
+                DraftRouter::new_with_task_guard(
+                    model_name.clone(),
+                    namespace.clone(),
+                    allocator_trim.clone(),
+                )
+            });
+            worker_set.draft_router = draft_chooser.clone();
+
             if needs_systemone_preprocessor {
                 worker_set.systemone_preprocessor = match tokenizer.clone() {
                     Some(tokenizer) => {
@@ -827,7 +845,11 @@ impl ModelWatcher {
                         router_config.session_affinity_mode,
                     )
                     .await
-                    .context("build_preprocessed_routing")?,
+                    .context("build_preprocessed_routing")
+                    .map(|routing| match draft_chooser.clone() {
+                        Some(draft_router) => routing.with_draft_router(draft_router),
+                        None => routing,
+                    })?,
                 )
             } else {
                 None

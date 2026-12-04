@@ -550,9 +550,19 @@ impl RoutingHost {
 
         let (mut backend_input, context) = request.into_parts();
         backend_input.routing_mut().dp_rank = Some(selection.worker.dp_rank);
-        // The router owns the KV hint: the selection's hint policies composed it for this attempt
-        // and worker, so it replaces any hint the request carried, and a retry replaces it again.
-        backend_input.kv_hint = selection.kv_hint;
+        // The router owns the KV cache actions of the hint: the selection's hint policies composed
+        // them for this attempt and worker, so they replace those the request carried, and a
+        // retry replaces them again. The actions that an earlier stage addressed to the engine
+        // (the draft of a speculative decoding verifier) stay.
+        let (kv_hint, engine_actions) = dynamo_kv_hints::KvHint::for_dispatch(
+            &context_id,
+            backend_input.kv_hint.take(),
+            selection.kv_hint,
+        );
+        if let Err(error) = engine_actions {
+            tracing::warn!(request_id = %context_id, %error, "Dropping the engine actions of a KV hint");
+        }
+        backend_input.kv_hint = kv_hint;
         // Stamped after admission, so the request's time in the router queue counts too.
         backend_input.stamp_elapsed_since_arrival();
         if let Some(priority) = selection.backend_priority {

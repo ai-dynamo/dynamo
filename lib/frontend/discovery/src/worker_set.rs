@@ -34,7 +34,7 @@ use dynamo_frontend_protocols::types::{
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_router_host::{
-    EncoderRouter,
+    DraftRouter, EncoderRouter,
     prefill_router::PrefillRouterLifecycle,
     worker_set_target::{CommittedWorkerSetTarget, RouterTargetState, WorkerSetTarget},
 };
@@ -236,6 +236,11 @@ pub struct WorkerSet {
     /// deactivation/reactivation when Encode workers leave or rejoin.
     pub(crate) encoder_router: Option<Arc<EncoderRouter>>,
 
+    /// Optional draft selection for a speculative decoding verifier. Stored so
+    /// discovery can give it the draft endpoint of the model's namespace, and
+    /// take it away when the draft workers leave.
+    pub(crate) draft_router: Option<Arc<DraftRouter>>,
+
     /// Watcher for available instance IDs (from the Client's discovery watch).
     /// None for in-process models (http/grpc) which don't have a discovery client.
     instance_count_rx: Option<watch::Receiver<Vec<u64>>>,
@@ -289,6 +294,7 @@ impl WorkerSet {
             load_thresholds: None,
             prefill_router: None,
             encoder_router: None,
+            draft_router: None,
             instance_count_rx: None,
             lifecycle_cancellation: None,
             allocator_trim: None,
@@ -705,6 +711,7 @@ impl WorkerSet {
             load_thresholds: self.load_thresholds.clone(),
             prefill_router: self.prefill_router.clone(),
             encoder_router: self.encoder_router.clone(),
+            draft_router: self.draft_router.clone(),
             instance_count_rx: self.instance_count_rx.clone(),
             lifecycle_cancellation: self
                 .lifecycle_cancellation

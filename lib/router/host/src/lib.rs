@@ -62,6 +62,7 @@ use dynamo_worker_selection::host::SelectionConfig;
 
 pub use dynamo_scheduler::host::OverlapScoresResponse;
 
+pub mod draft_router;
 pub(crate) mod embedded;
 pub mod encoder_router;
 mod managed;
@@ -87,6 +88,7 @@ pub mod session_affinity;
 #[path = "../../../runtime/src/test_utils.rs"]
 mod test_utils;
 
+pub use draft_router::DraftRouter;
 pub use encoder_router::EncoderRouter;
 pub use managed::ManagedKvRouter;
 pub use prefill_router::PrefillRouter;

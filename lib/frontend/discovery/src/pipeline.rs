@@ -26,7 +26,7 @@ use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_preprocessor::backend::Backend;
 use dynamo_router_host::{
-    EncoderRouter, KvRouter, PrefillRouter, RoutingHost,
+    DraftRouter, EncoderRouter, KvRouter, PrefillRouter, RoutingHost,
     migration::Migration,
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
 };
@@ -73,6 +73,7 @@ pub struct PreprocessedRouting {
         ServiceEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>>,
     prefill_router: Arc<PrefillRouter>,
     encoder_router: Arc<EncoderRouter>,
+    draft_router: Arc<DraftRouter>,
 }
 
 async fn wait_for_min_initial_workers(
@@ -291,10 +292,18 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
         backend_engine,
         prefill_router,
         encoder_router,
+        draft_router: DraftRouter::disabled(),
     })
 }
 
 impl PreprocessedRouting {
+    /// Select a draft worker for each request, ahead of the prefill hop. Without this call the
+    /// pipelines carry a disabled draft router, which passes every request through.
+    pub fn with_draft_router(mut self, draft_router: Arc<DraftRouter>) -> Self {
+        self.draft_router = draft_router;
+        self
+    }
+
     /// The normal way to build an inference pipeline. Connect this directly to HTTP layer.
     pub fn build_pipeline<Req, Resp>(
         &self,
@@ -322,6 +331,7 @@ impl PreprocessedRouting {
             .into_operator_for::<BackendOutput>();
         let prefill_op = self.prefill_router.into_operator();
         let encoder_op = self.encoder_router.into_operator();
+        let draft_op = self.draft_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
 
         let engine = frontend
@@ -329,9 +339,11 @@ impl PreprocessedRouting {
             .link(migration.forward_edge())?
             .link(token_backend.forward_edge())?
             .link(encoder_op.forward_edge())?
+            .link(draft_op.forward_edge())?
             .link(prefill_op.forward_edge())?
             .link(backend)?
             .link(prefill_op.backward_edge())?
+            .link(draft_op.backward_edge())?
             .link(encoder_op.backward_edge())?
             .link(token_backend.backward_edge())?
             .link(migration.backward_edge())?
@@ -365,14 +377,17 @@ impl PreprocessedRouting {
         .into_operator_for::<LLMEngineOutput>();
         let prefill_op = self.prefill_router.into_operator();
         let encoder_op = self.encoder_router.into_operator();
+        let draft_op = self.draft_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
 
         let engine = frontend
             .link(migration.forward_edge())?
             .link(encoder_op.forward_edge())?
+            .link(draft_op.forward_edge())?
             .link(prefill_op.forward_edge())?
             .link(backend)?
             .link(prefill_op.backward_edge())?
+            .link(draft_op.backward_edge())?
             .link(encoder_op.backward_edge())?
             .link(migration.backward_edge())?
             .link_terminal(frontend)?;
