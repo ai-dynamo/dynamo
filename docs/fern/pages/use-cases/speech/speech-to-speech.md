@@ -23,8 +23,14 @@ bash examples/backends/vllm/launch/agg_omni_realtime.sh
 ```
 
 The launcher serves `Qwen/Qwen3-Omni-30B-A3B-Instruct` with
-`python -m dynamo.vllm.omni --realtime --output-modalities audio`. Pass `--model`
-to serve a different Omni model.
+`python -m dynamo.vllm.omni --realtime --output-modalities audio`. The worker
+runs each connection as a vLLM-Omni duplex session, so it needs a deploy
+profile with `session_mode: duplex`. For Qwen3-Omni it uses vLLM-Omni's
+`qwen3_omni_duplex_mrv2.yaml`, which places the thinker on one GPU and the
+talker and Code2Wav on a second GPU. To use another profile, or to serve a
+different duplex-capable Omni model, pass `--stage-configs-path` (or set
+`DYN_OMNI_STAGE_CONFIGS_PATH`) with the launcher's `--model` option. The worker
+stops at startup if the profile is not a duplex profile.
 
 ## Stream Audio
 
@@ -45,8 +51,14 @@ writes each `response.output_audio.delta` chunk as a WAV file in `--output-dir`.
 
 ## Limitations
 
-- Each committed utterance is handled independently. This path does not keep
-  multi-turn conversation history; your application must manage it.
+- Each WebSocket connection is one conversation. Committed utterances on the
+  same connection share history, so later turns see the earlier ones. Open a
+  new connection to start a new conversation.
+- The default profile serves one connection at a time. While a connection is
+  open, a second connection gets an `error` event with code
+  `resource_exhausted` and is closed.
+- Server VAD, `response.create`, `response.cancel`, and `conversation.item.*`
+  events are ignored. Commit each utterance with `input_audio_buffer.commit`.
 - Session recovery across worker failures is not provided.
 
 ## Next Steps

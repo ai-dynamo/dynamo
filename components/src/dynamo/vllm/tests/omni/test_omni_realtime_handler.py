@@ -1,32 +1,41 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for the realtime Omni handler's event translation.
+"""Unit tests for the realtime Omni handler's duplex session bridge.
 
-These exercise RealtimeOmniHandler in isolation (no frontend, no vLLM): a fake
-engine yields OmniRequestOutput-shaped frames and we assert the OpenAI-spec
-server-event sequence the handler emits, including PCM16 round-tripping.
+These exercise RealtimeOmniHandler in isolation (no frontend, no engine): a
+fake duplex session records the commands it receives and answers each commit
+with vLLM-Omni's typed session events, and we assert the OpenAI-spec server
+events the handler emits, including PCM16 round-tripping.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 try:
-    # Importing the omni package pulls omni_handler -> vllm_omni; the handler
-    # logic itself is vllm-free, but the package import is not.
-    from vllm_omni.outputs.mm_outputs import MultimodalPayload
+    # Importing the omni package pulls omni_handler -> vllm_omni.
+    from vllm_omni.engine.duplex.events import (
+        AudioDelta,
+        AudioDone,
+        ErrorEvent,
+        ResponseCreated,
+        ResponseDone,
+        SessionClosed,
+        TranscriptDelta,
+    )
+    from vllm_omni.engine.duplex.messages import DuplexSessionError
 
     from dynamo.vllm.omni.realtime_handler import (
+        INPUT_SAMPLE_RATE_HZ,
         MAX_AUDIO_CHUNK_BYTES,
         RealtimeOmniHandler,
-        Turn,
         decode_pcm16,
+        encode_model_audio,
     )
 except (ImportError, ModuleNotFoundError):
     pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
@@ -52,87 +61,100 @@ class _FakeContext:
         return self._stopped
 
 
-# ``OmniRequestOutput.multimodal_output`` is a property that returns whichever
-# shape the step produced: a MultimodalPayload when a stage attached a non-empty
-# one, and the plain-dict fallback field otherwise. Both shapes are Mappings and
-# the handler must read either, so every audio-bearing fixture is parametrized
-# over the two.
-def _payload_obj(tensors: dict, metadata: dict):
-    return MultimodalPayload(tensors=tensors, metadata=metadata)
+class _FakeSession:
+    """Records commands; answers each commit with a canned response.
 
+    The response echoes the PCM16 appended since the last commit, split into
+    two audio deltas and preceded by a transcript delta. ``fail`` makes the
+    response end with ``status: failed`` after an engine error; ``hang`` leaves
+    it in progress.
+    """
 
-def _payload_dict(tensors: dict, metadata: dict):
-    return {**tensors, **metadata}
+    def __init__(
+        self, text: str = "hello", fail: bool = False, hang: bool = False
+    ) -> None:
+        self.text = text
+        self.fail = fail
+        self.hang = hang
+        self.commands: list[tuple] = []
+        self.closed = False
+        self._pending = b""
+        self._turns = 0
+        self._events: asyncio.Queue = asyncio.Queue()
 
+    async def update(self, session):
+        self.commands.append(("update", session))
 
-payload_shapes = pytest.mark.parametrize(
-    "make_payload",
-    [_payload_obj, _payload_dict],
-    ids=["multimodal_payload", "plain_dict"],
-)
+    async def append_audio(self, audio, *, format, sample_rate_hz):
+        self.commands.append(("append", format, sample_rate_hz))
+        self._pending += audio
 
+    async def commit(self, *, create_response=None):
+        self.commands.append(("commit", create_response))
+        audio, self._pending = self._pending, b""
+        self._turns += 1
+        rid, item = f"resp_{self._turns}", f"item_{self._turns}"
+        put = self._events.put_nowait
+        put(ResponseCreated(response_id=rid, response={"id": rid}))
+        if self.hang:
+            return
+        put(TranscriptDelta(response_id=rid, item_id=item, delta=self.text))
+        if self.fail:
+            put(ErrorEvent(code="internal_error", message="boom"))
+            put(ResponseDone(response_id=rid, response={"id": rid, "status": "failed"}))
+            return
+        half = len(audio) // 4 * 2
+        for chunk in (audio[:half], audio[half:]):
+            put(
+                AudioDelta(
+                    response_id=rid,
+                    item_id=item,
+                    delta=base64.b64encode(chunk).decode(),
+                )
+            )
+        put(AudioDone(response_id=rid, item_id=item))
+        put(ResponseDone(response_id=rid, response={"id": rid, "status": "completed"}))
 
-def _audio_output(samples: np.ndarray, make_payload=_payload_obj, sample_rate=16000):
-    return SimpleNamespace(
-        stage_id=1,
-        outputs=[],
-        multimodal_output=make_payload({"audio": samples}, {"sr": sample_rate}),
-    )
+    async def clear_input(self):
+        self.commands.append(("clear",))
+        self._pending = b""
 
+    async def cancel_response(self):
+        self.commands.append(("cancel_response",))
 
-def _text_output(text: str):
-    # Stage-0 steps attach no payload, so the property falls through to its
-    # ``dict`` default -- the shape that reaches the handler on every turn.
-    return SimpleNamespace(
-        stage_id=0,
-        outputs=[SimpleNamespace(text=text, token_ids=[1, 2, 3])],
-        prompt_token_ids=[0],
-        multimodal_output={},
-    )
+    async def close(self, *, reason="client_close"):
+        self.commands.append(("close", reason))
+        self.closed = True
+        self._events.put_nowait(SessionClosed(reason=reason))
+
+    async def events(self):
+        while True:
+            event = await self._events.get()
+            yield event
+            if event.is_terminal:
+                return
 
 
 class _FakeEngine:
-    """Echoes appended audio back as two output chunks, preceded by a text delta.
+    """Stands in for DuplexOmni: opens one ``_FakeSession`` per connection."""
 
-    Consuming the streaming input generator proves the audio-in plumbing; the
-    canned text and split audio exercise transcript + multi-delta translation.
-    """
+    def __init__(self, open_error: Exception | None = None, **session_kwargs):
+        self.open_error = open_error
+        self.session_kwargs = session_kwargs
+        self.opened: list[dict] = []
+        self.sessions: list[_FakeSession] = []
 
-    def __init__(self, text: str = "hello") -> None:
-        self.text = text
-        self.seen_chunks: list = []
-        self.seen_output_modalities: list = []
-
-    async def generate(
-        self, *, prompt, request_id, sampling_params_list=None, output_modalities=None
-    ):
-        self.seen_output_modalities.append(output_modalities)
-        async for chunk in prompt:
-            self.seen_chunks.append(chunk)
-        full = (
-            np.concatenate(self.seen_chunks)
-            if self.seen_chunks
-            else np.array([], np.float32)
-        )
-        yield _text_output(self.text)
-        half = len(full) // 2
-        yield _audio_output(full[:half])
-        yield _audio_output(full[half:])
-
-
-async def _passthrough_factory(audio_stream, input_stream):
-    """Stand-in for transcribe_realtime: yield raw float32 chunks unchanged."""
-    async for waveform in audio_stream:
-        yield waveform
+    async def open_session(self, config):
+        self.opened.append(config)
+        if self.open_error is not None:
+            raise self.open_error
+        session = _FakeSession(**self.session_kwargs)
+        self.sessions.append(session)
+        return session
 
 
 def _make_handler(engine, **kwargs):
-    return RealtimeOmniHandler(
-        engine_client=engine,
-        model_name=MODEL_NAME,
-        streaming_input_factory=_passthrough_factory,
-        **kwargs,
-    )
+    return RealtimeOmniHandler(engine_client=engine, model_name=MODEL_NAME, **kwargs)
 
 
 async def _drive(handler, events, context):
@@ -141,6 +163,12 @@ async def _drive(handler, events, context):
             yield ev
 
     return [event async for event in handler.generate(request_stream(), context)]
+
+
+def _audio_b64(n: int = 16) -> str:
+    return base64.b64encode(
+        np.linspace(-8000, 8000, n, dtype=np.int16).tobytes()
+    ).decode()
 
 
 def test_full_turn_event_sequence():
@@ -163,35 +191,30 @@ def test_full_turn_event_sequence():
     out = asyncio.run(_drive(handler, events, _FakeContext()))
     types = [e["type"] for e in out]
 
-    assert types[0] == "session.updated"
+    assert types == [
+        "session.updated",
+        "response.created",
+        "response.output_audio_transcript.delta",
+        "response.output_audio.delta",
+        "response.output_audio.delta",
+        "response.output_audio.done",
+        "response.done",
+    ]
     assert out[0]["session"]["model"] == MODEL_NAME
-    assert "response.created" in types
-    assert "response.output_audio.delta" in types
-    assert "response.output_audio.done" in types
-    assert types[-1] == "response.done"
 
-    # created precedes audio precedes done precedes response.done.
-    assert types.index("response.created") < types.index("response.output_audio.delta")
-    assert types.index("response.output_audio.delta") < types.index(
-        "response.output_audio.done"
-    )
-    assert types.index("response.output_audio.done") < types.index("response.done")
+    # The audio went in as 16 kHz PCM16 and the commit asked for a response.
+    session = engine.sessions[0]
+    assert ("append", "pcm16", INPUT_SAMPLE_RATE_HZ) in session.commands
+    assert ("commit", True) in session.commands
 
     # response ids are consistent across the turn's frames.
-    created = next(e for e in out if e["type"] == "response.created")
-    response_id = created["response"]["id"]
-    for e in out:
-        if e["type"] in ("response.output_audio.delta", "response.output_audio.done"):
-            assert e["response_id"] == response_id
-        if e["type"] == "response.done":
-            assert e["response"]["id"] == response_id
-            assert e["response"]["status"] == "completed"
+    response_id = out[1]["response"]["id"]
+    for e in out[2:-1]:
+        assert e["response_id"] == response_id
+    assert out[-1]["response"]["id"] == response_id
+    assert out[-1]["response"]["status"] == "completed"
 
-    # Transcript delta carries the thinker text.
-    transcripts = [
-        e["delta"] for e in out if e["type"] == "response.output_audio_transcript.delta"
-    ]
-    assert "".join(transcripts) == "hi there"
+    assert out[2]["delta"] == "hi there"
 
     # Concatenated audio deltas decode back to the input PCM16 (echo round-trip).
     deltas = b"".join(
@@ -199,47 +222,7 @@ def test_full_turn_event_sequence():
         for e in out
         if e["type"] == "response.output_audio.delta"
     )
-    in_f32 = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
-    out_f32 = np.frombuffer(deltas, dtype=np.int16).astype(np.float32) / 32767.0
-    assert out_f32.shape == in_f32.shape
-    assert np.allclose(out_f32, in_f32, atol=2e-4)
-
-
-def _bare_turn() -> Turn:
-    """A Turn wired to nothing; extract_audio_chunks needs no engine."""
-    return Turn(engine_client=None, streaming_input_factory=None)
-
-
-@payload_shapes
-@pytest.mark.parametrize("key", ["audio", "model_outputs"], ids=["audio", "model_out"])
-def test_extract_audio_chunks_reads_both_payload_shapes(make_payload, key):
-    samples = np.linspace(-1.0, 1.0, 8, dtype=np.float32)
-    output = SimpleNamespace(
-        multimodal_output=make_payload({key: samples}, {"sr": 16000})
-    )
-    chunks = _bare_turn().extract_audio_chunks(output)
-    assert len(chunks) == 1
-    assert np.allclose(chunks[0], samples)
-
-
-@pytest.mark.parametrize(
-    "multimodal_output",
-    [
-        {},  # what a step that attached no payload reports
-        "not-a-mapping",
-    ],
-    ids=["empty_dict", "non_mapping"],
-)
-def test_extract_audio_chunks_without_audio_is_empty(multimodal_output):
-    output = SimpleNamespace(multimodal_output=multimodal_output)
-    assert _bare_turn().extract_audio_chunks(output) == []
-
-
-def test_extract_audio_chunks_skips_non_waveform_model_outputs():
-    # ``model_outputs`` is model-defined; a structured value there survives
-    # np.asarray as an object array and must be skipped, not raised on.
-    output = SimpleNamespace(multimodal_output={"model_outputs": {"logits": [1, 2]}})
-    assert _bare_turn().extract_audio_chunks(output) == []
+    assert deltas == pcm16
 
 
 def test_unknown_client_events_are_ignored():
@@ -253,71 +236,66 @@ def test_unknown_client_events_are_ignored():
     out = asyncio.run(_drive(handler, events, _FakeContext()))
     # Only the session.updated echo; no turn started, no error frame.
     assert [e["type"] for e in out] == ["session.updated"]
+    assert [c[0] for c in engine.sessions[0].commands] == ["close"]
 
 
 def test_stopped_context_emits_no_turn():
     engine = _FakeEngine()
     handler = _make_handler(engine)
     events = [
-        {
-            "type": "input_audio_buffer.append",
-            "audio": base64.b64encode(b"\x00\x00").decode(),
-        },
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
         {"type": "input_audio_buffer.commit"},
     ]
     out = asyncio.run(_drive(handler, events, _FakeContext(stopped=True)))
     assert out == []
+    assert engine.opened == []
 
 
 @pytest.mark.parametrize(
-    "session, expected",
+    "session, default, expected",
     [
-        ({"model": MODEL_NAME, "output_modalities": ["audio"]}, ["audio"]),
-        ({"model": MODEL_NAME}, None),  # unset -> engine's launch default (None)
+        ({"model": MODEL_NAME, "output_modalities": ["text"]}, ["audio"], ["text"]),
+        ({"model": MODEL_NAME, "modalities": ["text"]}, ["audio"], None),
+        ({"model": MODEL_NAME}, ["AUDIO"], ["audio"]),  # worker default applies
+        ({"model": MODEL_NAME}, None, None),  # unset -> engine's session default
     ],
 )
-def test_session_output_modalities_forwarded_to_engine(session, expected):
-    audio_b64 = base64.b64encode(
-        np.linspace(-8000, 8000, 16, dtype=np.int16).tobytes()
-    ).decode()
+def test_session_output_modalities_forwarded_to_engine(session, default, expected):
     engine = _FakeEngine()
-    handler = _make_handler(engine)
+    handler = _make_handler(engine, default_output_modalities=default)
     events = [
         {"type": "session.update", "session": session},
-        {"type": "input_audio_buffer.append", "audio": audio_b64},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
         {"type": "input_audio_buffer.commit"},
+        {"type": "session.update", "session": {"output_modalities": ["audio"]}},
     ]
     asyncio.run(_drive(handler, events, _FakeContext()))
-    assert engine.seen_output_modalities == [expected]
+    assert len(engine.opened) == 1
+    assert engine.opened[0].get("output_modalities") == expected
+    # A later session.update reaches the open session.
+    assert ("update", {"output_modalities": ["audio"]}) in engine.sessions[0].commands
 
 
 def test_turn_responses_forwarded_in_order():
-    # Two commits => two turns. Turns run concurrently, but their responses are
-    # forwarded in turn order: distinct response ids, and turn 2's events never
-    # interleave with turn 1's (turn 1 fully completes before turn 2 emits).
-    audio_b64 = base64.b64encode(
-        np.linspace(-8000, 8000, 16, dtype=np.int16).tobytes()
-    ).decode()
-    handler = _make_handler(_FakeEngine())
+    # Two commits => two responses on one session, in commit order and never
+    # interleaved.
+    engine = _FakeEngine()
+    handler = _make_handler(engine)
     events = [
         {"type": "session.update", "session": {"model": MODEL_NAME}},
-        {"type": "input_audio_buffer.append", "audio": audio_b64},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
         {"type": "input_audio_buffer.commit"},
-        {"type": "input_audio_buffer.append", "audio": audio_b64},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
         {"type": "input_audio_buffer.commit"},
     ]
     out = asyncio.run(_drive(handler, events, _FakeContext()))
 
+    assert len(engine.opened) == 1  # both turns share one session
     created = [e["response"]["id"] for e in out if e["type"] == "response.created"]
     done = [e["response"]["id"] for e in out if e["type"] == "response.done"]
-    assert len(created) == 2 and len(set(created)) == 2, created  # two distinct turns
-    assert created == done, (created, done)  # same ids, completed in start order
+    assert len(created) == 2 and len(set(created)) == 2, created
+    assert created == done, (created, done)
 
-    def rid(e: dict) -> str | None:
-        return e.get("response_id") or e.get("response", {}).get("id")
-
-    # Turn 1 fully completes (its response.done) before turn 2 starts, and no
-    # turn-2-tagged event appears before that point.
     first_done = next(
         i
         for i, e in enumerate(out)
@@ -329,99 +307,31 @@ def test_turn_responses_forwarded_in_order():
         if e["type"] == "response.created" and e["response"]["id"] == created[1]
     )
     assert first_done < second_created
-    assert all(rid(e) != created[1] for e in out[: first_done + 1])
-
-
-def test_turns_run_concurrently():
-    # Both turns' engine drives must be in flight at once: a barrier engine
-    # blocks each generate() until two have started. This only completes if
-    # turns are not serialized -- a one-at-a-time model would deadlock the
-    # barrier and time out. Responses are still forwarded in turn order.
-    class _BarrierEngine:
-        def __init__(self, n: int) -> None:
-            self.n = n
-            self.started = 0
-            self.gate = asyncio.Event()
-
-        async def generate(
-            self,
-            *,
-            prompt,
-            request_id,
-            sampling_params_list=None,
-            output_modalities=None,
-        ):
-            async for _ in prompt:  # drain this turn's audio
-                pass
-            self.started += 1
-            if self.started >= self.n:
-                self.gate.set()
-            await asyncio.wait_for(self.gate.wait(), timeout=5)
-            yield _text_output("ok")
-            yield _audio_output(np.zeros(4, dtype=np.float32))
-
-    audio_b64 = base64.b64encode(
-        np.linspace(-8000, 8000, 16, dtype=np.int16).tobytes()
-    ).decode()
-    engine = _BarrierEngine(2)
-    handler = _make_handler(engine)
-    events = [
-        {"type": "session.update", "session": {"model": MODEL_NAME}},
-        {"type": "input_audio_buffer.append", "audio": audio_b64},
-        {"type": "input_audio_buffer.commit"},
-        {"type": "input_audio_buffer.append", "audio": audio_b64},
-        {"type": "input_audio_buffer.commit"},
-    ]
-    out = asyncio.run(_drive(handler, events, _FakeContext()))
-
-    # Both drives passed the barrier => they were concurrently in flight.
-    assert engine.started == 2
-    assert not any(e["type"] == "error" for e in out)
-    created = [e["response"]["id"] for e in out if e["type"] == "response.created"]
-    done = [e["response"]["id"] for e in out if e["type"] == "response.done"]
-    assert len(set(created)) == 2  # two distinct turns, both completed
-    assert created == done  # forwarded in turn order, non-interleaved
 
 
 def test_engine_failure_emits_error_and_failed_response_done():
-    # When generation throws, the turn surfaces a top-level `error` event (human
-    # readable, but no response_id) AND a terminal response.done(status=failed)
-    # so the in-progress response closes and is correlatable by response id.
-    class _FailingEngine:
-        async def generate(
-            self,
-            *,
-            prompt,
-            request_id,
-            sampling_params_list=None,
-            output_modalities=None,
-        ):
-            async for _ in prompt:  # drain this turn's audio
-                pass
-            yield _text_output("partial")
-            raise RuntimeError("boom")
-
-    audio_b64 = base64.b64encode(
-        np.linspace(-8000, 8000, 16, dtype=np.int16).tobytes()
-    ).decode()
-    handler = _make_handler(_FailingEngine())
+    # A failed response surfaces a top-level `error` event (human readable, but
+    # no response_id) AND a terminal response.done(status=failed) so the
+    # in-progress response closes and is correlatable by response id.
+    handler = _make_handler(_FakeEngine(fail=True))
     events = [
         {"type": "session.update", "session": {"model": MODEL_NAME}},
-        {"type": "input_audio_buffer.append", "audio": audio_b64},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
         {"type": "input_audio_buffer.commit"},
     ]
     out = asyncio.run(_drive(handler, events, _FakeContext()))
     types = [e["type"] for e in out]
 
-    created = next(e for e in out if e["type"] == "response.created")
-    response_id = created["response"]["id"]
+    response_id = next(e for e in out if e["type"] == "response.created")["response"][
+        "id"
+    ]
 
-    error = next((e for e in out if e["type"] == "error"), None)
-    assert error is not None
-    assert error["error"]["code"] == "omni_generation_error"
+    errors = [e for e in out if e["type"] == "error"]
+    assert len(errors) == 1
+    assert errors[0]["error"]["code"] == "internal_error"
+    assert errors[0]["error"]["message"] == "boom"
 
-    done = next((e for e in out if e["type"] == "response.done"), None)
-    assert done is not None
+    done = next(e for e in out if e["type"] == "response.done")
     assert done["response"]["id"] == response_id  # correlatable, unlike `error`
     assert done["response"]["status"] == "failed"
     assert done["response"]["status_details"]["type"] == "failed"
@@ -431,80 +341,92 @@ def test_engine_failure_emits_error_and_failed_response_done():
     assert types.index("error") < types.index("response.done")
 
 
-def test_concurrent_turns_capped():
-    # With max_concurrent_turns=2, four commits must never put more than two
-    # engine drives in flight at once: the pump blocks opening turn 3 until an
-    # earlier turn finishes (and frees its slot). A barrier that releases once
-    # `cap` drives have started lets the two in-flight turns unblock each other,
-    # so the test still completes -- peak concurrency pinned at the cap.
-    cap = 2
+def test_teardown_closes_the_session():
+    engine = _FakeEngine(hang=True)
+    handler = _make_handler(engine)
+    events = [
+        {"type": "session.update", "session": {"model": MODEL_NAME}},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
 
-    class _PeakEngine:
-        def __init__(self) -> None:
-            self.inflight = 0
-            self.peak = 0
-            self.started = 0
-            self.gate = asyncio.Event()
+    async def disconnect_mid_response():
+        # The client goes away while the response is in progress.
+        gen = handler.generate(_iter(events), _FakeContext())
+        async for event in gen:
+            if event["type"] == "response.created":
+                break
+        await gen.aclose()
 
-        async def generate(
-            self,
-            *,
-            prompt,
-            request_id,
-            sampling_params_list=None,
-            output_modalities=None,
-        ):
-            async for _ in prompt:  # drain this turn's audio
-                pass
-            self.inflight += 1
-            self.peak = max(self.peak, self.inflight)
-            self.started += 1
-            if self.started >= cap:
-                self.gate.set()
-            await asyncio.wait_for(self.gate.wait(), timeout=5)
-            yield _text_output("ok")
-            yield _audio_output(np.zeros(4, dtype=np.float32))
-            self.inflight -= 1
+    asyncio.run(disconnect_mid_response())
+    session = engine.sessions[0]
+    assert session.closed
+    assert ("cancel_response",) in session.commands
 
-    audio_b64 = base64.b64encode(
-        np.linspace(-8000, 8000, 16, dtype=np.int16).tobytes()
-    ).decode()
-    engine = _PeakEngine()
-    handler = _make_handler(engine, max_concurrent_turns=cap)
-    events = [{"type": "session.update", "session": {"model": MODEL_NAME}}]
-    for _ in range(4):  # four commits => four turns
-        events.append({"type": "input_audio_buffer.append", "audio": audio_b64})
-        events.append({"type": "input_audio_buffer.commit"})
 
+async def _iter(events):
+    for ev in events:
+        yield ev
+
+
+def test_session_capacity_rejection_ends_the_connection():
+    error = DuplexSessionError(
+        "duplex_session_capacity_exhausted: limit=1", code="resource_exhausted"
+    )
+    handler = _make_handler(_FakeEngine(open_error=error))
+    events = [
+        {"type": "session.update", "session": {"model": MODEL_NAME}},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert len(out) == 1, out
+    assert out[0]["type"] == "error"
+    assert out[0]["error"]["code"] == "resource_exhausted"
+
+
+def test_clear_discards_uncommitted_input():
+    engine = _FakeEngine()
+    handler = _make_handler(engine)
+    events = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.clear"},
+    ]
     out = asyncio.run(_drive(handler, events, _FakeContext()))
+    assert out == []
+    assert [c[0] for c in engine.sessions[0].commands] == ["append", "clear", "close"]
 
-    assert engine.started == 4  # all four turns ran
-    assert engine.peak == cap  # never more than the cap in flight at once
-    done = [e for e in out if e["type"] == "response.done"]
-    assert len(done) == 4 and all(e["response"]["status"] == "completed" for e in done)
+
+def test_encode_model_audio_is_pcm16():
+    samples = np.array([0.0, 0.5, -0.5, 1.5], dtype=np.float32)
+    encoded = encode_model_audio(samples, 24000, "pcm", None)
+    pcm16 = np.frombuffer(base64.b64decode(encoded), dtype=np.int16)
+    assert pcm16.tolist() == [0, 16383, -16383, 32767]  # clipped to [-1, 1]
+    assert encode_model_audio(samples, 24000, "wav", None) is None
 
 
 class TestDecodePcm16:
     """decode_pcm16 never raises: a chunk it cannot use is dropped, not fatal."""
 
     def test_valid_chunk_round_trips(self):
-        pcm16 = np.linspace(-8000, 8000, 64, dtype=np.int16)
-        waveform = decode_pcm16(base64.b64encode(pcm16.tobytes()).decode())
-        assert waveform is not None and waveform.size == 64
+        pcm16 = np.linspace(-8000, 8000, 64, dtype=np.int16).tobytes()
+        assert decode_pcm16(base64.b64encode(pcm16).decode()) == pcm16
 
     def test_drops_malformed_base64(self):
         assert decode_pcm16("a") is None
 
     def test_drops_whitespace_wrapped_base64(self):
         # Pins validate=True: permissive b64decode strips the newlines and
-        # returns an 8-sample waveform, so dropping the flag fails this.
+        # returns 16 bytes, so dropping the flag fails this.
         wrapped = base64.encodebytes(b"\x00\x01" * 8).decode()
         assert decode_pcm16(wrapped) is None
 
     @pytest.mark.parametrize("audio", [123, {"a": 1}, [1, 2], 1.5])
     def test_drops_non_string_audio(self, audio):
         # b64decode raises TypeError for these, which `except ValueError` does
-        # not catch -- unguarded it escapes handle_event and kills the session.
+        # not catch -- unguarded it escapes handle and kills the session.
         assert decode_pcm16(audio) is None
 
     @pytest.mark.parametrize("audio", ["", None, 0])
@@ -520,8 +442,8 @@ class TestDecodePcm16:
 
     def test_accepts_a_chunk_at_the_cap(self):
         at_cap = base64.b64encode(b"\x00" * MAX_AUDIO_CHUNK_BYTES).decode()
-        waveform = decode_pcm16(at_cap)
-        assert waveform is not None and waveform.size == MAX_AUDIO_CHUNK_BYTES // 2
+        pcm16 = decode_pcm16(at_cap)
+        assert pcm16 is not None and len(pcm16) == MAX_AUDIO_CHUNK_BYTES
 
 
 class TestRejectedAudioReporting:
@@ -540,6 +462,7 @@ class TestRejectedAudioReporting:
         handler = _make_handler(_FakeEngine())
         events = [
             {"type": "input_audio_buffer.append", "audio": audio, "event_id": "evt_1"},
+            {"type": "input_audio_buffer.append", "audio": _audio_b64()},
             {"type": "input_audio_buffer.commit"},
         ]
 
@@ -554,13 +477,9 @@ class TestRejectedAudioReporting:
         assert "response.done" in types
 
     def test_valid_chunk_emits_no_error(self):
-        pcm16 = np.linspace(-8000, 8000, 64, dtype=np.int16).tobytes()
         handler = _make_handler(_FakeEngine())
         events = [
-            {
-                "type": "input_audio_buffer.append",
-                "audio": base64.b64encode(pcm16).decode(),
-            },
+            {"type": "input_audio_buffer.append", "audio": _audio_b64(64)},
             {"type": "input_audio_buffer.commit"},
         ]
 
@@ -571,12 +490,11 @@ class TestRejectedAudioReporting:
 
     def test_empty_payload_is_not_reported_as_an_error(self):
         # An empty append carries no audio but is not a client mistake.
-        handler = _make_handler(_FakeEngine())
-        events = [
-            {"type": "input_audio_buffer.append", "audio": ""},
-            {"type": "input_audio_buffer.commit"},
-        ]
+        engine = _FakeEngine()
+        handler = _make_handler(engine)
+        events = [{"type": "input_audio_buffer.append", "audio": ""}]
 
         out = asyncio.run(_drive(handler, events, _FakeContext()))
 
-        assert not [e for e in out if e["type"] == "error"]
+        assert out == []
+        assert engine.opened == []
