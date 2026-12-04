@@ -4,12 +4,12 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::frontend_input::FrontendHandle;
+use crate::frontend_input::{FrontendHandle, InputLifecycle};
 use crate::grpc::service::kserve::inference::DataType;
 use crate::grpc::service::kserve::inference::ModelInput;
 use crate::grpc::service::kserve::inference::ModelOutput;
 use crate::http::service::service_v2 as http_service;
-use dynamo_http_server::lifecycle::ServiceObserver;
+use dynamo_http_server::lifecycle::{InflightPermit, ServiceObserver};
 use dynamo_metrics::request::Metrics;
 
 use anyhow::Result;
@@ -154,12 +154,68 @@ impl StateBuilder {
     }
 }
 
+/// Where a transport's stage and in-flight permits come from.
+#[derive(Clone)]
+enum TransportLifecycle {
+    /// A frontend host runs the transport and drives its two-phase drain.
+    Hosted {
+        lifecycle: InputLifecycle,
+        /// Fires when the host starts draining.
+        drain: CancellationToken,
+    },
+    /// The standalone [`KserveService`]. Its stage follows the embedded HTTP
+    /// service, and nothing ends one of its RPCs early.
+    Standalone(Arc<ServiceObserver>),
+}
+
+impl TransportLifecycle {
+    fn hosted(lifecycle: &InputLifecycle) -> Self {
+        Self::Hosted {
+            lifecycle: lifecycle.clone(),
+            drain: lifecycle.drain_token(),
+        }
+    }
+
+    fn observer(&self) -> &Arc<ServiceObserver> {
+        match self {
+            Self::Hosted { lifecycle, .. } => lifecycle.observer(),
+            Self::Standalone(observer) => observer,
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.observer().is_ready()
+    }
+
+    fn acquire_inflight(&self) -> InflightPermit {
+        self.observer().acquire_inflight()
+    }
+
+    /// A token for one RPC that fires when the host starts draining. It is a child
+    /// token, so polling it takes no lock another RPC shares.
+    fn drain_started(&self) -> Option<CancellationToken> {
+        match self {
+            Self::Hosted { drain, .. } => Some(drain.child_token()),
+            Self::Standalone(_) => None,
+        }
+    }
+}
+
+/// Completes when `token` fires. A transport with no host has no token, so this
+/// never completes for it.
+async fn fired(token: Option<CancellationToken>) {
+    match token {
+        Some(token) => token.cancelled_owned().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Pure KServe gRPC transport backed by a frontend host's catalog, metrics,
-/// and two-phase lifecycle observer (no embedded HTTP service).
+/// and two-phase lifecycle (no embedded HTTP service).
 #[derive(Clone)]
 pub(crate) struct KserveTransport {
     state: Arc<State>,
-    lifecycle: Arc<ServiceObserver>,
+    lifecycle: TransportLifecycle,
     port: u16,
     host: String,
     request_template: Option<RequestTemplate>,
@@ -180,7 +236,7 @@ impl KserveTransport {
         });
         Self {
             state,
-            lifecycle: frontend.lifecycle().observer().clone(),
+            lifecycle: TransportLifecycle::hosted(frontend.lifecycle()),
             port,
             host,
             request_template,
@@ -348,7 +404,7 @@ impl KserveServiceConfigBuilder {
         );
         let transport = KserveTransport {
             state,
-            lifecycle: http_service.state().service_observer(),
+            lifecycle: TransportLifecycle::Standalone(http_service.state().service_observer()),
             port: config.port,
             host: config.host,
             request_template: config.request_template,
@@ -692,14 +748,30 @@ impl GrpcInferenceService for KserveTransport {
         let mut request_stream = request_stream;
         let state = self.state.clone();
         let template = self.request_template.clone();
+        let drain = self.lifecycle.drain_started();
         let output = async_stream::try_stream! {
             // Held until the stream ends, and asked for the stage before each message.
             let permit = permit;
+            // Built once for the stream: creating and dropping this future each
+            // lock its token.
+            let drained = fired(drain);
+            tokio::pin!(drained);
             // [gluo FIXME] should be able to demux request / response streaming
             // await requests in a separate task until cancellation / completion,
             // and passing AsyncEngineStream for each request to the response stream
             // which will be collectively polling.
-            while let Some(request) = request_stream.next().await {
+            loop {
+                // A stream that waits for its next message runs no inference. It ends
+                // when the drain starts, so its permit does not hold the drain until
+                // the timeout. A stream in the middle of a response finishes it first.
+                let request = tokio::select! {
+                    biased;
+                    request = request_stream.next() => Ok(request),
+                    _ = &mut drained => Err(Status::unavailable("Service is not ready")),
+                }?;
+                let Some(request) = request else {
+                    break;
+                };
                 let request = match request {
                     Err(e) => {
                         tracing::error!("Unexpected gRPC failed to read request: {}", e);
@@ -1246,6 +1318,174 @@ mod readiness_gate_tests {
                 .ready,
             "a complete worker set → ServerReady=true"
         );
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::inference::grpc_inference_service_client::GrpcInferenceServiceClient;
+    use super::inference::model_infer_request::InferInputTensor;
+    use super::*;
+    use crate::frontend_input::FrontendCore;
+    use dynamo_runtime::pipeline::{
+        AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
+    };
+    use dynamo_runtime::protocols::annotated::Annotated;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+    use tonic::transport::Channel;
+
+    const MODEL: &str = "gated";
+
+    /// A completions engine that answers a request once `release` has a permit for
+    /// it. `started` gets a permit for each request that reaches the engine.
+    struct GatedEngine {
+        started: Arc<Semaphore>,
+        release: Arc<Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<NvCreateCompletionRequest>,
+            ManyOut<Annotated<NvCreateCompletionResponse>>,
+            Error,
+        > for GatedEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<NvCreateCompletionRequest>,
+        ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
+            let context = request.context();
+            let response: NvCreateCompletionResponse = serde_json::from_value(serde_json::json!({
+                "id": "test-completion", "created": 0, "object": "text_completion",
+                "model": MODEL,
+                "choices": [{"index": 0, "text": "ok", "finish_reason": "stop", "logprobs": null}],
+            }))
+            .unwrap();
+            let release = self.release.clone();
+            self.started.add_permits(1);
+            let stream = async_stream::stream! {
+                release.acquire().await.unwrap().forget();
+                yield Annotated::from_data(response);
+            };
+            Ok(ResponseStream::new(Box::pin(stream), context))
+        }
+    }
+
+    /// A core whose catalog serves [`MODEL`] from a [`GatedEngine`].
+    fn core_with_gated_model() -> (FrontendCore, Arc<GatedEngine>) {
+        let core = FrontendCore::new(Default::default()).unwrap();
+        let engine = Arc::new(GatedEngine {
+            started: Arc::new(Semaphore::new(0)),
+            release: Arc::new(Semaphore::new(0)),
+        });
+        core.catalog()
+            .add_completions_model(MODEL, "mdc", engine.clone())
+            .unwrap();
+        (core, engine)
+    }
+
+    fn transport(core: &FrontendCore, port: u16) -> KserveTransport {
+        KserveTransport::new(
+            core.handle(),
+            "127.0.0.1".to_string(),
+            port,
+            None,
+            GrpcTuningConfig::default(),
+        )
+    }
+
+    fn infer_request() -> ModelInferRequest {
+        ModelInferRequest {
+            model_name: MODEL.to_string(),
+            inputs: vec![InferInputTensor {
+                name: "text_input".to_string(),
+                datatype: "BYTES".to_string(),
+                shape: vec![1],
+                contents: Some(inference::InferTensorContents {
+                    bytes_contents: vec![b"hello".to_vec()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Serve a hosted transport on a free loopback port until the host's shutdown
+    /// token fires, and connect a client to it.
+    async fn serve(
+        core: &FrontendCore,
+    ) -> (GrpcInferenceServiceClient<Channel>, JoinHandle<Result<()>>) {
+        // Released just before the transport binds it.
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let hosted = transport(core, port);
+        let stop = core.handle().lifecycle().shutdown_token();
+        let server = tokio::spawn(async move { hosted.run(stop).await });
+        let address = format!("http://127.0.0.1:{port}");
+        let client = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match GrpcInferenceServiceClient::connect(address.clone()).await {
+                    Ok(client) => break client,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the transport must accept connections");
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn an_idle_open_stream_ends_when_the_drain_starts() {
+        let (core, engine) = core_with_gated_model();
+        engine.release.add_permits(1);
+        let (mut client, server) = serve(&core).await;
+
+        let (requests, outbound) = tokio::sync::mpsc::channel(1);
+        requests.send(infer_request()).await.unwrap();
+        let mut inbound = client
+            .model_stream_infer(Request::new(tokio_stream::wrappers::ReceiverStream::new(
+                outbound,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        let first = tokio::time::timeout(Duration::from_secs(5), inbound.message())
+            .await
+            .expect("the first message must be answered")
+            .unwrap()
+            .expect("a response to the first message");
+        assert!(first.error_message.is_empty(), "{}", first.error_message);
+
+        // The client keeps the stream open and sends nothing more.
+        let controller = core.lifecycle_controller();
+        controller.start_draining();
+        let status = tokio::time::timeout(Duration::from_secs(5), inbound.message())
+            .await
+            .expect("an idle stream must end when the drain starts")
+            .expect_err("the stream must end with a status");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(
+            controller
+                .wait_inflight_zero_or_timeout(Duration::from_secs(5))
+                .await,
+            "the ended stream must release its in-flight permit"
+        );
+
+        controller.finish_drain(Duration::ZERO);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the transport must stop once the drain is over")
+            .unwrap()
+            .unwrap();
+        drop(requests);
     }
 }
 
