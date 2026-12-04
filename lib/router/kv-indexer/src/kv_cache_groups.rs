@@ -594,7 +594,7 @@ const PREDICTED_PER_WORKER: usize = 64;
 
 impl CheckpointDirectory {
     /// `workers` is the worker summaries of a registry snapshot. A worker's
-    /// [`WorkerSummary::predicted_from`] is written only under the worker's
+    /// [`SharedPresence::predicted_from`] is written only under the worker's
     /// `predicted` shard guard, here and in [`Self::forget_predictions`].
     ///
     /// The snapshot is a plain map that nothing writes, so the worker's
@@ -623,10 +623,10 @@ impl CheckpointDirectory {
         // Under the shard guard: a registration that was retired set its
         // flag first and drops its predictions under this guard afterwards,
         // so none lands behind that.
-        if summary.is_retired.load(Ordering::Relaxed) {
+        if summary.shared.is_retired.load(Ordering::Relaxed) {
             return;
         }
-        let shallowest = summary.predicted_from.load(Ordering::Relaxed);
+        let shallowest = summary.shared.predicted_from.load(Ordering::Relaxed);
         // Lookups read this flag's cache line; write it once.
         if !self.predicts.load(Ordering::Relaxed) {
             self.predicts.store(true, Ordering::Relaxed);
@@ -659,7 +659,7 @@ impl CheckpointDirectory {
         // Lookups read the summary's cache line: it is written only when
         // the shallowest position changes.
         if shallowest != from {
-            summary.predicted_from.store(from, Ordering::Relaxed);
+            summary.shared.predicted_from.store(from, Ordering::Relaxed);
         }
     }
 
@@ -1044,19 +1044,30 @@ fn tier_bit(tier: StorageTier) -> u8 {
 struct OwnerPresence {
     /// The owner's complete checkpoints: hash to one bit per storage tier.
     complete_checkpoints: FxHashMap<u64, u8>,
-    /// Set by the owner's removal, under this lock. An event that still
-    /// reaches this registration is dropped, and a dump leaves the owner
-    /// out. Shared with the registry: a prediction loads it without this
-    /// lock. See [`WorkerSummary::is_retired`].
-    is_retired: Arc<AtomicBool>,
-    /// Shared with the registry so queries can read it without taking this
-    /// owner's lock. See [`CheckpointDirectory::publish_counted`].
-    device_checkpoints: Arc<AtomicUsize>,
+    /// What queries and predictions read without this lock. A worker's
+    /// summary in every registry snapshot points at the same allocation.
+    shared: Arc<SharedPresence>,
     /// This owner's bit in the Device filter; zero for a cache owner, which
     /// never joins a Device set.
     filter_bit: u64,
-    /// Shared with the registry. See [`WorkerSummary::predicted_from`].
-    predicted_from: Arc<AtomicUsize>,
+}
+
+/// What an owner's registration shares with the registry snapshots, in one
+/// allocation: a snapshot copy writes one reference count per worker, and a
+/// lookup reads one cache line of it per candidate.
+#[derive(Debug, Default)]
+struct SharedPresence {
+    /// See [`CheckpointDirectory::publish_counted`].
+    device_checkpoints: AtomicUsize,
+    /// The shallowest position the worker has a predicted checkpoint at, or
+    /// zero for none. A lookup that ends below it skips the prediction map.
+    /// Expiry leaves it low until the worker's next prediction, which costs
+    /// a map read and nothing else.
+    predicted_from: AtomicUsize,
+    /// Set by the owner's removal, under the owner's lock. An event that
+    /// still reaches the registration is dropped, a dump leaves the owner
+    /// out, and the registration takes no prediction.
+    is_retired: AtomicBool,
 }
 
 // A bucket of `complete_checkpoints` is what an owner's own map stores per
@@ -1103,11 +1114,12 @@ type CacheOwnerMap = DashMap<ResidencyOwnerKey, ResidencyOwner, FxBuildHasher>;
 /// independent mutable records and has the same best-effort freshness as KV
 /// facts.
 ///
-/// The worker summaries are copy-on-write: a worker's registration or
-/// unlisting publishes a new snapshot with a new map, and every snapshot
+/// The worker summaries are copy-on-write: a registration or an unlisting
+/// of workers publishes a new snapshot with a new map, and every snapshot
 /// shares the other three parts. A lookup probes the summaries once per
-/// candidate, from every lookup thread at once, so that probe takes no lock;
-/// the copy is paid once per worker lifecycle.
+/// candidate, from every lookup thread at once, so that probe takes no lock.
+/// The copy is paid once per call that registers or unlists workers,
+/// however many it names.
 #[derive(Debug)]
 struct OwnerRegistry {
     /// Updated in place, for the event path, which reads it once per event.
@@ -1144,6 +1156,14 @@ struct RegistryWriter {
     listed: usize,
     /// Workers registered so far; the next one takes filter bit `n % 64`.
     filter_bits_assigned: u32,
+    /// The snapshot the last publish replaced, kept until the next one. A
+    /// lookup that still holds it and ends before the next publish is not
+    /// its last holder, so the snapshot is freed here, by a registration or
+    /// an unlisting, and not on a request thread. A lookup that spans two
+    /// publishes still frees the snapshot the first one replaced: a pass
+    /// that retires and declares publishes twice, and a declaration once
+    /// per checkpoint lane that takes an owner.
+    replaced: Option<Arc<OwnerRegistry>>,
 }
 
 /// An owner a removal retired, with the registration it retired.
@@ -1152,18 +1172,10 @@ type RetiredOwner = (ResidencyOwner, Arc<RwLock<OwnerPresence>>);
 /// What a query reads about one registered worker without taking its lock.
 #[derive(Debug, Clone)]
 struct WorkerSummary {
-    /// See [`CheckpointDirectory::publish_counted`].
-    device_checkpoints: Arc<AtomicUsize>,
+    /// The registration's [`OwnerPresence::shared`].
+    shared: Arc<SharedPresence>,
     /// The worker's bit in the Device filter.
     filter_bit: u64,
-    /// The shallowest position the worker has a predicted checkpoint at, or
-    /// zero for none. A lookup that ends below it skips the prediction map.
-    /// Expiry leaves it low until the worker's next prediction, which costs
-    /// a map read and nothing else.
-    predicted_from: Arc<AtomicUsize>,
-    /// The registration's [`OwnerPresence::is_retired`]: once it is set,
-    /// the registration takes no prediction.
-    is_retired: Arc<AtomicBool>,
 }
 
 /// The worker summaries as the registry held them when this was taken. Its
@@ -1183,7 +1195,7 @@ impl KnownWorkerRead {
     pub(crate) fn device_summary(&self, worker: WorkerWithDpRank) -> Option<(usize, u64)> {
         self.registry.workers.get(&worker).map(|summary| {
             (
-                summary.device_checkpoints.load(Ordering::Relaxed),
+                summary.shared.device_checkpoints.load(Ordering::Relaxed),
                 summary.filter_bit,
             )
         })
@@ -1379,10 +1391,12 @@ impl CheckpointReadView {
     /// worker from the same snapshot, so no second probe is needed.
     pub(crate) fn worker_read(&self, worker: WorkerWithDpRank) -> Option<WorkerRead> {
         let summary = self.registry.workers.get(&worker)?;
+        // The count and the position are in one allocation.
+        let shared = &*summary.shared;
         Some(WorkerRead {
-            device_checkpoints: summary.device_checkpoints.load(Ordering::Relaxed),
+            device_checkpoints: shared.device_checkpoints.load(Ordering::Relaxed),
             filter_bit: summary.filter_bit,
-            predicted_from: summary.predicted_from.load(Ordering::Relaxed),
+            predicted_from: shared.predicted_from.load(Ordering::Relaxed),
         })
     }
 
@@ -1400,7 +1414,7 @@ impl CheckpointReadView {
     /// `false` is exact for the predictions this view can see.
     pub(crate) fn may_predict_within(&self, worker: WorkerWithDpRank, end: usize) -> bool {
         self.registry.workers.get(&worker).is_some_and(|summary| {
-            let from = summary.predicted_from.load(Ordering::Relaxed);
+            let from = summary.shared.predicted_from.load(Ordering::Relaxed);
             from != 0 && from <= end
         })
     }
@@ -1537,7 +1551,7 @@ impl KvCacheGroupResidency {
         let grow = self.checkpoints.publish_counted(
             owner,
             updates,
-            &state.device_checkpoints,
+            &state.shared.device_checkpoints,
             state.filter_bit,
             touches_device,
         );
@@ -1612,7 +1626,7 @@ impl KvCacheGroupResidency {
     fn clear_owner(&self, owner: ResidencyOwner, state: &mut OwnerPresence) {
         if let Some(worker) = owner.as_worker() {
             self.checkpoints
-                .forget_predictions(worker, &state.predicted_from);
+                .forget_predictions(worker, &state.shared.predicted_from);
         }
         let previous = std::mem::take(&mut state.complete_checkpoints);
         self.publish_reset(owner, previous, state);
@@ -1630,34 +1644,103 @@ impl KvCacheGroupResidency {
         if let Some(state) = self.owner(owner) {
             return state;
         }
+        let (state, summary) = Self::new_registration(&mut writer, owner);
+        if let Some((worker, summary)) = summary {
+            // Before `owners`: once an event finds the owner, a new query
+            // finds its summary.
+            let mut workers = self.registry.load().workers.clone();
+            workers.insert(worker, summary);
+            self.publish_summaries(&mut writer, workers);
+        }
+        self.list(&mut writer, owner, state.clone());
+        state
+    }
+
+    /// A registration for an owner the registry does not list and, for a
+    /// worker, the summary its snapshots carry. Under the registry lock.
+    fn new_registration(
+        writer: &mut RegistryWriter,
+        owner: ResidencyOwner,
+    ) -> (
+        Arc<RwLock<OwnerPresence>>,
+        Option<(WorkerWithDpRank, WorkerSummary)>,
+    ) {
         let mut presence = OwnerPresence::default();
-        if let Some(worker) = owner.as_worker() {
+        let summary = owner.as_worker().map(|worker| {
             presence.filter_bit = 1u64 << (writer.filter_bits_assigned % u64::BITS);
             writer.filter_bits_assigned = writer.filter_bits_assigned.wrapping_add(1);
-            // Before `owners`: once an event finds the owner, a new query
-            // finds its summary. One copy of the summaries per registration.
-            let registry = self.registry.load();
-            let mut workers = registry.workers.clone();
-            workers.insert(
-                worker,
-                WorkerSummary {
-                    device_checkpoints: presence.device_checkpoints.clone(),
-                    filter_bit: presence.filter_bit,
-                    predicted_from: presence.predicted_from.clone(),
-                    is_retired: presence.is_retired.clone(),
-                },
-            );
-            self.registry
-                .store(Arc::new(registry.with_workers(workers)));
-        }
-        let state = Arc::new(RwLock::new(presence));
-        self.owners.insert(owner, state.clone());
+            let summary = WorkerSummary {
+                shared: presence.shared.clone(),
+                filter_bit: presence.filter_bit,
+            };
+            (worker, summary)
+        });
+        (Arc::new(RwLock::new(presence)), summary)
+    }
+
+    /// List a registration, after the snapshot with its summary is
+    /// published. Under the registry lock.
+    fn list(
+        &self,
+        writer: &mut RegistryWriter,
+        owner: ResidencyOwner,
+        state: Arc<RwLock<OwnerPresence>>,
+    ) {
+        self.owners.insert(owner, state);
         if matches!(owner, ResidencyOwner::CacheOwner(_)) {
             self.cache_owners.insert(owner.compact_key(), owner);
         }
         writer.listed += 1;
         self.active.store(true, Ordering::Relaxed);
-        state
+    }
+
+    /// Publish a snapshot with `workers` for its summaries. Under the
+    /// registry lock. The snapshot it replaces is kept, and the one the
+    /// last publish replaced is dropped here.
+    fn publish_summaries(
+        &self,
+        writer: &mut RegistryWriter,
+        workers: FxHashMap<WorkerWithDpRank, WorkerSummary>,
+    ) {
+        let next = Arc::new(self.registry.load().with_workers(workers));
+        writer.replaced = Some(self.registry.swap(next));
+    }
+
+    /// Declare the owners as [`Self::declare_layout`] does, with one
+    /// snapshot for all of them: a pass over a fleet's workers copies the
+    /// summaries once, not once per rank.
+    pub(crate) fn declare_layouts(&self, owners: &[ResidencyOwner]) {
+        // Owners that are all declared take one lookup each: no registry
+        // lock, and no reference count on a handle.
+        if owners.iter().all(|owner| self.owners.contains_key(owner)) {
+            return;
+        }
+        // See `get_or_create` for what this lock orders.
+        let mut writer = self.registry_writer.lock();
+        let mut workers = None;
+        let mut registered = Vec::with_capacity(owners.len());
+        let mut named = FxHashSet::default();
+        for &owner in owners {
+            // Listed, or named twice.
+            if self.owners.contains_key(&owner) || !named.insert(owner) {
+                continue;
+            }
+            let (state, summary) = Self::new_registration(&mut writer, owner);
+            if let Some((worker, summary)) = summary {
+                workers
+                    .get_or_insert_with(|| self.registry.load().workers.clone())
+                    .insert(worker, summary);
+            }
+            registered.push((owner, state));
+        }
+        // Before `owners`: once an event finds an owner, a new query finds
+        // its summary.
+        if let Some(workers) = workers {
+            self.publish_summaries(&mut writer, workers);
+        }
+        for (owner, state) in registered {
+            self.list(&mut writer, owner, state);
+        }
     }
 
     /// Declare that an owner publishes recurrent checkpoints, so that it is
@@ -1688,7 +1771,7 @@ impl KvCacheGroupResidency {
                 // checkpoint, which is how a publisher announces itself.
                 let state = self.get_or_create(owner);
                 let mut state = state.write();
-                if state.is_retired.load(Ordering::Relaxed) {
+                if state.shared.is_retired.load(Ordering::Relaxed) {
                     return true;
                 }
                 let updates = data
@@ -1711,7 +1794,7 @@ impl KvCacheGroupResidency {
             KvCacheEventData::Removed(data) => {
                 if let Some(state) = self.owner(owner) {
                     let mut state = state.write();
-                    if state.is_retired.load(Ordering::Relaxed) {
+                    if state.shared.is_retired.load(Ordering::Relaxed) {
                         return true;
                     }
                     let updates = data
@@ -1755,13 +1838,35 @@ impl KvCacheGroupResidency {
         self.clear_checkpoints(ResidencyOwner::worker(worker));
     }
 
+    /// How many workers the snapshot before the current one lists; `None`
+    /// before the first publish.
+    #[cfg(test)]
+    pub(crate) fn replaced_snapshot_workers(&self) -> Option<usize> {
+        let writer = self.registry_writer.lock();
+        writer
+            .replaced
+            .as_ref()
+            .map(|snapshot| snapshot.workers.len())
+    }
+
     /// Retire one rank of a worker. The rank is its registry key, so it is
     /// looked up. Only the removal of a whole worker walks the registry, to
     /// find the worker's ranks.
     pub(crate) fn remove_worker_rank(&self, worker: WorkerWithDpRank) {
-        let owner = ResidencyOwner::worker(worker);
-        if let Some(state) = self.owner(owner) {
-            let retired = [(owner, state)];
+        self.remove_worker_ranks(&[worker]);
+    }
+
+    /// Retire the ranks as [`Self::remove_worker_rank`] does, with one
+    /// snapshot for all of them.
+    pub(crate) fn remove_worker_ranks(&self, workers: &[WorkerWithDpRank]) {
+        let retired: Vec<RetiredOwner> = workers
+            .iter()
+            .filter_map(|&worker| {
+                let owner = ResidencyOwner::worker(worker);
+                self.owner(owner).map(|state| (owner, state))
+            })
+            .collect();
+        if !retired.is_empty() {
             self.retire(&retired);
             self.unlist(&retired);
         }
@@ -1811,10 +1916,10 @@ impl KvCacheGroupResidency {
         for (owner, state) in owners {
             let mut state = state.write();
             // Another removal of the same worker may have got here first.
-            if !state.is_retired.load(Ordering::Relaxed) {
+            if !state.shared.is_retired.load(Ordering::Relaxed) {
                 // Before its predictions are dropped: see
                 // `CheckpointDirectory::predict`.
-                state.is_retired.store(true, Ordering::Relaxed);
+                state.shared.is_retired.store(true, Ordering::Relaxed);
                 self.clear_owner(*owner, &mut state);
             }
         }
@@ -1842,15 +1947,11 @@ impl KvCacheGroupResidency {
         // A worker's summary goes with its registration: one copy of the
         // summaries for the removal, however many ranks it unlisted.
         if !unlisted_workers.is_empty() {
-            let registry = self.registry.load();
-            let workers = registry
-                .workers
-                .iter()
-                .filter(|(worker, _)| !unlisted_workers.contains(worker))
-                .map(|(worker, summary)| (*worker, summary.clone()))
-                .collect();
-            self.registry
-                .store(Arc::new(registry.with_workers(workers)));
+            let mut workers = self.registry.load().workers.clone();
+            for worker in &unlisted_workers {
+                workers.remove(worker);
+            }
+            self.publish_summaries(&mut writer, workers);
         }
         self.active.store(writer.listed != 0, Ordering::Relaxed);
     }
@@ -1882,7 +1983,7 @@ impl KvCacheGroupResidency {
             // events are built once the lock is released.
             let checkpoints: Vec<(u64, u8)> = {
                 let state = state.read();
-                if state.is_retired.load(Ordering::Relaxed) {
+                if state.shared.is_retired.load(Ordering::Relaxed) {
                     continue;
                 }
                 state
@@ -2194,7 +2295,7 @@ mod tests {
         // Still listed and retired: an event for it is dropped.
         assert!(table.is_hybrid(worker));
         let registered = table.owner(owner).unwrap();
-        assert!(registered.read().is_retired.load(Ordering::Relaxed));
+        assert!(registered.read().shared.is_retired.load(Ordering::Relaxed));
         table.apply(&checkpoint(worker, StorageTier::Device, 22));
         assert!(table.checkpoints.entries.is_empty());
 
@@ -3439,9 +3540,17 @@ mod tests {
         assert_eq!(two.workers.len(), 2);
         // The summary of a worker is the same one in every snapshot.
         assert!(Arc::ptr_eq(
-            &one.workers[&first].device_checkpoints,
-            &two.workers[&first].device_checkpoints
+            &one.workers[&first].shared,
+            &two.workers[&first].shared
         ));
+        // It is the registration's own, in one allocation: the owner and
+        // the two snapshots that list the worker.
+        let registration = table.owner(ResidencyOwner::worker(first)).unwrap();
+        assert!(Arc::ptr_eq(
+            &registration.read().shared,
+            &two.workers[&first].shared
+        ));
+        assert_eq!(Arc::strong_count(&two.workers[&first].shared), 3);
 
         // A removal of the whole worker unlists both ranks in one snapshot.
         table.remove_worker(7);
@@ -3455,6 +3564,86 @@ mod tests {
         table.remove_worker(7);
         table.remove_worker_rank(first);
         assert!(Arc::ptr_eq(&none, &snapshot()));
+    }
+
+    /// A call that declares or removes many ranks publishes one snapshot,
+    /// so a pass over a fleet copies the summaries once. The snapshot before
+    /// the current one is the one the call found.
+    #[test]
+    fn a_call_that_names_many_ranks_publishes_one_snapshot() {
+        let table = KvCacheGroupResidency::new();
+        let snapshot = || table.registry.load_full();
+        let replaced = || table.registry_writer.lock().replaced.clone().unwrap();
+        let ranks: Vec<WorkerWithDpRank> =
+            (0..4).map(|rank| WorkerWithDpRank::new(7, rank)).collect();
+        let owners: Vec<ResidencyOwner> =
+            ranks.iter().copied().map(ResidencyOwner::worker).collect();
+
+        // A rank named twice is registered once.
+        let empty = snapshot();
+        let mut named = owners[..3].to_vec();
+        named.push(owners[0]);
+        table.declare_layouts(&named);
+        let three = snapshot();
+        assert_eq!(three.workers.len(), 3);
+        assert!(Arc::ptr_eq(&replaced(), &empty));
+        assert_eq!(table.registry_writer.lock().listed, 3);
+        let bits: FxHashSet<u64> = three
+            .workers
+            .values()
+            .map(|summary| summary.filter_bit)
+            .collect();
+        assert_eq!(bits.len(), 3);
+
+        // Only the rank that is not listed is registered, and its summary
+        // joins the ones that are there.
+        table.declare_layouts(&owners);
+        let four = snapshot();
+        assert_eq!(four.workers.len(), 4);
+        assert!(Arc::ptr_eq(&replaced(), &three));
+        assert!(Arc::ptr_eq(
+            &three.workers[&ranks[0]].shared,
+            &four.workers[&ranks[0]].shared
+        ));
+
+        // Ranks that are all listed: no snapshot.
+        table.declare_layouts(&owners);
+        assert!(Arc::ptr_eq(&four, &snapshot()));
+
+        // A removal of three ranks, one of them named twice.
+        table.remove_worker_ranks(&[ranks[0], ranks[1], ranks[2], ranks[0]]);
+        let one = snapshot();
+        assert_eq!(one.workers.len(), 1);
+        assert!(one.workers.contains_key(&ranks[3]));
+        assert!(Arc::ptr_eq(&replaced(), &four));
+        assert!(table.is_active());
+
+        // Ranks that are gone are skipped, and the last one leaves.
+        table.remove_worker_ranks(&ranks);
+        assert!(snapshot().workers.is_empty());
+        assert!(Arc::ptr_eq(&replaced(), &one));
+        assert!(!table.is_active());
+    }
+
+    /// The snapshot a publish replaces is kept until the next publish. A
+    /// lookup that still holds it is not its last holder, so it is freed by
+    /// a registration or an unlisting, not on a request thread.
+    #[test]
+    fn a_replaced_snapshot_is_freed_by_the_next_publish() {
+        let table = KvCacheGroupResidency::new();
+        let declare =
+            |id| table.declare_layout(ResidencyOwner::worker(WorkerWithDpRank::new(id, 0)));
+        declare(1);
+        let first = Arc::downgrade(&table.registry.load_full());
+
+        // A lookup takes the snapshot and finishes after it was replaced.
+        let view = table.read_view();
+        declare(2);
+        drop(view);
+        assert!(first.upgrade().is_some());
+
+        declare(3);
+        assert!(first.upgrade().is_none());
     }
 
     /// A view taken before a worker's removal keeps the worker through it,
@@ -3516,7 +3705,7 @@ mod tests {
         let old = table.owner(owner).unwrap();
         table.remove_worker_rank(worker);
         table.apply(&checkpoint(worker, StorageTier::Device, 22));
-        assert!(old.read().is_retired.load(Ordering::Relaxed));
+        assert!(old.read().shared.is_retired.load(Ordering::Relaxed));
         assert!(!Arc::ptr_eq(&old, &table.owner(owner).unwrap()));
         assert!(!has_checkpoint(&table, owner, 11, StorageTier::Device));
         assert!(has_checkpoint(&table, owner, 22, StorageTier::Device));
@@ -3886,13 +4075,14 @@ mod tests {
         let worker = hybrid_worker(&table, 1);
         let owner = ResidencyOwner::worker(worker);
         let ttl = Duration::from_secs(60);
-        let predicted_from = table
+        let shared = table
             .registry
             .load()
             .workers
             .get(&worker)
-            .map(|summary| summary.predicted_from.clone())
+            .map(|summary| summary.shared.clone())
             .unwrap();
+        let predicted_from = &shared.predicted_from;
         // A live registration takes one, and its summary says from where.
         table.predict_checkpoint(worker, 4, ExternalSequenceBlockHash(40), ttl);
         assert_eq!(predicted_from.load(Ordering::Relaxed), 4);

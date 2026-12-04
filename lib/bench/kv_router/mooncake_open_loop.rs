@@ -1232,11 +1232,13 @@ pub async fn run_open_loop<T: SyncIndexer>(
         if trial.totals.cleared_events > 0 {
             anyhow::bail!("a hybrid run does not model a clear, and the corpus has one");
         }
-        for &(worker, _) in &trial.expected_events_by_worker {
-            router
-                .indexer
-                .declare_recurrent_layout(WorkerWithDpRank::new(worker, 0));
-        }
+        // In one call, as the frontend's reconciler declares a fleet.
+        let fleet: Vec<_> = trial
+            .expected_events_by_worker
+            .iter()
+            .map(|&(worker, _)| WorkerWithDpRank::new(worker, 0))
+            .collect();
+        router.indexer.declare_recurrent_layouts(&fleet);
         // Every worker is hybrid before the first lookup.
         if let Some(table) = router.checkpoint_table() {
             table.flush_checkpoints().await?;

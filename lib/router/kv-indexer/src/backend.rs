@@ -485,17 +485,32 @@ impl Indexer {
     /// queues the declaration on the worker's checkpoint lane, behind its
     /// earlier changes.
     pub fn declare_recurrent_layout(&self, worker: WorkerWithDpRank) {
-        let owner = crate::prelude::ResidencyOwner::worker(worker);
+        self.declare_recurrent_layouts(&[worker]);
+    }
+
+    /// Declare every rank in `workers`, as [`Self::declare_recurrent_layout`]
+    /// does for one. The table copies its worker summaries once per call on
+    /// a remote primary and once per checkpoint lane on a local indexer, so
+    /// a caller that has a fleet's ranks passes them together.
+    pub fn declare_recurrent_layouts(&self, workers: &[WorkerWithDpRank]) {
+        if workers.is_empty() {
+            return;
+        }
+        let owners: Vec<_> = workers
+            .iter()
+            .copied()
+            .map(crate::prelude::ResidencyOwner::worker)
+            .collect();
         match self {
             Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
-                lower_tier.checkpoint_lanes().declare(owner);
+                lower_tier.checkpoint_lanes().declare(&owners);
             }
             // A remote primary keeps the layouts only. Declarations and
             // removals are its table's only changes, and they are made on
             // the task that delivers them.
             Self::Remote {
                 recurrent_layouts, ..
-            } => recurrent_layouts.declare_layout(owner),
+            } => recurrent_layouts.declare_layouts(&owners),
             Self::None => {}
         }
     }
@@ -515,11 +530,18 @@ impl Indexer {
     /// the departed worker that arrives later would register the rank again,
     /// with its checkpoints.
     pub fn retire_recurrent_layout(&self, worker: WorkerWithDpRank) {
+        self.retire_recurrent_layouts(&[worker]);
+    }
+
+    /// Forget the layouts of the ranks in `workers`, as
+    /// [`Self::retire_recurrent_layout`] does for one, with one copy of the
+    /// table's worker summaries for the call.
+    pub fn retire_recurrent_layouts(&self, workers: &[WorkerWithDpRank]) {
         if let Self::Remote {
             recurrent_layouts, ..
         } = self
         {
-            recurrent_layouts.remove_worker_rank(worker);
+            recurrent_layouts.remove_worker_ranks(workers);
         }
     }
 
