@@ -98,7 +98,7 @@ impl ServiceObserver {
     }
 
     /// Return true once draining or stopping has begun.
-    pub fn is_draining_or_stopping(&self) -> bool {
+    pub(crate) fn is_draining_or_stopping(&self) -> bool {
         matches!(
             self.stage(),
             ServiceStage::Draining | ServiceStage::Stopping
