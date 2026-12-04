@@ -57,9 +57,9 @@ Standalone mode required:
 - target `kubectl` context (`KUBE_CONTEXT`) and namespace (`NAMESPACE`)
 
 When the standalone input is a recipe directory such as `recipes/qwen3-32b-fp8/vllm/disagg`, the DGD is that
-directory's `deploy.yaml`, and the recipe's documented prerequisite manifests (for example the sibling
-`recipes/qwen3-32b-fp8/model-cache/` cache and download manifests named in the recipe README) are part of the
-deployment. If the directory or its README offers more than one DGD or prerequisite variant and the choice is
+directory's `deploy.yaml`, and the recipe's documented prerequisite manifests (for example the
+`recipes/qwen3-32b-fp8/model-cache/` cache and download manifests named in `recipes/qwen3-32b-fp8/README.md`) are part of the
+deployment. If the directory or `recipes/<model>/README.md` offers more than one DGD or prerequisite variant and the choice is
 ambiguous, ask the user for the explicit file instead of guessing.
 
 Optimization-loop mode required:
@@ -115,7 +115,8 @@ select the one matching the assigned DGD's precision and copy it as `model-downl
 validation job at all. Copy what the handoff actually contains. Never modify the handed-off source files.
 
 In standalone recipe-directory mode, follow the recipe's documented prerequisites: stage copies of the prerequisite
-manifests it names (such as sibling `model-cache/model-cache.yaml` and `model-cache/model-download.yaml`) into
+manifests named in `recipes/<model>/README.md` (such as `recipes/<model>/model-cache/model-cache.yaml` and
+`recipes/<model>/model-cache/model-download.yaml`) into
 `applied_manifests/` under the stable names above before step 2 evaluates missing PVCs, so a PVC the recipe itself
 creates is not reported as a missing prerequisite. Optimization-loop handoffs are unchanged: copy only what the
 handoff contains.
@@ -134,32 +135,22 @@ has no contract.
 
 Run read-only checks first:
 
-```bash
-set -euo pipefail
-kubectl --context "${KUBE_CONTEXT}" get namespace "${NAMESPACE}"
-# CRD presence gate: a Forbidden here is tolerated because the server dry-run below
-# re-checks it authoritatively; a confirmed absence stops before any mutation.
-crds="$(kubectl --context "${KUBE_CONTEXT}" get crd 2>&1 || true)"
-case "${crds}" in
-  *Forbidden*) echo "WARN: cluster-scope CRD list forbidden for this identity; deferring to server dry-run" ;;
-  *dynamographdeployment*) : ;;
-  *) echo "Dynamo CRDs missing"; exit 1 ;;
-esac
-# Advisory reads: storage classes and node inventory inform sizing but a namespace-scoped
-# identity may lack cluster-scope list rights. Record a Forbidden as a run limitation; do not fail.
-kubectl --context "${KUBE_CONTEXT}" get storageclass || echo "WARN: storageclass list forbidden; record as limitation"
-kubectl --context "${KUBE_CONTEXT}" get nodes -o wide || echo "WARN: node list forbidden; record as limitation"
-```
+- **Namespace:** `kubectl --context "${KUBE_CONTEXT}" get namespace "${NAMESPACE}"` must succeed.
+- **CRD presence gate:** run `kubectl --context "${KUBE_CONTEXT}" get crd`. Continue when the output lists
+  `dynamographdeployment`. A `Forbidden` response is tolerated: record that the cluster-scope CRD list is forbidden
+  for this identity and defer to the server dry-run below, which re-checks it authoritatively. Any other result is a
+  confirmed absence: record `Dynamo CRDs missing` and stop before any mutation.
+- **Advisory reads:** `kubectl --context "${KUBE_CONTEXT}" get storageclass` and
+  `kubectl --context "${KUBE_CONTEXT}" get nodes -o wide` inform sizing, but a namespace-scoped identity may lack
+  cluster-scope list rights. Record a `Forbidden` as a run limitation; do not fail.
 
 Every kubectl call in this skill pins `--context "${KUBE_CONTEXT}"` (the contract's `kube_context`); never rely on
 the ambient current-context.
 
-Validate the selected path without mutating the cluster:
-
-```bash
-kubectl --context "${KUBE_CONTEXT}" apply --dry-run=server -n "${NAMESPACE}" \
-  -f <assigned-dgd-yaml>
-```
+Validate every staged manifest under `applied_manifests/` (the DGD and each support manifest copied in step 1) without
+mutating the cluster, one file at a time:
+`kubectl --context "${KUBE_CONTEXT}" apply --dry-run=server -n "${NAMESPACE}" -f "${DEPLOY_ROOT}/applied_manifests/<file>.yaml"`.
+Stop before mutation if any staged manifest fails the server dry-run.
 
 Review the assigned DGD and any support manifests explicitly included in the handoff. Check:
 
@@ -190,19 +181,32 @@ and record the exact change and reason in `deployment_ledger.json`. Do not chang
 
 ### 3. Retire The Previous Iteration
 
-For iteration > 0, read the previous deployment ledger and delete only its DGD by exact name, namespace, and context.
-Wait for the DGD and its operator-owned workloads to terminate before applying the new candidate. Record the deletion
-in the new deployment ledger, and write `torn_down_at` into the RETIRED iteration's `deployment_ledger.json` (the
-sole permitted modification of a previous iteration directory).
+This step applies to optimization-loop iteration > 0 only; standalone mode never deletes a DGD. **Warning:** deleting
+a DGD is destructive and irreversible. It terminates every pod of that deployment and releases its GPUs. Delete only
+the previous iteration's DGD by exact name, namespace, and context, and only after every check below passes:
 
-```bash
-set -euo pipefail
-kubectl --context "${PREVIOUS_KUBE_CONTEXT}" delete dynamographdeployment "${PREVIOUS_DGD}" \
-  -n "${PREVIOUS_NAMESPACE}" --wait=true --timeout=10m
-kubectl --context "${PREVIOUS_KUBE_CONTEXT}" wait --for=delete pod \
-  -l nvidia.com/dynamo-graph-deployment-name="${PREVIOUS_DGD}" \
-  -n "${PREVIOUS_NAMESPACE}" --timeout=10m
-```
+1. **Read the previous ledger.** Take the DGD name, namespace, context, and UID (if recorded) from the previous
+   iteration's `deployment_ledger.json` as `PREVIOUS_DGD`, `PREVIOUS_NAMESPACE`, `PREVIOUS_KUBE_CONTEXT`, and
+   `PREVIOUS_UID`.
+2. **Match the active scope.** Refuse deletion and record a blocker if `PREVIOUS_KUBE_CONTEXT` or
+   `PREVIOUS_NAMESPACE` differs from the context or namespace in the active `user_workload.yaml` contract and handoff.
+3. **Verify the target.** Run
+   `kubectl --context "${PREVIOUS_KUBE_CONTEXT}" get dynamographdeployment "${PREVIOUS_DGD}" -n "${PREVIOUS_NAMESPACE}" -o jsonpath='{.metadata.name} {.metadata.namespace} {.metadata.uid}'`
+   and confirm the name, namespace, and UID (when recorded) match the previous ledger. If the DGD is not found, record
+   it as already retired and skip the delete. If any field differs, refuse deletion and record a blocker.
+4. **Get explicit confirmation.** Immediately before deleting, show the user the exact context, namespace, DGD name,
+   and UID, plus the delete command below, state that it is irreversible, and wait for an explicit yes. Without that
+   explicit approval, do not delete; record a blocker. In automated optimization-loop mode, deletion proceeds only
+   when the caller or user has explicitly approved retirement of that exact previous-iteration DGD (name, namespace,
+   and context); a general instruction to continue the loop is not approval. Record who approved it in the new ledger.
+5. **Delete and wait.** Run
+   `kubectl --context "${PREVIOUS_KUBE_CONTEXT}" delete dynamographdeployment "${PREVIOUS_DGD}" -n "${PREVIOUS_NAMESPACE}" --wait=true --timeout=10m`,
+   then
+   `kubectl --context "${PREVIOUS_KUBE_CONTEXT}" wait --for=delete pod -l nvidia.com/dynamo-graph-deployment-name="${PREVIOUS_DGD}" -n "${PREVIOUS_NAMESPACE}" --timeout=10m`.
+   Wait for the DGD and its operator-owned workloads to terminate before applying the new candidate.
+6. **Record the retirement.** Record the deletion, the verified metadata, and the approval in the new deployment
+   ledger, and write `torn_down_at` into the RETIRED iteration's `deployment_ledger.json` (the sole permitted
+   modification of a previous iteration directory).
 
 Do not delete or modify the previous deployment directory or its successful YAML, except for writing `torn_down_at` into its `deployment_ledger.json` at teardown time. Create new run-scoped copies in the
 new iteration directory. Preserve shared PVCs, model-cache jobs, namespaces, and secrets.
@@ -217,51 +221,31 @@ record the effective context in `deployment_ledger.json` instead.
 
 Read each support manifest's `kind` and `metadata.name`; never infer a Kubernetes resource name from its filename. Set
 `DOWNLOAD_JOB` and `VALIDATE_JOB` from the corresponding Job manifests. The run-scoped copies are already normalized to
-the stable filenames above, so the applies below reference those names directly; skip a block when the recipe ships no
-such manifest.
+the stable filenames above, so the applies below reference those names directly; skip an item when the recipe ships
+no such manifest.
 
-```bash
-set -euo pipefail
-kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-cache.yaml" -n "${NAMESPACE}"
-kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-download.yaml" -n "${NAMESPACE}"
-job_state=""
-for _ in $(seq 1 200); do  # 200 x 30s = 100 min bound
-  # NOTE: match by substring - a successful Job on Kubernetes 1.31+ carries BOTH
-  # SuccessCriteriaMet and Complete conditions, so the jsonpath returns them space-separated.
-  job_state="$(kubectl --context "${KUBE_CONTEXT}" get "job/${DOWNLOAD_JOB}" -n "${NAMESPACE}" \
-    -o jsonpath='{.status.conditions[?(@.status=="True")].type}')"
-  case "${job_state}" in *Failed*) echo "download job failed"; exit 1;; *Complete*) break;; esac
-  sleep 30
-done
-case "${job_state}" in *Complete*) : ;; *) echo "download job timed out"; exit 1;; esac
-```
+- **Model cache:** `kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-cache.yaml" -n "${NAMESPACE}"`.
+- **Model download:** `kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-download.yaml" -n "${NAMESPACE}"`,
+  then poll the Job every 30 seconds for at most 100 minutes (200 polls) with
+  `kubectl --context "${KUBE_CONTEXT}" get "job/${DOWNLOAD_JOB}" -n "${NAMESPACE}" -o jsonpath='{.status.conditions[?(@.status=="True")].type}'`.
+- **Model validation:** if a validation job exists, run it after download and before the DGD:
+  `kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-validate.yaml" -n "${NAMESPACE}"`,
+  then poll `job/${VALIDATE_JOB}` the same way every 30 seconds for at most 60 minutes (120 polls).
 
-If a validation job exists, run it after download and before the DGD:
+Judge each Job poll by substring, because a successful Job on Kubernetes 1.31+ carries both `SuccessCriteriaMet` and
+`Complete`, which the jsonpath returns space-separated:
 
-```bash
-set -euo pipefail
-kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/model-validate.yaml" -n "${NAMESPACE}"
-job_state=""
-for _ in $(seq 1 120); do  # 120 x 30s = 60 min bound
-  job_state="$(kubectl --context "${KUBE_CONTEXT}" get "job/${VALIDATE_JOB}" -n "${NAMESPACE}" \
-    -o jsonpath='{.status.conditions[?(@.status=="True")].type}')"
-  case "${job_state}" in *Failed*) echo "validate job failed"; exit 1;; *Complete*) break;; esac
-  sleep 30
-done
-case "${job_state}" in *Complete*) : ;; *) echo "validate job timed out"; exit 1;; esac
-```
+- output contains `Failed`: stop at once and record that the Job failed
+- output contains `Complete`: proceed to the next item
+- poll bound exhausted without `Complete`: stop and record that the Job timed out
 
 ### 5. Apply The Assigned DGD
 
-Apply only the run-scoped copy of the assigned manifest:
-
-```bash
-set -euo pipefail
-kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/deploy.yaml" -n "${NAMESPACE}"
-kubectl --context "${KUBE_CONTEXT}" get dynamographdeployment -n "${NAMESPACE}"
-kubectl --context "${KUBE_CONTEXT}" get pods -n "${NAMESPACE}" -o wide
-kubectl --context "${KUBE_CONTEXT}" get svc -n "${NAMESPACE}"
-```
+Apply only the run-scoped copy of the assigned manifest with
+`kubectl --context "${KUBE_CONTEXT}" apply -f "${DEPLOY_ROOT}/applied_manifests/deploy.yaml" -n "${NAMESPACE}"`, then
+inspect the result with `kubectl --context "${KUBE_CONTEXT}" get dynamographdeployment -n "${NAMESPACE}"`,
+`kubectl --context "${KUBE_CONTEXT}" get pods -n "${NAMESPACE}" -o wide`, and
+`kubectl --context "${KUBE_CONTEXT}" get svc -n "${NAMESPACE}"`.
 
 Do not apply sibling variants. Do not change engine arguments, GPU counts, replica topology, routing, or other
 performance settings unless the parent supplied them as part of the assigned candidate. Kubernetes-only compatibility
@@ -310,58 +294,32 @@ header is missing, not that the deployment is broken.
 
 Run the port-forward and the smoke test in ONE shell session (the trap, `PF_PID`, and the captured bodies do not
 survive across separate command invocations). Capture HTTP status and response body separately; do not treat JSON
-parsing alone as success:
+parsing alone as success. Run these gates in order and stop at the first one that fails:
 
-```bash
-set -euo pipefail
-SERVED_MODEL="<served-model-name>"
-SMOKE_DIR="${DEPLOY_ROOT}/smoke"
-mkdir -p "${SMOKE_DIR}"
+1. **Smoke directory:** set `SERVED_MODEL` to the served model name and `SMOKE_DIR="${DEPLOY_ROOT}/smoke"`, then run
+   `mkdir -p "${SMOKE_DIR}"`.
+2. **Port-forward:** start
+   `kubectl --context "${KUBE_CONTEXT}" port-forward svc/<frontend-service> 8000:8000 -n "${NAMESPACE}" &`, save
+   `PF_PID=$!`, and set `trap 'kill "${PF_PID}" 2>/dev/null' EXIT` so the forward always stops.
+3. **Reachability gate:** poll `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/v1/models` every
+   2 seconds, at most 30 times. Any HTTP code of 100 or higher means the forward works (the later gates judge
+   health); no response means the port-forward never became reachable.
+4. **Model listing gate:** worker registration lags pod readiness, so poll every 10 seconds for at most 5 minutes
+   (30 polls) with `curl -sS -o "${SMOKE_DIR}/models_body.json" -w '%{http_code}' http://127.0.0.1:8000/v1/models`.
+   Pass only when the code is 2xx and
+   `jq -e --arg model "${SERVED_MODEL}" 'any(.data[]?; .id == $model)' "${SMOKE_DIR}/models_body.json"` succeeds;
+   otherwise record the last code and that the served model never listed.
+5. **Request body:** build `api_request` with
+   `jq -nc --arg model "${SERVED_MODEL}" '{model: $model, messages: [{role: "user", content: "Simply output the phrase: NVIDIA Dynamo"}], max_tokens: 100, temperature: 0}'`.
+6. **Chat gate:** send it with
+   `curl -sS -o "${SMOKE_DIR}/api_body.json" -w '%{http_code}' http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d "${api_request}"`.
+   Pass only when the code is 2xx and
+   `jq -e '.object == "chat.completion" and (.choices | type == "array" and length > 0) and (.error | not)' "${SMOKE_DIR}/api_body.json"`
+   succeeds.
 
-kubectl --context "${KUBE_CONTEXT}" port-forward svc/<frontend-service> 8000:8000 -n "${NAMESPACE}" &
-PF_PID=$!
-trap 'kill "${PF_PID}" 2>/dev/null' EXIT
-
-ready=0
-for _ in $(seq 1 30); do
-  code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/v1/models || true)"
-  [ "${code}" -ge 100 ] && { ready=1; break; }  # any HTTP response = port forwards; smoke gates judge health
-  sleep 2
-done
-[ "${ready}" = "1" ] || { echo "port-forward never became reachable"; exit 1; }
-
-# Worker registration lags pod readiness (the frontend lists a model only after the
-# worker's generate endpoint registers with discovery); wait bounded, don't fail on the first poll.
-listed=0
-for _ in $(seq 1 30); do  # 5 min bound
-  models_code="$(curl -sS -o "${SMOKE_DIR}/models_body.json" -w '%{http_code}' http://127.0.0.1:8000/v1/models || true)"
-  if [ "${models_code}" -ge 200 ] && [ "${models_code}" -lt 300 ] && \
-     jq -e --arg model "${SERVED_MODEL}" 'any(.data[]?; .id == $model)' "${SMOKE_DIR}/models_body.json" >/dev/null; then
-    listed=1; break
-  fi
-  sleep 10
-done
-[ "${listed}" = "1" ] || { echo "served model never listed (last code ${models_code})"; exit 1; }
-
-api_request="$(jq -nc --arg model "${SERVED_MODEL}" '{
-  model: $model,
-  messages: [{role: "user", content: "Simply output the phrase: NVIDIA Dynamo"}],
-  max_tokens: 100,
-  temperature: 0
-}')"
-api_code="$(curl -sS -o "${SMOKE_DIR}/api_body.json" -w '%{http_code}' http://127.0.0.1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d "${api_request}")"
-[ "${api_code}" -ge 200 ] && [ "${api_code}" -lt 300 ] || { echo "chat endpoint ${api_code}"; exit 1; }
-jq -e '.object == "chat.completion" and (.choices | type == "array" and length > 0) and (.error | not)' \
-  "${SMOKE_DIR}/api_body.json" >/dev/null || { echo "chat response failed structural check"; exit 1; }
-
-echo "smoke_success=1 models_code=${models_code} api_code=${api_code}"
-```
-
-The script exits non-zero on ANY failed gate, so `success: 1` in `smoke_test_artifact.json` may be written only
-when it printed `smoke_success=1`. The response bodies live under `${DEPLOY_ROOT}/smoke/`, never a shared /tmp
-path, so a stale body from a previous run can never satisfy the checks.
+Write `success: 1` in `smoke_test_artifact.json` only when every gate above passed in that one session. The response
+bodies live under `${DEPLOY_ROOT}/smoke/`, never a shared /tmp path, so a stale body from a previous run can never
+satisfy the checks.
 
 Set `success` to `1` only when both captured HTTP codes are 2xx AND both structural checks pass; record both codes in `smoke_test_artifact.json`.
 
@@ -373,26 +331,21 @@ response before validation and write it unchanged to `api_response`; on failure,
 ## Examples
 
 Standalone preflight, dry-run, and deploy of the `recipes/qwen3-32b-fp8/vllm/disagg` recipe (vLLM backend,
-disaggregated topology: 2x TP2 prefill + 1x TP4 decode on 8 GPUs) in namespace `dynamo-demo`. The recipe README
-names the sibling `model-cache/` manifests as prerequisites, so stage them too and resolve the
-`storageClassName` placeholder in the run-scoped copy:
+disaggregated topology: 2x TP2 prefill + 1x TP4 decode on 8 GPUs) in namespace `dynamo-demo` on context `prod-gpu`.
+`recipes/qwen3-32b-fp8/README.md` names the `recipes/qwen3-32b-fp8/model-cache/` manifests as prerequisites, so
+stage them too and resolve the `storageClassName` placeholder in the run-scoped copy:
 
-```bash
-export KUBE_CONTEXT="prod-gpu"
-export NAMESPACE="dynamo-demo"
-export DEPLOY_ROOT="./deploy-runs/qwen3-32b-fp8-vllm-disagg-$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "${DEPLOY_ROOT}/applied_manifests"
-cp recipes/qwen3-32b-fp8/vllm/disagg/deploy.yaml "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"
-cp recipes/qwen3-32b-fp8/model-cache/model-cache.yaml "${DEPLOY_ROOT}/applied_manifests/model-cache.yaml"
-cp recipes/qwen3-32b-fp8/model-cache/model-download.yaml "${DEPLOY_ROOT}/applied_manifests/model-download.yaml"
-for f in model-cache model-download deploy; do
-  kubectl --context "${KUBE_CONTEXT}" apply --dry-run=server -n "${NAMESPACE}" \
-    -f "${DEPLOY_ROOT}/applied_manifests/${f}.yaml"
-done
-# Run step 4 (model-cache.yaml, then the model-download Job to Complete) before applying the DGD.
-kubectl --context "${KUBE_CONTEXT}" apply -n "${NAMESPACE}" \
-  -f "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"
-```
+1. **Run root:** set `KUBE_CONTEXT=prod-gpu`, `NAMESPACE=dynamo-demo`, and
+   `DEPLOY_ROOT=./deploy-runs/qwen3-32b-fp8-vllm-disagg-<UTC-timestamp>`, then run
+   `mkdir -p "${DEPLOY_ROOT}/applied_manifests"`.
+2. **Staged copies:** copy `recipes/qwen3-32b-fp8/vllm/disagg/deploy.yaml`,
+   `recipes/qwen3-32b-fp8/model-cache/model-cache.yaml`, and `recipes/qwen3-32b-fp8/model-cache/model-download.yaml`
+   into `${DEPLOY_ROOT}/applied_manifests/` as `deploy.yaml`, `model-cache.yaml`, and `model-download.yaml`.
+3. **Server dry-run:** for each of `model-cache`, `model-download`, and `deploy`, run
+   `kubectl --context "${KUBE_CONTEXT}" apply --dry-run=server -n "${NAMESPACE}" -f "${DEPLOY_ROOT}/applied_manifests/<file>.yaml"`.
+4. **Support manifests:** run step 4 (`model-cache.yaml`, then the model-download Job to `Complete`).
+5. **DGD apply:** run
+   `kubectl --context "${KUBE_CONTEXT}" apply -n "${NAMESPACE}" -f "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"`.
 
 Negative-case handoff (recipe search):
 
@@ -417,7 +370,8 @@ Write `${DEPLOY_ROOT}/smoke_test_artifact.json`:
 Also write `deployment_ledger.json`, including the DGD name, Kubernetes context and namespace, assigned source DGD
 path and SHA256, final applied-manifest paths, compatibility patches and their reasons, readiness state, `endpoint`
 (the frontend Service or worker pod and port the smoke test reached), `smoke_test_result` (success flag, both HTTP
-status codes, and the `smoke_test_artifact.json` path), concise
+status codes, and the `smoke_test_artifact.json` path; `endpoint` and `smoke_test_result` are `null` when the run
+blocks before step 7), concise
 diagnostics, blockers, cleanup commands, and the budget-accounting fields per `references/run-artifacts.md`:
 `gpus_requested`, `allocated_at` (first GPU pod scheduled), `torn_down_at` (write into the RETIRED iteration's
 ledger at teardown time; null while live), and `failed_attempts` (one entry per scheduling-impossible or crashed

@@ -16,26 +16,25 @@ those run-scoped copies. Never modify the source manifest.
 
 ## Read-Only Preflight
 
-```bash
-kubectl --context "${KUBE_CONTEXT}" get namespace "${NAMESPACE}"
-# CRD presence gate: a Forbidden here is tolerated because server dry-run re-checks it authoritatively.
-crds="$(kubectl --context "${KUBE_CONTEXT}" get crd 2>&1 || true)"
-case "${crds}" in
-  *Forbidden*) echo "WARN: cluster-scope CRD list forbidden; deferring to server dry-run" ;;
-  *dynamographdeployment*) : ;;
-  *) echo "Dynamo CRDs missing"; exit 1 ;;
-esac
-kubectl --context "${KUBE_CONTEXT}" get storageclass || echo "WARN: storageclass list forbidden; record as limitation"
-kubectl --context "${KUBE_CONTEXT}" get nodes -o wide || echo "WARN: node list forbidden; record as limitation"
-```
+- **Namespace:** `kubectl --context "${KUBE_CONTEXT}" get namespace "${NAMESPACE}"` must succeed.
+- **CRD presence gate:** `kubectl --context "${KUBE_CONTEXT}" get crd` must list `dynamographdeployment`. A
+  `Forbidden` response is tolerated and deferred to the server dry-run, which re-checks it authoritatively; any other
+  result means the Dynamo CRDs are missing, so stop before mutation.
+- **Advisory reads:** `kubectl --context "${KUBE_CONTEXT}" get storageclass` and
+  `kubectl --context "${KUBE_CONTEXT}" get nodes -o wide`; record a `Forbidden` as a run limitation, not a failure.
+- **Server dry-run:** run `kubectl --context "${KUBE_CONTEXT}" apply --dry-run=server -n "${NAMESPACE}" -f <file>`
+  for every staged manifest under `applied_manifests/`.
 
 Check referenced secrets by name only (`kubectl --context "${KUBE_CONTEXT}" get secret <name> -n "${NAMESPACE}"`).
 Never print, decode, or persist secret values, and never inspect cluster credential files or mounted service-account token paths.
 
 ## Apply Sequence
 
-1. In optimization-loop mode for iteration `> 0`, retire only the previous DGD by exact name, namespace, and context,
-   and wait for its pods to terminate while preserving shared PVCs, namespaces, and secrets.
+1. In optimization-loop mode for iteration `> 0`, retire only the previous DGD by exact name, namespace, and context.
+   Deletion is destructive and irreversible: first verify the DGD with `kubectl get dynamographdeployment` against the
+   previous ledger (name, namespace, context, and UID if recorded), refuse if the context or namespace differs from
+   the active contract, and get explicit user or caller approval for that exact DGD immediately before deleting.
+   Then wait for its pods to terminate while preserving shared PVCs, namespaces, and secrets.
 2. Apply `model-cache.yaml` if the recipe uses one and verify the PVC exists. Do not wait for `Bound` here: a storage
    class with `volumeBindingMode: WaitForFirstConsumer` keeps the PVC `Pending` until a pod mounts it, so waiting
    would deadlock.
