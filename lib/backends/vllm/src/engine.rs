@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use dynamo_backend_common::direct::DirectEngine;
 use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
@@ -163,9 +164,49 @@ impl VllmEngine {
         Self::from_discovered(options, model)
     }
 
+    pub(crate) async fn connect_direct(
+        options: VllmEngineOptions,
+    ) -> Result<DirectEngine, DynamoError> {
+        options.validate()?;
+        let configured_component = options.worker.component.clone();
+        let endpoint = &options.endpoint;
+        let transport = options.transport;
+        let bootstrap_deadline = client::startup_deadline(transport.startup_deadline)?;
+        tracing::info!(%endpoint, startup_deadline = ?transport.startup_deadline,
+            "Discovering vLLM model metadata");
+        let model = bootstrap_discover(endpoint, transport, bootstrap_deadline).await?;
+        let modes = model.disaggregation_modes()?;
+        let physical_mode = *modes
+            .first()
+            .ok_or_else(|| client::protocol_error("vLLM reports no KV-transfer role"))?;
+        let (engine, base_config) =
+            Self::from_discovered_with_mode(options, model, Some(physical_mode))?;
+        let engine = Arc::new(engine);
+        let registrations = modes
+            .into_iter()
+            .map(|mode| {
+                let mut config = base_config.clone();
+                config.disaggregation_mode = mode;
+                config.component = mode
+                    .registration_component(&configured_component)
+                    .to_string();
+                config
+            })
+            .collect();
+        Ok(DirectEngine::new(engine, registrations))
+    }
+
     fn from_discovered(
         options: VllmEngineOptions,
         model: DiscoveredModel,
+    ) -> Result<(Self, WorkerConfig), DynamoError> {
+        Self::from_discovered_with_mode(options, model, None)
+    }
+
+    fn from_discovered_with_mode(
+        options: VllmEngineOptions,
+        model: DiscoveredModel,
+        mode_override: Option<DisaggregationMode>,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
         let rl_admin_base_url = options.rl_admin_base_url()?;
         let VllmEngineOptions {
@@ -215,8 +256,16 @@ impl VllmEngine {
             _ => {}
         }
         let rl_world_size = rl_world_size.map(|world_size| world_size.get());
-        let mode = if discover_disaggregation_mode {
-            model.disaggregation_mode()?
+        let mode = if let Some(mode) = mode_override {
+            mode
+        } else if discover_disaggregation_mode {
+            let modes = model.disaggregation_modes()?;
+            if modes.len() != 1 {
+                return Err(client::invalid_argument(
+                    "a multi-role vLLM engine requires the direct-engine host",
+                ));
+            }
+            modes[0]
         } else {
             worker.disaggregation_mode
         };
@@ -826,6 +875,7 @@ impl LLMEngine for VllmEngine {
         request: dynamo_backend_common::PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+        let mode = ctx.disaggregation_mode().unwrap_or(self.mode);
         if request_has_multimodal_input(&request) && !self.model.supports_multimodal {
             return Err(client::invalid_argument(format!(
                 "model `{}` does not advertise multimodal support",
@@ -850,7 +900,7 @@ impl LLMEngine for VllmEngine {
         }
         // Fail on the prefill leg too, before it computes KV that decode would
         // reject. Encode never samples.
-        let checks_controls = !self.mode.is_encode();
+        let checks_controls = !mode.is_encode();
         if checks_controls
             && request.stop_conditions.max_thinking_tokens.is_some()
             && self.model.reports_proto_0_6()
@@ -862,9 +912,9 @@ impl LLMEngine for VllmEngine {
                 "max_thinking_tokens requires vLLM to run a reasoning parser",
             ));
         }
-        let mut state = ResponseState::new(&request, self.mode);
-        let data_parallel_rank = data_parallel_rank(&request, self.mode);
-        let mut proto_request = build_generate_request(request, request_id, self.mode)?;
+        let mut state = ResponseState::new(&request, mode);
+        let data_parallel_rank = data_parallel_rank(&request, mode);
+        let mut proto_request = build_generate_request(request, request_id, mode)?;
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;
         }
@@ -883,7 +933,7 @@ impl LLMEngine for VllmEngine {
                 .generate_stream(proto_request, data_parallel_rank)
                 .await
         };
-        let defer_request_cancellation = self.mode.is_decode();
+        let defer_request_cancellation = mode.is_decode();
         let stopped_ctx = ctx.inner_arc();
         let shutdown = self.cancel.child_token();
         let mut request_cancellation = Box::pin(async move { stopped_ctx.stopped().await });

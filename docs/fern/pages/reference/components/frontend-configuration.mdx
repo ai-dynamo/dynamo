@@ -903,7 +903,12 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
 
   For `vllm`, use a Rust frontend that reports `vllm-proto` 0.8.0 or later. The frontend derives
   the engine role from vLLM's KV-transfer configuration. Direct mode supports `kv_producer` and
-  `kv_consumer` on separate engines, but rejects `kv_both`.
+  `kv_consumer` on separate engines. It registers one `kv_both` URL once and exposes that engine to
+  both routing pools.
+
+  vLLM deprecates `kv_both` with `NixlConnector`. It also requires
+  `prefill_context_parallel_size=1` and `pipeline_parallel_size=1` for a NIXL `kv_both` engine. Use
+  separate producer and consumer engines for other NIXL topologies.
 
   ```bash
   VLLM_USE_RUST_FRONTEND=1 vllm serve Qwen/Qwen3-0.6B --grpc-port 50051
@@ -918,8 +923,9 @@ the [sidecar support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/si
   gRPC endpoint of one engine, as `host:port`, `http://host:port`, or `grpc://host:port`. Repeat the
   option to list several engines. List one URL per engine. For SGLang, each of a data-parallel
   node's gRPC listeners reports the whole node, so listing two of them serves the node twice. Each
-  engine reports its own role (aggregated, prefill, or decode), model, and parsers, so aggregated
-  and disaggregated deployments are listed the same way. Requires `--direct`.
+  engine reports its own role (aggregated, prefill, decode, or both), model, and parsers, so
+  aggregated and disaggregated deployments are listed the same way. A `both` engine registers under
+  distinct prefill and decode identities without listing its URL twice. Requires `--direct`.
 
   Environment variable: `DYN_ENGINE_URLS` accepts whitespace-separated values. `--engine-url` on the
   command line replaces them.

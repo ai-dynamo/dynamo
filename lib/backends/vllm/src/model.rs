@@ -144,9 +144,9 @@ impl DiscoveredModel {
         parse_proto_version(&self.server.proto_version).is_some_and(|version| version >= PROTO_0_6)
     }
 
-    pub(crate) fn disaggregation_mode(
+    pub(crate) fn disaggregation_modes(
         &self,
-    ) -> Result<dynamo_backend_common::DisaggregationMode, DynamoError> {
+    ) -> Result<Vec<dynamo_backend_common::DisaggregationMode>, DynamoError> {
         use dynamo_backend_common::DisaggregationMode;
 
         if !parse_proto_version(&self.server.proto_version)
@@ -161,12 +161,13 @@ impl DiscoveredModel {
             Ok(pb::KvTransferRole::Unspecified) => Err(client::protocol_error(
                 "vLLM does not report its KV-transfer role; use a server with vllm-proto 0.8.0 role discovery",
             )),
-            Ok(pb::KvTransferRole::None) => Ok(DisaggregationMode::Aggregated),
-            Ok(pb::KvTransferRole::Producer) => Ok(DisaggregationMode::Prefill),
-            Ok(pb::KvTransferRole::Consumer) => Ok(DisaggregationMode::Decode),
-            Ok(pb::KvTransferRole::Both) => Err(client::invalid_argument(
-                "vLLM direct mode does not support `kv_both`; configure separate `kv_producer` prefill and `kv_consumer` decode instances",
-            )),
+            Ok(pb::KvTransferRole::None) => Ok(vec![DisaggregationMode::Aggregated]),
+            Ok(pb::KvTransferRole::Producer) => Ok(vec![DisaggregationMode::Prefill]),
+            Ok(pb::KvTransferRole::Consumer) => Ok(vec![DisaggregationMode::Decode]),
+            Ok(pb::KvTransferRole::Both) => Ok(vec![
+                DisaggregationMode::Prefill,
+                DisaggregationMode::Decode,
+            ]),
             Ok(pb::KvTransferRole::Mixed) => Err(client::invalid_argument(
                 "vLLM direct mode requires every engine behind one URL to report the same KV-transfer role; use separate URLs for mixed roles",
             )),

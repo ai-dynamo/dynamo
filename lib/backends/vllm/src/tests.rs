@@ -11,6 +11,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+use dynamo_backend_common::direct::{
+    DirectEngineOptions, DirectEngineSpec, serve_direct_engines_with_shutdown_drain,
+};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
     BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine,
@@ -19,6 +22,7 @@ use dynamo_backend_common::{
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec};
 use dynamo_runtime::distributed::DistributedConfig;
+use dynamo_runtime::pipeline::{AddressedRequest, Context, StreamingDispatch};
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use futures::{Stream, StreamExt};
@@ -31,6 +35,7 @@ use tonic_health::ServingStatus as HealthServingStatus;
 
 use crate::client::{CONTROL_SERVICE, INFERENCE_SERVICE, VllmClient};
 use crate::convert::{ec_transfer_params_json, kv_transfer_params_json};
+use crate::direct::direct_engine_factory;
 use crate::engine::{VllmEngine, VllmEngineOptions};
 use crate::model::DiscoveredModel;
 use crate::proto as pb;
@@ -909,32 +914,38 @@ async fn encode_startup_rejects_non_multimodal_engine() {
 async fn direct_mode_uses_reported_kv_transfer_role() {
     let service = FakeVllm::default();
     let server = FakeServer::start(service.clone()).await;
-    for (role, expected_mode, expected_component) in [
+    for (role, expected) in [
         (
             pb::KvTransferRole::None,
-            DisaggregationMode::Aggregated,
-            "backend",
+            vec![(DisaggregationMode::Aggregated, "backend")],
         ),
         (
             pb::KvTransferRole::Producer,
-            DisaggregationMode::Prefill,
-            "prefill",
+            vec![(DisaggregationMode::Prefill, "prefill")],
         ),
         (
             pb::KvTransferRole::Consumer,
-            DisaggregationMode::Decode,
-            "backend",
+            vec![(DisaggregationMode::Decode, "backend")],
+        ),
+        (
+            pb::KvTransferRole::Both,
+            vec![
+                (DisaggregationMode::Prefill, "prefill"),
+                (DisaggregationMode::Decode, "backend"),
+            ],
         ),
     ] {
         let mut info = server_info();
         info.kv_transfer_role = role.into();
         *service.server_info_override.lock().await = Some(info);
-        let mut options = options(&server.endpoint);
-        options.discover_disaggregation_mode = true;
-
-        let (_, worker) = VllmEngine::connect(options).await.expect("connect");
-        assert_eq!(worker.disaggregation_mode, expected_mode);
-        assert_eq!(worker.component, expected_component);
+        let options = options(&server.endpoint);
+        let direct = VllmEngine::connect_direct(options).await.expect("connect");
+        let actual = direct
+            .registrations
+            .iter()
+            .map(|config| (config.disaggregation_mode, config.component.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
     }
 }
 
@@ -950,11 +961,6 @@ async fn direct_mode_rejects_unsupported_roles() {
             pb::VERSION,
             pb::KvTransferRole::Unspecified,
             "does not report its KV-transfer role",
-        ),
-        (
-            pb::VERSION,
-            pb::KvTransferRole::Both,
-            "does not support `kv_both`",
         ),
         (
             pb::VERSION,
@@ -977,6 +983,112 @@ async fn direct_mode_rejects_unsupported_roles() {
             .expect("unsupported role must fail");
         assert!(error.to_string().contains(expected), "{error}");
     }
+}
+
+#[tokio::test]
+async fn direct_both_registers_two_role_views_and_sends_role_correct_requests() {
+    let service = FakeVllm::default();
+    let mut info = server_info();
+    info.kv_transfer_role = pb::KvTransferRole::Both.into();
+    *service.server_info_override.lock().await = Some(info);
+    let server = FakeServer::start(service.clone()).await;
+    let drt = DistributedRuntime::new(
+        Runtime::from_current().unwrap(),
+        DistributedConfig::process_local(),
+    )
+    .await
+    .unwrap();
+    let model_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+    );
+    let dispatch = serve_direct_engines_with_shutdown_drain(
+        &drt,
+        vec![DirectEngineSpec {
+            url: server.endpoint.clone(),
+        }],
+        direct_engine_factory(DirectEngineOptions {
+            namespace: "direct-both".to_string(),
+            model_path: Some(model_path.to_string()),
+        }),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    let endpoints = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let endpoints = drt
+                .discovery()
+                .list(DiscoveryQuery::AllEndpoints)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    DiscoveryInstance::Endpoint(instance) => Some(instance),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if endpoints.len() == 2 {
+                break endpoints;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both role registrations");
+    let prefill = endpoints
+        .iter()
+        .find(|instance| instance.component == "prefill")
+        .expect("prefill registration")
+        .clone();
+    let decode = endpoints
+        .iter()
+        .find(|instance| instance.component == "backend")
+        .expect("decode registration")
+        .clone();
+    assert_ne!(prefill.instance_id, decode.instance_id);
+    assert_eq!(prefill.transport, decode.transport);
+
+    let prefill_stream = dispatch
+        .generate(Context::new(AddressedRequest::for_instance(
+            minimal_request(),
+            prefill,
+        )))
+        .await
+        .expect("prefill dispatch");
+    let prefill_chunks = prefill_stream.collect::<Vec<_>>().await;
+    let handoff = prefill_chunks
+        .iter()
+        .filter_map(|chunk| chunk.data.as_ref())
+        .find_map(|chunk| chunk.disaggregated_params.as_deref().cloned())
+        .expect("prefill handoff");
+    let mut decode_request = minimal_request();
+    decode_request.prefill_result = Some(PrefillResult {
+        disaggregated_params: handoff,
+        prompt_tokens_details: None,
+    });
+    let decode_stream = dispatch
+        .generate(Context::new(AddressedRequest::for_instance(
+            decode_request,
+            decode,
+        )))
+        .await
+        .expect("decode dispatch");
+    let _ = decode_stream.collect::<Vec<_>>().await;
+
+    let requests = service.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    let prefill_kv = kv_transfer_params_json(requests[0].kv.as_ref().unwrap()).unwrap();
+    assert_eq!(prefill_kv["do_remote_decode"], true);
+    assert!(prefill_kv.get("remote_engine_id").is_none());
+    let decode_kv = kv_transfer_params_json(requests[1].kv.as_ref().unwrap()).unwrap();
+    assert_eq!(decode_kv["do_remote_prefill"], true);
+    assert_eq!(decode_kv["do_remote_decode"], false);
+    assert_eq!(decode_kv["remote_engine_id"], "prefill-0");
+    drop(requests);
+
+    drt.shutdown();
+    dispatch.stopped().await;
 }
 
 #[tokio::test]

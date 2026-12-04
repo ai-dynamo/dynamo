@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use dynamo_backend_common::LLMEngine;
 use dynamo_backend_common::direct::{DirectEngineFactory, DirectEngineOptions, DirectEngineSpec};
 use futures::FutureExt;
 
@@ -18,11 +17,12 @@ pub fn direct_engine_factory(options: DirectEngineOptions) -> DirectEngineFactor
         let options = options.clone();
         let endpoint = GrpcEndpoint::parse(&spec.url, "--engine-url");
         async move {
-            let mut engine_options = VllmEngineOptions::new(endpoint?);
-            engine_options.discover_disaggregation_mode = true;
-            let (engine, mut config) = VllmEngine::connect(engine_options).await?;
-            options.apply(&mut config);
-            Ok((Arc::new(engine) as Arc<dyn LLMEngine>, config))
+            let engine_options = VllmEngineOptions::new(endpoint?);
+            let mut direct = VllmEngine::connect_direct(engine_options).await?;
+            for config in &mut direct.registrations {
+                options.apply(config);
+            }
+            Ok(direct)
         }
         .boxed()
     })

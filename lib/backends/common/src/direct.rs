@@ -8,7 +8,8 @@
 //! [`EngineAdapter`]. In direct mode the frontend runs that same engine
 //! implementation and adapter itself. It registers each engine in its own
 //! discovery under the engine's own instance id as a `TransportType::Direct`
-//! worker, so model watching, routing and prefill activation run unchanged.
+//! worker. A physical engine with several roles gets one logical identity per
+//! role, so model watching, routing and prefill activation run unchanged.
 //! [`DirectDispatch`] is registered as the runtime's direct dispatch, so routers
 //! hand each request for those workers to it, and it calls the engine's
 //! adapter in-process.
@@ -67,6 +68,32 @@ pub struct DirectEngineSpec {
     pub url: String,
 }
 
+/// One physical engine lifecycle and the logical identities routed to it.
+pub struct DirectEngine {
+    /// Engine started, monitored, dispatched to, and cleaned up exactly once.
+    pub engine: Arc<dyn LLMEngine>,
+    /// Logical worker configurations published for this engine.
+    pub registrations: Vec<WorkerConfig>,
+}
+
+impl DirectEngine {
+    /// Build the usual one-to-one physical engine and logical worker result.
+    pub fn single(engine: Arc<dyn LLMEngine>, config: WorkerConfig) -> Self {
+        Self {
+            engine,
+            registrations: vec![config],
+        }
+    }
+
+    /// Build one physical engine with one or more logical worker identities.
+    pub fn new(engine: Arc<dyn LLMEngine>, registrations: Vec<WorkerConfig>) -> Self {
+        Self {
+            engine,
+            registrations,
+        }
+    }
+}
+
 /// Builds the engine implementation that talks to one listed engine, and the
 /// worker configuration a sidecar for that engine would run with; the same
 /// constructor that sidecar runs, which usually asks the engine what it is
@@ -83,9 +110,7 @@ pub struct DirectEngineSpec {
 /// transports return `startup_timeout` errors). One that never returns leaves
 /// its engine unregistered and never probed again.
 pub type DirectEngineFactory = Arc<
-    dyn Fn(
-            &DirectEngineSpec,
-        ) -> BoxFuture<'static, Result<(Arc<dyn LLMEngine>, WorkerConfig), DynamoError>>
+    dyn Fn(&DirectEngineSpec) -> BoxFuture<'static, Result<DirectEngine, DynamoError>>
         + Send
         + Sync,
 >;
@@ -326,6 +351,10 @@ pub fn instance_id_for_url(url: &str) -> u64 {
     dynamo_runtime::discovery::hash_pod_name(&normalized_url(url))
 }
 
+fn instance_id_for_role(url: &str, mode: crate::DisaggregationMode) -> u64 {
+    dynamo_runtime::discovery::hash_pod_name(&format!("{}#{}", normalized_url(url), mode.as_str()))
+}
+
 fn normalized_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
@@ -344,6 +373,7 @@ struct DirectEngineHost {
 /// An engine that serves and the discovery records that publish it.
 struct HostedEngine {
     engine: Arc<dyn LLMEngine>,
+    adapter_ids: Vec<u64>,
     registered: Vec<DiscoveryInstance>,
     /// Cancelled as `engine.cleanup()` starts, so the adapter reports requests
     /// the engine ends during cleanup as `EngineShutdown`, which the frontend
@@ -355,63 +385,92 @@ impl DirectEngineHost {
     /// Start the engine, make it dispatchable, then publish it. Nothing cancels
     /// `engine.start()`: the `LLMEngine` contract makes `cleanup` safe only once
     /// `start` has returned, and `Worker` never cancels it either.
-    async fn start(
-        &self,
-        engine: Arc<dyn LLMEngine>,
-        config: &WorkerConfig,
-    ) -> Result<HostedEngine, ProbeError> {
+    async fn start(&self, direct: DirectEngine) -> Result<HostedEngine, ProbeError> {
+        if direct.registrations.is_empty() {
+            return Err(ProbeError::NotRegistered(error(
+                ErrorType::Backend(BackendError::InvalidArgument),
+                "a direct engine must expose at least one registration",
+            )));
+        }
+        for registration in &direct.registrations {
+            validate_llm_model_input(registration.model_input)
+                .map_err(ProbeError::NotRegistered)?;
+        }
+        let mut modes = Vec::new();
+        for registration in &direct.registrations {
+            if modes.contains(&registration.disaggregation_mode) {
+                return Err(ProbeError::NotRegistered(error(
+                    ErrorType::Backend(BackendError::InvalidArgument),
+                    format!(
+                        "engine {} exposes role {} more than once",
+                        self.spec.url, registration.disaggregation_mode
+                    ),
+                )));
+            }
+            modes.push(registration.disaggregation_mode);
+        }
         // As the sidecar `Worker` checks: the engines are `LLMEngine`s, and only
         // the token pipeline's requests have a direct dispatch to reach them.
-        validate_llm_model_input(config.model_input).map_err(ProbeError::NotRegistered)?;
-        let records = match engine.start(self.instance_id).await {
-            Ok(engine_config) => self
-                .discovery_records(&engine, config, &engine_config)
-                .await
-                .map_err(ProbeError::NotRegistered),
-            Err(start_error) => Err(ProbeError::NotServing(start_error)),
-        };
-        let (endpoint, model) = match records {
-            Ok(records) => records,
-            Err(probe_error) => {
+        let engine = direct.engine;
+        let engine_config = match engine.start(self.instance_id).await {
+            Ok(engine_config) => engine_config,
+            Err(start_error) => {
                 self.cleanup(&engine).await;
-                return Err(probe_error);
+                return Err(ProbeError::NotServing(start_error));
             }
         };
 
         let engine_cleanup = CancellationToken::new();
-        let adapter = Arc::new(
-            EngineAdapter::new(engine.clone(), config.disaggregation_mode)
-                .with_engine_cleanup(engine_cleanup.clone()),
-        );
-        self.dispatch
-            .adapters
-            .write()
-            .insert(self.instance_id, adapter);
         let mut hosted = HostedEngine {
             engine,
-            registered: Vec::with_capacity(2),
+            adapter_ids: Vec::with_capacity(direct.registrations.len()),
+            registered: Vec::with_capacity(direct.registrations.len() * 2),
             engine_cleanup,
         };
-        // The endpoint first, so routers built when the model card appears
-        // already see the instance.
-        for record in [endpoint, model] {
-            match self.drt.discovery().register_instance(record).await {
-                Ok(registered) => hosted.registered.push(registered),
+        let multiple = direct.registrations.len() > 1;
+        for config in direct.registrations {
+            let instance_id = if multiple {
+                instance_id_for_role(&self.spec.url, config.disaggregation_mode)
+            } else {
+                self.instance_id
+            };
+            let records = match self
+                .discovery_records(&hosted.engine, &config, &engine_config, instance_id)
+                .await
+            {
+                Ok(records) => records,
                 Err(register_error) => {
                     self.stop(hosted).await;
-                    return Err(ProbeError::NotRegistered(error(
-                        ErrorType::Backend(BackendError::Unknown),
-                        format!("register engine {}: {register_error}", self.spec.url),
-                    )));
+                    return Err(ProbeError::NotRegistered(register_error));
+                }
+            };
+            let adapter = Arc::new(
+                EngineAdapter::new(hosted.engine.clone(), config.disaggregation_mode)
+                    .with_engine_cleanup(hosted.engine_cleanup.clone()),
+            );
+            self.dispatch.adapters.write().insert(instance_id, adapter);
+            hosted.adapter_ids.push(instance_id);
+            // The endpoint first, so routers built when the model card appears
+            // already see the instance.
+            for record in [records.0, records.1] {
+                match self.drt.discovery().register_instance(record).await {
+                    Ok(registered) => hosted.registered.push(registered),
+                    Err(register_error) => {
+                        self.stop(hosted).await;
+                        return Err(ProbeError::NotRegistered(error(
+                            ErrorType::Backend(BackendError::Unknown),
+                            format!("register engine {}: {register_error}", self.spec.url),
+                        )));
+                    }
                 }
             }
+            tracing::info!(
+                url = %self.spec.url,
+                instance_id,
+                mode = ?config.disaggregation_mode,
+                "serving engine directly"
+            );
         }
-        tracing::info!(
-            url = %self.spec.url,
-            instance_id = self.instance_id,
-            mode = ?config.disaggregation_mode,
-            "serving engine directly"
-        );
         Ok(hosted)
     }
 
@@ -422,7 +481,12 @@ impl DirectEngineHost {
                 tracing::warn!(url = %self.spec.url, %unregister_error, "engine unregistration failed");
             }
         }
-        self.dispatch.adapters.write().remove(&self.instance_id);
+        {
+            let mut adapters = self.dispatch.adapters.write();
+            for instance_id in &hosted.adapter_ids {
+                adapters.remove(instance_id);
+            }
+        }
         hosted.engine_cleanup.cancel();
         self.cleanup(&hosted.engine).await;
     }
@@ -444,7 +508,7 @@ impl DirectEngineHost {
         loop {
             let hosted = loop {
                 let probe = match (self.factory)(&self.spec).await {
-                    Ok((engine, config)) => self.start(engine, &config).await,
+                    Ok(direct) => self.start(direct).await,
                     Err(build_error) => Err(ProbeError::NotServing(build_error)),
                 };
                 match probe {
@@ -529,6 +593,7 @@ impl DirectEngineHost {
         engine: &Arc<dyn LLMEngine>,
         config: &WorkerConfig,
         engine_config: &EngineConfig,
+        instance_id: u64,
     ) -> Result<(DiscoveryInstance, DiscoveryInstance), DynamoError> {
         let mut config = config.clone();
         if config.model_name.is_empty() {
@@ -563,7 +628,7 @@ impl DirectEngineHost {
             namespace: config.namespace.clone(),
             component: component.clone(),
             endpoint: config.endpoint.clone(),
-            instance_id: self.instance_id,
+            instance_id,
             transport: TransportType::Direct(self.spec.url.clone()),
             device_type: None,
             request_plane_codec: None,
@@ -573,7 +638,7 @@ impl DirectEngineHost {
             component,
             config.endpoint,
             &card,
-            self.instance_id,
+            instance_id,
         )
         .map_err(|card_error| {
             error(
@@ -796,7 +861,28 @@ mod tests {
             let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine {
                 state: state.clone(),
             });
-            futures::future::ready(Ok((engine, config.clone()))).boxed()
+            futures::future::ready(Ok(DirectEngine::single(engine, config.clone()))).boxed()
+        })
+    }
+
+    fn dual_role_factory(state: &Arc<EngineState>) -> DirectEngineFactory {
+        let state = state.clone();
+        Arc::new(move |_: &DirectEngineSpec| {
+            let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine {
+                state: state.clone(),
+            });
+            let registration = |mode| WorkerConfig {
+                disaggregation_mode: mode,
+                ..WorkerConfig::default()
+            };
+            futures::future::ready(Ok(DirectEngine::new(
+                engine,
+                vec![
+                    registration(DisaggregationMode::Prefill),
+                    registration(DisaggregationMode::Decode),
+                ],
+            )))
+            .boxed()
         })
     }
 
@@ -879,6 +965,87 @@ mod tests {
             self.state.cleanups.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_multi_role_engine_loses_and_rejoins_all_roles_together() {
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(EngineState {
+            up: AtomicBool::new(true),
+            ..EngineState::default()
+        });
+        let dispatch = serve_direct_engines_with_shutdown_drain(
+            &drt,
+            vec![DirectEngineSpec { url: A.to_string() }],
+            dual_role_factory(&state),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let endpoints = || async {
+            drt.discovery()
+                .list(DiscoveryQuery::AllEndpoints)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|record| match record {
+                    DiscoveryInstance::Endpoint(instance) => Some(instance),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = loop {
+            let endpoints = endpoints().await;
+            if endpoints.len() == 2 {
+                break endpoints;
+            }
+            tokio::task::yield_now().await;
+        };
+        let mut first_ids = first
+            .iter()
+            .map(|instance| instance.instance_id)
+            .collect::<Vec<_>>();
+        first_ids.sort_unstable();
+        let mut components = first
+            .iter()
+            .map(|instance| instance.component.as_str())
+            .collect::<Vec<_>>();
+        components.sort_unstable();
+        assert_eq!(components, ["backend", "prefill"]);
+        assert_eq!(state.starts.load(Ordering::SeqCst), 1);
+
+        state.lost.notify_one();
+        while state.cleanups.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(endpoints().await.is_empty());
+        assert!(dispatch.adapters.read().is_empty());
+
+        tokio::time::advance(REPROBE_INITIAL_DELAY).await;
+        let second = loop {
+            let endpoints = endpoints().await;
+            if endpoints.len() == 2 {
+                break endpoints;
+            }
+            tokio::task::yield_now().await;
+        };
+        let mut second_ids = second
+            .iter()
+            .map(|instance| instance.instance_id)
+            .collect::<Vec<_>>();
+        second_ids.sort_unstable();
+        assert_eq!(second_ids, first_ids);
+        assert_eq!(state.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(state.cleanups.load(Ordering::SeqCst), 1);
+
+        drt.shutdown();
+        dispatch.stopped().await;
+        assert_eq!(state.cleanups.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]
