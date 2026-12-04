@@ -107,33 +107,34 @@ The Relay then registers the pool with the Global Discovery Service as
 spec:
   clusterId: example-cluster
   globalDiscovery:
+    url: http://global-discovery.global-router.svc:8080/
+    region: us-east-1
     frontends:
       - http://green.example.com:8000
 ```
 
-- The Global Discovery Service's URL and the cluster's region are operator settings, the same for
-  every relay. Set both at install with the Helm values
-  `dynamo-operator.dynamo.globalDiscovery.url` and `dynamo-operator.dynamo.globalDiscovery.region`.
-  The operator does not start with only one of them, or with a URL that breaks the rule for
-  frontends below. Until both are set, the operator leaves an otherwise valid relay with
-  `globalDiscovery` as it is: its Pods keep running, and its `Ready` condition is `False` with
-  reason `GlobalDiscoveryNotConfigured`.
+- `url` is the root of the Global Discovery Service, and is required. The API server accepts only
+  an absolute `http` or `https` URL with a host. The Relay parses the URL again when it starts, and
+  does not start with one that it cannot parse, such as a URL with a port above 65535.
+- `region` is the region that the pool registers in, and is optional. Only a Global Discovery
+  Service run with `--pool-discovery registrations` reads it; with MCS, it finds each pool's region
+  through MCS. When set, it cannot be empty or start or end with white space. This version of the
+  Relay still needs a region to register, and does not start without one.
 - `frontends` are the HTTP(S) URLs that Global Routers send the pool's requests to. Only a Global
   Discovery Service run with `--pool-discovery registrations` needs them; with MCS, it finds the
-  frontends through the imported frontend Services. The API server accepts only `http` and `https`
-  URLs whose host is a DNS name whose last label is not all digits, an IPv4 address, or an IPv6
-  address in brackets, whose port, if any, is from 1 to 65535, and that hold no white space or
-  comma. It also rejects a frontend that is listed twice.
+  frontends through the imported frontend Services. The API server accepts only absolute `http` and
+  `https` URLs with a host, and rejects a frontend that is listed twice, contains a comma, or starts
+  or ends with white space: the operator joins the frontends with commas, and the Relay splits them
+  there and strips white space. Like `url`, the Relay parses each frontend again when it starts, and
+  does not start with one that it cannot parse, such as a URL with a port above 65535.
 - With `globalDiscovery` set, `clusterId` cannot contain `/` or control characters, because it
-  becomes the first part of the pool name. The operator then removes the Relay's Deployment and
-  Service, and the relay's `Ready` condition is `False` with reason `InvalidConfiguration`.
+  becomes the first part of the pool name. The API server rejects a relay that breaks this rule.
 - With `globalDiscovery` set, `DYN_RELAY_GLOBAL_DISCOVERY_URL`, `DYN_RELAY_ROUTING_POOL`,
   `DYN_RELAY_ROUTING_POOL_REGION`, and `DYN_RELAY_ROUTING_POOL_FRONTENDS` are reserved. Without it,
   the operator sets none of them, so a relay that sets them in its `podTemplate` keeps working. To
   move such a relay to `globalDiscovery`, remove those entries from its `podTemplate` in the same
   change, or the relay is invalid and its Deployment and Service are removed.
-- Adding, changing, or removing `globalDiscovery`, or changing the operator's URL or region,
-  restarts the Relay Pods that it affects.
+- Adding, changing, or removing `globalDiscovery` restarts the Relay's Pods.
 - `Ready` reports the Relay's listeners, not its registration. The Relay's health field
   `routing_pool_unregistered_reason` says why the pool is not registered; see
   [Pool Relay Configuration](../../reference/components/pool-relay-configuration.md).

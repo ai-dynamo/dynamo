@@ -18,7 +18,6 @@ import (
 	"unicode"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
-	configvalidation "github.com/ai-dynamo/dynamo/deploy/operator/api/config/validation"
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
@@ -59,17 +58,10 @@ const (
 
 var errOwnershipConflict = errors.New("Relay resource ownership conflict")
 
-// errGlobalDiscoveryNotConfigured holds a relay with spec.globalDiscovery until
-// the operator has its Global Discovery settings.
-var errGlobalDiscoveryNotConfigured = errors.New("the operator has no Global Discovery URL and region: " +
-	"set the Helm values dynamo-operator.dynamo.globalDiscovery.url and region")
-
 type reconciler struct {
 	client.Client
 	scheme         *runtime.Scheme
 	defaultBackend configv1alpha1.DiscoveryBackend
-	// globalDiscovery is where relays with spec.globalDiscovery register.
-	globalDiscovery configv1alpha1.GlobalDiscoveryConfiguration
 	// exports configures the pool's ServiceExports, which the controller maintains
 	// when the multiClusterExport gate is on, and is nil otherwise.
 	exports *exportSettings
@@ -78,12 +70,7 @@ type reconciler struct {
 // Setup registers the one-DGD Relay controller and its DGD dependency watch, and,
 // when the multiClusterExport gate is on, the watches of the pool's exports.
 func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runtimeConfig *commoncontroller.RuntimeConfig) error {
-	r := &reconciler{
-		Client:          mgr.GetClient(),
-		scheme:          mgr.GetScheme(),
-		defaultBackend:  config.Discovery.Backend,
-		globalDiscovery: config.GlobalDiscovery,
-	}
+	r := &reconciler{Client: mgr.GetClient(), scheme: mgr.GetScheme(), defaultBackend: config.Discovery.Backend}
 	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.DynamoPoolRelay{}).
 		WithEventFilter(eventFilter(config, runtimeConfig)).
@@ -164,11 +151,7 @@ func (r *reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 		return r.withdraw(ctx, &relay, "UnsupportedSourceScope", "The Relay source file cannot isolate a DGD in the shared global Dynamo namespace")
 	}
 
-	// Missing operator settings hold a relay as it is; an invalid spec withdraws it.
-	resources, desiredDeployment, err := render(&relay, namespaces, r.globalDiscovery)
-	if errors.Is(err, errGlobalDiscoveryNotConfigured) {
-		return ctrl.Result{}, r.reportHeld(ctx, &relay, "GlobalDiscoveryNotConfigured", err)
-	}
+	resources, desiredDeployment, err := render(&relay, namespaces)
 	if err != nil {
 		return r.withdraw(ctx, &relay, "InvalidConfiguration", err.Error())
 	}
@@ -470,28 +453,6 @@ func (r *reconciler) reportWriteFailure(ctx context.Context, relay *v1alpha1.Dyn
 	return ctrl.Result{}, errors.Join(err, r.reportApplyFailure(ctx, relay, err))
 }
 
-// reportHeld reports a Relay that the controller leaves as it is while a setting
-// that it needs is missing. Its resources keep running, so the status shows what
-// the cache holds of its Service and Deployment.
-func (r *reconciler) reportHeld(ctx context.Context, relay *v1alpha1.DynamoPoolRelay, reason string, problem error) error {
-	// The Service gives the endpoint, and the Deployment the available replicas.
-	key := types.NamespacedName{Namespace: relay.Namespace, Name: multicluster.PoolRelayServiceName(relay.Name)}
-	endpoint, available := "", int32(0)
-	var service corev1.Service
-	if err := r.Get(ctx, key, &service); err == nil && metav1.IsControlledBy(&service, relay) {
-		endpoint = key.Name
-	} else if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	var deployment appsv1.Deployment
-	if err := r.Get(ctx, key, &deployment); err == nil && metav1.IsControlledBy(&deployment, relay) {
-		available = deployment.Status.AvailableReplicas
-	} else if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return r.setStatus(ctx, relay, false, reason, problem.Error(), endpoint, available, false)
-}
-
 // An apply error makes the current Relay condition unready without claiming
 // that this generation's required resources were reconciled.
 func (r *reconciler) reportApplyFailure(ctx context.Context, relay *v1alpha1.DynamoPoolRelay, operationErr error) error {
@@ -569,20 +530,15 @@ func sourceJSON(namespaces []string, connectionRevision string) string {
 	return string(encoded)
 }
 
-// render returns the Relay's resources and Deployment. A relay with a
-// globalDiscovery block registers with globalDiscovery, the operator's settings,
-// and without them render returns errGlobalDiscoveryNotConfigured.
-func render(
-	relay *v1alpha1.DynamoPoolRelay,
-	namespaces []string,
-	globalDiscovery configv1alpha1.GlobalDiscoveryConfiguration,
-) ([]client.Object, *appsv1.Deployment, error) {
+func render(relay *v1alpha1.DynamoPoolRelay, namespaces []string) ([]client.Object, *appsv1.Deployment, error) {
 	name := multicluster.PoolRelayServiceName(relay.Name)
 	if problems := validation.IsDNS1035Label(name); len(problems) != 0 {
 		return nil, nil, fmt.Errorf("DGD name %q cannot produce a valid <dgd>-pool-relay Service name %q: %s", relay.Name, name, strings.Join(problems, "; "))
 	}
 	clusterID := relay.Spec.ClusterID
-	if clusterID == "" || configvalidation.HasSurroundingSpace(clusterID) {
+	if clusterID == "" || strings.TrimFunc(clusterID, func(r rune) bool {
+		return unicode.IsSpace(r) || r >= '\x1c' && r <= '\x1f'
+	}) != clusterID {
 		return nil, nil, fmt.Errorf("clusterId must be non-empty and have no surrounding whitespace")
 	}
 	if relay.Spec.PodTemplate == nil {
@@ -634,28 +590,9 @@ func render(
 		return nil, nil, err
 	}
 
-	// The controller's Pod labels win, and the podTemplate cannot change them.
-	podLabels := maps.Clone(podTemplate.Labels)
-	if podLabels == nil {
-		podLabels = map[string]string{}
-	}
-	for key, value := range labels {
-		if supplied, exists := podLabels[key]; exists && supplied != value {
-			return nil, nil, fmt.Errorf("podTemplate label %s is reserved for the Relay controller", key)
-		}
-		podLabels[key] = value
-	}
-	podLabels["nvidia.com/dynamo-discovery-backend"] = "kubernetes"
-	podLabels["nvidia.com/dynamo-discovery-enabled"] = "true"
-
-	// The registration comes after every spec check, so that only an otherwise
-	// valid relay waits for the operator's settings.
+	// A relay with a globalDiscovery block registers its pool.
 	if relay.Spec.GlobalDiscovery != nil {
-		registration, err := registrationEnv(relay, globalDiscovery)
-		if err != nil {
-			return nil, nil, err
-		}
-		env = append(env, registration...)
+		env = append(env, registrationEnv(relay)...)
 	}
 	env = append(env, userEnv...)
 	main := &podTemplate.Spec.Containers[mainIndex]
@@ -681,6 +618,18 @@ func render(
 	service := &corev1.Service{ObjectMeta: *metadata.DeepCopy(), Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, Selector: labels, Ports: []corev1.ServicePort{{Name: "grpc", Port: relayPort, TargetPort: intstr.FromString("grpc"), Protocol: corev1.ProtocolTCP}}}}
 	service.Labels["nvidia.com/dynamo-discovery-backend"] = "kubernetes"
 	service.Labels["nvidia.com/dynamo-discovery-enabled"] = "true"
+	podLabels := maps.Clone(podTemplate.Labels)
+	if podLabels == nil {
+		podLabels = map[string]string{}
+	}
+	for key, value := range labels {
+		if supplied, exists := podLabels[key]; exists && supplied != value {
+			return nil, nil, fmt.Errorf("podTemplate label %s is reserved for the Relay controller", key)
+		}
+		podLabels[key] = value
+	}
+	podLabels["nvidia.com/dynamo-discovery-backend"] = "kubernetes"
+	podLabels["nvidia.com/dynamo-discovery-enabled"] = "true"
 	probeHandler := corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: relayPort, Service: new("dynamo.kvrelay.v1.KvEventRelay")}}
 	container := *main.DeepCopy()
 	container.Command = []string{"python3", "-m", "dynamo.pool_relay"}
@@ -727,34 +676,26 @@ var registrationEnvNames = []string{
 }
 
 // registrationEnv returns the settings that register the relay's pool as
-// <clusterId>/<namespace>/<name>, or errGlobalDiscoveryNotConfigured for a relay
-// that is otherwise valid while the operator has no settings, which validation
-// keeps to both fields or neither. relay.Spec.GlobalDiscovery must be set.
-func registrationEnv(
-	relay *v1alpha1.DynamoPoolRelay,
-	settings configv1alpha1.GlobalDiscoveryConfiguration,
-) ([]corev1.EnvVar, error) {
-	// The pool key's fields hold no slash or control character, as the Relay checks.
-	clusterID := relay.Spec.ClusterID
-	if strings.Contains(clusterID, "/") || strings.ContainsFunc(clusterID, unicode.IsControl) {
-		return nil, fmt.Errorf("clusterId %q cannot name a routing pool: it holds a slash or a control character", clusterID)
-	}
-	if settings.URL == "" {
-		return nil, errGlobalDiscoveryNotConfigured
-	}
+// <clusterId>/<namespace>/<name>. relay.Spec.GlobalDiscovery must be set, and
+// the schema then keeps slashes and control characters out of the cluster ID.
+func registrationEnv(relay *v1alpha1.DynamoPoolRelay) []corev1.EnvVar {
+	// The pool always registers at the URL, and in a region only when one is set.
+	globalDiscovery := relay.Spec.GlobalDiscovery
 	env := []corev1.EnvVar{
-		{Name: "DYN_RELAY_GLOBAL_DISCOVERY_URL", Value: settings.URL},
-		{Name: "DYN_RELAY_ROUTING_POOL", Value: clusterID + "/" + relay.Namespace + "/" + relay.Name},
-		{Name: "DYN_RELAY_ROUTING_POOL_REGION", Value: settings.Region},
+		{Name: "DYN_RELAY_GLOBAL_DISCOVERY_URL", Value: globalDiscovery.URL},
+		{Name: "DYN_RELAY_ROUTING_POOL", Value: relay.Spec.ClusterID + "/" + relay.Namespace + "/" + relay.Name},
+	}
+	if globalDiscovery.Region != "" {
+		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_REGION", Value: globalDiscovery.Region})
 	}
 
-	// The schema keeps commas, white space and repeats out of the frontends, a set
-	// whose order must not roll the Relay.
-	if frontends := relay.Spec.GlobalDiscovery.Frontends; len(frontends) > 0 {
+	// The schema keeps commas, surrounding white space and repeats out of the
+	// frontends, a set whose order must not roll the Relay.
+	if frontends := globalDiscovery.Frontends; len(frontends) > 0 {
 		sorted := slices.Sorted(slices.Values(frontends))
 		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_FRONTENDS", Value: strings.Join(sorted, ",")})
 	}
-	return env, nil
+	return env
 }
 
 func validateRelayPodTemplate(podTemplate *corev1.PodTemplateSpec, reserved map[string]bool) (int, []corev1.EnvVar, error) {

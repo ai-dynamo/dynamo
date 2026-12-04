@@ -59,32 +59,64 @@ spec:
               description: DynamoPoolRelaySpec configures Relay Pods for the DGD with the same name and namespace.
               properties:
                 clusterId:
-                  description: ClusterID is the Relay's stable logical cluster ID across restarts.
+                  description: |-
+                    ClusterID is the Relay's stable logical cluster ID across restarts. With
+                    globalDiscovery, it names the pool, so it cannot contain a slash or a control
+                    character.
                   maxLength: 128
                   minLength: 1
                   pattern: ^[^[:space:]\p{Z}\x85\x1c-\x1f](.*[^[:space:]\p{Z}\x85\x1c-\x1f])?$
                   type: string
                 globalDiscovery:
                   description: |-
-                    GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with the
-                    operator's Global Discovery Service, so that Global Routers send it requests.
-                    Unset, the operator sets no registration env. Set, it reserves the env names that
-                    the "Deploy the Pool Relay" guide lists; until the operator has a Global Discovery
-                    URL and region, the Relay is left as it is and reported unready.
+                    GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with a
+                    Global Discovery Service, so that Global Routers send it requests. Unset, the
+                    operator sets no registration env. Set, it reserves the env names that the
+                    "Deploy the Pool Relay" guide lists.
                   properties:
                     frontends:
                       description: |-
                         Frontends are the HTTP(S) URLs that Global Routers send the pool's
-                        requests to. Only a Global Discovery Service that takes pools from
+                        requests to, each absolute, with a host, and with no comma or surrounding
+                        white space. Only a Global Discovery Service that takes pools from
                         registrations, rather than from MCS, needs them.
                       items:
                         maxLength: 512
-                        pattern: ^https?://(([A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?[.])*([0-9]*[A-Za-z]([-A-Za-z0-9]*[A-Za-z0-9])?|[0-9]+-[-A-Za-z0-9]*[A-Za-z0-9])|((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])|\[[0-9A-Fa-f:.]+\])(:(6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[1-9][0-9]{0,3}))?([/?#][^\p{Cc}\p{Z},]*)?$
                         type: string
                       maxItems: 16
                       type: array
                       x-kubernetes-list-type: set
+                    region:
+                      description: |-
+                        Region is the region that the pool registers in, with no surrounding white
+                        space. A Global Discovery Service that finds pools through MCS takes their
+                        regions from MCS instead.
+                      minLength: 1
+                      type: string
+                      x-kubernetes-validations:
+                        - message: region must not have surrounding whitespace
+                          rule: self == self.trim() && !self.matches(r'^[\x1c-\x1f]|[\x1c-\x1f]$')
+                    url:
+                      description: |-
+                        URL is the root of the Global Discovery Service, an absolute HTTP(S) URL with
+                        a host.
+                      type: string
+                      x-kubernetes-validations:
+                        - message: must be an absolute HTTP(S) URL with a hostname
+                          rule: isURL(self) && url(self).getScheme() in ['http', 'https'] && size(url(self).getHostname()) > 0
+                  required:
+                    - url
                   type: object
+                  x-kubernetes-validations:
+                    - fieldPath: .frontends
+                      message: each frontend must be an absolute HTTP(S) URL with a hostname
+                      rule: '!has(self.frontends) || self.frontends.all(f, isURL(f) && url(f).getScheme() in [''http'', ''https''] && size(url(f).getHostname()) > 0)'
+                    - fieldPath: .frontends
+                      message: frontends must not contain a comma, which separates them in the Relay's settings
+                      rule: '!has(self.frontends) || self.frontends.all(f, !f.contains('',''))'
+                    - fieldPath: .frontends
+                      message: frontends must not have surrounding whitespace, which the Relay strips
+                      rule: '!has(self.frontends) || self.frontends.all(f, f == f.trim())'
                 podTemplate:
                   description: |-
                     PodTemplate configures Relay Pods. Its main container needs an image with
@@ -8545,6 +8577,10 @@ spec:
                 - clusterId
                 - podTemplate
               type: object
+              x-kubernetes-validations:
+                - fieldPath: .clusterId
+                  message: clusterId cannot contain '/' or control characters when globalDiscovery is set
+                  rule: '!has(self.globalDiscovery) || !self.clusterId.matches(r''[/\p{Cc}]'')'
             status:
               description: DynamoPoolRelayStatus reports listener availability. It does not report KV or model readiness.
               properties:
@@ -8554,11 +8590,14 @@ spec:
                   type: integer
                 conditions:
                   description: |-
-                    Conditions includes Ready, whose reason is ListenerAvailable, DeploymentProgressing,
-                    DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
-                    InvalidConfiguration, GlobalDiscoveryNotConfigured, ReconcileFailed, or
-                    ResourceOwnershipConflict. With multi-cluster export configured, it also includes
-                    Exported, whose reasons the "Deploy the Pool Relay" guide lists.
+                    Conditions includes Ready for listener availability, not model or KV readiness.
+                    Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound,
+                    DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
+                    InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict.
+                    With multi-cluster export configured, Conditions also includes Exported: True
+                    with reason Exported once the pool's Services are exported, or False with
+                    reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong,
+                    NoFrontend, ClusterIDMismatch, or ExportFailed.
                   items:
                     description: Condition contains details for one aspect of the current state of this API Resource.
                     properties:
