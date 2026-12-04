@@ -90,6 +90,7 @@ module.exports = async function rerunFailedCI({ github, context, core, glamrCiRe
     ...repo, state: 'open', head: pull.head.label, per_page: 100,
   }).then(open => open.length === 1 && open[0].number === issue.number, error => {
     core.warning(`Could not list open PRs for this head branch (HTTP ${error.status ?? 'unknown'}).`);
+    messages.push('Could not check this branch for other open PRs. Any run without PR links was skipped. Post a new command to try again.');
     return false;
   });
   for (const run of runs) {
