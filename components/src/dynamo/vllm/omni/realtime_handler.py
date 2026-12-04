@@ -198,7 +198,7 @@ class SessionConnection:
             session = client_event.get("session")
             patch = without_turn_detection(session)
             self._config.update(patch)
-            if self._session is not None and patch:
+            if self._session is not None and not self._session.closed and patch:
                 await self._session.update(patch)
             await self.out.put(realtime_events.session_updated_event(session))
         elif event_type == "input_audio_buffer.append":
@@ -230,7 +230,7 @@ class SessionConnection:
         elif event_type == "input_audio_buffer.clear":
             # Discards uncommitted input. Committed turns have already been
             # answered: a commit runs its turn before the next event.
-            if self._session is not None:
+            if self._session is not None and not self._session.closed:
                 await self._session.clear_input()
         else:
             # Events not used by this bridge remain non-fatal.
@@ -307,20 +307,38 @@ class SessionConnection:
                 # session closes.
                 if self.answers_commit(event):
                     self._turn_done.set()
+            # The engine ended the session before the response finished: on
+            # engine death, or when a runtime failure closes it inside the
+            # engine. Both end the stream without an error event.
+            reason = getattr(session, "close_reason", None) or "closed"
+            message = f"duplex session ended during the response: {reason}"
+            await self.fail_response(message)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - surface engine errors on the wire
             logger.exception(
                 "realtime omni [%s]: session failed: %s", self._context.id(), exc
             )
-            if self._response_id is not None and not self._context.is_stopped():
-                await self.out.put(
-                    realtime_events.server_error_event(GENERATION_ERROR_CODE, str(exc))
-                )
-                await self.out.put(self.response_failed_event(self._response_id))
+            await self.fail_response(str(exc))
         finally:
             self._response_id = None
             self._turn_done.set()
+
+    async def fail_response(self, message: str) -> None:
+        """End the response in progress, if any, with ``error`` and
+        ``response.done(status=failed)``, so it reaches a terminal state."""
+        if self._response_id is None or self._context.is_stopped():
+            return
+        logger.warning(
+            "realtime omni [%s]: response %s failed: %s",
+            self._context.id(),
+            self._response_id,
+            message,
+        )
+        await self.out.put(
+            realtime_events.server_error_event(GENERATION_ERROR_CODE, message)
+        )
+        await self.out.put(self.response_failed_event(self._response_id))
 
     def answers_commit(self, event: Any) -> bool:
         if isinstance(event, ResponseDone):

@@ -48,6 +48,7 @@ pytestmark = [
     pytest.mark.multimodal,
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
+    pytest.mark.timeout(30),
 ]
 
 MODEL_NAME = "omni-realtime-unit"
@@ -75,8 +76,9 @@ class _FakeSession:
     two audio deltas and preceded by a transcript delta. ``response.created``
     is emitted while the commit is handled and the rest of the response a
     moment later, so client events can arrive while it runs. ``fail`` makes the
-    response end with ``status: failed`` after an engine error; ``hang`` leaves
-    it in progress.
+    response end with ``status: failed`` after an engine error; ``drop`` makes
+    the engine close the session mid-response, as on engine death; ``hang``
+    leaves it in progress.
 
     Like the engine, the session counts audio it sent as still playing until
     ``ack_playback`` covers it, and drops input while it plays. A commit then
@@ -84,13 +86,19 @@ class _FakeSession:
     """
 
     def __init__(
-        self, text: str = "hello", fail: bool = False, hang: bool = False
+        self,
+        text: str = "hello",
+        fail: bool = False,
+        drop: bool = False,
+        hang: bool = False,
     ) -> None:
         self.text = text
         self.fail = fail
+        self.drop = drop
         self.hang = hang
         self.commands: list[tuple] = []
         self.closed = False
+        self.close_reason: str | None = None
         self._pending = b""
         self._unacked_ms = 0
         self._events: asyncio.Queue = asyncio.Queue()
@@ -128,6 +136,10 @@ class _FakeSession:
         if self.fail:
             put(ErrorEvent(code="internal_error", message="boom"))
             put(ResponseDone(response_id=rid, response={"id": rid, "status": "failed"}))
+            return
+        if self.drop:
+            self.closed, self.close_reason = True, "engine_dead"
+            put(SessionClosed(reason="engine_dead"))
             return
         half = len(audio) // 4 * 2
         for chunk in (audio[:half], audio[half:]):
@@ -205,12 +217,13 @@ def _make_handler(engine, **kwargs):
     return RealtimeOmniHandler(engine_client=engine, model_name=MODEL_NAME, **kwargs)
 
 
-async def _drive(handler, events, context):
-    async def request_stream():
-        for ev in events:
-            yield ev
+async def _iter(events):
+    for ev in events:
+        yield ev
 
-    return [event async for event in handler.generate(request_stream(), context)]
+
+async def _drive(handler, events, context):
+    return [event async for event in handler.generate(_iter(events), context)]
 
 
 def _audio_b64(n: int = 16) -> str:
@@ -381,17 +394,31 @@ def test_turn_responses_forwarded_in_order():
     assert first_done < second_created
 
 
-def test_engine_failure_emits_error_and_failed_response_done():
+@pytest.mark.parametrize(
+    "session_kwargs, code, message",
+    [
+        # The engine reports an error and ends the response as failed.
+        ({"fail": True}, "internal_error", "boom"),
+        # The engine closes the session mid-response with no error event.
+        ({"drop": True}, "omni_generation_error", "engine_dead"),
+    ],
+    ids=["failed_response", "session_closed_mid_response"],
+)
+def test_engine_failure_emits_error_and_failed_response_done(
+    session_kwargs, code, message
+):
     # A failed response surfaces a top-level `error` event (human readable, but
     # no response_id) AND a terminal response.done(status=failed) so the
     # in-progress response closes and is correlatable by response id.
-    handler = _make_handler(_FakeEngine(fail=True))
+    handler = _make_handler(_FakeEngine(**session_kwargs))
     events = [
         {"type": "session.update", "session": {"model": MODEL_NAME}},
         {"type": "input_audio_buffer.append", "audio": _audio_b64()},
         {"type": "input_audio_buffer.commit"},
     ]
-    out = asyncio.run(_drive(handler, events, _FakeContext()))
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
     types = [e["type"] for e in out]
 
     response_id = next(e for e in out if e["type"] == "response.created")["response"][
@@ -400,8 +427,8 @@ def test_engine_failure_emits_error_and_failed_response_done():
 
     errors = [e for e in out if e["type"] == "error"]
     assert len(errors) == 1
-    assert errors[0]["error"]["code"] == "internal_error"
-    assert errors[0]["error"]["message"] == "boom"
+    assert errors[0]["error"]["code"] == code
+    assert message in errors[0]["error"]["message"]
 
     done = next(e for e in out if e["type"] == "response.done")
     assert done["response"]["id"] == response_id  # correlatable, unlike `error`
@@ -434,11 +461,6 @@ def test_teardown_closes_the_session():
     session = engine.sessions[0]
     assert session.closed
     assert ("cancel_response",) in session.commands
-
-
-async def _iter(events):
-    for ev in events:
-        yield ev
 
 
 def test_session_capacity_rejection_ends_the_connection():
