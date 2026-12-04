@@ -44,6 +44,13 @@ from dynamo.common.utils.prometheus import (
     register_engine_metrics_callback,
 )
 from dynamo.common.utils.runtime import create_runtime
+from dynamo.common.utils.structural_tag import (
+    TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY as TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+)
+from dynamo.common.utils.structural_tag import (
+    publish_vllm_structural_tag_backend,
+    publish_vllm_structural_tag_reasoning_policy,
+)
 from dynamo.common.utils.topology import (
     TopologyConfig,
     apply_topology_config,
@@ -64,18 +71,14 @@ from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
 from dynamo.vllm.worker_factory import WorkerFactory
 
 from . import envs
-from .args import (
-    Config,
-    _uses_dynamo_connector,
-    configure_rl_logprobs_mode,
-    parse_args_with_model_fetch,
-)
+from .args import Config, configure_rl_logprobs_mode, parse_args_with_model_fetch
 from .backend_args import _configured_artifact_router_profile
 from .cache_info import get_configured_kv_event_block_size
 from .capacity import (
     get_metrics_model_name,
     get_spec_decode_runtime_data,
     per_rank_kv_blocks,
+    publish_vllm_max_logprobs,
     publish_vllm_token_budget,
 )
 from .constants import MX_LOAD_FORMATS
@@ -120,9 +123,6 @@ configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 shutdown_endpoints: list = []
 SPEC_DECODE_RUNTIME_KEY = "spec_decode"
-TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY = (
-    "tool_call_structural_tag_excludes_reasoning"
-)
 LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY = "llguidance_lark_grammar"
 
 
@@ -154,27 +154,6 @@ def should_prefetch_model(config: Config) -> bool:
     if os.path.exists(config.model):
         return False
     return not uses_modelexpress_load_format(config)
-
-
-def publish_vllm_structural_tag_reasoning_policy(
-    runtime_config: ModelRuntimeConfig, vllm_config: VllmConfig
-) -> None:
-    """Tell the frontend whether the vLLM tool tag must exclude reasoning.
-
-    vLLM delays its tool grammar only when reasoning constraints are disabled
-    *and* its engine-side reasoning parser can detect the end of reasoning. In
-    that case, the frontend tag must not model the reasoning block again.
-
-    Otherwise, keep the frontend's compatibility behavior so its response
-    parser can close the prompt-injected reasoning block before parsing tools.
-    """
-    structured_outputs_config = vllm_config.structured_outputs_config
-    enable_in_reasoning = structured_outputs_config.enable_in_reasoning
-    has_reasoning_parser = bool(structured_outputs_config.reasoning_parser)
-    runtime_config.set_engine_specific(
-        TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
-        json.dumps(has_reasoning_parser and not enable_in_reasoning),
-    )
 
 
 def configure_muse_structural_tag_reasoning(
@@ -520,12 +499,12 @@ def _resolve_image_token_id(config: Config, vllm_config: VllmConfig) -> Optional
 
     Resolved via the SAME Rust logic the frontend uses
     (`dynamo._core.resolve_routing_image_token_id` ->
-    `mm_routing::image::resolve_routing_tokens`), returning `chat_placeholder_token_id`
+    `mm_routing::image::resolve_routing_tokens`), returning the image placeholder id
     so the KV-event normalizer keys on the identical token the frontend
     substitutes `pad_value` over — no per-family drift between the two.
 
     Returns None when the bindings lack the `mm-routing` feature or the model
-    isn't in the MM-routing registry — in both cases the frontend also skips MM
+    family has no Rust image counter — in both cases the frontend also skips MM
     routing, so a worker-side no-op is consistent (events pass through).
     """
     try:
@@ -574,8 +553,6 @@ def setup_kv_event_publisher(
     config: Config,
     generate_endpoint: Endpoint,
     vllm_config: VllmConfig,
-    consolidator_enabled: bool = False,
-    consolidator_port: Optional[int] = 5558,
 ) -> Optional[list[KvEventPublisher]]:
     """
     list[KvEventPublisher] | None
@@ -585,8 +562,6 @@ def setup_kv_event_publisher(
         config: Worker configuration
         generate_endpoint: Endpoint for worker ID
         vllm_config: vLLM configuration
-        consolidator_enabled: If True, subscribe to kv eventconsolidator's ZMQ endpoint
-        consolidator_port: Port where kv event consolidator publishes (default: 5558)
 
     Returns:
         List of KvEventPublisher instances (one per dp_rank) if prefix caching is enabled, None otherwise.
@@ -617,21 +592,14 @@ def setup_kv_event_publisher(
     video_token_id = _resolve_video_token_id(vllm_config)
 
     for dp_rank in range(dp_start, dp_start + dp_size):
-        if consolidator_enabled:
-            # TODO: Use different port for each dp_rank once KVBM supports DP
-            zmq_endpoint = f"tcp://127.0.0.1:{consolidator_port}"
-            logger.info(
-                f"KV event publisher for dp_rank={dp_rank} subscribing to consolidator at {zmq_endpoint}"
-            )
-        else:
-            # Each dp_rank publishes to a different port
-            zmq_endpoint = ZmqEventPublisher.offset_endpoint_port(
-                config.engine_args.kv_events_config.endpoint,
-                data_parallel_rank=dp_rank,
-            ).replace("*", "127.0.0.1")
-            logger.info(
-                f"KV event publisher for dp_rank={dp_rank} subscribing to vLLM at {zmq_endpoint}"
-            )
+        # Each dp_rank publishes to a different port
+        zmq_endpoint = ZmqEventPublisher.offset_endpoint_port(
+            config.engine_args.kv_events_config.endpoint,
+            data_parallel_rank=dp_rank,
+        ).replace("*", "127.0.0.1")
+        logger.info(
+            f"KV event publisher for dp_rank={dp_rank} subscribing to vLLM at {zmq_endpoint}"
+        )
 
         kv_publisher = KvEventPublisher(
             endpoint=generate_endpoint,
@@ -820,25 +788,6 @@ def setup_vllm_engine(
     disable_hybrid_kv_cache_manager_for_incompatible_pd_connector(vllm_config)
     default_sampling_params = vllm_config.model_config.get_diff_sampling_param()
 
-    # Set up consolidator endpoints if KVBM (DynamoConnector) is enabled
-    consolidator_endpoints = None
-    if _uses_dynamo_connector(config.engine_args):
-        try:
-            from kvbm.vllm_integration.consolidator_config import (
-                get_consolidator_endpoints,
-            )
-
-            consolidator_endpoints = get_consolidator_endpoints(vllm_config)
-        except Exception as e:
-            logger.warning(
-                f"KVBM connector is enabled but failed to get consolidator endpoints: {e}. "
-                "Continuing without KV event consolidation. "
-                "Ensure 'kvbm' package is installed if this feature is needed."
-            )
-    # Store consolidator endpoints in additional_config (vLLM 0.16+ uses strict
-    # dataclass fields; monkey-patching attributes onto VllmConfig is no longer safe).
-    vllm_config.additional_config["consolidator_endpoints"] = consolidator_endpoints
-
     # Pass runtime-only worker identity to InstrumentedScheduler via the
     # environment so it does not perturb vLLM's config hash.
     if fpm_worker_id is not None:
@@ -1008,11 +957,16 @@ async def register_vllm_model(
             (list of alternative AND-sets).
     """
     runtime_config = ModelRuntimeConfig()
+    max_gpu_lora_count = _base_model_lora_capacity(config, model_type)
+    if max_gpu_lora_count is not None:
+        # Lazy engine reload requires a locally registered adapter path.
+        runtime_config.set_engine_specific("lora_requires_registration", "true")
     publish_json_multimodal_capability(
         runtime_config, model_input, worker_type, config.enable_multimodal
     )
     publish_vllm_structural_tag_reasoning_policy(runtime_config, vllm_config)
     publish_vllm_llguidance_lark_grammar(runtime_config, vllm_config)
+    publish_vllm_structural_tag_backend(runtime_config, vllm_config)
     publish_vllm_qwen_video_processor_contract(runtime_config, vllm_config)
     publish_vllm_nemotron_video_processor_contract(runtime_config, vllm_config)
     dp_range = get_dp_range_for_worker(vllm_config)
@@ -1051,6 +1005,7 @@ async def register_vllm_model(
         publish_vllm_token_budget(
             runtime_config, vllm_config.model_config.max_model_len
         )
+        publish_vllm_max_logprobs(runtime_config, vllm_config.model_config)
 
     # Get runtime configuration from vLLM engine
     logging.info(
@@ -1148,7 +1103,7 @@ async def register_vllm_model(
         # Advertise LoRA capacity on the BASE card so the frontend can place the first
         # adapter onto an idle worker. Decode, aggregated, and prefill workers all serve
         # lifecycle registration; embeddings and classify still do not.
-        max_gpu_lora_count=_base_model_lora_capacity(config, model_type),
+        max_gpu_lora_count=max_gpu_lora_count,
     )
 
 

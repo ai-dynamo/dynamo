@@ -205,3 +205,43 @@ async def test_generate_from_request_adds_to_an_upstream_arrival_stamp(
     stamped, unstamped = dispatched
     assert stamped >= 1500.0
     assert 0.0 <= unstamped < 1500.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_generate_from_request_preserves_binary_bootstrap_uuid(
+    router_runtime, monkeypatch
+):
+    monkeypatch.setenv("DYN_ROUTER_MIN_INITIAL_WORKERS", "1")
+    handoff_id = uuid.uuid4()
+    received = []
+
+    async def record(request, _context=None):
+        received.append(request["bootstrap_info"]["handoff_id"])
+        yield {"token_ids": [1], "finish_reason": "stop"}
+
+    async with _Worker.serve(
+        f"handoff-router-{uuid.uuid4().hex}.worker.generate", record
+    ) as worker:
+        endpoint = router_runtime.endpoint(worker.endpoint_path)
+        await _wait_for_single_instance(endpoint)
+        router = KvRouter(endpoint, 4, KvRouterConfig(use_kv_events=False))
+        for value in (handoff_id.bytes, str(handoff_id)):
+            stream = await router.generate_from_request(
+                {
+                    "model": "test-model",
+                    "token_ids": [1],
+                    "bootstrap_info": {
+                        "bootstrap_host": "localhost",
+                        "bootstrap_port": 8998,
+                        "bootstrap_room": 1,
+                        "handoff_id": value,
+                    },
+                }
+            )
+            async for _ in stream:
+                pass
+
+    assert len(received) == 2
+    assert received[0] == received[1]
+    assert received[0] in (handoff_id.bytes, str(handoff_id))

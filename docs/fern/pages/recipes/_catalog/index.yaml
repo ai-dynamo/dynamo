@@ -38,11 +38,13 @@ recipes:
 - nemotron-3-ultra
 - nemotron-3-super
 - gemma4-31b
+- inkling-2-mini
 - inkling
 - gpt-oss-120b
 - k-exaone-2
 - ax-k2
 - solar-open2-250b
+- ergo
 - muse-spark-open-816b-a42b
 - minimax-m3-1
 - minimax-m3
