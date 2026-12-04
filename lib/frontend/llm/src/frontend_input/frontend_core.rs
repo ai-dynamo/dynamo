@@ -148,8 +148,17 @@ impl LifecycleController {
         self.observer.inflight_count()
     }
 
+    /// End phase 1 with the grace period open connections get to close. The
+    /// first call sets it: an input that exits once the drain has finished calls
+    /// this with zero, and must not replace the coordinator's remaining grace.
     pub(crate) fn finish_drain(&self, remaining_grace: Duration) {
-        let _ = self.drain_done.send(Some(remaining_grace));
+        self.drain_done.send_if_modified(|grace| {
+            if grace.is_some() {
+                return false;
+            }
+            *grace = Some(remaining_grace);
+            true
+        });
         self.stop_token.cancel();
     }
 
@@ -558,4 +567,23 @@ pub(crate) async fn spawn_rl_listener(
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_input_exit_after_the_drain_keeps_the_remaining_grace() {
+        let (lifecycle, controller) = InputLifecycle::new_pair();
+        controller.finish_drain(Duration::from_secs(5));
+        // The input sees the stop token, exits, and reports that it is done.
+        controller.finish_drain(Duration::ZERO);
+
+        assert_eq!(
+            lifecycle.wait_for_drain_complete().await,
+            Duration::from_secs(5)
+        );
+        assert!(lifecycle.shutdown_token().is_cancelled());
+    }
 }
