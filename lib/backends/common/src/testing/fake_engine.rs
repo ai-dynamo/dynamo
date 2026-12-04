@@ -120,7 +120,7 @@ impl LLMEngine for FakeEngine {
     async fn generate(
         &self,
         request: PreprocessedRequest,
-        _ctx: GenerateContext,
+        ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
         if self.state.refuses.load(Ordering::SeqCst) {
             return Err(backend_error(
@@ -136,6 +136,7 @@ impl LLMEngine for FakeEngine {
             let state = self.state.clone();
             return Ok(futures::stream::once(async move {
                 tokio::select! {
+                    _ = ctx.stopped() => Ok(LLMEngineOutput::cancelled()),
                     _ = state.cleaned.notified() => Ok(LLMEngineOutput::cancelled()),
                     _ = state.released.notified() => {
                         Ok(LLMEngineOutput::stop().with_tokens(vec![1]))
@@ -185,5 +186,45 @@ impl LLMEngine for FakeEngine {
         self.state.cleanups.fetch_add(1, Ordering::SeqCst);
         self.state.cleaned.notify_one();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FinishReason;
+    use crate::testing::mock_context;
+
+    #[tokio::test]
+    async fn a_held_request_ends_when_its_context_stops() {
+        let state = Arc::new(FakeEngineState {
+            up: AtomicBool::new(true),
+            model: "test-model".to_string(),
+            ..FakeEngineState::default()
+        });
+        let engine = FakeEngine::new(state);
+        engine.hold_next.store(true, Ordering::SeqCst);
+
+        let context = mock_context();
+        let request = PreprocessedRequest::builder()
+            .model("test-model".to_string())
+            .token_ids(vec![1])
+            .sampling_options(Default::default())
+            .output_options(Default::default())
+            .stop_conditions(Default::default())
+            .build()
+            .unwrap();
+        let stream = engine
+            .generate(request, GenerateContext::new(context.clone(), None))
+            .await
+            .unwrap();
+        context.stop_generating();
+
+        let outputs: Vec<_> = stream.collect().await;
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(
+            outputs[0].as_ref().unwrap().finish_reason,
+            Some(FinishReason::Cancelled)
+        );
     }
 }

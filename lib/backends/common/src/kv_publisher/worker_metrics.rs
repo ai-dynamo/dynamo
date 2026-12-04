@@ -102,13 +102,14 @@ pub struct WorkerMetricsPublisher {
 }
 
 impl WorkerMetricsPublisher {
-    /// Create a publisher with a fresh metrics identity.
+    /// Create a publisher with no endpoint and no published metrics yet.
     pub fn new() -> Result<Self> {
         let (tx, rx) = tokio::sync::watch::channel(HashMap::new());
         Ok(Self { tx, rx })
     }
 
-    /// Publish one rank's load signal; `None` fields are left unchanged.
+    /// Publish one rank's load signal. Each call replaces that rank's whole
+    /// entry, so a `None` field is published as unknown rather than preserved.
     pub fn publish(
         &self,
         dp_rank: Option<DpRank>,

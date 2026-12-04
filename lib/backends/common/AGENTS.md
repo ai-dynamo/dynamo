@@ -552,8 +552,7 @@ leaves `EngineConfig.llm` `None`; `generate()` yields a non-empty all-`Ok`
 stream; 8 interleaved calls complete; cancellation terminates the stream
 within the deadline; and `cleanup()` is idempotent + safe before start.
 
-Also available: `testing::mock_context()` and
-`testing::cancelling_context(after)` for hand-written tests.
+Also available: `testing::mock_context()` for hand-written tests.
 
 ## Key Files
 
@@ -565,7 +564,7 @@ Also available: `testing::mock_context()` and
 | `publisher.rs` | `setup_publishers` — constructs `KvEventPublisher`s + `SnapshotPublisher` from engine bindings; owned by `Worker` until shutdown. |
 | `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` lives here. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
-| `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
+| `run.rs` | `pub fn run(engine, config)` — the token-pipeline entry point used by per-backend `main.rs`. Raw media engines use `Worker::new_raw(engine, config).run(runtime)`, as the Triton sidecar does. Non-generic. |
 | `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value), its parser, and `resolve_structural_tag`. |
 | `args.rs` | `CommonArgs`, the worker command-line flags a backend binary flattens; `dynamo-sidecar-common`'s `SidecarArgs` flattens it for gRPC sidecars. |
 | `disagg.rs` | `DisaggregationMode` enum (`Aggregated` / `Prefill` / `Decode` / `Encode`) with `clap::ValueEnum` derive. `registration_component()` is the component a role registers under. |

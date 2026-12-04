@@ -1432,8 +1432,8 @@ What it asserts:
 | `cleanup()` succeeds twice (idempotent) | `SecondCleanupFailed` |
 | `cleanup()` on a never-started engine succeeds | `CleanupWithoutStartFailed` |
 
-For tests that don't need a real engine, use `testing::mock_context()`
-or `testing::cancelling_context(after)` to drive `generate` manually.
+For tests that don't need a real engine, use `testing::mock_context()` to
+drive `generate` manually.
 
 ### Rust Step 8: Run it locally
 
@@ -1522,7 +1522,7 @@ Before shipping:
   lifecycle internals (signal handling, graceful shutdown, model
   registration).
 - [Conformance kit](https://github.com/ai-dynamo/dynamo/blob/main/lib/backends/common/src/testing.rs) —
-  `run_conformance`, `mock_context`, `cancelling_context`.
+  `run_conformance`, `mock_context`.
 - [Mocker backend](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/mocker/rust-backend.md) — example user guide.
 - [Python sibling](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/common/backend/README.md)
   — Python ABC layered over this crate.

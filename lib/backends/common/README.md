@@ -302,8 +302,7 @@ The kit asserts:
 | `cleanup()` succeeds twice (idempotent) | `SecondCleanupFailed` |
 | `cleanup()` on a never-started engine succeeds | `CleanupWithoutStartFailed` |
 
-`testing::mock_context()` and `testing::cancelling_context(after)` are
-available for hand-written tests.
+`testing::mock_context()` is available for hand-written tests.
 
 ## Telemetry
 
