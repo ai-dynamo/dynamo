@@ -172,7 +172,7 @@ The fields add five reasons to `dynamo_planner_load_scaling_decision` (`scale_co
 | A large fleet drops a replica on one low latency estimate | `load_scale_down_hold_share_ticks` | `0.25` | Load-based scaling |
 | A pool loses several replicas faster than requests finish | `load_scale_down_spacing_request_factor` | `0.5` | Throughput scaling on, a request duration from the metrics source |
 | Replicas are removed while traffic ramps up | `load_scale_down_min_completion_ratio` | `0.5` | Throughput scaling on |
-| An aggregated fleet sits at the GPU ceiling with measured ITL well under target | `load_agg_itl_estimate` | `expected` | Load-based scaling, `mode: agg` |
+| An aggregated fleet sits at the GPU ceiling with measured ITL well under target | `load_agg_itl_estimate` | `expected` | Load-based scaling, `mode: agg`, vLLM, TensorRT-LLM or mocker workers with one data-parallel rank each |
 | Latency is over target at the replica count that throughput scaling sizes | `throughput_target_utilization` | `0.85` | Throughput scaling |
 | Throughput scaling sizes from a capacity that misses the SLA | `throughput_require_eligible_capacity` | `true` | Throughput scaling |
 | The throughput floor holds replicas that load-based scaling would release | `throughput_mode` | `feedforward` | Both loops, a reliable idle signal from the engines |

@@ -435,6 +435,34 @@ struct PendingFpm {
     passes: PassCounts,
 }
 
+/// Per-rank state of a publisher task: the frame counter and the pass totals.
+#[derive(Default)]
+struct RankStamper {
+    counter: i64,
+    passes: PassCounts,
+}
+
+impl RankStamper {
+    /// Number `snapshot`, count it if it is a completed decode pass, and
+    /// attach the totals so far.
+    fn stamp(
+        &mut self,
+        snapshot: ForwardPassSnapshot,
+        iteration_id: Option<u64>,
+        dp_rank: u32,
+    ) -> PendingFpm {
+        self.counter += 1;
+        self.passes.note(&snapshot);
+        PendingFpm {
+            snapshot,
+            iteration_id,
+            dp_rank,
+            counter_id: self.counter,
+            passes: self.passes,
+        }
+    }
+}
+
 /// Live FPM sink that forwards snapshots to the `FpmDirectPublisher`'s
 /// internal serialization pipeline via an mpsc channel.
 struct LiveFpmSink {
@@ -563,8 +591,7 @@ impl FpmDirectPublisher {
             let newest_frame_ms = newest_frame_ms.clone();
 
             rt.spawn(async move {
-                let mut counter: i64 = 0;
-                let mut passes = PassCounts::default();
+                let mut stamper = RankStamper::default();
                 let mut own_frame = Duration::ZERO;
                 let heartbeat_sleep = tokio::time::sleep(IDLE_HEARTBEAT_INTERVAL);
                 tokio::pin!(heartbeat_sleep);
@@ -603,15 +630,7 @@ impl FpmDirectPublisher {
                         }
                     };
 
-                    counter += 1;
-                    passes.note(&snapshot);
-                    let _ = pub_tx.send(PendingFpm {
-                        snapshot,
-                        iteration_id,
-                        dp_rank,
-                        counter_id: counter,
-                        passes,
-                    });
+                    let _ = pub_tx.send(stamper.stamp(snapshot, iteration_id, dp_rank));
                 }
             });
         }
@@ -932,6 +951,42 @@ mod tests {
         let frame: HashMap<String, serde_json::Value> = rmp_serde::from_slice(&buffer).unwrap();
         assert_eq!(frame["num_decode_only_passes"], 2);
         assert_eq!(frame["num_mixed_passes"], 1);
+    }
+
+    /// Each frame a rank task sends carries the next counter and the pass
+    /// totals including that frame; heartbeats carry the totals unchanged.
+    #[test]
+    fn rank_stamper_attaches_running_pass_totals() {
+        let pass = |num_decode_requests, sum_prefill_tokens| ForwardPassSnapshot {
+            num_decode_requests,
+            sum_prefill_tokens,
+            wall_time_secs: 0.01,
+            ..Default::default()
+        };
+        let mut stamper = RankStamper::default();
+        let sent: Vec<(i64, PassCounts)> = [
+            pass(4, 0),
+            pass(3, 512),
+            ForwardPassSnapshot::default(),
+            pass(4, 0),
+        ]
+        .into_iter()
+        .map(|snapshot| {
+            let frame = stamper.stamp(snapshot, None, 2);
+            assert_eq!(frame.dp_rank, 2);
+            (frame.counter_id, frame.passes)
+        })
+        .collect();
+        let counts = |decode_only, mixed| PassCounts { decode_only, mixed };
+        assert_eq!(
+            sent,
+            vec![
+                (1, counts(1, 0)),
+                (2, counts(1, 1)),
+                (3, counts(1, 1)),
+                (4, counts(2, 1)),
+            ]
+        );
     }
 
     /// Verify all 7 expected field names appear in scheduled_requests and

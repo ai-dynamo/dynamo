@@ -288,6 +288,13 @@ def test_counts_continue_across_heartbeats_and_restart_after_a_drop():
         _mean(0.5, 0.010, 0.045)
     )
 
+    # A tick without w0 drops its baseline: its next totals only set one.
+    _load_tick(model, [[_clean("w1")]])
+    _load_tick(model, [[_clean("w0", counts=(3, 9))]])
+    assert model.get_scheduled_decode_itl(QUERY, expected=True) == pytest.approx(
+        _mean(0.5, 0.010, 0.045)
+    )
+
 
 def test_no_counted_decode_pass_falls_back_to_the_default_estimate():
     never_tuned, _ = _model()
