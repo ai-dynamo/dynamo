@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use anyhow::{Context, ensure};
 use dynamo_protocols::types::{
     ChatCompletionMessageToolCallChunk, ChatCompletionToolChoiceOption, ChatCompletionToolType,
-    FunctionType,
+    FunctionCallStream, FunctionType,
 };
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::{Stream, StreamExt};
@@ -58,7 +58,9 @@ pub struct ToolAllowlist(HashSet<String>);
 
 enum CallState {
     Unnamed(ChatCompletionMessageToolCallChunk),
-    Named(String),
+    /// The approved identity, without arguments, so the state does not grow
+    /// with the stream and later fragments follow the dispatch merge policy.
+    Named(ChatCompletionMessageToolCallChunk),
 }
 
 impl AllowedToolsRequest {
@@ -241,7 +243,7 @@ impl ToolAllowlist {
             Entry::Vacant(entry) => {
                 if let Some(name) = name {
                     self.check_name(name, true)?;
-                    entry.insert(CallState::Named(name.clone()));
+                    entry.insert(CallState::Named(identity(call)));
                 } else {
                     entry.insert(CallState::Unnamed(std::mem::take(call)));
                     return Ok(false);
@@ -249,23 +251,27 @@ impl ToolAllowlist {
             }
             Entry::Occupied(mut entry) => match entry.get_mut() {
                 CallState::Named(approved) => {
-                    if let Some(name) = name {
-                        ensure!(
-                            name == approved,
-                            "Backend changed the name of an allowed_tools call"
+                    let repeats_name = name.is_some();
+                    // Dispatch drops a call whose identity changes, so stop the
+                    // stream before ordinary SSE delivers the changed fragment.
+                    if let ToolCallMergeOutcome::IdentityConflict { field } =
+                        merge_tool_call_chunk(approved, identity(call))
+                    {
+                        anyhow::bail!(
+                            "Backend changed {} of an allowed_tools call",
+                            field.as_str()
                         );
-                        if let Some(function) = &mut call.function {
-                            function.name = None;
-                        }
+                    }
+                    if repeats_name && let Some(function) = &mut call.function {
+                        function.name = None;
                     }
                 }
                 CallState::Unnamed(pending) => {
                     if let Some(name) = name {
                         self.check_name(name, true)?;
-                        let approved = name.clone();
                         merge_unnamed_fragment(pending, std::mem::take(call))?;
                         *call = std::mem::take(pending);
-                        entry.insert(CallState::Named(approved));
+                        entry.insert(CallState::Named(identity(call)));
                     } else {
                         merge_unnamed_fragment(pending, std::mem::take(call))?;
                         return Ok(false);
@@ -292,4 +298,20 @@ fn merge_unnamed_fragment(
         );
     }
     Ok(())
+}
+
+fn identity(call: &ChatCompletionMessageToolCallChunk) -> ChatCompletionMessageToolCallChunk {
+    ChatCompletionMessageToolCallChunk {
+        index: call.index,
+        id: call.id.clone(),
+        r#type: call.r#type.clone(),
+        function: Some(FunctionCallStream {
+            name: call
+                .function
+                .as_ref()
+                .and_then(|function| function.name.clone()),
+            arguments: None,
+        }),
+        custom: None,
+    }
 }

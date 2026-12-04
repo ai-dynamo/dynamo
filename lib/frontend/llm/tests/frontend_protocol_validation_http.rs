@@ -1909,7 +1909,30 @@ async fn chat_allowed_tools_blocks_disallowed_or_conflicting_backend_calls() {
             .as_mut()
             .unwrap()[0]
             .id = Some("conflicting-id".to_string());
-        let svc = HarnessService::start([script.clone(), script, conflicting]).await;
+        // The ID changes after the name was approved and before the arguments
+        // complete, so the named fragment may reach the client but the changed
+        // one must not.
+        let mut changed_after_naming = chat_allowed_tools_script("lookup");
+        let mut changed = changed_after_naming[2].clone();
+        let named = &mut changed_after_naming[2].data.as_mut().unwrap().inner.choices[0];
+        named.finish_reason = None;
+        named.delta.tool_calls.as_mut().unwrap()[0]
+            .function
+            .as_mut()
+            .unwrap()
+            .arguments = None;
+        changed.data.as_mut().unwrap().inner.choices[0]
+            .delta
+            .tool_calls = Some(vec![
+            serde_json::from_value(
+                json!({"index": 0, "id": "conflicting-id", "function": {"arguments": "}"}}),
+            )
+            .unwrap(),
+        ]);
+        changed_after_naming.push(changed);
+        let svc =
+            HarnessService::start([script.clone(), script, conflicting, changed_after_naming])
+                .await;
         for stream in [false, true, true] {
             let response = post_json(
                 &svc,
@@ -1941,6 +1964,30 @@ async fn chat_allowed_tools_blocks_disallowed_or_conflicting_backend_calls() {
                 assert!(body.get("choices").is_none(), "{body}");
             }
         }
+        let response = post_json(
+            &svc,
+            "/v1/chat/completions",
+            chat_allowed_tools_request("auto", "lookup", true),
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body = bounded(response.text()).await.unwrap();
+        let events = http_harness::parse_json_sse(&body).await.unwrap();
+        assert!(
+            events.iter().any(|event| event.data["error"].is_object()),
+            "{body}"
+        );
+        assert!(
+            events.iter().all(|event| {
+                event.event != "tool_call_dispatch"
+                    && event.data["choices"][0]["delta"]["tool_calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .all(|call| call["id"] != "conflicting-id")
+            }),
+            "{body}"
+        );
         svc.shutdown().await;
     })
     .await;
