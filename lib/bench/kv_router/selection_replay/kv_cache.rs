@@ -144,7 +144,13 @@ impl KvCaches {
             // The prompt may end inside the entry.
             cached = (cached + worker.nodes[entry as usize].len as usize).min(sequence.len());
         }
+        let new_blocks = sequence.len() - cached;
         let mut evicted = Vec::new();
+        // Room for the whole suffix at once, so `allocate` below evicts nothing. A
+        // cached prompt stores nothing and evicts nothing, even over capacity.
+        if new_blocks > 0 {
+            worker.evict(new_blocks, self.capacity, self.run_blocks, &mut evicted);
+        }
         let mut start = cached;
         while start < sequence.len() {
             let end = ((start / self.run_blocks + 1) * self.run_blocks).min(sequence.len());
@@ -156,7 +162,6 @@ impl KvCaches {
             ));
             start = end;
         }
-        let new_blocks = sequence.len() - cached;
         let mut events = Vec::new();
         if !evicted.is_empty() {
             events.push(worker.removed(evicted));
@@ -283,18 +288,7 @@ impl WorkerCache {
         run_blocks: usize,
         evicted: &mut Vec<u64>,
     ) -> u32 {
-        while self.blocks + run.len() > capacity && self.head != NIL {
-            let victim = self.head;
-            self.unlink(victim);
-            let start = victim as usize * run_blocks;
-            let len = self.nodes[victim as usize].len as usize;
-            let hashes = &self.hashes[start..start + len];
-            self.entries.remove(&hashes[0]);
-            // Tail first, as an engine evicts.
-            evicted.extend(hashes.iter().rev());
-            self.blocks -= len;
-            self.free.push(victim);
-        }
+        self.evict(run.len(), capacity, run_blocks, evicted);
         if self.blocks + run.len() > capacity {
             self.stats.over_capacity += run.len() as u64;
         }
@@ -327,6 +321,28 @@ impl WorkerCache {
         );
         self.blocks += run.len();
         entry
+    }
+
+    /// Evict from the head of the free queue until `blocks` more fit, or nothing is
+    /// left to evict.
+    fn evict(&mut self, blocks: usize, capacity: usize, run_blocks: usize, evicted: &mut Vec<u64>) {
+        let first = self.free.len();
+        while self.blocks + blocks > capacity && self.head != NIL {
+            let victim = self.head;
+            self.unlink(victim);
+            let start = victim as usize * run_blocks;
+            let len = self.nodes[victim as usize].len as usize;
+            // Tail first, as an engine evicts.
+            evicted.extend(self.hashes[start..start + len].iter().rev());
+            self.blocks -= len;
+            self.free.push(victim);
+        }
+        // The map in a loop of its own: each removal waits on a cache miss, and only
+        // a loop this short lets the CPU overlap the misses of several removals.
+        for &victim in &self.free[first..] {
+            self.entries
+                .remove(&self.hashes[victim as usize * run_blocks]);
+        }
     }
 
     fn release(&mut self, held: &[u32]) {

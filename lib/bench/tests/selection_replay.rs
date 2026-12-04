@@ -590,3 +590,32 @@ fn runs_within_a_trace_block_are_cached_and_evicted_together() {
     assert_eq!(removed(&events[0]), vec![5, output, 4, 3]);
     assert_eq!(stored(&events[1]), (None, vec![7, 8, 9, 10]));
 }
+
+#[test]
+fn a_prefill_evicts_for_all_its_runs_and_overflows_only_what_does_not_fit() {
+    let caches = KvCaches::new(1, 1, 8, 2);
+    let (_, _, held) = prefill(&caches, 0, &[1, 2, 3, 4, 5, 6]);
+    caches.release(0, &held);
+    // A running request pins [1, 2]: only [5, 6] and [3, 4] can go.
+    prefill(&caches, 0, &[1, 2]);
+    // Four runs with two blocks free: both go, three runs fit, the fourth does not.
+    let (events, _, held) = prefill(&caches, 0, &[21, 22, 23, 24, 25, 26, 27, 28]);
+    assert_eq!(removed(&events[0]), vec![6, 5, 4, 3]);
+    assert_eq!(
+        stored(&events[1]),
+        (None, vec![21, 22, 23, 24, 25, 26, 27, 28])
+    );
+    assert_eq!(caches.stats().over_capacity, 2);
+    caches.release(0, &held);
+
+    // A cached prompt stores nothing, so it evicts nothing, even over capacity.
+    let (events, cached, _) = prefill(&caches, 0, &[1, 2]);
+    assert_eq!((events.len(), cached), (0, 2));
+    // The next stored run evicts down to the capacity. [3, 4] left the cache with
+    // its eviction; the pinned run is still a hit.
+    let (events, cached, _) = prefill(&caches, 0, &[1, 2, 3, 4]);
+    assert_eq!(cached, 2);
+    assert_eq!(removed(&events[0]), vec![28, 27, 26, 25]);
+    assert_eq!(stored(&events[1]), (Some(2), vec![3, 4]));
+    assert_eq!(caches.stats().evicted_blocks, 8);
+}
