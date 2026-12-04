@@ -2621,9 +2621,7 @@ dependencies = [
  "dynamo-error",
  "dynamo-router-protocol",
  "dynamo-scheduler",
- "dynamo-slot-tracker",
  "dynamo-truthy",
- "dynamo-worker-selection",
  "futures",
  "hf-hub",
  "object_store 0.12.5",
@@ -2899,6 +2897,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
+ "dynamo-lora",
  "dynamo-memory",
  "dynamo-metrics",
  "dynamo-model-card",
@@ -3072,6 +3071,7 @@ dependencies = [
  "arc-swap",
  "async-stream",
  "async-trait",
+ "dashmap",
  "dynamo-admission",
  "dynamo-error",
  "dynamo-frontend-protocols",
@@ -3094,6 +3094,7 @@ dependencies = [
  "dynamo-telemetry",
  "dynamo-worker-selection",
  "futures",
+ "lru",
  "parking_lot",
  "prometheus",
  "rand 0.9.4",
@@ -3478,16 +3479,15 @@ dependencies = [
  "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
- "prost 0.13.5",
- "prost-types 0.13.5",
+ "openengine",
+ "prost-types 0.14.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-util",
- "tonic 0.13.1",
- "tonic-build 0.13.1",
- "tonic-health 0.13.1",
+ "tonic 0.14.6",
+ "tonic-health 0.14.6",
  "tracing",
 ]
 
@@ -6728,6 +6728,19 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "openengine"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a31b0c0fcca20bde425054d970aa7aab56e220894ca144a434e64e4f95d3258"
+dependencies = [
+ "prost 0.14.4",
+ "prost-types 0.14.4",
+ "serde_json",
+ "tonic 0.14.6",
+ "tonic-prost",
 ]
 
 [[package]]

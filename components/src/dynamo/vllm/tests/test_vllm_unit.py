@@ -3040,7 +3040,24 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
 
 
 @pytest.mark.asyncio
-async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch):
+@pytest.mark.parametrize("enable_lora", [True, False])
+@pytest.mark.parametrize(
+    "model_type,worker_type,lora_capable",
+    [
+        (dynamo_llm.ModelType.Chat, dynamo_llm.WorkerType.Aggregated, True),
+        (dynamo_llm.ModelType.Chat, dynamo_llm.WorkerType.Decode, True),
+        (dynamo_llm.ModelType.Prefill, dynamo_llm.WorkerType.Prefill, True),
+        (dynamo_llm.ModelType.Embedding, dynamo_llm.WorkerType.Aggregated, False),
+        (
+            dynamo_llm.ModelType.Classify | dynamo_llm.ModelType.Pooling,
+            dynamo_llm.WorkerType.Aggregated,
+            False,
+        ),
+    ],
+)
+async def test_register_vllm_model_publishes_lora_registration_contract(
+    monkeypatch, enable_lora, model_type, worker_type, lora_capable
+):
     vllm_main = _load_vllm_main()
     order: list[str] = []
     monkeypatch.setattr(
@@ -3048,18 +3065,27 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
     )
     monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
 
-    async def fake_register_model(*_args, **_kwargs):
+    async def fake_register_model(*_args, **kwargs):
         order.append("register_model")
+        runtime_data = kwargs["runtime_config"].runtime_data
+        if enable_lora and lora_capable:
+            assert json.loads(runtime_data["lora_requires_registration"]) is True
+            assert kwargs["max_gpu_lora_count"] == 3
+        else:
+            assert "lora_requires_registration" not in runtime_data
+            assert kwargs["max_gpu_lora_count"] is None
 
     monkeypatch.setattr(vllm_main, "register_model", fake_register_model)
-    # Stub everything register_vllm_model calls before register_model; this
-    # test covers only the freeze ordering.
+    # Keep the real runtime config and LoRA capacity calculation; stub unrelated
+    # capability publishers so this checks the card passed to registration.
     for name in (
-        "ModelRuntimeConfig",
+        "publish_json_multimodal_capability",
         "publish_vllm_structural_tag_reasoning_policy",
         "publish_vllm_structural_tag_backend",
+        "publish_vllm_llguidance_lark_grammar",
         "publish_vllm_qwen_video_processor_contract",
         "publish_vllm_nemotron_video_processor_contract",
+        "publish_vllm_decision_capability",
         "apply_data_parallel_runtime_config",
         "publish_kv_hint_capabilities",
         "publish_vllm_token_budget",
@@ -3068,7 +3094,6 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
         "_register_model_source_path",
         "build_router_config",
         "should_register_model_ignore_weights",
-        "_base_model_lora_capacity",
     ):
         monkeypatch.setattr(vllm_main, name, Mock())
     monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
@@ -3093,17 +3118,33 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
         },
     )
 
-    config = Mock(freeze_gc_after_init=True, dyn_default_thinking_mode=None)
-    vllm_config = Mock(lora_config=None)
+    config = Mock(
+        freeze_gc_after_init=True,
+        dyn_default_thinking_mode=None,
+        dyn_tool_call_parser=None,
+        dyn_reasoning_parser=None,
+        enable_local_indexer=False,
+        use_kv_events=False,
+        kv_state_endpoint=None,
+        exclude_tools_when_tool_choice_none=False,
+        structural_tag=None,
+        engine_args=SimpleNamespace(
+            enable_lora=enable_lora,
+            max_loras=3,
+            stream_interval=None,
+            kv_transfer_config=None,
+        ),
+    )
+    vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
 
     await vllm_main.register_vllm_model(
         dynamo_llm.ModelInput.Tokens,
-        dynamo_llm.ModelType.Chat,
+        model_type,
         Mock(),
         config,
         Mock(),
         vllm_config,
-        worker_type=dynamo_llm.WorkerType.Aggregated,
+        worker_type=worker_type,
     )
 
     assert order == ["freeze_gc_heap", "register_model"]
