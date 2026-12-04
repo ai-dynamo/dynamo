@@ -239,7 +239,6 @@
 /lib/runtime/src/compute/                                                                               @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/storage/                                                                               @ai-dynamo/dynamo-runtime-codeowners
 /examples/backends/sample/                                                                              @ai-dynamo/dynamo-runtime-codeowners
-/lib/frontend/llm/benches/                                                                              @ai-dynamo/dynamo-runtime-codeowners
 /lib/frontend/llm/src/bin/                                                                              @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/pipeline/                                                                              @ai-dynamo/dynamo-runtime-codeowners
 /lib/frontend/preprocessor/                                                                             @ai-dynamo/dynamo-runtime-codeowners

@@ -246,7 +246,6 @@ areas:
   - lib/frontend/preprocessor/
   - lib/frontend/preprocessor/src/backend.rs
   - lib/router/state-sync/
-  - lib/frontend/llm/benches/
   - lib/frontend/llm/src/bin/
   - lib/frontend/discovery/
   - lib/model-card/src/local_model/

@@ -79,8 +79,9 @@ const STREAM_TEST_CASES: [(&str, &str); 8] = [
 // Tokenizer paths
 // ---------------------------------------------------------------------------
 
-const TINYLLAMA_TOKENIZER_PATH: &str = "tests/data/sample-models/TinyLlama_v1.1/tokenizer.json";
-const MOCK_TIKTOKEN_DIR: &str = "tests/data/sample-models/mock-tiktoken";
+const TINYLLAMA_TOKENIZER_PATH: &str =
+    "../llm/tests/data/sample-models/TinyLlama_v1.1/tokenizer.json";
+const MOCK_TIKTOKEN_DIR: &str = "../llm/tests/data/sample-models/mock-tiktoken";
 
 fn tinyllama_tokenizer() -> Arc<dyn Tokenizer> {
     Arc::new(

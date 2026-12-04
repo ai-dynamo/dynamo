@@ -12,11 +12,9 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
-# S3 destination for the request-trace sink. dynamo-llm forwards its own request-trace-s3
-# feature here.
+# S3 destination for the request-trace sink.
 request-trace-s3 = ["dep:object_store", "dep:uuid"]
-# Exports the finish-reason metadata hooks that dynamo-llm's request_trace_finish_metadata
-# bench drives. dynamo-llm forwards its own request-trace-bench feature here.
+# Exports the finish-reason metadata hooks the request trace benchmark drives.
 request-trace-bench = []
 
 [dependencies]

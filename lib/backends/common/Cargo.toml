@@ -77,7 +77,10 @@ url = { workspace = true }
 zmq = { workspace = true }
 
 [dev-dependencies]
+dynamo-discovery = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
+dynamo-metrics = { workspace = true }
+dynamo-router-host = { workspace = true }
 dynamo-runtime = { workspace = true, features = ["testing"] }
 reqwest = { workspace = true }
 rstest = "0.18.2"
@@ -90,3 +93,7 @@ tokio-stream = { workspace = true, features = ["net"] }
 tonic-health = { workspace = true }
 tower = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[[test]]
+name = "direct_engines"
+required-features = ["testing"]

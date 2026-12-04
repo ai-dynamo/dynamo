@@ -47,6 +47,23 @@ dc-ckf-relay = [
   "dep:rustc-hash",
   "dep:sha2",
 ]
+kv-router-stress = [
+  "kv-router-stress-support",
+  "dynamo-kv-router/bench",
+  "dep:async-nats",
+  "dep:bytes",
+  "dep:dynamo-model-card",
+  "dep:dynamo-mocker",
+  "dep:dynamo-preprocessor",
+  "dep:dynamo-renderer",
+  "dep:dynamo-runtime",
+  "dep:hf-hub",
+  "dep:indicatif",
+  "dep:minijinja",
+  "dep:rayon",
+  "dep:rmp-serde",
+  "dep:tokenizers",
+]
 kv-router-stress-support = ["dep:reqwest"]
 mooncake = [
   "router-bench",
@@ -111,6 +128,12 @@ name = "multiturn_bench"
 path = "multiturn_bench.rs"
 harness = false
 required-features = ["multiturn"]
+
+[[bench]]
+name = "kv_router_bench"
+path = "kv_router/kv_router_bench.rs"
+harness = false
+required-features = ["kv-router-stress"]
 
 [[bin]]
 name = "claude_trace_export"
@@ -190,7 +213,9 @@ required-features = ["dc-ckf-relay"]
 
 [dependencies]
 anyhow = { workspace = true }
+async-nats = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = { version = "0.5", optional = true }
@@ -198,7 +223,9 @@ flate2 = { version = "1", optional = true }
 futures-util = { workspace = true, optional = true }
 hf-hub = { workspace = true, features = ["ureq"], optional = true }
 indicatif = { version = "0.18", optional = true }
+minijinja = { version = "2.21.0", features = ["loader", "loop_controls", "preserve_order"], optional = true }
 rand = { workspace = true, optional = true }
+rayon = { version = "1", optional = true }
 reqwest = { workspace = true, optional = true }
 rustc-hash = { version = "2", optional = true }
 serde = { workspace = true }
@@ -218,6 +245,10 @@ uuid = { workspace = true, optional = true }
 dynamo-tokens = { workspace = true, optional = true }
 dynamo-data-gen = { workspace = true, optional = true }
 dynamo-mocker = { workspace = true, optional = true }
+dynamo-model-card = { workspace = true, optional = true }
+dynamo-preprocessor = { workspace = true, optional = true }
+dynamo-renderer = { workspace = true, optional = true }
+dynamo-runtime = { workspace = true, optional = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-kv-indexer = { workspace = true }

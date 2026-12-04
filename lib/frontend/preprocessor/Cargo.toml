@@ -12,21 +12,21 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
-# Frontend video decoding through FFmpeg. dynamo-llm forwards its own media-ffmpeg
-# feature here; the model card gets its matching feature.
+# Frontend video decoding through FFmpeg. The model card gets its matching feature.
 media-ffmpeg = [
     "dep:video-rs",
     "dep:ffmpeg-next",
     "dep:memfile",
     "dynamo-model-card/media-ffmpeg",
 ]
-# Per-image token counts for multimodal-aware KV routing. dynamo-llm forwards its own
-# mm-routing feature here.
+# Per-image token counts for multimodal-aware KV routing.
 mm-routing = ["dep:dynamo-multimodal"]
 # Exports the `test_fixtures` module that dynamo-llm's HTTP tests reuse.
 testing = []
 # Compiles the media tests that need a NIXL installation.
 testing-nixl = ["dynamo-memory/testing-nixl"]
+# Exports the telemetry hooks the request trace benchmark drives.
+request-trace-bench = ["dynamo-telemetry/request-trace-bench"]
 
 [[bench]]
 name = "tokenizer_simple"
@@ -44,6 +44,11 @@ harness = false
 name = "video_decode"
 harness = false
 required-features = ["media-ffmpeg"]
+
+[[bench]]
+name = "request_trace_finish_metadata"
+harness = false
+required-features = ["request-trace-bench"]
 
 [dependencies]
 # repo
