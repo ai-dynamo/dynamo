@@ -545,6 +545,21 @@ mod tests {
         // The removal's snapshot, which the last registration replaced,
         // lists the other eight.
         assert_eq!(table.replaced_snapshot_workers(), Some(8));
+
+        // An owner that is registered ahead of its own removal, which is
+        // queued before its event: the removal unlists it, and its event
+        // registers it again.
+        let another = WorkerWithDpRank::new(10, 0);
+        let fresh = WorkerWithDpRank::new(11, 0);
+        apply(vec![
+            Task::Event(tagged(event(another, stored(30)))),
+            Task::RemoveWorkerRank(fresh),
+            Task::Event(tagged(event(fresh, stored(31)))),
+        ]);
+        assert!(has_checkpoint(&lanes, another, 30));
+        assert!(table.is_hybrid(fresh) && has_checkpoint(&lanes, fresh, 31));
+        // The removal's snapshot lists the other ten.
+        assert_eq!(table.replaced_snapshot_workers(), Some(10));
     }
 
     /// A clear, a rank reset and a removal are complete when their wait
