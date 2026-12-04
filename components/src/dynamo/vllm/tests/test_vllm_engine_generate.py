@@ -426,8 +426,8 @@ def test_tito_adapter_rejects_non_object_kwargs_data(kwargs_data):
 @pytest.mark.parametrize(
     ("is_embed", "error", "match"),
     [
-        ({"unexpected": True}, TypeError, "sequence"),
-        ([False, True], ValueError, "placeholder length"),
+        ({"unexpected": True}, (TypeError, ValueError), "valid list|sequence"),
+        ([False, True], ValueError, "is_embed must have|placeholder length"),
         ([1], ValueError, "booleans"),
     ],
 )

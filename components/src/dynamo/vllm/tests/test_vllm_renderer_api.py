@@ -298,7 +298,12 @@ class TestVllmRendererApi:
         """
         init_sig = inspect.signature(OutputProcessor.__init__)
         init_params = list(init_sig.parameters)
-        assert init_params[:3] == ["self", "tokenizer", "log_stats"], (
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) name this parameter log_stats;
+        # remove log_stats once they ship 0.35.
+        assert init_params[:2] == ["self", "tokenizer"] and init_params[2] in (
+            "collect_stats",
+            "log_stats",
+        ), (
             "OutputProcessor.__init__ signature changed; "
             "update construction in components/src/dynamo/frontend/vllm_processor.py"
         )

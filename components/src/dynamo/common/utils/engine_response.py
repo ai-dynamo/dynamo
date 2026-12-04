@@ -18,6 +18,8 @@ def normalize_finish_reason(finish_reason: str) -> str:
     if finish_reason and finish_reason.startswith("abort"):
         logging.debug(f"Normalizing finish reason: {finish_reason} to cancelled")
         return "cancelled"
+    if finish_reason == "repetition":
+        return "stop"
     return finish_reason
 
 

@@ -17,10 +17,9 @@ MODEL="Qwen/Qwen3-0.6B"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
 MAX_CONCURRENT_SEQS="${MAX_CONCURRENT_SEQS:-2}"
 
-# Default KV cache cap from profiling (2x safety over min=560 MiB); ~3.8 GiB peak VRAM
-# Profiler/test framework overrides via env
-: "${_PROFILE_OVERRIDE_VLLM_KV_CACHE_BYTES:=1119388000}"
-GPU_MEM_ARGS=$(build_vllm_gpu_mem_args)
+# LMCacheMPConnector (>=0.5.8) uses EXPORTS_FD / enable_extensible_kv_cache on
+# vLLM 0.35+, which rejects --kv-cache-memory-bytes; cap via gpu-memory-utilization.
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.2}"
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 LMCACHE_PORT="${LMCACHE_PORT:-5555}"
@@ -49,7 +48,7 @@ DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT:-8081} \
   python -m dynamo.vllm --model "$MODEL" --enforce-eager \
   --max-model-len "$MAX_MODEL_LEN" \
   --max-num-seqs "$MAX_CONCURRENT_SEQS" \
-  $GPU_MEM_ARGS \
+  --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
   --disable-hybrid-kv-cache-manager \
   --kv-transfer-config "{\"kv_connector\":\"LMCacheMPConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"lmcache.mp.port\":$LMCACHE_PORT}}" &
 

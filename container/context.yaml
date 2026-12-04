@@ -85,10 +85,13 @@ dynamo:
 vllm:
   cuda13.0:
     base_image: nvcr.io/nvidia/cuda-dl-base
-    runtime_image: vllm/vllm-openai
+    # vLLM v0.35.0rc2 release-repo image (x86_64); switch to vllm/vllm-openai:v0.35.0 once published on Docker Hub.
+    runtime_image: public.ecr.aws/q9t5s3a7/vllm-release-repo
     base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
-    runtime_image_tag: v0.34.0
-    vllm_omni_ref: "v0.34.0"
+    runtime_image_tag: c16520179720fa8b49a6c0af2333fee21c33bafc-x86_64
+    python_version: "3.14"
+    # vLLM-Omni 0.34.0 caps Requires-Python <3.14; re-pin once a v0.35 / Python 3.14 release is published.
+    vllm_omni_ref: ""
     # Baseline is vllm-openai's TRUE base, nvidia/cuda:13.0.2-base-ubuntu24.04
     # (Docker Hub), NOT a self-baseline of the third-party vllm/vllm-openai image.
     # vllm-openai is built FROM nvidia/cuda, so this attributes everything vLLM
@@ -108,6 +111,7 @@ vllm:
       cuda13.0:
         runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
         runtime_image_tag: 20261110-90f0ff8
+        python_version: "3.12"
         baseline_sbom: vllm-base-enterprise-nightly@6622ab1d
         # vLLM 0.33 base: Omni v0.33.0rc1 caps Transformers below 5.20. Remove
         # these three once the base ships 0.34.

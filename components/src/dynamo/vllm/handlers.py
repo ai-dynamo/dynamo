@@ -6,6 +6,7 @@ import base64
 import binascii
 import functools
 import importlib
+import inspect
 import logging
 import math
 import os
@@ -4882,10 +4883,21 @@ class EmbeddingWorkerHandler:
             conversations = (
                 list(chat_request.messages) if batched else [chat_request.messages]
             )
+            # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) omit default_tok_params;
+            # remove the 1-arg branch once they ship 0.35.
+            if (
+                "default_tok_params"
+                in inspect.signature(chat_request.build_tok_params).parameters
+            ):
+                tok_params = chat_request.build_tok_params(
+                    model_config, renderer.default_chat_tok_params
+                )
+            else:
+                tok_params = chat_request.build_tok_params(model_config)
             _, engine_prompts = await renderer.render_chat_async(
                 conversations,
                 chat_params,
-                chat_request.build_tok_params(model_config),
+                tok_params,
             )
         except VLLMClientError as e:
             raise vllm_client_error_to_http_error(e) from e

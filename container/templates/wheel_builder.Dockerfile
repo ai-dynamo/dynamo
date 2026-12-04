@@ -476,7 +476,8 @@ COPY examples/router/custom-policy-example/ /opt/dynamo/examples/router/custom-p
 COPY deploy/inference-gateway/ext-proc/ /opt/dynamo/deploy/inference-gateway/ext-proc/
 COPY deploy/inference-gateway/sidecar/ /opt/dynamo/deploy/inference-gateway/sidecar/
 
-{% if target == "planner" or (target == "runtime" and framework in ("vllm", "sglang", "trtllm")) %}
+{% set effective_python_version = context[framework][device_key].get("python_version", context.dynamo.python_version) if framework in context and device_key in context[framework] else context.dynamo.python_version -%}
+{% if (target == "planner" or (target == "runtime" and framework in ("vllm", "sglang", "trtllm"))) and effective_python_version != "3.14" %}
 COPY container/deps/requirements.aisimulate.txt /opt/dynamo/container/deps/requirements.aisimulate.txt
 
 # AISimulate is released separately as an abi3 wheel. Stage the pinned wheel

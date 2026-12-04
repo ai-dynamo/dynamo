@@ -977,7 +977,12 @@ def test_vllm_processor_cache_handles_uuid_only_unified_vision_chunk():
     processor_inputs = ProcessorInputs([], data_items, uuid_items)
     mm_hashes = processor_inputs.get_mm_hashes("test-model", "blake3")
 
-    assert mm_hashes == {"vision_chunk": ["catalog/image:v2"]}
+    # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) omit the uuid: domain prefix;
+    # remove the unprefixed case once they ship 0.35.
+    assert mm_hashes in (
+        {"vision_chunk": ["uuid:catalog/image:v2"]},
+        {"vision_chunk": ["catalog/image:v2"]},
+    )
 
     empty_items = MultiModalDataItems()
     parse_mm_data = MagicMock(return_value=empty_items)
