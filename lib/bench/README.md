@@ -32,6 +32,7 @@ Build each entrypoint with `--no-default-features` and its matching feature:
 | `dc_ckf_consumer_bench` | `dc-ckf-consumer` |
 | `dc_ckf_relay_bench` | `dc-ckf-relay` |
 | `selection_replay_bench` | `selection-replay` |
+| `kv_router_bench` | `kv-router-stress` |
 
 The CKF consumer feature contains only the endpoint-scoped consumer and its
 dependency-light protocol metadata. The Relay feature additionally owns its
@@ -166,3 +167,14 @@ cargo bench --package dynamo-bench --bench offline_replay_bench \
 See [kv_router/INDEXER_BENCH.md](kv_router/INDEXER_BENCH.md) for trace
 acquisition, benchmark commands, and results for the `mooncake_bench` suite:
 `concurrent-radix-tree-compressed` and `nested-map`.
+
+## KV router stress test
+
+`kv_router_bench` drives a running frontend and its workers with NATS KV events
+and HTTP requests. It publishes blocks for tokenized prefix prompts, then sends
+requests at a fixed rate and reports routing decision latency:
+
+```bash
+cargo bench --package dynamo-bench --bench kv_router_bench \
+  --no-default-features --features kv-router-stress -- --help
+```

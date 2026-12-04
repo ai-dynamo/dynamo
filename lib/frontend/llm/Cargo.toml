@@ -17,19 +17,6 @@ default = []
 # Forward the NVTX feature to dynamo-runtime (build with --features nvtx or dynamo-llm/nvtx)
 nvtx = ["dynamo-runtime/nvtx"]
 integration = ["dynamo-runtime/integration"]
-bench = ["dynamo-kv-router/bench"]
-kv-router-stress = ["dep:clap", "dep:indicatif", "dep:minijinja", "bench"]
-request-trace-bench = ["dynamo-telemetry/request-trace-bench"]
-
-[[bench]]
-name = "kv_router_bench"
-harness = false
-required-features = ["kv-router-stress"]
-
-[[bench]]
-name = "request_trace_finish_metadata"
-harness = false
-required-features = ["request-trace-bench"]
 
 [dependencies]
 dynamo-metrics = { workspace = true }
@@ -90,11 +77,6 @@ dialoguer = { version = "0.11", default-features = false, features = [
   "history",
 ] }
 
-# kv_router_bench
-clap = { version = "4.5.49", features = ["derive"], optional = true }
-indicatif = { version = "0.18.0", optional = true }
-minijinja = { version = "2.21.0", features = ["loader", "loop_controls", "preserve_order"], optional = true }
-
 # http-service
 axum = { workspace = true, features = ["multipart"] }
 mime = "0.3"
@@ -129,11 +111,9 @@ dynamo-runtime = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 dynamo-parsers = { workspace = true }
-async-nats = { workspace = true }
 rayon = "1"
 rmp-serde = { workspace = true }
 zmq = { workspace = true }
-hf-hub = { workspace = true, features = ["tokio", "rustls-tls", "ureq"] }
 reqwest = { workspace = true, features = ["http2"] }
 rcgen = { workspace = true }
 rustls = { workspace = true }
@@ -161,11 +141,6 @@ insta = { version = "1.41", features = [
 proptest = "1.5"
 
 mockito = "1.7.0"
-dynamo-bench = { path = "../../bench", default-features = false, features = [
-  "kv-router-stress-support",
-] }
-# kv_router_bench replays the mocker's load sequences.
-dynamo-mocker = { workspace = true }
 tokio-tungstenite = "0.26"
 
 [[bin]]

@@ -27,6 +27,8 @@ mm-routing = ["dep:dynamo-multimodal"]
 testing = []
 # Compiles the media tests that need a NIXL installation.
 testing-nixl = ["dynamo-memory/testing-nixl"]
+# Exports the telemetry hooks the request trace benchmark drives.
+request-trace-bench = ["dynamo-telemetry/request-trace-bench"]
 
 [[bench]]
 name = "tokenizer_simple"
@@ -44,6 +46,11 @@ harness = false
 name = "video_decode"
 harness = false
 required-features = ["media-ffmpeg"]
+
+[[bench]]
+name = "request_trace_finish_metadata"
+harness = false
+required-features = ["request-trace-bench"]
 
 [dependencies]
 # repo
