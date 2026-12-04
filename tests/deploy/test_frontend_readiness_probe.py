@@ -303,7 +303,9 @@ def test_frontend_readiness_gate_releases_an_admitted_worker(
     ), "Pass --frontend-image and --namespace for this Kubernetes test"
     run = f"readiness-gate-{uuid4().hex[:8]}"
     root = Path(__file__).resolve().parents[2]
-    model = root / "lib/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+    model = (
+        root / "lib/frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+    )
     files = {path.name: path.read_text() for path in sorted(model.glob("*.json"))}
     files["counter_worker.py"] = (root / "tests/router/counter_worker.py").read_text()
 
