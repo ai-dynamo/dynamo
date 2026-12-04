@@ -226,7 +226,8 @@ Lifecycle writes preserve the core slot tracker's arrival ordering. Consumers sh
 normally wait for `/add` success before sending later lifecycle writes. The service does
 not repair reordered delivery: an early unknown `/free` or `/prefill_complete` is
 forgotten, so a later `/add` may remain accounted until a later free or expiry. A request
-older than 300 seconds may be removed by inherited stale-request cleanup.
+older than `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default `300`) is removed by
+stale-request cleanup, which runs once a minute.
 
 ## Load API
 
@@ -243,12 +244,36 @@ filters:
     "worker_id": 7,
     "dp_rank": 0,
     "active_prefill_tokens": 48,
-    "active_decode_blocks": 3
+    "active_decode_blocks": 3,
+    "oldest_request_age_secs": 12,
+    "expired_requests": 0
   }
 ]
 ```
 
 The response is sorted for stable inspection.
+
+| Field | Meaning |
+|---|---|
+| `oldest_request_age_secs` | Seconds since the oldest request still counted on that worker rank was admitted. Absent when the rank has no active request. Treat it as optional: the age is read after the load, so a request that finishes in between can leave a row with load and no age. |
+| `expired_requests` | Requests removed by expiry since the tracker for that model and routing group started. It is repeated on every row of the model and routing group, so do not add it up across rows. It restarts at `0` when the last worker of the model and routing group unregisters. |
+
+Use these fields to tell leftover load from real load. With replica sync, a replica that
+misses a `/free` keeps counting the request. On that replica, the row's
+`oldest_request_age_secs` keeps growing while the other replicas report no age for the
+same worker. The tracker removes a request once it is older than
+`DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default `300`), checking once a minute, and adds
+one to `expired_requests`. With the default, a leftover request clears five to six
+minutes after it was admitted. To clear it at once, send `/free` for the request to the
+replica that still holds it. Set `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` above your
+longest expected request: expiry measures age from admission, so a lower value also
+removes requests that are still running. See
+[When an update is lost](standalone-selection.md#when-an-update-is-lost) for a worked
+example on the selection service.
+
+Each call reads every active request to find the oldest one on each rank, so its cost
+grows with the number of active requests. Poll it every few seconds; do not call it once
+per request.
 
 ### `POST /potential_loads`
 
