@@ -19,6 +19,9 @@
 //!
 //! See `CLAUDE.md` in this crate for the design contract.
 
+#[cfg(test)]
+use dynamo_runtime::test_utils;
+
 mod adapter;
 pub mod admission_gate;
 pub mod args;
@@ -43,11 +46,6 @@ pub mod transport;
 mod validate;
 pub mod worker;
 
-// Only the tracing guard of the shared test helpers is used here.
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../../runtime/src/test_utils.rs"]
-mod test_utils;
 pub use args::CommonArgs;
 pub use disagg::DisaggregationMode;
 pub use dynamo_model_card::model_type::ModelInput;

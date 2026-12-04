@@ -13,5 +13,4 @@ pub mod grpc;
 pub mod http;
 
 #[cfg(test)]
-#[path = "../../../runtime/src/test_utils.rs"]
-mod test_utils;
+use dynamo_runtime::test_utils;

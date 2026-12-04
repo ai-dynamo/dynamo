@@ -26,8 +26,7 @@ pub mod tool_choice;
 pub mod tools;
 
 #[cfg(test)]
-#[path = "../../../runtime/src/test_utils.rs"]
-mod test_utils;
+use dynamo_runtime::test_utils;
 
 use anyhow::Context;
 use anyhow::{Result, bail};
