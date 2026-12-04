@@ -72,6 +72,7 @@ dynamo-discovery = { path = "../../frontend/discovery" }
 dynamo-router-host = { path = "../../router/host" }
 dynamo-lora = { path = "../../lora" }
 dynamo-preprocessor = { path = "../../frontend/preprocessor" }
+dynamo-telemetry = { path = "../../telemetry" }
 dynamo-state-sync = { path = "../../router/state-sync" }
 dynamo-frontend-protocols = { path = "../../frontend/protocols" }
 dynamo-model-card = { path = "../../model-card" }
