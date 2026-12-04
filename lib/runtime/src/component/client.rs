@@ -528,9 +528,19 @@ impl RoutingInstancesState {
         )
     }
 
+    /// The latest snapshot as it is, without expiring request-path overload marks. For
+    /// readers of the instance lists, which an expiry never changes.
+    fn load(&self) -> arc_swap::Guard<Arc<RoutingInstances>> {
+        self.snapshot.load()
+    }
+
     fn snapshot(&self) -> arc_swap::Guard<Arc<RoutingInstances>> {
-        let now = Instant::now();
         let current = self.snapshot.load();
+        // The clock is read only while a request-path overload mark is pending.
+        if current.next_request_overload_expiry.is_none() {
+            return current;
+        }
+        let now = Instant::now();
         if !current.has_expired_request_overload(now) {
             return current;
         }
@@ -618,6 +628,16 @@ impl RoutingInstancesState {
     }
 
     fn report_instance_down(&self, instance_id: u64) {
+        // Every request that fails on a worker reports it. Only the first report changes the
+        // snapshot, so the others neither rebuild nor republish it.
+        if self
+            .load()
+            .dispatchable_ids()
+            .binary_search(&instance_id)
+            .is_err()
+        {
+            return;
+        }
         self.update(|current| current.report_instance_down(instance_id), true);
     }
 
@@ -722,12 +742,15 @@ pub struct Client {
 }
 
 fn instance_and_unready_ids(instances: &[Instance]) -> (Vec<u64>, Vec<u64>) {
-    let ids = instances.iter().map(Instance::id).collect();
-    let unready_ids = instances
-        .iter()
-        .filter(|instance| !instance.ready)
-        .map(Instance::id)
-        .collect();
+    let mut ids = Vec::with_capacity(instances.len());
+    let mut unready_ids = Vec::new();
+    for instance in instances {
+        let id = instance.id();
+        ids.push(id);
+        if !instance.ready {
+            unready_ids.push(id);
+        }
+    }
     (ids, unready_ids)
 }
 
@@ -835,7 +858,7 @@ impl Client {
     /// Whether the latest discovery snapshot contains this instance, including inhibited workers.
     pub fn is_instance_discovered(&self, instance_id: u64) -> bool {
         self.routing_instances
-            .snapshot()
+            .load()
             .discovered_ids()
             .binary_search(&instance_id)
             .is_ok()
@@ -850,16 +873,13 @@ impl Client {
     /// Instances a request that names its worker may be dispatched to. Unlike
     /// [`Self::instance_ids_avail`], this includes unready instances.
     pub fn instance_ids_dispatchable(&self) -> Vec<u64> {
-        self.routing_instances
-            .snapshot()
-            .dispatchable_ids()
-            .to_vec()
+        self.routing_instances.load().dispatchable_ids().to_vec()
     }
 
     /// Whether the latest discovery snapshot marks this instance as unready, so out of automatic
     /// routing.
     pub fn is_instance_unready(&self, instance_id: u64) -> bool {
-        self.routing_instances.snapshot().is_unready(instance_id)
+        self.routing_instances.load().is_unready(instance_id)
     }
 
     /// Routable instance ids excluding those currently flagged overloaded — the set used
@@ -1109,13 +1129,14 @@ impl Client {
         self.routing_instances.overloaded_ids()
     }
 
-    /// Workers currently eligible for selection: discovered and not locally
-    /// inhibited by [`Self::report_instance_down`].
+    /// Workers currently eligible for automatic selection: discovered, not locally
+    /// inhibited by [`Self::report_instance_down`], and ready.
     ///
     /// This hard-availability snapshot is separate from transient overload.
     /// `None` means this client has not discovered an instance yet. After the
     /// first discovery, `Some` is authoritative, including `Some(empty)` when
-    /// the last previously discovered worker is removed.
+    /// the last previously discovered worker is removed or every discovered
+    /// worker is unready.
     pub fn available_instance_ids(&self) -> Option<Arc<HashSet<u64>>> {
         self.routing_instances.available_ids()
     }
@@ -1996,6 +2017,28 @@ mod tests {
         assert_eq!(rebuilds[0].free_ids(), &[3]);
         assert_eq!(rebuilds[1].free_ids(), &[1]);
         assert_eq!(rebuilds[2].free_ids(), &[1, 3]);
+    }
+
+    /// Every request that fails on a worker reports it. Only the first report changes the
+    /// snapshot: a repeated one, or one for an instance that discovery does not list, neither
+    /// rebuilds nor republishes it.
+    #[test]
+    fn a_repeated_report_of_an_inhibited_instance_leaves_the_snapshot_alone() {
+        let (state, mut routable) = RoutingInstancesState::new(vec![1, 2], vec![]);
+        let mut dispatchable = state.instance_dispatch_tx.subscribe();
+
+        state.report_instance_down(2);
+        let inhibited = state.snapshot.load_full();
+        assert_eq!(inhibited.dispatchable_ids(), &[1]);
+        assert_eq!(*routable.borrow_and_update(), [1]);
+        assert_eq!(dispatchable.borrow_and_update().ids(), [1]);
+
+        for instance_id in [2, 9] {
+            state.report_instance_down(instance_id);
+            assert!(Arc::ptr_eq(&inhibited, &state.snapshot.load_full()));
+            assert!(!routable.has_changed().unwrap());
+            assert!(!dispatchable.has_changed().unwrap());
+        }
     }
 
     /// A worker that turns ready or unready changes no membership, so the update shares the

@@ -238,6 +238,9 @@ pub struct ModelWatcher {
     generate_engine_capabilities: Vec<&'static str>,
     systemone_enabled: bool,
     plugins: RouterPluginBuilder,
+    /// `DYN_ROUTER_MIN_INITIAL_WORKERS`, read once when the watcher is built. The discovery
+    /// controller asks for it on every turn for each group that waits for workers.
+    min_initial_workers: usize,
 }
 
 pub(crate) struct PreparedWorkerSet {
@@ -352,6 +355,9 @@ impl ModelWatcher {
             generate_engine_capabilities: Vec::new(),
             systemone_enabled: false,
             plugins,
+            // An invalid setting fails the build, which reports it.
+            min_initial_workers: dynamo_kv_router::config::min_initial_workers_from_env()
+                .unwrap_or(0),
         }
     }
 
@@ -1337,8 +1343,7 @@ impl ControllerHost for ModelWatcher {
         if !builds_routed_token_pipelines(&representative.card) {
             return 0;
         }
-        // An invalid setting fails the build, which reports it.
-        dynamo_kv_router::config::min_initial_workers_from_env().unwrap_or(0)
+        self.min_initial_workers
     }
 
     fn commit_group(

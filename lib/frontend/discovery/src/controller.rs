@@ -763,6 +763,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             }
             group.reported_rejections.clear();
             group.retry_attempt = 0;
+            group.reported_initial_worker_shortfall = None;
         } else if group.retained.is_some() {
             // A rebuild is already pending, so the fingerprint tracks the replacement
             // and can stay put while the retained workers change underneath it. Its
@@ -996,13 +997,36 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         if self.active_builds >= self.max_concurrent_builds {
             return;
         }
-        let mut queued = self
-            .groups
-            .iter()
-            .filter_map(|(key, group)| {
-                matches!(group.status, GroupStatus::Queued { .. }).then_some(key.clone())
-            })
-            .collect::<Vec<_>>();
+        // A group below its minimum of workers stays queued and takes no build slot. It is
+        // checked again on every controller turn, so this pass reads each group in place and
+        // clones nothing for one that waits.
+        let host = self.host.as_ref();
+        let desired = &self.desired;
+        let mut queued = Vec::new();
+        for (key, group) in self.groups.iter_mut() {
+            if !matches!(group.status, GroupStatus::Queued { .. }) {
+                continue;
+            }
+            let shortfall = group
+                .selected_checksum()
+                .and_then(|mdc_checksum| group.cohorts.get(mdc_checksum))
+                .and_then(|member_keys| initial_worker_shortfall(host, desired, member_keys));
+            let Some((workers, min_initial_workers)) = shortfall else {
+                group.reported_initial_worker_shortfall = None;
+                queued.push(key.clone());
+                continue;
+            };
+            if group.reported_initial_worker_shortfall != Some(workers) {
+                group.reported_initial_worker_shortfall = Some(workers);
+                tracing::info!(
+                    model = %key.model_name,
+                    worker_set = %key.worker_set_key,
+                    workers,
+                    min_initial_workers,
+                    "Worker set build waits for its minimum of workers"
+                );
+            }
+        }
         queued.sort();
 
         for key in queued {
@@ -1021,24 +1045,6 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             let Some(member_keys) = group.cohorts.get(&mdc_checksum) else {
                 continue;
             };
-            // A group below its minimum stays queued and takes no build slot. It is checked
-            // again on every controller turn, so the check comes before anything is cloned.
-            if let Some((workers, min_initial_workers)) =
-                initial_worker_shortfall(self.host.as_ref(), &self.desired, member_keys)
-            {
-                if group.reported_initial_worker_shortfall != Some(workers) {
-                    group.reported_initial_worker_shortfall = Some(workers);
-                    tracing::info!(
-                        model = %key.model_name,
-                        worker_set = %key.worker_set_key,
-                        workers,
-                        min_initial_workers,
-                        "Worker set build waits for its minimum of workers"
-                    );
-                }
-                continue;
-            }
-            group.reported_initial_worker_shortfall = None;
             let committed_members = match &group.status {
                 GroupStatus::Queued {
                     committed_members, ..
@@ -1400,8 +1406,12 @@ fn initial_worker_shortfall<H: ControllerHost>(
 ) -> Option<(usize, usize)> {
     let members = || member_keys.iter().filter_map(|key| desired.get(key));
     let min_initial_workers = host.min_initial_workers(members().next()?);
-    if min_initial_workers == 0 {
+    // The cohort has a member, so it has a worker.
+    if min_initial_workers <= 1 {
         return None;
+    }
+    if member_keys.len() == 1 {
+        return Some((1, min_initial_workers));
     }
     // Several members can belong to one worker, so this counts distinct workers. It stops at
     // the minimum: a cohort with enough workers can be the whole fleet.

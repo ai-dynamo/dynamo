@@ -189,12 +189,18 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
                 .collect()
         } else if let Some(pin) = pin {
             // Legacy LoRA selects by adapter placement, except for a request that names its
-            // worker: that worker is the only candidate, whether it is ready or not.
-            self.filter
-                .filter_worker_ids_for_lora_with_pin(Some(name), &live, Some(pin))
-                .into_iter()
-                .filter(|worker| *worker == pin)
-                .collect()
+            // worker: that worker is the only candidate, whether it is ready or not. Only its
+            // own eligibility is checked, since the placement of the other live workers cannot
+            // change the answer.
+            if live.contains(&pin) {
+                self.filter
+                    .filter_worker_ids_for_lora_with_pin(Some(name), &[pin], Some(pin))
+                    .into_iter()
+                    .filter(|worker| *worker == pin)
+                    .collect()
+            } else {
+                Vec::new()
+            }
         } else {
             policy.candidates(
                 &self.filter,

@@ -147,12 +147,15 @@ impl RoutingHost {
         // has inhibited is still in discovery, so the request is refused as one the caller can
         // retry. The check runs before adapter selection, which sees only the live workers and
         // would report the named one as unable to serve the adapter. An ID that discovery does
-        // not list is rejected below. A session's hard binding is not the caller's choice of a
-        // worker, and it keeps its worker.
+        // not list is rejected below.
         //
-        // Direct mode is the exception. Its caller selected the worker, cannot see this router's
-        // inhibition, and would name the worker again for as long as the inhibition lasts, so
-        // the request is sent (#11993).
+        // The check is for the worker that the caller names. A session's hard binding is not
+        // the caller's choice of a worker: its request goes through selection, which fails it
+        // while the worker is inhibited, and the binding stays.
+        //
+        // Direct mode is the exception to both. Its caller selected the worker, cannot see this
+        // router's inhibition, and would name the worker again for as long as the inhibition
+        // lasts, so the request is sent (#11993). A hard-bound session's request is sent too.
         if let Some(pin) = explicit
             && !is_direct
             && self.inner.client.is_instance_discovered(pin.worker_id)
@@ -166,19 +169,18 @@ impl RoutingHost {
                         .build()
                 })?;
         }
-        // An unready worker takes only the request that names it. That request's candidates come
-        // from the dispatchable instances, and the named worker is free unless it is overloaded
-        // itself: the free set that automatic routing reads leaves unready workers out. Every
-        // other request sees only the routable instances. Only a candidate policy reads these.
-        let unready_pin = explicit
-            .filter(|_| self.candidate_policy.is_some())
-            .map(|pin| pin.worker_id)
-            .filter(|worker_id| self.inner.client.is_instance_unready(*worker_id));
-        let live_worker_ids = || match unready_pin {
+        // A request that names its worker reaches that worker whether it is ready or not. Its
+        // candidates come from the dispatchable instances, and the named worker is free unless
+        // it is overloaded itself: the free set that automatic routing reads leaves unready
+        // workers out. The worker's readiness is not read here, so a worker that turns unready
+        // while the request is selected is still a candidate. Every other request sees only the
+        // routable instances.
+        let pinned_worker = explicit.map(|pin| pin.worker_id);
+        let live_worker_ids = || match pinned_worker {
             Some(_) => self.inner.client.instance_ids_dispatchable(),
             None => self.inner.client.instance_ids_avail(),
         };
-        let free_worker_ids = || match unready_pin {
+        let free_worker_ids = || match pinned_worker {
             Some(worker_id) => {
                 let overloaded = self
                     .inner
