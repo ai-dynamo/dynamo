@@ -14,8 +14,9 @@
 //! - [`RouterRequestMetrics`]: Per-request aggregate histograms and counters (TTFT, ITL,
 //!   tokens, KV hit rate, and non-max-overlap routing decisions).
 //!   Registered on the DRT `MetricsRegistry` hierarchy via `Component::metrics()`.
-//!   Eagerly registered before any requests arrive; the labelled vecs have no series
-//!   until first observed.
+//!   Eagerly registered before any requests arrive. Unlabelled metrics and the `prefill`
+//!   series of the two overlap metrics appear as zeros; `input_sequence_tokens` and the
+//!   KV token counters have no series until first observed.
 //!   Populated by `RoutingHost::generate()` and its `RequestGuard` as it observes
 //!   the streaming response (TTFT on first token, ITL per output block,
 //!   ISL/OSL/kv_hit_rate at routing and completion).
@@ -508,8 +509,9 @@ impl RoutingOverheadMetrics {
 ///
 /// # When these metrics are created
 ///
-/// Eagerly in `RoutingHost::builder(...).build()`, so they are registered before any requests
-/// (the labelled vecs, such as `input_sequence_tokens`, have no series until first observed).
+/// Eagerly in `RoutingHost::builder(...).build()`, so they are registered before any requests.
+/// Unlabelled metrics and the `prefill` series of the two overlap metrics appear as zeros;
+/// `input_sequence_tokens` and the KV token counters have no series until first observed.
 /// Both the frontend pipeline and the standalone router (via Python bindings)
 /// create a `RoutingHost`, so both get these metrics registered automatically.
 ///
