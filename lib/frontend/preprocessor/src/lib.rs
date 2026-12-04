@@ -131,6 +131,29 @@ use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingReques
 /// Takes the encoder's token buffer rather than copying it. The tokenizer cache and fastokens
 /// return `Encoding::Sp` with an exactly sized buffer, so a copy only adds a prompt-sized
 /// allocation per request; the Hugging Face encoding still needs one.
+/// Truncates `token_ids`, a text encoded with the tokenizer's special tokens, to `limit`
+/// tokens the way Hugging Face tokenizer truncation does: text tokens are dropped from the
+/// end and the special tokens before and after the text are kept. `content` is the same
+/// text encoded without special tokens. Returns `None` when `token_ids` is not
+/// `prefix + content + suffix` or the special tokens alone exceed `limit`.
+fn truncate_keeping_special_tokens(
+    token_ids: &[TokenIdType],
+    content: &[TokenIdType],
+    limit: usize,
+) -> Option<Vec<TokenIdType>> {
+    let special_count = token_ids.len().checked_sub(content.len())?;
+    if special_count > limit {
+        return None;
+    }
+    let prefix_len =
+        (0..=special_count).find(|&start| token_ids[start..start + content.len()] == *content)?;
+    let mut truncated = Vec::with_capacity(limit);
+    truncated.extend_from_slice(&token_ids[..prefix_len]);
+    truncated.extend_from_slice(&content[..limit - special_count]);
+    truncated.extend_from_slice(&token_ids[prefix_len + content.len()..]);
+    Some(truncated)
+}
+
 fn into_token_ids(encoding: Encoding) -> Vec<TokenIdType> {
     match encoding {
         Encoding::Sp(token_ids) => token_ids,
@@ -5812,9 +5835,30 @@ impl OpenAIPreprocessor {
             }
         };
         if let Some(limit) = truncation_limit {
-            for token_ids in &mut all_token_ids {
-                // This integration intentionally follows right truncation:
-                // preserve the first N tokens.
+            let texts: Vec<&str> = match &request.inner.input {
+                dynamo_protocols::types::EmbeddingInput::String(s) => vec![s.as_str()],
+                dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
+                    arr.iter().map(String::as_str).collect()
+                }
+                _ => Vec::new(),
+            };
+            for (index, token_ids) in all_token_ids.iter_mut().enumerate() {
+                if token_ids.len() <= limit {
+                    continue;
+                }
+                // Right truncation keeps the first N tokens. Like the Hugging Face
+                // tokenizer truncation vLLM uses, it drops text tokens and keeps the
+                // special tokens added around the text ([CLS] ... [SEP], or a trailing
+                // EOS that last-token pooling reads).
+                if effective_add_special_tokens && let Some(text) = texts.get(index) {
+                    let content = embedding_tokenizers.tokenizer(false)?.encode(text)?;
+                    if let Some(truncated) =
+                        truncate_keeping_special_tokens(token_ids, content.token_ids(), limit)
+                    {
+                        *token_ids = truncated;
+                        continue;
+                    }
+                }
                 token_ids.truncate(limit);
             }
         }
