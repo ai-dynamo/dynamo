@@ -111,6 +111,7 @@ fn backend_outputs(count: usize) -> Vec<BackendOutput> {
             stop_reason: None,
             index: Some(0),
             completion_usage: None,
+            weight_versions: None,
             disaggregated_params: None,
             worker_trace_link: None,
             engine_data: None,

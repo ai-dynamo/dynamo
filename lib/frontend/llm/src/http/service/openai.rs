@@ -1720,10 +1720,15 @@ fn lookup_completions_engine(
     use dynamo_model_card::local_model::runtime_config::WEIGHT_VERSION_SPANS_CAPABILITY;
 
     match (runtime_catalog, return_weight_versions) {
-        (Some(catalog), true) =>
-            catalog::completions_selection_for_capability(catalog, model, WEIGHT_VERSION_SPANS_CAPABILITY),
+        (Some(catalog), true) => catalog::completions_selection_for_capability(
+            catalog,
+            model,
+            WEIGHT_VERSION_SPANS_CAPABILITY,
+        ),
         (Some(catalog), false) => catalog::completions_selection(catalog, model).map(Some),
-        (None, true) => state.manager().get_completions_engine_for_capability(model, WEIGHT_VERSION_SPANS_CAPABILITY),
+        (None, true) => state
+            .manager()
+            .get_completions_engine_for_capability(model, WEIGHT_VERSION_SPANS_CAPABILITY),
         (None, false) => state
             .manager()
             .get_completions_engine_with_parsing(model)
@@ -1789,7 +1794,9 @@ async fn completions_single(
         &state,
         &model,
         request.return_weight_versions(),
-        runtime_catalog.as_deref().filter(|_| runtime_lora.is_some()),
+        runtime_catalog
+            .as_deref()
+            .filter(|_| runtime_lora.is_some()),
     )
     .inspect_err(|response| {
         inflight_guard.mark_error(extract_error_type_from_response(response));
@@ -2111,7 +2118,9 @@ async fn completions_batch(
         &state,
         &model,
         request.return_weight_versions(),
-        runtime_catalog.as_deref().filter(|_| runtime_lora.is_some()),
+        runtime_catalog
+            .as_deref()
+            .filter(|_| runtime_lora.is_some()),
     )
     .inspect_err(|response| {
         inflight_guard.mark_error(extract_error_type_from_response(response));

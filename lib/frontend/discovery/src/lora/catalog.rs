@@ -178,7 +178,7 @@ pub fn chat_selection_for_capabilities(
                 .iter()
                 .all(|key| set.supports_runtime_capability(key))
     };
-    if !capabilities.is_empty() && !model.worker_sets().iter().any(matches_request) {
+    if !capabilities.is_empty() && !model.worker_sets().iter().any(|set| matches_request(set)) {
         return if model.has_chat_engine() {
             Ok(None)
         } else {
@@ -212,17 +212,7 @@ pub fn completions_selection(
     let model = catalog
         .get_model(name)
         .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_string()))?;
-    model
-        .select_worker_set_with_projection(
-            |worker_set| {
-                worker_set
-                    .completions_engine
-                    .clone()
-                    .map(|engine| (engine, worker_set.parsing_options()))
-            },
-            capable_workers,
-            |selection, _| selection,
-        )
+    select_completions(&model, |_| true)
         .ok_or_else(|| model.engine_error(model.has_completions_engine()))
 }
 
@@ -237,28 +227,34 @@ pub fn completions_selection_for_capability(
     let matches_request = |set: &WorkerSet| {
         set.has_completions_engine() && set.supports_runtime_capability(capability)
     };
-    if !model.worker_sets().iter().any(matches_request) {
+    if !model.worker_sets().iter().any(|set| matches_request(set)) {
         return if model.has_completions_engine() {
             Ok(None)
         } else {
             Err(model.engine_error(false))
         };
     }
-    model
-        .select_worker_set_with_projection(
-            |set| {
-                if !matches_request(set) {
-                    return None;
-                }
-                set.completions_engine
-                    .clone()
-                    .map(|engine| (engine, set.parsing_options()))
-            },
-            capable_workers,
-            |selection, _| selection,
-        )
+    select_completions(&model, matches_request)
         .map(Some)
         .ok_or_else(|| model.engine_error(true))
+}
+
+fn select_completions(
+    model: &Model,
+    matches_request: impl Fn(&WorkerSet) -> bool,
+) -> Option<(OpenAICompletionsStreamingEngine, ParsingOptions)> {
+    model.select_worker_set_with_projection(
+        |set| {
+            if !matches_request(set) {
+                return None;
+            }
+            set.completions_engine
+                .clone()
+                .map(|engine| (engine, set.parsing_options()))
+        },
+        capable_workers,
+        |selection, _| selection,
+    )
 }
 
 #[cfg(test)]
@@ -512,6 +508,27 @@ mod tests {
         }
         assert!(manager.register_alias("alias", "base"));
         let catalog = manager.catalog_snapshot();
+        assert!(Arc::ptr_eq(
+            &completions_selection_for_capability(&catalog, "base", JSON_MULTIMODAL_CAPABILITY)
+                .unwrap()
+                .unwrap()
+                .0,
+            &completions
+        ));
+        assert!(
+            completions_selection_for_capability(&catalog, "base", "unsupported-test-capability")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            chat_selection_for_capabilities(
+                &catalog,
+                "base",
+                &[JSON_MULTIMODAL_CAPABILITY, "unsupported-test-capability"],
+            )
+            .unwrap()
+            .is_none()
+        );
         for _ in 0..32 {
             let (name, selected) = chat_selection(&catalog, "alias", None).unwrap().unwrap();
             assert_eq!(name, "base");
