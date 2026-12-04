@@ -43,10 +43,9 @@ including restarts that reuse the same runtime instance.
 ### Unknown Types and Validation
 
 Validate the envelope first, then each complete snapshot entry independently. The wire helpers
-return errors without mutating state; `WireIdentityError::is_unsupported()` distinguishes an
-unsupported entry from malformed known data. `*_UNSPECIFIED`, missing required fields, duplicate
-sets, and namespace inconsistencies remain invalid. `ServingReadinessState.UNKNOWN` is a valid
-state, not an unknown enum value.
+return errors without mutating state and distinguish an unsupported entry from malformed known
+data. `*_UNSPECIFIED`, missing required fields, duplicate sets, and namespace inconsistencies
+remain invalid. `ServingReadinessState.UNKNOWN` is a valid state, not an unknown enum value.
 
 | Observation | Required scope and action |
 | --- | --- |
@@ -347,9 +346,9 @@ Validate with `validate_serving_load_update` before applying a window: an invali
 a missing relay identity, a pool without an identifiable producer, or a duplicate pool or model
 key invalidates the whole serving-load plane. Then validate each entry with
 `validate_pool_serving_load` or `validate_model_serving_load`. An unknown `DataStatus` or
-unsupported pool identity (`is_unsupported()`) quarantines that entry only; a malformed entry
-with a trustworthy key, including a presence-rule violation, is also quarantined. Never read an
-unset gauge as zero.
+unsupported pool identity quarantines that entry only; a malformed entry with a trustworthy
+key, including a presence-rule violation, is also quarantined. Never read an unset gauge as
+zero.
 
 ## Consumer lifecycle rules
 
