@@ -1110,6 +1110,22 @@ class ModelRuntimeConfig:
         """Set the disaggregated endpoint for the model"""
         ...
 
+    def set_nixl_push_endpoint(
+            self,
+            engine_id: str,
+            host: str,
+            port: int,
+            tensor_parallel_size: int,
+            pipeline_parallel_size: int,
+        ) -> None:
+        """Publish the NIXL side-channel coordinates of a vLLM
+        ``NixlPushConnector`` prefill engine.
+
+        With these in discovery the frontend can hand them to the decode leg
+        before prefill has run, and dispatch the two legs at the same time.
+        """
+        ...
+
 class RoutingConstraints:
     """
     Request-side routing constraints.

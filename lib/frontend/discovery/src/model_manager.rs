@@ -3543,6 +3543,7 @@ mod tests {
             disaggregated_endpoint: Some(DisaggregatedEndpoint {
                 bootstrap_host: Some("10.0.0.7".to_string()),
                 bootstrap_port: Some(9001),
+                nixl_push: None,
             }),
             ..Default::default()
         };
@@ -3555,6 +3556,7 @@ mod tests {
             Some(DisaggregatedEndpoint {
                 bootstrap_host: Some("10.0.0.7".to_string()),
                 bootstrap_port: Some(9001),
+                nixl_push: None,
             })
         );
         assert!(!info.supports_cancel_anytime);

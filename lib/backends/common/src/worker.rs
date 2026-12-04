@@ -2262,6 +2262,7 @@ pub(crate) async fn build_local_model(
             Some(DisaggregatedEndpoint {
                 bootstrap_host: Some(host.clone()),
                 bootstrap_port: Some(port),
+                nixl_push: None,
             })
         }
         _ => None,

@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use dynamo_model_card::local_model::runtime_config::DisaggregatedEndpoint as RsDisaggregatedEndpoint;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig as RsModelRuntimeConfig;
+use dynamo_model_card::local_model::runtime_config::NixlPushEndpoint as RsNixlPushEndpoint;
 use dynamo_model_card::local_model::runtime_config::StructuralTagConfig as RsStructuralTagConfig;
 use dynamo_model_card::local_model::runtime_config::TokenizerBackend as RsTokenizerBackend;
 use dynamo_model_card::tensor_model::TensorModelConfig;
@@ -338,9 +338,31 @@ impl ModelRuntimeConfig {
         bootstrap_host: Option<String>,
         bootstrap_port: Option<u16>,
     ) {
-        self.inner.disaggregated_endpoint = Some(RsDisaggregatedEndpoint {
-            bootstrap_host,
-            bootstrap_port,
+        // Mutate in place: the bootstrap fields and `nixl_push` are set by
+        // different backends and must not clobber each other.
+        let endpoint = self.inner.disaggregated_endpoint.get_or_insert_default();
+        endpoint.bootstrap_host = bootstrap_host;
+        endpoint.bootstrap_port = bootstrap_port;
+    }
+
+    /// Publish the NIXL side-channel coordinates of a vLLM `NixlPushConnector`
+    /// prefill engine, so the frontend can hand them to decode before this
+    /// worker's prefill has run.
+    fn set_nixl_push_endpoint(
+        &mut self,
+        engine_id: String,
+        host: String,
+        port: u16,
+        tensor_parallel_size: u32,
+        pipeline_parallel_size: u32,
+    ) {
+        let endpoint = self.inner.disaggregated_endpoint.get_or_insert_default();
+        endpoint.nixl_push = Some(RsNixlPushEndpoint {
+            engine_id,
+            host,
+            port,
+            tensor_parallel_size,
+            pipeline_parallel_size,
         });
     }
 

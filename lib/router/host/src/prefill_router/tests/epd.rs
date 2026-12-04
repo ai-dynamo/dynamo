@@ -789,6 +789,7 @@ async fn decode_refusal_preserves_pending_nonreleasable_encoder_consumption() {
     card.runtime_config.disaggregated_endpoint = Some(DisaggregatedEndpoint {
         bootstrap_host: Some("prefill".into()),
         bootstrap_port: Some(1),
+        nixl_push: None,
     });
     fixture
         ._distributed
