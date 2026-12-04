@@ -12,7 +12,7 @@
             "id": "Qwen/Qwen3-32B-FP8",
             "object": "model",
             "created": 1764800000,
-            "owned_by": "nvidia-dynamo"
+            "owned_by": "nvidia"
           }
         ]
       },
