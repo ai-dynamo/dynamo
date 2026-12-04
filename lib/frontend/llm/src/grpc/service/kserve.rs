@@ -261,6 +261,10 @@ impl KserveTransport {
         request_template: Option<RequestTemplate>,
         grpc_tuning: GrpcTuningConfig,
     ) -> Self {
+        // `StateBuilder::build` installs this for the standalone service. A hosted
+        // transport builds its state here, and the host builds no HTTP state that
+        // would install it.
+        crate::http::service::metrics::install_nvtx_first_token_hook();
         let state = Arc::new(State {
             manager: frontend.catalog().clone(),
             metrics: frontend.request_metrics().clone(),
