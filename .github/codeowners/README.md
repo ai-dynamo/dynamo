@@ -14,7 +14,7 @@ owns the files you touched. To check explicitly, before pushing:
 python .github/codeowners/who_owns.py --codeowners CODEOWNERS --changed --base main
 
 # owners of specific paths
-python .github/codeowners/who_owns.py --codeowners CODEOWNERS lib/llm/foo.rs deploy/operator/bar.go
+python .github/codeowners/who_owns.py --codeowners CODEOWNERS lib/frontend/llm/foo.rs deploy/operator/bar.go
 ```
 
 A line with more than one team is co-ownership: under "any one approves," any one

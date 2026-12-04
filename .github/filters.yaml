@@ -6,6 +6,7 @@
 #   snapshot -> standalone Snapshot integration + all-framework checkpoint deploy tests
 #   snapshot_vllm / snapshot_sglang / snapshot_trtllm -> that framework's checkpoint suite
 #   power_agent -> power-agent image build
+#   global_discovery_mcs -> Multi-Cluster Services module checks
 #   deploy   -> deploy tests
 #   dgdr     -> DGDR deploy tests
 #   planner  -> dynamo build-test
@@ -110,6 +111,7 @@ ignore:
   - '**/.gitattributes'
   - 'LICENSE'
   - 'CODEOWNERS'
+  - 'contributors.yaml'
   - '.coveragerc'
   # CI filter documentation does not affect any CI job, and `**` skips dotfile
   # directories, so the '**/*.md' rule above misses this one.
@@ -347,6 +349,16 @@ power_agent:
   - '!**/*.md'
   - '!**/*.rst'
 
+# Multi-Cluster Services registry module and its chart. The dotfile pattern
+# covers .dockerignore and .golangci.yml, which '**' skips.
+global_discovery_mcs:
+  - *ci
+  - 'deploy/global-discovery-mcs/**'
+  - 'deploy/global-discovery-mcs/.*'
+  - 'deploy/helm/charts/global-discovery-mcs/**'
+  - '!**/*.md'
+  - '!**/*.rst'
+
 deploy:
   - *ci
   - 'deploy/helm/**'
@@ -408,6 +420,7 @@ sidecar:
   # acceptable CI fan-out is agreed. Keep the remaining scope narrow for now.
   - 'lib/sidecar/**'
   # The engine crates the sidecars host.
+  # Includes lib/backends/common, the worker host and engine connection every sidecar runs on.
   - 'lib/backends/**'
   - '.github/workflows/shared-build-sidecar.yml'
   - 'tests/serve/test_sidecar.py'
@@ -521,7 +534,7 @@ rust:
   - '**/Cargo.lock'
   - 'deny.toml'
   # Compiled into the native OpenAPI serializer/deserializer tests.
-  - 'lib/llm/tests/fixtures/openapi/*.json'
+  - 'lib/frontend/llm/tests/fixtures/openapi/*.json'
   # Backend protobuf contracts are compiled by crate build scripts and need the
   # same workspace checks as the backends' Rust sources.
   - 'lib/backends/**/*.proto'
@@ -530,6 +543,9 @@ rust:
   # changes.
   - 'lib/bindings/python/codegen/templates/prometheus_names.py.template'
   - 'lib/bindings/python/src/dynamo/prometheus_names.py'
+  # Compiled into the sidecar testkit's schema-release parity test
+  # (lib/sidecar/testkit/tests/trtllm_encoder.rs).
+  - 'lib/sidecar/trtllm/launch/disagg_multimodal_e_pd.sh'
   # Router crate files. Their markdown docs do not need the Rust jobs.
   - 'lib/router/**'
   - '!lib/router/**/*.md'

@@ -254,11 +254,9 @@ fn fixture_with_preferred_taints(
     }
 
     let request = SchedulingRequest {
-        accounting_attribution: Default::default(),
         mode: ScheduleMode::QueryOnly { request_id: None },
         token_seq: None,
         isl_tokens: 2_048,
-        lora_name: None,
         caller_hints: CallerHints {
             expected_output_tokens: Some(256),
             ..Default::default()
@@ -736,7 +734,6 @@ fn worker_projection_active_prompts(c: &mut Criterion) {
                             expected_output_tokens: None,
                             prefill_load_hint: None,
                             worker: WorkerWithDpRank::from_worker_id(worker_id),
-                            lora_name: None,
                         },
                         now,
                     )
