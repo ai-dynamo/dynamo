@@ -75,16 +75,15 @@ pub enum ResetScope {
 
 /// What a tagged residency event describes instead of a main-attention block.
 /// Only checkpoints are indexed: points where the engine can resume a cached
-/// prefix. A sliding-window group becomes one only when its worker declares it
-/// and publishes resume points (SGLang); other windowed groups are dropped at
-/// ingress.
+/// prefix. A sliding-window group takes part only when its worker declares
+/// it; other windowed groups are dropped at ingress.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum KvCacheGroupKind {
-    /// A complete checkpoint: every declared group of the engine (recurrent
-    /// Mamba / GDN / linear-attention state, or a sliding window that resumes
-    /// there) holds its state at the event's hashes, in the event's storage
-    /// tier.
+    /// A complete checkpoint: every declared group of the engine holds its
+    /// state at the event's hashes, in the event's storage tier: recurrent
+    /// (Mamba / GDN / linear-attention) state there, and for a sliding-window
+    /// group the window of blocks ending there.
     RecurrentCheckpoint,
     /// Any other value: a kind this consumer does not know. Consumers drop
     /// these events.

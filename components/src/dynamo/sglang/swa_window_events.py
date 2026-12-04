@@ -5,10 +5,11 @@
 
 SGLang can resume a cached prefix of a sliding-window model only where the
 whole window ending at a block is still cached. With the opt-in, SGLang
-publishes those blocks as a window cache group, the KV event publisher joins
-that group into checkpoints, and the Router credits the worker's cached prefix
-only up to one. Without it, the Router credits every cached attention block,
-including blocks whose window was evicted.
+publishes the blocks whose window state it holds as a window cache group, the
+KV event publisher derives from them the blocks it can resume from
+(checkpoints), and the Router credits the worker's cached prefix only up to
+one. Without it, the Router credits every cached attention block, including
+blocks whose window was evicted.
 """
 
 from __future__ import annotations
