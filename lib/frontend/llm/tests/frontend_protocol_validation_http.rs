@@ -286,8 +286,13 @@ async fn conflicting_tool_schemas_are_checked_for_callable_tools() {
                     assert_openai_error(
                         post_json(&svc, path, body.clone()).await,
                         ExpectedError::Validation,
-                        "Conflicting definitions for tool 'lookup' in tools[0] and tools[1]: \
-                         parameter schemas or strict settings differ",
+                        if namespaced {
+                            "Conflicting definitions for tool 'utilities.lookup' in tools[0].tools[0] and tools[0].tools[1]: \
+                             parameter schemas or strict settings differ"
+                        } else {
+                            "Conflicting definitions for tool 'lookup' in tools[0] and tools[1]: \
+                             parameter schemas or strict settings differ"
+                        },
                     ).await;
                     let tools = if namespaced { &mut body["tools"][0]["tools"] } else { &mut body["tools"] };
                     tools.as_array_mut().unwrap().reverse();
@@ -366,6 +371,67 @@ async fn conflicting_tool_schemas_are_checked_for_callable_tools() {
             assert_ne!(tools[0].function.name, tools[1].function.name);
         }
         assert_eq!(svc.engine.remaining_scripts().await, 0);
+        svc.shutdown().await;
+    }).await;
+}
+
+#[tokio::test]
+#[serial]
+async fn responses_conflicts_keep_wire_paths_after_tool_selection_and_replay() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        let svc = HarnessService::start([]).await;
+        let first = json!({
+            "type":"function","name":"lookup","parameters":{
+                "type":"object","properties":{"city":{"type":"string"}}
+            }
+        });
+        let second = json!({
+            "type":"function","name":"lookup","parameters":{
+                "type":"object","properties":{"order_id":{"type":"integer"}}
+            }
+        });
+        let cities = json!({"type":"namespace","name":"cities","description":"Cities","tools":[first]});
+        let allowed = json!({
+            "type":"allowed_tools","mode":"auto",
+            "tools":[{"type":"function","namespace":"orders","name":"lookup"}]
+        });
+        for (tools, input, locations) in [
+            (
+                json!([cities, {"type":"namespace","name":"orders","description":"Orders","tools":[first, second]}]),
+                json!("Look up an order."),
+                "tools[1].tools[0] and tools[1].tools[1]",
+            ),
+            (
+                json!([
+                    {"type":"tool_search","execution":"client","description":"Discover tools.",
+                        "parameters":{"type":"object","properties":{"query":{"type":"string"}},
+                            "required":["query"],"additionalProperties":false}},
+                    cities,
+                    {"type":"namespace","name":"orders","description":"Orders","tools":[second]}
+                ]),
+                json!([
+                    {"role":"user","content":"Look up an order."},
+                    {"type":"additional_tools","tools":[
+                        {"type":"namespace","name":"orders","description":"Orders","tools":[second]}
+                    ]},
+                    {"type":"tool_search_call","execution":"client","call_id":"search-1","status":"completed","arguments":{"query":"order lookup"}},
+                    {"type":"tool_search_output","execution":"client","call_id":"search-1","status":"completed","tools":[
+                        {"type":"namespace","name":"orders","description":"Orders","tools":[first]}
+                    ]}
+                ]),
+                "input[3].tools[0].tools[0] and input[1].tools[0].tools[0]",
+            ),
+        ] {
+            let response = post_json(&svc, "/v1/responses", json!({
+                "model":MODEL,"input":input,"tools":tools,"tool_choice":allowed
+            })).await;
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+            let body: Value = bounded(response.json()).await.unwrap();
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains(&format!("Conflicting definitions for tool 'orders.lookup' in {locations}")), "{body}");
+            assert!(!message.contains("orders__lookup"), "{body}");
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
         svc.shutdown().await;
     }).await;
 }
