@@ -1217,30 +1217,20 @@ impl ModelManager {
     /// with no backing model list is never occupied; [`ModelType::Prefill`] is such a
     /// unit, being a cross-version marker rather than a served surface.
     ///
-    /// This is the only place that maps a [`ModelType`] onto the models behind it, and it
-    /// must stay aligned with endpoint retraction: a unit answered wrongly here either
-    /// disables an endpoint that still has models or leaves one enabled with none.
+    /// [`Model::engine_model_types`] is the only place that maps a [`ModelType`] onto the
+    /// engines behind it, and it must stay aligned with endpoint retraction: a unit
+    /// answered wrongly there either disables an endpoint that still has models or
+    /// leaves one enabled with none.
     pub fn has_models_of_type(&self, model_type: ModelType) -> bool {
-        self.catalog.load().models.values().any(|model| {
-            (model_type.contains(ModelType::Chat) && model.has_chat_engine())
-                || (model_type.contains(ModelType::Completions) && model.has_completions_engine())
-                || (model_type.contains(ModelType::Embedding) && model.has_embeddings_engine())
-                || (model_type.contains(ModelType::Images) && model.has_images_engine())
-                || (model_type.contains(ModelType::Audios) && model.has_audios_engine())
-                || (model_type.contains(ModelType::Transcriptions)
-                    && model.has_transcriptions_engine())
-                || (model_type.contains(ModelType::Videos) && model.has_videos_engine())
-                || (model_type.contains(ModelType::TensorBased) && model.has_tensor_engine())
-                || (model_type.contains(ModelType::Realtime) && model.has_realtime_engine())
-                || (model_type.contains(ModelType::Classify) && model.has_classify_engine())
-                || (model_type.contains(ModelType::Pooling) && model.has_pooling_engine())
-                || (model_type.contains(ModelType::Rerank) && model.has_rerank_engine())
-        })
+        self.catalog
+            .load()
+            .models
+            .values()
+            .any(|model| model.engine_model_types().intersects(model_type))
     }
 
-    /// The model types at least one registered model has an engine for: the units
-    /// [`Self::has_models_of_type`] answers true for, from one pass over one
-    /// catalog snapshot.
+    /// The model types at least one registered model has an engine for, from one pass
+    /// over one catalog snapshot.
     pub fn served_model_types(&self) -> ModelType {
         self.catalog
             .load()
@@ -5261,8 +5251,8 @@ mod tests {
     }
 
     /// `ModelType` is a `bitflags!` type, so a unit left out of the hand-maintained
-    /// `has_models_of_type` chain draws no exhaustiveness error and is silently reported as
-    /// never occupied. Every unit that maps onto an `EndpointType` must therefore be
+    /// `Model::engine_model_types` table draws no exhaustiveness error and is silently
+    /// reported as never occupied. Every unit that maps onto an `EndpointType` must therefore be
     /// registrable here and answered as occupied once a model of it exists.
     #[test]
     fn has_models_of_type_answers_every_endpoint_backed_model_type() {
@@ -5281,8 +5271,8 @@ mod tests {
             assert!(
                 register_model_occupying(&manager, unit),
                 "{unit:?} maps onto an HTTP endpoint but this test cannot register a model \
-                 that occupies it; add a branch to register_model_occupying, and a term to \
-                 ModelManager::has_models_of_type if it lacks one"
+                 that occupies it; add a branch to register_model_occupying, and an entry \
+                 to Model::engine_model_types if it lacks one"
             );
             assert!(
                 manager.has_models_of_type(unit),
@@ -5292,30 +5282,18 @@ mod tests {
         }
     }
 
-    /// `served_model_types` lists the same units by hand a second time, so it must give
-    /// the answer the per-unit scan gives as a model of each type registers.
+    /// `Model::engine_model_types` holds an entry for every unit but `Prefill`, which
+    /// no engine serves.
     #[test]
-    fn served_model_types_matches_the_per_unit_scan() {
-        let per_unit_scan = |manager: &ModelManager| {
-            ModelType::all()
-                .units()
-                .into_iter()
-                .filter(|unit| manager.has_models_of_type(*unit))
-                .fold(ModelType::empty(), |types, unit| types | unit)
-        };
+    fn served_model_types_covers_every_unit_but_prefill() {
         let manager = ModelManager::new();
         assert_eq!(manager.served_model_types(), ModelType::empty());
-        let mut registered = ModelType::empty();
         for unit in ModelType::all().units() {
-            if register_model_occupying(&manager, unit) {
-                registered |= unit;
-            }
-            assert_eq!(
-                manager.served_model_types(),
-                per_unit_scan(&manager),
-                "after registering {unit:?}"
-            );
+            register_model_occupying(&manager, unit);
         }
-        assert_eq!(manager.served_model_types(), registered);
+        assert_eq!(
+            manager.served_model_types(),
+            ModelType::all().difference(ModelType::Prefill)
+        );
     }
 }

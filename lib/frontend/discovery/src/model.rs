@@ -318,7 +318,9 @@ impl Model {
     }
 
     /// The model types some WorkerSet has an engine for, from one load of the
-    /// WorkerSets. A type is set exactly when its `has_*_engine` check is true.
+    /// WorkerSets. A type is set exactly when its `has_*_engine` check is true. This
+    /// is the one table from [`ModelType`] to engines: the catalog's per-type and
+    /// all-types questions both read it.
     pub(crate) fn engine_model_types(&self) -> ModelType {
         let mut types = ModelType::empty();
         for worker_set in self.worker_sets.load().values() {
