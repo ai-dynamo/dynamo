@@ -142,8 +142,8 @@ reads equal ids as one iteration.
 
 `num_decode_only_passes` and `num_mixed_passes` count the completed passes of the rank since its
 publisher started: passes that ran decode requests without and with prefill tokens. Prefill-only
-passes are not counted. Heartbeats repeat the totals of the last frame sent, and the totals start
-again from 0 when the publisher restarts. Each publisher counts a pass before it can drop the frame,
+passes are not counted. Heartbeats repeat the current totals, which never go below those of an
+earlier frame, and the totals start again from 0 when the publisher restarts. Each publisher counts a pass before it can drop the frame,
 so a frame dropped on a full queue or by ZMQ still adds to the totals of the next frame. The vLLM
 publisher and the Rust publisher, which the mocker and TensorRT-LLM workers use, set them; SGLang frames and older workers leave them `null` or omit them. Each rank
 counts only its own passes: on a worker whose data-parallel ranks step together, a step in which one

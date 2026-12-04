@@ -2582,7 +2582,8 @@ class _FpmPublisherThread:
         # in publish().
         self._decode_only_passes = 0
         self._mixed_passes = 0
-        # Totals of the last frame sent; heartbeats repeat them.
+        # Totals of the last frame sent. A heartbeat can read the counters
+        # before older queued frames are sent, so no frame reports less.
         self._sent_totals = (0, 0)
         self._worker_id = worker_id
         self._dp_rank = dp_rank
@@ -2675,7 +2676,8 @@ class _FpmPublisherThread:
                     )
                     if active and metrics.is_idle():
                         continue
-                    if self._send(metrics, self._sent_totals):
+                    totals = (self._decode_only_passes, self._mixed_passes)
+                    if self._send(metrics, totals):
                         last_publish = time.monotonic()
                 continue
 
@@ -2684,6 +2686,10 @@ class _FpmPublisherThread:
 
     def _send(self, metrics: ForwardPassMetrics, totals: tuple[int, int]) -> bool:
         """Serialize and send one frame, returning whether it reached ZMQ."""
+        totals = (
+            max(totals[0], self._sent_totals[0]),
+            max(totals[1], self._sent_totals[1]),
+        )
         self._sent_totals = totals
         try:
             seq = next(self._seq)

@@ -1911,14 +1911,47 @@ def test_fpm_pass_dropped_on_a_full_queue_is_in_the_next_totals(
 
     publisher.publish(decode_only)
     publisher.publish(mixed)  # dropped: the queue is full
-    assert heartbeat()[0].num_mixed_passes == 0
-    publisher.publish(decode_only)
 
+    # The heartbeat after the last frame reports the dropped pass.
     frames = heartbeat()
+    assert [(f.num_decode_only_passes, f.num_mixed_passes) for f in frames] == [
+        (1, 0),
+        (1, 1),
+    ]
 
+    publisher.publish(decode_only)
+    frames = heartbeat()
     assert [(f.num_decode_only_passes, f.num_mixed_passes) for f in frames] == [
         (2, 1),
         (2, 1),
+    ]
+
+
+def test_fpm_frame_never_reports_lower_totals_than_a_sent_heartbeat(
+    heartbeat_scheduler,
+):
+    """A frame queued before a heartbeat read the counters is sent with them."""
+    stub, _, heartbeat = heartbeat_scheduler
+    publisher = stub._publisher
+    decode_only = instrumented_scheduler_module.ForwardPassMetrics(
+        worker_id="w",
+        wall_time=0.01,
+        scheduled_requests=instrumented_scheduler_module.ScheduledRequestMetrics(
+            num_decode_requests=4
+        ),
+    )
+    publisher.publish(decode_only)
+    queued = publisher._queue.get_nowait()
+    publisher.publish(decode_only)
+    publisher._queue.get_nowait()
+
+    heartbeat()  # reads totals (2, 0) while the first frame is still unsent
+    publisher._queue.put(queued)
+    frames = heartbeat()
+
+    assert [(f.num_decode_only_passes, f.num_mixed_passes) for f in frames] == [
+        (2, 0),
+        (2, 0),
     ]
 
 
