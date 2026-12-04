@@ -1748,11 +1748,16 @@ impl KvCacheGroupResidency {
     /// snapshot for all of them: a pass over a fleet's workers copies the
     /// summaries once, not once per rank.
     pub(crate) fn declare_layouts(&self, owners: &[ResidencyOwner]) {
-        // Owners that are all declared take one lookup each: no registry
-        // lock, and no reference count on a handle.
-        if owners.iter().all(|owner| self.owners.contains_key(owner)) {
+        // The listed owners in front of the first unlisted one take one
+        // lookup each: no registry lock, and no reference count on a handle.
+        // Owners that are all declared end here.
+        let Some(first_unlisted) = owners
+            .iter()
+            .position(|owner| !self.owners.contains_key(owner))
+        else {
             return;
-        }
+        };
+        let owners = &owners[first_unlisted..];
         // See `get_or_create` for what this lock orders.
         let mut writer = self.registry_writer.lock();
         let mut workers = None;
@@ -1811,7 +1816,8 @@ impl KvCacheGroupResidency {
 
     /// [`Self::apply`] for a caller that holds events it has not applied
     /// yet. If `event` registers its owner, `queued` adds the owners that
-    /// those events register, and one snapshot lists them all.
+    /// those events register, and one snapshot lists them all. `queued` may
+    /// add an owner more than once, and owners that are listed.
     pub(crate) fn apply_registering(
         &self,
         event: &RouterEvent,
@@ -1831,9 +1837,14 @@ impl KvCacheGroupResidency {
                 // Registers the owner as hybrid even when the event carries no
                 // checkpoint, which is how a publisher announces itself.
                 let state = self.owner(owner).unwrap_or_else(|| {
-                    let mut owners = vec![owner];
+                    // The event's owner goes last. A backlog's events come
+                    // mostly from listed owners, and `declare_layouts`
+                    // passes the listed owners in front of the first
+                    // unlisted one without the registry lock.
+                    let mut owners = Vec::new();
                     queued(&mut owners);
-                    if owners.len() > 1 {
+                    if !owners.is_empty() {
+                        owners.push(owner);
                         self.declare_layouts(&owners);
                     }
                     self.get_or_create(owner)
