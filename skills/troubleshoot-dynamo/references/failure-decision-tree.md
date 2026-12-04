@@ -10,52 +10,58 @@ Use this decision tree with the read-only bundle collected by
 Never run mutating cluster commands and never inspect Kubernetes `Secret`
 objects.
 
-## Cluster Or Namespace
+Each section heading below is the exact **Failure Class** bucket name used in
+`SKILL.md` and the 7-field Output Contract.
+
+## cluster/platform
 
 Signals:
 
 - current Kubernetes context fails or API server is unreachable
-- target namespace does not exist
-- no GPU nodes are visible or nodes are `NotReady`
+- nodes are `NotReady` or no worker nodes appear in `nodes.txt`
+- bundle `STDERR` reports RBAC `Forbidden` errors on cluster reads
 
 Diagnostic checks:
 
-- Inspect `context.txt` and `namespace.txt` in the debug bundle (`kubectl config current-context` and `kubectl get namespace`) to confirm cluster reachability and namespace status.
-- Inspect `nodes.txt` (`kubectl get nodes -o wide`) to verify node readiness and `nvidia.com/gpu` capacity and allocatable counts.
+- Inspect `context.txt` (`kubectl config current-context`) to confirm cluster reachability and active context.
+- Inspect `nodes.txt` (`kubectl get nodes -o wide`) to verify node `STATUS` (`Ready` vs `NotReady`). The collector does not run `kubectl describe nodes` and does not capture per-node GPU allocatable counts or node taints in `nodes.txt`.
+- Inspect `RETURN_CODE` and `STDERR` across bundle files for API connectivity or RBAC errors.
 
-Next action: create the namespace, switch context, or target a GPU-capable cluster.
+Next action: switch context, restore API server reachability or read-only RBAC, or wait for `NotReady` nodes to recover. When node conditions or per-node capacity are needed, include a user-run read-only **Next Command** such as `kubectl describe nodes`.
 
-## Secret Or Model Access
+## namespace/secret
 
 Signals:
 
-- model-download job exits quickly
-- logs show authentication errors, HTTP 401/403, gated model rejection, or missing token
+- target namespace does not exist (`namespace.txt` reports `NotFound`)
+- model-download job or pod exits quickly with authentication errors, HTTP 401/403, gated model rejection, or missing token
 - pod events report missing secret or key references for `HF_TOKEN`
 
 Diagnostic checks:
 
+- Inspect `namespace.txt` (`kubectl get namespace <namespace> -o yaml`) to verify the target namespace exists and is `Active`.
 - Inspect pod and namespace events (`describe_pod_*.txt`, `events.txt`) for `FailedMount`, `CreateContainerConfigError`, or missing secret/key references without reading Kubernetes `Secret` objects.
-- Inspect model-download job container logs (`logs_*model-download*.txt`, including previous logs) for HTTP 401/403, gated-model access errors, or missing token messages.
+- Inspect model-download job container logs (`logs_*model-download*.txt` and `logs_previous_*model-download*.txt`) for HTTP 401/403, gated-model access errors, or missing token messages.
 
-Next action: have the operator verify secret existence and key names on their side and create or fix the HF secret. Never read secret values or paste tokens into manifests.
+Next action: have the operator create the missing namespace or verify secret existence and key names on their side and create or fix the HF secret. Never read secret values or paste tokens into manifests.
 
-## PVC Or Storage Class
+## model cache/PVC/download
 
 Signals:
 
 - PVC stays in `Pending` status
 - pod stays `Pending` waiting on an unbound volume claim
-- model-download pod cannot mount or write to the model cache
+- model-download pod cannot mount, write to, or complete populating the model cache
 
 Diagnostic checks:
 
 - Inspect `storageclass.txt` (`kubectl get storageclass`) to list available storage classes and identify the cluster default.
-- Inspect `pvc.txt` and `events.txt` (`kubectl get pvc`, `kubectl get events`) for `ProvisioningFailed`, missing `storageClassName`, or `FailedScheduling` unbound-PVC events.
+- Inspect `pvc.txt`, `jobs.txt`, and `events.txt` (`kubectl get pvc`, `kubectl get jobs`, `kubectl get events`) for `ProvisioningFailed`, missing `storageClassName`, or `FailedScheduling` unbound-PVC events.
+- Inspect `describe_pod_*.txt` and `logs_*model-download*.txt` for mount errors, disk-full errors, or download failures.
 
-Next action: patch `storageClassName` in the recipe model-cache manifest to an available storage class and recreate the unbound PVC/job if needed.
+Next action: patch `storageClassName` in the recipe model-cache PVC manifest (or `spec.pvcs[].storageClass` when the PVC is declared in a `DynamoGraphDeployment`) to an available storage class and recreate the unbound PVC/job if needed.
 
-## Image Pull Or Runtime Image
+## image pull/runtime image
 
 Signals:
 
@@ -70,37 +76,38 @@ Diagnostic checks:
 
 Next action: patch the image tag, configure an image pull secret, or select a recipe image that includes the requested backend.
 
-## GPU Scheduling
+## GPU scheduling/resources
 
 Signals:
 
 - pod stays `Pending`
-- scheduler events report insufficient `nvidia.com/gpu`
-- node selector, taint, or toleration mismatch
+- scheduler events report `FailedScheduling` with `Insufficient nvidia.com/gpu`
+- scheduler events report node selector, taint, or toleration mismatch
 
 Diagnostic checks:
 
-- Inspect `describe_pod_*.txt` and `events.txt` for `FailedScheduling` messages naming GPU shortages, node selectors, or taints.
-- Compare pod GPU requests against `nvidia.com/gpu` allocatable counts, labels, and taints in `nodes.txt`.
+- Inspect `events.txt` and `describe_pod_*.txt` for `FailedScheduling` messages naming `Insufficient nvidia.com/gpu`, insufficient CPU/memory, node selector mismatches, or untolerated taints.
+- Inspect `nodes.txt` (`kubectl get nodes -o wide`) for node readiness only; do not expect per-node allocatable GPU counts or taints in `nodes.txt`.
 
-Next action: select a recipe sized for the available GPU SKU and count, or adjust scheduling constraints only if the recipe remains valid.
+Next action: select a recipe sized for the available GPU SKU and count, or adjust scheduling constraints only if the recipe remains valid. If per-node allocatable GPUs or taints need direct verification, include a user-run read-only **Next Command** such as `kubectl describe nodes`.
 
-## DynamoGraphDeployment Or Operator
+## operator/DynamoGraphDeployment reconciliation
 
 Signals:
 
-- manifest applied but zero pods appear
-- `DynamoGraphDeployment` reports `Ready=False` or reconcile errors
-- Dynamo CRD or `dynamo-operator` controller pod is missing
+- manifest applied but zero pods appear in `pods.txt`
+- `dgd.txt` or `describe_dgd.txt` reports `Ready=False`, `ReconcileFailed`, or `ReconcileError` events
+- `dgd.txt` returns a non-zero `RETURN_CODE` with `STDERR` reporting that the `dynamographdeployment` resource type / CRD is missing
 
 Diagnostic checks:
 
-- Inspect `dgd.txt` and `describe_dgd.txt` (`kubectl get dynamographdeployment`, `kubectl describe dynamographdeployment`) for status conditions (`Ready=False`), validation errors, and reconcile events.
-- Inspect `events.txt` and platform controller health for missing `DynamoGraphDeployment` CRDs or an absent `dynamo-operator` controller pod in `dynamo-system`.
+- Inspect `dgd.txt` (`RETURN_CODE`, `STDOUT`, and `STDERR`) to check whether the `DynamoGraphDeployment` CRD exists and inspect top-level `READY` and `STATUS`.
+- Inspect `describe_dgd.txt` (collected when `--deployment-name` is supplied) and `events.txt` for `Status.Conditions` (`Ready=False`), validation errors, and `ReconcileError` events (for example, an invalid `spec.pvcs[].storageClass`).
+- Note that the collector only reads the target namespace and does not collect `dynamo-system` operator pods or cluster-wide CRDs. When `dgd.txt` indicates a missing CRD or zero status updates with no operator events, give a user-run read-only **Next Command** to check operator health and CRDs (for example, `kubectl get pods -n dynamo-system` and `kubectl get crd dynamographdeployments.nvidia.com`).
 
-Next action: install or restore the Dynamo Kubernetes Platform operator, or fix the invalid `DynamoGraphDeployment` spec.
+Next action: fix the invalid `DynamoGraphDeployment` spec field (for example, patch `spec.pvcs[].storageClass` to an available storage class) when the operator reports a spec validation error, or have the user install or restore the Dynamo Kubernetes Platform operator if the CRD or controller is missing.
 
-## Frontend Or Router
+## frontend/router
 
 Signals:
 
@@ -110,26 +117,40 @@ Signals:
 
 Diagnostic checks:
 
-- Inspect `pods.txt`, `describe_pod_*.txt`, current container logs (`logs_*frontend*.txt`), and previous crash logs (`logs_previous_*frontend*.txt`) for exit codes, NATS/etcd connection refusals, or worker registration failures.
-- Inspect `services.txt` (`kubectl get svc`) to verify NATS, etcd, and frontend service names and ports match the frontend configuration.
+- Inspect `pods.txt`, `describe_pod_*.txt` (including container `Environment:` variables such as `NATS_SERVER`, `ETCD_ENDPOINTS`, and `DYN_ROUTER_MODE`), current container logs (`logs_*frontend*.txt`), and previous crash logs (`logs_previous_*frontend*.txt`) for exit codes, DNS lookup or connection errors to NATS/etcd, or worker registration failures.
+- Inspect `services.txt` (`kubectl get svc -n <namespace> -o wide`) to check service names and ports in the target namespace, comparing against the exact host and namespace in the frontend's configured address. NATS or etcd may live in another namespace (for example, `dynamo-system`), so absence from target-namespace `services.txt` is not automatically a fault unless the frontend targets an unqualified same-namespace hostname that does not exist there. For cross-namespace NATS/etcd endpoints, provide a user-run read-only **Next Command** (for example, `kubectl get svc,pods -n dynamo-system`).
 
-Next action: fix misnamed or missing NATS/etcd service configuration, verify workers are ready and registered, or set `DYN_ROUTER_USE_KV_EVENTS=false` when workers do not publish KV events.
+Next action: fix the misconfigured NATS/etcd service address in the frontend manifest, verify workers are ready and registered, or set `DYN_ROUTER_USE_KV_EVENTS=false` when workers do not publish KV events.
 
-## Endpoint/API
+## worker/backend
 
 Signals:
 
-- port-forward succeeds but read-only `GET /v1/models` fails or returns no models
+- worker pod (aggregated, prefill, or decode) is in `CrashLoopBackOff`, `OOMKilled`, or fails readiness probes
+- worker logs show CUDA/OOM errors, model-load failures, invalid engine flags, or backend initialization errors
+
+Diagnostic checks:
+
+- Inspect `pods.txt` and `describe_pod_*.txt` for worker status, restart counts, `OOMKilled` or non-zero exit codes, and readiness probe failures.
+- Inspect current (`logs_*worker*.txt`, `logs_*prefill*.txt`, `logs_*decode*.txt`) and previous (`logs_previous_*.txt`) container logs for model path, GPU memory, engine flag, or registration errors.
+
+Next action: fix the failing worker flag, model path, memory budget, or runtime image one reversible change at a time, then re-collect the read-only bundle.
+
+## endpoint/API
+
+Signals:
+
+- frontend and worker pods are ready, but read-only `GET /v1/models` fails or returns no models
 - request failures occur after models appear in `GET /v1/models`
 
 Diagnostic checks:
 
-- Verify model registration with a read-only `GET /v1/models` status check against the forwarded frontend endpoint.
+- Have the user run `kubectl port-forward` to the frontend service and verify model registration with a read-only `GET /v1/models` check against `http://127.0.0.1:8000/v1/models`.
 - Inspect frontend and worker container logs (`logs_*.txt`) in the debug bundle for request-time routing, tokenization, or backend execution errors.
 
 Next action: resolve frontend and worker request-time errors before running any workload or benchmark.
 
-## Benchmark/Perf Job
+## benchmark/perf job
 
 Signals:
 

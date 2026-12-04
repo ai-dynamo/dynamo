@@ -1,6 +1,6 @@
-# Redacted Dynamo Debug Bundle Excerpt (Offline Fixture)
-# Collected by: scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-vllm-disagg
-# Secrets and tokens redacted; cluster identifiers anonymized.
+# Synthetic Dynamo Debug Bundle Test Fixture (Offline Eval)
+# Bundle schema: scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-vllm-disagg
+# Synthetic test data only; not collected from a live cluster.
 
 === context.txt ===
 $ kubectl config current-context
@@ -8,7 +8,7 @@ $ kubectl config current-context
 RETURN_CODE=0
 
 STDOUT
-demo-cluster-redacted
+demo-cluster-synthetic
 
 STDERR
 
@@ -33,9 +33,9 @@ $ kubectl get nodes -o wide
 RETURN_CODE=0
 
 STDOUT
-NAME          STATUS   ROLES    AGE   VERSION    GPU-ALLOCATABLE
-gpu-node-01   Ready    worker   42d   v1.31.4    nvidia.com/gpu=8
-gpu-node-02   Ready    worker   42d   v1.31.4    nvidia.com/gpu=8
+NAME          STATUS   ROLES    AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION       CONTAINER-RUNTIME
+gpu-node-01   Ready    worker   42d   v1.31.4   10.0.1.11     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
+gpu-node-02   Ready    worker   42d   v1.31.4   10.0.1.12     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
 
 STDERR
 
@@ -122,10 +122,10 @@ Containers:
       Exit Code:  1
     Ready:        False
     Restart Count: 5
-    Settings:
-      DYN_ROUTER_MODE: kv
-      NATS_SERVER: nats://dynamo-nats:4222
-      ETCD_ENDPOINTS: http://dynamo-platform-etcd:2379
+    Environment:
+      DYN_ROUTER_MODE:  kv
+      NATS_SERVER:      nats://dynamo-nats:4222
+      ETCD_ENDPOINTS:   http://dynamo-platform-etcd:2379
 
 STDERR
 
@@ -137,13 +137,9 @@ RETURN_CODE=0
 STDOUT
 2026-12-04T06:51:10Z INFO dynamo_frontend: starting HTTP server on 0.0.0.0:8000 (router_mode=kv)
 2026-12-04T06:51:10Z INFO dynamo_runtime::transports::nats: connecting to nats://dynamo-nats:4222
-2026-12-04T06:51:15Z ERROR dynamo_runtime::transports::nats: failed to establish NATS connection (attempt 1/3)
-2026-12-04T06:51:20Z ERROR dynamo_runtime::transports::nats: failed to establish NATS connection (attempt 2/3)
-2026-12-04T06:51:25Z ERROR dynamo_runtime::transports::nats: failed to establish NATS connection (attempt 3/3)
-Traceback (most recent call last):
-  File "/opt/dynamo/frontend/main.py", line 142, in run
-    runtime.connect_nats(nats_url)
-ConnectionRefusedError: unable to connect to nats://dynamo-nats:4222
-2026-12-04T06:51:25Z ERROR dynamo_frontend: fatal startup error; exiting with code 1
+2026-12-04T06:51:15Z ERROR dynamo_runtime::transports::nats: failed to connect to nats://dynamo-nats:4222 (attempt 1/3): failed to lookup address information: Name or service not known
+2026-12-04T06:51:20Z ERROR dynamo_runtime::transports::nats: failed to connect to nats://dynamo-nats:4222 (attempt 2/3): failed to lookup address information: Name or service not known
+2026-12-04T06:51:25Z ERROR dynamo_runtime::transports::nats: failed to connect to nats://dynamo-nats:4222 (attempt 3/3): failed to lookup address information: Name or service not known
+2026-12-04T06:51:25Z ERROR dynamo_frontend: fatal startup error: NATS connection failed for nats://dynamo-nats:4222 (DNS lookup failed: Name or service not known); exiting with code 1
 
 STDERR

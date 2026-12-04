@@ -1,6 +1,6 @@
-# Redacted Dynamo Debug Bundle Excerpt (Offline Fixture)
-# Collected by: scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo
-# Secrets and tokens redacted; cluster identifiers anonymized.
+# Synthetic Dynamo Debug Bundle Test Fixture (Offline Eval)
+# Bundle schema: scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo
+# Synthetic test data only; not collected from a live cluster.
 
 === context.txt ===
 $ kubectl config current-context
@@ -8,7 +8,7 @@ $ kubectl config current-context
 RETURN_CODE=0
 
 STDOUT
-demo-cluster-redacted
+demo-cluster-synthetic
 
 STDERR
 
@@ -33,9 +33,9 @@ $ kubectl get nodes -o wide
 RETURN_CODE=0
 
 STDOUT
-NAME          STATUS   ROLES    AGE   VERSION    GPU-ALLOCATABLE
-gpu-node-01   Ready    worker   42d   v1.31.4    nvidia.com/gpu=8
-gpu-node-02   Ready    worker   42d   v1.31.4    nvidia.com/gpu=8
+NAME          STATUS   ROLES    AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION       CONTAINER-RUNTIME
+gpu-node-01   Ready    worker   42d   v1.31.4   10.0.1.11     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
+gpu-node-02   Ready    worker   42d   v1.31.4   10.0.1.12     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
 
 STDERR
 
@@ -109,7 +109,8 @@ Controlled By:    Job/model-download
 Containers:
   model-download:
     Image:        nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.0.0
-    Token Ref:    HF_TOKEN=<redacted> (from secretKeyRef hf-token-secret/HF_TOKEN)
+    Environment:
+      HF_TOKEN:   <set to the key 'HF_TOKEN' in secret 'hf-token-secret'>  Optional: false
     Mounts:
       /model-cache from model-cache (rw)
 Volumes:

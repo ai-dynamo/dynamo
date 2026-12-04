@@ -1,6 +1,6 @@
-# Redacted Dynamo Debug Bundle Excerpt (Offline Fixture)
-# Collected by: scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-agg
-# Secrets and tokens redacted; cluster identifiers anonymized.
+# Synthetic Dynamo Debug Bundle Test Fixture (Offline Eval)
+# Bundle schema: scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-agg
+# Synthetic test data only; not collected from a live cluster.
 
 === context.txt ===
 $ kubectl config current-context
@@ -8,7 +8,7 @@ $ kubectl config current-context
 RETURN_CODE=0
 
 STDOUT
-demo-cluster-redacted
+demo-cluster-synthetic
 
 STDERR
 
@@ -33,9 +33,9 @@ $ kubectl get nodes -o wide
 RETURN_CODE=0
 
 STDOUT
-NAME          STATUS   ROLES    AGE   VERSION    GPU-ALLOCATABLE
-gpu-node-01   Ready    worker   42d   v1.31.4    nvidia.com/gpu=8
-gpu-node-02   Ready    worker   42d   v1.31.4    nvidia.com/gpu=8
+NAME          STATUS   ROLES    AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION       CONTAINER-RUNTIME
+gpu-node-01   Ready    worker   42d   v1.31.4   10.0.1.11     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
+gpu-node-02   Ready    worker   42d   v1.31.4   10.0.1.12     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
 
 STDERR
 
@@ -103,24 +103,31 @@ Namespace:    dynamo-demo
 API Version:  nvidia.com/v1alpha1
 Kind:         DynamoGraphDeployment
 Spec:
+  Pvcs:
+    Create:              true
+    Name:                qwen-agg-cache
+    Size:                100Gi
+    Storage Class:       fast-ssd
+    Volume Access Mode:  ReadWriteOnce
   Services:
     Frontend:
-      Replicas: 1
+      Replicas:  1
     VllmWorker:
-      Replicas: 1
-      VolumeClaim:
-        StorageClassName: fast-ssd
+      Replicas:  1
+      Volume Mounts:
+        Mount Point:  /cache
+        Name:         qwen-agg-cache
 Status:
-  Observed Generation: 1
+  Observed Generation:  1
   Conditions:
     Type:     Ready
     Status:   False
     Reason:   ReconcileFailed
-    Message:  Invalid spec: unknown storageClass / missing dynamo-operator controller pod in dynamo-system
+    Message:  Invalid spec: spec.pvcs[0].storageClass "fast-ssd" not found
 Events:
-  Type     Reason          Age                 From             Message
-  ----     ------          ----                ----             -------
-  Warning  ReconcileError  3m (x6 over 18m)    dynamo-operator  Invalid spec: unknown storageClass / missing dynamo-operator controller pod in dynamo-system
+  Type     Reason          Age                From             Message
+  ----     ------          ----               ----             -------
+  Warning  ReconcileError  3m (x6 over 18m)   dynamo-operator  Invalid spec: spec.pvcs[0].storageClass "fast-ssd" not found
 
 STDERR
 
@@ -131,6 +138,6 @@ RETURN_CODE=0
 
 STDOUT
 LAST SEEN   TYPE      REASON           OBJECT                           MESSAGE
-3m          Warning   ReconcileError   dynamographdeployment/qwen-agg   Invalid spec: unknown storageClass / missing dynamo-operator controller pod in dynamo-system
+3m          Warning   ReconcileError   dynamographdeployment/qwen-agg   Invalid spec: spec.pvcs[0].storageClass "fast-ssd" not found
 
 STDERR

@@ -49,7 +49,7 @@ run cluster probes. Name the correct sibling skill, explain why
 ## Safety And Read-Only Guardrails
 
 - Strictly read-only: NEVER execute mutating `kubectl` or `helm` commands (`apply`, `patch`, `delete`, `create`, `edit`, `scale`, `rollout restart`, `helm install`, `helm upgrade`, or `helm uninstall`). Propose remediation commands in the report for the user to review and run.
-- Use `scripts/collect_dynamo_debug_bundle.py` as the only Kubernetes cluster collection path. Do not run ad-hoc secret-risky shell sweeps; read-only `GET /v1/models` status checks remain permitted when diagnosing running-pod API failures.
+- Use `scripts/collect_dynamo_debug_bundle.py` as the only Kubernetes cluster collection path. Do not run ad-hoc secret-risky shell sweeps; read-only `GET /v1/models` status checks remain permitted when diagnosing running-pod API failures. Any `kubectl port-forward` needed for `GET /v1/models` must be a user-run check against `http://127.0.0.1:8000/v1/models`.
 - Never inspect Kubernetes `Secret` objects, cluster credential files, mounted service-account token paths, process filesystem entries, or host shell environment dumps. Never print Hugging Face tokens or credentials.
 - If the user supplies an already-collected debug bundle file or directory, diagnose directly from that bundle without probing a live cluster, and include the exact scoped `collect_dynamo_debug_bundle.py` command in **Next Command** for live follow-up verification.
 - If no bundle is provided and `kubectl` or cluster access is unavailable in this environment, stop probing the host immediately, state the access blocker honestly, classify the failure from the user's symptoms using `references/failure-decision-tree.md`, give the exact `collect_dynamo_debug_bundle.py` command to run on the operator machine, and fill out every field of the Mandatory Output Contract below.
@@ -66,16 +66,13 @@ verification.
 For live cluster triage, use `scripts/collect_dynamo_debug_bundle.py` as the
 sole Kubernetes collection path:
 
-```bash
-python3 scripts/collect_dynamo_debug_bundle.py \
-  --namespace "${NAMESPACE}" \
-  --deployment-name "<deployment-name>" \
-  --outdir "./dynamo-debug-out"
+```text
+python3 scripts/collect_dynamo_debug_bundle.py --namespace "${NAMESPACE}" --deployment-name "${DEPLOYMENT_NAME}"
 ```
 
-Omit `--deployment-name` for namespace-wide triage, and omit `--outdir` to write
-into a private temporary directory. Do not collect Kubernetes secrets. Do not
-print Hugging Face tokens.
+Omit `--deployment-name` for namespace-wide triage; leave `--outdir` unset so
+the collector writes into its default private temporary directory. Do not
+collect Kubernetes secrets. Do not print Hugging Face tokens.
 
 ### 2. Classify The Failure
 
@@ -97,12 +94,12 @@ Use `references/failure-decision-tree.md` and classify into one primary bucket:
 Work through layers in this strict order so lower-layer failures are caught
 before chasing higher-layer symptoms:
 
-1. namespace, storage class, GPU nodes, and pod/job events for auth or missing-secret signals (never inspect Kubernetes `Secret` objects)
+1. namespace, storage class, node readiness, and pod/job events for auth or missing-secret signals (never inspect Kubernetes `Secret` objects)
 2. PVC and model-download job
 3. `DynamoGraphDeployment` status, conditions, events, and operator health
 4. pod status, `describe pod`, and container logs (including `--previous` for `CrashLoopBackOff`)
-5. frontend service wiring and port-forward
-6. read-only `GET /v1/models` status and frontend/worker logs
+5. frontend service wiring and user-run port-forward to `http://127.0.0.1:8000/v1/models`
+6. read-only `GET /v1/models` status against `http://127.0.0.1:8000/v1/models` and frontend/worker logs
 7. benchmark job only after endpoint health checks pass
 
 ### 4. Propose One Reversible Fix At A Time (Never Execute Mutations)
@@ -111,7 +108,7 @@ Recommend (do not execute) the smallest reversible change for the diagnosed
 layer:
 
 - create missing namespace or HF secret (user-run, never embed token values in manifests)
-- patch `storageClassName` on the model-cache PVC manifest
+- patch `storageClassName` on the model-cache PVC manifest (or `spec.pvcs[].storageClass` on a `DynamoGraphDeployment`)
 - patch image tag or image pull secret
 - reduce GPU request only if the recipe remains valid
 - update misconfigured NATS/etcd service endpoints on the frontend manifest
@@ -127,12 +124,12 @@ readiness check before moving deeper.
 | --- | --- | --- |
 | `scripts/collect_dynamo_debug_bundle.py` | Collect a read-only, secret-redacted debug bundle (pods, events, jobs, PVCs, DGD status, pod logs) | `--namespace`, `--deployment-name`, `--selector`, `--outdir`, `--tail`, `--timeout` |
 
-Invoke via the agentskills.io `run_script()` protocol with parameterized arguments, for example `run_script("scripts/collect_dynamo_debug_bundle.py", args=["--namespace", "<namespace>", "--deployment-name", "<deployment-name>"])`.
+Invoke via the agentskills.io `run_script()` protocol with parameterized arguments, for example `run_script("scripts/collect_dynamo_debug_bundle.py", args=["--namespace", "${NAMESPACE}", "--deployment-name", "${DEPLOYMENT_NAME}"])`.
 
 ## Examples
 
-- **Namespace-wide triage:** pass `--namespace "<namespace>"` to `scripts/collect_dynamo_debug_bundle.py` to collect cluster context, storage classes, PVCs, jobs, pods, services, events, and `DynamoGraphDeployment` status for that namespace.
-- **Deployment-scoped triage:** pass `--namespace "<namespace>" --deployment-name "<deployment-name>" --outdir "./dynamo-debug-out"` to include `describe dynamographdeployment` output alongside pod descriptions and current plus `--previous` container logs.
+- **Namespace-wide triage:** pass `--namespace "${NAMESPACE}"` to `scripts/collect_dynamo_debug_bundle.py` to collect cluster context, storage classes, PVCs, jobs, pods, services, events, and `DynamoGraphDeployment` status for that namespace.
+- **Deployment-scoped triage:** pass `--namespace "${NAMESPACE}" --deployment-name "${DEPLOYMENT_NAME}"` to include `describe dynamographdeployment` output alongside pod descriptions and current plus `--previous` container logs (leaving `--outdir` unset uses the collector's private temporary directory).
 - **Offline bundle triage:** inspect the user-supplied bundle file or directory, fill all 7 Output Contract fields with concrete evidence from the bundle, and give the scoped `scripts/collect_dynamo_debug_bundle.py` command for post-fix verification.
 
 Negative-case handoff examples (when `troubleshoot-dynamo` does not apply):
@@ -170,9 +167,9 @@ command in **Next Command**):
 | Symptom | Likely cause | Next step |
 | --- | --- | --- |
 | `kubectl` returns Forbidden on events/pods | Service account lacks read RBAC | Ask operator for read-only role binding on the namespace |
-| Bundle missing `DynamoGraphDeployment` status | Operator not installed or different namespace | Verify `dynamo-platform` operator is installed and watching the namespace |
+| Bundle missing `DynamoGraphDeployment` status | Operator CRD not installed or deployment in a different namespace | Check `dgd.txt` `RETURN_CODE`/`STDERR` and give a user-run command to verify the `dynamo-platform` operator and CRDs |
 | Model-download job in `Pending` | PVC unbound or missing HF secret | Check `storageclass` and PVC events first, then check pod events and job logs for auth errors |
-| Worker or frontend pods `CrashLoopBackOff` | Service wiring mismatch, image/runtime mismatch, or GPU unavailable | Inspect `--previous` container logs and services in the bundle; check `nvidia.com/gpu` allocatable on nodes |
+| Worker or frontend pods `CrashLoopBackOff` | Service wiring mismatch, image/runtime mismatch, or backend startup failure | Inspect `--previous` container logs, services, and pod events in the bundle (NATS/etcd may live in another namespace such as `dynamo-system`) |
 
 ## References
 
