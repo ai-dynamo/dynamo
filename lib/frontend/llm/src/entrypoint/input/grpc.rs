@@ -58,6 +58,10 @@ impl FrontendInput for GrpcInput {
     }
 
     fn configure(&self, config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !dynamo_runtime::config::env_is_truthy("DYN_ENABLE_RL"),
+            "RL worker discovery is not supported by the KServe gRPC frontend"
+        );
         setup
             .host_system_routes(
                 "0.0.0.0",
@@ -65,7 +69,8 @@ impl FrontendInput for GrpcInput {
                     .http_metrics_port()
                     .unwrap_or(DEFAULT_HTTP_METRICS_PORT),
             )
-            .in_process_model_name(InProcessModelName::Service);
+            .in_process_model_name(InProcessModelName::Service)
+            .disable_rl_worker_discovery();
         Ok(())
     }
 
