@@ -1383,10 +1383,7 @@ mod tests {
                 module_path!(),
                 "::glm47_v2_parse_complete_tool_output_covers_calls_text_guided_and_truncation"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
@@ -1511,10 +1508,7 @@ mod tests {
                 module_path!(),
                 "::glm47_v2_batch_aggregation_handles_reasoning_parallel_calls_and_truncation"
             ),
-            &[(
-                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
-                "2",
-            )],
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
         ) {
             return;
         }
