@@ -145,6 +145,10 @@ pub struct RunResult {
     /// Saturation: how often every admission in the window waited on an engine
     /// action, as a queueing router's do, so trace time ran on until one finished.
     pub stall_advances: u64,
+    /// Of those, the stalls where the router's queue did not hold every slot, so
+    /// trace time moved only after 10 ms without an admission: each took those
+    /// 10 ms out of the window.
+    pub stall_timeouts: u64,
     /// Worker-origin prefill marks dropped because the router's replica channel was
     /// full, as the frontend's ingress drops them: the router did not keep up.
     pub dropped_worker_marks: u64,
@@ -228,6 +232,9 @@ const ADMISSION_POLL_NS: u64 = 100_000;
 /// Saturation: with the admission window full and no admission finishing for this
 /// long, trace time moves to the next engine action.
 const STALL_NS: u64 = 10_000_000;
+/// Saturation: how often, through that wait, the request issuer checks whether the
+/// router's queue holds every admission slot, which ends the wait at once.
+const PARKED_CHECK_NS: u64 = 200_000;
 /// How long the end of a run waits for admissions and lifecycle tasks.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -299,6 +306,7 @@ struct Shared {
     failed: AtomicUsize,
     events_issued: AtomicU64,
     stall_advances: AtomicU64,
+    stall_timeouts: AtomicU64,
     dropped_worker_marks: AtomicU64,
     caches: KvCaches,
     failure_samples: Mutex<Vec<String>>,
@@ -326,6 +334,31 @@ impl Shared {
     fn settled(&self) -> bool {
         self.requests_stopped.load(Ordering::Acquire)
             && self.outstanding.load(Ordering::Acquire) == 0
+    }
+
+    /// Saturation: only trace time can finish an admission. No engine action or
+    /// lifecycle task is in flight and, after the router has rechecked its ready
+    /// work, its queue still holds every admission slot.
+    fn all_parked(&self, admission_window: usize) -> bool {
+        let scheduler = self.host.partition.scheduler();
+        let parked = || {
+            let virtual_us = self.virtual_us.load(Ordering::Acquire);
+            self.pending_tasks.load(Ordering::Acquire) == 0
+                && self
+                    .issuer_next_us
+                    .iter()
+                    .all(|next| next.load(Ordering::Acquire) > virtual_us)
+                && scheduler.pending_count() >= admission_window
+        };
+        // A router too busy to answer within the stall wait is not parked.
+        let rechecked = async {
+            tokio::time::timeout(
+                Duration::from_nanos(STALL_NS),
+                scheduler.admission_barrier(),
+            )
+            .await
+        };
+        parked() && matches!(self.handle.block_on(rechecked), Ok(Ok(()))) && parked()
     }
 
     fn fail(&self, message: String) {
@@ -429,6 +462,7 @@ fn replay(
         failed: AtomicUsize::new(0),
         events_issued: AtomicU64::new(0),
         stall_advances: AtomicU64::new(0),
+        stall_timeouts: AtomicU64::new(0),
         dropped_worker_marks: AtomicU64::new(0),
         caches: KvCaches::new(
             params.workers,
@@ -626,6 +660,7 @@ fn wait_for_admission_slot(shared: &Shared, admission_window: usize) -> Result<(
     let mut spins = 0u32;
     let mut finished = shared.finished.load(Ordering::Acquire);
     let mut idle_since = shared.clock.now_ns();
+    let mut checked = idle_since;
     let mut stalled = false;
     while shared.outstanding.load(Ordering::Acquire) >= admission_window {
         if shared.stopped() {
@@ -636,13 +671,22 @@ fn wait_for_admission_slot(shared: &Shared, admission_window: usize) -> Result<(
         if latest != finished {
             finished = latest;
             idle_since = now;
+            checked = now;
             stalled = false;
-        } else if stalled || now - idle_since > STALL_NS {
-            // Run trace time through engine actions until an admission finishes.
-            if !stalled {
+        } else if !stalled && now - checked > PARKED_CHECK_NS {
+            checked = now;
+            if shared.all_parked(admission_window) {
                 stalled = true;
+            } else if now - idle_since > STALL_NS {
+                stalled = true;
+                shared.stall_timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+            if stalled {
                 shared.stall_advances.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if stalled {
+            // Run trace time through engine actions until an admission finishes.
             let next = shared
                 .issuer_next_us
                 .iter()
@@ -1301,6 +1345,7 @@ fn analyze(
         engine_issue_lag_ns,
         harness_wait_share,
         stall_advances: shared.stall_advances.load(Ordering::Relaxed),
+        stall_timeouts: shared.stall_timeouts.load(Ordering::Relaxed),
         dropped_worker_marks,
         booked_in_flight: over_window(|sample| sample.booked_in_flight),
         admissions_waiting: over_window(|sample| sample.outstanding),

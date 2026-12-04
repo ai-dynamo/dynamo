@@ -99,15 +99,17 @@ router admits, with at most `--admission-window` admissions in flight, so the
 in-flight load stays the trace's. Engine actions may trail a request's arrival by
 up to 10 ms of trace time, as a real router hears of them late. If a queueing
 router holds every admission slot waiting on an engine action, trace time moves
-on to the next one (`stall_advances`). The result is booked requests per second,
-from the first window request issued to the last one answered, booked or
-rejected. `harness_wait_share` is the share of the window the bench's own
+on to the next one (`stall_advances`): at once when the router's queue holds
+every slot and the bench has nothing else in flight, otherwise after 10 ms
+without an admission finishing (`stall_timeouts`). The result is booked requests
+per second, from the first window request issued to the last one answered, booked
+or rejected. `harness_wait_share` is the share of the window the bench's own
 threads, not the router, held back: the request issuer's waits on prompt
 preparation and engine actions, each weighted by the share of admission slots
-free as it ended. Above 5% the run is invalid. With a queueing router the
-bench's engine timing can still set the rate while both signals read clean: a
-wait with every slot taken counts nothing, and `stall_advances` counts only full
-windows that went 10 ms without an admission finishing.
+free as it ended. Above 5% the run is invalid. A wait with every slot taken
+counts nothing there, so with a queueing router read `stall_timeouts` too: each
+one took 10 ms out of the window, and a run with hundreds measured the bench's
+timer, not the router.
 
 In both modes, an index more than 20,000 events behind during the window means
 the router routed on a stale index because it could not take the load: the run
