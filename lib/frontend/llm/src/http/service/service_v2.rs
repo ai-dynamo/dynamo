@@ -610,7 +610,7 @@ impl State {
                 EndpointType::Responses,
             ),
             (
-                set.has_chat_engine() && self.anthropic_api_enabled(),
+                set.has_chat_engine() && self.anthropic_api_enabled,
                 EndpointType::AnthropicMessages,
             ),
             (set.has_completions_engine(), EndpointType::Completion),
