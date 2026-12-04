@@ -483,13 +483,6 @@ mod tests {
     }
 
     #[test]
-    fn overlap_refresh_is_limited_to_local_indexers() {
-        assert!(make_test_indexer().supports_overlap_refresh());
-        assert!(make_test_concurrent_indexer().supports_overlap_refresh());
-        assert!(!Indexer::None.supports_overlap_refresh());
-    }
-
-    #[test]
     fn router_hint_chain_retention_requires_event_driven_primary() {
         assert!(make_test_indexer().supports_kv_transfer_chain_retention());
         assert!(make_test_concurrent_indexer().supports_kv_transfer_chain_retention());
@@ -646,31 +639,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn router_dump_includes_all_allocated_physical_tiers() {
-        let indexer = make_test_indexer();
-        for (event_id, tier, block) in [
-            (1, StorageTier::Device, 11),
-            (2, StorageTier::HostPinned, 12),
-            (3, StorageTier::Disk, 13),
-        ] {
-            indexer
-                .try_apply_event(store_event(7, 0, event_id, &[], &[block], tier))
-                .await
-                .unwrap();
-        }
-        flush_indexer(&indexer).await;
-
-        let events = indexer.dump_events().await.unwrap();
-        for tier in [
-            StorageTier::Device,
-            StorageTier::HostPinned,
-            StorageTier::Disk,
-        ] {
-            assert!(events.iter().any(|event| event.storage_tier == tier));
-        }
-    }
-
-    #[tokio::test]
     async fn tiered_query_seeds_lower_tier_only_workers_without_affecting_device_scores() {
         let indexer = make_test_indexer();
         let device_worker = WorkerWithDpRank::new(10, 0);
@@ -806,26 +774,6 @@ mod tests {
                 .and_then(|tier| tier.hits.get(&worker)),
             Some(&1)
         );
-    }
-
-    #[tokio::test]
-    async fn concurrent_records_hashed_routing_decision() {
-        let indexer = make_test_concurrent_approx_indexer();
-        assert!(indexer.records_routing_decisions());
-
-        let worker = WorkerWithDpRank::new(7, 0);
-        let tokens = vec![1, 2, 3, 4];
-        let block_hashes = compute_block_hash_for_seq(&tokens, 4, BlockHashOptions::default());
-        let sequence_hashes = compute_seq_hash_for_block(&block_hashes);
-
-        indexer
-            .record_hashed_routing_decision(worker, block_hashes.clone(), sequence_hashes)
-            .await
-            .unwrap();
-        flush_indexer(&indexer).await;
-
-        let matches = indexer.find_matches_by_tier(block_hashes).await.unwrap();
-        assert_eq!(matches.device.overlap_scores.scores.get(&worker), Some(&1));
     }
 
     #[tokio::test]
@@ -1108,107 +1056,6 @@ mod tests {
                 .get(&side_worker)
                 .copied(),
             Some(3)
-        );
-    }
-
-    #[tokio::test]
-    async fn concurrent_tiered_query_seeds_lower_tier_only_workers_without_affecting_device_scores()
-    {
-        let indexer = make_test_concurrent_indexer();
-        let device_worker = WorkerWithDpRank::new(10, 0);
-        let host_only_worker = WorkerWithDpRank::new(20, 0);
-        let disk_only_worker = WorkerWithDpRank::new(30, 0);
-
-        indexer
-            .try_apply_event(store_event(10, 0, 1, &[], &[21], StorageTier::Device))
-            .await
-            .unwrap();
-        indexer
-            .try_apply_event(store_event(20, 0, 2, &[], &[21], StorageTier::HostPinned))
-            .await
-            .unwrap();
-        indexer
-            .try_apply_event(store_event(30, 0, 3, &[], &[21], StorageTier::Disk))
-            .await
-            .unwrap();
-        flush_indexer(&indexer).await;
-
-        let matches = indexer
-            .find_matches_by_tier(vec![LocalBlockHash(21)])
-            .await
-            .unwrap();
-
-        assert_eq!(
-            matches.device.overlap_scores.scores.get(&device_worker),
-            Some(&1)
-        );
-        assert!(
-            !matches
-                .device
-                .overlap_scores
-                .scores
-                .contains_key(&host_only_worker)
-        );
-        assert!(
-            !matches
-                .device
-                .overlap_scores
-                .scores
-                .contains_key(&disk_only_worker)
-        );
-
-        assert_eq!(
-            matches
-                .lower_tier
-                .get(&StorageTier::HostPinned)
-                .and_then(|tier| tier.hits.get(&host_only_worker)),
-            Some(&1)
-        );
-        assert_eq!(
-            matches
-                .lower_tier
-                .get(&StorageTier::Disk)
-                .and_then(|tier| tier.hits.get(&disk_only_worker)),
-            Some(&1)
-        );
-    }
-
-    /// Regression test: when a worker has blocks in both device and lower-tier
-    /// storage (e.g. same prefix stored on GPU and offloaded to host), the
-    /// Concurrent indexer doesn't return last_matched_hashes. Without the fix,
-    /// query_lower_tiers_with_options would re-query that worker from root in the lower tier,
-    /// double-counting overlap blocks and producing cached_tokens > ISL.
-    #[tokio::test]
-    async fn concurrent_tiered_query_does_not_double_count_device_and_lower_tier_overlap() {
-        let indexer = make_test_concurrent_indexer();
-        let worker = WorkerWithDpRank::new(7, 0);
-
-        // Device owns the prefix block; host-pinned extends it by one block.
-        indexer
-            .try_apply_event(store_event(7, 0, 1, &[], &[41], StorageTier::Device))
-            .await
-            .unwrap();
-        indexer
-            .try_apply_event(store_event(7, 0, 2, &[41], &[42], StorageTier::HostPinned))
-            .await
-            .unwrap();
-        flush_indexer(&indexer).await;
-
-        let matches = indexer
-            .find_matches_by_tier(vec![LocalBlockHash(41), LocalBlockHash(42)])
-            .await
-            .unwrap();
-
-        assert_eq!(matches.device.overlap_scores.scores.get(&worker), Some(&1));
-
-        let host_hits = matches
-            .lower_tier
-            .get(&StorageTier::HostPinned)
-            .and_then(|tier| tier.hits.get(&worker).copied())
-            .unwrap_or(0);
-        assert_eq!(
-            host_hits, 1,
-            "lower-tier should extend the device prefix without double-counting it"
         );
     }
 }

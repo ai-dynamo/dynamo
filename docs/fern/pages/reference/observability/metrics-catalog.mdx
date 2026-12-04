@@ -46,7 +46,7 @@ Metrics defined in Python, such as the planner metrics, also expose a `_created`
 | `trtllm_*` metrics that Dynamo computes | TensorRT-LLM workers | `/metrics` on `DYN_SYSTEM_PORT` |
 | Imitation `vllm:*`, `sglang:*`, and `trtllm_*` metrics | Mocker (`python -m dynamo.mocker`) | `/metrics` on `DYN_SYSTEM_PORT` |
 | `dynamo_quic_response_*` | Every process, with `--response-plane quic` or `DYN_RESPONSE_PLANE=quic` | `/metrics` on `DYN_SYSTEM_PORT`; `/metrics` on `DYN_HTTP_PORT` for the frontend |
-| `dynamo_planner_*` | Planner (`python -m dynamo.planner`) | `/metrics` on the planner's own port; see [Planner Metrics](#planner-metrics) |
+| `dynamo_planner_*` | Planner (`python -m dynamo.planner`) | `/metrics` on the planner's own port, and the [OTLP export](otlp-metrics-export.mdx) when it is enabled; see [Planner Metrics](#planner-metrics) |
 | `dynamo_kvindexer_*`, `dynamo_kvrouter_*` | Standalone KV indexer (`python -m dynamo.indexer`) | `/metrics` on `--port` |
 | `dynamo_epp_*` | Endpoint picker (Gateway API Inference Extension routing) | `/metrics` on `DYN_EPP_METRICS_PORT` (default 9090) |
 | `dynamo_global_frontend_*` | Global Frontend (`global-frontend`), which forwards each request to a pool frontend | `/metrics` on `--port` (default 8000) |
@@ -60,7 +60,7 @@ Backend workers expose `dynamo_component_*` only when `DYN_SYSTEM_PORT` is set (
 Emitted by `python -m dynamo.frontend` at `/metrics` on the HTTP port (`--http-port`, default `8000`). The frontend serves its [router](#router-metrics) and [runtime](#every-process) metrics on the same port and does not use `DYN_SYSTEM_PORT`. Frontend metrics carry no automatic labels.
 
 - `--metrics-prefix` (`DYN_METRICS_PREFIX`) replaces the `dynamo_frontend` prefix of the `dynamo_frontend_*` metrics, except `dynamo_frontend_stage_*`, `dynamo_frontend_tokenize_seconds`, `dynamo_frontend_template_seconds`, `dynamo_frontend_detokenize_*`, `dynamo_frontend_tokenizer_cache_*`, `dynamo_frontend_worker_*`, `dynamo_frontend_router_*`, `dynamo_frontend_lora_*`, `dynamo_frontend_event_loop_*`, and `dynamo_frontend_metrics_start_time_seconds`, which keep their names.
-- With `--kserve-grpc-server`, the frontend serves metrics on `DYN_GRPC_METRICS_PORT` (default `8788`) instead. The model configuration and migration metrics, the `dynamo_router_*` metrics, and the metrics in the runtime registry (`dynamo_component_*`, including the router request metrics, and `dynamo_quic_response_*`) are not exposed in that mode; the `dynamo_frontend_router_*` metrics are.
+- With `--kserve-grpc-server`, the frontend serves metrics on `DYN_GRPC_METRICS_PORT` (default `8788`) instead, including the metrics in the runtime registry (`dynamo_component_*`, including the router request metrics, and `dynamo_quic_response_*`) and the `dynamo_frontend_router_*` metrics. The model configuration and migration metrics are not populated in that mode, and the `dynamo_router_*` metrics are not registered.
 
 For endpoints that canonicalize aliases, the `model` label holds the primary served model name — the first `--served-model-name` value — so a request sent to an alias is counted under the primary. A name the frontend has not registered is counted under `unknown_model`.
 
@@ -124,7 +124,7 @@ These histograms carry a `model` label.
 | `dynamo_frontend_images_per_request` | histogram | — | `image_url` content parts per request. Text-only requests record 0. | |
 | `dynamo_frontend_videos_per_request` | histogram | — | `video_url` content parts per request. | |
 | `dynamo_frontend_audio_per_request` | histogram | — | `audio_url` content parts per request. | |
-| `dynamo_frontend_image_tokens_per_request` | histogram | — | Image placeholder tokens per request that contains images. Recorded only when every image resolves and no processor override is set. | |
+| `dynamo_frontend_image_tokens_per_request` | histogram | — | Image placeholder tokens per request that contains images. Recorded only when the model family has a Rust image token counter (see the [support matrix](../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md#support-matrix)), every image resolves, and no processor override is set. | |
 
 ### Migration
 
@@ -593,11 +593,12 @@ Not all router metrics appear in every deployment. This matrix shows which group
 
 ## Every Process
 
-Emitted by every process that runs a Dynamo DistributedRuntime: on the HTTP port for the frontend (not with `--kserve-grpc-server`), and on `DYN_SYSTEM_PORT` for other processes.
+Emitted by every process that runs a Dynamo DistributedRuntime: on the frontend's metrics port (`--http-port`, or `DYN_GRPC_METRICS_PORT` with `--kserve-grpc-server`), and on `DYN_SYSTEM_PORT` for other processes.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_component_uptime_seconds` | gauge | `worker_id` | DistributedRuntime uptime. Updated before each Prometheus scrape on both the frontend and the system-status server. | |
+| `dynamo_metrics_merge_conflicts_total` | counter | — | Metric families dropped from `/metrics` and OTLP because their help or type conflicted with an earlier family of the same name. A nonzero value means some metric is missing; a one-time warning, `skipping metric family`, names the family and both declarations. Counts every skip, so a conflict that persists adds one per scrape and per export. | Experimental |
 
 With the QUIC response plane (`--response-plane quic` or `DYN_RESPONSE_PLANE=quic`), every process also records:
 
@@ -609,7 +610,7 @@ With the QUIC response plane (`--response-plane quic` or `DYN_RESPONSE_PLANE=qui
 
 ## Planner Metrics
 
-Exposed by `python -m dynamo.planner` at `/metrics` on its own port, set by `metric_reporting_prometheus_port`. It defaults to the `PLANNER_PROMETHEUS_PORT` environment variable, or to `0`, which disables the server, when that variable is unset. The Kubernetes operator sets the port to `9085`. Planner metrics carry no automatic labels. See [Planner Configuration](../components/planner-configuration.mdx).
+Exposed by `python -m dynamo.planner` at `/metrics` on its own port, set by `metric_reporting_prometheus_port`. It defaults to the `PLANNER_PROMETHEUS_PORT` environment variable, or to `0`, which disables the server, when that variable is unset. The Kubernetes operator sets the port to `9085`. With [OTLP export](otlp-metrics-export.mdx) enabled, a planner that runs with a Dynamo runtime and a non-zero port also exports the same families over OTLP. Planner metrics carry no automatic labels. See [Planner Configuration](../components/planner-configuration.mdx).
 
 ### Replicas, Traffic, and SLA
 
@@ -643,8 +644,8 @@ Exposed by `python -m dynamo.planner` at `/metrics` on its own port, set by `met
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
-| `dynamo_planner_load_scaling_decision` | gauge | `dynamo_planner_load_scaling_decision` | Reason for the latest load-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. | |
-| `dynamo_planner_throughput_scaling_decision` | gauge | `dynamo_planner_throughput_scaling_decision` | Reason for the latest throughput-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. | |
+| `dynamo_planner_load_scaling_decision` | gauge | `dynamo_planner_load_scaling_decision` | Reason for the latest load-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. See [Planner load decision reasons](metric-labels.mdx#planner-load-decision-reasons). | |
+| `dynamo_planner_throughput_scaling_decision` | gauge | `dynamo_planner_throughput_scaling_decision` | Reason for the latest throughput-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. See [Planner throughput decision reasons](metric-labels.mdx#planner-throughput-decision-reasons). | |
 | `dynamo_planner_signal_unavailable` | gauge | `component`, `signal` | 1 if a required planner input was unavailable at its latest observation. | Experimental |
 | `dynamo_planner_degraded_signals_total` | counter | `component`, `signal` | Times a required input was unavailable for 3 observations in a row. | Experimental |
 | `dynamo_planner_power_budget_total_watts` | gauge | — | Configured total GPU power budget, in watts. Set only with power awareness enabled; 0 otherwise. | |

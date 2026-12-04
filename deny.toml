@@ -74,6 +74,9 @@ deny = [
     # files. Its deny_components list repeats these crate names, and
     # container/compliance/tests/test_scan_codecs.py keeps the two in sync.
     # AAC
+    # vLLM 0.34.0 ships vllm-rs, a prebuilt binary with symphonia-codec-aac code in it.
+    # Neither this ban nor the image SBOM gate can see it.
+    # TODO: when vLLM moves to 0.35.0, make sure that vllm-rs has no AAC decoder.
     { crate = "symphonia-codec-aac", reason = "AAC decoder, outside the media-codec allowlist" },
     { crate = "fdk-aac", reason = "AAC codec (libfdk-aac), outside the media-codec allowlist" },
     { crate = "fdk-aac-sys", reason = "AAC codec (libfdk-aac), outside the media-codec allowlist" },

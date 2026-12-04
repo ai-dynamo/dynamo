@@ -12,7 +12,7 @@ use crate::metrics::work_handler_perf::{
 use crate::pipeline::network::{StreamPrologueError, velo_response};
 use crate::pipeline::{ManyIn, RequestStream};
 use crate::telemetry::{LifecycleStage, LifecycleTrace};
-use crate::{dynamo_nvtx_mark, dynamo_nvtx_range};
+use crate::{dynamo_nvtx_keyed_range, dynamo_nvtx_request_mark, dynamo_nvtx_request_range};
 use futures::StreamExt;
 use prometheus::{Histogram, IntCounter, IntCounterVec, IntGauge};
 use serde::Deserialize;
@@ -360,19 +360,21 @@ where
         Adapter: IngressResponseEncoder<U>,
     {
         let context = stream.context();
+        let nvtx_key = crate::nvtx::request_key(context.id());
 
         // TODO: Detect end-of-stream using Server-Sent Events (SSE)
         let mut send_complete_final = true;
         let mut saw_error_response = false;
+        let mut first_chunk_published = false;
         while let Some(resp) = stream.next().await {
             // Everything inside this range is Dynamo-side egress work for one
             // chunk. The gaps *between* consecutive `worker.egress.chunk` ranges
             // are the engine producing the next token — that split is the whole
             // point of the worker annotations. (Frontend-side receive/decode is
             // a separate, currently unannotated cost; do not attribute it here.)
-            let _nvtx_chunk = dynamo_nvtx_range!("worker.egress.chunk");
+            let _nvtx_chunk = dynamo_nvtx_keyed_range!("worker.egress.chunk", nvtx_key);
             tracing::trace!("Sending response: {:?}", resp);
-            let nvtx_encode = dynamo_nvtx_range!("worker.egress.encode");
+            let nvtx_encode = dynamo_nvtx_keyed_range!("worker.egress.encode", nvtx_key);
             // Inline, not a helper: its future would first move each ~1 KB response into itself.
             let frame = match publisher.new_item() {
                 Some(mut item) => self
@@ -412,7 +414,7 @@ where
             if let Some(m) = self.metrics() {
                 m.response_bytes.inc_by(payload.len() as u64);
             }
-            let nvtx_publish = dynamo_nvtx_range!("worker.egress.publish");
+            let nvtx_publish = dynamo_nvtx_keyed_range!("worker.egress.publish", nvtx_key);
             let publish_result = payload.publish(publisher).await;
             drop(nvtx_publish);
             if let Err(send_err) = publish_result {
@@ -448,6 +450,10 @@ where
                         .inc();
                 }
                 break;
+            }
+            if !first_chunk_published {
+                first_chunk_published = true;
+                dynamo_nvtx_request_mark!("worker.egress.first_chunk", context.id());
             }
             if encoded.stop_stream {
                 // Dropping the engine stream after the terminal frame is sent
@@ -583,12 +589,6 @@ struct ParsedRequest<Req> {
     response_connection_info: ConnectionInfo,
     frontend_send_ts_ns: Option<u64>,
     payload_codec: RequestPlanePayloadCodec,
-}
-
-#[derive(Clone, Copy)]
-struct ResponsePlaneModes {
-    configured: ResponsePlaneMode,
-    advertised: ResponsePlaneMode,
 }
 
 /// Per-shape strategy for turning a raw payload into a typed engine
@@ -806,7 +806,7 @@ where
         request: Req,
         payload_codec: RequestPlanePayloadCodec,
         start_time: Instant,
-        response_modes: ResponsePlaneModes,
+        plane: ResponsePlaneMode,
         lifecycle: &LifecycleTrace,
         mut publisher: P,
     ) -> Result<(), PipelineError>
@@ -814,29 +814,14 @@ where
         Self: IngressDispatch<Request = Req>,
         P: ResponsePublisher,
     {
-        let ResponsePlaneModes {
-            configured: configured_mode,
-            advertised: advertised_mode,
-        } = response_modes;
-
-        if configured_mode != advertised_mode {
-            let message = format!(
-                "response plane mismatch: frontend requested {}, worker configured {}",
-                advertised_mode.name(),
-                configured_mode.name()
-            );
-            let _ = publisher.send_prologue(Some(message.clone())).await;
-            let _ = publisher.finish().await;
-            return Err(PipelineError::Generic(message));
-        }
-
         let request_context = request.context();
         tracing::trace!("calling generate");
         let worker_operation = lifecycle.start_worker_operation();
         // Dispatch into the engine. For a Python worker this covers the pyo3
         // bridge crossing that builds the response generator, not token
         // generation itself.
-        let nvtx_generate = dynamo_nvtx_range!("worker.ingress.generate");
+        let nvtx_generate =
+            dynamo_nvtx_request_range!("worker.ingress.generate", request_context.id());
         let stream = async {
             let engine = self
                 .engine
@@ -882,12 +867,12 @@ where
                         }
                         PipelineError::Generic(format!(
                             "Failed to open {} response stream: {error}",
-                            configured_mode.name()
+                            plane.name()
                         ))
                     })?;
                 }
                 if prologue_sent {
-                    dynamo_nvtx_mark!("worker.ingress.prologue_sent");
+                    dynamo_nvtx_request_mark!("worker.ingress.prologue_sent", request_context.id());
                 }
                 WORK_HANDLER_TIME_TO_FIRST_RESPONSE_SECONDS
                     .observe(start_time.elapsed().as_secs_f64());
@@ -941,7 +926,7 @@ where
         finish.map_err(|error| {
             PipelineError::Generic(format!(
                 "Failed to finish {} response stream: {error}",
-                configured_mode.name()
+                plane.name()
             ))
         })
     }
@@ -963,7 +948,10 @@ where
     {
         // Outer band for one request's entire time inside the worker, from wire
         // arrival to terminal frame. Held across awaits, hence a start/end range.
-        let _nvtx_request = dynamo_nvtx_range!("worker.ingress.request");
+        // Keyed from the transport's `request-id` header, which is known before the body
+        // is parsed; without one these ranges carry no key.
+        let nvtx_key = request_id.as_deref().and_then(crate::nvtx::request_key);
+        let _nvtx_request = dynamo_nvtx_keyed_range!("worker.ingress.request", nvtx_key);
 
         let t2_wallclock_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1004,7 +992,7 @@ where
         // readers capture the current span and live until the request ends.
         // They must inherit handle_payload, not prolong worker.admission.
         let worker_admission = lifecycle.start(LifecycleStage::WorkerAdmission);
-        let nvtx_parse = dynamo_nvtx_range!("worker.ingress.parse_request");
+        let nvtx_parse = dynamo_nvtx_keyed_range!("worker.ingress.parse_request", nvtx_key);
         let ParsedRequest {
             request,
             response_connection_info,
@@ -1027,10 +1015,20 @@ where
             None => ResponsePlaneMode::configured()
                 .map_err(|error| PipelineError::Generic(error.to_string()))?,
         };
-        let response_modes = ResponsePlaneModes {
-            configured: configured_mode,
-            advertised: advertised_mode,
-        };
+        // Answer on the frontend's plane, so a frontend and a worker with
+        // different defaults still interoperate, as during a rolling upgrade.
+        if configured_mode != advertised_mode {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "response plane mismatch: frontend requested {}, worker configured {}; \
+                     answering on {}",
+                    advertised_mode.name(),
+                    configured_mode.name(),
+                    advertised_mode.name()
+                );
+            });
+        }
         let cancellation_counter = self
             .metrics()
             .map(|metrics| metrics.cancellation_total.clone());
@@ -1038,7 +1036,8 @@ where
         match advertised_mode {
             ResponsePlaneMode::Tcp => {
                 tracing::trace!("creating tcp response stream");
-                let nvtx_open = dynamo_nvtx_range!("worker.ingress.open_response_stream");
+                let nvtx_open =
+                    dynamo_nvtx_keyed_range!("worker.ingress.open_response_stream", nvtx_key);
                 // The writer can outlive the publisher or fail before ingress returns.
                 // Keep the same metric guard alive until both are done.
                 let writer_guard = if self.track_response_completion.get() == Some(&true) {
@@ -1070,7 +1069,7 @@ where
                     request,
                     payload_codec,
                     start_time,
-                    response_modes,
+                    advertised_mode,
                     &lifecycle,
                     publisher,
                 )
@@ -1104,12 +1103,13 @@ where
                 tokio::select! {
                     biased;
                     _ = context.killed() => return Ok(()),
-                    result = self.generate_and_publish(request, payload_codec, start_time, response_modes, &lifecycle, publisher) => result?,
+                    result = self.generate_and_publish(request, payload_codec, start_time, advertised_mode, &lifecycle, publisher) => result?,
                 }
             }
             ResponsePlaneMode::Quic => {
                 tracing::trace!("creating QUIC response sender");
-                let nvtx_open = dynamo_nvtx_range!("worker.ingress.open_response_stream");
+                let nvtx_open =
+                    dynamo_nvtx_keyed_range!("worker.ingress.open_response_stream", nvtx_key);
                 let response_pool = self.quic_response_client_pool()?;
                 let publisher = response_pool
                     .sender_with_cancellation_metric(
@@ -1135,7 +1135,7 @@ where
                     request,
                     payload_codec,
                     start_time,
-                    response_modes,
+                    advertised_mode,
                     &lifecycle,
                     publisher,
                 )
@@ -1461,68 +1461,74 @@ mod tests {
         .await;
     }
 
-    #[derive(Default)]
-    struct MismatchPublisher {
-        prologue: Arc<std::sync::Mutex<Option<Option<String>>>>,
-        finished: Arc<AtomicBool>,
-    }
+    struct OneChunk;
 
-    impl ResponsePublisher for MismatchPublisher {
-        async fn send(&self, _payload: Bytes) -> anyhow::Result<()> {
-            panic!("mismatch must not send response data")
-        }
-
-        async fn send_prologue(&mut self, error: Option<String>) -> anyhow::Result<()> {
-            *self.prologue.lock().unwrap() = Some(error);
-            Ok(())
-        }
-
-        async fn finish(&mut self) -> anyhow::Result<()> {
-            self.finished.store(true, Ordering::Release);
-            Ok(())
-        }
-
-        async fn abort(&mut self) -> anyhow::Result<()> {
-            panic!("mismatch must finish with a frontend-visible error")
+    #[async_trait]
+    impl crate::engine::AsyncEngine<SingleIn<TestRequest>, ManyOut<TestResponse>, anyhow::Error>
+        for OneChunk
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<TestRequest>,
+        ) -> anyhow::Result<ManyOut<TestResponse>> {
+            let chunk = Annotated::from_data(serde_json::json!({ "token": 0 }));
+            Ok(ResponseStream::new(
+                Box::pin(stream::iter([chunk])),
+                request.context(),
+            ))
         }
     }
 
+    /// A worker answers on the frontend's plane even when it is configured
+    /// for another one, so mixed defaults interoperate during an upgrade.
     #[tokio::test]
-    async fn response_plane_mismatch_reports_error_before_generate() {
-        for (configured, advertised) in [
-            (ResponsePlaneMode::Tcp, ResponsePlaneMode::Quic),
-            (ResponsePlaneMode::Quic, ResponsePlaneMode::Tcp),
-        ] {
-            let ingress = TestIngress::new();
-            let publisher = MismatchPublisher::default();
-            let prologue = publisher.prologue.clone();
-            let finished = publisher.finished.clone();
-            let lifecycle = LifecycleTrace::new(false);
-
-            let error = ingress
-                .generate_and_publish(
-                    Context::new(serde_json::json!({})),
-                    RequestPlanePayloadCodec::Json,
-                    Instant::now(),
-                    ResponsePlaneModes {
-                        configured,
-                        advertised,
-                    },
-                    &lifecycle,
-                    publisher,
-                )
-                .await
-                .expect_err("mismatched response planes must fail");
-
-            let expected = format!(
-                "response plane mismatch: frontend requested {}, worker configured {}",
-                advertised.name(),
-                configured.name()
-            );
-            assert!(error.to_string().contains(&expected));
-            assert_eq!(*prologue.lock().unwrap(), Some(Some(expected)));
-            assert!(finished.load(Ordering::Acquire));
+    async fn velo_worker_answers_a_tcp_frontend() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        // Read until the engine's chunk arrives; the writer may keep the
+        // connection open for the frontend's reply.
+        let peer = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            while !String::from_utf8_lossy(&received).contains("\"token\":0") {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "tcp response stream closed before the chunk");
+                received.extend_from_slice(&buf[..n]);
+            }
+        });
+        let ingress = TestIngress::for_engine(Arc::new(OneChunk)).unwrap();
+        ingress.response_plane.set(ResponsePlaneMode::Velo).unwrap();
+        let connection: ConnectionInfo = tcp::TcpStreamConnectionInfo {
+            address,
+            subject: "mixed-plane".to_string(),
+            context: "mixed-plane".to_string(),
+            stream_type: crate::pipeline::network::StreamType::Response,
         }
+        .into();
+        let header = serde_json::to_vec(&serde_json::json!({
+            "id": "mixed-plane",
+            "request_type": "single_in",
+            "response_type": "many_out",
+            "connection_info": connection,
+        }))
+        .unwrap();
+        let payload = TwoPartCodec::default()
+            .encode_message(TwoPartMessage::from_parts(
+                header.into(),
+                Bytes::from_static(b"{}"),
+            ))
+            .unwrap();
+
+        ingress
+            .handle_payload_shared(payload, Some("mixed-plane".to_string()))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), peer)
+            .await
+            .expect("the worker sent no chunk over tcp")
+            .unwrap();
     }
 
     /// Standalone metrics, not bound to an `Endpoint`, so the test needs no DRT.
