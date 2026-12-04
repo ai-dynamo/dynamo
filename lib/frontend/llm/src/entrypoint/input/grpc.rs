@@ -14,7 +14,8 @@ use dynamo_frontend_protocols::types::openai::chat_completions::{
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::{
-    local_model::runtime_config::TokenizerBackend, router_config::RouterConfig,
+    local_model::{NativeParserOverrides, runtime_config::TokenizerBackend},
+    router_config::RouterConfig,
 };
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::namespace::NamespaceFilter;
@@ -75,6 +76,7 @@ pub async fn run(
                 model.metrics_prefix(),
                 model.runtime_config().tokenizer_backend,
                 model.runtime_config().tokenizer_fallback_enabled,
+                model.native_parser_overrides().clone(),
             )
             .await?;
             grpc_service
@@ -147,6 +149,7 @@ async fn run_watcher(
     metrics_prefix: Option<String>,
     tokenizer_backend: Option<TokenizerBackend>,
     tokenizer_fallback_enabled: Option<bool>,
+    native_parser_overrides: NativeParserOverrides,
 ) -> anyhow::Result<()> {
     // Start the LoRA allocation controller when LoRA serving is enabled (mirrors http.rs;
     // additionally gated on DYN_LORA_ALLOCATION_ENABLED inside start_lora_controller). Without
@@ -170,6 +173,7 @@ async fn run_watcher(
     watch_obj.set_local_model_path(local_model_path);
     watch_obj.set_tokenizer_backend(tokenizer_backend);
     watch_obj.set_tokenizer_fallback_enabled(tokenizer_fallback_enabled);
+    watch_obj.set_native_parser_overrides(native_parser_overrides);
     tracing::debug!("Waiting for remote model");
     let discovery = runtime.discovery();
     let discovery_stream = discovery

@@ -10,13 +10,13 @@
 //! session, which it records and then strips because the aggregated Mocker
 //! refuses sessions.
 
+use tonic_v14 as tonic;
+
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use dynamo_backend_common::transport::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, struct_to_json, struct_to_json_v14,
-};
+use dynamo_backend_common::transport::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, struct_to_json_v14};
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_lpx::LpxEngine;
 use dynamo_mocker::common::protocols::EngineType;
@@ -378,7 +378,7 @@ impl HandoffFixture<Fixture> for vllm::Fixture {
             .native_request()
             .and_then(|wire| wire.kv?.session)
             .expect("decode KV session at the engine");
-        let attributes = struct_to_json(
+        let attributes = struct_to_json_v14(
             session.attributes_struct.expect("session attributes"),
             "LPX",
             "attributes_struct",
