@@ -44,6 +44,7 @@ import (
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	podcontract "github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	istioNetworking "istio.io/api/networking/v1beta1"
@@ -6986,6 +6987,101 @@ func TestGenerateBasePodSpec_EmptyMainContainerPortsOverrideWorkerDefaults(t *te
 	require.Empty(t, podSpec.Containers[0].Ports)
 }
 
+func TestGenerateBasePodSpec_FrontendReadinessGate(t *testing.T) {
+	frontendGate := corev1.PodReadinessGate{ConditionType: commonconsts.KubePodConditionDynamoFrontendAdmitted}
+	userGate := corev1.PodReadinessGate{ConditionType: "example.com/load-balancer-attached"}
+
+	tests := []struct {
+		name         string
+		experimental *v1beta1.ExperimentalSpec
+		userGates    []corev1.PodReadinessGate
+		want         []corev1.PodReadinessGate
+	}{
+		{
+			name: "omitted experimental block renders no gate",
+		},
+		{
+			name:         "experimental block without the field renders no gate",
+			experimental: &v1beta1.ExperimentalSpec{},
+		},
+		{
+			name:      "omitted field passes user gates through unchanged",
+			userGates: []corev1.PodReadinessGate{userGate},
+			want:      []corev1.PodReadinessGate{userGate},
+		},
+		{
+			name:      "omitted field leaves a user gate with the frontend condition type alone",
+			userGates: []corev1.PodReadinessGate{frontendGate},
+			want:      []corev1.PodReadinessGate{frontendGate},
+		},
+		{
+			name:         "set field appends the gate once",
+			experimental: &v1beta1.ExperimentalSpec{FrontendReadinessGate: &v1beta1.FrontendReadinessGate{}},
+			want:         []corev1.PodReadinessGate{frontendGate},
+		},
+		{
+			name:         "set field keeps a user gate with another condition type",
+			experimental: &v1beta1.ExperimentalSpec{FrontendReadinessGate: &v1beta1.FrontendReadinessGate{}},
+			userGates:    []corev1.PodReadinessGate{userGate},
+			want:         []corev1.PodReadinessGate{userGate, frontendGate},
+		},
+		{
+			name:         "set field does not duplicate a user gate with the same condition type",
+			experimental: &v1beta1.ExperimentalSpec{FrontendReadinessGate: &v1beta1.FrontendReadinessGate{}},
+			userGates:    []corev1.PodReadinessGate{frontendGate, userGate},
+			want:         []corev1.PodReadinessGate{frontendGate, userGate},
+		},
+	}
+
+	for _, tt := range tests {
+		// The Grove path and the single-node DynamoComponentDeployment path select different deployers.
+		for _, deploymentType := range []commonconsts.MultinodeDeploymentType{
+			commonconsts.MultinodeDeploymentTypeGrove,
+			commonconsts.MultinodeDeploymentTypeLWS,
+		} {
+			t.Run(tt.name+"/"+string(deploymentType), func(t *testing.T) {
+				t.Log("Build a single-node worker with the readiness gates of the table row")
+				component := &v1beta1.DynamoComponentDeploymentSharedSpec{
+					ComponentName: "worker",
+					ComponentType: v1beta1.ComponentTypeWorker,
+					Experimental:  tt.experimental,
+					PodTemplate: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							ReadinessGates: tt.userGates,
+							Containers: []corev1.Container{{
+								Name:  commonconsts.MainContainerName,
+								Image: "test-image:1.5.0",
+							}},
+						},
+					},
+				}
+				original := component.DeepCopy()
+
+				t.Log("Render the Pod through the shared builder")
+				podSpec, err := GenerateBasePodSpec(
+					component,
+					BackendFrameworkVLLM,
+					&mockSecretsRetriever{},
+					"test-deployment",
+					"default",
+					RoleMain,
+					1,
+					&configv1alpha1.OperatorConfiguration{},
+					deploymentType,
+					"worker",
+					nil,
+					staticContainerGPUCount(0),
+				)
+				require.NoError(t, err)
+
+				t.Log("Verify the rendered readiness gates and that the component is not mutated")
+				assert.Equal(t, tt.want, podSpec.ReadinessGates)
+				assert.Equal(t, original, component)
+			})
+		}
+	}
+}
+
 func TestGenerateBasePodSpec_LegacyEPPAuthoredCommandPreservesDefaultArgs(t *testing.T) {
 	t.Log("Render a legacy EPP with an authored command and no arguments")
 	podSpec, err := GenerateBasePodSpec(
@@ -9625,6 +9721,109 @@ func TestGenerateGrovePodCliqueSet_GMSPodsDoNotCarryDiscoveryLabels(t *testing.T
 	}
 	assert.True(t, sawGMS, "test setup should produce at least one GMS clique")
 	assert.True(t, sawEngine, "test setup should produce at least one engine clique")
+}
+
+func TestGenerateGrovePodCliqueSet_FrontendReadinessGate(t *testing.T) {
+	frontendGate := corev1.PodReadinessGate{ConditionType: commonconsts.KubePodConditionDynamoFrontendAdmitted}
+	userGate := corev1.PodReadinessGate{ConditionType: "example.com/load-balancer-attached"}
+
+	tests := []struct {
+		name      string
+		decode    *v1alpha1.DynamoComponentDeploymentSharedSpec
+		userGates []corev1.PodReadinessGate
+		// wantGates maps each rendered clique name to its expected readiness gates.
+		wantGates map[string][]corev1.PodReadinessGate
+	}{
+		{
+			name: "single-node worker carries the gate once and the frontend carries none",
+			decode: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				ComponentType: commonconsts.ComponentTypeDecode,
+				Replicas:      new(int32(1)),
+			},
+			wantGates: map[string][]corev1.PodReadinessGate{
+				"frontend": nil,
+				"decode":   {frontendGate},
+			},
+		},
+		{
+			name: "inter-pod GMS engine carries the gate and the weight server does not",
+			decode: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				ComponentType: commonconsts.ComponentTypeDecode,
+				Replicas:      new(int32(1)),
+				Resources: &v1alpha1.Resources{
+					Limits: &v1alpha1.ResourceItem{GPU: "1"},
+				},
+				GPUMemoryService: &v1alpha1.GPUMemoryServiceSpec{
+					Enabled: true,
+					Mode:    v1alpha1.GMSModeInterPod,
+				},
+			},
+			wantGates: map[string][]corev1.PodReadinessGate{
+				"frontend":     nil,
+				"decode":       {frontendGate},
+				"decode-gms-0": nil,
+			},
+		},
+		{
+			name: "weight server keeps other user gates and drops a user gate with the frontend condition type",
+			decode: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				ComponentType: commonconsts.ComponentTypeDecode,
+				Replicas:      new(int32(1)),
+				Resources: &v1alpha1.Resources{
+					Limits: &v1alpha1.ResourceItem{GPU: "1"},
+				},
+				GPUMemoryService: &v1alpha1.GPUMemoryServiceSpec{
+					Enabled: true,
+					Mode:    v1alpha1.GMSModeInterPod,
+				},
+			},
+			userGates: []corev1.PodReadinessGate{frontendGate, userGate},
+			wantGates: map[string][]corev1.PodReadinessGate{
+				"frontend":     nil,
+				"decode":       {frontendGate, userGate},
+				"decode-gms-0": {userGate},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build a graph with a frontend and a decode worker")
+			dgd := betaDGD(t, &v1alpha1.DynamoGraphDeployment{
+				Name: "test-dgd", Namespace: "test-ns",
+				Spec: v1alpha1.DynamoGraphDeploymentSpec{
+					BackendFramework: "vllm",
+					Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
+						"frontend": {ComponentType: commonconsts.ComponentTypeFrontend, Replicas: new(int32(1))},
+						"decode":   tt.decode,
+					},
+				},
+			})
+
+			t.Log("Opt the worker into the frontend readiness gate, which only v1beta1 can express")
+			decode := dgd.GetComponentByName("decode")
+			require.NotNil(t, decode)
+			if decode.Experimental == nil {
+				decode.Experimental = &v1beta1.ExperimentalSpec{}
+			}
+			decode.Experimental.FrontendReadinessGate = &v1beta1.FrontendReadinessGate{}
+			ensurePodTemplate(decode).Spec.ReadinessGates = tt.userGates
+
+			t.Log("Render the PodCliqueSet")
+			controllerConfig := &configv1alpha1.OperatorConfiguration{
+				Discovery: configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes},
+			}
+			got, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, controllerConfig, &controller_common.RuntimeConfig{Gate: features.Gates{DRA: true}}, nil, nil, nil, nil, false, nil)
+			require.NoError(t, err)
+
+			t.Log("Verify the readiness gates of every rendered clique")
+			gotGates := make(map[string][]corev1.PodReadinessGate, len(got.Spec.Template.Cliques))
+			for _, clique := range got.Spec.Template.Cliques {
+				gotGates[clique.Name] = clique.Spec.PodSpec.ReadinessGates
+			}
+			assert.Empty(t, cmp.Diff(tt.wantGates, gotGates, cmpopts.EquateEmpty()))
+		})
+	}
 }
 
 // TestGenerateGrovePodCliqueSet_GMSPodsAreNotCheckpointTargets pins the

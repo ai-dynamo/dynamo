@@ -26,11 +26,13 @@ import (
 	"strings"
 	"testing"
 
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
+	internalwebhook "github.com/ai-dynamo/dynamo/deploy/operator/internal/webhook"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -670,6 +672,179 @@ func TestValidateComponentCheckpointConfigRequiresWorkerType(t *testing.T) {
 		nvidiacomv1beta1.ComponentTypeFrontend,
 	)
 	assertFieldPaths(t, errList, nil)
+}
+
+func TestValidateFrontendReadinessGate(t *testing.T) {
+	const gatePath = "spec.components[0].experimental.frontendReadinessGate"
+	const (
+		typeErr          = gatePath + ": Forbidden: is supported only for worker, prefill, and decode components"
+		multinodeErr     = gatePath + ": Forbidden: cannot be combined with multinode"
+		sidecarErr       = gatePath + ": Forbidden: cannot be combined with frontendSidecar"
+		etcdAnnotation   = gatePath + `: Forbidden: requires the "kubernetes" discovery backend, but annotation nvidia.com/dynamo-discovery-backend selects "etcd"`
+		etcdDefault      = gatePath + `: Forbidden: requires the "kubernetes" discovery backend, but the operator's default discovery backend is "etcd"`
+		unsetDefault     = gatePath + `: Forbidden: requires the "kubernetes" discovery backend, but the operator's default discovery backend is ""`
+		containerModeErr = gatePath + `: Forbidden: requires the "pod" Kubernetes discovery mode, but annotation nvidia.com/dynamo-kube-discovery-mode selects "container"`
+		unknownModeErr   = gatePath + `: Forbidden: requires the "pod" Kubernetes discovery mode, but annotation nvidia.com/dynamo-kube-discovery-mode selects "node"`
+	)
+
+	tests := []struct {
+		name           string
+		defaultBackend configv1alpha1.DiscoveryBackend
+		options        frontendReadinessGateValidationOptions
+		wantErrs       []string
+	}{
+		// Component types.
+		{
+			name:           "worker with the Kubernetes operator default is accepted",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options:        frontendReadinessGateValidationOptions{componentType: nvidiacomv1beta1.ComponentTypeWorker},
+		},
+		{
+			name:           "prefill is accepted",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options:        frontendReadinessGateValidationOptions{componentType: nvidiacomv1beta1.ComponentTypePrefill},
+		},
+		{
+			name:           "decode is accepted",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options:        frontendReadinessGateValidationOptions{componentType: nvidiacomv1beta1.ComponentTypeDecode},
+		},
+		{
+			name:           "frontend is rejected",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options:        frontendReadinessGateValidationOptions{componentType: nvidiacomv1beta1.ComponentTypeFrontend},
+			wantErrs:       []string{typeErr},
+		},
+		{
+			name:           "planner is rejected",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options:        frontendReadinessGateValidationOptions{componentType: nvidiacomv1beta1.ComponentTypePlanner},
+			wantErrs:       []string{typeErr},
+		},
+		{
+			name:           "component without a type is rejected",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			wantErrs:       []string{typeErr},
+		},
+
+		// Pod layouts.
+		{
+			name:           "multinode is rejected",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options: frontendReadinessGateValidationOptions{
+				componentType: nvidiacomv1beta1.ComponentTypeWorker,
+				multinode:     true,
+			},
+			wantErrs: []string{multinodeErr},
+		},
+		{
+			name:           "frontendSidecar is rejected",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options: frontendReadinessGateValidationOptions{
+				componentType:   nvidiacomv1beta1.ComponentTypeWorker,
+				frontendSidecar: true,
+			},
+			wantErrs: []string{sidecarErr},
+		},
+
+		// Discovery backend.
+		{
+			name:           "etcd operator default is rejected and named",
+			defaultBackend: configv1alpha1.DiscoveryBackendEtcd,
+			options:        frontendReadinessGateValidationOptions{componentType: nvidiacomv1beta1.ComponentTypeWorker},
+			wantErrs:       []string{etcdDefault},
+		},
+		{
+			name:     "unset operator default is rejected and named",
+			options:  frontendReadinessGateValidationOptions{componentType: nvidiacomv1beta1.ComponentTypeWorker},
+			wantErrs: []string{unsetDefault},
+		},
+		{
+			name:           "Kubernetes backend annotation overrides the etcd operator default",
+			defaultBackend: configv1alpha1.DiscoveryBackendEtcd,
+			options: frontendReadinessGateValidationOptions{
+				componentType:  nvidiacomv1beta1.ComponentTypeWorker,
+				podAnnotations: map[string]string{consts.KubeAnnotationDynamoDiscoveryBackend: "kubernetes"},
+			},
+		},
+		{
+			name:           "etcd backend annotation is rejected and named",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options: frontendReadinessGateValidationOptions{
+				componentType:  nvidiacomv1beta1.ComponentTypeWorker,
+				podAnnotations: map[string]string{consts.KubeAnnotationDynamoDiscoveryBackend: "etcd"},
+			},
+			wantErrs: []string{etcdAnnotation},
+		},
+
+		// Kubernetes discovery mode.
+		{
+			name:           "pod mode annotation is accepted",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options: frontendReadinessGateValidationOptions{
+				componentType:  nvidiacomv1beta1.ComponentTypeWorker,
+				podAnnotations: map[string]string{consts.KubeAnnotationDynamoKubeDiscoveryMode: "pod"},
+			},
+		},
+		{
+			name:           "container mode annotation is rejected and named",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options: frontendReadinessGateValidationOptions{
+				componentType:  nvidiacomv1beta1.ComponentTypeWorker,
+				podAnnotations: map[string]string{consts.KubeAnnotationDynamoKubeDiscoveryMode: "container"},
+			},
+			wantErrs: []string{containerModeErr},
+		},
+		{
+			name:           "unknown mode annotation is rejected and named",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options: frontendReadinessGateValidationOptions{
+				componentType:  nvidiacomv1beta1.ComponentTypeWorker,
+				podAnnotations: map[string]string{consts.KubeAnnotationDynamoKubeDiscoveryMode: "node"},
+			},
+			wantErrs: []string{unknownModeErr},
+		},
+
+		// Aggregation.
+		{
+			name:           "every violated rule is reported in a fixed order",
+			defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+			options: frontendReadinessGateValidationOptions{
+				componentType:   nvidiacomv1beta1.ComponentTypeFrontend,
+				multinode:       true,
+				frontendSidecar: true,
+				podAnnotations: map[string]string{
+					consts.KubeAnnotationDynamoDiscoveryBackend:  "etcd",
+					consts.KubeAnnotationDynamoKubeDiscoveryMode: "container",
+				},
+			},
+			wantErrs: []string{typeErr, multinodeErr, sidecarErr, etcdAnnotation, containerModeErr},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Attach the operator's default discovery backend to the request context")
+			validation := &sharedValidation{
+				ctx: internalwebhook.ContextWithDefaultDiscoveryBackend(context.Background(), tt.defaultBackend),
+			}
+
+			t.Log("Validate the marker against the facts of its component")
+			errs := validation.validateFrontendReadinessGate(
+				field.NewPath("spec", "components").Index(0).Child("experimental", "frontendReadinessGate"),
+				tt.options,
+			)
+
+			t.Log("Verify the typed errors, their field path, and their order")
+			var got []string
+			for _, err := range errs {
+				got = append(got, err.Error())
+			}
+			if !slices.Equal(got, tt.wantErrs) {
+				t.Fatalf("errors = %q, want %q", got, tt.wantErrs)
+			}
+		})
+	}
 }
 
 func TestValidateDynamoComponentDeploymentSharedSpecV1alpha1FrontendSidecarFieldPaths(t *testing.T) {

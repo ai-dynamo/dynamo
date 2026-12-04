@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	semver "github.com/Masterminds/semver/v3"
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
@@ -34,6 +35,7 @@ import (
 	dynamolpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
+	internalwebhook "github.com/ai-dynamo/dynamo/deploy/operator/internal/webhook"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -192,6 +194,9 @@ type dynamoComponentDeploymentSharedSpecValidationOptions struct {
 	oldComponent                      *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
 	groveUpdateStrategy               grovev1alpha1.UpdateStrategyType
 	groveStrategyChanged              bool
+	// podAnnotations are the Pod template annotations from which rendering
+	// resolves the component's discovery backend and mode.
+	podAnnotations map[string]string
 }
 
 // validateDynamoComponentDeploymentSharedSpec validates spec. spec and fldPath must not be nil.
@@ -386,7 +391,7 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 
 	allErrs = append(allErrs, dynamo.ValidateComponentSidecarConfiguration(spec, fldPath)...)
 
-	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.grovePathway)...)
+	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.grovePathway, options.podAnnotations)...)
 
 	// Validate runtime compatibility against the source-version fields.
 	if v.validatesRuntimeVersionFor(runtimeVersionSourceV1Beta1) && !spec.IsLPX() {
@@ -480,6 +485,7 @@ func (v *sharedValidation) validateSharedExperimentalSpec(
 	spec *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
 	fldPath *field.Path,
 	grovePathway bool,
+	podAnnotations map[string]string,
 ) field.ErrorList {
 	if spec.Experimental == nil {
 		return nil
@@ -512,6 +518,9 @@ func (v *sharedValidation) validateSharedExperimentalSpec(
 			containers:       podTemplateContainers(spec.PodTemplate),
 			grovePathway:     grovePathway,
 			rolePodTemplates: rolePodTemplates,
+			podAnnotations:   podAnnotations,
+			multinode:        spec.Multinode != nil,
+			frontendSidecar:  spec.FrontendSidecar != nil,
 		},
 	)...)
 }
@@ -956,6 +965,9 @@ type experimentalSpecValidationOptions struct {
 	containers       []corev1.Container
 	grovePathway     bool
 	rolePodTemplates bool
+	podAnnotations   map[string]string
+	multinode        bool
+	frontendSidecar  bool
 }
 
 // validateExperimentalSpec validates experimental. experimental and fldPath must not be nil.
@@ -1004,6 +1016,17 @@ func (v *sharedValidation) validateExperimentalSpec(
 			fldPath.Child("checkpoint"),
 			err.Error(),
 		))
+	}
+	if experimental.FrontendReadinessGate != nil {
+		allErrs = append(allErrs, v.validateFrontendReadinessGate(
+			fldPath.Child("frontendReadinessGate"),
+			frontendReadinessGateValidationOptions{
+				componentType:   options.componentType,
+				podAnnotations:  options.podAnnotations,
+				multinode:       options.multinode,
+				frontendSidecar: options.frontendSidecar,
+			},
+		)...)
 	}
 	return allErrs
 }
@@ -1186,6 +1209,67 @@ func (v *sharedValidation) validateComponentCheckpointJobConfig(
 		)}
 	}
 	return nil
+}
+
+type frontendReadinessGateValidationOptions struct {
+	componentType   nvidiacomv1beta1.ComponentType
+	podAnnotations  map[string]string
+	multinode       bool
+	frontendSidecar bool
+}
+
+// validateFrontendReadinessGate validates the frontendReadinessGate marker at fldPath.
+// The marker has no fields, so every rule relates its presence to the enclosing
+// component, which supplies options. fldPath must not be nil, and v.ctx must carry
+// the operator's default discovery backend.
+func (v *sharedValidation) validateFrontendReadinessGate(
+	fldPath *field.Path,
+	options frontendReadinessGateValidationOptions,
+) field.ErrorList {
+	allErrs := field.ErrorList{}
+
+	// Only a component that registers a worker has something a frontend can admit.
+	if !dynamo.IsWorkerComponent(string(options.componentType)) {
+		allErrs = append(allErrs, field.Forbidden(
+			fldPath,
+			"is supported only for worker, prefill, and decode components",
+		))
+	}
+
+	// The gate covers one worker registration that the Pod's own readiness stands for.
+	if options.multinode {
+		allErrs = append(allErrs, field.Forbidden(
+			fldPath,
+			"cannot be combined with multinode",
+		))
+	}
+	if options.frontendSidecar {
+		allErrs = append(allErrs, field.Forbidden(
+			fldPath,
+			"cannot be combined with frontendSidecar",
+		))
+	}
+
+	// Resolve discovery as rendering does; frontends admit only workers registered per Pod in Kubernetes.
+	defaultBackend := internalwebhook.MustDefaultDiscoveryBackendFrom(v.ctx)
+	discovery := dynamo.NewDiscoveryContext(defaultBackend, options.podAnnotations)
+	if discovery.Backend != configv1alpha1.DiscoveryBackendKubernetes {
+		cause := fmt.Sprintf("the operator's default discovery backend is %q", defaultBackend)
+		if _, annotated := options.podAnnotations[consts.KubeAnnotationDynamoDiscoveryBackend]; annotated {
+			cause = fmt.Sprintf("annotation %s selects %q", consts.KubeAnnotationDynamoDiscoveryBackend, discovery.Backend)
+		}
+		allErrs = append(allErrs, field.Forbidden(fldPath, fmt.Sprintf(
+			"requires the %q discovery backend, but %s",
+			configv1alpha1.DiscoveryBackendKubernetes, cause,
+		)))
+	}
+	if discovery.Mode != configv1alpha1.KubeDiscoveryModePod {
+		allErrs = append(allErrs, field.Forbidden(fldPath, fmt.Sprintf(
+			"requires the %q Kubernetes discovery mode, but annotation %s selects %q",
+			configv1alpha1.KubeDiscoveryModePod, consts.KubeAnnotationDynamoKubeDiscoveryMode, discovery.Mode,
+		)))
+	}
+	return allErrs
 }
 
 // validateDynamoComponentDeploymentSharedSpecUpdate validates a component update.

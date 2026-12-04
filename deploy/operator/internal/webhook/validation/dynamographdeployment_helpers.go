@@ -20,6 +20,7 @@ package validation
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -29,6 +30,7 @@ import (
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -221,6 +223,39 @@ func hasIntraPodFailover(spec *nvidiacomv1beta1.DynamoGraphDeploymentSpec) bool 
 		}
 	}
 	return false
+}
+
+// frontendReadinessGatePodAnnotations returns, for each component that sets
+// experimental.frontendReadinessGate, the Pod template annotations from which
+// its rendering path resolves the discovery backend and mode. dgd must not be nil.
+func frontendReadinessGatePodAnnotations(
+	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
+	grovePathway bool,
+) (map[string]map[string]string, error) {
+	podAnnotations := map[string]map[string]string{}
+	for i := range dgd.Spec.Components {
+		component := &dgd.Spec.Components[i]
+		if !component.HasFrontendReadinessGate() {
+			continue
+		}
+
+		// Apply graph defaults as rendering does; a component that may set the gate has one template.
+		templates, err := dynamo.EffectiveDGDComponentTemplates(dgd, component)
+		if err != nil {
+			return nil, err
+		}
+		annotations := maps.Clone(templates[0].Annotations)
+
+		// Grove renders every component with the graph's own discovery backend.
+		if grovePathway {
+			delete(annotations, consts.KubeAnnotationDynamoDiscoveryBackend)
+			if backend, exists := dgd.Annotations[consts.KubeAnnotationDynamoDiscoveryBackend]; exists {
+				annotations[consts.KubeAnnotationDynamoDiscoveryBackend] = backend
+			}
+		}
+		podAnnotations[component.ComponentName] = annotations
+	}
+	return podAnnotations, nil
 }
 
 func componentsByName(

@@ -657,10 +657,11 @@ func TestDCD_RoundTrip_Experimental(t *testing.T) {
 	}
 }
 
-// The grove block has no v1alpha1 representation and must survive the spoke
-// round-trip both alone (whole hub-only block preserved) and alongside
-// alpha-representable fields (sparse preservation merged back).
-func TestDCD_RoundTrip_ExperimentalGrove(t *testing.T) {
+// The grove block and the frontend readiness gate have no v1alpha1
+// representation and must survive the spoke round-trip both alone (whole
+// hub-only block preserved) and alongside alpha-representable fields (sparse
+// preservation merged back).
+func TestDCD_RoundTrip_ExperimentalHubOnlyFields(t *testing.T) {
 	tests := []struct {
 		name         string
 		experimental *v1beta1.ExperimentalSpec
@@ -678,14 +679,49 @@ func TestDCD_RoundTrip_ExperimentalGrove(t *testing.T) {
 				Grove:            &v1beta1.GroveSpec{ForceScalingGroup: new(true)},
 			},
 		},
+		{
+			name: "frontendReadinessGate only",
+			experimental: &v1beta1.ExperimentalSpec{
+				FrontendReadinessGate: &v1beta1.FrontendReadinessGate{},
+			},
+		},
+		{
+			name: "frontendReadinessGate alongside alpha-representable GMS",
+			experimental: &v1beta1.ExperimentalSpec{
+				GPUMemoryService:      &v1beta1.GPUMemoryServiceSpec{Mode: v1beta1.GMSModeIntraPod},
+				FrontendReadinessGate: &v1beta1.FrontendReadinessGate{},
+			},
+		},
+		{
+			name: "frontendReadinessGate alongside alpha-representable checkpoint",
+			experimental: &v1beta1.ExperimentalSpec{
+				Checkpoint:            &v1beta1.ComponentCheckpointConfig{Enabled: true, Mode: v1beta1.CheckpointModeAuto},
+				FrontendReadinessGate: &v1beta1.FrontendReadinessGate{},
+			},
+		},
+		{
+			name: "frontendReadinessGate alongside grove.forceScalingGroup",
+			experimental: &v1beta1.ExperimentalSpec{
+				Grove:                 &v1beta1.GroveSpec{ForceScalingGroup: new(true)},
+				FrontendReadinessGate: &v1beta1.FrontendReadinessGate{},
+			},
+		},
+		{
+			name: "frontendReadinessGate and grove.forceScalingGroup alongside alpha-representable checkpoint",
+			experimental: &v1beta1.ExperimentalSpec{
+				Grove:                 &v1beta1.GroveSpec{ForceScalingGroup: new(true)},
+				Checkpoint:            &v1beta1.ComponentCheckpointConfig{Enabled: true, Mode: v1beta1.CheckpointModeAuto},
+				FrontendReadinessGate: &v1beta1.FrontendReadinessGate{},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			src := &v1beta1.DynamoComponentDeployment{
-				Name: "exp-grouping", Namespace: "ns",
+				Name: "exp-hub-only", Namespace: "ns",
 				Spec: v1beta1.DynamoComponentDeploymentSpec{
 					DynamoComponentDeploymentSharedSpec: v1beta1.DynamoComponentDeploymentSharedSpec{
-						ComponentName: "exp-grouping",
+						ComponentName: "exp-hub-only",
 						ComponentType: v1beta1.ComponentTypeWorker,
 						Experimental:  tt.experimental.DeepCopy(),
 					},

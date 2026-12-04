@@ -150,6 +150,7 @@ func TestWorkerHashSpec_PreservesOtherExperimentalFeatures(t *testing.T) {
 		{"gms", v1beta1.ExperimentalSpec{GPUMemoryService: &v1beta1.GPUMemoryServiceSpec{}}},
 		{"failover", v1beta1.ExperimentalSpec{Failover: &v1beta1.FailoverSpec{}}},
 		{"enabled_checkpoint", v1beta1.ExperimentalSpec{Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true}}},
+		{"frontend_readiness_gate", v1beta1.ExperimentalSpec{FrontendReadinessGate: &v1beta1.FrontendReadinessGate{}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -165,6 +166,39 @@ func TestWorkerHashSpec_PreservesOtherExperimentalFeatures(t *testing.T) {
 			require.Equal(t, original, dcd)
 		})
 	}
+}
+
+func TestComputeBetaDGDWorkersSpecHash_FrontendReadinessGateCreatesWorkerGeneration(t *testing.T) {
+	t.Log("Hash and render a worker without the frontend readiness gate")
+	omitted := betaDGDWithRuntimeVersion(t, "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.5.0", "")
+	omitted.Spec.Components[0].Experimental = nil
+	omittedHash := mustComputeBetaDGDWorkersSpecHash(t, omitted)
+	omittedRendered, err := GenerateGrovePodCliqueSet(context.Background(), omitted, nil, &configv1alpha1.OperatorConfiguration{}, &controller_common.RuntimeConfig{}, nil, nil, nil, nil, false, nil)
+	require.NoError(t, err)
+	require.Len(t, omittedRendered.Spec.Template.Cliques, 1)
+	require.Empty(t, omittedRendered.Spec.Template.Cliques[0].Spec.PodSpec.ReadinessGates)
+
+	t.Log("Opt the same worker into the frontend readiness gate")
+	gated := omitted.DeepCopy()
+	gated.Spec.Components[0].Experimental = &v1beta1.ExperimentalSpec{
+		FrontendReadinessGate: &v1beta1.FrontendReadinessGate{},
+	}
+	original := gated.DeepCopy()
+	gatedRendered, err := GenerateGrovePodCliqueSet(context.Background(), gated, nil, &configv1alpha1.OperatorConfiguration{}, &controller_common.RuntimeConfig{}, nil, nil, nil, nil, false, nil)
+	require.NoError(t, err)
+
+	t.Log("Verify the readiness gate is the only rendered difference")
+	want := omittedRendered.Spec.DeepCopy()
+	want.Template.Cliques[0].Spec.PodSpec.ReadinessGates = []corev1.PodReadinessGate{
+		{ConditionType: commonconsts.KubePodConditionDynamoFrontendAdmitted},
+	}
+	require.Equal(t, *want, gatedRendered.Spec)
+
+	t.Log("Verify the opt-in creates a new worker generation")
+	assert.NotEqual(t, omittedHash, mustComputeBetaDGDWorkersSpecHash(t, gated))
+
+	t.Log("Verify rendering and hashing do not mutate the input")
+	require.Equal(t, original, gated)
 }
 
 func TestComputeBetaDGDWorkersSpecHash_EquivalentExplicitRolesDoNotRoll(t *testing.T) {

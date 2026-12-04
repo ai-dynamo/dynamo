@@ -21,6 +21,17 @@ func registerValidationWebhook[T client.Object](
 	resourceType string,
 	gate features.Gate,
 ) {
+	mgr.GetWebhookServer().Register(path, newValidationWebhook(mgr, validator, resourceType, gate))
+}
+
+// newValidationWebhook wraps validator with namespace exclusion, metrics, panic recovery, and
+// the feature gate context. A nil gate attaches no gate context.
+func newValidationWebhook[T client.Object](
+	mgr manager.Manager,
+	validator admission.Validator[T],
+	resourceType string,
+	gate features.Gate,
+) *admission.Webhook {
 	leaseAwareValidator := internalwebhook.NewLeaseAwareValidator(
 		validator,
 		internalwebhook.GetExcludedNamespaces(),
@@ -30,5 +41,5 @@ func registerValidationWebhook[T client.Object](
 	if gate != nil {
 		webhook = internalwebhook.WithGate(webhook, gate)
 	}
-	mgr.GetWebhookServer().Register(path, webhook)
+	return webhook
 }

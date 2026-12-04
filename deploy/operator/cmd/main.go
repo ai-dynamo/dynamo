@@ -660,6 +660,9 @@ func registerControllers(
 	if err := controller.SetupTopologyLabel(mgr, setupOptions); err != nil {
 		return err
 	}
+	if err := controller.SetupFrontendAdmission(mgr, setupOptions); err != nil {
+		return err
+	}
 
 	setupLog.Info("Controllers registered successfully")
 	return nil

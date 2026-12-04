@@ -333,7 +333,9 @@ type DynamoComponentDeploymentSharedSpec struct {
 	// In v1beta1 this block holds `gpuMemoryService` and `failover` (which remain
 	// tightly coupled -- failover requires GMS -- and
 	// are expected to evolve together as the DRA-based GPU sharing story
-	// matures); and `checkpoint` (whose API shape is still settling). Fields here are
+	// matures); `checkpoint` (whose API shape is still settling); and
+	// `frontendReadinessGate` (which holds a worker Pod unready until the
+	// frontends of its DynamoGraphDeployment have admitted the worker). Fields here are
 	// explicitly NOT covered by the normal v1beta1 deprecation policy; do not
 	// depend on them for production workloads.
 	// +optional
@@ -451,6 +453,12 @@ func (s *DynamoComponentDeploymentSharedSpec) IsGroveScalingGroupForced() bool {
 	return s.Experimental != nil &&
 		s.Experimental.Grove != nil &&
 		ptr.Deref(s.Experimental.Grove.ForceScalingGroup, false)
+}
+
+// HasFrontendReadinessGate reports whether the component opts into the
+// operator-controlled frontend readiness gate.
+func (s *DynamoComponentDeploymentSharedSpec) HasFrontendReadinessGate() bool {
+	return s.Experimental != nil && s.Experimental.FrontendReadinessGate != nil
 }
 
 // UsesPCSG reports whether Grove renders this component as a

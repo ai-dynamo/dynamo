@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"testing"
 
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -83,6 +84,58 @@ func TestWithGateRequiresGateContext(t *testing.T) {
 	defer func() {
 		if recover() == nil {
 			t.Fatal("handler did not panic without gate context")
+		}
+	}()
+	webhook.Handler.Handle(context.Background(), admission.Request{})
+}
+
+func TestWithDefaultDiscoveryBackend(t *testing.T) {
+	tests := []struct {
+		name    string
+		backend configv1alpha1.DiscoveryBackend
+	}{
+		{name: "kubernetes", backend: configv1alpha1.DiscoveryBackendKubernetes},
+		{name: "etcd", backend: configv1alpha1.DiscoveryBackendEtcd},
+		{name: "unset operator default stays distinguishable from a missing context value"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Wrap a webhook that already attaches the feature gates")
+			webhook := WithDefaultDiscoveryBackend(
+				WithGate(&admission.Webhook{Handler: admission.HandlerFunc(func(context.Context, admission.Request) admission.Response {
+					return admission.Allowed("handled")
+				})}, features.Gates{Grove: true}),
+				tt.backend,
+			)
+
+			t.Log("Verify the request context carries both the backend and the gates")
+			ctx := webhook.WithContextFunc(context.Background(), &http.Request{})
+			if got := MustDefaultDiscoveryBackendFrom(ctx); got != tt.backend {
+				t.Fatalf("default discovery backend = %q, want %q", got, tt.backend)
+			}
+			if !features.MustGateFrom(ctx).Enabled(features.Grove) {
+				t.Fatal("Grove gate missing from webhook context")
+			}
+
+			t.Log("Verify the handler runs with that context")
+			if response := webhook.Handler.Handle(ctx, admission.Request{}); !response.Allowed {
+				t.Fatal("handler rejected request with the default discovery backend context")
+			}
+		})
+	}
+}
+
+func TestWithDefaultDiscoveryBackendRequiresContext(t *testing.T) {
+	t.Log("Wrap a webhook that attaches no other context")
+	webhook := WithDefaultDiscoveryBackend(&admission.Webhook{Handler: admission.HandlerFunc(func(context.Context, admission.Request) admission.Response {
+		return admission.Allowed("handled")
+	})}, configv1alpha1.DiscoveryBackendKubernetes)
+
+	t.Log("Verify the handler panics when the request context was not built by the webhook")
+	defer func() {
+		if recover() == nil {
+			t.Fatal("handler did not panic without the default discovery backend context")
 		}
 	}()
 	webhook.Handler.Handle(context.Background(), admission.Request{})

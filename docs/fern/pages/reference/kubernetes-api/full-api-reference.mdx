@@ -10,11 +10,11 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 227 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 228 typed CRD and config sections.
 
 <CardGroup cols={3}>
 <Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">74 types</Card>
-<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">80 types</Card>
+<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">81 types</Card>
 <Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">42 types</Card>
 <Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">31 types</Card>
 </CardGroup>
@@ -3093,7 +3093,7 @@ See [TopologyConstraint](#v1beta1-topologyconstraint).
 </ParamField>
 
 <ParamField path="experimental" type="ExperimentalSpec">
-experimental groups opt-in preview features whose API shape and behavior may change in breaking ways between v1beta1 releases, including disappearing without a name-preserving graduation path. In v1beta1 this block holds `gpuMemoryService` and `failover` (which remain tightly coupled -- failover requires GMS -- and are expected to evolve together as the DRA-based GPU sharing story matures); and `checkpoint` (whose API shape is still settling). Fields here are explicitly NOT covered by the normal v1beta1 deprecation policy; do not depend on them for production workloads.
+experimental groups opt-in preview features whose API shape and behavior may change in breaking ways between v1beta1 releases, including disappearing without a name-preserving graduation path. In v1beta1 this block holds `gpuMemoryService` and `failover` (which remain tightly coupled -- failover requires GMS -- and are expected to evolve together as the DRA-based GPU sharing story matures); `checkpoint` (whose API shape is still settling); and `frontendReadinessGate` (which holds a worker Pod unready until the frontends of its DynamoGraphDeployment have admitted the worker). Fields here are explicitly NOT covered by the normal v1beta1 deprecation policy; do not depend on them for production workloads.
 See [ExperimentalSpec](#experimentalspec).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -3213,7 +3213,7 @@ See [TopologyConstraint](#v1beta1-topologyconstraint).
 </ParamField>
 
 <ParamField path="experimental" type="ExperimentalSpec">
-experimental groups opt-in preview features whose API shape and behavior may change in breaking ways between v1beta1 releases, including disappearing without a name-preserving graduation path. In v1beta1 this block holds `gpuMemoryService` and `failover` (which remain tightly coupled -- failover requires GMS -- and are expected to evolve together as the DRA-based GPU sharing story matures); and `checkpoint` (whose API shape is still settling). Fields here are explicitly NOT covered by the normal v1beta1 deprecation policy; do not depend on them for production workloads.
+experimental groups opt-in preview features whose API shape and behavior may change in breaking ways between v1beta1 releases, including disappearing without a name-preserving graduation path. In v1beta1 this block holds `gpuMemoryService` and `failover` (which remain tightly coupled -- failover requires GMS -- and are expected to evolve together as the DRA-based GPU sharing story matures); `checkpoint` (whose API shape is still settling); and `frontendReadinessGate` (which holds a worker Pod unready until the frontends of its DynamoGraphDeployment have admitted the worker). Fields here are explicitly NOT covered by the normal v1beta1 deprecation policy; do not depend on them for production workloads.
 See [ExperimentalSpec](#experimentalspec).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -3875,6 +3875,12 @@ checkpoint configures container-image snapshotting and restore for this componen
 See [ComponentCheckpointConfig](#componentcheckpointconfig).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
+
+<ParamField path="frontendReadinessGate" type="FrontendReadinessGate">
+frontendReadinessGate is experimental. Setting it, even as the empty object `frontendReadinessGate: \{\}`, holds each Pod of this component unready until the frontends have admitted the worker in that Pod. The operator adds the readiness gate `nvidia.com/dynamo-frontend-admitted` to the Pod template and keeps any readiness gates set in `podTemplate`. The operator sets that Pod condition to True after it has asked every frontend Pod of the same DynamoGraphDeployment and each one has admitted the worker. The field is supported only for worker, prefill, and decode components that use Kubernetes discovery in `pod` mode. It is not supported together with `multinode`, `failover`, or `frontendSidecar`. The frontends that the operator asks are the frontend Pods of the same DynamoGraphDeployment, so the graph must contain a frontend component.
+See [FrontendReadinessGate](#frontendreadinessgate).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
 </Accordion>
 
 <Accordion id="v1beta1-failoverspec" title="FailoverSpec">
@@ -3926,6 +3932,18 @@ Mocker configures the simulated (mocker) backend for testing without GPUs.
 See [MockerSpec](#mockerspec).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
+</Accordion>
+
+<Accordion id="frontendreadinessgate" title="FrontendReadinessGate">
+FrontendReadinessGate opts a worker component into the operator-controlled
+Pod readiness gate `nvidia.com/dynamo-frontend-admitted`. It is a marker
+struct: setting `frontendReadinessGate` at all -- even as the empty object
+`frontendReadinessGate: {}` -- enables the gate. Omit the field to opt out.
+See ExperimentalSpec for the stability caveat.
+
+
+**Kind:** `type`
+**Appears in:** [ExperimentalSpec](#experimentalspec)
 </Accordion>
 
 <Accordion id="v1beta1-gmsclientpodspec" title="GMSClientPodSpec">

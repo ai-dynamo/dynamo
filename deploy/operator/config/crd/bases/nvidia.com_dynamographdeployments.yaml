@@ -21712,7 +21712,9 @@ spec:
                           In v1beta1 this block holds `gpuMemoryService` and `failover` (which remain
                           tightly coupled -- failover requires GMS -- and
                           are expected to evolve together as the DRA-based GPU sharing story
-                          matures); and `checkpoint` (whose API shape is still settling). Fields here are
+                          matures); `checkpoint` (whose API shape is still settling); and
+                          `frontendReadinessGate` (which holds a worker Pod unready until the
+                          frontends of its DynamoGraphDeployment have admitted the worker). Fields here are
                           explicitly NOT covered by the normal v1beta1 deprecation policy; do not
                           depend on them for production workloads.
                         properties:
@@ -21902,6 +21904,23 @@ spec:
                                 maximum: 1
                                 minimum: 1
                                 type: integer
+                            type: object
+                          frontendReadinessGate:
+                            description: |-
+                              frontendReadinessGate is experimental. Setting it, even as the empty
+                              object `frontendReadinessGate: {}`, holds each Pod of this component
+                              unready until the frontends have admitted the worker in that Pod. The
+                              operator adds the readiness gate `nvidia.com/dynamo-frontend-admitted`
+                              to the Pod template and keeps any readiness gates set in `podTemplate`.
+                              The operator sets that Pod condition to True after it has asked every
+                              frontend Pod of the same DynamoGraphDeployment and each one has
+                              admitted the worker.
+
+                              The field is supported only for worker, prefill, and decode components
+                              that use Kubernetes discovery in `pod` mode. It is not supported
+                              together with `multinode`, `failover`, or `frontendSidecar`. The
+                              frontends that the operator asks are the frontend Pods of the same
+                              DynamoGraphDeployment, so the graph must contain a frontend component.
                             type: object
                           gpuMemoryService:
                             description: |-

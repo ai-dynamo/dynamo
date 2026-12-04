@@ -20,6 +20,7 @@ package validation
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -70,6 +71,7 @@ type dynamoGraphDeploymentSpecValidationOptions struct {
 	generation              int64
 	workloadProvider        string
 	componentFrameworks     map[string]string
+	gatedPodAnnotations     map[string]map[string]string
 	grovePathway            bool
 	grovePathwayRequirement string
 	oldComponents           map[string]*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
@@ -255,10 +257,17 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 			dgd, component, graphBackendFramework, grovePathway, dsSelection,
 		)
 	}
+
+	// Resolve the Pod annotations each gated component renders with so admission reads the renderer's discovery settings.
+	gatedPodAnnotations, err := frontendReadinessGatePodAnnotations(dgd, grovePathway)
+	if err != nil {
+		allErrs = append(allErrs, field.InternalError(field.NewPath("spec", "components"), err))
+	}
 	specOpts := dynamoGraphDeploymentSpecValidationOptions{
 		generation:              dgd.Generation,
 		workloadProvider:        workloadProvider,
 		componentFrameworks:     componentFrameworks,
+		gatedPodAnnotations:     gatedPodAnnotations,
 		grovePathway:            grovePathway,
 		grovePathwayRequirement: grovePathwayRequirement,
 		oldComponents:           oldComponents,
@@ -419,6 +428,9 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 
 	components := componentsByName(spec.Components)
 	hasLPXComponent := lpxComponentCount > 0
+	hasFrontend := slices.ContainsFunc(spec.Components, func(component nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) bool {
+		return component.ComponentType == nvidiacomv1beta1.ComponentTypeFrontend
+	})
 	for i := range spec.Components {
 		component := &spec.Components[i]
 		componentPath := componentsPath.Index(i)
@@ -500,6 +512,14 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			}
 		}
 
+		// The operator opens the gate from the answers of the graph's own frontend Pods.
+		if component.HasFrontendReadinessGate() && !hasFrontend {
+			allErrs = append(allErrs, field.Forbidden(
+				componentPath.Child("experimental", "frontendReadinessGate"),
+				"the gate asks the frontend Pods of the same DynamoGraphDeployment, but the graph has no component of type frontend",
+			))
+		}
+
 		// Phase-1 power accounting reads scalar GPU resources and cannot account for DRA devices.
 		allErrs = append(allErrs, v.validateDGDComponentPowerAnnotation(component, componentPath)...)
 
@@ -524,6 +544,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				oldComponent:                      opts.oldComponents[component.ComponentName],
 				groveUpdateStrategy:               opts.groveUpdateStrategy,
 				groveStrategyChanged:              opts.oldGroveUpdateStrategy != opts.groveUpdateStrategy,
+				podAnnotations:                    opts.gatedPodAnnotations[component.ComponentName],
 			},
 		)...)
 	}

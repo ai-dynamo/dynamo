@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strings"
 
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	authenticationv1 "k8s.io/api/authentication/v1"
@@ -83,6 +84,42 @@ func WithGate(webhook *admission.Webhook, gate features.Gate) *admission.Webhook
 		return features.WithGate(ctx, gate)
 	}
 	return webhook
+}
+
+type defaultDiscoveryBackendContextKey struct{}
+
+// WithDefaultDiscoveryBackend makes the operator's default discovery backend available through
+// the admission request context and fails if it is missing. It keeps the context that webhook
+// already attaches, so it composes with WithGate.
+func WithDefaultDiscoveryBackend(webhook *admission.Webhook, backend configv1alpha1.DiscoveryBackend) *admission.Webhook {
+	handler := webhook.Handler
+	webhook.Handler = admission.HandlerFunc(func(ctx context.Context, req admission.Request) admission.Response {
+		MustDefaultDiscoveryBackendFrom(ctx)
+		return handler.Handle(ctx, req)
+	})
+	contextFunc := webhook.WithContextFunc
+	webhook.WithContextFunc = func(ctx context.Context, request *http.Request) context.Context {
+		if contextFunc != nil {
+			ctx = contextFunc(ctx, request)
+		}
+		return ContextWithDefaultDiscoveryBackend(ctx, backend)
+	}
+	return webhook
+}
+
+// ContextWithDefaultDiscoveryBackend attaches the operator's default discovery backend to a request context.
+func ContextWithDefaultDiscoveryBackend(ctx context.Context, backend configv1alpha1.DiscoveryBackend) context.Context {
+	return context.WithValue(ctx, defaultDiscoveryBackendContextKey{}, backend)
+}
+
+// MustDefaultDiscoveryBackendFrom returns the operator's default discovery backend or panics when
+// none is attached, so broken context plumbing fails immediately.
+func MustDefaultDiscoveryBackendFrom(ctx context.Context) configv1alpha1.DiscoveryBackend {
+	backend, ok := ctx.Value(defaultDiscoveryBackendContextKey{}).(configv1alpha1.DiscoveryBackend)
+	if !ok {
+		panic("default discovery backend missing from context")
+	}
+	return backend
 }
 
 // NewLeaseAwareValidator creates a new LeaseAwareValidator that wraps the given validator.

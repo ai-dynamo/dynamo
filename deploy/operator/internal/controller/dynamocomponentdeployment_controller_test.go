@@ -3484,6 +3484,94 @@ func Test_generateDeployment_Strategy(t *testing.T) {
 	}
 }
 
+func Test_generateDeployment_FrontendReadinessGate(t *testing.T) {
+	frontendGate := corev1.PodReadinessGate{ConditionType: commonconsts.KubePodConditionDynamoFrontendAdmitted}
+	userGate := corev1.PodReadinessGate{ConditionType: "example.com/load-balancer-attached"}
+
+	tests := []struct {
+		name         string
+		experimental *v1beta1.ExperimentalSpec
+		userGates    []corev1.PodReadinessGate
+		want         []corev1.PodReadinessGate
+	}{
+		{
+			name: "omitted field renders no gate",
+		},
+		{
+			name:      "omitted field passes user gates through unchanged",
+			userGates: []corev1.PodReadinessGate{userGate},
+			want:      []corev1.PodReadinessGate{userGate},
+		},
+		{
+			name:         "set field appends the gate once after user gates",
+			experimental: &v1beta1.ExperimentalSpec{FrontendReadinessGate: &v1beta1.FrontendReadinessGate{}},
+			userGates:    []corev1.PodReadinessGate{userGate},
+			want:         []corev1.PodReadinessGate{userGate, frontendGate},
+		},
+		{
+			name:         "set field does not duplicate a user gate with the same condition type",
+			experimental: &v1beta1.ExperimentalSpec{FrontendReadinessGate: &v1beta1.FrontendReadinessGate{}},
+			userGates:    []corev1.PodReadinessGate{frontendGate},
+			want:         []corev1.PodReadinessGate{frontendGate},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build a single-node decode DynamoComponentDeployment")
+			dcd := &v1beta1.DynamoComponentDeployment{
+				Name:      "test-frontend-readiness-gate",
+				Namespace: "default",
+				Spec: v1beta1.DynamoComponentDeploymentSpec{
+					BackendFramework: string(dynamo.BackendFrameworkVLLM),
+					DynamoComponentDeploymentSharedSpec: v1beta1.DynamoComponentDeploymentSharedSpec{
+						ComponentName: "decode",
+						ComponentType: v1beta1.ComponentTypeDecode,
+						Replicas:      new(int32(1)),
+						Experimental:  tt.experimental,
+						PodTemplate: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								ReadinessGates: tt.userGates,
+								Containers: []corev1.Container{{
+									Name:  commonconsts.MainContainerName,
+									Image: "test-image:1.5.0",
+								}},
+							},
+						},
+					},
+				},
+			}
+			reconciler := &DynamoComponentDeploymentReconciler{
+				Client: fake.NewClientBuilder().
+					WithScheme(scheme.Scheme).
+					WithObjects(dcd).
+					Build(),
+				Recorder: events.NewFakeRecorder(100),
+				Config: &configv1alpha1.OperatorConfiguration{
+					Discovery: configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes},
+				},
+				RuntimeConfig: &controller_common.RuntimeConfig{},
+				DockerSecretRetriever: &mockDockerSecretRetriever{
+					GetSecretsFunc: func(namespace, imageName string) ([]string, error) {
+						return nil, nil
+					},
+				},
+			}
+
+			t.Log("Render the Deployment")
+			deployment, toDelete, err := reconciler.generateDeployment(context.Background(), generateResourceOption{
+				dynamoComponentDeployment: dcd,
+			})
+			require.NoError(t, err)
+			require.False(t, toDelete)
+			require.NotNil(t, deployment)
+
+			t.Log("Verify the readiness gates of the Pod template")
+			assert.Equal(t, tt.want, deployment.Spec.Template.Spec.ReadinessGates)
+		})
+	}
+}
+
 func TestGenerateWorkerPodTemplateSpecDoesNotRequireGPUResource(t *testing.T) {
 	s := scheme.Scheme
 	require.NoError(t, v1beta1.AddToScheme(s))

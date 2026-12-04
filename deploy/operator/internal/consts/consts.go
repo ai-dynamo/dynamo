@@ -85,6 +85,11 @@ const (
 	KubeAnnotationDynamoBaseModel   = "nvidia.com/dynamo-base-model"
 	KubeLabelDynamoDiscoveryBackend = "nvidia.com/dynamo-discovery-backend"
 	KubeLabelDynamoDiscoveryEnabled = "nvidia.com/dynamo-discovery-enabled"
+	// KubePodConditionDynamoFrontendAdmitted is the Pod condition type of the
+	// readiness gate that `experimental.frontendReadinessGate` adds to a worker
+	// Pod. The operator sets the condition to True after every frontend Pod of
+	// the same DynamoGraphDeployment has admitted the worker.
+	KubePodConditionDynamoFrontendAdmitted = "nvidia.com/dynamo-frontend-admitted"
 	// KubeLabelDynamoWorkerHash is the worker generation label on worker DCDs
 	// and worker pods. During v1/v2 hash compatibility the label key remains
 	// stable and the value may be either the active v1 hash or the active v2 hash
