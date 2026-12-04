@@ -949,8 +949,9 @@ async def test_engine_data_uses_effective_engine_prompt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("uuid_only", [False, True])
 @pytest.mark.parametrize("rejected", [False, True])
-async def test_tito_images_take_the_multimodal_path(rejected):
+async def test_tito_images_take_the_multimodal_path(rejected, uuid_only):
     from vllm.multimodal.inputs import PlaceholderRange
 
     handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
@@ -961,7 +962,9 @@ async def test_tito_images_take_the_multimodal_path(rejected):
         "multi_modal_data": {"image_url": [{"Url": "data:image/png;base64,AAAA"}]},
         "extra_args": {"vllm_tito": tito},
     }
-    prompt = {"multi_modal_data": {"image": ["loaded-image"]}}
+    # A UUID-only slot has no data; vLLM resolves it from its sender cache.
+    images = [None, "loaded-image"] if uuid_only else ["loaded-image"]
+    prompt = {"multi_modal_data": {"image": images}}
     prepare_input = handler._multimodal_request_processor.prepare_input = AsyncMock(
         return_value=PreparedMultimodalInput(request, None, None, prompt)
     )
@@ -969,10 +972,13 @@ async def test_tito_images_take_the_multimodal_path(rejected):
     rendered = {
         "type": "multimodal",
         "prompt_token_ids": [1, 7, 7, 7, 2],
-        "mm_hashes": {"image": ["image-hash"]},
+        "mm_hashes": {"image": ["seen-hash", "image-hash"][-len(images) :]},
         "mm_placeholders": placeholders,
     }
-    renderer = SimpleNamespace(render_cmpl_async=AsyncMock(return_value=[rendered]))
+    renderer = SimpleNamespace(
+        render_cmpl_async=AsyncMock(return_value=[rendered]),
+        queue_mm_cache_invalidations=MagicMock(),
+    )
     handler.engine_client = SimpleNamespace(
         vllm_config=SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_seqs=1),
@@ -1008,8 +1014,16 @@ async def test_tito_images_take_the_multimodal_path(rejected):
         chunks = [c async for c in gen]
     assert seen_max_tokens == [11]
     # A rejected request must not leave its images marked as sent in vLLM's
-    # sender cache, so the render never writes to it.
-    renderer.render_cmpl_async.assert_awaited_once_with([prompt], skip_mm_cache=True)
+    # sender cache. Without a UUID-only image the render never writes to it.
+    # With one, only the image sent with data is invalidated, so the UUID
+    # stays reusable.
+    renderer.render_cmpl_async.assert_awaited_once_with(
+        [prompt], skip_mm_cache=not uuid_only
+    )
+    if rejected and uuid_only:
+        renderer.queue_mm_cache_invalidations.assert_called_once_with(["image-hash"])
+    else:
+        renderer.queue_mm_cache_invalidations.assert_not_called()
     if rejected:
         return
 
