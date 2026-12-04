@@ -321,7 +321,7 @@ mod tests {
             },
         ));
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = format!("http://127.0.0.1:{port}");
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
