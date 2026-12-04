@@ -81,7 +81,7 @@ BatchDispatcherFeedback(observed_at_s: float, pool_id: str, observation_window_s
 dispatcher did not report an applied Planner cap; ``0.0`` means an
 explicit pause. ``observed_at_s`` is an absolute wall-clock timestamp.
 
-[`components/src/dynamo/planner/core/types.py#L203`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L203)
+[`components/src/dynamo/planner/core/types.py#L205`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L205)
 
 **Public methods**
 
@@ -113,7 +113,7 @@ is an absolute wall-clock lease expiry. The dispatcher must stop using
 the limit after expiry. ``decision_id`` identifies the decision for
 idempotent application and audit correlation.
 
-[`components/src/dynamo/planner/core/types.py#L492`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L492)
+[`components/src/dynamo/planner/core/types.py#L494`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L494)
 
 **Public methods**
 
@@ -148,7 +148,7 @@ The raw counters and status are retained for auditability.
 ``remaining_requests`` is derived so contradictory observations cannot
 enter the planner contract.
 
-[`components/src/dynamo/planner/core/types.py#L118`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L118)
+[`components/src/dynamo/planner/core/types.py#L120`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L120)
 
 **Public methods**
 
@@ -209,7 +209,7 @@ represented explicitly by ``PoolTrafficDemand.online_offered_rps == 0``;
 frontend concurrency is independently unknown when
 ``frontend_active_requests is None`` and explicitly idle when it is zero.
 
-[`components/src/dynamo/planner/core/types.py#L237`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L237)
+[`components/src/dynamo/planner/core/types.py#L239`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L239)
 
 **Public methods**
 
@@ -518,7 +518,7 @@ EngineCapabilities(num_gpu: Optional[int] = None, gpu_cost_per_replica: Optional
 ``max_num_batched_tokens``, ``max_num_seqs`` and ``max_kv_tokens`` are the
 limits of one attention-DP rank; ``num_gpu`` counts the whole replica.
 
-[`components/src/dynamo/planner/core/types.py#L638`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L638)
+[`components/src/dynamo/planner/core/types.py#L640`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L640)
 
 **Public methods**
 
@@ -541,7 +541,7 @@ from dynamo.planner.core import FpmObservations
 ```
 
 ```python
-FpmObservations(prefill: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None, decode: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None, unavailable_reasons: dict[str, str] = dict()) -> None
+FpmObservations(prefill: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None, decode: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None, unavailable_reasons: dict[str, str] = dict(), has_discovery_worker_ids: bool = False) -> None
 ```
 
 [`components/src/dynamo/planner/core/types.py#L109`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L109)
@@ -551,7 +551,7 @@ FpmObservations(prefill: Optional[dict[tuple[str, int], ForwardPassMetrics]] = N
 <h4 id="api-dynamo-planner-core-types-fpmobservations-init">__init__</h4>
 
 ```python
-__init__(prefill: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None, decode: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None, unavailable_reasons: dict[str, str] = dict()) -> None
+__init__(prefill: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None, decode: Optional[dict[tuple[str, int], ForwardPassMetrics]] = None, unavailable_reasons: dict[str, str] = dict(), has_discovery_worker_ids: bool = False) -> None
 ```
 
 No summary available.
@@ -1322,7 +1322,7 @@ from dynamo.planner.core import PlannerEffects
 PlannerEffects(scale_to: Optional[ScalingDecision] = None, next_tick: Optional[ScheduledTick] = None, diagnostics: TickDiagnostics = TickDiagnostics(), batch_drain_limits: list[BatchDrainLimitDecision] = list(), router_parameters: Optional[dict[str, dict[str, float]]] = None, retune_decisions: list[RetuneDecision] = list()) -> None
 ```
 
-[`components/src/dynamo/planner/core/types.py#L622`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L622)
+[`components/src/dynamo/planner/core/types.py#L624`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L624)
 
 **Public methods**
 
@@ -1670,7 +1670,7 @@ This is intentionally separate from Batch Gateway state. The Planner
 derives safe capacity from its existing worker and capability inputs.
 ``observed_at_s`` is an absolute wall-clock timestamp.
 
-[`components/src/dynamo/planner/core/types.py#L172`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L172)
+[`components/src/dynamo/planner/core/types.py#L174`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L174)
 
 **Public methods**
 
@@ -1841,7 +1841,7 @@ from dynamo.planner.core import ScalingDecision
 ScalingDecision(num_prefill: Optional[int] = None, num_decode: Optional[int] = None) -> None
 ```
 
-[`components/src/dynamo/planner/core/types.py#L482`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L482)
+[`components/src/dynamo/planner/core/types.py#L484`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L484)
 
 **Public methods**
 
@@ -1950,7 +1950,7 @@ TickInput(now_s: float, traffic: Optional[TrafficObservation] = None, worker_cou
 Fields are filled according to the previous ``ScheduledTick``'s
 declared requirements.
 
-[`components/src/dynamo/planner/core/types.py#L466`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L466)
+[`components/src/dynamo/planner/core/types.py#L468`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L468)
 
 **Public methods**
 
@@ -2213,7 +2213,7 @@ they come from the simulated engine args.
 
 For agg mode, only ``decode`` is populated (single engine type).
 
-[`components/src/dynamo/planner/core/types.py#L668`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L668)
+[`components/src/dynamo/planner/core/types.py#L670`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/core/types.py#L670)
 
 **Public methods**
 
