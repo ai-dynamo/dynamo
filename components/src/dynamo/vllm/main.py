@@ -244,12 +244,6 @@ def publish_vllm_llguidance_lark_grammar(
 # validation.
 ENGINE_REASONING_PARSERS_FOR_STRUCTURED_OUTPUTS = frozenset({"deepseek_v41"})
 
-# Parsers whose reasoning boundary the frontend owns by design; the
-# engine-side parser hint does not apply to them.
-FRONTEND_OWNED_REASONING_BOUNDARY_PARSERS = frozenset(
-    {"gpt_oss", "muse_spark", "muse_spark_open"}
-)
-
 
 def configure_engine_reasoning_parser_for_structured_outputs(
     config: Config, vllm_config: VllmConfig
@@ -263,15 +257,8 @@ def configure_engine_reasoning_parser_for_structured_outputs(
     token: the model is made to write the JSON inside the reasoning block, the
     frontend returns it as ``reasoning_content`` and ``content`` is null.
 
-    For the parsers in ``ENGINE_REASONING_PARSERS_FOR_STRUCTURED_OUTPUTS``, set
-    the engine parser of the same name when it is unset. This also makes
-    ``publish_vllm_structural_tag_reasoning_policy`` publish that the tool tag
-    excludes reasoning, as the engine now owns the boundary. Nothing changes
-    when an engine parser is already configured, when ``enable_in_reasoning`` is
-    set, or when ``--dyn-structural-tag`` sets ``reasoning_boundary`` to
-    ``structural_tag``. The reasoner is built once here with the model's
-    tokenizer, so a tokenizer it cannot serve is a startup warning instead of a
-    failure on the first structured-output request.
+    This also makes ``publish_vllm_structural_tag_reasoning_policy`` publish that
+    the tool tag excludes reasoning, as the engine now owns the boundary.
     """
     name = config.dyn_reasoning_parser
     if not name:
@@ -286,15 +273,6 @@ def configure_engine_reasoning_parser_for_structured_outputs(
     if structural_tag and structural_tag.get("reasoning_boundary") == "structural_tag":
         return
     if name not in ENGINE_REASONING_PARSERS_FOR_STRUCTURED_OUTPUTS:
-        if name not in FRONTEND_OWNED_REASONING_BOUNDARY_PARSERS:
-            logger.warning(
-                "--dyn-reasoning-parser=%s: structured outputs (response_format, "
-                "required/named tool_choice) are constrained from the first token, "
-                "including the reasoning block. If vLLM has a compatible reasoning "
-                "parser, pass --structured-outputs-config "
-                '\'{"reasoning_parser": "<vllm parser>"}\'.',
-                name,
-            )
         return
     tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
     if tokenizer is None:
