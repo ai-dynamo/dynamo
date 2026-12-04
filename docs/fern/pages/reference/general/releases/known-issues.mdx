@@ -12,9 +12,15 @@ import { RELEASE_STATS } from "@/components/releases.data";
 
 Known issues summarize each release's GitHub release notes. The current release is listed first, with older releases collapsed below; artifact-specific issues sit at the bottom of the page.
 
+<a id="v171"></a>
+
+## v1.7.1 — current release
+
+No new known issues. The [v1.7.0 known issues](#v170) still apply.
+
 <a id="v170"></a>
 
-## v1.7.0 — current release
+## v1.7.0
 
 <span className="dynref-badge dynref-badge--blue">SGLang</span> **Multimodal-Aware KV Routing Falls Back to Text:** Multimodal-aware KV routing does not work with SGLang in v1.7.0. SGLang now owns multimodal item identity ([sgl-project/sglang#43043](https://github.com/sgl-project/sglang/pull/43043)), so Dynamo routes SGLang image and video requests on their text prefix only. The upstream fix ([sgl-project/sglang#45737](https://github.com/sgl-project/sglang/pull/45737)) is merged but is not in SGLang v0.5.23, and a future Dynamo release picks it up with the next SGLang upgrade. No workaround is available yet.
 
