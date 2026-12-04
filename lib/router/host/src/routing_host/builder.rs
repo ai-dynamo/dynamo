@@ -42,8 +42,7 @@ use dynamo_state_sync::load::RoutingLoadContext;
 type LlmPushRouter = PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>;
 
 /// A caller-supplied final hop in place of the default one.
-pub(crate) type LlmDispatch =
-    Arc<dyn StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>>;
+pub type LlmDispatch = Arc<dyn StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>>;
 
 /// Multimodal embedding-cache state for [`RouterMode::DeviceAwareWeighted`].
 pub type MultimodalCache = (

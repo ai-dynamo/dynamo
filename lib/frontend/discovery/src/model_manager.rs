@@ -15,7 +15,7 @@ use dynamo_metrics::load::ModelLoadView;
 #[cfg(test)]
 use dynamo_model_card::model_card::LoraInfo;
 use dynamo_router_protocol::worker::WorkerId;
-use dynamo_scheduler::host::PrefillLoadEstimator;
+use dynamo_scheduler::host::{PrefillLoadEstimator, RoutingConstraints};
 use tokio_util::sync::CancellationToken;
 
 use super::controller::EncoderPolicy;
@@ -52,7 +52,10 @@ use dynamo_frontend_protocols::types::{
 };
 use dynamo_lora::{LoraFilter, load_estimator::LoadEstimator};
 use dynamo_model_card::{
-    local_model::runtime_config::{ModelRuntimeConfig, VLLM_INFERENCE_V1_GENERATE_CAPABILITY},
+    local_model::runtime_config::{
+        DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig,
+        VLLM_INFERENCE_V1_GENERATE_CAPABILITY, topology_taint,
+    },
     model_card::ModelDeploymentCard,
     model_type::ModelType,
 };
@@ -60,7 +63,7 @@ use dynamo_router_host::{
     KvRouter, KvRouterArgs, SelectionPolicySource,
     lora_demand::LoraDemand,
     lora_routing::LoraKvPolicy,
-    prefill_router::{PrefillEndpointProvider, PrefillKvRouterArgs},
+    prefill_router::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo},
     worker_set_target::WorkerSetTarget,
 };
 use dynamo_router_protocol::worker_type::WorkerType;
@@ -2405,30 +2408,32 @@ impl ModelManager {
             };
 
         let runtime_model_name = model_name.clone();
-        let chooser = KvRouter::new_with_worker_role_and_scheduler_load(KvRouterArgs {
-            endpoint: endpoint.clone(),
-            client,
-            workers_with_configs,
-            kv_source_membership,
-            block_size: kv_cache_block_size,
-            policy: SelectionPolicySource::Prepared(policy),
-            kv_router_config,
-            prefill_load_estimator,
-            worker_role,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-            shared_cache,
-            admission_policy: lora_domain.map(|domain| {
+        let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
+            KvRouterArgs::new(
+                endpoint.clone(),
+                client,
+                workers_with_configs,
+                kv_cache_block_size,
+                SelectionPolicySource::Prepared(policy),
+                metric_worker_type,
+            )
+            .with_kv_source_membership(kv_source_membership)
+            .with_kv_router_config(kv_router_config)
+            .with_prefill_load_estimator(prefill_load_estimator)
+            .with_worker_role(worker_role)
+            .with_model_name(model_name)
+            .with_is_eagle(is_eagle)
+            .with_shared_cache(shared_cache)
+            .with_admission_policy(lora_domain.map(|domain| {
                 LoraKvPolicy::kv(
                     domain.filter.clone(),
                     LoraHost::owns_demand(metric_worker_type).then(|| domain.demand.clone()),
                 )
-            }),
-            scheduler_load,
-            parent_token: cancellation_token,
-            has_direct_kv_events,
-        })
+            }))
+            .with_scheduler_load(scheduler_load)
+            .with_parent_token(cancellation_token)
+            .with_direct_kv_events(has_direct_kv_events),
+        )
         .await?;
 
         self.start_lora_load_feed(endpoint.clone(), metric_worker_type);
@@ -2717,6 +2722,108 @@ impl ModelManager {
         let configs = rx.borrow();
         has_required_kv_transfer_policy(&configs)
     }
+
+    /// What the prefill hop needs from a selected prefill worker's runtime config, in one read
+    /// of the endpoint's configs: one map probe and one watch borrow per request.
+    ///
+    /// `data_parallel_size` lets PD prefill routing encode the chosen prefill DP rank into
+    /// `bootstrap_room` (`bootstrap_room % dp_size == dp_rank`), recovered modulo-style on the
+    /// decode side.
+    pub fn prefill_worker_info(
+        &self,
+        endpoint_id: &EndpointId,
+        worker_id: WorkerId,
+    ) -> anyhow::Result<PrefillWorkerInfo> {
+        let Some(rx) = self.runtime_configs.get(endpoint_id) else {
+            tracing::debug!(%endpoint_id, worker_id, "no runtime configs for topology routing");
+            return Ok(PrefillWorkerInfo::default());
+        };
+        let configs = rx.borrow();
+        let Some(config) = configs.get(&worker_id) else {
+            kv_transfer_constraints_for_missing_worker(endpoint_id, worker_id, &configs)?;
+            return Ok(PrefillWorkerInfo::default());
+        };
+        let kv_transfer_constraints =
+            kv_transfer_routing_constraints(endpoint_id, worker_id, config)?;
+        Ok(PrefillWorkerInfo {
+            disaggregated_endpoint: config.disaggregated_endpoint.clone(),
+            data_parallel_size: Some(config.data_parallel_size),
+            supports_cancel_anytime: config
+                .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
+            kv_transfer_constraints,
+        })
+    }
+}
+
+/// A selected prefill worker that is missing from the runtime configs has no KV transfer
+/// topology. That fails the request only when some worker requires one.
+fn kv_transfer_constraints_for_missing_worker(
+    endpoint_id: &EndpointId,
+    worker_id: WorkerId,
+    configs: &HashMap<WorkerId, ModelRuntimeConfig>,
+) -> anyhow::Result<()> {
+    tracing::debug!(
+        %endpoint_id,
+        worker_id,
+        num_workers = configs.len(),
+        worker_ids = ?configs.keys().collect::<Vec<_>>(),
+        "selected prefill worker missing from runtime configs for topology routing"
+    );
+    if has_required_kv_transfer_policy(configs) {
+        anyhow::bail!(
+            "selected prefill worker {worker_id} missing from runtime configs for endpoint {endpoint_id}; \
+             cannot derive KV transfer topology constraints for required policy"
+        );
+    }
+    Ok(())
+}
+
+/// Build topology routing constraints from a selected prefill worker's metadata.
+fn kv_transfer_routing_constraints(
+    endpoint_id: &EndpointId,
+    worker_id: WorkerId,
+    config: &ModelRuntimeConfig,
+) -> anyhow::Result<Option<RoutingConstraints>> {
+    let Some(domain) = config.kv_transfer_domain.as_deref() else {
+        tracing::debug!(
+            %endpoint_id,
+            worker_id,
+            topology_domains = ?config.topology_domains,
+            "selected prefill worker has no kv_transfer_domain"
+        );
+        return Ok(None);
+    };
+    let Some(value) = config.topology_domains.get(domain) else {
+        anyhow::bail!(
+            "selected prefill worker {worker_id} configured kv_transfer_domain={domain:?}, \
+             but topology_domains does not contain that domain"
+        );
+    };
+
+    let taint = topology_taint(domain, value);
+    let mut constraints = RoutingConstraints::default();
+    match config.kv_transfer_enforcement {
+        Some(KvTransferEnforcement::Required) => {
+            constraints.required_taints.insert(taint);
+        }
+        Some(KvTransferEnforcement::Preferred) => {
+            let Some(weight) = config.kv_transfer_preferred_weight else {
+                anyhow::bail!(
+                    "selected prefill worker {worker_id} configured preferred KV transfer \
+                     enforcement for domain {domain:?}, but kv_transfer_preferred_weight is missing"
+                );
+            };
+            constraints.preferred_taints.insert(taint, weight);
+        }
+        None => {
+            anyhow::bail!(
+                "selected prefill worker {worker_id} configured kv_transfer_domain={domain:?}, \
+                 but kv_transfer_enforcement is missing"
+            );
+        }
+    };
+
+    Ok(Some(constraints))
 }
 
 /// The prefill hop reads its endpoint's shared state, and builds its `KvRouter`, through this
@@ -2728,6 +2835,14 @@ impl PrefillEndpointProvider for ModelManager {
         endpoint: &Endpoint,
     ) -> anyhow::Result<RuntimeConfigWatch> {
         ModelManager::get_or_create_runtime_config_watcher(self, endpoint).await
+    }
+
+    fn prefill_worker_info(
+        &self,
+        endpoint_id: &EndpointId,
+        worker_id: WorkerId,
+    ) -> anyhow::Result<PrefillWorkerInfo> {
+        ModelManager::prefill_worker_info(self, endpoint_id, worker_id)
     }
 
     async fn kv_chooser_for_with_policy_and_client(
@@ -3246,6 +3361,77 @@ mod tests {
     }
 
     #[test]
+    fn prefill_worker_info_reads_the_selected_worker_and_defaults_for_an_unknown_one() {
+        use dynamo_model_card::local_model::runtime_config::DisaggregatedEndpoint;
+
+        let manager = ModelManager::new();
+        let endpoint_id = EndpointId::from("test.prefill.generate");
+        let config = ModelRuntimeConfig {
+            data_parallel_size: 4,
+            disaggregated_endpoint: Some(DisaggregatedEndpoint {
+                bootstrap_host: Some("10.0.0.7".to_string()),
+                bootstrap_port: Some(9001),
+            }),
+            ..Default::default()
+        };
+        insert_runtime_configs(&manager, &endpoint_id, HashMap::from([(7, config)]));
+
+        let info = manager.prefill_worker_info(&endpoint_id, 7).unwrap();
+        assert_eq!(info.data_parallel_size, Some(4));
+        assert_eq!(
+            info.disaggregated_endpoint,
+            Some(DisaggregatedEndpoint {
+                bootstrap_host: Some("10.0.0.7".to_string()),
+                bootstrap_port: Some(9001),
+            })
+        );
+        assert!(!info.supports_cancel_anytime);
+        assert!(info.kv_transfer_constraints.is_none());
+
+        let unknown = manager.prefill_worker_info(&endpoint_id, 8).unwrap();
+        assert_eq!(unknown.data_parallel_size, None);
+        assert_eq!(unknown.disaggregated_endpoint, None);
+    }
+
+    #[test]
+    fn runtime_capability_lookup_is_worker_specific_and_fail_closed() {
+        let manager = ModelManager::new();
+        let endpoint_id = EndpointId::from("test.prefill.generate");
+        let missing_endpoint = EndpointId::from("test.missing.generate");
+        let mut enabled = ModelRuntimeConfig::default();
+        enabled.runtime_data.insert(
+            DISAGG_PREFILL_CANCEL_ANYTIME_V1.to_string(),
+            serde_json::Value::Bool(true),
+        );
+        let mut disabled = ModelRuntimeConfig::default();
+        disabled.runtime_data.insert(
+            DISAGG_PREFILL_CANCEL_ANYTIME_V1.to_string(),
+            serde_json::Value::Bool(false),
+        );
+        insert_runtime_configs(
+            &manager,
+            &endpoint_id,
+            HashMap::from([(7, enabled), (8, disabled)]),
+        );
+
+        assert!(
+            manager
+                .prefill_worker_info(&endpoint_id, 7)
+                .unwrap()
+                .supports_cancel_anytime
+        );
+        for (endpoint, worker_id) in [(&endpoint_id, 8), (&endpoint_id, 9), (&missing_endpoint, 7)]
+        {
+            assert!(
+                !manager
+                    .prefill_worker_info(endpoint, worker_id)
+                    .unwrap()
+                    .supports_cancel_anytime
+            );
+        }
+    }
+
+    #[test]
     fn disabled_lora_skips_discovery_projection() {
         let manager = Arc::new(ModelManager::new_with_lora(false));
         assert!(manager.lora.is_none());
@@ -3462,6 +3648,50 @@ mod tests {
     }
 
     #[test]
+    fn kv_transfer_constraints_build_required_and_preferred_constraints() {
+        let mm = ModelManager::new();
+        let endpoint_id = EndpointId::from("test.prefill.generate");
+
+        for (worker_id, config) in [
+            (
+                7,
+                topology_runtime_config(KvTransferEnforcement::Required, None),
+            ),
+            (
+                8,
+                topology_runtime_config(KvTransferEnforcement::Preferred, Some(0.85)),
+            ),
+        ] {
+            insert_runtime_configs(&mm, &endpoint_id, HashMap::from([(worker_id, config)]));
+
+            let constraints = mm
+                .prefill_worker_info(&endpoint_id, worker_id)
+                .unwrap()
+                .kv_transfer_constraints
+                .unwrap();
+
+            match worker_id {
+                7 => {
+                    assert!(
+                        constraints
+                            .required_taints
+                            .contains("dynamo.topology/zone=us-east-1a")
+                    );
+                    assert!(constraints.preferred_taints.is_empty());
+                }
+                8 => {
+                    assert!(constraints.required_taints.is_empty());
+                    assert_eq!(
+                        constraints.preferred_taints["dynamo.topology/zone=us-east-1a"],
+                        0.85
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
     fn kv_transfer_required_policy_presence_ignores_preferred_policy() {
         let mm = ModelManager::new();
         let endpoint_id = EndpointId::from("test.prefill.generate");
@@ -3485,6 +3715,43 @@ mod tests {
             )]),
         );
         assert!(mm.has_kv_transfer_required_routing_policy(&endpoint_id));
+    }
+
+    #[test]
+    fn kv_transfer_constraints_missing_selected_worker_fails_closed_for_required_policy() {
+        let mm = ModelManager::new();
+        let endpoint_id = EndpointId::from("test.prefill.generate");
+        let missing_worker_id = 99;
+
+        insert_runtime_configs(
+            &mm,
+            &endpoint_id,
+            HashMap::from([(
+                7,
+                topology_runtime_config(KvTransferEnforcement::Preferred, Some(0.85)),
+            )]),
+        );
+        assert!(
+            mm.prefill_worker_info(&endpoint_id, missing_worker_id)
+                .unwrap()
+                .kv_transfer_constraints
+                .is_none()
+        );
+
+        insert_runtime_configs(
+            &mm,
+            &endpoint_id,
+            HashMap::from([(
+                7,
+                topology_runtime_config(KvTransferEnforcement::Required, None),
+            )]),
+        );
+        let err = mm
+            .prefill_worker_info(&endpoint_id, missing_worker_id)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("selected prefill worker 99 missing from runtime configs"));
+        assert!(err.contains("required policy"));
     }
 
     // -- CRUD delegation tests --

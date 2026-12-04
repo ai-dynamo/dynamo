@@ -12,6 +12,8 @@
 //! what they need from above. This crate depends on `dynamo-state-sync`, which keeps the state it
 //! reads up to date, and never on `dynamo-llm`.
 
+#![warn(missing_docs)]
+
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -50,8 +52,8 @@ use dynamo_runtime::{
 };
 use dynamo_scheduler::host::{
     BookingHandle, CacheHitEstimates, CacheHitWeights, KvSchedulerError, OverlapAnalysis,
-    OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator, PromptView,
-    RejectThresholdsProvider, RouterConfigOverride, RoutingConstraints, Selected,
+    OverlapScoresResponse, OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator,
+    PromptView, RejectThresholdsProvider, RouterConfigOverride, RoutingConstraints, Selected,
     SelectionAdmission, SelectionError, SelectionOperation, SelectionOutcome, SelectionRun,
     SessionBinding, SharedKvCache, TrackingHashAlgorithm, TrackingHashContext, TrackingHashScope,
     WorkerAvailabilityProvider, WorkerConfigLike, WorkerInfoExt,
@@ -60,16 +62,15 @@ use dynamo_scheduler::host::{
 use dynamo_slot_tracker::host::{PrefillLoadHint, SchedulerBookingDescriptor};
 use dynamo_worker_selection::host::SelectionConfig;
 
-pub use dynamo_scheduler::host::OverlapScoresResponse;
-
 pub(crate) mod embedded;
-pub mod encoder_router;
+pub(crate) mod encoder_router;
 pub mod lora_demand;
 #[cfg(test)]
 mod lora_demand_tests;
 mod managed;
 pub mod metrics;
 pub mod plugins;
+/// The optional prefill hop in front of decode.
 pub mod prefill_router;
 mod request_lease;
 pub mod role_routing;
@@ -78,9 +79,12 @@ pub(crate) use routing_host::hosted_picker;
 pub(crate) use routing_host::hosted_request;
 pub mod worker_set_target;
 
+/// The hosted candidate and KV admission policies of LoRA routing.
 pub mod lora_routing;
+/// The pipeline operator that retries a failed request on another worker.
 pub mod migration;
 mod scheduler_load;
+/// Session affinity: pinning or preferring a session's worker.
 pub mod session_affinity;
 
 // Only the tracing guard of the shared test helpers is used here.
@@ -92,10 +96,10 @@ mod test_utils;
 pub use encoder_router::EncoderRouter;
 pub use managed::ManagedKvRouter;
 pub use prefill_router::PrefillRouter;
+#[cfg(test)]
+pub(crate) use routing_host::LlmDispatch;
 pub use routing_host::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
-pub use routing_host::{
-    KvPushRouter, LlmDispatch, MultimodalCache, RoutingHost, RoutingHostBuilder,
-};
+pub use routing_host::{KvPushRouter, MultimodalCache, RoutingHost, RoutingHostBuilder};
 
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_router_protocol::worker_type::WorkerType;
@@ -125,7 +129,7 @@ pub enum SelectionPolicySource {
 impl SelectionPolicySource {
     /// Resolve to the factory the partition will call. The label argument is retained for
     /// compatibility; the factory receives the typed worker role.
-    pub fn resolve(
+    pub(crate) fn resolve(
         &self,
         config: &KvRouterConfig,
         worker_type: WorkerType,
@@ -241,7 +245,7 @@ impl PreparedSelectionPolicy {
     }
 
     /// The optional worker inputs the prepared instance consumes.
-    pub fn inputs(&self) -> WorkerInputs {
+    pub(crate) fn inputs(&self) -> WorkerInputs {
         self.inputs
     }
 
@@ -252,7 +256,7 @@ impl PreparedSelectionPolicy {
     }
 
     /// The resolved hint policies the router's partitions run.
-    pub fn hint_policies(&self) -> &HintPolicyFactory {
+    pub(crate) fn hint_policies(&self) -> &HintPolicyFactory {
         &self.hint_policies
     }
 }
@@ -449,19 +453,32 @@ pub(crate) fn to_worker_selection_session_context(
     .with_agent_headers(agent_headers.clone())
 }
 
+/// What a selection produced: a worker and its cache overlap, or a queue rejection.
 pub enum FindBestMatchOutcome {
+    /// A worker was selected.
     Routed {
+        /// The selected worker and its data-parallel rank.
         worker: WorkerWithDpRank,
+        /// The number of whole blocks shared with the worker's cache.
         overlap_blocks: u32,
+        /// The overlap in blocks after the policy's weighting.
         effective_overlap_blocks: f64,
+        /// The number of prompt tokens the overlap covers.
         cached_tokens: usize,
+        /// The selected worker's raw cached tokens, if known.
         selected_raw_cached_tokens: Option<usize>,
+        /// The best raw cached tokens of any eligible worker, if known.
         max_raw_cached_tokens: Option<usize>,
+        /// The decode blocks the policy expects this request to add.
         potential_decode_blocks: u64,
+        /// The prompt's block hashes, when the caller asked for them.
         routing_hashes: Option<RoutingDecisionHashes>,
+        /// The KV hint the request carried, if any.
         kv_hint: Option<KvHint>,
     },
+    /// The scheduler's queue declined the request.
     QueueRejected {
+        /// Why the queue declined it.
         rejection: dynamo_admission::host::QueueRejection,
     },
 }
@@ -518,11 +535,11 @@ impl AdmittedBooking {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct WorkerCacheHitEstimate {
-    pub effective_overlap_blocks: f64,
+    pub(crate) effective_overlap_blocks: f64,
 }
 
 impl WorkerCacheHitEstimate {
-    pub fn rounded_overlap_blocks(self) -> u32 {
+    pub(crate) fn rounded_overlap_blocks(self) -> u32 {
         self.effective_overlap_blocks.round() as u32
     }
 }
@@ -712,41 +729,141 @@ fn resolve_tracking_model_name(
 }
 
 /// Everything [`KvRouter::new_with_worker_role_and_scheduler_load`] needs to build a router.
+///
+/// Build one with [`KvRouterArgs::new`], then set the optional parts with the
+/// `with_*` methods.
 pub struct KvRouterArgs {
-    /// The endpoint whose workers this router selects among.
-    pub endpoint: Endpoint,
-    /// A client for `endpoint`, used for discovery and load reports.
-    pub client: Client,
-    /// Per-worker runtime configs, refreshed by discovery.
-    pub workers_with_configs: RuntimeConfigWatch,
+    endpoint: Endpoint,
+    client: Client,
+    workers_with_configs: RuntimeConfigWatch,
+    kv_source_membership: Option<KvSourceMembershipWatch>,
+    block_size: u32,
+    policy: SelectionPolicySource,
+    kv_router_config: Option<KvRouterConfig>,
+    prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+    worker_role: Option<WorkerType>,
+    metric_worker_type: &'static str,
+    model_name: Option<String>,
+    is_eagle: bool,
+    shared_cache: Option<Arc<dyn SharedKvCache>>,
+    admission_policy: Option<Arc<crate::lora_routing::LoraKvPolicy>>,
+    scheduler_load: SchedulerLoadSender,
+    parent_token: CancellationToken,
+    has_direct_kv_events: bool,
+}
+
+impl KvRouterArgs {
+    /// The required parts: the endpoint and its client, the watch of its workers'
+    /// runtime configs, the engine's block size, the selection policy source and
+    /// the Prometheus label for the worker role.
+    ///
+    /// Everything else keeps its default, including no KV event-source
+    /// membership, the default router configuration, and no worker role.
+    pub fn new(
+        endpoint: Endpoint,
+        client: Client,
+        workers_with_configs: RuntimeConfigWatch,
+        block_size: u32,
+        policy: SelectionPolicySource,
+        metric_worker_type: &'static str,
+    ) -> Self {
+        let parent_token = endpoint.component().drt().child_token();
+        let scheduler_load = SchedulerLoadSender::disabled(parent_token.child_token());
+        Self {
+            endpoint,
+            client,
+            workers_with_configs,
+            kv_source_membership: None,
+            block_size,
+            policy,
+            kv_router_config: None,
+            prefill_load_estimator: None,
+            worker_role: None,
+            metric_worker_type,
+            model_name: None,
+            is_eagle: false,
+            shared_cache: None,
+            admission_policy: None,
+            scheduler_load,
+            parent_token,
+            has_direct_kv_events: false,
+        }
+    }
+
     /// The endpoint's KV event-source membership, when it has one.
-    pub kv_source_membership: Option<KvSourceMembershipWatch>,
-    /// The engine's KV-cache block size.
-    pub block_size: u32,
-    /// Where the worker-selection policy comes from.
-    pub policy: SelectionPolicySource,
+    pub fn with_kv_source_membership(
+        mut self,
+        membership: Option<KvSourceMembershipWatch>,
+    ) -> Self {
+        self.kv_source_membership = membership;
+        self
+    }
+
     /// Router tuning; the default configuration when `None`.
-    pub kv_router_config: Option<KvRouterConfig>,
-    /// Estimates the load a prefill worker already carries.
-    pub prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-    /// The role of the workers this router selects among.
-    pub worker_role: Option<WorkerType>,
-    /// The Prometheus label for this router's worker role.
-    pub metric_worker_type: &'static str,
-    /// The model name this router serves.
-    pub model_name: Option<String>,
-    /// Whether the workers run EAGLE speculative decoding.
-    pub is_eagle: bool,
-    /// An external shared KV cache the workers also read from.
-    pub shared_cache: Option<Arc<dyn SharedKvCache>>,
-    /// An admission policy that can narrow this router's candidates.
-    pub admission_policy: Option<Arc<crate::lora_routing::LoraKvPolicy>>,
-    /// Publishes this router's scheduler load.
-    pub scheduler_load: SchedulerLoadSender,
-    /// Bounds the router's background tasks.
-    pub parent_token: CancellationToken,
-    /// Whether the frontend dials the engines' KV event sockets directly.
-    pub has_direct_kv_events: bool,
+    pub fn with_kv_router_config(mut self, config: Option<KvRouterConfig>) -> Self {
+        self.kv_router_config = config;
+        self
+    }
+
+    /// Sets the estimator of the load a prefill worker already carries.
+    pub fn with_prefill_load_estimator(
+        mut self,
+        estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+    ) -> Self {
+        self.prefill_load_estimator = estimator;
+        self
+    }
+
+    /// Sets the role of the workers this router selects among.
+    pub fn with_worker_role(mut self, worker_role: Option<WorkerType>) -> Self {
+        self.worker_role = worker_role;
+        self
+    }
+
+    /// Sets the model name this router serves.
+    pub fn with_model_name(mut self, model_name: Option<String>) -> Self {
+        self.model_name = model_name;
+        self
+    }
+
+    /// Says whether the workers run EAGLE speculative decoding.
+    pub fn with_is_eagle(mut self, is_eagle: bool) -> Self {
+        self.is_eagle = is_eagle;
+        self
+    }
+
+    /// Sets an external shared KV cache the workers also read from.
+    pub fn with_shared_cache(mut self, shared_cache: Option<Arc<dyn SharedKvCache>>) -> Self {
+        self.shared_cache = shared_cache;
+        self
+    }
+
+    /// Sets the LoRA admission policy that can narrow this router's candidates.
+    pub fn with_admission_policy(
+        mut self,
+        policy: Option<Arc<crate::lora_routing::LoraKvPolicy>>,
+    ) -> Self {
+        self.admission_policy = policy;
+        self
+    }
+
+    /// Sets where this router publishes its scheduler load.
+    pub fn with_scheduler_load(mut self, scheduler_load: SchedulerLoadSender) -> Self {
+        self.scheduler_load = scheduler_load;
+        self
+    }
+
+    /// Sets the token that cancels the router's background tasks.
+    pub fn with_parent_token(mut self, parent_token: CancellationToken) -> Self {
+        self.parent_token = parent_token;
+        self
+    }
+
+    /// Says whether the frontend dials the engines' KV event sockets directly.
+    pub fn with_direct_kv_events(mut self, has_direct_kv_events: bool) -> Self {
+        self.has_direct_kv_events = has_direct_kv_events;
+        self
+    }
 }
 
 impl KvRouter {
@@ -759,41 +876,7 @@ impl KvRouter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn new(
-        endpoint: Endpoint,
-        client: Client,
-        workers_with_configs: RuntimeConfigWatch,
-        kv_source_membership: Option<KvSourceMembershipWatch>,
-        block_size: u32,
-        policy: SelectionPolicySource,
-        kv_router_config: Option<KvRouterConfig>,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        metric_worker_type: &'static str,
-        model_name: Option<String>,
-        is_eagle: bool,
-        shared_cache: Option<Arc<dyn SharedKvCache>>,
-        lora_filter: Option<Arc<dynamo_lora::LoraFilter>>,
-    ) -> Result<Self> {
-        Self::new_with_worker_role(
-            endpoint,
-            client,
-            workers_with_configs,
-            kv_source_membership,
-            block_size,
-            policy,
-            kv_router_config,
-            prefill_load_estimator,
-            None,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-            shared_cache,
-            lora_filter,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
+    /// Build a router for workers whose role is `worker_role`; `None` means aggregated.
     pub async fn new_with_worker_role(
         endpoint: Endpoint,
         client: Client,
@@ -810,32 +893,30 @@ impl KvRouter {
         shared_cache: Option<Arc<dyn SharedKvCache>>,
         lora_filter: Option<Arc<dynamo_lora::LoraFilter>>,
     ) -> Result<Self> {
-        let parent_token = endpoint.component().drt().child_token();
-        let scheduler_load = SchedulerLoadSender::disabled(parent_token.child_token());
-
-        Self::new_with_worker_role_and_scheduler_load(KvRouterArgs {
-            endpoint,
-            client,
-            workers_with_configs,
-            kv_source_membership,
-            block_size,
-            policy,
-            kv_router_config,
-            prefill_load_estimator,
-            worker_role,
-            metric_worker_type,
-            model_name,
-            is_eagle,
-            shared_cache,
-            admission_policy: lora_filter
-                .map(|filter| crate::lora_routing::LoraKvPolicy::kv(filter, None)),
-            scheduler_load,
-            parent_token,
-            has_direct_kv_events: false,
-        })
+        Self::new_with_worker_role_and_scheduler_load(
+            KvRouterArgs::new(
+                endpoint,
+                client,
+                workers_with_configs,
+                block_size,
+                policy,
+                metric_worker_type,
+            )
+            .with_kv_source_membership(kv_source_membership)
+            .with_kv_router_config(kv_router_config)
+            .with_prefill_load_estimator(prefill_load_estimator)
+            .with_worker_role(worker_role)
+            .with_model_name(model_name)
+            .with_is_eagle(is_eagle)
+            .with_shared_cache(shared_cache)
+            .with_admission_policy(
+                lora_filter.map(|filter| crate::lora_routing::LoraKvPolicy::kv(filter, None)),
+            ),
+        )
         .await
     }
 
+    /// Build a router from a full argument set, including its scheduler-load publisher.
     pub async fn new_with_worker_role_and_scheduler_load(args: KvRouterArgs) -> Result<Self> {
         let KvRouterArgs {
             endpoint,
@@ -1077,15 +1158,11 @@ impl KvRouter {
         })
     }
 
-    /// Attach a request classifier before placing this router into service.
-    /// Classifier lifecycles belong to decode/aggregated routing; prefill hops bypass them.
-    pub fn with_request_classifier(self, classifier: impl RequestClassifier) -> Result<Self> {
-        self.install_request_classifier(Box::new(classifier))?;
-        Ok(self)
-    }
-
     /// Attach a catalog-created request classifier before placing this router into service.
-    pub fn install_request_classifier(&self, classifier: Box<dyn RequestClassifier>) -> Result<()> {
+    pub(crate) fn install_request_classifier(
+        &self,
+        classifier: Box<dyn RequestClassifier>,
+    ) -> Result<()> {
         if !self
             .selection
             .scheduler()
@@ -1098,7 +1175,7 @@ impl KvRouter {
     }
 
     /// Cached per-rank capacity and registration state for this router's classifier.
-    pub fn request_classifier_context(&self) -> RequestClassifierContext {
+    pub(crate) fn request_classifier_context(&self) -> RequestClassifierContext {
         let workers = self.workers_with_configs.clone();
         RequestClassifierContext::new(self.block_size, move || {
             workers
@@ -1124,6 +1201,7 @@ impl KvRouter {
             .begin_request_lifecycle(request_id)
     }
 
+    /// Keep `task_guard` alive for as long as the router's background tasks run.
     pub fn set_teardown_task_guard(
         &mut self,
         task_guard: dynamo_runtime::engine::EngineContextGuard,
@@ -1139,24 +1217,27 @@ impl KvRouter {
         &self.client
     }
 
-    pub fn indexer(&self) -> &Indexer {
+    pub(crate) fn indexer(&self) -> &Indexer {
         &self.indexer
     }
 
+    /// The router tuning this router was built with.
     pub fn kv_router_config(&self) -> &KvRouterConfig {
         &self.kv_router_config
     }
 
+    /// The scheduler's runtime policy control for this router.
     pub fn policy_control(&self) -> &Arc<dynamo_scheduler::host::RuntimePolicyControl> {
         self.selection.scheduler().policy_control()
     }
 
-    pub fn required_worker_inputs(
+    pub(crate) fn required_worker_inputs(
         &self,
     ) -> dynamo_kv_router::plugins::worker_selection::WorkerInputs {
         self.required_worker_inputs
     }
 
+    /// Whether the workers run EAGLE speculative decoding.
     pub fn is_eagle(&self) -> bool {
         self.is_eagle
     }
@@ -1244,7 +1325,7 @@ impl KvRouter {
         cache_hit_for_worker(cache_hit_estimates, worker)
     }
 
-    pub async fn record_routing_decision(
+    pub(crate) async fn record_routing_decision(
         &self,
         mut tokens_with_hashes: TokensWithHashes,
         worker: WorkerWithDpRank,
@@ -1733,6 +1814,7 @@ impl KvRouter {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Book `worker` for a request the caller tracks by id, outside the selection queue.
     pub async fn add_request(
         &self,
         request_id: String,
@@ -1806,6 +1888,7 @@ impl KvRouter {
             .commit();
     }
 
+    /// Mark a tracked request's prefill as complete, keeping its booking alive.
     pub async fn mark_prefill_completed(&self, request_id: &str) -> Result<(), SequenceError> {
         self.selection
             .scheduler()
@@ -1815,6 +1898,7 @@ impl KvRouter {
         Ok(())
     }
 
+    /// Release a tracked request's booking.
     pub async fn free(&self, request_id: &str) -> Result<(), SequenceError> {
         if self.request_leases.finish_request(request_id).await {
             return Ok(());
@@ -1822,6 +1906,7 @@ impl KvRouter {
         self.selection.scheduler().free(request_id).await
     }
 
+    /// Build a session-affinity coordinator with this router's settings.
     pub fn affinity_coordinator(
         &self,
         ttl: std::time::Duration,
@@ -1846,7 +1931,7 @@ impl KvRouter {
     }
 
     /// Number of requests currently parked in the scheduler queue.
-    pub fn pending_count(&self) -> usize {
+    pub(crate) fn pending_count(&self) -> usize {
         self.selection.scheduler().pending_count()
     }
 
@@ -1889,12 +1974,12 @@ impl KvRouter {
 
     /// Get the worker type for this router ("prefill" or "decode").
     /// Used for Prometheus metric labeling.
-    pub fn worker_type(&self) -> &'static str {
+    pub(crate) fn worker_type(&self) -> &'static str {
         self.selection.worker_type()
     }
 
     /// Return the worker's unique global DP rank when it owns exactly one rank.
-    pub fn unique_dp_rank_for_worker(&self, worker_id: WorkerId) -> Option<u32> {
+    pub(crate) fn unique_dp_rank_for_worker(&self, worker_id: WorkerId) -> Option<u32> {
         let configs = self.workers_with_configs.borrow();
         let config = configs.get(&worker_id)?;
         (config.data_parallel_size == 1).then_some(config.data_parallel_start_rank)
@@ -1913,6 +1998,7 @@ impl KvRouter {
             .await
     }
 
+    /// The engine's KV-cache block size.
     pub fn block_size(&self) -> u32 {
         self.block_size
     }
@@ -3638,7 +3724,7 @@ mod tests {
                 .map(|id| (id, ModelRuntimeConfig::default()))
                 .collect(),
         );
-        let router = KvRouter::new(
+        let router = KvRouter::new_with_worker_role(
             endpoint,
             client,
             workers,
@@ -3654,6 +3740,7 @@ mod tests {
                 router_queue_threshold: Some(0.0),
                 ..Default::default()
             }),
+            None,
             None,
             "decode",
             None,
