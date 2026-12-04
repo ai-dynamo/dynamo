@@ -2015,10 +2015,11 @@ mod tests {
     #[test]
     fn no_endpoints_maps_to_unavailable() {
         let error = map_scheduler_error(KvSchedulerError::NoEndpoints);
-        assert!(
-            dynamo_http_server::metrics::request_was_unavailable(error.as_ref()),
-            "no eligible worker must reach HTTP as 503, got an untyped error: {error:#}"
-        );
+        let dynamo_error = error
+            .downcast_ref::<DynamoError>()
+            .expect("no eligible worker should produce a DynamoError");
+
+        assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
     }
 
     #[test]
