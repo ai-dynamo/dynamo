@@ -53,6 +53,7 @@ pub fn validate_serving_load_update(update: &ServingLoadUpdate) -> Result<(), Wi
     Ok(())
 }
 
+/// Validates one pool's serving-load entry.
 pub fn validate_pool_serving_load(pool: &PoolServingLoad) -> Result<(), WireIdentityError> {
     validate_producer_identity(pool_producer(pool)?)?;
     let load = pool
@@ -94,6 +95,7 @@ pub fn validate_pool_serving_load(pool: &PoolServingLoad) -> Result<(), WireIden
     Ok(())
 }
 
+/// Validates one model's serving-load entry.
 pub fn validate_model_serving_load(model: &ModelServingLoad) -> Result<(), WireIdentityError> {
     validate_text("serving load namespace", &model.namespace)?;
     validate_text("serving load canonical model ID", &model.canonical_model_id)?;

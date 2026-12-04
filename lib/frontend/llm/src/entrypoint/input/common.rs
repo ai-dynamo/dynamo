@@ -6,8 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::entrypoint::EngineConfig;
-use dynamo_discovery::{ModelManager, ModelWatcher, engines::StreamingEngineAdapter};
-use dynamo_frontend_protocols::types::{
+use dynamo_discovery::types::{
     Annotated,
     openai::{
         chat_completions::{
@@ -17,6 +16,7 @@ use dynamo_frontend_protocols::types::{
         completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
     },
 };
+use dynamo_discovery::{ModelManager, ModelWatcher, engines::StreamingEngineAdapter};
 use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, PreprocessedRequest};
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::{model_card::ModelDeploymentCard, request_template::RequestTemplate};
