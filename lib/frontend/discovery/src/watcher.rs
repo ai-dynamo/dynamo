@@ -531,6 +531,8 @@ impl ModelWatcher {
             excludes_images: spec.excludes_images,
         });
         worker_set.set_instance_watcher(instance_watcher);
+        crate::lora::catalog::attach_runtime_configs(&mut worker_set, &self.manager, &endpoint)
+            .await?;
 
         // A surface-less Encode worker is reached only through EncoderRouter.
         // Register it for serving readiness, publish its endpoint to any
@@ -1300,7 +1302,8 @@ impl ControllerHost for ModelWatcher {
             worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
         };
         let mdc_checksum = card.mdcsum().to_string();
-        let projection_fingerprint = lora_projection_fingerprint(&card)?;
+        let projection_fingerprint =
+            lora_projection_fingerprint(&card, self.manager.lora_enabled())?;
         let video_contract = qwen_video_contract_digest(&card);
         let excludes_images = super::worker_set::card_excludes_images(&card);
         Ok(Some(DesiredInstance {
@@ -1677,13 +1680,17 @@ fn validate_policy_worker_role(
     Ok(())
 }
 
-fn lora_projection_fingerprint(card: &ModelDeploymentCard) -> anyhow::Result<String> {
+fn lora_projection_fingerprint(
+    card: &ModelDeploymentCard,
+    lora_enabled: bool,
+) -> anyhow::Result<String> {
     let mut value = serde_json::json!({
         "display_name": &card.display_name,
         "aliases": &card.aliases,
         "lora": &card.lora,
         "base_capacity": card.runtime_config.max_gpu_lora_count,
         "requires_registration": card.runtime_config.runtime_flag_enabled(dynamo_lora::LORA_REQUIRES_REGISTRATION),
+        "runtime_lora_v2": lora_enabled && crate::lora::catalog::advertises_runtime_lora(card),
     });
     canonicalize_json_object_keys(&mut value);
     Ok(blake3::hash(&serde_json::to_vec(&value)?).to_string())
@@ -3373,7 +3380,7 @@ request_classifier:
             mcid,
             endpoint_id,
             mdc_checksum: card.mdcsum().to_string(),
-            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
             excludes_images: super::super::worker_set::card_excludes_images(&card),
             card,
@@ -3471,7 +3478,7 @@ request_classifier:
                 mcid,
                 endpoint_id,
                 mdc_checksum: card.mdcsum().to_string(),
-                projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+                projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
                 video_contract: qwen_video_contract_digest(&card),
                 excludes_images: super::super::worker_set::card_excludes_images(&card),
                 card,
@@ -3786,7 +3793,7 @@ request_classifier:
             mcid,
             endpoint_id,
             mdc_checksum: card.mdcsum().to_string(),
-            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
             excludes_images: super::super::worker_set::card_excludes_images(&card),
             card,
@@ -3895,7 +3902,7 @@ request_classifier:
             mcid,
             endpoint_id,
             mdc_checksum: card.mdcsum().to_string(),
-            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
             excludes_images: true,
             card,
