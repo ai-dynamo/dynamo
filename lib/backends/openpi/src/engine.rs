@@ -142,26 +142,19 @@ impl DirectOpenPiEngine {
     }
 
     async fn connect(&self) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, DynamoError> {
-        let connect = connect_async_tls_with_config(
+        let (socket, _) = connect_async_tls_with_config(
             self.url.as_str(),
             None,
             true,
             Some(self.connector.clone()),
-        );
-        let (socket, _) = timeout(HANDSHAKE_TIMEOUT, connect)
-            .await
-            .map_err(|_| {
-                error(
-                    ErrorType::ConnectionTimeout,
-                    "OpenPI engine handshake timed out",
-                )
-            })?
-            .map_err(|cause| {
-                error(
-                    ErrorType::CannotConnect,
-                    format!("OpenPI engine handshake failed: {cause}"),
-                )
-            })?;
+        )
+        .await
+        .map_err(|cause| {
+            error(
+                ErrorType::CannotConnect,
+                format!("OpenPI engine handshake failed: {cause}"),
+            )
+        })?;
         Ok(socket)
     }
 
@@ -179,9 +172,11 @@ impl DirectOpenPiEngine {
                     _ => anyhow::bail!("expected binary OpenPI metadata"),
                 }
             };
-            let result = PolicyServerConfig::decode(&metadata).context("invalid OpenPI metadata");
+            let result = PolicyServerConfig::decode(&metadata)
+                .map(|_| ())
+                .context("invalid OpenPI metadata");
             let _ = socket.close(None).await;
-            result.map(|_| ())
+            result
         };
         timeout(HANDSHAKE_TIMEOUT, probe)
             .await
@@ -226,7 +221,10 @@ impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, anyhow::Error>
         let socket = tokio::select! {
             biased;
             _ = context.stopped() => return Err(cancelled().into()),
-            result = self.connect() => result.inspect_err(|_| self.check_health.notify_one())?,
+            result = timeout(HANDSHAKE_TIMEOUT, self.connect()) => result
+                .map_err(|_| error(ErrorType::ConnectionTimeout, "OpenPI engine handshake timed out"))
+                .flatten()
+                .inspect_err(|_| self.check_health.notify_one())?,
         };
         let (sink, mut source) = socket.split();
         let (peer_closed, wait_for_close) = oneshot::channel();

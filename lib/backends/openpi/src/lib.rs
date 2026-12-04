@@ -131,20 +131,14 @@ pub async fn serve_direct(
             "OpenPI engine URL is listed twice"
         );
         let spec = DirectEngineSpec { url: url.into() };
-        let (endpoint, model) = spec.discovery_records(
+        let records = spec.discovery_records(
             id,
             namespace.clone(),
             "openpi".into(),
             "generate".into(),
             &card,
         )?;
-        replicas.push((
-            spec,
-            OpenPiReplica {
-                engine,
-                records: [endpoint, model],
-            },
-        ));
+        replicas.push((spec, OpenPiReplica { engine, records }));
     }
     drt.register_direct_dispatch::<ActionFrame, ActionResponse>(Arc::new(ActionDispatch(engines)))?;
     let drain = dynamo_runtime::config::http_graceful_shutdown_timeout();

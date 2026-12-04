@@ -27,10 +27,8 @@ pytestmark = [pytest.mark.pre_merge, pytest.mark.integration, pytest.mark.gpu_0]
 async def test_direct_openpi_sessions(request, monkeypatch):
     observed = []
     client_closes = asyncio.Queue()
-    offline_path = None
-    ready = False
+    replica_state = "ready"
     invalid_metadata = asyncio.Queue()
-    refused = asyncio.Event()
     image = {
         b"__ndarray__": True,
         b"dtype": "|u1",
@@ -41,13 +39,11 @@ async def test_direct_openpi_sessions(request, monkeypatch):
     actions = msgpack.encode({"actions": [[1, 0]], "server_timing": {"infer_ms": 1.5}})
 
     async def policy(req):
-        if req.path == offline_path:
-            refused.set()
+        if req.path == "/policy" and replica_state == "offline":
             raise web.HTTPServiceUnavailable()
         ws = web.WebSocketResponse(autoclose=False)
         await ws.prepare(req)
-        if req.path == "/policy/" and not ready:
-            # A WebSocket upgrade alone does not make an OpenPI policy ready.
+        if req.path == "/policy" and replica_state == "invalid metadata":
             await ws.send_bytes(msgpack.encode(["not", "metadata"]))
             invalid_metadata.put_nowait(None)
             await ws.close()
@@ -110,7 +106,10 @@ async def test_direct_openpi_sessions(request, monkeypatch):
                         {"model": "arm", "state": "discovered"},
                     )
                 if workers == [count]:
-                    return
+                    async with client.get(f"{base}/v1/models") as response:
+                        models = (await response.json())["data"]
+                    if any(model["id"] == "arm" for model in models):
+                        return
                 await asyncio.sleep(0.05)
 
         async def finish_session():
@@ -132,11 +131,6 @@ async def test_direct_openpi_sessions(request, monkeypatch):
 
         with frontend:
             async with asyncio.timeout(30):
-                # The replica must stay unpublished through a failed probe and retry.
-                await invalid_metadata.get()
-                await invalid_metadata.get()
-                await wait_for_workers(1)
-                ready = True
                 await wait_for_workers(2)
                 async with client.ws_connect(route + "?model=unknown") as unknown:
                     assert await unknown.receive_str() == (
@@ -168,17 +162,18 @@ async def test_direct_openpi_sessions(request, monkeypatch):
                     (b, aiohttp.WSMsgType.TEXT, "fail"),
                 ]
 
-                offline_path = "/policy"
+                replica_state = "offline"
                 # The background probe can withdraw the replica before the client dials it.
                 during_outage = await finish_session()
                 assert during_outage in ("/policy/", None)
                 await wait_for_workers(1)
-                # The two retries span multiple one-second router reconciliations.
+                # The socket now accepts upgrades but still cannot serve. Two probe
+                # retries span multiple one-second router reconciliation cycles.
+                replica_state = "invalid metadata"
                 for _ in range(2):
-                    refused.clear()
-                    await refused.wait()
+                    await invalid_metadata.get()
                     assert await finish_session() == "/policy/"
-                offline_path = None
+                replica_state = "ready"
                 await wait_for_workers(2)
                 assert {await finish_session(), await finish_session()} == {a, b}
 

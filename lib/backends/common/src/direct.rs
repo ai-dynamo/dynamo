@@ -378,7 +378,7 @@ impl DirectEngineLifecycle for DirectLlmHost {
                 .map_err(ProbeError::NotRegistered),
             Err(start_error) => Err(ProbeError::NotServing(start_error)),
         };
-        let (endpoint, model) = match records {
+        let records = match records {
             Ok(records) => records,
             Err(probe_error) => {
                 self.cleanup_engine(&engine).await;
@@ -400,7 +400,7 @@ impl DirectEngineLifecycle for DirectLlmHost {
                 engine,
                 engine_cleanup,
             },
-            [endpoint, model],
+            records,
         ))
     }
 
@@ -429,7 +429,7 @@ impl DirectLlmHost {
         engine: &Arc<dyn LLMEngine>,
         config: &WorkerConfig,
         engine_config: &EngineConfig,
-    ) -> Result<(DiscoveryInstance, DiscoveryInstance), DynamoError> {
+    ) -> Result<[DiscoveryInstance; 2], DynamoError> {
         let mut config = config.clone();
         if config.model_name.is_empty() {
             config.model_name = engine_config.model.clone();
@@ -478,7 +478,7 @@ impl DirectEngineSpec {
         component: String,
         endpoint_name: String,
         card: &dynamo_model_card::model_card::ModelDeploymentCard,
-    ) -> Result<(DiscoveryInstance, DiscoveryInstance), DynamoError> {
+    ) -> Result<[DiscoveryInstance; 2], DynamoError> {
         let endpoint = DiscoveryInstance::Endpoint(Instance {
             namespace: namespace.clone(),
             component: component.clone(),
@@ -495,7 +495,7 @@ impl DirectEngineSpec {
                     format!("model card: {card_error}"),
                 )
             })?;
-        Ok((endpoint, model))
+        Ok([endpoint, model])
     }
 }
 
@@ -516,45 +516,34 @@ pub async fn supervise_direct_engine(
         .map_or(spec.url.as_str(), |(path, _)| path);
     let mut delay = REPROBE_INITIAL_DELAY;
     loop {
-        let attempt = async {
-            let (serving, records) = lifecycle.start().await?;
-            let instance_id = records[0].instance_id();
-            let registered = match register_direct_records(&drt, records).await {
-                Ok(registered) => registered,
-                Err(error) => {
-                    lifecycle.cleanup(serving).await;
-                    return Err(ProbeError::NotRegistered(error));
-                }
-            };
-            tracing::info!(url, instance_id, "serving engine directly");
-
-            let serving_since = tokio::time::Instant::now();
-            let lost = {
-                let mut engine_lost = lifecycle.engine_lost(&serving);
-                tokio::select! {
-                    lost = &mut engine_lost => Some(lost),
-                    _ = shutdown.cancelled() => {
-                        // Keep the admitted requests' engine until the HTTP drain ends.
-                        tokio::select! {
-                            _ = tokio::time::sleep(shutdown_drain) => {}
-                            _ = &mut engine_lost => {}
+        match start_and_register(&drt, &lifecycle).await {
+            Ok((serving, registered)) => {
+                tracing::info!(
+                    url,
+                    instance_id = registered[0].instance_id(),
+                    "serving engine directly"
+                );
+                let serving_since = tokio::time::Instant::now();
+                let lost = {
+                    let mut engine_lost = lifecycle.engine_lost(&serving);
+                    tokio::select! {
+                        lost = &mut engine_lost => Some(lost),
+                        _ = shutdown.cancelled() => {
+                            // Keep the admitted requests' engine until the HTTP drain ends.
+                            tokio::select! {
+                                _ = tokio::time::sleep(shutdown_drain) => {}
+                                _ = &mut engine_lost => {}
+                            }
+                            None
                         }
-                        None
                     }
-                }
-            };
-            unregister_direct_records(&drt, registered).await;
-            lifecycle.cleanup(serving).await;
-            Ok(lost.map(|reason| {
+                };
+                unregister_direct_records(&drt, registered).await;
+                lifecycle.cleanup(serving).await;
+                let Some(reason) = lost else { return };
                 tracing::warn!(url, %reason, "engine stopped serving; removed it from routing");
-                serving_since.elapsed()
-            }))
-        };
-        match attempt.await {
-            Ok(None) => return,
-            Ok(Some(uptime)) => {
                 // A flapping engine must not reset its backoff on every successful start.
-                if uptime >= REPROBE_MAX_DELAY {
+                if serving_since.elapsed() >= REPROBE_MAX_DELAY {
                     delay = REPROBE_INITIAL_DELAY;
                 }
             }
@@ -578,24 +567,26 @@ pub async fn supervise_direct_engine(
 }
 
 /// Publish the endpoint before its model card. Roll back partial publication.
-async fn register_direct_records(
+async fn start_and_register<L: DirectEngineLifecycle>(
     drt: &DistributedRuntime,
-    records: [DiscoveryInstance; 2],
-) -> Result<Vec<DiscoveryInstance>, DynamoError> {
+    lifecycle: &L,
+) -> Result<(L::Serving, Vec<DiscoveryInstance>), ProbeError> {
+    let (serving, records) = lifecycle.start().await?;
     let mut registered = Vec::with_capacity(records.len());
     for record in records {
         match drt.discovery().register_instance(record).await {
             Ok(instance) => registered.push(instance),
             Err(cause) => {
                 unregister_direct_records(drt, registered).await;
-                return Err(error(
+                lifecycle.cleanup(serving).await;
+                return Err(ProbeError::NotRegistered(error(
                     ErrorType::Backend(BackendError::Unknown),
                     format!("register direct engine: {cause}"),
-                ));
+                )));
             }
         }
     }
-    Ok(registered)
+    Ok((serving, registered))
 }
 
 async fn unregister_direct_records(drt: &DistributedRuntime, registered: Vec<DiscoveryInstance>) {
