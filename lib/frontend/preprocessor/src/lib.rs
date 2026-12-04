@@ -6035,7 +6035,7 @@ impl OpenAIPreprocessor {
         )
         .map_err(|error| invalid_argument_error(format!("{error:#}")))?;
 
-        if selected_version == dynamo_runtime::config::ParserVersion::V2 {
+        if selected_version == dynamo_frontend_protocols::parser_version::ParserVersion::V2 {
             return Err(invalid_argument_error(format!(
                 "{}=2 was requested, but this tool choice requires the v1 tool-call jail",
                 env_llm::DYN_PARSER_VERSION
@@ -22165,7 +22165,7 @@ mod tests {
             let mut chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
             chat.normalize_responses_tools(true).unwrap();
             let python = chat
-                .python_chat_processor_request_json(&mdc.runtime_config)
+                .python_chat_processor_request_json(mdc.runtime_config.configured_parsers())
                 .unwrap();
             let spark = parser.is_some();
             assert_eq!(
