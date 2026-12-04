@@ -1424,3 +1424,100 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         text.encode_to_vec()
     );
 }
+
+fn hinted(mut request: PreprocessedRequest) -> PreprocessedRequest {
+    let action = |action_type: &str, payload: serde_json::Value| KvHintAction {
+        action_id: format!("{action_type}-0"),
+        action_type: action_type.to_string(),
+        action_version: "1.0".to_string(),
+        payload: serde_json::from_value(payload).unwrap(),
+    };
+    request.kv_hint = Some(KvHint::new(
+        "router/message-1",
+        vec![
+            action("cpu.retain", json!({"lease_id": "session-7", "ttl_s": 600})),
+            action(
+                "kv.fetch",
+                json!({
+                    "source_control_endpoint": "tcp://10.0.0.1:5600",
+                    "block_hashes": [11, (1_u64 << 53) + 1],
+                }),
+            ),
+            action(
+                "vllm.set_priority",
+                json!({
+                    "apply_at": "completion",
+                    "blocks": {"type": "token_range", "start": 0, "end": 1200},
+                    "location": "GPU",
+                    "priority": 80,
+                    "ttl_unit": "sec",
+                    "ttl_value": 600,
+                }),
+            ),
+        ],
+    ));
+    request
+}
+
+#[test]
+fn kv_hints_reach_vllm_without_inexact_actions() {
+    for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Prefill] {
+        let wire = build_generate_request(hinted(request()), "hints".into(), mode).unwrap();
+        let hints = wire.kv_hints.expect("kv_hints");
+        assert_eq!(hints.protocol_version, "0.1");
+        assert_eq!(hints.message_id, "router/message-1");
+        // kv.fetch carries a hash above 2^53, which a Struct cannot hold exactly.
+        let actions: Vec<_> = hints
+            .actions
+            .into_iter()
+            .map(|action| {
+                let payload =
+                    struct_to_json_v14(action.payload.expect("payload"), PEER, KV_HINT_PAYLOAD)
+                        .unwrap();
+                (action.action_id, action.action_type, payload)
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                (
+                    "cpu.retain-0".to_string(),
+                    "cpu.retain".to_string(),
+                    json!({"lease_id": "session-7", "ttl_s": 600}),
+                ),
+                (
+                    "vllm.set_priority-0".to_string(),
+                    "vllm.set_priority".to_string(),
+                    json!({
+                        "apply_at": "completion",
+                        "blocks": {"type": "token_range", "start": 0, "end": 1200},
+                        "location": "GPU",
+                        "priority": 80,
+                        "ttl_unit": "sec",
+                        "ttl_value": 600,
+                    }),
+                ),
+            ],
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn decode_and_encode_legs_send_no_kv_hints() {
+    let decode = build_generate_request(
+        hinted(decode_request()),
+        "hints-decode".into(),
+        DisaggregationMode::Decode,
+    )
+    .unwrap();
+    assert_eq!(decode.kv_hints, None);
+
+    let encode = build_generate_request(
+        hinted(epd_image_request()),
+        "hints-encode".into(),
+        DisaggregationMode::Encode,
+    )
+    .unwrap();
+    assert_eq!(encode.kv_hints, None);
+}
