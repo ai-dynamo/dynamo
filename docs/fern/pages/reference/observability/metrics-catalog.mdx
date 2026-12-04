@@ -382,8 +382,10 @@ The `reason` values of `dynamo_component_kv_publisher_zmq_filtered_events_total`
 | `recurrent_placeholder` | A recurrent group's store with no block size. The engine does not publish self-describing recurrent events, so the Router gets no checkpoint. |
 | `recurrent_block_size` | A recurrent group's store whose block size is not the worker's KV block size, so it names no checkpoint the Router can match. |
 | `recurrent_duplicate_hash` | A malformed recurrent group's store: it repeats a block hash or names its own parent. |
+| `sliding_window_unknown` | A declared sliding-window group's store that does not give the window size, and no earlier store did. The Router cannot tell which blocks are resume points. |
+| `sliding_window_lower_tier` | A lower-tier event of a declared group, from a worker with a sliding-window group. Window checkpoints are joined in the device tier only. |
 
-The four recurrent values appear only on workers that publish [recurrent-state checkpoints](../backends/vllm-configuration.mdx#recurrent-state-checkpoints-for-hybrid-models). A rising `recurrent_placeholder` or `recurrent_block_size` count means the Router gets no usable checkpoint from that worker.
+The four recurrent values appear only on workers that publish [recurrent-state checkpoints](../backends/vllm-configuration.mdx#recurrent-state-checkpoints-for-hybrid-models). The two sliding-window values appear only on workers that declare sliding-window groups (`DYN_VLLM_SWA_KV_EVENTS` or `DYN_SGLANG_SWA_KV_EVENTS`). A rising `recurrent_placeholder` or `recurrent_block_size` count means the Router gets no usable checkpoint from that worker.
 
 ### Engine State
 

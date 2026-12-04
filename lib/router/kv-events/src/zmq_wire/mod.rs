@@ -33,6 +33,9 @@ mod snapshot;
 mod tests;
 mod trtllm;
 mod types;
+mod window;
+#[cfg(test)]
+mod window_tests;
 
 pub use convert::{
     StoredBlockOptions, convert_event, create_stored_block_from_parts, create_stored_blocks,
@@ -119,6 +122,21 @@ pub struct ZmqEventNormalizer {
     /// so repeated stores of a recurrent group are not counted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     idempotent_stores: bool,
+    /// Blocks a declared sliding-window group must hold up to a block for
+    /// the engine to resume there, per DP rank and group. Learned from the
+    /// group's stores; a worker with none takes the plain join.
+    #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
+    window_blocks: FxHashMap<(DpRank, u32), u32>,
+    /// Parents of the blocks declared window groups have stored, for the
+    /// workers with window groups. See [`window`].
+    #[serde(default, skip_serializing_if = "window::HashChain::is_empty")]
+    hash_chain: window::HashChain,
+    /// Tiers, one bit per tier slot, where a worker with window groups has a
+    /// published checkpoint at a hash. Its checkpoints are derived from
+    /// more than the event at hand, so the join keeps what it published to
+    /// change exactly that.
+    #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
+    window_checkpoints: FxHashMap<(WorkerWithDpRank, u64), u8>,
 }
 
 const STORAGE_TIERS: usize = 4;
@@ -173,6 +191,13 @@ pub enum ZmqEventFilterReason {
     /// A declared recurrent group's store that repeats a hash or names its
     /// own parent. It is malformed, and it changes no checkpoint.
     RecurrentDuplicateHash,
+    /// A declared sliding-window group's store that does not say, and was
+    /// never told, the window size. Without it no block can be shown to be
+    /// a resume point.
+    SlidingWindowUnknown,
+    /// A lower tier's group event of a worker with a declared window group.
+    /// Its checkpoints are joined in the device tier only.
+    SlidingWindowLowerTier,
 }
 
 impl ZmqEventFilterReason {
@@ -194,6 +219,8 @@ impl ZmqEventFilterReason {
             Self::RecurrentPlaceholder => "recurrent_placeholder",
             Self::RecurrentBlockSize => "recurrent_block_size",
             Self::RecurrentDuplicateHash => "recurrent_duplicate_hash",
+            Self::SlidingWindowUnknown => "sliding_window_unknown",
+            Self::SlidingWindowLowerTier => "sliding_window_lower_tier",
         }
     }
 }
@@ -213,6 +240,9 @@ impl ZmqEventNormalizer {
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
             idempotent_stores: false,
+            window_blocks: FxHashMap::default(),
+            hash_chain: window::HashChain::default(),
+            window_checkpoints: FxHashMap::default(),
         }
     }
 
@@ -230,15 +260,18 @@ impl ZmqEventNormalizer {
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
             idempotent_stores: false,
+            window_blocks: FxHashMap::default(),
+            hash_chain: window::HashChain::default(),
+            window_checkpoints: FxHashMap::default(),
         }
     }
 
     /// Opt in only when every downstream consumer supports recurrent checkpoints.
     /// The list must name every recurrent group of the engine: a checkpoint is
     /// published once all of them are resident, and the list also classifies
-    /// removals received before stores. It may also name a sliding-window
-    /// group whose source publishes only resume points; see
-    /// [`Self::reports_checkpoints`].
+    /// removals received before stores. It may also name sliding-window
+    /// groups: a block is then a checkpoint only where each of them also
+    /// holds the window before it; see [`Self::join_window_groups`].
     pub fn with_recurrent_groups(mut self, groups: Option<Vec<u32>>) -> Self {
         self.recurrent_groups = groups.map(|mut groups| {
             groups.sort_unstable();
@@ -247,6 +280,9 @@ impl ZmqEventNormalizer {
         });
         self.recurrent_presence.clear();
         self.recurrent_copies.clear();
+        self.window_blocks.clear();
+        self.hash_chain.clear();
+        self.window_checkpoints.clear();
         self
     }
 
@@ -430,6 +466,18 @@ impl ZmqEventNormalizer {
                 if *block_size == 0 {
                     return Err(ZmqEventFilterReason::RecurrentPlaceholder);
                 }
+                // A declared group may be a sliding-window group, whose blocks
+                // are resume points only with the window behind them. Until a
+                // store names the group's kind, a sized store that does not
+                // is filtered rather than taken as recurrent, which would
+                // credit every block it names.
+                if metadata.kv_cache_spec_kind.is_none()
+                    && !self
+                        .group_metadata
+                        .contains_key(&(worker.dp_rank, group_idx))
+                {
+                    return Err(ZmqEventFilterReason::UnlearnedGroupIdx);
+                }
                 // Decided here, apart from the worker's full-block history:
                 // that history is about the routed attention group, and a
                 // recurrent store must neither prove it nor be judged by it.
@@ -443,6 +491,9 @@ impl ZmqEventNormalizer {
                 {
                     return Err(ZmqEventFilterReason::RecurrentDuplicateHash);
                 }
+                if let Some((_, KvCacheSpecKind::SlidingWindow)) = kind {
+                    self.learn_window_blocks(metadata, group_idx, worker.dp_rank)?;
+                }
             }
             self.check_mm_namespace(&raw)?;
             // Recurrent-group events share positional hashes with the
@@ -455,6 +506,11 @@ impl ZmqEventNormalizer {
                 && cache_namespace.as_deref() == Some("")
             {
                 *cache_namespace = None;
+            }
+            if storage_tier_of(&raw) != Some(StorageTier::Device)
+                && self.has_window_groups(worker.dp_rank)
+            {
+                return Err(ZmqEventFilterReason::SlidingWindowLowerTier);
             }
             // Decided here, before the caller takes an event id: all but one
             // group's event per checkpoint is filtered, and a filtered event
@@ -484,6 +540,11 @@ impl ZmqEventNormalizer {
                     .retain(|(known_worker, _), _| *known_worker != worker);
                 self.recurrent_copies
                     .retain(|(known_worker, ..), _| *known_worker != worker);
+                if !self.window_blocks.is_empty() {
+                    self.hash_chain.forget_worker(worker);
+                    self.window_checkpoints
+                        .retain(|(known_worker, _), _| *known_worker != worker);
+                }
             }
             _ => {}
         }
@@ -649,6 +710,42 @@ impl ZmqEventNormalizer {
         );
     }
 
+    /// Learn from a declared window group's store how many blocks the group
+    /// must hold up to a block for the engine to resume there: the window
+    /// rounded up to whole blocks. vLLM needs `ceil((W - 1) / B)` blocks and
+    /// SGLang `ceil(W / B)`; the larger is used, so a worker is never
+    /// credited a block its engine cannot resume from.
+    fn learn_window_blocks(
+        &mut self,
+        metadata: KvCacheEventMetadata,
+        group_idx: u32,
+        dp_rank: DpRank,
+    ) -> Result<(), ZmqEventFilterReason> {
+        let window = metadata.kv_cache_spec_sliding_window.or_else(|| {
+            self.group_metadata
+                .get(&(dp_rank, group_idx))
+                .and_then(|learned| learned.sliding_window)
+        });
+        let Some(window) = window.filter(|&window| window > 0) else {
+            return Err(ZmqEventFilterReason::SlidingWindowUnknown);
+        };
+        let blocks = window.div_ceil(self.kv_block_size.max(1));
+        self.window_blocks.insert((dp_rank, group_idx), blocks);
+        Ok(())
+    }
+
+    /// Whether a declared group of the DP rank is a window group with a
+    /// learned block count, so its checkpoints go through
+    /// [`Self::join_window_groups`].
+    fn has_window_groups(&self, dp_rank: DpRank) -> bool {
+        !self.window_blocks.is_empty()
+            && self.recurrent_groups.as_ref().is_some_and(|groups| {
+                groups
+                    .iter()
+                    .any(|group| self.window_blocks.contains_key(&(dp_rank, *group)))
+            })
+    }
+
     fn propagate_cache_namespace(
         &mut self,
         raw: &mut RawKvEvent,
@@ -778,10 +875,7 @@ impl ZmqEventNormalizer {
         let group_idx = metadata.group_idx?;
         self.group_metadata
             .get(&(dp_rank, group_idx))
-            .map(|learned| {
-                let _sliding_window = learned.sliding_window;
-                (Some(group_idx), learned.kind)
-            })
+            .map(|learned| (Some(group_idx), learned.kind))
             .or_else(|| {
                 self.recurrent_groups
                     .as_ref()
@@ -804,9 +898,8 @@ impl ZmqEventNormalizer {
     /// Whether events of `kind` name points the engine can resume from, and
     /// so go through [`Self::join_recurrent_groups`]. A recurrent group
     /// always does. A sliding-window group does only when the worker declared
-    /// it: such a source publishes a block only while the whole window ending
-    /// there is cached (SGLang). vLLM's window groups report every cached
-    /// block instead, and are never declared.
+    /// it, as it is otherwise only filtered: the join then decides from its
+    /// per-block events where the whole window is cached.
     fn reports_checkpoints(&self, kind: Option<(Option<u32>, KvCacheSpecKind)>) -> bool {
         match kind {
             Some((_, KvCacheSpecKind::Mamba)) => true,
@@ -870,6 +963,22 @@ impl ZmqEventNormalizer {
         let slot = tier_slot(tier);
         let bit = 1u32 << position;
         let complete = u32::MAX >> (u32::BITS as usize - groups.len());
+        // Window groups make a checkpoint depend on the blocks before it as
+        // well; a worker without any keeps the per-hash join below.
+        if !self.window_blocks.is_empty() {
+            let windows: Vec<(u32, u32)> = groups
+                .iter()
+                .enumerate()
+                .filter_map(|(position, group)| {
+                    self.window_blocks
+                        .get(&(worker.dp_rank, *group))
+                        .map(|&blocks| (1u32 << position, blocks))
+                })
+                .collect();
+            if !windows.is_empty() {
+                return self.join_window_groups(raw, tier, position, complete, &windows, worker);
+            }
+        }
         let is_counted = !self.idempotent_stores;
         let presence = &mut self.recurrent_presence;
         let copies = &mut self.recurrent_copies;
@@ -926,6 +1035,233 @@ impl ZmqEventNormalizer {
                     }
                     was_complete
                 });
+                !block_hashes.is_empty()
+            }
+            RawKvEvent::AllBlocksCleared { .. } | RawKvEvent::Ignored => true,
+        }
+    }
+
+    /// [`Self::join_recurrent_groups`] for a worker with sliding-window
+    /// groups. `windows` holds each window group's bit and block count.
+    ///
+    /// A hash is a checkpoint in a tier when every declared group holds it
+    /// there and each window group also holds the blocks before it, up to its
+    /// block count or the start of the sequence (see [`window`]). A window
+    /// group's store or removal at one block can so change the checkpoints of
+    /// the blocks after it, up to one window further. Storing only adds
+    /// blocks and parents and removing only takes blocks away, so a store
+    /// only adds checkpoints and a removal only ends them: `raw` keeps its
+    /// kind and is rewritten to name exactly the hashes whose checkpoint
+    /// changed.
+    ///
+    /// Only the device tier is joined: a parent learned from a device store
+    /// can make a lower tier's block a checkpoint, and an event can only
+    /// publish checkpoints of its own tier. `preprocess` filters a window
+    /// worker's lower-tier group events before they get here.
+    ///
+    /// Parents are learned from a window group's stores. A store names its first block's parent, and its blocks follow each
+    /// other, unless the engine left out blocks it holds no state for (vLLM
+    /// skips the blocks before the window). The event's tokens still cover
+    /// them, so when the tokens are not exactly one block per hash, the first
+    /// block's parent is left unknown.
+    fn join_window_groups(
+        &mut self,
+        raw: &mut RawKvEvent,
+        tier: StorageTier,
+        position: usize,
+        complete: u32,
+        windows: &[(u32, u32)],
+        worker: WorkerWithDpRank,
+    ) -> bool {
+        let slot = tier_slot(tier);
+        let bit = 1u32 << position;
+        let window_mask = windows.iter().fold(0, |mask, &(bit, _)| mask | bit);
+        let widest = windows.iter().map(|&(_, blocks)| blocks).max().unwrap_or(1);
+        // How far after a changed block checkpoints can change: a recurrent
+        // group's block is only its own checkpoint.
+        let reach_after = windows
+            .iter()
+            .find(|&&(window_bit, _)| window_bit == bit)
+            .map_or(0, |&(_, blocks)| blocks.saturating_sub(1));
+        let is_window = windows.iter().any(|&(window_bit, _)| window_bit == bit);
+        let is_counted = !self.idempotent_stores;
+        let copy_key = |hash: u64| (worker, hash, slot as u8, position as u8);
+        // Blocks whose checkpoint may have changed, and how many blocks after
+        // each can have changed with it.
+        let mut changed: Vec<(u64, u32)> = Vec::new();
+        let is_store = match raw {
+            RawKvEvent::BlockStored {
+                block_hashes,
+                parent_block_hash,
+                token_ids,
+                block_size,
+                is_eagle,
+                ..
+            } => {
+                // The caller has filtered a store that repeats a hash.
+                debug_assert!(!convert::has_duplicate_block_hashes(
+                    block_hashes.as_slice(),
+                    *parent_block_hash
+                ));
+                let covered =
+                    block_hashes.len() * *block_size + usize::from(*is_eagle == Some(true));
+                let mut parent = (is_window && token_ids.len() == covered).then(|| {
+                    parent_block_hash.map_or(window::Parent::Root, |hash| {
+                        window::Parent::Block(hash.into_u64())
+                    })
+                });
+                for hash in block_hashes.iter() {
+                    let hash = hash.into_u64();
+                    // A new parent lengthens every chain through the block.
+                    let linked =
+                        parent.is_some_and(|parent| self.hash_chain.link(worker, hash, parent));
+                    if is_window {
+                        parent = Some(window::Parent::Block(hash));
+                    }
+                    let resident =
+                        &mut self.recurrent_presence.entry((worker, hash)).or_default()[slot];
+                    if *resident & bit == 0 {
+                        *resident |= bit;
+                        changed.push((hash, reach_after.max(u32::from(linked) * (widest - 1))));
+                    } else {
+                        if is_counted {
+                            *self.recurrent_copies.entry(copy_key(hash)).or_default() += 1;
+                        }
+                        if linked {
+                            changed.push((hash, widest - 1));
+                        }
+                    }
+                }
+                true
+            }
+            RawKvEvent::BlockRemoved { block_hashes, .. } => {
+                for hash in block_hashes.iter() {
+                    let hash = hash.into_u64();
+                    let Entry::Occupied(mut entry) = self.recurrent_presence.entry((worker, hash))
+                    else {
+                        continue;
+                    };
+                    let tiers = entry.get_mut();
+                    if tiers[slot] & bit == 0 {
+                        continue;
+                    }
+                    if !self.recurrent_copies.is_empty()
+                        && let Entry::Occupied(mut extra) =
+                            self.recurrent_copies.entry(copy_key(hash))
+                    {
+                        *extra.get_mut() -= 1;
+                        if *extra.get() == 0 {
+                            extra.remove();
+                        }
+                        continue;
+                    }
+                    tiers[slot] &= !bit;
+                    if tiers.iter().all(|resident| *resident == 0) {
+                        entry.remove();
+                        // No group holds the block any more: its parent is
+                        // learned again if it comes back. Its children keep
+                        // theirs.
+                        self.hash_chain.unlink(worker, hash);
+                    }
+                    changed.push((hash, reach_after));
+                }
+                false
+            }
+            RawKvEvent::AllBlocksCleared { .. } | RawKvEvent::Ignored => return true,
+        };
+
+        // The changed blocks and the blocks after them that can be affected,
+        // parents first. A block's window passes only through blocks that
+        // hold every window group, so the walk stops at the others.
+        let mut candidates: Vec<u64> = Vec::new();
+        let mut farthest: FxHashMap<u64, u32> = FxHashMap::default();
+        let mut queue: std::collections::VecDeque<(u64, u32)> = changed.into();
+        while let Some((hash, after)) = queue.pop_front() {
+            match farthest.entry(hash) {
+                Entry::Occupied(mut seen) => {
+                    if *seen.get() >= after {
+                        continue;
+                    }
+                    seen.insert(after);
+                }
+                Entry::Vacant(seen) => {
+                    seen.insert(after);
+                    candidates.push(hash);
+                }
+            }
+            if after == 0 {
+                continue;
+            }
+            for &child in self.hash_chain.children(worker, hash) {
+                let holds_windows = self
+                    .recurrent_presence
+                    .get(&(worker, child))
+                    .is_some_and(|tiers| tiers[slot] & window_mask == window_mask);
+                if holds_windows {
+                    queue.push_back((child, after - 1));
+                }
+            }
+        }
+
+        let presence = &self.recurrent_presence;
+        let chain = &self.hash_chain;
+        let mut memos: Vec<FxHashMap<u64, u32>> = vec![FxHashMap::default(); windows.len()];
+        let tier_bit = 1u8 << slot;
+        let mut flipped: Vec<u64> = Vec::new();
+        for hash in candidates {
+            let resident = presence.get(&(worker, hash)).map_or(0, |tiers| tiers[slot]);
+            let is_checkpoint = resident == complete
+                && windows
+                    .iter()
+                    .zip(memos.iter_mut())
+                    .all(|(&(window_bit, blocks), memo)| {
+                        let present = |block: u64| {
+                            presence
+                                .get(&(worker, block))
+                                .is_some_and(|tiers| tiers[slot] & window_bit != 0)
+                        };
+                        let parent = |block: u64| chain.parent(worker, block);
+                        window::window_reach(blocks, hash, present, parent, memo) >= blocks
+                    });
+            // A store cannot end a checkpoint nor a removal add one; see
+            // above.
+            if is_checkpoint != is_store {
+                continue;
+            }
+            match self.window_checkpoints.entry((worker, hash)) {
+                Entry::Occupied(mut published) => {
+                    let was_checkpoint = *published.get() & tier_bit != 0;
+                    if was_checkpoint == is_checkpoint {
+                        continue;
+                    }
+                    *published.get_mut() ^= tier_bit;
+                    if *published.get() == 0 {
+                        published.remove();
+                    }
+                }
+                Entry::Vacant(published) => {
+                    if !is_checkpoint {
+                        continue;
+                    }
+                    published.insert(tier_bit);
+                }
+            }
+            flipped.push(hash);
+        }
+
+        match raw {
+            RawKvEvent::BlockStored {
+                block_hashes,
+                parent_block_hash,
+                ..
+            } => {
+                // Checkpoints are published as single blocks.
+                *parent_block_hash = None;
+                *block_hashes = flipped.into_iter().map(BlockHashValue::Unsigned).collect();
+                !block_hashes.is_empty()
+            }
+            RawKvEvent::BlockRemoved { block_hashes, .. } => {
+                *block_hashes = flipped.into_iter().map(BlockHashValue::Unsigned).collect();
                 !block_hashes.is_empty()
             }
             RawKvEvent::AllBlocksCleared { .. } | RawKvEvent::Ignored => true,

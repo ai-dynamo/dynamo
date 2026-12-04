@@ -1216,9 +1216,9 @@ fn recurrent_groups_are_joined_into_one_event_per_checkpoint() {
     );
 }
 
-/// A store or removal of a sliding-window group. A source that declares the
-/// group publishes it only where the whole window ending at the block is
-/// cached, so each store names a point the engine can resume from.
+/// A store or removal of a sliding-window group whose window is one block
+/// (two tokens), so each block it holds is a point the engine can resume
+/// from. Longer windows are tested in `window_tests`.
 fn window_event(store: bool, group_idx: u32, hashes: &[u64]) -> RawKvEvent {
     let mut event = if store {
         recurrent_store(group_idx, hashes, None)
@@ -1234,12 +1234,19 @@ fn window_event(store: bool, group_idx: u32, hashes: &[u64]) -> RawKvEvent {
         } => *kv_cache_spec_kind = Some(KvCacheSpecKind::SlidingWindow),
         _ => unreachable!(),
     }
+    if let RawKvEvent::BlockStored {
+        kv_cache_spec_sliding_window,
+        ..
+    } = &mut event
+    {
+        *kv_cache_spec_sliding_window = Some(2);
+    }
     event
 }
 
-/// A declared sliding-window group names resume points the same way a
-/// recurrent group does: each store becomes a checkpoint and each removal
-/// ends one. Learned from the store, a removal that omits the kind still
+/// A declared sliding-window group names resume points like a recurrent
+/// group: with a one-block window each store becomes a checkpoint and each
+/// removal ends one. Learned from the store, a removal that omits the kind still
 /// resolves to the window group.
 #[test]
 fn declared_sliding_window_group_publishes_checkpoints() {
@@ -1268,9 +1275,8 @@ fn declared_sliding_window_group_publishes_checkpoints() {
     );
 }
 
-/// Only a declared window group becomes a checkpoint. vLLM's sliding-window
-/// groups report every cached block, not resume points, and a worker that
-/// declares only its recurrent groups keeps filtering them.
+/// Only a declared window group takes part in checkpoints: a worker that
+/// declares none, or only its recurrent groups, keeps filtering it.
 #[test]
 fn undeclared_sliding_window_groups_stay_filtered() {
     let worker = WorkerWithDpRank::new(3, 0);
