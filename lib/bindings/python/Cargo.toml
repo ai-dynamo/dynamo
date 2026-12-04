@@ -78,7 +78,7 @@ dynamo-model-card = { path = "../../model-card" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
 dynamo-mocker-engine = { path = "../../mocker/engine" }
-dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "fcb4e87bea1f0db16bd6ee23e0c90cb05215ae64", version = "=11.0.17" }
+dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "83cce2ea700f1b24e233186eab33d618a5019c63", version = "=11.0.17" }
 dynamo-backend-common = { path = "../../backends/common" }
 dynamo-fpm = { path = "../../fpm" }
 dynamo-kv-state-agent = { path = "../../router/kv-state-agent" }

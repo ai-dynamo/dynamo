@@ -111,8 +111,8 @@ dynamo-trtllm = { path = "lib/backends/trtllm", version = "1.8.0" }
 dynamo-lpx = { path = "lib/backends/lpx", version = "1.8.0" }
 dynamo-triton = { path = "lib/backends/triton", version = "1.8.0" }
 dynamo-rl = { path = "lib/rl", version = "1.8.0" }
-dynamo-tokenizers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "fcb4e87bea1f0db16bd6ee23e0c90cb05215ae64", version = "=4.3.2" }
-dynamo-renderer = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "fcb4e87bea1f0db16bd6ee23e0c90cb05215ae64", version = "=10.7.1" }
+dynamo-tokenizers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "83cce2ea700f1b24e233186eab33d618a5019c63", version = "=4.3.2" }
+dynamo-renderer = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "83cce2ea700f1b24e233186eab33d618a5019c63", version = "=10.7.1" }
 dynamo-tokens = { path = "lib/tokens", version = "1.8.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.8.0" }
 dynamo-env-names = { path = "lib/env-names", version = "1.8.0" }
@@ -145,14 +145,14 @@ dynamo-scheduler = { path = "lib/router/scheduler", version = "1.8.0" }
 dynamo-session-affinity = { path = "lib/router/session-affinity", version = "1.8.0" }
 dynamo-slot-tracker = { path = "lib/router/slot-tracker", version = "1.8.0" }
 dynamo-worker-selection = { path = "lib/router/worker-selection", version = "1.8.0" }
-dynamo-protocols = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "fcb4e87bea1f0db16bd6ee23e0c90cb05215ae64", version = "=10.1.0" }
-dynamo-decisions = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "fcb4e87bea1f0db16bd6ee23e0c90cb05215ae64", version = "=0.1.2", features = ["utoipa"] }
-dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "fcb4e87bea1f0db16bd6ee23e0c90cb05215ae64", version = "=11.0.17" }
+dynamo-protocols = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "83cce2ea700f1b24e233186eab33d618a5019c63", version = "=10.1.0" }
+dynamo-decisions = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "83cce2ea700f1b24e233186eab33d618a5019c63", version = "=0.1.2", features = ["utoipa"] }
+dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "83cce2ea700f1b24e233186eab33d618a5019c63", version = "=11.0.17" }
 
 # Published on crates.io. To see all available versions:
 #   web:          https://crates.io/crates/dynamo-parsers-v2/versions
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
-dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "fcb4e87bea1f0db16bd6ee23e0c90cb05215ae64", version = "=0.10.14" }
+dynamo-parsers-v2 = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "83cce2ea700f1b24e233186eab33d618a5019c63", version = "=0.10.14" }
 dynamo-backend-common = { path = "lib/backends/common", version = "1.8.0" }
 dynamo-fpm = { path = "lib/fpm", version = "1.8.0" }
 dynamo-kv-state-agent = { path = "lib/router/kv-state-agent", version = "1.8.0" }
