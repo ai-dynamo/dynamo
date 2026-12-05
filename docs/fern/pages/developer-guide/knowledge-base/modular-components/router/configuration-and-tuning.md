@@ -932,7 +932,7 @@ the same actor-serialized control handle.
 
 The router exposes Prometheus metrics on the frontend's HTTP port (default 8000) at `/metrics`:
 
-- **Router request metrics** (`dynamo_component_router_*`): Registered via the component's metrics hierarchy and exposed on the frontend via the `drt_metrics` bridge. In KV mode they are populated per request; in non-KV modes they are registered with zero values. The standalone router also registers these metrics, available on `DYN_SYSTEM_PORT` when set.
+- **Router request metrics** (`dynamo_component_router_*`): Registered via the component's metrics hierarchy and exposed on the frontend via the `drt_metrics` bridge. In KV mode they are populated per request. In non-KV modes, such as the default `round-robin`, built-in dispatch populates the request, latency, and sequence-length metrics: `requests_started_total`, `requests_total`, `time_to_first_token_seconds`, `inter_token_latency_seconds`, `input_sequence_tokens`, and `output_sequence_tokens`. The KV-specific metrics (`kv_hit_rate`, the KV-cache reuse counters, `non_max_overlap_selections_total`, `overlap_blocks_lost`, and the shared-cache histograms) stay at zero or have no series. The standalone router also registers these metrics, available on `DYN_SYSTEM_PORT` when set.
 - **Routing overhead metrics** (`dynamo_router_overhead_*`) and **per-worker gauges** (`dynamo_frontend_worker_*`): Registered on the frontend's own Prometheus registry. These are frontend-only and not available on the standalone router.
 
 For the full list of router metrics, see the
