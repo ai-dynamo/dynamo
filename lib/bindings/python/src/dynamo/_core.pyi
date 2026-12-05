@@ -1495,12 +1495,11 @@ class FpmDirectPublisher:
     """
     Direct Forward Pass Metrics publisher used by in-process producers such
     as the TRT-LLM adapter. The underlying Rust publisher owns per-DP-rank
-    serialization tasks (each with its own 1s idle heartbeat timer) and a
-    single event-plane publisher task. Python callers do not manage
-    heartbeat: when ``publish`` is not called for ``IDLE_HEARTBEAT_INTERVAL``
-    (1.0s, matching vLLM's ``HEARTBEAT_INTERVAL``), the Rust side emits a
-    zeroed snapshot on that rank's channel, until ``disable_idle_heartbeat``
-    is called.
+    serialization tasks and a single event-plane publisher task. Each rank's
+    idle heartbeat defaults to one second and can be set with
+    ``DYN_FPM_HEARTBEAT_INTERVAL_MS`` up to 300,000 ms. When ``publish`` is
+    idle for that interval, the Rust side emits a zeroed snapshot on the
+    rank's channel, until ``disable_idle_heartbeat`` is called.
     """
 
     def __init__(
@@ -1558,8 +1557,8 @@ class FpmDirectPublisher:
 
     def disable_idle_heartbeat(self) -> None:
         """
-        Leave the 1s idle heartbeats to an engine that reports its own idle
-        state. The publisher then sends what ``publish`` is given, and a
+        Leave the automatic idle heartbeats to an engine that reports its
+        own idle state. The publisher then sends what ``publish`` is given, and a
         heartbeat only for a rank that gets no frame while its peers do: the
         engine left that rank out because it has no work. This cannot be
         turned back.
