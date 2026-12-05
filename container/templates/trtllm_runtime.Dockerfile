@@ -166,6 +166,7 @@ ENV DYNAMO_HOME=/workspace \
 #   either survives.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    --mount=type=bind,source=./container/deps/os-upgrade-packages.txt,target=/tmp/os-upgrade-packages.txt,readonly \
     set -eu; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -175,34 +176,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         rdma-core \
         libjemalloc2; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
-        apt \
-        apt-utils \
+        $(sed -e 's/#.*//' /tmp/os-upgrade-packages.txt) \
         ca-certificates \
-        dirmngr \
-        gnupg \
-        gnupg-utils \
-        gnupg2 \
-        gpg \
-        gpg-agent \
-        gpgconf \
-        gpgsm \
-        gpgv \
-        keyboxd \
-        libapt-pkg6.0t64 \
-        libbrotli1 \
-        libglib2.0-0t64 \
-        libgnutls30t64 \
-        libperl5.38t64 \
-        libssl3t64 \
-        openssh-client \
-        openssh-server \
-        openssh-sftp-server \
-        openssl \
-        perl \
-        perl-base \
-        perl-modules-5.38 \
-        zlib1g \
-        zlib1g-dev; \
+        libbrotli1; \
     ARCH_ALT=$([ "${TARGETARCH}" = "amd64" ] && echo "x86_64" || echo "aarch64"); \
     printf '%s\n' \
         "/usr/local/tensorrt/lib" \
