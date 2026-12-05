@@ -125,7 +125,8 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 					continue
 				}
 
-				fabricPods, settled := committedFabricPods(requests, pcsg.Name, replica)
+				plans, settled := committedPlans(requests, pcsg.Name, replica)
+				fabricPods := planFabricPods(plans)
 				if !settled {
 					var err error
 					if fabricPods, err = eligibleFabricPods(nodes.Items, clique); err != nil {
@@ -142,13 +143,20 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 	return errors.Join(errs...)
 }
 
-// committedFabricPods returns the sorted fabric pods that hold the LPUs of one
-// workload replica. settled is false until every request of that replica is
-// Bound or Degraded on a committed NodeLocal plan for its current generation,
-// with no release in progress and a fabric pod in each selected row.
-func committedFabricPods(requests map[string]*lpxv1alpha1.LPUPipelineRequest, scalingGroup string, replica int32) (fabricPods []string, settled bool) {
-	selected := make(map[string]struct{})
-	for _, request := range requests {
+// committedPlans returns the partitions of the committed plan of each request of
+// one workload replica, by request name and in the order of the plan. The rows
+// of a partition name its fabric pod, so the plans keep how many partitions each
+// fabric pod holds and in which order, which a set of fabric pods does not.
+// settled is false until every request of that replica is Bound or Degraded on a
+// committed NodeLocal plan for its current generation, with no release in
+// progress and a fabric pod in each selected row.
+func committedPlans(
+	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
+	scalingGroup string,
+	replica int32,
+) (plans map[string][]lpxv1alpha1.NodeLocalPartitionSelection, settled bool) {
+	plans = make(map[string][]lpxv1alpha1.NodeLocalPartitionSelection)
+	for name, request := range requests {
 		target := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
 		if target == nil || target.Name != scalingGroup || target.ReplicaIndex != int64(replica) {
 			continue
@@ -169,11 +177,25 @@ func committedFabricPods(requests map[string]*lpxv1alpha1.LPUPipelineRequest, sc
 				if row.Endpoint.FabricID == "" {
 					return nil, false
 				}
+			}
+		}
+		plans[name] = status.Committed.Plan.Placement.NodeLocal.PartitionSelections
+	}
+	return plans, len(planFabricPods(plans)) > 0
+}
+
+// planFabricPods returns the sorted fabric pods of the rows of plans. The order
+// by value gives a stable list and has no meaning for the pipeline.
+func planFabricPods(plans map[string][]lpxv1alpha1.NodeLocalPartitionSelection) []string {
+	selected := make(map[string]struct{})
+	for _, plan := range plans {
+		for _, partition := range plan {
+			for _, row := range partition.SelectedRows {
 				selected[row.Endpoint.FabricID] = struct{}{}
 			}
 		}
 	}
-	return slices.Sorted(maps.Keys(selected)), len(selected) > 0
+	return slices.Sorted(maps.Keys(selected))
 }
 
 // eligibleFabricPods returns the sorted fabric pods with a Node that the node
