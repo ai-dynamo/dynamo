@@ -292,6 +292,19 @@ async def test_multimodal_stream_raises_sglang_validation_errors_as_invalid_argu
 
 
 @pytest.mark.asyncio
+async def test_multimodal_stream_raises_first_read_invalid_argument_unchanged():
+    # The worker's comparison of a media prompt's tokens raises InvalidArgument
+    # from SGLang's tokenize step, which runs on the first read of the stream.
+    error = InvalidArgument("the engine's prompt differs from the frontend's")
+    stream = StreamProcessor.process_sglang_stream(_rejecting_stream([], error))
+
+    with pytest.raises(InvalidArgument) as raised:
+        await anext(stream)
+
+    assert raised.value is error
+
+
+@pytest.mark.asyncio
 async def test_multimodal_stream_keeps_errors_after_output_in_band():
     chunks = [
         chunk

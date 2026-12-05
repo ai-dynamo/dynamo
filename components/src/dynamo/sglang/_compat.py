@@ -21,6 +21,8 @@ Runtime data-contract notes (not code-level shims):
 """
 
 import argparse
+import asyncio
+import copy
 import importlib
 import importlib.util
 import inspect
@@ -35,6 +37,11 @@ from typing import Any
 
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
+from dynamo.common.utils.token_ids import (
+    control_tokens_gained_by_engine,
+    gained_control_tokens_check_enabled,
+    gained_control_tokens_message,
+)
 from dynamo.llm.exceptions import InvalidArgument
 
 try:
@@ -536,6 +543,68 @@ def supports_external_mm_hashes(engine: Any) -> bool:
     return True
 
 
+def reject_control_tokens_gained_by_engine(engine: Any) -> None:
+    """Make SGLang refuse a media prompt that gained control tokens.
+
+    The frontend tokenizes a control token spelled in request text as ordinary
+    text, so it cannot open or close a chat turn. For a request with media,
+    SGLang's multimodal processor may decode the caller's ids and tokenize the
+    text again, which turns the spelling into the control token. Whether it
+    does depends on the model's processor, the modality and
+    ``SGLANG_MM_AVOID_RETOKENIZE``, so compare what SGLang built with what the
+    caller sent, after tokenization and before the request is scheduled.
+
+    Does nothing when ``DYN_REQUEST_CONTROL_TOKENS_AS_TEXT`` is off for this
+    worker.
+    """
+    if not gained_control_tokens_check_enabled():
+        return
+    tokenizer_manager = getattr(engine, "tokenizer_manager", None)
+    tokenize_one = getattr(tokenizer_manager, "_tokenize_one_request", None)
+    # The tokenizer the multimodal processor decodes and tokenizes with. The
+    # manager's own tokenizer is None under --skip-tokenizer-init.
+    mm_processor = getattr(tokenizer_manager, "mm_processor", None)
+    tokenizer = getattr(mm_processor, "_tokenizer", None)
+    if getattr(tokenizer_manager, "_dynamo_keeps_caller_control_tokens", False):
+        return
+    if tokenizer is None:
+        # A text-only model has no multimodal processor and nothing to compare.
+        if mm_processor is not None:
+            logger.warning(
+                "SGLang's multimodal processor has no _tokenizer; media "
+                "prompts are not checked for control tokens gained from request text"
+            )
+        return
+    if tokenize_one is None:
+        logger.warning(
+            "SGLang's tokenizer manager has no _tokenize_one_request; media "
+            "prompts are not checked for control tokens gained from request text"
+        )
+        return
+    # SGLang sets padding on its tokenizer while it processes a request, which
+    # a concurrent encode on the same object cannot tolerate.
+    tokenizer = copy.deepcopy(tokenizer)
+
+    async def tokenize_and_keep_caller_control_tokens(obj):
+        tokenized = await tokenize_one(obj)
+        caller_ids = getattr(obj, "input_ids", None)
+        if caller_ids and getattr(tokenized, "mm_inputs", None) is not None:
+            # May tokenize the whole prompt: keep it off the event loop.
+            gained = await asyncio.to_thread(
+                control_tokens_gained_by_engine,
+                tokenizer,
+                caller_ids,
+                tokenized.input_ids,
+            )
+            if gained:
+                raise InvalidArgument(gained_control_tokens_message("SGLang", gained))
+        return tokenized
+
+    assert tokenizer_manager is not None
+    tokenizer_manager._tokenize_one_request = tokenize_and_keep_caller_control_tokens
+    tokenizer_manager._dynamo_keeps_caller_control_tokens = True
+
+
 def cache_salt_kwargs(engine: Any, cache_salt: str | None) -> dict[str, Any]:
     """Preserve cache isolation, rejecting salts an older engine cannot honor."""
     if not cache_salt:
@@ -721,6 +790,7 @@ __all__ = [
     "mm_encode",
     "override_server_args",
     "publish_server_args",
+    "reject_control_tokens_gained_by_engine",
     "require_reasoning_kwargs",
     "resolved_server_args",
     "sglang_default_mla_attention_backend",

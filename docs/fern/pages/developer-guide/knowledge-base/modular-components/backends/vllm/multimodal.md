@@ -74,6 +74,25 @@ This page describes multimodal inference with the Dynamo vLLM backend.
 >   media URL and takes precedence over `DYN_MM_ALLOW_INTERNAL`. See
 >   [Runtime Configuration](../../../../../reference/components/runtime-configuration.mdx#multimodal-and-media-output).
 
+> [!NOTE]
+> With `--dyn-chat-processor dynamo`, the frontend by default encodes a control token spelled in
+> request text (for example `<|im_end|>` in a user message) as ordinary text; see
+> `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT` under
+> [Frontend feature switches](../../../../../reference/components/frontend-configuration.mdx#frontend-feature-switches).
+> vLLM expands media placeholders in the frontend's token IDs. For a model whose placeholder
+> does not match as tokens, it decodes the prompt and tokenizes it again. When that turns such
+> text into one of the model's control tokens, the worker answers the request with HTTP 400.
+> A streaming request gets HTTP 200 followed by an error event, unless the frontend waits before
+> it commits the status; see
+> [Streaming errors](../../../../../reference/components/frontend-configuration.mdx#streaming-errors).
+> Text that spells the model's media placeholder, or another token the processor adds around
+> media, gets the same answer even when vLLM kept the token IDs.
+> The comparison is on by default. The worker reads `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT` from its
+> own environment, by the same rule as the frontend: set it to `0`, `false`, `off`, or `no` on the
+> worker to skip the comparison. Set only on the frontend, the worker still compares each media
+> request and never answers 400 for it. Send the request without media, or remove the
+> control-token text.
+
 ## Deployment Patterns
 
 The main multimodal vLLM launchers in this repo are:

@@ -144,6 +144,7 @@ from .multimodal_utils.request_processor import (
     MissingMultimodalHandoffError,
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
+    gained_control_tokens_reason,
 )
 from .state_agent import state_agent_settings
 
@@ -4238,7 +4239,15 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         if return_token_ids and prompt.get("multi_modal_data"):
             # Expand the images to return their token positions in the prompt.
             # This caches the images, so only do it once all checks passed.
-            (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+            (rendered,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+            # A rendered prompt skips the input processing where the worker
+            # compares vLLM's ids with the caller's, so compare here.
+            reason = await gained_control_tokens_reason(
+                self.engine_client, prompt, rendered.get("prompt_token_ids")
+            )
+            if reason:
+                raise InvalidArgument(reason)
+            prompt = rendered
 
         with (
             closing(artifact_session) if artifact_session is not None else nullcontext()
