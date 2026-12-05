@@ -37,7 +37,7 @@ Include `nvext` as a top-level field alongside standard OpenAI-compatible fields
 | `token_data` | `u32[]` | `None` | Preprocessor | Pre-tokenized prompt tokens. When present, the frontend skips tokenization. |
 | `max_thinking_tokens` | `u32` | `None` | Backend | Maximum thinking tokens allowed (passed through to backends). |
 | `cache_salt` | `string` | `None` | Router / supported backends | Namespaces Dynamo KV routing. Supported backends also isolate backend KV-cache reuse; see [Backend support](#backend-support). This is the recommended cache-isolation input. |
-| `extra_fields` | `string[]` | `None` | Response builder | Fields to include in the response `nvext`. Supported: `"worker_id"`, `"timing"`, `"routed_experts"`, `"engine_data"`, `"stop_reason"`, `"detailed_finish_reason"`, `"prompt_token_ids"`, `"completion_token_ids"`, `"prompt_logprobs"`. |
+| `extra_fields` | `string[]` | `None` | Response builder | Fields to include in the response `nvext`. Supported: `"worker_id"`, `"timing"`, `"monitor_scores_handle"`, `"routed_experts"`, `"engine_data"`, `"stop_reason"`, `"detailed_finish_reason"`, `"prompt_token_ids"`, `"completion_token_ids"`, `"prompt_logprobs"`. |
 | `metadata_upload` | object | `None` | SGLang backend | Uploads final cumulative SGLang `meta_info` out of band. The object accepts one required `url` field. Requires an RL-enabled SGLang worker. |
 | `prefill_worker_id` | `u64` | `None` | Router | Routes the request to a specific prefill worker (disaggregated serving). |
 | `decode_worker_id` | `u64` | `None` | Router | Routes the request to a specific decode worker (disaggregated serving). |
@@ -267,11 +267,34 @@ When the client requests response metadata via `extra_fields`, the response incl
 | `routed_experts` | `extra_fields: ["routed_experts"]` | Backend-specific routed expert capture payload returned by compatible vLLM and SGLang engines. |
 | `engine_data` | `extra_fields: ["engine_data"]` | Opaque backend-provided engine metadata. |
 | `stop_reason` | `extra_fields: ["stop_reason"]` | Backend-specific matched stop condition, returned under `nvext` because it is not part of the OpenAI completions schema. Dynamo currently serves this as a response-level field for single-choice requests; supporting `n > 1` will require an indexed per-choice shape. |
+| `monitor_scores_handle` | `extra_fields: ["monitor_scores_handle"]` | Identifies the scorer owner and request for [activation monitor score lookups](#activation-monitor-scores). |
 | `detailed_finish_reason` | `extra_fields: ["detailed_finish_reason"]` | Dynamo's internal finish reason before OpenAI conversion. Backend-specific values are normalized first. See [Detailed Finish Reason](#detailed-finish-reason). |
 | `prompt_token_ids` | `extra_fields: ["prompt_token_ids"]` | Effective single-prompt token sequence used after preprocessing, including pre-tokenized input supplied through the request. Emitted on the final response. |
 | `completion_token_ids` | `extra_fields: ["completion_token_ids"]` | Generated token IDs. Requires a single prompt and one generated choice. |
 | `prompt_logprobs` | `extra_fields: ["prompt_logprobs"]` | Prompt log probabilities requested with the top-level `prompt_logprobs` field. Emitted on the final response. |
 | `token_ids` | Automatic (GAIE Stage 1) | Tokenized prompt for reuse in Stage 2 query-only mode. |
+
+### Activation monitor scores
+
+On a [monitor-enabled SGLang deployment](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/sglang/deploy#activation-monitor-setup), request a score handle on a single-choice, frontend-tokenized chat or text completion. With a scorer pool, send the same [session ID](../../use-cases/agents/session-ids.mdx#native-agent-headers) on each turn. With the same model, cache salt and pool, each frontend selects the same scorer. Without a session ID, Dynamo picks one at random per request.
+
+```bash
+FRONTEND=http://localhost:8000
+HANDLE=$(curl -fsS "$FRONTEND/v1/chat/completions" \
+  -H 'Content-Type: application/json' -H 'X-Dynamo-Session-ID: example-chat-42' \
+  -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"Hello"}],
+       "nvext":{"extra_fields":["monitor_scores_handle"]}}' | jq -ce '.nvext.monitor_scores_handle')
+```
+
+Read scores through any frontend configured for that owner. Pass the returned `owner` and `rid` unchanged, for example `{"owner":"a","rid":"r1"}`.
+
+```bash
+curl -fsSG "$FRONTEND/v1/monitor_scores" \
+  --data-urlencode "owner=$(jq -r .owner <<< "$HANDLE")" \
+  --data-urlencode "rid=$(jq -r .rid <<< "$HANDLE")" -d scope=output -d since=0
+```
+
+Use `scope=input` for prompt scores if enabled, or add `-N -d stream=true` for SSE. Resume with the returned `cursor` as `since` for the same scope. If the worker fails, Dynamo cannot migrate that scored attempt. A request that finishes without the requested handle returns an error. Authorize reads at the gateway and keep handles out of public logs.
 
 ### Detailed Finish Reason
 

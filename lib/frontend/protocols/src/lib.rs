@@ -14,6 +14,7 @@ pub mod agents;
 pub mod annotations;
 pub mod anthropic;
 pub mod codec;
+pub mod monitor_scores;
 pub mod nvext;
 pub mod openai;
 pub mod parser_version;

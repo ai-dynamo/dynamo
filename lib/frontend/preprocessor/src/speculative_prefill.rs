@@ -30,10 +30,14 @@ use dynamo_runtime::engine::{AsyncEngine, AsyncEngineContext, AsyncEngineContext
 use dynamo_runtime::pipeline::{Context as PipelineContext, Error, ManyOut, SingleIn};
 use dynamo_runtime::protocols::annotated::Annotated;
 
+use dynamo_frontend_protocols::nvext::{
+    SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId, request_cache_salt,
+};
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
 use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter};
 use dynamo_tokenizers::traits::Tokenizer;
@@ -107,6 +111,7 @@ impl Drop for PrefillTasks {
 /// Requests a history-only prompt with `add_generation_prompt = false`.
 #[derive(Default)]
 pub struct SpeculativePrefillRequest {
+    cache_salt: Option<String>,
     messages: Vec<ChatCompletionRequestMessage>,
     tools: Option<Value>,
     raw_tools: Option<Value>,
@@ -126,6 +131,7 @@ impl SpeculativePrefillRequest {
 
     fn from_request(request: &NvCreateChatCompletionRequest) -> Self {
         Self {
+            cache_salt: request_cache_salt(request).map(str::to_owned),
             messages: request.inner.messages.clone(),
             tools: request.tools(),
             raw_tools: request.raw_tools(),
@@ -196,6 +202,7 @@ pub(super) fn maybe_wrap_stream(
     stream: Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>>,
     request: &NvCreateChatCompletionRequest,
     request_id: &str,
+    session_affinity: Option<Arc<SessionAffinityId>>,
     next: &Arc<
         dyn AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>,
     >,
@@ -253,6 +260,7 @@ pub(super) fn maybe_wrap_stream(
             next,
             preprocessing,
             prefill_request,
+            session_affinity,
             response_text,
             &context_slot,
             &warmup_cancel,
@@ -361,6 +369,7 @@ async fn prefill_task(
     >,
     preprocessing: PrefillPreprocessing,
     mut prefill_request: SpeculativePrefillRequest,
+    session_affinity: Option<Arc<SessionAffinityId>>,
     response_text: String,
     context_slot: &PrefillContextSlot,
     cancel: &CancellationToken,
@@ -386,6 +395,7 @@ async fn prefill_task(
             ..Default::default()
         });
 
+    let cache_namespace = prefill_request.cache_salt.take();
     prefill_request.messages.push(assistant_msg);
     let preprocessing_cancel = cancel.clone();
     // The tracker token and permit belong to the closure, not its JoinHandle.
@@ -411,6 +421,10 @@ async fn prefill_task(
     let num_tokens = token_ids.len();
     let preprocessed = PreprocessedRequest::builder()
         .model("speculative_prefill".to_string())
+        .routing(cache_namespace.map(|salt| RoutingHints {
+            cache_namespace: Some(salt),
+            ..Default::default()
+        }))
         .token_ids(token_ids)
         .stop_conditions(StopConditions {
             max_tokens: Some(1),
@@ -422,11 +436,10 @@ async fn prefill_task(
         .annotations(vec![])
         .build()?;
 
-    let context = PipelineContext::with_id_and_metadata(
-        preprocessed,
-        uuid::Uuid::new_v4().to_string(),
-        Default::default(),
-    );
+    let mut context = PipelineContext::new(preprocessed);
+    if let Some(session) = session_affinity {
+        context.insert_arc(SESSION_AFFINITY_CONTEXT_KEY, session);
+    }
     // The outer select cannot preempt a poll already in progress. Recheck after
     // preprocessing, immediately before publishing the context and dispatching.
     if cancel.is_cancelled() {
@@ -536,6 +549,7 @@ mod tests {
     struct WindDownBackend {
         generate_calls: AtomicUsize,
         token_ids: Mutex<Arc<Vec<u32>>>,
+        cache_namespace: Mutex<Option<String>>,
         dispatched: tokio::sync::Notify,
         stream_dropped: Arc<AtomicBool>,
         cleanup_ran: Arc<AtomicBool>,
@@ -570,6 +584,7 @@ mod tests {
         ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
             self.generate_calls.fetch_add(1, Ordering::SeqCst);
             let (request, context) = request.transfer(());
+            *self.cache_namespace.lock() = request.routing.and_then(|r| r.cache_namespace);
             *self.token_ids.lock() = request.token_ids;
             let ctx = context.context();
             *self.context.lock() = Some(ctx.clone());
@@ -786,6 +801,7 @@ mod tests {
             upstream(),
             &request,
             "runtime-lora-warmup",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -845,6 +861,7 @@ mod tests {
                 upstream(),
                 &request,
                 "req-rendering-settings",
+                None,
                 &engine,
                 &formatter,
                 &tokenizer,
@@ -873,6 +890,7 @@ mod tests {
         let formatter: Arc<dyn OAIPromptFormatter> =
             Arc::new(dynamo_renderer::mistral::MistralFormatter::new(13, None).unwrap());
         let mut payload = serde_json::to_value(chat_request(true)).unwrap();
+        payload["nvext"]["cache_salt"] = json!("tenant-a");
         payload["tools"] = json!([{"type": "function", "function": {
             "name": "now", "parameters": {}
         }}]);
@@ -908,6 +926,7 @@ mod tests {
             upstream(),
             &request,
             "req-mistral-raw-tools",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -917,6 +936,7 @@ mod tests {
         let items: Vec<_> = wrapped.collect().await;
         assert_eq!(text_of(&items), "everest is 8849 m tall.");
         wait_for_dispatch(&backend.dispatched).await;
+        assert_eq!(backend.cache_namespace.lock().as_deref(), Some("tenant-a"));
         let actual = backend.token_ids.lock().clone();
         drop(tasks);
         tokio::time::timeout(Duration::from_secs(5), tracker.wait())
@@ -985,6 +1005,7 @@ mod tests {
             upstream(),
             &request,
             "req-native-template-tools",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1091,6 +1112,7 @@ mod tests {
                 upstream(),
                 &request,
                 "req-blocked-preprocessing",
+                None,
                 &engine,
                 &formatter,
                 &tokenizer,
@@ -1134,6 +1156,7 @@ mod tests {
                     upstream(),
                     &request,
                     "req-saturated-preprocessing",
+                    None,
                     &engine,
                     &formatter,
                     &tokenizer,
@@ -1171,6 +1194,7 @@ mod tests {
                 upstream(),
                 &request,
                 "req-recovered-preprocessing",
+                None,
                 &engine,
                 &normal_formatter,
                 &tokenizer,
@@ -1253,6 +1277,7 @@ mod tests {
                 backend.clone(),
                 tasks.preprocessing(formatter, tokenizer),
                 SpeculativePrefillRequest::new(chat_request(true).inner.messages),
+                None,
                 "8849 m tall.".to_string(),
                 &context_slot,
                 &cancel,
@@ -1334,6 +1359,7 @@ mod tests {
                 backend.clone(),
                 tasks.preprocessing(formatter, tokenizer),
                 SpeculativePrefillRequest::new(chat_request(true).inner.messages),
+                None,
                 "8849 m tall.".to_string(),
                 &context_slot,
                 &cancel,
@@ -1363,6 +1389,7 @@ mod tests {
             upstream(),
             &request,
             "req-owner-drop",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1403,6 +1430,7 @@ mod tests {
             upstream(),
             &request,
             "req-owner-before-dispatch",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1432,6 +1460,7 @@ mod tests {
             upstream(),
             &request,
             "req-bound",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1487,6 +1516,7 @@ mod tests {
             slow_upstream(PREFILL_TASK_TIMEOUT * 2),
             &request,
             "req-long-turn",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1542,6 +1572,7 @@ mod tests {
             upstream(),
             &request,
             "req-cancel",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1590,6 +1621,7 @@ mod tests {
             upstream(),
             &request,
             "req-wind-down",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1640,6 +1672,7 @@ mod tests {
             upstream(),
             &request,
             "req-already-cancelled",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1684,6 +1717,7 @@ mod tests {
             upstream(),
             &request,
             "req-stalled-in-generate",
+            None,
             &engine,
             &formatter,
             &tokenizer,
@@ -1730,6 +1764,7 @@ mod tests {
             upstream(),
             &request,
             "req-disabled",
+            None,
             &engine,
             &formatter,
             &tokenizer,

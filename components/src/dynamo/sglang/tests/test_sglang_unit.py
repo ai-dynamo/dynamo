@@ -173,6 +173,25 @@ def test_freeze_gc_after_init_requires_decode_or_aggregated_mode(
             sglang_args.Config(server_args, dynamo_args)
 
 
+@pytest.mark.parametrize(
+    "unsupported",
+    ["use_sglang_tokenizer", "multimodal_worker", "multimodal_encode_worker"],
+)
+def test_named_scorers_require_frontend_tokenized_llm_worker(unsupported):
+    server_args = SimpleNamespace(
+        disaggregation_mode="decode",
+        activation_monitor_sidecar_owners={"a" * 32: "tcp://scorer:5557"},
+    )
+    flags = dict(
+        use_sglang_tokenizer=False,
+        multimodal_worker=False,
+        multimodal_encode_worker=False,
+    )
+    flags[unsupported] = True
+    with pytest.raises(ValueError, match="Named scorer routing requires"):
+        sglang_args.Config(server_args, SimpleNamespace(**flags))
+
+
 @pytest.fixture
 def clean_coredump_env(monkeypatch):
     # Register the key so teardown removes the value the helper writes.

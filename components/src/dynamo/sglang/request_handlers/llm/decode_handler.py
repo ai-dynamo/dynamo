@@ -5,6 +5,7 @@ import asyncio
 import logging
 import time
 from typing import Any, AsyncGenerator, AsyncIterator, Dict, Mapping, Optional
+from uuid import UUID
 
 import numpy as np
 import sglang as sgl
@@ -16,6 +17,7 @@ from dynamo._core import Context
 from dynamo.common.backend import logprobs as _shared_logprobs
 from dynamo.common.constants import DisaggregationMode
 from dynamo.common.metadata_upload import MetadataUploader
+from dynamo.common.monitor_scores import monitor_scores_handle
 from dynamo.common.multimodal.image_loader import (
     ImageLoader,
     image_cache_scope_from_request,
@@ -56,7 +58,7 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
-from dynamo.sglang.request_utils import request_cache_salt
+from dynamo.sglang.request_utils import request_cache_salt, scorer_owner_kwargs
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
     thinking_budget_requested,
@@ -193,6 +195,48 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
         if isinstance(extra_fields, list) and field in extra_fields:
             return True
     return False
+
+
+def _score_handle_for_request(
+    handler: BaseWorkerHandler,
+    request: Dict[str, Any],
+    rid: str | None = None,
+    *,
+    disaggregated: bool = False,
+    scorer_owner: str | None = None,
+) -> dict[str, str] | None:
+    if not _nvext_extra_field_requested(request, "monitor_scores_handle"):
+        return None
+    if (
+        handler.use_sglang_tokenizer
+        or native_generate_payload(request) is not None
+        or ((request.get("sampling_options") or {}).get("n") or 1) != 1
+    ):
+        raise InvalidArgument(
+            "monitor_scores_handle requires Dynamo-tokenized, single-choice generation"
+        )
+    if not getattr(
+        handler.config.server_args, "activation_monitor_sidecar_probes", None
+    ):
+        raise InvalidArgument("monitor_scores_handle requires SGLang sidecar probes")
+    if disaggregated and (
+        handoff_id := (request.get("bootstrap_info") or {}).get("handoff_id")
+    ):
+        # UUIDs arrive as 16 bytes over MessagePack and as text over JSON.
+        rid = (
+            UUID(bytes=handoff_id)
+            if isinstance(handoff_id, bytes)
+            else UUID(str(handoff_id))
+        ).hex
+    elif (
+        disaggregated
+        and scorer_owner
+        and handler.serving_mode == DisaggregationMode.DECODE
+    ):
+        raise InvalidArgument(
+            "Named scorer decode requires the prefill score history ID"
+        )
+    return monitor_scores_handle(rid or new_sglang_request_id(), scorer_owner)
 
 
 def _is_token_in_request(request: Dict[str, Any]) -> bool:
@@ -753,6 +797,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         context: Context,
         sglang_request_id: str,
         priority: int | None,
+        scorer_owner: str | None = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Build and dispatch one native SGLang request."""
         raise_if_unextracted_multimodal(request)
@@ -784,6 +829,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             prefill_dp_rank=routing.get("prefill_dp_rank"),
             lora_path=self._resolve_lora(request),
             cache_salt=request_cache_salt(request),
+            scorer_owner=scorer_owner,
             kv_hint=request.get("kv_hint"),
         )
         native_request.sampling_params = cap_sglang_output_tokens(
@@ -821,6 +867,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             self._first_token_source.bind(context, routing.get("dp_rank"))
         _raise_if_conditional_disagg_bypass(request)
         sglang_request_id = new_sglang_request_id()
+        owner_kwargs = scorer_owner_kwargs(self.config.server_args, request)
+        score_handle = _score_handle_for_request(
+            self,
+            request,
+            sglang_request_id,
+            disaggregated=self.serving_mode == DisaggregationMode.DECODE,
+            **owner_kwargs,
+        )
         input_param = self._get_input_param(request)
         _validate_stop_token_ids(self, request)
         priority = (request.get("routing") or {}).get("priority")
@@ -858,6 +912,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 context,
                 sglang_request_id,
                 priority,
+                **owner_kwargs,
             )
             if self.serving_mode == DisaggregationMode.DECODE:
                 request.pop("token_ids", None)
@@ -939,6 +994,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 **input_param,
                 **decode_mm_kwargs,
                 **cache_salt_kwargs(self.engine, request_cache_salt(request)),
+                **owner_kwargs,
                 sampling_params=sampling_params,
                 stream=True,
                 **require_reasoning_kwargs(
@@ -972,6 +1028,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     submitted_request_id=submitted_request_id,
                     prompt_logprobs_count=prompt_logprobs_count,
                     completion_logprobs_count=completion_logprobs_count,
+                    score_handle=score_handle,
                     report_kv_cache_hit=not _has_parallel_prefix_warmup(
                         sampling_params
                     ),
@@ -1044,6 +1101,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             agg = await self.engine.async_generate(
                 **input_param,
                 **cache_salt_kwargs(self.engine, request_cache_salt(request)),
+                **owner_kwargs,
                 image_data=image_data,
                 audio_data=audio_data,
                 video_data=video_data,
@@ -1075,6 +1133,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     submitted_request_id=submitted_request_id,
                     prompt_logprobs_count=prompt_logprobs_count,
                     completion_logprobs_count=completion_logprobs_count,
+                    score_handle=score_handle,
                     report_kv_cache_hit=not _has_parallel_prefix_warmup(
                         sampling_params
                     ),
@@ -1189,6 +1248,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         report_kv_cache_hit: bool = True,
         prompt_logprobs_count: int | None = None,
         completion_logprobs_count: int | None = None,
+        score_handle: dict[str, str] | None = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Process token-based stream output.
 
@@ -1333,9 +1393,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             )
                 elif metadata_uploader is not None:
                     meta_info.clear()
-                if engine_data:
-                    out["engine_data"] = engine_data
                 if not context.is_stopped():
+                    if score_handle is not None:
+                        engine_data["monitor_scores_handle"] = score_handle
+                        score_handle = None
+                    if engine_data:
+                        out["engine_data"] = engine_data
                     yield out
 
     async def _process_text_stream(

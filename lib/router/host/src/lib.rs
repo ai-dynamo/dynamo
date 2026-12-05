@@ -81,6 +81,7 @@ pub mod worker_set_target;
 pub mod lora_routing;
 pub mod migration;
 mod scheduler_load;
+pub mod scorer_pools;
 pub mod session_affinity;
 
 // Only the tracing guard of the shared test helpers is used here.

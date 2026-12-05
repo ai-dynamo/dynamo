@@ -904,6 +904,10 @@ class SglangProcessor:
         post_proc_total_ms = 0.0
         created_ts = int(time.time())
         stream_interval = self.stream_interval
+        include_score_handle = nvext_extra_field_requested(
+            request, "monitor_scores_handle"
+        )
+        score_handle = None
         prompt_logprobs = PromptLogprobsAccumulator(request)
         logprobs_count = _request_logprobs_count(request)
         include_completion_ids = nvext_extra_field_requested(
@@ -949,7 +953,7 @@ class SglangProcessor:
                 nonlocal pending_token_ids
                 nonlocal pending_log_probs
                 nonlocal pending_top_logprobs
-                nonlocal completion_ids
+                nonlocal completion_ids, score_handle
                 nonlocal latest_usage
                 nonlocal first_chunk
                 nonlocal post_proc_total_ms
@@ -1029,6 +1033,9 @@ class SglangProcessor:
                         completion_ids = []
                     if include_prompt_ids and (finish_reason or post.locally_finished):
                         response_nvext["prompt_token_ids"] = tokens
+                    if score_handle is not None:
+                        response_nvext["monitor_scores_handle"] = score_handle
+                        score_handle = None
                     if response_nvext:
                         dynamo_out["nvext"] = response_nvext
 
@@ -1126,6 +1133,11 @@ class SglangProcessor:
                     or raw_finish_reason.startswith("abort")
                 )
                 backend_finished = raw_finish_reason is not None
+                if include_score_handle:
+                    score_handle = (engine_response.get("engine_data") or {}).get(
+                        "monitor_scores_handle"
+                    )
+                    include_score_handle = score_handle is None
                 prompt_logprobs.update(engine_response)
                 if usage := engine_response.get("completion_usage"):
                     update_usage_metadata(latest_usage, usage)

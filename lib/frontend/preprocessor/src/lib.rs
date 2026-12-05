@@ -9183,6 +9183,7 @@ impl
             final_stream,
             &request,
             &request_id,
+            scope.session_affinity,
             &next,
             &self.formatter,
             &self.tokenizer,
@@ -9193,6 +9194,7 @@ impl
         let final_stream = dynamo_telemetry::request_trace::wrap_chat_request_end_stream(
             final_stream,
             trace_state,
+            request.nvext.as_ref(),
         );
 
         // prepend the annotations to the response stream
@@ -9366,6 +9368,7 @@ impl
         let stream = dynamo_telemetry::request_trace::wrap_completion_request_end_stream(
             Box::pin(stream),
             trace_state,
+            request.nvext.as_ref(),
         );
 
         // prepend the annotations to the response stream

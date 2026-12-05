@@ -123,13 +123,22 @@ fn is_migration_eligible(reason: &ErrorReason) -> bool {
     )
 }
 
-fn has_generation_artifact(request: &PreprocessedRequest) -> bool {
-    request
+fn has_attempt_local_delivery(request: &PreprocessedRequest) -> bool {
+    let Some(nvext) = request
         .extra_args
         .as_ref()
-        .and_then(|extra| extra.pointer("/nvext/metadata_upload/kind"))
+        .and_then(|extra| extra.get("nvext"))
+    else {
+        return false;
+    };
+    nvext
+        .pointer("/metadata_upload/kind")
         .and_then(serde_json::Value::as_str)
         == Some("generation_artifact")
+        || nvext
+            .get("extra_fields")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|fields| fields.iter().any(|f| f == "monitor_scores_handle"))
 }
 
 fn migratable_error_in_chain<'a>(err: &'a (dyn StdError + 'static)) -> Option<&'a DynamoError> {
@@ -355,13 +364,18 @@ where
     ) -> Result<ManyOut<Annotated<Resp>>> {
         // NOTE: Keep the migration operator in the request path at limit zero. The limit controls
         // replacement attempts; RetryManager continues to own the initial attempt uniformly.
-        let (preprocessed_request, context) = request.transfer(());
+        let (mut preprocessed_request, context) = request.transfer(());
         let engine_ctx = context.context();
         let engine_ctx_ = engine_ctx.clone();
         let session_affinity = context
             .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
             .map_err(Error::msg)?
             .map(|session_id| session_id.as_ref().clone());
+        crate::scorer_pools::configured_pools()?.admit(
+            &self.model_name,
+            &mut preprocessed_request,
+            session_affinity.as_ref().map(SessionAffinityId::as_str),
+        );
         let retries = self.retry_limit(&preprocessed_request);
         let retry_manager = RetryManager::build(
             engine_ctx,
@@ -579,10 +593,10 @@ where
             }
             retries_left = 0;
         }
-        if has_generation_artifact(&preprocessed_request) {
+        if has_attempt_local_delivery(&preprocessed_request) {
             if retries_left > 0 {
                 tracing::warn!(
-                    "Generation-artifact request: migration disabled because capture state cannot be replayed"
+                    "Migration disabled because capture state belongs to the original worker"
                 );
             }
             retries_left = 0;
@@ -1123,7 +1137,7 @@ mod tests {
         request_state::tracker::RequestTracker,
         worker::{
             GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
-            preprocessor::RoutingHints,
+            preprocessor::{RoutingHints, ScorerAssignment},
         },
     };
     use dynamo_metrics::request::Metrics;
@@ -1639,7 +1653,10 @@ mod tests {
         let mut legacy = create_mock_request(1);
         legacy.extra_args =
             Some(serde_json::json!({"nvext": {"metadata_upload": {"url": "s3://bucket/key"}}}));
-        assert!(!has_generation_artifact(&legacy));
+        assert!(!has_attempt_local_delivery(&legacy));
+        legacy.extra_args =
+            Some(serde_json::json!({"nvext": {"extra_fields": ["monitor_scores_handle"]}}));
+        assert!(has_attempt_local_delivery(&legacy));
     }
 
     // Helper to create mock LLM engine output
@@ -4003,6 +4020,7 @@ mod tests {
     struct RoutedWorkerEngine {
         calls: AtomicU32,
         fail_at_dispatch: bool,
+        expected_scorer: ScorerAssignment,
     }
 
     #[async_trait]
@@ -4015,6 +4033,10 @@ mod tests {
             request: SingleIn<PreprocessedRequest>,
         ) -> Result<ManyOut<Annotated<BackendOutput>>> {
             let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            assert_eq!(
+                request.scorer_assignment.as_ref(),
+                Some(&self.expected_scorer)
+            );
             // The replacement has no rank, so the failed worker's rank must not carry over.
             let (worker, rank) = if first { (1, Some(3)) } else { (2, None) };
             let tracker = request.tracker.as_ref().unwrap();
@@ -4044,6 +4066,11 @@ mod tests {
             let tracker = Arc::new(RequestTracker::new());
             let mut request = create_mock_request(4);
             request.tracker = Some(tracker.clone());
+            let scorer = ScorerAssignment {
+                owner: "489c8830ffcaf9b267f8e8036966e212".into(),
+                cache_salt: Some("tenant-a".into()),
+            };
+            request.scorer_assignment = Some(scorer.clone());
             let mut manager = RetryManager::build(
                 Arc::new(Controller::default()),
                 BTreeMap::new(),
@@ -4051,6 +4078,7 @@ mod tests {
                 Arc::new(RoutedWorkerEngine {
                     calls: AtomicU32::new(0),
                     fail_at_dispatch,
+                    expected_scorer: scorer,
                 }),
                 1,
                 None,

@@ -3,18 +3,25 @@
 
 import json
 import re
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from dynamo.common.constants import DisaggregationMode
 from dynamo.common.http.url_validator import UrlValidationError
 from dynamo.llm.exceptions import InvalidArgument
+from dynamo.sglang.protocol import PreprocessedRequest, SglangMultimodalRequest
 from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     build_disagg_mm_kwargs,
     extract_media_urls,
     extract_mm_hashes,
     raise_if_unextracted_multimodal,
 )
-from dynamo.sglang.request_handlers.multimodal.worker_handler import StreamProcessor
+from dynamo.sglang.request_handlers.multimodal.worker_handler import (
+    MultimodalWorkerHandler,
+    StreamProcessor,
+)
 
 pytestmark = [
     pytest.mark.unit,
@@ -272,6 +279,62 @@ async def test_multimodal_stream_keeps_reading_after_one_choice_finishes():
         "stop",
         "stop",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disaggregated", [False, True])
+async def test_multimodal_worker_emits_the_generating_handle_once(
+    monkeypatch, disaggregated
+):
+    monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "zone-a")
+    handler = MultimodalWorkerHandler.__new__(MultimodalWorkerHandler)
+    handler.serving_mode = (
+        DisaggregationMode.DECODE if disaggregated else DisaggregationMode.AGGREGATED
+    )
+    handler.enable_trace = handler.use_sglang_tokenizer = False
+    handler.config = SimpleNamespace(
+        server_args=SimpleNamespace(activation_monitor_sidecar_probes=["test"])
+    )
+    handler.embeddings_processor = None
+
+    async def bootstrap():
+        yield {"bootstrap_host": "test", "bootstrap_port": 1, "bootstrap_room": 2}
+
+    handler.prefill_client = SimpleNamespace(
+        generate=AsyncMock(return_value=bootstrap())
+    )
+
+    async def chunks():
+        for ids, reason in [([], None), ([7], None), ([8], {"type": "length"})]:
+            yield {"output_ids": ids, "meta_info": {"finish_reason": reason}}
+
+    handler.engine = SimpleNamespace(async_generate=AsyncMock(return_value=chunks()))
+    # Exercise the same validation and JSON hop used by the separate encode worker.
+    encoded = PreprocessedRequest.model_validate(
+        {
+            "token_ids": [1],
+            "stop_conditions": {},
+            "sampling_options": {},
+            "extra_args": {"nvext": {"extra_fields": ["monitor_scores_handle"]}},
+        }
+    )
+    wire = SglangMultimodalRequest(request=encoded).model_dump_json()
+    frames = [
+        json.loads(item)
+        async for item in handler.generate(
+            wire, SimpleNamespace(trace_id="public-trace")
+        )
+    ]
+    assert [frame["token_ids"] for frame in frames] == [[7], [8]]
+    rid = handler.engine.async_generate.await_args.kwargs["rid"]
+    assert [frame.get("engine_data") for frame in frames] == [
+        {"monitor_scores_handle": {"owner": "zone-a", "rid": rid}},
+        None,
+    ]
+    assert rid and rid != "public-trace"
+    if disaggregated:
+        forwarded = json.loads(handler.prefill_client.generate.await_args.args[0])
+        assert forwarded["score_rid"] == rid
 
 
 async def _rejecting_stream(chunks, error):

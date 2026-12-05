@@ -207,11 +207,17 @@ fn extract_bootstrap_info(params: &serde_json::Value) -> Option<BootstrapInfo> {
     let bootstrap_host = params.get("bootstrap_host")?.as_str()?.to_string();
     let bootstrap_port = u16::try_from(params.get("bootstrap_port")?.as_u64()?).ok()?;
     let bootstrap_room = params.get("bootstrap_room")?.as_u64()?;
+    // A monitored SGLang prefill can already have registered this handoff UUID.
+    let handoff_id = params
+        .get("handoff_id")
+        .and_then(|id| id.as_str())
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .unwrap_or_else(Uuid::new_v4);
     Some(BootstrapInfo {
         bootstrap_host,
         bootstrap_port,
         bootstrap_room,
-        handoff_id: Some(Uuid::new_v4()),
+        handoff_id: Some(handoff_id),
     })
 }
 
@@ -1911,6 +1917,23 @@ mod tests {
         assert_eq!(info.bootstrap_host, "10.0.0.5");
         assert_eq!(info.bootstrap_port, 12345);
         assert_eq!(info.bootstrap_room, 987654321);
+        assert!(info.handoff_id.is_some());
+        assert_ne!(
+            info.handoff_id,
+            extract_bootstrap_info(&params).unwrap().handoff_id
+        );
+
+        let id = Uuid::new_v4();
+        let mut from_prefill = params;
+        from_prefill["handoff_id"] = serde_json::json!(id.simple().to_string());
+        assert_eq!(
+            extract_bootstrap_info(&from_prefill).unwrap().handoff_id,
+            Some(id)
+        );
+        from_prefill["handoff_id"] = serde_json::json!("unrecognized");
+        let fallback = extract_bootstrap_info(&from_prefill).unwrap();
+        assert_eq!(fallback.bootstrap_room, info.bootstrap_room);
+        assert!(fallback.handoff_id.is_some());
     }
 
     #[test]

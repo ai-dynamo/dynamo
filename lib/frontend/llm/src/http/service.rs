@@ -24,6 +24,7 @@ mod decision_lifecycle;
 mod image_edits;
 mod image_omission;
 pub mod metadata;
+mod monitor_scores;
 mod openai;
 mod transcriptions;
 

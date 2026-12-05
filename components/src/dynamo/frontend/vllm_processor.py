@@ -1370,6 +1370,10 @@ class VllmProcessor:
         emitted_choice_tokens: dict[int, list[int]] = {}
         choice_top_logprobs = _choice_top_logprobs(request)
         return_tokens_as_token_ids = request.get("return_tokens_as_token_ids") is True
+        include_score_handle = nvext_extra_field_requested(
+            request, "monitor_scores_handle"
+        )
+        score_handle = None
         prompt_logprobs = PromptLogprobsAccumulator(request)
         pending_terminals: dict[int, dict[str, Any]] = {}
         locally_stopped_requests: set[str] = set()
@@ -1442,6 +1446,11 @@ class VllmProcessor:
                     )
                     break
 
+                if include_score_handle:
+                    score_handle = (engine_response.get("engine_data") or {}).get(
+                        "monitor_scores_handle"
+                    )
+                    include_score_handle = score_handle is None
                 prompt_logprobs.update(engine_response)
                 # Keep sparse metadata even when a choice is suppressed locally.
                 if backend_usage := engine_response.get("completion_usage"):
@@ -1594,6 +1603,11 @@ class VllmProcessor:
                         finished=bool(raw_finish_reason)
                         or output_request_id in locally_stopped_requests,
                     )
+                    if score_handle is not None:
+                        dynamo_out.setdefault("nvext", {})[
+                            "monitor_scores_handle"
+                        ] = score_handle
+                        score_handle = None
                     prompt_logprobs.attach(dynamo_out)
                     if (
                         output_request_id in locally_stopped_requests

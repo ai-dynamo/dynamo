@@ -25,6 +25,7 @@ from dynamo.sglang.protocol import (
     SglangMultimodalRequest,
 )
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
+from dynamo.sglang.request_handlers.llm.decode_handler import _score_handle_for_request
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
     thinking_budget_requested,
@@ -232,7 +233,9 @@ class StreamProcessor:
     """Unified stream processing for SGLang responses"""
 
     @staticmethod
-    async def process_sglang_stream(stream_source) -> AsyncIterator[str]:
+    async def process_sglang_stream(
+        stream_source, score_handle: dict[str, str] | None = None
+    ) -> AsyncIterator[str]:
         """Process SGLang stream output.
 
         With stream_output=True (enforced by Dynamo), SGLang sends disjoint segments
@@ -260,6 +263,10 @@ class StreamProcessor:
                         "text": res.get("text", ""),
                         "finished": False,
                     }
+
+                    if score_handle is not None:
+                        output["engine_data"] = {"monitor_scores_handle": score_handle}
+                        score_handle = None
 
                     if finish_reason:
                         # For n > 1, choices can finish independently and SGLang
@@ -608,6 +615,7 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             raise ValueError("input_ids is required")
 
         request_data = request.request.model_dump()
+        score_handle = _score_handle_for_request(self, request_data)
         validate_disagg_parallel_sampling(
             {"sampling_params": {"n": request.request.sampling_options.n}}
         )
@@ -620,7 +628,10 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
 
         # Request bootstrap info from prefill worker
         bootstrap_info = await self._get_bootstrap_from_prefill(
-            request, sampling_params, context=context
+            request,
+            sampling_params,
+            context=context,
+            score_rid=score_handle["rid"] if score_handle else None,
         )
 
         trace_header = (
@@ -643,7 +654,9 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             bootstrap_room=bootstrap_info["bootstrap_room"],
             **_build_decode_mm_items(request, bootstrap_info["bootstrap_room"]),
             external_trace_header=trace_header,
-            rid=context.trace_id if context else None,
+            rid=score_handle["rid"]
+            if score_handle
+            else (context.trace_id if context else None),
         )
         del input_ids, request_data
         request.request.token_ids = []
@@ -651,7 +664,9 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
         rng_first = _nvtx.start_range("mm:dec:first_token", color="purple")
         first_token = True
         try:
-            async for output in StreamProcessor.process_sglang_stream(decode_stream):
+            async for output in StreamProcessor.process_sglang_stream(
+                decode_stream, score_handle
+            ):
                 if first_token:
                     end_ttft()
                     _nvtx.end_range(rng_first)
@@ -674,6 +689,7 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             raise ValueError("input_ids is required")
         tensor_id: int | None = None
         request_data = request.request.model_dump()
+        score_handle = _score_handle_for_request(self, request_data)
         try:
             sampling_params = SglangUtils.build_sampling_params(
                 request,
@@ -707,7 +723,9 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
                 "sampling_params": sampling_params,
                 "stream": True,
                 "external_trace_header": trace_header,
-                "rid": context.trace_id if context else None,
+                "rid": score_handle["rid"]
+                if score_handle
+                else (context.trace_id if context else None),
             }
             gen_params.update(
                 require_reasoning_kwargs(
@@ -726,7 +744,9 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             rng_first = _nvtx.start_range("mm:dec:first_token", color="purple")
             first_token = True
             try:
-                async for output in StreamProcessor.process_sglang_stream(agg_stream):
+                async for output in StreamProcessor.process_sglang_stream(
+                    agg_stream, score_handle
+                ):
                     if first_token:
                         if tensor_id is not None:
                             self.embeddings_processor.release_embeddings(tensor_id)
@@ -763,7 +783,12 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
                 self.embeddings_processor.release_embeddings(tensor_id)
 
     async def _get_bootstrap_from_prefill(
-        self, request: SglangMultimodalRequest, sampling_params: dict, context=None
+        self,
+        request: SglangMultimodalRequest,
+        sampling_params: dict,
+        context=None,
+        *,
+        score_rid: str | None = None,
     ) -> dict:
         """Get bootstrap info from prefill worker"""
         assert self.prefill_client is not None
@@ -771,6 +796,7 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             DisaggSglangMultimodalRequest(
                 request=request,
                 sampling_params=sampling_params,
+                score_rid=score_rid,
             ).model_dump_json(),
             context=context,
         )
@@ -858,7 +884,7 @@ class MultimodalPrefillWorkerHandler(
                 {"sampling_params": disagg_request.sampling_params}
             )
 
-            rid = context.trace_id or context.id()
+            rid = disagg_request.score_rid or context.trace_id or context.id()
             bootstrap_room = self._generate_bootstrap_room()
             results, tensor_id = await self._start_prefill_or_cancel(
                 disagg_request,

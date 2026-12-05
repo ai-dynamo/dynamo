@@ -379,6 +379,14 @@ pub struct MultimodalItemRef {
     pub index: usize,
 }
 
+/// Scorer chosen at admission and the tenant salt to pass unchanged to SGLang.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ScorerAssignment {
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_salt: Option<String>,
+}
+
 /// [`PreprocessedRequest`] is the internal representation of an LLM request. The `dynamo.llm-preprocessor`
 /// crate is responsible for converting request from the public APIs to this internal representation.
 #[derive(Serialize, Deserialize, Clone, Builder)]
@@ -492,6 +500,11 @@ pub struct PreprocessedRequest {
     #[builder(default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<RoutingHints>,
+
+    /// Private worker metadata, pinned before routing and cloned with the request on retry.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scorer_assignment: Option<ScorerAssignment>,
 
     /// Router configuration overrides for this specific request
     #[builder(default)]

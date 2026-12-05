@@ -59,6 +59,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
 from dynamo.common.metadata_upload import _backend_metadata_upload_settings
+from dynamo.common.monitor_scores import monitor_scores_handle
 from dynamo.common.multimodal.embedding_transfer import (
     LocalEmbeddingReceiver,
     NixlReadEmbeddingReceiver,
@@ -4099,6 +4100,23 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         )
         self._validate_structural_tag_backend(sampling_params)
 
+        monitor_handle = None
+        if _nvext_extra_field_requested(request, "monitor_scores_handle"):
+            if engine_generate_input is not None or sampling_params.n != 1:
+                raise InvalidArgument(
+                    "monitor_scores_handle requires a token-mode request with n=1"
+                )
+            config = getattr(
+                self.engine_client.vllm_config, "activation_monitor_config", None
+            )
+            if not getattr(config, "sidecar", None):
+                raise InvalidArgument(
+                    "monitor_scores_handle requires a vLLM activation monitor sidecar"
+                )
+            # AsyncLLM passes this external request ID to the scorer even when
+            # the engine assigns an internal sequence ID.
+            monitor_handle = monitor_scores_handle(request_id)
+
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
             logger.debug(
@@ -4313,6 +4331,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                                 accumulated_token_ids,
                                 accumulated_log_probs,
                             )
+                        if monitor_handle is not None:
+                            tok.setdefault("engine_data", {})[
+                                "monitor_scores_handle"
+                            ] = monitor_handle
+                            monitor_handle = None
                         if response_placeholders is not None:
                             tok.setdefault("engine_data", {})[
                                 "mm_placeholders"
@@ -4332,6 +4355,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self, request, context, request_id, nvtx_stages=_nvtx.NO_STAGES
     ):
         """Generate text using OpenAI-compatible format (text-in-text-out)."""
+        if _nvext_extra_field_requested(request, "monitor_scores_handle"):
+            raise InvalidArgument("monitor_scores_handle requires Dynamo tokenization")
         # Get text input using InputParamManager
         input_data = self.input_param_manager.get_input_param(
             request, use_tokenizer=True

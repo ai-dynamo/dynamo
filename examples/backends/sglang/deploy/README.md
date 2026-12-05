@@ -51,6 +51,38 @@ See the [XPU deployment README](./xpu/README.md) for detailed prerequisites and 
 per SGLang worker. For model selection before worker selection, see the
 [Switchyard deployment example](gaie/switchyard/README.md).
 
+## Activation monitor setup
+
+Start each [SGLang scorer](https://github.com/sgl-project/sglang/blob/50b27e929f368245e3bf814d35cdaa562f216bd9/docs/docs/advanced_features/activation_monitors.mdx#sidecar-score-service) with the same probe name and checkpoint as the workers. Bind its feature socket and HTTP listener to private addresses reachable by the workers and frontends, respectively.
+
+| Deployment | Each frontend | Each worker |
+| --- | --- | --- |
+| One fixed scorer | `DYN_MONITOR_SCORES_ENDPOINTS='{"a":"http://scorer-a:8001"}'` | Set `DYN_MONITOR_SCORES_OWNER=a` and pass `--activation-monitor-sidecar-endpoint tcp://scorer-a:5557`. |
+| Per-request scorer pool | Source the rendered settings below on every frontend. | Pass the two owner flags below on every eligible aggregate, prefill and decode worker. |
+
+Both modes require `--activation-monitor-sidecar-probes`. Add `--activation-monitor-sidecar-input-scores` to collect prompt scores (both workers for PD).
+
+### Per-request scorer pool
+
+Use an SGLang build with per-request scorer routing. In [scorers.yaml](scorers.yaml), list each scorer’s advertised HTTP `IP:port` and feature endpoint. Mark one `default: true` for worker-local requests such as health checks. From the repository root:
+
+```bash
+MODEL=Qwen/Qwen3-0.6B
+DEPLOY=examples/backends/sglang/deploy
+python3 "$DEPLOY/render_scorer_pool.py" --model "$MODEL" "$DEPLOY/scorers.yaml" > scorer-pool.env &&
+  source ./scorer-pool.env &&
+  examples/backends/sglang/launch/agg.sh --model-path "$MODEL" \
+    --activation-monitor-sidecar-probes '[{"name":"cyber","checkpoint":"/models/probe"}]' \
+    --activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS" \
+    --activation-monitor-sidecar-default-owner "$SGLANG_SCORER_DEFAULT_OWNER"
+```
+
+Use the worker’s served model name for `--model`. For a deployment with two prefill workers and one decoder, run four scorer processes on one dedicated GPU. Give each scorer its own HTTP and feature ports and all three workers the same inventory. Send the same `X-Dynamo-Session-ID` on every turn so the conversation stays on one scorer.
+
+For native HTTP re-prefill after retraction, both roles need the same `SGLANG_SCORER_ROUTING_KEY` and API key (if enabled). The prefill endpoint must accept the signed retry.
+
+Add new destinations to workers before enabling them on frontends. To retire a scorer, stop assigning new requests to it and keep a frontend read route until retained scores expire. A scorer restart or history eviction can make cached-prefix scores unavailable. See [Request and read scores](../../../../docs/fern/pages/developer-guide/additional-resources/nvidia-request-extensions-nvext.md#activation-monitor-scores).
+
 ## CRD Structure
 
 All templates use the **DynamoGraphDeployment** CRD:

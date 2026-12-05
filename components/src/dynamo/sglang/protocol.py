@@ -3,7 +3,14 @@
 
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, Union
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+)
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 
 from dynamo.common.multimodal import TransferRequest
@@ -45,7 +52,16 @@ class SamplingOptions(BaseModel):
     logit_bias: Optional[Dict[int, float]] = None
 
 
+class ResponseFieldSelection(BaseModel):
+    extra_fields: list[str] | None = None
+
+
 class PreprocessedRequest(BaseModel):
+    # The encoder receives extra_args.nvext and serializes nvext for the PD worker.
+    nvext: ResponseFieldSelection | None = Field(
+        default=None,
+        validation_alias=AliasChoices("nvext", AliasPath("extra_args", "nvext")),
+    )
     token_ids: List[TokenIdType]
     stop_conditions: StopConditions
     sampling_options: SamplingOptions
@@ -165,6 +181,7 @@ class SglangMultimodalRequest(BaseModel):
 
 
 class DisaggSglangMultimodalRequest(BaseModel):
+    score_rid: str | None = None
     request: SglangMultimodalRequest
     sampling_params: dict
     data_parallel_rank: Optional[int] = None

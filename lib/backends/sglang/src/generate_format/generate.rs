@@ -62,6 +62,9 @@ impl SglangGenerateRequest {
             "disaggregated_params",
             "disagg_prefill_dp_rank",
             "routed_dp_rank",
+            "scorer_owner",
+            "scorer_assignment",
+            "scorer_reprefill",
             "external_trace_header",
             "received_time",
         ] {
@@ -174,7 +177,14 @@ mod tests {
 
     #[test]
     fn request_rejects_transport_owned_fields() {
-        for field in ["bootstrap_host", "data_parallel_rank", "routed_dp_rank"] {
+        for field in [
+            "bootstrap_host",
+            "data_parallel_rank",
+            "routed_dp_rank",
+            "scorer_owner",
+            "scorer_reprefill",
+            "scorer_assignment",
+        ] {
             let mut body = serde_json::json!({"input_ids": [1]});
             body.as_object_mut()
                 .unwrap()

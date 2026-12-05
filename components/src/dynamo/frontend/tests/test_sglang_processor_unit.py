@@ -5792,6 +5792,26 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         return asyncio.run(collect())
 
+    def test_monitor_scores_handle_survives_coalescing(self):
+        handle = {"owner": "shard-a", "rid": "worker-id"}
+        chunks = self._run_logprob_stream(
+            [
+                {"token_ids": [97]},
+                {"token_ids": [98], "engine_data": {"monitor_scores_handle": handle}},
+                {"token_ids": [99]},
+                {"token_ids": [], "finish_reason": "stop"},
+            ],
+            request={
+                "model": "test-model",
+                "nvext": {"extra_fields": ["monitor_scores_handle"]},
+            },
+        )
+        scored = [c for c in chunks if c.get("nvext")]
+        assert [c["choices"][0]["delta"]["content"] for c in scored] == ["bc"]
+        assert [c["nvext"] for c in chunks if c.get("nvext")] == [
+            {"monitor_scores_handle": handle}
+        ]
+
     def test_hidden_eos_keeps_score_and_requested_ids(self):
         """All 48 generated tokens keep a score and ID; only EOS text stays hidden."""
         eos = 0

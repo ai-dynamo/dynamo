@@ -41,6 +41,7 @@ dynamo-worker-selection = { workspace = true }
 # workspace
 anyhow = { workspace = true }
 arc-swap = "1.9.1"
+blake2 = "0.10"
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 dashmap = { workspace = true }
@@ -56,6 +57,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

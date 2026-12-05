@@ -1774,6 +1774,8 @@ async fn completions_single(
     dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     // prepare to process any annotations
+    let require_handle =
+        dynamo_frontend_protocols::monitor_scores::requested(request.nvext.as_ref());
     let annotations = request.annotations();
 
     // issue the generate call on the engine
@@ -1794,6 +1796,7 @@ async fn completions_single(
 
     // Capture cancellation context before adapting the engine stream.
     let ctx = stream.context();
+    let stream = dynamo_frontend_protocols::monitor_scores::text(stream, require_handle);
 
     let annotations = request_id_annotation(annotations, &request_id);
 
@@ -4831,6 +4834,8 @@ async fn chat_completions(
     let mut response_collector = inflight_guard.response_collector();
     dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
+    let require_handle =
+        dynamo_frontend_protocols::monitor_scores::requested(request.nvext.as_ref());
     let annotations = request.annotations();
 
     // issue the generate call on the engine
@@ -4852,6 +4857,7 @@ async fn chat_completions(
 
     // Capture cancellation context before adapting the engine stream.
     let ctx = stream.context();
+    let stream = dynamo_frontend_protocols::monitor_scores::chat(stream, require_handle);
 
     // prepare any requested annotations
     let annotations = request_id_annotation(annotations, &request_id);
@@ -5978,9 +5984,12 @@ pub fn validate_response_unsupported_fields(
         .as_ref()
         .and_then(|nvext| nvext.extra_fields.as_ref())
         .and_then(|fields| {
-            fields
-                .iter()
-                .find(|field| matches!(field.as_str(), "completion_token_ids" | "prompt_logprobs"))
+            fields.iter().find(|field| {
+                matches!(
+                    field.as_str(),
+                    "completion_token_ids" | "prompt_logprobs" | "monitor_scores_handle"
+                )
+            })
         })
     {
         return Some(ErrorMessage::not_implemented_error(format!(
@@ -10798,7 +10807,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_unsupported_fields_rejects_rl_nvext_fields() {
-        for field in ["completion_token_ids", "prompt_logprobs"] {
+        for field in [
+            "completion_token_ids",
+            "prompt_logprobs",
+            "monitor_scores_handle",
+        ] {
             for stream in [false, true] {
                 let mut request = make_base_request();
                 request.inner.stream = Some(stream);

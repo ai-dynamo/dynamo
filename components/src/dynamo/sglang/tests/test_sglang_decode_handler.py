@@ -7,6 +7,7 @@ from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, create_autospec
+from uuid import UUID
 
 import pytest
 from pydantic import ValidationError
@@ -796,6 +797,37 @@ def test_engine_generate_preserves_native_fields_and_overrides_worker_state(
         "sampling_seed": 17,
         "custom_params": {"future_engine_control": True},
     }
+
+
+@pytest.mark.parametrize("selected", [None, "a" * 32])
+def test_native_generate_only_forwards_trusted_scorer(selected, monkeypatch):
+    # Check the body passed to SGLang, including on older engine installations.
+    adapter = Mock()
+    monkeypatch.setattr(
+        "dynamo.sglang.engine_generate._GENERATE_REQUEST_ADAPTER", adapter
+    )
+    build_native_generate_request(
+        {"scorer_owner": "b" * 32, "scorer_reprefill": True, "cache_salt": "untrusted"},
+        input_ids=[1],
+        request_id="worker",
+        priority=None,
+        scorer_owner=selected,
+    )
+    forwarded = adapter.validate_python.call_args.args[0]
+    assert forwarded.get("scorer_owner") == selected
+    assert "scorer_reprefill" not in forwarded
+    assert forwarded.get("cache_salt") == ("untrusted" if selected is None else None)
+
+
+def test_named_native_generation_rejects_session_owned_request_id():
+    with pytest.raises(ValueError, match="session-owned KV"):
+        build_native_generate_request(
+            {"session_params": {"id": "session"}, "rid": "client-node"},
+            input_ids=[1],
+            request_id="worker-attempt",
+            priority=None,
+            scorer_owner="a" * 32,
+        )
 
 
 def test_native_generate_rejects_salt_without_engine_support(monkeypatch):
@@ -3299,9 +3331,16 @@ async def test_disagg_parallel_sampling_rejected_before_handoff(handler_type, pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode,n", [(DisaggregationMode.AGGREGATED, 2), (DisaggregationMode.DECODE, 1)]
+    "mode,n,scores",
+    [
+        (DisaggregationMode.AGGREGATED, 2, False),
+        (DisaggregationMode.DECODE, 1, False),
+        (DisaggregationMode.AGGREGATED, 1, True),
+        (DisaggregationMode.DECODE, 1, True),
+    ],
 )
-async def test_supported_sampling_reaches_engine(mode, n):
+@pytest.mark.parametrize("named", [False, True])
+async def test_supported_sampling_reaches_engine(mode, n, scores, named, monkeypatch):
     """Allow aggregated parallel sampling and disaggregated single sampling."""
     handler = _new_decode_handler()
     handler.serving_mode = mode
@@ -3329,6 +3368,7 @@ async def test_supported_sampling_reaches_engine(mode, n):
         is_stopped=lambda: False,
         notify_first_token=lambda: None,
     )
+    handoff_id = UUID("f931e717-9093-4f35-b14a-c326f65268b6")
     request = {
         "sampling_options": {"n": n},
         "stop_conditions": {"max_tokens": 1},
@@ -3336,14 +3376,94 @@ async def test_supported_sampling_reaches_engine(mode, n):
             "bootstrap_host": "prefill.invalid",
             "bootstrap_port": 1234,
             "bootstrap_room": 123,
+            "handoff_id": handoff_id.bytes,
         },
     }
 
+    owner = "aec1" * 8 if named else "scorer-a"
+    if named:
+        handler.config.server_args.activation_monitor_sidecar_owners = {
+            owner: "tcp://scorer:5557"
+        }
+        request["scorer_assignment"] = {"owner": owner}
+        request["routing"] = {"cache_salt": f"sglang-scorer-v1:{owner}:"}
+    if scores:
+        monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "scorer-a")
+        handler.config.server_args.activation_monitor_sidecar_probes = [
+            {"name": "probe"}
+        ]
+        request["extra_args"] = {"nvext": {"extra_fields": ["monitor_scores_handle"]}}
+        request["agent_context"] = {"session_id": "test-session"}
+        if mode == DisaggregationMode.AGGREGATED:
+            chunks[:0] = [
+                {"output_ids": ids, "meta_info": {"finish_reason": None}}
+                for ids in ([], [41])
+            ]
+        else:
+            chunks[0]["output_ids"] = []  # A terminal frame can be the only output.
     outputs = [output async for output in handler.generate(request, context)]
 
-    assert [output["index"] for output in outputs] == list(range(n))
-    assert handler.engine.async_generate.await_args.kwargs["sampling_params"]["n"] == n
-    assert all(output["finish_reason"] for output in outputs)
+    kwargs = handler.engine.async_generate.await_args.kwargs
+    handles = [
+        out.get("engine_data", {}).get("monitor_scores_handle") for out in outputs
+    ]
+    if scores:
+        assert [out["token_ids"] for out in outputs] == (
+            [[41], [42]] if mode == DisaggregationMode.AGGREGATED else [[]]
+        )
+        assert kwargs["session_id"] == "test-session"
+        assert kwargs["rid"] not in (kwargs["session_id"], context.id())
+        expected_rid = kwargs["rid"]
+        if mode == DisaggregationMode.DECODE:
+            expected_rid = handoff_id.hex
+            assert kwargs["rid"] != expected_rid
+        assert handles.pop(0) == {"owner": owner, "rid": expected_rid}
+    assert kwargs.get("scorer_owner") == (owner if named else None)
+    assert "cache_salt" not in kwargs
+    assert all(handle is None for handle in handles)
+    assert [out["index"] for out in outputs if out.get("finish_reason")] == list(
+        range(n)
+    )
+    assert kwargs["sampling_params"]["n"] == n
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, "beam", "tcp://untrusted:5557", "b" * 32])
+async def test_named_scorer_rejects_missing_or_unconfigured_assignment(
+    owner, abort_context
+):
+    handler = _new_decode_handler()
+    handler.config.server_args.activation_monitor_sidecar_owners = {
+        "a" * 32: "tcp://scorer:5557"
+    }
+    # No score handle requested: the write path still requires a trusted owner.
+    request = {} if owner is None else {"scorer_assignment": {"owner": owner}}
+    with pytest.raises(InvalidArgument, match="owner"):
+        await anext(handler.generate(request, abort_context))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra,text_mode",
+    [
+        ({"sampling_options": {"n": 2}}, False),
+        ({"extra_args": {"sglang_tito": {}}}, False),
+        ({}, True),
+        ({}, False),  # This worker has no sidecar.
+    ],
+)
+async def test_monitor_scores_rejected_before_engine_dispatch(
+    extra, text_mode, abort_context, monkeypatch
+):
+    handler = _new_decode_handler(use_sglang_tokenizer=text_mode)
+    if extra or text_mode:
+        monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "scorer-a")
+        handler.config.server_args.activation_monitor_sidecar_probes = [
+            {"name": "probe"}
+        ]
+    request = {"nvext": {"extra_fields": ["monitor_scores_handle"]}, **extra}
+    with pytest.raises(InvalidArgument, match="monitor_scores_handle requires"):
+        await anext(handler.generate(request, abort_context))
 
 
 @pytest.mark.asyncio
