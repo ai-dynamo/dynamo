@@ -79,6 +79,7 @@ impl LoraDemand {
         }
     }
 
+    /// Take a lease as the crate's tests do, without a request policy.
     #[cfg(feature = "testing")]
     pub fn begin_for_testing(self: &Arc<Self>, name: String) -> LoraDemandLease {
         self.begin(name)

@@ -168,33 +168,33 @@ impl dynamo_scheduler::host::ReplicaIngressObserver for ActiveSequenceIngressMet
 // ---------------------------------------------------------------------------
 
 /// Queue gauges and cumulative admission counters by model, worker type, and policy class.
-pub struct RouterQueueMetrics {
-    pub pending_requests: IntGaugeVec,
-    pub pending_isl_tokens: IntGaugeVec,
-    pub pending_cached_tokens: IntGaugeVec,
-    pub backpressure_total: IntCounterVec,
-    pub received_total: IntCounterVec,
-    pub rejected_total: IntCounterVec,
+pub(crate) struct RouterQueueMetrics {
+    pub(crate) pending_requests: IntGaugeVec,
+    pub(crate) pending_isl_tokens: IntGaugeVec,
+    pub(crate) pending_cached_tokens: IntGaugeVec,
+    pub(crate) backpressure_total: IntCounterVec,
+    pub(crate) received_total: IntCounterVec,
+    pub(crate) rejected_total: IntCounterVec,
 }
 
 #[derive(Clone)]
-pub struct RouterQueueMetricHandles {
-    pub pending_requests: IntGauge,
-    pub pending_isl_tokens: IntGauge,
-    pub pending_cached_tokens: IntGauge,
-    pub request_limit_rejections: IntCounter,
-    pub raw_isl_limit_rejections: IntCounter,
-    pub cached_token_limit_rejections: IntCounter,
-    pub received_total: IntCounter,
-    pub rejected_due_time_passed_total: IntCounter,
-    pub rejected_queue_size_exceeded_total: IntCounter,
+pub(crate) struct RouterQueueMetricHandles {
+    pub(crate) pending_requests: IntGauge,
+    pub(crate) pending_isl_tokens: IntGauge,
+    pub(crate) pending_cached_tokens: IntGauge,
+    pub(crate) request_limit_rejections: IntCounter,
+    pub(crate) raw_isl_limit_rejections: IntCounter,
+    pub(crate) cached_token_limit_rejections: IntCounter,
+    pub(crate) received_total: IntCounter,
+    pub(crate) rejected_due_time_passed_total: IntCounter,
+    pub(crate) rejected_queue_size_exceeded_total: IntCounter,
     // Shared by clones for one scheduler; separate schedulers may share Prometheus labels.
     reported_received: Arc<std::sync::atomic::AtomicU64>,
     reported_due_time_passed: Arc<std::sync::atomic::AtomicU64>,
     reported_queue_size_exceeded: Arc<std::sync::atomic::AtomicU64>,
 }
 
-pub static ROUTER_QUEUE_METRICS: LazyLock<RouterQueueMetrics> = LazyLock::new(|| {
+pub(crate) static ROUTER_QUEUE_METRICS: LazyLock<RouterQueueMetrics> = LazyLock::new(|| {
     RouterQueueMetrics {
         pending_requests: IntGaugeVec::new(
             Opts::new(
@@ -253,7 +253,7 @@ pub static ROUTER_QUEUE_METRICS: LazyLock<RouterQueueMetrics> = LazyLock::new(||
 });
 
 impl RouterQueueMetrics {
-    pub fn handles(
+    pub(crate) fn handles(
         &self,
         model: &str,
         worker_type: &str,
@@ -336,13 +336,13 @@ pub fn register_router_queue_metrics(
 
 /// Per-request routing phase latency histograms (milliseconds).
 pub struct RoutingOverheadMetrics {
-    pub block_hashing: prometheus::Histogram,
-    pub indexer_find_matches: prometheus::Histogram,
-    pub seq_hashing: prometheus::Histogram,
-    pub scheduling: prometheus::Histogram,
-    pub total: prometheus::Histogram,
-    pub shared_cache_query: prometheus::Histogram,
-    pub shared_cache_errors_total: prometheus::IntCounter,
+    pub(crate) block_hashing: prometheus::Histogram,
+    pub(crate) indexer_find_matches: prometheus::Histogram,
+    pub(crate) seq_hashing: prometheus::Histogram,
+    pub(crate) scheduling: prometheus::Histogram,
+    pub(crate) total: prometheus::Histogram,
+    pub(crate) shared_cache_query: prometheus::Histogram,
+    pub(crate) shared_cache_errors_total: prometheus::IntCounter,
 }
 
 static ROUTING_OVERHEAD_METRICS: OnceLock<Arc<RoutingOverheadMetrics>> = OnceLock::new();
@@ -447,7 +447,7 @@ impl RoutingOverheadMetrics {
     /// `indexer_duration` and `shared_cache_duration` are independent wall-clock times
     /// measured inside the `tokio::join!` block. They run in parallel, so
     /// `find_matches_elapsed >= max(indexer_duration, shared_cache_duration)`.
-    pub fn observe(
+    pub(crate) fn observe(
         &self,
         hash_elapsed: Duration,
         seq_hash_elapsed: Duration,
@@ -515,27 +515,27 @@ impl RoutingOverheadMetrics {
 /// distinct `dynamo_component` labels, so pools can be monitored and scaled
 /// independently.
 #[cfg_attr(test, derive(Clone))]
-pub struct RouterRequestMetrics {
+pub(crate) struct RouterRequestMetrics {
     /// Total requests admitted by the router scheduler.
-    pub requests_started_total: prometheus::IntCounter,
-    pub requests_total: prometheus::IntCounter,
-    pub time_to_first_token_seconds: prometheus::Histogram,
-    pub inter_token_latency_seconds: prometheus::Histogram,
-    pub input_sequence_tokens: HistogramVec,
-    pub output_sequence_tokens: prometheus::Histogram,
-    pub kv_hit_rate: prometheus::Histogram,
-    pub kv_transfer_estimated_latency_seconds: prometheus::Histogram,
-    pub shared_cache_hit_rate: prometheus::Histogram,
-    pub shared_cache_beyond_blocks: prometheus::Histogram,
-    pub non_max_overlap_selections_total: IntCounterVec,
-    pub overlap_blocks_lost: HistogramVec,
+    pub(crate) requests_started_total: prometheus::IntCounter,
+    pub(crate) requests_total: prometheus::IntCounter,
+    pub(crate) time_to_first_token_seconds: prometheus::Histogram,
+    pub(crate) inter_token_latency_seconds: prometheus::Histogram,
+    pub(crate) input_sequence_tokens: HistogramVec,
+    pub(crate) output_sequence_tokens: prometheus::Histogram,
+    pub(crate) kv_hit_rate: prometheus::Histogram,
+    pub(crate) kv_transfer_estimated_latency_seconds: prometheus::Histogram,
+    pub(crate) shared_cache_hit_rate: prometheus::Histogram,
+    pub(crate) shared_cache_beyond_blocks: prometheus::Histogram,
+    pub(crate) non_max_overlap_selections_total: IntCounterVec,
+    pub(crate) overlap_blocks_lost: HistogramVec,
     /// Raw cached prefix tokens on the best eligible worker at selection, one observation
     /// per tracked attempt; labels `phase` (aggregated | prefill | decode) and `model`.
-    pub kv_best_eligible_cached_prefix_tokens: IntCounterVec,
+    pub(crate) kv_best_eligible_cached_prefix_tokens: IntCounterVec,
     /// Raw cached prefix tokens on the selected worker and DP rank at selection; same labels.
-    pub kv_selected_cached_prefix_tokens: IntCounterVec,
+    pub(crate) kv_selected_cached_prefix_tokens: IntCounterVec,
     /// Backend-reported reused tokens, counted once per attempt; same labels.
-    pub kv_worker_reused_tokens: IntCounterVec,
+    pub(crate) kv_worker_reused_tokens: IntCounterVec,
 }
 
 const KV_PHASE_LABEL: &str = "phase";
@@ -544,7 +544,7 @@ static ROUTER_REQUEST_METRICS: OnceLock<Arc<RouterRequestMetrics>> = OnceLock::n
 
 impl RouterRequestMetrics {
     /// Returns the registered metrics if `from_component()` was called earlier.
-    pub fn get() -> Option<Arc<Self>> {
+    pub(crate) fn get() -> Option<Arc<Self>> {
         ROUTER_REQUEST_METRICS.get().cloned()
     }
 
@@ -554,7 +554,7 @@ impl RouterRequestMetrics {
     /// Also adds `router_id` (discovery instance_id) to distinguish router instances.
     ///
     /// Called eagerly by `RoutingHost::new()` so metrics appear as zeros at startup.
-    pub fn from_component(component: &Component) -> Arc<Self> {
+    pub(crate) fn from_component(component: &Component) -> Arc<Self> {
         ROUTER_REQUEST_METRICS
             .get_or_init(|| Arc::new(Self::build(component)))
             .clone()
@@ -724,7 +724,11 @@ impl RouterRequestMetrics {
     }
 
     /// Record a selection that sacrificed KV cache overlap.
-    pub fn observe_non_max_overlap_selection(&self, worker_type: &str, overlap_blocks_lost: f64) {
+    pub(crate) fn observe_non_max_overlap_selection(
+        &self,
+        worker_type: &str,
+        overlap_blocks_lost: f64,
+    ) {
         debug_assert!(overlap_blocks_lost > 0.0);
         self.non_max_overlap_selections_total
             .with_label_values(&[worker_type])
@@ -737,7 +741,7 @@ impl RouterRequestMetrics {
     /// Record the router's estimates for one tracked attempt at selection time and
     /// return its worker-reuse counter, already exported at zero for backends that
     /// never report.
-    pub fn observe_kv_route_estimate(
+    pub(crate) fn observe_kv_route_estimate(
         &self,
         phase: RequestPhase,
         model: &str,

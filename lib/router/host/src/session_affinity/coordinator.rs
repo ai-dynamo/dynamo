@@ -32,7 +32,7 @@ pub(super) use dynamo_session_affinity::host::ReplicaApplyOutcome;
 
 /// The pipeline's routing target; the table's `AffinityTarget` has the same
 /// shape and the two convert at this boundary.
-pub type AffinityTarget = dynamo_runtime::pipeline::RouteTarget;
+pub(crate) type AffinityTarget = dynamo_runtime::pipeline::RouteTarget;
 
 type TableTarget = dynamo_session_affinity::host::AffinityTarget;
 
@@ -55,7 +55,7 @@ pub struct AffinityCoordinator {
 }
 
 impl AffinityCoordinator {
-    pub fn new(ttl: Duration, mode: SessionAffinityMode) -> Result<Self, Error> {
+    pub(crate) fn new(ttl: Duration, mode: SessionAffinityMode) -> Result<Self, Error> {
         Ok(Self::wrap(
             SessionAffinity::with_config(super::affinity_config(ttl, mode)?)
                 .map_err(affinity_error)?,
@@ -141,7 +141,7 @@ impl AffinityCoordinator {
         }
     }
 
-    pub fn query_target(
+    pub(crate) fn query_target(
         &self,
         session_id: &SessionAffinityId,
         requested_target: Option<AffinityTarget>,
@@ -269,7 +269,7 @@ impl AffinityCoordinator {
     }
 }
 
-pub fn affinity_id(
+pub(crate) fn affinity_id(
     request: &dynamo_runtime::pipeline::SingleIn<PreprocessedRequest>,
 ) -> Result<Option<Arc<SessionAffinityId>>, Error> {
     request
@@ -277,7 +277,7 @@ pub fn affinity_id(
         .map_err(|message| invalid_argument(format!("invalid session affinity context: {message}")))
 }
 
-pub fn explicit_target(
+pub(crate) fn explicit_target(
     request: &PreprocessedRequest,
     phase: RequestPhase,
 ) -> Result<Option<AffinityTarget>, Error> {
