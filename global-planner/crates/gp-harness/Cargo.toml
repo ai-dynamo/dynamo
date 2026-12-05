@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gp-harness"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Dual agent harness (Claude Code + Rust tool-calling loop), rolling-window train/test evaluator, and gp-run CLI for the Agentic Global Planner"
+
+[lib]
+name = "gp_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gp-run"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+gp-mcp = { workspace = true }
+gp-schema = { workspace = true }
+gp-sim = { workspace = true }
+gp-tools = { workspace = true }
+gp-traffic = { workspace = true }
+reqwest = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }

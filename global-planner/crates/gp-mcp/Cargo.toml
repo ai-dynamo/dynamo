@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gp-mcp"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Thin JSON-RPC 2.0 stdio MCP server exposing gp-tools for the Agentic Global Planner"
+
+[lib]
+name = "gp_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gp-mcp"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+gp-schema = { workspace = true }
+gp-sim = { workspace = true }
+gp-tools = { workspace = true }
+gp-traffic = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -6324,6 +6324,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "gp-harness"
+version = "1.9.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "clap",
+ "gp-mcp",
+ "gp-schema",
+ "gp-sim",
+ "gp-tools",
+ "gp-traffic",
+ "reqwest 0.12.28",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "gp-mcp"
+version = "1.9.0"
+dependencies = [
+ "clap",
+ "gp-schema",
+ "gp-sim",
+ "gp-tools",
+ "gp-traffic",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "gp-rollout"
 version = "1.9.0"
 dependencies = [
@@ -6372,6 +6415,26 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tracing",
+]
+
+[[package]]
+name = "gp-tools"
+version = "1.9.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "gp-schema",
+ "gp-sim",
+ "gp-traffic",
+ "parking_lot",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
