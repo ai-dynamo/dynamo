@@ -91,7 +91,15 @@ def _with_endpoint_readiness_checks(
     config: EngineConfig, frontend_port: int
 ) -> EngineConfig:
     new_checks = [
-        factory(frontend_port, config.model)
+        (
+            factory(
+                frontend_port,
+                config.model,
+                max_tokens=config.completions_health_check_max_tokens,
+            )
+            if factory is make_completions_health_check
+            else factory(frontend_port, config.model)
+        )
         for payload_cls, factory in _ENDPOINT_HEALTH_CHECK_FACTORIES
         if any(
             _payload_eligible_for_check(p, payload_cls) for p in config.request_payloads

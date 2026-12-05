@@ -688,12 +688,18 @@ vllm_configs = {
             pytest.mark.requested_vllm_kv_cache_bytes(
                 530_432_000
             ),  # KV cache cap (2x safety over profiled min=265_216_000)
-            pytest.mark.timeout(
-                300
-            ),  # 1.1B loads quickly; margin covers CI model download
+            # 1.1B loads quickly; margin covers CI model download and a cold
+            # FA2 JIT during readiness (see completions_health_check_max_tokens).
+            pytest.mark.timeout(360),
             pytest.mark.post_merge,
         ],
         model="TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T",
+        # vLLM's FA2 build has no sm_120 SASS, so on Blackwell the driver JIT-
+        # compiles the head-dim-64 split-KV kernels when decode reaches 256 KV
+        # tokens. That cold compile outlasts the timed request's 60 s timeout,
+        # and the killed engine never caches it. Readiness retries until the
+        # compile finishes, so decode past 256 tokens there instead.
+        completions_health_check_max_tokens=256,
         # TinyLlama-1.1B caps at 2048 positions; agg.sh defaults to 4096.
         env={"MAX_MODEL_LEN": "2048"},
         script_args=[
