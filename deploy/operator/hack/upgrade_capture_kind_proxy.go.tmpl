@@ -1,0 +1,183 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+)
+
+// captureKindWebhooks connects the owned Kind API server's loopback URLs to envtest's host server.
+func captureKindWebhooks(t *testing.T, env *operatorenv.TestEnv) {
+	t.Helper()
+	node := strings.TrimPrefix(os.Getenv("DYNAMO_CLUSTERTEST_CONTEXT"), "kind-") + "-control-plane"
+	docker := func(arguments ...string) string {
+		output, err := captureDockerOutput(append([]string{"exec", node}, arguments...)...)
+		require.NoError(t, err)
+		return output
+	}
+	configurations := &unstructured.UnstructuredList{}
+	configurations.SetGroupVersionKind(schema.GroupVersionKind{Group: "admissionregistration.k8s.io", Version: "v1", Kind: "MutatingWebhookConfigurationList"})
+	require.NoError(t, env.Client().List(t.Context(), configurations))
+	var endpoint *url.URL
+	for _, configuration := range configurations.Items {
+		hooks, _, err := unstructured.NestedSlice(configuration.Object, "webhooks")
+		require.NoError(t, err)
+		for _, hook := range hooks {
+			address, _, err := unstructured.NestedString(hook.(map[string]any), "clientConfig", "url")
+			require.NoError(t, err)
+			if strings.HasPrefix(address, "https://127.0.0.1:") {
+				endpoint, err = url.Parse(address)
+				require.NoError(t, err)
+				break
+			}
+		}
+		if endpoint != nil {
+			break
+		}
+	}
+	require.NotNil(t, endpoint, "missing envtest admission URL")
+
+	// Forward opaque TLS bytes and stop accepted connections before returning from cleanup.
+	listener, err := net.Listen("tcp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	proxyContext, cancel := context.WithCancel(context.Background())
+	accepted := make(chan struct{})
+	var connections sync.WaitGroup
+	go func() {
+		defer close(accepted)
+		for {
+			downstream, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			connections.Add(1)
+			go func() {
+				defer connections.Done()
+				captureForward(proxyContext, downstream, endpoint.Host)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = listener.Close()
+		<-accepted
+		connections.Wait()
+	})
+
+	// Desktop supplies a host alias; Linux Docker exposes the host through the node's bridge gateway.
+	host, err := captureKindHost(node, captureDockerOutput)
+	require.NoError(t, err)
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	previousRouteLocalnet := strings.TrimSpace(docker("sysctl", "-n", "net.ipv4.conf.all.route_localnet"))
+	require.Contains(t, []string{"0", "1"}, previousRouteLocalnet)
+	docker("sysctl", "-w", "net.ipv4.conf.all.route_localnet=1")
+	t.Cleanup(func() { docker("sysctl", "-w", "net.ipv4.conf.all.route_localnet="+previousRouteLocalnet) })
+	output := []string{"OUTPUT", "-p", "tcp", "-d", "127.0.0.1", "--dport", endpoint.Port(), "-j", "DNAT", "--to-destination", net.JoinHostPort(host, port)}
+	postrouting := []string{"POSTROUTING", "-p", "tcp", "-d", host, "--dport", port, "-j", "MASQUERADE"}
+	for _, rule := range [][]string{output, postrouting} {
+		docker(append([]string{"iptables", "-t", "nat", "-A"}, rule...)...)
+		t.Cleanup(func() { docker(append([]string{"iptables", "-t", "nat", "-D"}, rule...)...) })
+	}
+	t.Logf("Connected released admission on port %s through the owned Kind node", endpoint.Port())
+}
+
+// captureDockerOutput bounds Docker operations, including cleanup after the test context is canceled.
+func captureDockerOutput(arguments ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, "docker", arguments...)
+	command.WaitDelay = 5 * time.Second
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return string(output), fmt.Errorf("docker %s: %w: %s", strings.Join(arguments, " "), err, output)
+	}
+	return string(output), nil
+}
+
+// captureKindHost resolves a host-reachable IPv4 address without assuming Docker Desktop DNS.
+func captureKindHost(node string, docker func(...string) (string, error)) (string, error) {
+	output, err := docker("exec", node, "getent", "ahostsv4", "host.docker.internal")
+	if err == nil {
+		for _, field := range strings.Fields(output) {
+			if ip := captureIPv4(field); ip != "" {
+				return ip, nil
+			}
+		}
+	}
+
+	// Each bridge gateway is a host interface; use a stable network order if the node has several.
+	output, err = docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", node)
+	if err != nil {
+		return "", fmt.Errorf("resolve host gateway for Kind node %s: %w", node, err)
+	}
+	var networks map[string]struct{ Gateway string }
+	if err := json.Unmarshal([]byte(output), &networks); err != nil {
+		return "", fmt.Errorf("decode Docker networks for Kind node %s: %w", node, err)
+	}
+	names := make([]string, 0, len(networks))
+	for name := range networks {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if ip := captureIPv4(networks[name].Gateway); ip != "" {
+			return ip, nil
+		}
+	}
+	return "", fmt.Errorf("Kind node %s has no usable IPv4 Docker network gateway", node)
+}
+
+func captureIPv4(value string) string {
+	ip := net.ParseIP(strings.TrimSpace(value))
+	if ip == nil || ip.To4() == nil || !ip.IsGlobalUnicast() {
+		return ""
+	}
+	return ip.String()
+}
+
+// captureForward closes both copy directions on EOF or cancellation, including idle connections.
+func captureForward(ctx context.Context, downstream net.Conn, target string) {
+	defer downstream.Close()
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	upstream, err := dialer.DialContext(ctx, "tcp", target)
+	if err != nil {
+		return
+	}
+	defer upstream.Close()
+	finished := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(upstream, downstream); finished <- struct{}{} }()
+	go func() { _, _ = io.Copy(downstream, upstream); finished <- struct{}{} }()
+	completed := 0
+	select {
+	case <-ctx.Done():
+	case <-finished:
+		completed++
+	}
+	_ = downstream.Close()
+	_ = upstream.Close()
+	for ; completed < 2; completed++ {
+		<-finished
+	}
+}

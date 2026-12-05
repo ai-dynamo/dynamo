@@ -38,6 +38,7 @@ HEADER = (
 CAPTURE_SOURCES = (
     "hack/capture_compatibility.py",
     "hack/upgrade_capture_test.go.tmpl",
+    "hack/upgrade_capture_kind_proxy.go.tmpl",
     "internal/testing/golden/capture.go",
     "internal/testing/golden/snapshot.go",
     "hack/normalize_upgrade_snapshot/main.go",
@@ -151,6 +152,10 @@ def render_harness(scenario, version):
         "require.Eventually(t, func() bool {",
         "require.Eventually(t, func() bool { if captureReconciles(t) <= baseline { return false };",
     )
+    template = template.replace(
+        "c := env.Client()",
+        'c := env.Client(); if os.Getenv("UPGRADE_CAPTURE_KIND_TRANSPORT") == "true" { captureKindWebhooks(t, env) }',
+    )
 
     # Later stages attach to the first stage's API server; each stage knows its successor.
     versions = list(scenario.releases)
@@ -195,6 +200,123 @@ def render_harness(scenario, version):
             "dynamo.PCSNameForDGD(observed.Name, observed.Spec.Components)",
             "dynamo.PCSNameForDGD(&observed, nil)",
         )
+    # Multinode Grove graphs split each multinode component into leader and worker cliques.
+    intent = scenario.create()
+    components = intent["spec"]["components"]
+    cliques = sum(
+        2 if c.get("multinode", {}).get("nodeCount", 1) > 1 else 1 for c in components
+    )
+    template = template.replace(
+        "len(pcs.Spec.Template.Cliques) != 2",
+        f"len(pcs.Spec.Template.Cliques) != {cliques}",
+    )
+    if (
+        intent["metadata"].get("annotations", {}).get("nvidia.com/enable-grove")
+        == "false"
+    ):
+        directories = ["config/crd/bases"] + [
+            f"internal/controller/testing/{name}"
+            for name in ("prometheus", "grove.io", "lws", "volcano.sh")
+        ]
+        paths = ",".join(
+            f'filepath.Join(os.Getenv("UPGRADE_CAPTURE_TREES"), version, "deploy/operator", "{directory}")'
+            for directory in directories
+        )
+        template = template.replace(
+            "EventuallyTimeout: 30 * time.Second,",
+            "CRDDirectoryPaths: []string{"
+            + paths
+            + "}, EventuallyTimeout: 30 * time.Second,",
+        )
+        template = template.replace(
+            'grove "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"',
+            '"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"\n"k8s.io/apimachinery/pkg/api/resource"\n"reflect"\nlwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"\nlwswebhooks "sigs.k8s.io/lws/pkg/webhooks"',
+        )
+        template = template.replace(
+            "require.NoError(t, c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dgd.Namespace}}))",
+            """require.NoError(t, c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dgd.Namespace}}))
+            // Match the replay's runtime boundary before any workload is created.
+            quota := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "clusterenv-block-workloads", Namespace: dgd.Namespace}, Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+                "pods": resource.MustParse("0"), "count/replicasets.apps": resource.MustParse("0"), "count/statefulsets.apps": resource.MustParse("0"), "count/jobs.batch": resource.MustParse("0"),
+            }}}
+            require.NoError(t, c.Create(ctx, quota))""",
+        )
+        template = template.replace(
+            "var pcs grove.PodCliqueSet",
+            "var children api.DynamoComponentDeploymentList",
+        )
+        template = template.replace(
+            "features.Gates{Grove: true}", "features.Gates{Grove: true, LWS: true}"
+        )
+        template = template.replace(
+            "require.NoError(t, SetupDynamoComponentDeployment(mgr, DynamoComponentDeploymentSetupOptions{SetupOptions: opts}))",
+            'captureDCD = &DynamoComponentDeploymentReconciler{Client: captureLWSClient{Client: env.Client()}, Recorder: mgr.GetEventRecorder("capture"), Config: cfg, RuntimeConfig: env.RuntimeConfig()}',
+        )
+        start = template.index(
+            "\t\tkey := client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.PCSNameForDGD"
+        )
+        end = template.index("\n\t\treturn true", start)
+        template = (
+            template[:start]
+            + """
+        if c.List(ctx, &children, client.InNamespace(dgd.Namespace)) != nil || len(children.Items) != len(observed.Spec.Components) { return false }
+        // Every child runs through this released controller before its graph is observed.
+        for i := range children.Items {
+            result, err := captureDCD.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&children.Items[i])})
+            if err != nil || !result.IsZero() { return false }
+        }
+        graph, err := CaptureOwned(ctx, env.RESTConfig(), c, &observed)
+        if err != nil { return false }
+        workloads := map[string]int{}
+        for _, object := range graph { workloads[object.GetKind()]++ }
+        if workloads["LeaderWorkerSet"] != 1 || workloads["Deployment"] != 1 { return false }
+        if os.Getenv("UPGRADE_CAPTURE_KIND_TRANSPORT") == "true" {
+            // Record the real Deployment controller's quota condition, as the replay does.
+            for _, object := range graph {
+                if object.GetKind() != "Deployment" { continue }
+                conditions, _, err := unstructured.NestedSlice(object.Object, "status", "conditions")
+                if err != nil || len(conditions) == 0 { return false }
+            }
+        }
+        // The DGD must have projected both reconciled children's status before capture.
+        var graphDGD unstructured.Unstructured
+        graphDGD.SetAPIVersion("nvidia.com/v1beta1"); graphDGD.SetKind("DynamoGraphDeployment")
+        if c.Get(ctx, client.ObjectKeyFromObject(&dgd), &graphDGD) != nil { return false }
+        for _, child := range children.Items {
+            var live unstructured.Unstructured
+            live.SetAPIVersion("nvidia.com/v1beta1"); live.SetKind("DynamoComponentDeployment")
+            if c.Get(ctx, client.ObjectKeyFromObject(&child), &live) != nil { return false }
+            component, found, err := unstructured.NestedMap(live.Object, "status", "component")
+            if err != nil || !found { return false }
+            projected, found, err := unstructured.NestedMap(graphDGD.Object, "status", "components", child.Spec.ComponentName)
+            if err != nil || !found { return false }
+            for _, field := range []string{"runtimeNamespace", "servedModelName", "runtimeComponentName", "gpuPowerLimitWatts", "gpusPerEngine", "gpusPerReplica"} {
+                if !reflect.DeepEqual(component[field], projected[field]) { return false }
+            }
+        }
+"""
+            + template[end:]
+        )
+        template += """
+var captureDCD *DynamoComponentDeploymentReconciler
+
+// The isolated API server has no LWS installation; invoke its pinned upstream admission defaulter.
+type captureLWSClient struct { client.Client }
+
+func (c captureLWSClient) Create(ctx context.Context, object client.Object, options ...client.CreateOption) error {
+    if workload, ok := object.(*lwsv1.LeaderWorkerSet); ok {
+        if err := (&lwswebhooks.LeaderWorkerSetWebhook{}).Default(ctx, workload); err != nil { return err }
+    }
+    return c.Client.Create(ctx, object, options...)
+}
+
+func (c captureLWSClient) Update(ctx context.Context, object client.Object, options ...client.UpdateOption) error {
+    if workload, ok := object.(*lwsv1.LeaderWorkerSet); ok {
+        if err := (&lwswebhooks.LeaderWorkerSetWebhook{}).Default(ctx, workload); err != nil { return err }
+    }
+    return c.Client.Update(ctx, object, options...)
+}
+"""
     return template, barrier
 
 
@@ -221,6 +343,10 @@ def prepare_release_tree(scenario, version, revision, work, provenance):
     operator = checkout / "deploy/operator"
     rendered, barrier = render_harness(scenario, version)
     (operator / "internal/controller/zz_capture_upgrade_test.go").write_text(rendered)
+    shutil.copyfile(
+        OPERATOR / "hack/upgrade_capture_kind_proxy.go.tmpl",
+        operator / "internal/controller/zz_capture_kind_proxy_test.go",
+    )
     observer = (OPERATOR / "internal/testing/golden/capture.go").read_text()
     (operator / "internal/controller/zz_capture_owned_test.go").write_text(
         observer.replace("package golden", "package controller", 1)
@@ -244,6 +370,55 @@ def prepare_release_tree(scenario, version, revision, work, provenance):
         operator / "internal/controller/testing/grove.io",
         dirs_exist_ok=True,
     )
+    # LWS snapshots also need the dependency CRDs pinned by each released module.
+    if (
+        scenario.create()["metadata"]
+        .get("annotations", {})
+        .get("nvidia.com/enable-grove")
+        == "false"
+    ):
+        info = json.loads(
+            subprocess.check_output(
+                ["go", "mod", "download", "-json", "sigs.k8s.io/lws"],
+                cwd=operator,
+                env=env,
+            )
+        )
+        shutil.copytree(
+            Path(info["Dir"]) / "config/crd/bases",
+            operator / "internal/controller/testing/lws",
+            dirs_exist_ok=True,
+        )
+        info = json.loads(
+            subprocess.check_output(
+                ["go", "mod", "download", "-json", "volcano.sh/apis"],
+                cwd=operator,
+                env=env,
+            )
+        )
+        url = f"https://raw.githubusercontent.com/volcano-sh/volcano/{info['Version']}/config/crd/volcano/bases/scheduling.volcano.sh_podgroups.yaml"
+        directory = operator / "internal/controller/testing/volcano.sh"
+        directory.mkdir(parents=True, exist_ok=True)
+        crd = directory / "scheduling.volcano.sh_podgroups.yaml"
+        subprocess.run(
+            [
+                "curl",
+                "--fail",
+                "--location",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "60",
+                url,
+                "-o",
+                str(crd),
+            ],
+            check=True,
+        )
+        provenance.setdefault("volcanoCRDs", {})[version] = {
+            "url": url,
+            "sha256": hashlib.sha256(crd.read_bytes()).hexdigest(),
+        }
     provenance.setdefault("harness", {})[version] = hashlib.sha256(
         rendered.encode()
     ).hexdigest()
@@ -254,21 +429,130 @@ def prepare_release_tree(scenario, version, revision, work, provenance):
 def takeover_safety(objects):
     """The fields an unchanged workload must keep across released stages."""
     dgd = dgd_of(objects)
-    pcs = next(o for o in objects if o["kind"] == "PodCliqueSet")
+    workloads = [
+        {
+            "kind": o["kind"],
+            "name": o["metadata"]["name"],
+            "uid": o["metadata"]["uid"],
+            "generation": o["metadata"]["generation"],
+            "spec": o["spec"],
+        }
+        for o in objects
+        if o["kind"] in ("PodCliqueSet", "LeaderWorkerSet", "Deployment")
+    ]
+    if not workloads:
+        raise ValueError("Capture contains no immediate workloads")
+    grove = dgd["metadata"].get("annotations", {}).get("nvidia.com/enable-grove")
+    if grove in ("true", "false"):
+        expected = "PodCliqueSet" if grove == "true" else "Deployment"
+        if grove == "false" and any(
+            component.get("multinode", {}).get("nodeCount", 1) > 1
+            for component in dgd["spec"].get("components", [])
+        ):
+            expected = "LeaderWorkerSet"
+        if not any(workload["kind"] == expected for workload in workloads):
+            raise ValueError(f"Capture is missing its expected {expected}")
     return {
         "dgdUID": dgd["metadata"]["uid"],
         "spec": dgd["spec"],
         "workerHash": dgd["metadata"]["annotations"][WORKER_HASH_ANNOTATION],
-        "pcsUID": pcs["metadata"]["uid"],
-        "pcsGeneration": pcs["metadata"]["generation"],
         "rollingUpdate": dgd.get("status", {}).get("rollingUpdate"),
         "restart": dgd.get("status", {}).get("restart"),
-        "updateStrategy": pcs["spec"].get("updateStrategy"),
-        "templates": pcs["spec"]["template"]["cliques"],
+        "workloads": sorted(workloads, key=lambda o: (o["kind"], o["name"])),
     }
 
 
-def capture(scenario, destination):
+def private_kind_kubeconfig(work):
+    """Select and verify the named local Kind cluster without modifying user configuration."""
+    context = os.environ.get("DYNAMO_CLUSTERTEST_CONTEXT", "")
+    if not context.startswith("kind-") or not context.removeprefix("kind-"):
+        raise ValueError(
+            "DYNAMO_CLUSTERTEST_CONTEXT must select the disposable Kind cluster"
+        )
+    cluster = context.removeprefix("kind-")
+    node = cluster + "-control-plane"
+    labels = json.loads(
+        subprocess.check_output(
+            ["docker", "inspect", "--format", "{{json .Config.Labels}}", node],
+            text=True,
+            timeout=30,
+        )
+    )
+    if (
+        labels.get("io.x-k8s.kind.cluster") != cluster
+        or labels.get("io.x-k8s.kind.role") != "control-plane"
+    ):
+        raise ValueError("Capture context does not identify a Kind control-plane node")
+    kubectl = os.environ.get("KUBECTL", str(OPERATOR / "bin/kubectl"))
+    selected = json.loads(
+        subprocess.check_output(
+            [
+                kubectl,
+                "--context",
+                context,
+                "config",
+                "view",
+                "--minify",
+                "--raw",
+                "--flatten",
+                "-o",
+                "json",
+            ],
+            text=True,
+            timeout=30,
+        )
+    )
+    kind = os.environ.get(
+        "KIND_BIN", os.environ.get("KIND", str(OPERATOR / "bin/kind"))
+    )
+    actual = yaml.safe_load(
+        subprocess.check_output(
+            [kind, "get", "kubeconfig", "--name", cluster],
+            text=True,
+            timeout=30,
+        )
+    )
+    if (
+        selected.get("current-context") != context
+        or actual.get("current-context") != context
+        or len(selected.get("clusters", [])) != 1
+        or len(actual.get("clusters", [])) != 1
+        or selected["clusters"][0]["cluster"] != actual["clusters"][0]["cluster"]
+    ):
+        raise ValueError(
+            "Selected kubeconfig context differs from the disposable Kind cluster"
+        )
+    contexts = [item for item in actual.get("contexts", []) if item["name"] == context]
+    if len(contexts) != 1:
+        raise ValueError("Kind kubeconfig is missing its selected context")
+    users = [
+        item
+        for item in actual.get("users", [])
+        if item["name"] == contexts[0]["context"]["user"]
+    ]
+    if (
+        len(users) != 1
+        or contexts[0]["context"]["cluster"] != actual["clusters"][0]["name"]
+    ):
+        raise ValueError(
+            "Kind kubeconfig has unresolved context credentials or cluster"
+        )
+    private = {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "current-context": context,
+        "contexts": contexts,
+        "clusters": actual["clusters"],
+        "users": users,
+    }
+    # Never pass unrelated contexts or credentials from the user's configuration to capture.
+    path = work / "kind.kubeconfig"
+    path.touch(mode=0o600, exist_ok=False)
+    path.write_text(yaml.safe_dump(private, sort_keys=False))
+    return path
+
+
+def capture(scenario, destination, use_existing_cluster=False):
     if destination.exists():
         raise ValueError("Destination must be a new staging directory")
     destination.mkdir(parents=True)
@@ -276,11 +560,13 @@ def capture(scenario, destination):
         "releases": dict(scenario.releases),
         "creation": scenario.creation,
         "scope": scenario.scope,
+        "captureMode": "kind" if use_existing_cluster else "envtest",
     }
     manifest = destination / "create.yaml"
     manifest.write_text(HEADER + yaml.safe_dump(scenario.create(), sort_keys=False))
     with tempfile.TemporaryDirectory(prefix=f"dynamo-{scenario.name}-") as temporary:
         work = Path(temporary)
+        kubeconfig = private_kind_kubeconfig(work) if use_existing_cluster else None
         trees = {
             version: prepare_release_tree(scenario, version, revision, work, provenance)
             for version, revision in scenario.releases.items()
@@ -290,12 +576,15 @@ def capture(scenario, destination):
             os.environ,
             GOWORK="off",
             GOTOOLCHAIN="auto",
-            USE_EXISTING_CLUSTER="false",
+            USE_EXISTING_CLUSTER=str(use_existing_cluster).lower(),
+            UPGRADE_CAPTURE_KIND_TRANSPORT=str(use_existing_cluster).lower(),
             UPGRADE_CAPTURE_ROOT=str(destination),
             UPGRADE_CAPTURE_VERSION=first,
             UPGRADE_CAPTURE_INPUT=str(manifest),
             UPGRADE_CAPTURE_TREES=str(work),
         )
+        if kubeconfig is not None:
+            env["KUBECONFIG"] = str(kubeconfig)
         with (destination / f"{first}.log").open("w") as log:
             subprocess.run(
                 [
