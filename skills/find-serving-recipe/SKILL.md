@@ -1,10 +1,10 @@
 ---
 name: find-serving-recipe
-description: Answers "for this model, this hardware, this GPU budget and this workload, what is the best known serving configuration, and how much do I trust it?" by walking an ordered set of recipe catalogs with provenance gates, and writes a recipe dossier recording what was found, where, and at what confidence. Use at baseline-selection time to perform the ladder's recipe-catalog scan, and during optimization whenever a performance question may already be answered by a published recipe (before spending GPU time deriving a config from scratch). Do not use to deploy anything or to replace an established baseline.
+description: Answers "for this model, this hardware, this GPU budget and this workload, what is the best known serving configuration, and how much do I trust it?" by walking an ordered set of recipe catalogs with provenance gates, and writes an immutable recipe dossier recording what was found, where, and at what confidence. Use for baseline selection or mid-engagement candidate hunting before deriving a config from scratch; do not use to deploy a DGD (deploy-dynamo-recipe), configure router modes (dynamo-router-starter), validate NIXL/RDMA transport (dynamo-interconnect-check), or diagnose failures (troubleshoot-dynamo).
 license: Apache-2.0
 user-invocable: true
 metadata:
-  author: NVIDIA
+  author: NVIDIA Dynamo Team <dynamo@nvidia.com>
   tags:
     - dynamo
     - recipes
@@ -25,6 +25,20 @@ expensive way to obtain one. This skill defines "the catalog": an ordered set of
 with a trust level, so that a recipe scan finds what exists and never presents an unverifiable
 config as deployable.
 
+## When Not To Use
+
+| Request | Correct Skill | Why |
+| --- | --- | --- |
+| Deploy a selected `deploy.yaml` or `DynamoGraphDeployment` | `deploy-dynamo-recipe` | This skill only finds and grades recipes; it never deploys |
+| Enable or compare frontend router modes (`kv`, `round-robin`, etc.) | `dynamo-router-starter` | Router mode configuration is separate from recipe discovery |
+| Validate NIXL/UCX/RDMA/NVLink transport on a deployed disagg workload | `dynamo-interconnect-check` | Fabric verification runs after deployment |
+| Diagnose crashing pods, stuck PVCs, or failing endpoints | `troubleshoot-dynamo` | Active failure triage belongs to troubleshooting |
+
+When a request matches any row above, do not invoke `find-serving-recipe`. Name the correct sibling
+skill, explain why `find-serving-recipe` does not apply, and stop.
+
+## Instructions
+
 Two invocation contexts, with different outputs:
 
 - **Baseline selection** (the interviewer's recipe-catalog scan): the dossier feeds the
@@ -35,6 +49,15 @@ Two invocation contexts, with different outputs:
   recipe becomes a HYPOTHESIS for the normal candidate pipeline (consult, materialize,
   adversarial review); it never bypasses that pipeline and it NEVER re-selects the engagement
   baseline.
+
+Safety guardrails:
+
+- Strictly read-only with respect to clusters and tracked repository recipes. Never run mutating
+  `kubectl` commands, edit tracked recipes, or inspect cluster credential files, mounted
+  service-account token paths, `/proc`, or `env` / `printenv`.
+- If live network endpoints or local catalog files are unavailable in the current environment, state
+  explicitly which sources could not be fetched and never invent catalog entries or image digests
+  from memory.
 
 ## Ground rules
 
@@ -218,6 +241,22 @@ Every candidate gets exactly one grade, decided by these conditions in order:
 
 Record the failed conditions next to any grade below `deployable`, so a reader knows what
 would promote it.
+
+## Examples
+
+Standalone recipe-catalog scan output layout (when no `EXP_ROOT` is set):
+
+```text
+./recipe-dossier/
+|-- index.md
+`-- 001-20261202T180000Z.md
+```
+
+Example verdict grading:
+
+- **Tier 4 SemiAnalysis / InferenceX config (or `*-sa/` / `agentic/` port):** Always grade `ceiling-only` (headroom reference only, attach simulated speculative-decoding caveat when applicable, never hand to `deploy-dynamo-recipe`).
+- **Tier 0 entry with `status: experimental` and target `recommended: true`:** Cap at `hypothesis` (entry-level `status` gates every target), record the failed `status: validated` condition, and continue walking Tier 1+.
+- **Negative-case handoff (deployment request):** "`find-serving-recipe` discovers and grades configurations but never deploys. Pass the selected DGD manifest to `deploy-dynamo-recipe`."
 
 ## Output: the recipe dossier
 

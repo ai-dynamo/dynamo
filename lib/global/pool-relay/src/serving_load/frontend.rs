@@ -517,7 +517,7 @@ mod tests {
     use super::*;
     use crate::identity::{
         CanonicalModelId, CanonicalModelRegistration, KvQueryHashFormat, KvQuerySemantics,
-        PoolDescriptor, PoolRelayIdentity, WorkerRole,
+        ModelTarget, PoolDescriptor, PoolRelayIdentity, WorkerRole,
     };
     use crate::topology::{TopologyEntry, TopologyReadinessState};
 
@@ -587,8 +587,11 @@ mod tests {
         PoolDescriptor::new(
             ProducerIdentity::new(pool_id, 5, 7, format),
             EndpointId::from(format!("{namespace}.worker.generate").as_str()),
-            Arc::from([CanonicalModelRegistration::new(
-                CanonicalModelId::new(model).unwrap(),
+            Arc::from([CanonicalModelRegistration::with_target(
+                CanonicalModelId::new(model).unwrap().clone(),
+                ModelTarget::Base {
+                    base_model: CanonicalModelId::new(model).unwrap(),
+                },
                 Vec::new(),
             )]),
             KvQuerySemantics::new(16, KvQueryHashFormat::DynamoStandardV1).unwrap(),

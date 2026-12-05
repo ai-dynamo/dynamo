@@ -13,16 +13,18 @@ use crate::{
         service_v2::{self, HttpService},
     },
 };
+use dynamo_discovery::types::openai::chat_completions::{
+    NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+};
 use dynamo_discovery::{
     ChatEngineFactoryCallback, ModelManager, ModelUpdate, ModelWatcher,
     engines::StreamingEngineAdapter,
 };
-use dynamo_frontend_protocols::types::openai::chat_completions::{
-    NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-};
 use dynamo_model_card::{
-    endpoint_type::EndpointType, local_model::runtime_config::TokenizerBackend,
-    model_type::ModelType, router_config::RouterConfig,
+    endpoint_type::EndpointType,
+    local_model::{NativeParserOverrides, runtime_config::TokenizerBackend},
+    model_type::ModelType,
+    router_config::RouterConfig,
 };
 use dynamo_router_host::plugins::RouterPluginBuilder;
 use dynamo_runtime::DistributedRuntime;
@@ -273,6 +275,7 @@ async fn run_with_router_plugins(
                 local_model_path,
                 model.runtime_config().tokenizer_backend,
                 model.runtime_config().tokenizer_fallback_enabled,
+                model.native_parser_overrides().clone(),
                 generate_engine_capabilities,
                 systemone_enabled,
                 plugins,
@@ -361,6 +364,7 @@ async fn run_watcher(
     local_model_path: Option<PathBuf>,
     tokenizer_backend: Option<TokenizerBackend>,
     tokenizer_fallback_enabled: Option<bool>,
+    native_parser_overrides: NativeParserOverrides,
     generate_engine_capabilities: Vec<&'static str>,
     systemone_enabled: bool,
     plugins: RouterPluginBuilder,
@@ -387,6 +391,7 @@ async fn run_watcher(
     watch_obj.set_local_model_path(local_model_path);
     watch_obj.set_tokenizer_backend(tokenizer_backend);
     watch_obj.set_tokenizer_fallback_enabled(tokenizer_fallback_enabled);
+    watch_obj.set_native_parser_overrides(native_parser_overrides);
     watch_obj.set_generate_engine_capabilities(generate_engine_capabilities);
     watch_obj.set_systemone_enabled(systemone_enabled);
     tracing::debug!("Waiting for remote model");
@@ -430,10 +435,7 @@ fn update_http_endpoints(service: Arc<HttpService>, model_type: ModelUpdate) -> 
     match model_type {
         ModelUpdate::Added(card) => {
             // Handle all supported endpoint types, not just the first one
-            for endpoint_type in card
-                .model_type
-                .as_endpoint_types_with_anthropic(service.anthropic_api_enabled())
-            {
+            for endpoint_type in card.model_type.as_endpoint_types() {
                 service.enable_model_endpoint(endpoint_type, true)?;
             }
         }
@@ -447,9 +449,7 @@ fn update_http_endpoints(service: Arc<HttpService>, model_type: ModelUpdate) -> 
                 .into_iter()
                 .filter(|unit| !manager.has_models_of_type(*unit))
                 .fold(ModelType::empty(), |vacated, unit| vacated | unit);
-            for endpoint_type in
-                vacated.as_endpoint_types_with_anthropic(service.anthropic_api_enabled())
-            {
+            for endpoint_type in vacated.as_endpoint_types() {
                 service.enable_model_endpoint(endpoint_type, false)?;
             }
         }
@@ -484,7 +484,7 @@ fn update_model_metrics(
 mod tests {
     use super::*;
     use dynamo_discovery::engines::make_echo_engine;
-    use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+    use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
     use dynamo_kv_router::config::KvRouterConfig;
     use dynamo_model_card::model_card::{LoraInfo, ModelDeploymentCard};
 
@@ -635,6 +635,7 @@ mod tests {
         update_http_endpoints(service.clone(), ModelUpdate::Added(adapter_card.clone())).unwrap();
         assert!(service.model_endpoint_enabled(EndpointType::Chat));
         assert!(service.model_endpoint_enabled(EndpointType::Responses));
+        assert!(service.model_endpoint_enabled(EndpointType::AnthropicMessages));
 
         // The watcher drops the model from the manager before it emits the removal,
         // so the frontend observes the post-removal catalog.
@@ -648,6 +649,10 @@ mod tests {
             service.model_endpoint_enabled(EndpointType::Responses),
             "unloading one adapter must leave /v1/responses serving the base model"
         );
+        assert!(
+            service.model_endpoint_enabled(EndpointType::AnthropicMessages),
+            "unloading one adapter must leave /v1/messages serving the base model"
+        );
 
         manager.remove_model("base-model");
         update_http_endpoints(service.clone(), ModelUpdate::Removed(base_card)).unwrap();
@@ -658,6 +663,10 @@ mod tests {
         assert!(
             !service.model_endpoint_enabled(EndpointType::Responses),
             "removing the last chat model must disable /v1/responses"
+        );
+        assert!(
+            !service.model_endpoint_enabled(EndpointType::AnthropicMessages),
+            "removing the last chat model must disable /v1/messages"
         );
     }
 }

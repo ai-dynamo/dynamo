@@ -477,7 +477,7 @@ impl
             return next.generate(context.map(|_| req)).await;
         }
 
-        crate::routing_policy::check_stage(&req, crate::routing_policy::ExecutionStage::Prefill)?;
+        crate::lora_routing::check_stage(&req, dynamo_lora::policy::Stage::Prefill)?;
 
         let session_affinity = context
             .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
