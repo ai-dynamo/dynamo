@@ -6349,6 +6349,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gp-sim"
+version = "1.9.0"
+dependencies = [
+ "aisim-core",
+ "anyhow",
+ "gp-schema",
+ "gp-traffic",
+ "rayon",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "gp-traffic"
 version = "1.9.0"
 dependencies = [

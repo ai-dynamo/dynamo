@@ -83,6 +83,7 @@ members = [
     "deploy/inference-gateway/sidecar",
     "global-planner/crates/gp-schema",
     "global-planner/crates/gp-traffic",
+    "global-planner/crates/gp-sim",
 ]
 resolver = "3"
 
@@ -141,6 +142,7 @@ dynamo-global-router = { path = "lib/global/router", version = "1.9.0" }
 dynamo-global-router-store-dynamodb = { path = "lib/global/router-store-dynamodb", version = "1.9.0" }
 gp-schema = { path = "global-planner/crates/gp-schema", version = "1.9.0" }
 gp-traffic = { path = "global-planner/crates/gp-traffic", version = "1.9.0" }
+gp-sim = { path = "global-planner/crates/gp-sim", version = "1.9.0" }
 dynamo-http-server = { path = "lib/http-server", version = "1.9.0" }
 dynamo-memory = { path = "lib/memory", version = "1.9.0" }
 dynamo-mocker = { path = "lib/mocker", version = "1.9.0" }
@@ -258,6 +260,7 @@ axum-core = { version = "0.5.2" }
 hyper = { version = "=1.7.0" }
 hyper-util = { version = "=0.1.17" }
 mio = { version = "=1.2.2" }
+rayon = { version = "1.12.0" }
 tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = [
     "env-filter",
