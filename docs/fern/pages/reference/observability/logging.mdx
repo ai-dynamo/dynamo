@@ -63,6 +63,12 @@ For example, keep the default at `info` and enable trace output for the system-s
 export DYN_LOG='info,dynamo_runtime::system_status_server=trace'
 ```
 
+To log worker request receipt and completion with the request ID, enable DEBUG for ingress:
+
+```bash
+export DYN_LOG='info,dynamo_runtime::pipeline::network::ingress::push_handler=debug'
+```
+
 ## OTLP Export
 
 `OTEL_EXPORT_ENABLED=true` turns on OTLP export for both traces and logs by default. Configure a
