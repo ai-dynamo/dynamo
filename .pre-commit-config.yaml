@@ -246,6 +246,16 @@ repos:
       language: system
       files: ^scripts/check_action_pins\.py$
       pass_filenames: false
+    - id: check-removed-lib-dirs
+      name: Reject paths into the lib/ folders the domain-folder reorganization removed
+      entry: python3 scripts/check_removed_lib_dirs.py
+      language: system
+    - id: check-removed-lib-dirs-selftest
+      name: Self-test the removed-lib-folder matcher
+      entry: python3 scripts/check_removed_lib_dirs.py --test
+      language: system
+      files: ^scripts/check_removed_lib_dirs\.py$
+      pass_filenames: false
     - id: trtllm-system-site-pins
       name: Check the TensorRT-LLM system-site pin bounds and whiteouts
       entry: python3 tests/dependencies/test_system_site_pins.py
