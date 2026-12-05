@@ -1,40 +1,38 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Realtime (bidirectional) handler backed by vLLM-Omni's streaming engine.
+"""Realtime (bidirectional) handler backed by vLLM-Omni duplex sessions.
 
 This handler expects ``request_stream`` to yield ``RealtimeClientEvent`` frames.
+Each committed utterance runs in its own engine-resident duplex session
+(``DuplexOmni.open_session``): the session opens on the turn's first
+``input_audio_buffer.append`` (or its ``commit``) and closes once the commit is
+answered. Turns therefore share no conversation history, as before duplex
+sessions. A connection holds one of the engine's session slots from its first
+event until it ends, so another connection cannot take the slot between turns.
 
-Turn model:
+Client events:
 
-  * ``session.update``            -> ``session.updated`` echoing the session;
-    also captures the requested ``output_modalities`` for later turns.
-  * ``input_audio_buffer.append`` -> base64 PCM16 chunk decoded to a float32
-    waveform and queued for the turn's audio stream. The first ``append`` (or
-    ``commit``) opens the turn and the engine begins draining audio.
-  * ``input_audio_buffer.commit`` -> a final ``commit`` closes the audio stream
-    so the engine drains and produces the response.
+  * ``session.update``            -> stored for the connection's sessions and
+    applied to an open one, then ``session.updated`` echoing it. Settings
+    vLLM-Omni or the open session refuses get an ``error`` and are not
+    stored. When the
+    client sets no output modalities, the worker's ``--output-modalities``
+    apply. ``turn_detection`` is dropped: server VAD stays off.
+  * ``input_audio_buffer.append`` -> base64 PCM16 chunk, validated and appended
+    to the turn's session at 16 kHz.
+  * ``input_audio_buffer.commit`` -> commits the buffered audio, asks for a
+    response and forwards it. ``final: false`` keeps the input open.
+  * ``input_audio_buffer.clear``  -> discards uncommitted input.
 
-Turns run concurrently -- a commit's turn drives the engine as soon as it opens
--- but their responses are forwarded to the client in turn order: each turn
-buffers its server events, and a later turn's buffer is held until the previous
-turn's response completes. Responses never interleave and each is identified by
-its ``response_id``.
-
-Each turn emits ``response.created`` -> ``response.output_audio.delta``* (+
-optional ``response.output_audio_transcript.delta`` for the thinker text) ->
-``response.output_audio.done`` -> ``response.done``. These are the OpenAI-spec
-event names the frontend's typed reader requires, which differ from
-vLLM-Omni's own ``response.audio.delta`` / ``transcription.delta`` names; the
-PCM16 and cumulative-vs-delta waveform handling below is ported from
-vLLM-Omni's ``realtime_connection.py`` and only the event tags change.
-
-Limitations (MVP): each ``input_audio_buffer.commit`` is transcribed and
-answered independently -- a turn's generation is seeded only by its own audio.
-Prior turns' transcripts/responses are not fed into later turns, and
-``conversation.item.*`` / ``response.create`` are accepted-and-ignored. This is
-a single-utterance transcribe-and-respond bridge, not a stateful multi-turn
-dialogue.
+Turns run one at a time in commit order: client events that arrive during a
+response wait until the turn ends, so responses never interleave. Each response
+emits ``response.created`` -> ``response.output_audio.delta``* (+
+``response.output_audio_transcript.delta`` for the model's text) ->
+``response.output_audio.done`` -> ``response.done``. A failed response emits
+``error`` and ``response.done(status=failed)``; a commit the session refuses
+emits ``error`` alone. ``conversation.item.*``, ``response.create`` and
+``response.cancel`` are accepted and ignored.
 """
 
 from __future__ import annotations
@@ -42,198 +40,50 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-import uuid
-from collections.abc import Mapping
-from typing import Any, AsyncGenerator, Optional, Sequence
+from typing import Any, AsyncGenerator, Awaitable, Sequence
 
 import numpy as np
+from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.events import (
+    AudioDelta,
+    AudioDone,
+    ErrorEvent,
+    ResponseCreated,
+    ResponseDone,
+    SessionHeartbeatAck,
+    TextDelta,
+    TranscriptDelta,
+)
+from vllm_omni.engine.duplex.messages import DuplexSessionError
 
 from dynamo._core import Context
 
 from ..realtime import events as realtime_events
-from ..realtime.connection import RealtimeConnection, RealtimeTurn, drain_queue
-from ..realtime.factories import StreamingInputFactory
 from ..realtime.handlers.transcription import MAX_AUDIO_CHUNK_BYTES
 
 logger = logging.getLogger(__name__)
 
+# The PCM16 input rate of an OpenAI Realtime session; it is what
+# ``realtime_audio_client.py`` sends and the duplex session's default.
+INPUT_SAMPLE_RATE_HZ = 16_000
+# Server events buffered per connection before the session's event reader waits
+# for the client to catch up.
+MAX_PENDING_SERVER_EVENTS = 256
+GENERATION_ERROR_CODE = "omni_generation_error"
+CAPACITY_ERROR_CODE = "resource_exhausted"
+# Responses always report audio output, as they did before duplex sessions.
+RESPONSE_OUTPUT_MODALITIES = ["audio"]
 
-class Turn(RealtimeTurn):
-    """One request->response cycle: a committed span of input audio and the
-    single OpenAI-spec ``response`` it produces.
 
-    Owns its engine drive and output extraction (``drive_engine``: it feeds its
-    buffered audio into the engine and yields ``(transcript, audio_chunks)`` per
-    step); ``RealtimeOmniHandler`` orchestrates turns and translates those into
-    OpenAI-spec server events (see ``RealtimeOmniHandler.run_turn``).
-
-    Fields: ``response_id`` / ``item_id`` tag every event of this turn;
-    ``audio_queue`` carries the float32 input (``None`` = end of input);
-    ``audio_ref`` tracks the last emitted waveform so cumulative engine outputs
-    are de-duplicated into true deltas; ``output_modalities`` is snapshotted from
-    the latest ``session.update``; ``task`` runs the turn's processing;
-    ``events`` buffers its server events for in-order forwarding (``None`` = end
-    of the turn's response).
-    """
-
-    def __init__(
-        self,
-        *,
-        engine_client: Any,
-        streaming_input_factory: StreamingInputFactory,
-        default_sampling_params_list: Optional[Sequence[Any]] = None,
-        output_modalities: list[str] | None = None,
-    ) -> None:
-        super().__init__()
-        self.response_id = f"resp_{uuid.uuid4().hex}"
-        self.item_id = f"item_{uuid.uuid4().hex}"
-        # Unbounded on purpose: filled by non-blocking put_nowait so the inbound
-        # demux never stalls control events (commit/clear/session.update) behind
-        # audio backpressure; paced by the client's input rate and drained by the
-        # engine.
-        self.audio_queue: asyncio.Queue[Optional[np.ndarray]] = asyncio.Queue()
-        self.audio_ref: np.ndarray | None = None
-        # This turn's server events, forwarded to the client in turn order by
-        # ``RealtimeOmniHandler.generate`` (``None`` = end of response). Bounded
-        # so a turn waiting for its forwarding slot exerts backpressure on its
-        # own engine drive rather than buffering unbounded.
-        self.output_modalities = output_modalities
-        self._engine_client = engine_client
-        self._streaming_input_factory = streaming_input_factory
-        self._default_sampling_params_list = default_sampling_params_list
-
-    async def drive_engine(
-        self,
-    ) -> AsyncGenerator[tuple[str | None, list[np.ndarray] | None], None]:
-        """Feed this turn's buffered audio into the engine and yield, per engine
-        step, the extracted ``(transcript, audio_chunks)`` -- either element is
-        ``None`` when that step produced none.
-
-        The float32 ``audio_stream`` (ending on the ``None`` sentinel) and an
-        ``input_stream`` token queue are handed to the streaming-input factory
-        (``transcribe_realtime``), whose ``StreamingInput`` generator drives
-        ``AsyncOmni.generate``.
-        """
-
-        # build input stream generator
-        async def audio_stream() -> AsyncGenerator[np.ndarray, None]:
-            while True:
-                waveform = await self.audio_queue.get()
-                if waveform is None:
-                    return
-                yield waveform
-
-        input_stream: asyncio.Queue[list[int]] = asyncio.Queue()
-        streaming_input_gen = self._streaming_input_factory(
-            audio_stream(), input_stream
-        )
-
-        generate_kwargs: dict[str, Any] = {
-            "prompt": streaming_input_gen,
-            "request_id": self.response_id,
-        }
-        if self._default_sampling_params_list is not None:
-            generate_kwargs["sampling_params_list"] = list(
-                self._default_sampling_params_list
-            )
-        # Client-requested output modalities (session.update) select the final
-        # pipeline stage: include "audio" to drive the talker. Omitted ->
-        # AsyncOmni.generate uses the engine's launch-time default.
-        if self.output_modalities is not None:
-            generate_kwargs["output_modalities"] = self.output_modalities
-
-        # drive the engine
-        async for output in self._engine_client.generate(**generate_kwargs):
-            token_ids = self.thinker_token_ids(output)
-            if token_ids:
-                input_stream.put_nowait(token_ids)
-            transcript = self.extract_transcript(output) or None
-            audio_chunks = self.extract_audio_chunks(output) or None
-            yield transcript, audio_chunks
-
-        # Generation done: release the cumulative reference waveform. It only
-        # de-dups deltas within this drive; nothing client-bound survives on it
-        # (the deltas are already encoded into the queued events), and for long
-        # voice sessions a ~10 MB/turn float32 buffer pinned per turn adds up.
-        self.audio_ref = None
-
-    @staticmethod
-    def thinker_token_ids(output: Any) -> list[int]:
-        """Stage-0 (thinker) per-step token ids to feed back to the talker."""
-        if getattr(output, "stage_id", None) != 0:
-            return []
-        outputs = getattr(output, "outputs", None)
-        if not outputs:
-            return []
-        token_ids = getattr(outputs[0], "token_ids", None)
-        return list(token_ids) if token_ids else []
-
-    @staticmethod
-    def extract_transcript(output: Any) -> str:
-        """Pull incremental thinker text from a stage-0 LLM output, if any."""
-        if getattr(output, "stage_id", None) != 0:
-            return ""
-        outputs = getattr(output, "outputs", None)
-        if not outputs:
-            return ""
-        return getattr(outputs[0], "text", "") or ""
-
-    def extract_audio_chunks(self, output: Any) -> list[np.ndarray]:
-        """Extract per-step audio deltas from an engine output.
-
-        Audio lives in ``output.multimodal_output['audio'|'model_outputs']`` as a
-        float32 waveform (or list of them). The payload is a ``Mapping`` -- a
-        ``MultimodalPayload`` or a plain dict, depending on what the step
-        attached -- so read it through that interface, not a concrete type. Some
-        engine paths emit a growing cumulative waveform; ``waveform_to_deltas``
-        reconciles both shapes against ``self.audio_ref`` so the client never
-        hears duplicates.
-        """
-        mm = getattr(output, "multimodal_output", None)
-        if not isinstance(mm, Mapping):
-            return []
-
-        raw_audio = mm.get("audio" if "audio" in mm else "model_outputs")
-        if raw_audio is None:
-            return []
-
-        if isinstance(raw_audio, (list, tuple)):
-            if not raw_audio:
-                return []
-            arr = tensor_to_numpy(raw_audio[-1])
-        else:
-            arr = tensor_to_numpy(raw_audio)
-
-        if arr is None or arr.size == 0:
-            return []
-        return self.waveform_to_deltas(arr)
-
-    def waveform_to_deltas(self, arr: np.ndarray) -> list[np.ndarray]:
-        """Convert one streaming PCM f32 chunk into incremental piece(s)."""
-        if arr.size == 0:
-            return []
-        ref = self.audio_ref
-        if ref is None:
-            self.audio_ref = arr.copy()
-            return [arr]
-        if numpy_audio_prefix_match(ref, arr):
-            delta = arr[ref.shape[0] :]
-            self.audio_ref = arr.copy()
-            return [delta] if delta.size > 0 else []
-        # True per-step delta (not a prefix extension of what we have seen). The
-        # growing concat makes this O(n^2) over a response, but per-response audio
-        # is bounded (seconds); kept to mirror vLLM-Omni's realtime_connection.
-        self.audio_ref = np.concatenate([ref, arr])
-        return [arr]
+class SessionUnavailable(Exception):
+    """No session slot or engine session for this connection; it ends."""
 
 
 class RealtimeOmniHandler:
-    """Bridge OpenAI Realtime client events to vLLM-Omni streaming generation.
+    """Bridge OpenAI Realtime client events to vLLM-Omni duplex sessions.
 
-    Owns the per-connection orchestration (event demux, concurrent turns whose
-    responses are forwarded in turn order) and the conversion between the
-    realtime API and model output: it drives each ``Turn``'s engine generation
-    and translates the engine's stage outputs into OpenAI-spec server events.
+    ``engine_client`` is a ``DuplexOmni``; ``open_session`` and its
+    ``duplex_session_config.max_sessions`` are used.
     """
 
     def __init__(
@@ -241,165 +91,149 @@ class RealtimeOmniHandler:
         *,
         engine_client: Any,
         model_name: str,
-        streaming_input_factory: StreamingInputFactory,
-        default_sampling_params_list: Optional[Sequence[Any]] = None,
+        default_output_modalities: Sequence[str] | None = None,
         emit_transcript: bool = True,
-        max_concurrent_turns: int = 8,
     ) -> None:
         self.engine_client = engine_client
         self.model_name = model_name
-        self._streaming_input_factory = streaming_input_factory
-        self._default_sampling_params_list = default_sampling_params_list
-        self._emit_transcript = emit_transcript
-        # Upper bound on in-flight turns per connection: the pump blocks before
-        # opening a new turn once this many are running, so a pipelining or
-        # abusive client cannot spawn unbounded concurrent engine generations.
-        self._max_concurrent_turns = max_concurrent_turns
-
-    def new_turn(self, output_modalities: list[str] | None) -> Turn:
-        return Turn(
-            engine_client=self.engine_client,
-            streaming_input_factory=self._streaming_input_factory,
-            default_sampling_params_list=self._default_sampling_params_list,
-            output_modalities=output_modalities,
+        self._default_output_modalities = (
+            [m.lower() for m in default_output_modalities]
+            if default_output_modalities
+            else None
         )
+        self.emit_transcript = emit_transcript
+        # Connections holding a session slot, capped at the engine's session limit.
+        # A connection keeps its slot between turns, with no engine session open.
+        self.max_connections: int = engine_client.duplex_session_config.max_sessions
+        self._connections = 0
 
-    async def run_turn(self, turn: Turn, context: Context) -> None:
-        """Drive one turn's engine generation and buffer its server events.
+    def reserve_slot(self) -> bool:
+        if self._connections >= self.max_connections:
+            return False
+        self._connections += 1
+        return True
 
-        Events are appended to ``turn.events`` rather than sent to the client
-        directly; ``generate`` forwards each turn's buffer in turn order, so
-        turns may run concurrently while their responses never interleave. A
-        ``None`` sentinel is always appended last to mark the turn's response
-        complete and let the forwarder advance to the next turn.
-        """
-        events = turn.events
-        try:
-            await events.put(self.response_created_event(turn))
-
-            sent_audio = False
-            async for transcript, audio_chunks in turn.drive_engine():
-                if context.is_stopped():
-                    break
-
-                if transcript and self._emit_transcript:
-                    await events.put(self.transcript_delta_event(turn, transcript))
-
-                for chunk in audio_chunks or ():
-                    sent_audio = True
-                    await events.put(self.audio_delta_event(turn, chunk))
-
-            if context.is_stopped():
-                # Connection torn down mid-turn; don't claim a completed response.
-                return
-
-            if sent_audio:
-                await events.put(self.audio_done_event(turn))
-            await events.put(self.response_done_event(turn))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - surface engine errors on the wire
-            logger.exception("realtime omni turn failed: %s", exc)
-            # The top-level ``error`` event carries the human-readable message but
-            # no ``response_id``, so also close the dangling in-progress response
-            # with a terminal ``response.done(status=failed)`` -- that event
-            # carries the id, so the client can correlate and the response reaches
-            # a terminal state instead of hanging.
-            await events.put(self.error_event(exc))
-            await events.put(self.response_failed_event(turn))
-
-    # -- response lifecycle events --------------------------------------------
-
-    def response_created_event(self, turn: Turn) -> dict:
-        return realtime_events.response_created_event(
-            turn.response_id,
-            output_modalities=["audio"],
-        )
-
-    def response_done_event(self, turn: Turn) -> dict:
-        return realtime_events.response_done_event(
-            turn.response_id,
-            output_modalities=["audio"],
-        )
-
-    def response_failed_event(self, turn: Turn) -> dict:
-        return realtime_events.response_failed_event(
-            turn.response_id,
-            output_modalities=["audio"],
-            code="omni_generation_error",
-        )
-
-    def error_event(self, exc: Exception) -> dict:
-        return realtime_events.server_error_event(
-            "omni_generation_error",
-            str(exc),
-        )
-
-    # -- output translation (ported from vllm-omni realtime_connection.py) ----
-
-    def audio_delta_event(self, turn: Turn, chunk: np.ndarray) -> dict:
-        return realtime_events.response_output_audio_delta_event(
-            turn.response_id,
-            turn.item_id,
-            pcm16_b64(chunk),
-        )
-
-    def audio_done_event(self, turn: Turn) -> dict:
-        return realtime_events.response_output_audio_done_event(
-            turn.response_id,
-            turn.item_id,
-        )
-
-    def transcript_delta_event(self, turn: Turn, delta: str) -> dict:
-        return realtime_events.response_output_audio_transcript_delta_event(
-            turn.response_id,
-            turn.item_id,
-            delta,
-        )
+    def release_slot(self) -> None:
+        self._connections -= 1
 
     async def generate(
         self, request_stream: AsyncGenerator[Any, None], context: Context
     ) -> AsyncGenerator[dict, None]:
-        """Serve one realtime connection through the shared turn lifecycle."""
-        session_output_modalities: list[str] | None = None
-        connection = RealtimeConnection[Turn](
-            context=context,
-            run_turn=self.run_turn,
-            max_concurrent_turns=self._max_concurrent_turns,
+        """Serve one realtime connection until its input ends and its last
+        committed turn is answered, or until the context stops."""
+        connection = SessionConnection(self, context)
+        pump = asyncio.create_task(connection.pump(request_stream))
+        try:
+            while (event := await connection.out.get()) is not None:
+                yield event
+            await pump
+        finally:
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+            # Shielded so a second cancellation cannot leak the engine session.
+            await asyncio.shield(connection.close())
+
+    def session_config(self, session: dict) -> dict:
+        """The client's ``session`` object, with the worker's default output
+        modalities when the client chose none."""
+        config = dict(session)
+        if (
+            self._default_output_modalities is not None
+            and parse_output_modalities(config) is None
+        ):
+            config["output_modalities"] = list(self._default_output_modalities)
+        return config
+
+    def validate_session(self, session: dict) -> None:
+        """Raise ``DuplexConfigError`` (a ``ValueError``) if vLLM-Omni would
+        refuse to open a session with these settings."""
+        DuplexSessionConfig.from_realtime(
+            self.session_config(session), model=self.model_name
         )
 
-        def new_turn() -> Turn:
-            return self.new_turn(session_output_modalities)
 
-        def close_turn(turn: Turn) -> None:
-            turn.audio_queue.put_nowait(None)
+class SessionConnection:
+    """One realtime connection; each committed turn gets a fresh duplex session."""
 
-        async def handle_event(
-            client_event: Any,
-            connection: RealtimeConnection[Turn],
-        ) -> None:
-            nonlocal session_output_modalities
-            event_type = (
-                client_event.get("type") if isinstance(client_event, dict) else None
-            )
+    def __init__(self, handler: RealtimeOmniHandler, context: Context) -> None:
+        self._handler = handler
+        self._context = context
+        # Server events in send order; ``None`` ends the connection.
+        self.out: asyncio.Queue[dict | None] = asyncio.Queue(
+            maxsize=MAX_PENDING_SERVER_EVENTS
+        )
+        self._has_slot = False
+        # The client's session settings, merged across ``session.update``.
+        self._config: dict = {}
+        # The current turn's session and the task forwarding its events.
+        self._session: Any = None
+        self._reader: asyncio.Task[None] | None = None
+        # Engine session closes still running; the slot waits for them.
+        self._closing: set[asyncio.Task[None]] = set()
+        self._update_adopted: asyncio.Future[bool] | None = None
+        self._update_refused = False
+        # Set once the turn's commit is answered (or its session ends).
+        self._turn_done = asyncio.Event()
+        self._commit_sent = False
+        self._response_created = False
+        self._response_id: str | None = None
+        self._response_has_audio = False
+        self._response_reported_error = False
 
-            if event_type == "session.update":
-                session = client_event.get("session")
-                modalities = parse_output_modalities(session)
-                if modalities is not None:
-                    session_output_modalities = modalities
-                connection.emit(realtime_events.session_updated_event(session))
-            elif event_type == "input_audio_buffer.append":
-                turn = await connection.ensure_turn(new_turn)
-                audio_b64 = client_event.get("audio", "")
-                waveform = decode_pcm16(audio_b64)
-                if waveform is not None:
-                    turn.audio_queue.put_nowait(waveform)
-                elif audio_b64:
-                    # A non-empty payload that decoded to nothing was rejected.
-                    # Say so: a silently dropped chunk leaves the client with a
-                    # session that completes and produces no audio.
-                    connection.emit(
+    async def pump(self, request_stream: AsyncGenerator[Any, None]) -> None:
+        """Apply client events in order; each commit runs its turn to the end."""
+        error: Exception | None = None
+        try:
+            async for client_event in request_stream:
+                if self._context.is_stopped():
+                    break
+                await self.handle(client_event)
+        except SessionUnavailable:
+            pass
+        except Exception as exc:  # noqa: BLE001 - re-raised after the end marker
+            error = exc
+        # Not in a ``finally``: a cancelled pump has no reader left, and a put
+        # into a full queue would never return.
+        await self.out.put(None)
+        if error is not None:
+            raise error
+
+    async def handle(self, client_event: Any) -> None:
+        event_type = (
+            client_event.get("type") if isinstance(client_event, dict) else None
+        )
+        if not self._has_slot:
+            await self.reserve_slot()
+        if event_type == "session.update":
+            session = client_event.get("session")
+            patch = with_one_output_modalities_key(without_turn_detection(session))
+            config = merge_session_settings(self._config, patch)
+            try:
+                self._handler.validate_session(config)
+            except (TypeError, ValueError) as exc:
+                # Keep the last accepted settings; the next session opens with them.
+                await self.out.put(
+                    realtime_events.invalid_request_error_event(
+                        getattr(exc, "code", None) or "invalid_session",
+                        str(exc),
+                        client_event_id=client_event.get("event_id"),
+                    )
+                )
+                return
+            if self._session is not None and not self._session.closed and patch:
+                if not await self.update_session(self._session, patch):
+                    # The session's own ``error`` has been forwarded.
+                    return
+            self._config = config
+            await self.out.put(realtime_events.session_updated_event(session))
+        elif event_type == "input_audio_buffer.append":
+            audio_b64 = client_event.get("audio", "")
+            pcm16 = decode_pcm16(audio_b64)
+            if pcm16 is None:
+                if audio_b64:
+                    # A non-empty payload that decoded to nothing was rejected: say so,
+                    # or the session completes with no audio and no error.
+                    await self.out.put(
                         realtime_events.invalid_request_error_event(
                             "invalid_audio",
                             "audio must be a base64-encoded PCM16 chunk of at "
@@ -407,36 +241,471 @@ class RealtimeOmniHandler:
                             client_event_id=client_event.get("event_id"),
                         )
                     )
-            elif event_type == "input_audio_buffer.commit":
-                turn = await connection.ensure_turn(new_turn)
-                # A bare commit closes the input; final=false keeps it open.
-                if client_event.get("final", True):
-                    turn.audio_queue.put_nowait(None)
-                    connection.finish_active_turn()
-            elif event_type == "input_audio_buffer.clear":
-                # Clear discards buffered input without cancelling an in-flight
-                # response. A committed turn is no longer active, so this no-ops.
-                active_turn = connection.active_turn
-                if active_turn is not None:
-                    drain_queue(active_turn.audio_queue)
-            else:
-                # Events not used by the current MVP remain non-fatal.
-                logger.debug("realtime omni: ignoring client event %s", event_type)
+                return
+            session = await self.ensure_session()
+            await session.append_audio(
+                pcm16, format="pcm16", sample_rate_hz=INPUT_SAMPLE_RATE_HZ
+            )
+        elif event_type == "input_audio_buffer.commit":
+            # A bare commit closes the input; final=false keeps it open.
+            if not client_event.get("final", True):
+                return
+            await self.run_turn(await self.ensure_session())
+        elif event_type == "input_audio_buffer.clear":
+            # Discards uncommitted input. Committed turns have already been
+            # answered: a commit runs its turn before the next event.
+            if self._session is not None and not self._session.closed:
+                await self._session.clear_input()
+        else:
+            # Events not used by this bridge remain non-fatal.
+            logger.debug("realtime omni: ignoring client event %s", event_type)
 
-        async for event in connection.generate(
-            request_stream,
-            handle_event=handle_event,
-            close_active_turn=close_turn,
-        ):
-            yield event
+    async def update_session(self, session: Any, patch: dict) -> bool:
+        """Apply ``patch`` to the open session; ``False`` if it refused it.
+
+        The session answers an update with ``session.updated`` or ``error``
+        before it acknowledges the heartbeat sent after it. Each update waits
+        for its own heartbeat, so a later update cannot see an earlier answer.
+        """
+        self._update_refused = False
+        adopted = self._update_adopted = asyncio.get_running_loop().create_future()
+        try:
+            await session.update(patch)
+            await session.heartbeat()
+            if not await self.wait_unless_stopped(adopted):
+                raise SessionUnavailable
+            return adopted.result()
+        finally:
+            self._update_adopted = None
+
+    async def reserve_slot(self) -> None:
+        if not self._handler.reserve_slot():
+            message = (
+                "duplex session capacity exhausted: "
+                f"limit={self._handler.max_connections}"
+            )
+            logger.warning("realtime omni [%s]: %s", self._context.id(), message)
+            await self.out.put(
+                realtime_events.server_error_event(CAPACITY_ERROR_CODE, message)
+            )
+            raise SessionUnavailable
+        self._has_slot = True
+
+    async def ensure_session(self) -> Any:
+        """The current turn's session, opened on first use."""
+        if self._session is not None and self._session.closed:
+            # The engine ended it (idle expiry); its input is gone.
+            await self.close_session()
+        if self._session is None:
+            await self.open()
+        return self._session
+
+    async def open(self) -> None:
+        config = self._handler.session_config(self._config)
+        try:
+            self._session = await self._handler.engine_client.open_session(config)
+        except Exception as exc:  # noqa: BLE001 - reported on the wire
+            # Includes the engine's session limit (``resource_exhausted``).
+            logger.warning(
+                "realtime omni [%s]: could not open a duplex session: %s",
+                self._context.id(),
+                exc,
+            )
+            code = getattr(exc, "code", None) or "omni_session_error"
+            if isinstance(exc, ValueError):
+                error = realtime_events.invalid_request_error_event(code, str(exc))
+            else:
+                error = realtime_events.server_error_event(code, str(exc))
+            await self.out.put(error)
+            raise SessionUnavailable from exc
+        self._turn_done.clear()
+        self._commit_sent = False
+        self._response_created = False
+        self._reader = asyncio.create_task(self.read_events(self._session))
+
+    async def run_turn(self, session: Any) -> None:
+        """Commit the turn, forward its answer, then close its session."""
+        self._commit_sent = True
+        try:
+            # Without server VAD the session answers a commit only when asked.
+            await session.commit(create_response=True)
+            # Commands run in order and a responding commit emits ``response.created``,
+            # so once this is acknowledged a commit without a response has been answered.
+            await session.heartbeat()
+            await self.wait_turn_done()
+        except DuplexSessionError as exc:
+            await self.fail_response(str(exc))
+            raise SessionUnavailable from exc
+        finally:
+            await self.close_session()
+
+    async def wait_turn_done(self) -> None:
+        """Wait until the turn's commit is answered or the context stops."""
+        await self.wait_unless_stopped(self._turn_done.wait())
+
+    async def wait_unless_stopped(self, waiter: Awaitable[Any]) -> bool:
+        """Await ``waiter``; ``False`` if the context stops first.
+
+        A silent engine must not hold the connection's slot after a stop.
+        """
+        if self._context.is_stopped():
+            waiter = asyncio.ensure_future(waiter)
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+            return False
+        task = asyncio.ensure_future(waiter)
+        stopped = asyncio.ensure_future(self._context.async_killed_or_stopped())
+        try:
+            await asyncio.wait((task, stopped), return_when=asyncio.FIRST_COMPLETED)
+            return task.done()
+        finally:
+            for future in (task, stopped):
+                if not future.done():
+                    future.cancel()
+            await asyncio.gather(task, stopped, return_exceptions=True)
+
+    async def read_events(self, session: Any) -> None:
+        """Forward the session's ordered events as OpenAI-spec server events."""
+        try:
+            async for event in session.events():
+                if self._context.is_stopped():
+                    return
+                self.settle_update(event)
+                for server_event in self.translate(event):
+                    await self.out.put(server_event)
+                # After the puts, so the turn's events are queued before the
+                # session closes.
+                if self.answers_commit(event):
+                    self._turn_done.set()
+            # The engine closed the session mid-response (engine death or a runtime
+            # failure); the stream ends without an error event.
+            reason = getattr(session, "close_reason", None) or "closed"
+            message = f"duplex session ended during the response: {reason}"
+            await self.fail_response(message)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - surface engine errors on the wire
+            logger.exception(
+                "realtime omni [%s]: session failed: %s", self._context.id(), exc
+            )
+            await self.fail_response(str(exc))
+        finally:
+            self._response_id = None
+            self._turn_done.set()
+            # The session is gone; the next one opens with the stored settings.
+            if self._update_adopted is not None and not self._update_adopted.done():
+                self._update_adopted.set_result(True)
+
+    def settle_update(self, event: Any) -> None:
+        if self._update_adopted is None or self._update_adopted.done():
+            return
+        if isinstance(event, ErrorEvent):
+            self._update_refused = True
+        elif isinstance(event, SessionHeartbeatAck):
+            self._update_adopted.set_result(not self._update_refused)
+
+    async def fail_response(self, message: str) -> None:
+        """End the response in progress, if any, with ``error`` and
+        ``response.done(status=failed)``, so it reaches a terminal state.
+
+        A commit still waiting for ``response.created`` gets ``error`` alone.
+        """
+        if self._context.is_stopped():
+            return
+        if self._response_id is None:
+            if (
+                self._commit_sent
+                and not self._response_created
+                and not self._turn_done.is_set()
+            ):
+                logger.warning(
+                    "realtime omni [%s]: commit failed before a response: %s",
+                    self._context.id(),
+                    message,
+                )
+                await self.out.put(
+                    realtime_events.server_error_event(GENERATION_ERROR_CODE, message)
+                )
+            return
+        logger.warning(
+            "realtime omni [%s]: response %s failed: %s",
+            self._context.id(),
+            self._response_id,
+            message,
+        )
+        await self.out.put(
+            realtime_events.server_error_event(GENERATION_ERROR_CODE, message)
+        )
+        await self.out.put(self.response_failed_event(self._response_id))
+
+    def answers_commit(self, event: Any) -> bool:
+        if isinstance(event, ResponseDone):
+            return True
+        return (
+            isinstance(event, SessionHeartbeatAck)
+            and self._commit_sent
+            and not self._response_created
+        )
+
+    def translate(self, event: Any) -> list[dict]:
+        """Map one duplex session event to the server events the client gets.
+
+        Session-level events the client contract does not use
+        (``session.created``, ``input_audio_buffer.committed`` and others) map
+        to nothing.
+        """
+        if isinstance(event, ResponseCreated):
+            response_id = event.response_id or event.response.get("id")
+            self._response_created = True
+            self._response_id = response_id
+            self._response_has_audio = False
+            self._response_reported_error = False
+            return [
+                realtime_events.response_created_event(
+                    response_id, output_modalities=RESPONSE_OUTPUT_MODALITIES
+                )
+            ]
+        if isinstance(event, AudioDelta):
+            if not event.delta:
+                return []
+            self._response_has_audio = True
+            return [
+                realtime_events.response_output_audio_delta_event(
+                    event.response_id, event.item_id, event.delta
+                )
+            ]
+        if isinstance(event, (TranscriptDelta, TextDelta)):
+            if not event.delta or not self._handler.emit_transcript:
+                return []
+            return [
+                realtime_events.response_output_audio_transcript_delta_event(
+                    event.response_id, event.item_id, event.delta
+                )
+            ]
+        if isinstance(event, AudioDone):
+            if not self._response_has_audio:
+                return []
+            return [
+                realtime_events.response_output_audio_done_event(
+                    event.response_id, event.item_id
+                )
+            ]
+        if isinstance(event, ResponseDone):
+            response_id = event.response_id or event.response.get("id")
+            reported_error = self._response_reported_error
+            self._response_id = None
+            if event.status == "completed":
+                return [
+                    realtime_events.response_done_event(
+                        response_id, output_modalities=RESPONSE_OUTPUT_MODALITIES
+                    )
+                ]
+            message = f"response {response_id} ended with status {event.status}"
+            logger.warning("realtime omni [%s]: %s", self._context.id(), message)
+            # The ``error`` lacks a response id; the failed ``response.done`` carries it
+            # so the client can correlate the failure and the response ends.
+            failed = [self.response_failed_event(response_id)]
+            if reported_error:
+                return failed
+            return [
+                realtime_events.server_error_event(GENERATION_ERROR_CODE, message),
+                *failed,
+            ]
+        if isinstance(event, ErrorEvent):
+            logger.warning(
+                "realtime omni [%s]: session error %s: %s",
+                self._context.id(),
+                event.code,
+                event.message,
+            )
+            if self._response_id is not None:
+                self._response_reported_error = True
+            if getattr(event, "error_type", None) == "invalid_request_error":
+                return [
+                    realtime_events.invalid_request_error_event(
+                        event.code,
+                        event.message,
+                        client_event_id=event.related_event_id,
+                    )
+                ]
+            return [realtime_events.server_error_event(event.code, event.message)]
+        return []
+
+    @staticmethod
+    def response_failed_event(response_id: str) -> dict:
+        return realtime_events.response_failed_event(
+            response_id,
+            output_modalities=RESPONSE_OUTPUT_MODALITIES,
+            code=GENERATION_ERROR_CODE,
+        )
+
+    async def close_session(self) -> None:
+        """Stop reading and close the turn's session; never raises."""
+        # Read before the reader stops: its cleanup forgets the response.
+        in_response = self._response_id is not None
+        reader, session = self._reader, self._session
+        self._reader = self._session = None
+        try:
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+        finally:
+            # Shielded and in a ``finally``; ``close`` waits for it, so the
+            # session is closed before the slot is given back, even on cancel.
+            if session is not None and not session.closed:
+                closing = asyncio.create_task(
+                    self.close_engine_session(session, in_response)
+                )
+                self._closing.add(closing)
+                closing.add_done_callback(self._closing.discard)
+                await asyncio.shield(closing)
+
+    async def close_engine_session(self, session: Any, in_response: bool) -> None:
+        if in_response:
+            try:
+                await session.cancel_response()
+            except Exception as exc:  # noqa: BLE001 - the close below still runs
+                logger.warning(
+                    "realtime omni [%s]: cancelling the response failed: %s",
+                    self._context.id(),
+                    exc,
+                )
+        try:
+            await session.close(reason="client_close")
+        except Exception as exc:  # noqa: BLE001 - teardown must not raise
+            logger.warning(
+                "realtime omni [%s]: closing the duplex session failed: %s",
+                self._context.id(),
+                exc,
+            )
+
+    async def close(self) -> None:
+        """Close any open session and give back the slot; never raises."""
+        await self.close_session()
+        await asyncio.gather(*self._closing, return_exceptions=True)
+        if self._has_slot:
+            self._has_slot = False
+            self._handler.release_slot()
+
+
+def merge_session_settings(session: dict, patch: dict) -> dict:
+    """Apply a patch without dropping sibling audio settings."""
+    config = {**session, **patch}
+    previous_audio, audio_patch = session.get("audio"), patch.get("audio")
+    if isinstance(previous_audio, dict) and isinstance(audio_patch, dict):
+        audio = {**previous_audio, **audio_patch}
+        for direction in ("input", "output"):
+            previous, updated = previous_audio.get(direction), audio_patch.get(
+                direction
+            )
+            if isinstance(previous, dict) and isinstance(updated, dict):
+                audio[direction] = {**previous, **updated}
+                if direction == "input" and "noise_reduction" not in updated:
+                    audio[direction].pop("noise_reduction", None)
+        config["audio"] = audio
+    previous_extra, extra_patch = session.get("extra_body"), patch.get("extra_body")
+    if isinstance(previous_extra, dict) and isinstance(extra_patch, dict):
+        config["extra_body"] = {**previous_extra, **extra_patch}
+    output_patch = audio_patch.get("output") if isinstance(audio_patch, dict) else None
+    nested_format = (
+        output_patch.get("format") if isinstance(output_patch, dict) else None
+    )
+    flat_format = patch.get("output_audio_format") or patch.get("response_format")
+    output_fields = (
+        (
+            ("output_audio_format", "response_format"),
+            "format",
+            flat_format is not None or nested_format is not None,
+        ),
+        (
+            ("voice",),
+            "voice",
+            "voice" in patch
+            or isinstance(output_patch, dict)
+            and "voice" in output_patch,
+        ),
+        (
+            ("speed",),
+            "speed",
+            isinstance(patch.get("speed"), (int, float))
+            or isinstance(output_patch, dict)
+            and isinstance(output_patch.get("speed"), (int, float)),
+        ),
+    )
+    for flat_keys, nested_key, requested in output_fields:
+        if not requested:
+            continue
+        for key in flat_keys:
+            if key not in patch:
+                config.pop(key, None)
+        if not isinstance(output_patch, dict) or nested_key not in output_patch:
+            stored_audio = config.get("audio")
+            output = (
+                stored_audio.get("output") if isinstance(stored_audio, dict) else None
+            )
+            if (
+                isinstance(stored_audio, dict)
+                and isinstance(output, dict)
+                and nested_key in output
+            ):
+                output = dict(output)
+                output.pop(nested_key)
+                config["audio"] = {**stored_audio, "output": output}
+    token_keys = ("max_response_output_tokens", "max_output_tokens", "max_tokens")
+    if any(key in patch for key in token_keys):
+        for key in token_keys:
+            if key not in patch:
+                config.pop(key, None)
+    return config
+
+
+def without_turn_detection(session: Any) -> dict:
+    """The client's ``session`` object without its turn detection settings.
+
+    Server VAD is not supported here; passing ``turn_detection`` (or
+    ``audio.input.turn_detection``) on would turn on the engine's VAD,
+    auto-commit and barge-in.
+    """
+    if not isinstance(session, dict):
+        return {}
+    config = {key: value for key, value in session.items() if key != "turn_detection"}
+    audio = config.get("audio")
+    if not isinstance(audio, dict):
+        return config
+    audio_input = audio.get("input")
+    if isinstance(audio_input, dict) and "turn_detection" in audio_input:
+        audio_input = {
+            key: value for key, value in audio_input.items() if key != "turn_detection"
+        }
+        config["audio"] = {**audio, "input": audio_input}
+    return config
+
+
+def with_one_output_modalities_key(session: dict) -> dict:
+    """``session`` with its output modality selection under
+    ``output_modalities`` only.
+
+    vLLM-Omni reads ``modalities`` before ``output_modalities``, so storing
+    both spellings across updates would let an older selection win.
+    """
+    if "modalities" not in session and "output_modalities" not in session:
+        return session
+    modalities = parse_output_modalities(session)
+    config = {
+        key: value
+        for key, value in session.items()
+        if key not in ("modalities", "output_modalities")
+    }
+    if modalities is not None:
+        config["output_modalities"] = modalities
+    return config
 
 
 def parse_output_modalities(session: Any) -> list[str] | None:
     """Extract requested output modalities from a session.update `session` block.
 
     Reads OpenAI Realtime ``output_modalities`` (falling back to the older
-    ``modalities``); returns a list of strings, or None when unset/malformed so
-    the engine's launch-time default applies.
+    ``modalities``); returns a list of strings, or None when unset/malformed.
     """
     if not isinstance(session, dict):
         return None
@@ -448,20 +717,19 @@ def parse_output_modalities(session: Any) -> list[str] | None:
     return None
 
 
-def decode_pcm16(audio_b64: str) -> np.ndarray | None:
-    """Decode a base64 PCM16 chunk to a float32 waveform in [-1, 1].
+def decode_pcm16(audio_b64: str) -> bytes | None:
+    """Decode and validate a base64 PCM16 chunk.
 
-    Mirrors vLLM's realtime connection decode (int16 / 32768). Empty / blank
-    payloads yield ``None`` so they are not queued as audio, and so does any
-    payload this cannot turn into aligned PCM16 -- one bad frame must not tear
-    down the session. The caller reports a non-empty payload that yields
-    ``None`` back to the client.
+    Empty / blank payloads yield ``None`` so they are not appended, and so does
+    any payload that is not aligned PCM16 -- one bad frame must not tear down
+    the session. The caller reports a non-empty payload that yields ``None``
+    back to the client.
     """
     if not audio_b64:
         return None
     if not isinstance(audio_b64, str):
         # b64decode raises TypeError, not ValueError, for a non-string; without
-        # this the exception escapes handle_event and kills the connection.
+        # this the exception escapes handle and kills the connection.
         logger.warning(
             "realtime omni: dropping non-string audio chunk (%s)",
             type(audio_b64).__name__,
@@ -473,53 +741,46 @@ def decode_pcm16(audio_b64: str) -> np.ndarray | None:
         logger.warning("realtime omni: dropping malformed base64 audio chunk")
         return None
     if len(raw) > MAX_AUDIO_CHUNK_BYTES:
-        # Matches the cap the non-omni realtime handler applies. Each chunk is
-        # decoded and widened to float32, so an unbounded one is ~3x its own
-        # size in resident memory with no backpressure behind it.
+        # Matches the cap the non-omni realtime handler applies.
         logger.warning(
             "realtime omni: dropping oversized (%d-byte) audio chunk", len(raw)
         )
         return None
     if len(raw) % 2:
-        # PCM16 is 2-byte aligned; np.frombuffer would raise. Drop the malformed
-        # chunk rather than let one bad frame tear down the whole session.
+        # PCM16 is 2-byte aligned. Drop the malformed chunk rather than let one
+        # bad frame tear down the whole session.
         logger.warning(
             "realtime omni: dropping odd-length (%d-byte) audio chunk", len(raw)
         )
         return None
-    waveform = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    return waveform if waveform.size else None
+    return raw or None
 
 
-def tensor_to_numpy(value: Any) -> np.ndarray | None:
-    if value is None:
+def encode_model_audio(
+    audio_data: Any,
+    sample_rate_hz: int,
+    response_format: str,
+    speed: float | None,
+) -> str | None:
+    """``duplex_audio_encoder`` for ``DuplexOmniEngine``: model audio to base64.
+
+    Same signature as vLLM-Omni's ``encode_audio``. A Realtime ``pcm16`` (or
+    G.711) session asks the model for ``pcm``; the session converts G.711
+    itself. Audio stays at the model's rate and ``speed`` is not applied, as
+    before duplex sessions. Other formats return ``None`` (no audio), as
+    upstream does when encoding fails.
+    """
+    if audio_data is None:
         return None
-    if isinstance(value, np.ndarray):
-        arr = value
-    elif hasattr(value, "detach"):
-        arr = value.detach().float().cpu().numpy()
-    else:
-        try:
-            arr = np.asarray(value)
-        except Exception:  # noqa: BLE001 - non-array engine payloads are skipped
-            return None
-    # ``model_outputs`` is model-defined, so a structured value there survives
-    # np.asarray as an object array; skip it rather than fail the turn on the
-    # astype below. "biuf" is bool/int/uint/float.
-    if arr.dtype.kind not in "biuf":
+    if response_format not in ("pcm", "pcm16"):
+        logger.warning(
+            "realtime omni: unsupported output audio format %r", response_format
+        )
         return None
-    if arr.ndim > 1:
-        arr = arr.reshape(-1)
-    return arr.astype(np.float32, copy=False)
-
-
-def numpy_audio_prefix_match(prev: np.ndarray, curr: np.ndarray) -> bool:
-    n = prev.shape[0]
-    if n == 0:
-        return True
-    if curr.shape[0] < n:
-        return False
-    return bool(np.allclose(curr[:n], prev, rtol=1e-3, atol=2e-4))
+    if hasattr(audio_data, "detach"):
+        audio_data = audio_data.detach().float().cpu().numpy()
+    audio = np.asarray(audio_data, dtype=np.float32).reshape(-1)
+    return pcm16_b64(audio) if audio.size else None
 
 
 def pcm16_b64(audio_f32: np.ndarray) -> str:

@@ -21,6 +21,10 @@ These are the vLLM-Omni orchestration flags. The omni worker also accepts the sa
 </ParamField>
 <ParamField path="--stage-configs-path" type="path">
   Path to stage config YAML (optional; vLLM-Omni uses model defaults if omitted).
+  With `--realtime`, the path must name a profile with `session_mode: duplex`.
+  Only Qwen3-Omni has a default duplex profile (`qwen3_omni_duplex_mrv2.yaml`).
+  For any other duplex-capable model, `--realtime` stops at startup unless you set this path.
+  Models without vLLM-Omni duplex support can't use `--realtime`.
 </ParamField>
 <ParamField path="--boundary-ratio" type="float">
   MoE expert switching boundary. If omitted, the vLLM-Omni model pipeline selects its default.

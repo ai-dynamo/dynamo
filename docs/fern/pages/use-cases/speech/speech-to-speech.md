@@ -23,8 +23,14 @@ bash examples/backends/vllm/launch/agg_omni_realtime.sh
 ```
 
 The launcher serves `Qwen/Qwen3-Omni-30B-A3B-Instruct` with
-`python -m dynamo.vllm.omni --realtime --output-modalities audio`. Pass `--model`
-to serve a different Omni model.
+`python -m dynamo.vllm.omni --realtime --output-modalities audio`. The worker
+runs each committed utterance as a vLLM-Omni duplex session, so it needs a deploy
+profile with `session_mode: duplex`. For Qwen3-Omni it uses vLLM-Omni's
+`qwen3_omni_duplex_mrv2.yaml`, which places the thinker on one GPU and the
+talker and Code2Wav on a second GPU. To use another profile, or to serve a
+different duplex-capable Omni model, pass `--stage-configs-path` (or set
+`DYN_OMNI_STAGE_CONFIGS_PATH`) with the launcher's `--model` option. The worker
+stops at startup if the profile is not a duplex profile.
 
 ## Stream Audio
 
@@ -47,6 +53,16 @@ writes each `response.output_audio.delta` chunk as a WAV file in `--output-dir`.
 
 - Each committed utterance is handled independently. This path does not keep
   multi-turn conversation history; your application must manage it.
+- Utterances on one connection are answered one at a time, in commit order.
+  Audio sent while a response is streaming is used for the next utterance.
+- A connection takes one of the profile's session slots when it sends its
+  first event, and holds the slot until it closes. The default profile has one
+  slot, so it serves one connection at a time. While all slots are held, a new
+  connection gets an `error` event with code `resource_exhausted` when it sends
+  its first event, and is closed.
+- Server VAD (`turn_detection`), `response.create`, `response.cancel`, and
+  `conversation.item.*` events are ignored. Commit each utterance with
+  `input_audio_buffer.commit`.
 - Session recovery across worker failures is not provided.
 
 ## Next Steps

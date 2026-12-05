@@ -296,6 +296,8 @@ filterwarnings = [
     "ignore:.*Exception ignored in.*:pytest.PytestUnraisableExceptionWarning",
     # pynvml deprecation, temporary until upstream migrates to nvidia-ml-py
     "ignore:The pynvml package is deprecated.*:FutureWarning",
+    # vLLM-Omni's Realtime audio codec (duplex session events) imports audioop
+    "ignore:'audioop' is deprecated:DeprecationWarning",
     # Dynamo's own KV events deprecation warning
     "ignore:Automatic KV events configuration is deprecated.*:FutureWarning",
     # Python 3.12 SWIG extension warning from third-party tokenizer deps

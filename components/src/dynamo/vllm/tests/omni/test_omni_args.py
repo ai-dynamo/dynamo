@@ -29,6 +29,7 @@ try:
         OmniParallelKwargs,
         parse_omni_args,
     )
+    from dynamo.vllm.omni.utils import resolve_realtime_deploy_config
 except ImportError:
     pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
@@ -392,6 +393,54 @@ def test_omni_router_with_stage_configs_path_valid(tmp_path):
         omni_router=True, stage_configs_path=str(tmp_path / "stages.yaml")
     )
     config.validate()
+
+
+# --- realtime deploy profile selection ---
+
+
+@pytest.fixture
+def qwen3_omni_pipeline(monkeypatch):
+    """Resolve any model to the Qwen3-Omni pipeline, without a model download."""
+    from vllm_omni.config.config_factory import StageConfigFactory
+
+    pipeline = SimpleNamespace(
+        duplex_plugin="qwen3_omni_plugin",
+        default_deploy_config_name="qwen3_omni_moe.yaml",
+        default_session_mode="turn",
+    )
+    monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **_: pipeline)
+    return pipeline
+
+
+def test_realtime_defaults_to_the_duplex_profile(qwen3_omni_pipeline):
+    path = resolve_realtime_deploy_config(
+        "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        trust_remote_code=True,
+        deploy_config_path=None,
+    )
+    assert path.endswith("/deploy/qwen3_omni_duplex_mrv2.yaml")
+
+
+def test_realtime_keeps_an_explicit_duplex_profile(qwen3_omni_pipeline, tmp_path):
+    profile = tmp_path / "my_duplex.yaml"
+    profile.write_text("session_mode: duplex\n")
+    path = resolve_realtime_deploy_config(
+        "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        trust_remote_code=True,
+        deploy_config_path=str(profile),
+    )
+    assert path == str(profile)
+
+
+def test_realtime_rejects_a_turn_mode_profile(qwen3_omni_pipeline, tmp_path):
+    profile = tmp_path / "turn.yaml"
+    profile.write_text("session_mode: turn\n")
+    with pytest.raises(ValueError, match="session_mode: duplex.*--stage-configs-path"):
+        resolve_realtime_deploy_config(
+            "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+            trust_remote_code=True,
+            deploy_config_path=str(profile),
+        )
 
 
 # --- parse_omni_args() on a host with no accelerator ---
