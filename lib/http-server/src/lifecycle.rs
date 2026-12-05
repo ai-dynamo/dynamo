@@ -103,28 +103,18 @@ impl ServiceObserver {
     /// reject new inference requests while existing response bodies continue.
     /// Once entered, the stage cannot move back to `Ready`.
     pub fn start_draining(&self) {
-        let mut current = self.stage.load(Ordering::Acquire);
-        loop {
-            let prev = ServiceStage::from_u8(current);
-            if matches!(prev, ServiceStage::Draining | ServiceStage::Stopping) {
-                return;
-            }
-            match self.stage.compare_exchange_weak(
-                current,
-                ServiceStage::Draining.as_u8(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    tracing::info!(
-                        previous_stage = ?prev,
-                        inflight_requests = self.inflight_count(),
-                        "frontend service entering draining stage"
-                    );
-                    return;
-                }
-                Err(actual) => current = actual,
-            }
+        let moved = self
+            .stage
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
+                (ServiceStage::from_u8(stage) == ServiceStage::Ready)
+                    .then_some(ServiceStage::Draining.as_u8())
+            });
+        if let Ok(previous) = moved {
+            tracing::info!(
+                previous_stage = ?ServiceStage::from_u8(previous),
+                inflight_requests = self.inflight_count(),
+                "frontend service entering draining stage"
+            );
         }
     }
 
@@ -133,28 +123,18 @@ impl ServiceObserver {
     /// Stopping is entered after inflight requests drain or the graceful
     /// shutdown timeout expires.
     pub fn start_stopping(&self) {
-        let mut current = self.stage.load(Ordering::Acquire);
-        loop {
-            let prev = ServiceStage::from_u8(current);
-            if prev == ServiceStage::Stopping {
-                return;
-            }
-            match self.stage.compare_exchange_weak(
-                current,
-                ServiceStage::Stopping.as_u8(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    tracing::info!(
-                        previous_stage = ?prev,
-                        inflight_requests = self.inflight_count(),
-                        "frontend service entering stopping stage"
-                    );
-                    return;
-                }
-                Err(actual) => current = actual,
-            }
+        let moved = self
+            .stage
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
+                (ServiceStage::from_u8(stage) != ServiceStage::Stopping)
+                    .then_some(ServiceStage::Stopping.as_u8())
+            });
+        if let Ok(previous) = moved {
+            tracing::info!(
+                previous_stage = ?ServiceStage::from_u8(previous),
+                inflight_requests = self.inflight_count(),
+                "frontend service entering stopping stage"
+            );
         }
     }
 
