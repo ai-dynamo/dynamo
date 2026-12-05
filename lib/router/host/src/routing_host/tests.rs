@@ -76,6 +76,76 @@ async fn test_load_context(client: &Client) -> Arc<RoutingLoadContext> {
     .unwrap()
 }
 
+#[tokio::test]
+async fn device_aware_matches_session_scoped_embedding_cache_updates() {
+    use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
+    use dynamo_state_sync::indexer::{
+        EmbeddingCacheIndexer, MultimodalEmbeddingCacheEvent, MultimodalEmbeddingCacheUpdate,
+        preprocessed_multimodal_cache_keys,
+    };
+
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace("scoped-cache")
+        .unwrap()
+        .component("worker")
+        .unwrap()
+        .endpoint("encode");
+    let client = endpoint.client().await.unwrap();
+    let load_context = test_load_context(&client).await;
+    endpoint.register_endpoint_instance().await.unwrap();
+    let worker_id = client.wait_for_instances().await.unwrap()[0].id();
+    let cache = Arc::new(EmbeddingCacheIndexer::default());
+    let binding: super::builder::MultimodalCache =
+        (cache.clone(), Arc::new(preprocessed_multimodal_cache_keys));
+    let host = RoutingHost::builder(client, RouterMode::DeviceAwareWeighted)
+        .load_context(load_context)
+        .multimodal_cache(binding)
+        .build()
+        .await
+        .unwrap();
+
+    let image = "https://example.com/one.png";
+    let missing = "https://example.com/two.png";
+    // Published by the SGLang worker for this URL with and without the session below.
+    let global = "d9c0194de9d0e748f68eb695c4252c33aa6aa9fde01e19250ee9e0fcc21e465e";
+    let scope = "8052c7193227f50a324ce06a6e541f26b6a53f947ef79948421d3615adbf0709";
+    let scoped = format!("{scope}:{global}");
+    for (advertised, images, full_hit) in [
+        (vec![scoped.as_str()], vec![image, image], true),
+        (vec![global], vec![image], true),
+        (vec![scoped.as_str(), global], vec![image, missing], false),
+    ] {
+        cache.remove_worker(worker_id);
+        cache.apply_event(&MultimodalEmbeddingCacheEvent {
+            worker_id,
+            update: MultimodalEmbeddingCacheUpdate {
+                added_keys: advertised.into_iter().map(str::to_owned).collect(),
+                removed_keys: vec![],
+            },
+        });
+        let mut req = request();
+        req.image_cache_scope = Some("cpu-session-same".to_owned());
+        req.multi_modal_data = Some(std::collections::HashMap::from([(
+            "image_url".to_string(),
+            images
+                .into_iter()
+                .map(|url| MultimodalData::RawUrl(url.to_owned()))
+                .collect(),
+        )]));
+        let selected = host
+            .inner
+            .select_device_aware_and_reserve(&req, None)
+            .unwrap();
+        assert!(selected.embedding_cache_hit());
+        assert_eq!(selected.into_reservation().is_none(), full_hit);
+    }
+    runtime.shutdown();
+}
+
 #[test]
 fn classify_response_item_separates_terminal_failures_from_healthy_frames() {
     let outcome =
