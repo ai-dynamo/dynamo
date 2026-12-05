@@ -9,11 +9,12 @@ import os
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from io import BytesIO
-from typing import Any, Coroutine, Dict, Final, List, Literal, overload
+from typing import Any, Coroutine, Dict, Final, List, Literal, TypeVar, overload
 from urllib.parse import urlsplit
 
 from PIL import Image
 
+from dynamo._core import sha256_hex
 from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES, UUID_ONLY_VARIANT_KEY
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
@@ -38,6 +39,8 @@ from .media_source import decode_data_uri
 from .shared_image_cache import SharedImageCache, SharedImageCacheStats
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # Constants for multimodal data variants
 URL_VARIANT_KEY: Final = "Url"
@@ -151,6 +154,19 @@ async def read_decoded_media_via_nixl(*args: Any, **kwargs: Any) -> Any:
 
 def _pillow_rgb(image: Image.Image) -> Image.Image:
     return image.convert("RGB")
+
+
+# Hashing and decoding a data: URL this short takes under 0.1 ms, about what the
+# hops to a worker thread and back cost. A longer one would stall the event loop.
+_INLINE_DATA_URL_CHARS: Final = 64 * 1024
+
+
+async def _off_loop_if_large(func: Callable[..., _T], url: str, **kwargs: Any) -> _T:
+    """Call ``func(url)`` in a worker thread, unless ``url`` is short enough
+    to handle on the event loop."""
+    if len(url) <= _INLINE_DATA_URL_CHARS:
+        return func(url, **kwargs)
+    return await asyncio.to_thread(func, url, **kwargs)
 
 
 class ImageLoader:
@@ -542,7 +558,7 @@ class ImageLoader:
             # them by content and skip decoding on a hit. The key also includes
             # the byte limit at insert time, so a new limit checks them again.
             max_bytes = self._max_bytes()
-            digest = hashlib.sha256(normalized_url.encode()).hexdigest()
+            digest = await _off_loop_if_large(sha256_hex, normalized_url)
             key = scope_image_cache_key(
                 f"data:{max_bytes}:sha256:{digest}",
                 cache_scope,
@@ -554,10 +570,15 @@ class ImageLoader:
                     return cached
             try:
                 with _nvtx.annotate("mm:img:base64_decode", color="lime"):
-                    if not normalized_url.partition(":")[2].startswith("image/"):
+                    # startswith at an offset: a slice would copy the payload.
+                    if not normalized_url.startswith(
+                        "image/", normalized_url.find(":") + 1
+                    ):
                         raise ValueError("Data URL must be an image type")
 
-                    image_bytes = decode_data_uri(normalized_url, max_bytes=max_bytes)
+                    image_bytes = await _off_loop_if_large(
+                        decode_data_uri, normalized_url, max_bytes=max_bytes
+                    )
                     image_data = BytesIO(image_bytes)
                 image = await self._open_image(image_data, max_pixels, self._to_rgb)
             except Image.UnidentifiedImageError as e:
