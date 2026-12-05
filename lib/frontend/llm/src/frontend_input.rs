@@ -82,16 +82,10 @@ pub(crate) enum SystemRoutesMode {
     None,
     /// The host binds and serves the system HTTP server on this address, in
     /// plaintext: the TLS flags cover only a listener an input serves itself.
-    HostServed(SystemRoutesAddr),
+    HostServed { host: String, port: u16 },
     /// The input serves the system routes on its own HTTP listener via
     /// [`InputHost::take_system_routes`].
     Embedded,
-}
-
-/// Bind address for the host-owned system HTTP server.
-pub(crate) struct SystemRoutesAddr {
-    pub(crate) host: String,
-    pub(crate) port: u16,
 }
 
 /// The name an in-process engine is registered under in the catalog.
@@ -171,10 +165,10 @@ impl InputSetup {
     }
 
     pub(crate) fn host_system_routes(&mut self, host: impl Into<String>, port: u16) -> &mut Self {
-        self.system_routes = SystemRoutesMode::HostServed(SystemRoutesAddr {
+        self.system_routes = SystemRoutesMode::HostServed {
             host: host.into(),
             port,
-        });
+        };
         self
     }
 
@@ -514,7 +508,7 @@ async fn host_and_run(
         SystemRoutesMode::Embedded => {
             (None, Some(frontend.build_system_routes(&route_extensions)?))
         }
-        SystemRoutesMode::HostServed(addr) => {
+        SystemRoutesMode::HostServed { host, port } => {
             let system = frontend.build_system_routes(&route_extensions)?;
             // Echo x-request-id, as an input does on the listener it embeds these on.
             let router = system_trace_layer(system.router)
@@ -522,8 +516,7 @@ async fn host_and_run(
             // The TLS flags cover an input's own listener. A system listener the
             // host serves beside an input stays plaintext, as the KServe gRPC
             // frontend's metrics port always has: probes and scrapes use plain HTTP.
-            let server =
-                HttpServer::prepare_with_tls(router, &addr.host, addr.port, None, None).await?;
+            let server = HttpServer::prepare_with_tls(router, host, *port, None, None).await?;
             (Some(server), None)
         }
     };
