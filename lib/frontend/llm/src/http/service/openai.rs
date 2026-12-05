@@ -667,11 +667,15 @@ impl ErrorMessage {
     /// registered model with no servable worker set (whichever role is missing).
     /// It returns the identical canonical 503 body so both code paths speak with
     /// one voice to the client.
+    ///
+    /// `ModelNameRequired` is the client's to fix by naming a model, so it is a
+    /// 400 that says so, not a 404.
     pub fn from_model_error(e: &dynamo_discovery::ModelManagerError) -> ErrorResponse {
         match e {
             dynamo_discovery::ModelManagerError::ModelUnavailable(model) => {
                 Self::service_unavailable_with_body(model_not_ready_message(model))
             }
+            dynamo_discovery::ModelManagerError::ModelNameRequired => Self::bad_request(e),
             _ => Self::model_not_found(),
         }
     }
@@ -12984,6 +12988,20 @@ mod tests {
         assert_eq!(
             ErrorMessage::from_model_error(&unavailable).0,
             StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // A nameless request: nothing to serve it is a 404, several candidates is
+        // the client's to fix.
+        assert_eq!(
+            ErrorMessage::from_model_error(&ModelManagerError::NoModelRegistered).0,
+            StatusCode::NOT_FOUND
+        );
+        let name_required = ErrorMessage::from_model_error(&ModelManagerError::ModelNameRequired);
+        assert_eq!(name_required.0, StatusCode::BAD_REQUEST);
+        assert!(
+            name_required.1.message.contains("Model name required"),
+            "{}",
+            name_required.1.message
         );
     }
 
