@@ -207,7 +207,7 @@ class SessionConnection:
         if event_type == "session.update":
             session = client_event.get("session")
             patch = with_one_output_modalities_key(without_turn_detection(session))
-            config = {**self._config, **patch}
+            config = merge_session_settings(self._config, patch)
             try:
                 self._handler.validate_session(config)
             except (TypeError, ValueError) as exc:
@@ -586,6 +586,27 @@ class SessionConnection:
         if self._has_slot:
             self._has_slot = False
             self._handler.release_slot()
+
+
+def merge_session_settings(session: dict, patch: dict) -> dict:
+    """Apply a patch without dropping sibling audio settings."""
+    config = {**session, **patch}
+    previous_audio, audio_patch = session.get("audio"), patch.get("audio")
+    if isinstance(previous_audio, dict) and isinstance(audio_patch, dict):
+        audio = {**previous_audio, **audio_patch}
+        for direction in ("input", "output"):
+            previous, updated = previous_audio.get(direction), audio_patch.get(
+                direction
+            )
+            if isinstance(previous, dict) and isinstance(updated, dict):
+                audio[direction] = {**previous, **updated}
+                if direction == "input" and "noise_reduction" not in updated:
+                    audio[direction].pop("noise_reduction", None)
+        config["audio"] = audio
+    previous_extra, extra_patch = session.get("extra_body"), patch.get("extra_body")
+    if isinstance(previous_extra, dict) and isinstance(extra_patch, dict):
+        config["extra_body"] = {**previous_extra, **extra_patch}
+    return config
 
 
 def without_turn_detection(session: Any) -> dict:

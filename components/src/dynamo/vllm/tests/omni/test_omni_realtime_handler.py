@@ -422,6 +422,62 @@ def test_modality_spellings_replace_each_other():
     assert "modalities" not in engine.opened[0]
 
 
+@pytest.mark.parametrize(
+    "open_session", [False, True], ids=["before_open", "while_open"]
+)
+@pytest.mark.parametrize(
+    "update_input", [False, True], ids=["output_only", "input_also"]
+)
+def test_partial_audio_updates_preserve_settings_between_turns(
+    open_session, update_input
+):
+    engine = _FakeEngine()
+    handler = _make_handler(engine)
+    initial = {
+        "audio": {
+            "input": {"format": "pcm16", "noise_reduction": {"type": "near_field"}},
+            "output": {"format": "g711_ulaw"},
+        },
+        "extra_body": {"first_setting": True},
+    }
+    patch = {
+        "audio": {"output": {"speed": 1.25}},
+        "extra_body": {"second_setting": True},
+    }
+    if update_input:
+        patch["audio"]["input"] = {"format": "pcm16"}
+    append = {"type": "input_audio_buffer.append", "audio": _audio_b64()}
+    events = [
+        {"type": "session.update", "session": initial},
+        *([append] if open_session else []),
+        {"type": "session.update", "session": patch},
+        *([] if open_session else [append]),
+        {"type": "input_audio_buffer.commit"},
+        append,
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert not [e for e in out if e["type"] == "error"], out
+    assert [e["type"] for e in out].count("response.done") == 2
+    expected_input = {"format": "pcm16"}
+    if not update_input:
+        expected_input["noise_reduction"] = {"type": "near_field"}
+    assert engine.opened[1]["audio"] == {
+        "input": expected_input,
+        "output": {"format": "g711_ulaw", "speed": 1.25},
+    }
+    assert engine.opened[1]["extra_body"] == {
+        "first_setting": True,
+        "second_setting": True,
+    }
+    assert initial["audio"]["output"] == {"format": "g711_ulaw"}
+    if open_session:
+        assert engine.opened[0]["audio"]["output"] == {"format": "g711_ulaw"}
+        assert ("update", patch) in engine.sessions[0].commands
+
+
 def test_refused_session_settings_are_not_stored():
     # vLLM-Omni refuses a negative tool result timeout. The update gets an error,
     # not session.updated, and the turn's session opens without it.
@@ -448,8 +504,6 @@ def test_refused_session_settings_are_not_stored():
 
 
 def test_update_refused_by_the_open_session_is_not_stored():
-    # The open session refuses the voice change: the client gets its error and
-    # no session.updated, and the next turn's session opens without the voice.
     engine = _FakeEngine(refuse_updates=True)
     handler = _make_handler(engine)
     turn = [
