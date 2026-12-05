@@ -22,8 +22,8 @@ A third trait is experimental and has no compatibility guarantee:
   client session and yields `ActionResponse`s; the engine owns the session
   protocol. Only the direct-mode host (`direct.rs`) serves it: it dispatches
   sessions in-process, with no adapter, and registers the policy's card as
-  routed round-robin, because discovery rejects an action card under the
-  router modes a frontend runs for LLM workers. A `Worker` rejects one.
+  routed round-robin, because discovery rejects an action card under any
+  router mode but round-robin and random. A `Worker` rejects one.
 
 `Worker` registration honours `WorkerConfig.model_input`: `LLMEngine`
 requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.
