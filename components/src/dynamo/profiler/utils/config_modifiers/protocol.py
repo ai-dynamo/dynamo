@@ -619,6 +619,78 @@ class BaseConfigModifier:
                 return component.name
         return None
 
+    # The convert_config topology helpers below resolve names with
+    # get_component_name_by_type directly rather than _resolve_component_name:
+    # its canonical-name fallback decides which component a disagg template
+    # keeps and which name a missing-component error reports.
+
+    @classmethod
+    def _remove_planner_components(cls, cfg: Config) -> None:
+        cfg.spec.components = [
+            component
+            for component in cfg.spec.components
+            if component.component_type != "planner"
+        ]
+
+    @classmethod
+    def _select_profiled_worker(cls, cfg: Config, target: EngineType) -> None:
+        """Keep only the worker being profiled, as a ``decode`` component under
+        the decode name, so the rest of convert_config sees one aggregated worker.
+
+        Aggregate templates resolve both roles to the same component, so the
+        peer is only removed when the two names differ.
+        """
+        if target == EngineType.PREFILL:
+            prefill_component_name = get_component_name_by_type(
+                cfg, cls.BACKEND, SubComponentType.PREFILL
+            )
+            decode_component_name = get_component_name_by_type(
+                cfg, cls.BACKEND, SubComponentType.DECODE
+            )
+
+            prefill_component = get_component_by_name(cfg, prefill_component_name)
+            if prefill_component is None:
+                raise ValueError(
+                    f"Missing prefill component {prefill_component_name!r}"
+                )
+            if prefill_component_name != decode_component_name:
+                cfg.spec.components = [
+                    component
+                    for component in cfg.spec.components
+                    if component.name != decode_component_name
+                ]
+            prefill_component.name = decode_component_name
+            prefill_component.component_type = "decode"
+
+        elif target == EngineType.DECODE:
+            prefill_component_name = get_component_name_by_type(
+                cfg, cls.BACKEND, SubComponentType.PREFILL
+            )
+            decode_component_name = get_component_name_by_type(
+                cfg, cls.BACKEND, SubComponentType.DECODE
+            )
+
+            if prefill_component_name != decode_component_name:
+                cfg.spec.components = [
+                    component
+                    for component in cfg.spec.components
+                    if component.name != prefill_component_name
+                ]
+            decode_component = get_component_by_name(cfg, decode_component_name)
+            if decode_component is None:
+                raise ValueError(f"Missing decode component {decode_component_name!r}")
+            decode_component.component_type = "decode"
+
+    @classmethod
+    def _set_single_decode_replica(cls, cfg: Config) -> None:
+        decode_component_name = get_component_name_by_type(
+            cfg, cls.BACKEND, SubComponentType.DECODE
+        )
+        decode_component = get_component_by_name(cfg, decode_component_name)
+        if decode_component is None:
+            raise ValueError(f"Missing decode component {decode_component_name!r}")
+        decode_component.replicas = 1
+
     @classmethod
     def _drop_generated_context_length_args(cls, args: list[str]) -> list[str]:
         """Drop context-window caps a generator derived from the target ISL/OSL."""

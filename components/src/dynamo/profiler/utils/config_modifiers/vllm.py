@@ -15,7 +15,6 @@ from dynamo.profiler.utils.config import (
     break_arguments,
     find_main_container,
     get_component_by_name,
-    get_component_name_by_type,
     get_main_container,
     get_worker_component_from_config,
     remove_valued_arguments,
@@ -159,34 +158,10 @@ class VllmV1ConfigModifier(BaseConfigModifier):
         # set metadata name
         cfg.metadata.name = f"vllm-agg-{uuid4().hex[:8]}"
 
-        cfg.spec.components = [
-            component
-            for component in cfg.spec.components
-            if component.component_type != "planner"
-        ]
+        cls._remove_planner_components(cfg)
+        cls._select_profiled_worker(cfg, target)
 
         if target == EngineType.PREFILL:
-            prefill_component_name = get_component_name_by_type(
-                cfg, "vllm", SubComponentType.PREFILL
-            )
-            decode_component_name = get_component_name_by_type(
-                cfg, "vllm", SubComponentType.DECODE
-            )
-
-            prefill_component = get_component_by_name(cfg, prefill_component_name)
-            if prefill_component is None:
-                raise ValueError(
-                    f"Missing prefill component {prefill_component_name!r}"
-                )
-            if prefill_component_name != decode_component_name:
-                cfg.spec.components = [
-                    component
-                    for component in cfg.spec.components
-                    if component.name != decode_component_name
-                ]
-            prefill_component.name = decode_component_name
-            prefill_component.component_type = "decode"
-
             worker_service = get_worker_component_from_config(
                 cfg,
                 backend="vllm",
@@ -210,24 +185,6 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             get_main_container(worker_service).args = args
 
         elif target == EngineType.DECODE:
-            prefill_component_name = get_component_name_by_type(
-                cfg, "vllm", SubComponentType.PREFILL
-            )
-            decode_component_name = get_component_name_by_type(
-                cfg, "vllm", SubComponentType.DECODE
-            )
-
-            if prefill_component_name != decode_component_name:
-                cfg.spec.components = [
-                    component
-                    for component in cfg.spec.components
-                    if component.name != prefill_component_name
-                ]
-            decode_component = get_component_by_name(cfg, decode_component_name)
-            if decode_component is None:
-                raise ValueError(f"Missing decode component {decode_component_name!r}")
-            decode_component.component_type = "decode"
-
             worker_service = get_worker_component_from_config(
                 cfg,
                 backend="vllm",
@@ -248,17 +205,7 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             args = cls._apply_mamba_cache_align_token_floor(args, model_name_or_path)
             get_main_container(worker_service).args = args
 
-        # set num workers to 1
-        # Use the inferred decode service name
-        final_decode_component_name = get_component_name_by_type(
-            cfg, "vllm", SubComponentType.DECODE
-        )
-        decode_component = get_component_by_name(cfg, final_decode_component_name)
-        if decode_component is None:
-            raise ValueError(
-                f"Missing decode component {final_decode_component_name!r}"
-            )
-        decode_component.replicas = 1
+        cls._set_single_decode_replica(cfg)
 
         return cfg.model_dump()
 
