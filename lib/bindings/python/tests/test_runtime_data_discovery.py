@@ -32,6 +32,21 @@ def _runtime() -> DistributedRuntime:
     return DistributedRuntime(asyncio.get_running_loop(), "file", "tcp")
 
 
+@pytest.fixture
+async def make_runtime(temp_file_store):
+    """Create runtimes on demand and shut down every one created, even on error."""
+    runtimes: list[DistributedRuntime] = []
+
+    def make() -> DistributedRuntime:
+        runtime = _runtime()
+        runtimes.append(runtime)
+        return runtime
+
+    yield make
+    for runtime in runtimes:
+        runtime.shutdown()
+
+
 async def _register_leader(
     runtime: DistributedRuntime, group_id, endpoint_path=ENDPOINT_PATH
 ):
@@ -243,64 +258,56 @@ async def test_wait_for_instance_by_runtime_data_links_two_late_subscribers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(10)
 async def test_wait_for_instances_by_runtime_data_returns_all_sorted_matches(
-    temp_file_store,
+    make_runtime,
 ):
-    leader_a = _runtime()
-    leader_b = _runtime()
-    leader_other = _runtime()
-    resolver = _runtime()
-    try:
-        leader_a_id = await _register_leader(leader_a, "group-a")
-        leader_b_id = await _register_leader(leader_b, "group-a")
-        await _register_leader(leader_other, "group-b")
-        client = await resolver.endpoint(ENDPOINT_PATH).client()
+    leader_a = make_runtime()
+    leader_b = make_runtime()
+    leader_other = make_runtime()
+    resolver = make_runtime()
+    leader_a_id = await _register_leader(leader_a, "group-a")
+    leader_b_id = await _register_leader(leader_b, "group-a")
+    await _register_leader(leader_other, "group-b")
+    client = await resolver.endpoint(ENDPOINT_PATH).client()
 
-        for min_count in (2, 1):
-            worker_ids = await client.wait_for_instances_by_runtime_data(
-                SGLANG_WORKER_GROUP_ID_KEY,
-                "group-a",
-                min_count,
-                timeout_s=5.0,
-            )
-            assert worker_ids == sorted([leader_a_id, leader_b_id])
-    finally:
-        leader_a.shutdown()
-        leader_b.shutdown()
-        leader_other.shutdown()
-        resolver.shutdown()
+    for min_count in (2, 1):
+        worker_ids = await client.wait_for_instances_by_runtime_data(
+            SGLANG_WORKER_GROUP_ID_KEY,
+            "group-a",
+            min_count,
+            timeout_s=5.0,
+        )
+        assert worker_ids == sorted([leader_a_id, leader_b_id])
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(10)
 async def test_wait_for_instances_by_runtime_data_times_out_below_min_count(
-    temp_file_store,
+    make_runtime,
 ):
-    leader = _runtime()
-    resolver = _runtime()
-    try:
-        await _register_leader(leader, "group-a")
-        client = await resolver.endpoint(ENDPOINT_PATH).client()
+    leader = make_runtime()
+    resolver = make_runtime()
+    await _register_leader(leader, "group-a")
+    client = await resolver.endpoint(ENDPOINT_PATH).client()
 
-        with pytest.raises(
-            TimeoutError,
-            match="Timed out waiting for 2 endpoint instances.*last_match_count=1",
-        ):
-            await client.wait_for_instances_by_runtime_data(
-                SGLANG_WORKER_GROUP_ID_KEY,
-                "group-a",
-                2,
-                timeout_s=0.1,
-            )
+    with pytest.raises(
+        TimeoutError,
+        match="Timed out waiting for 2 endpoint instances.*last_match_count=1",
+    ):
+        await client.wait_for_instances_by_runtime_data(
+            SGLANG_WORKER_GROUP_ID_KEY,
+            "group-a",
+            2,
+            timeout_s=0.1,
+        )
 
-        with pytest.raises(ValueError, match="min_count must be positive"):
-            client.wait_for_instances_by_runtime_data(
-                SGLANG_WORKER_GROUP_ID_KEY,
-                "group-a",
-                0,
-            )
-    finally:
-        leader.shutdown()
-        resolver.shutdown()
+    with pytest.raises(ValueError, match="min_count must be positive"):
+        client.wait_for_instances_by_runtime_data(
+            SGLANG_WORKER_GROUP_ID_KEY,
+            "group-a",
+            0,
+        )
 
 
 # ---------------------------------------------------------------------------
