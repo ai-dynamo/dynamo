@@ -169,6 +169,14 @@ from dynamo.vllm.benchmark_points import (
 from dynamo.vllm.kv_groups import kv_group_is_state as _kv_group_is_state
 from dynamo.vllm.kv_groups import kv_group_specs as _kv_group_specs
 from dynamo.vllm.kv_groups import kv_spec_is_state as _kv_spec_is_state
+from dynamo.vllm.schedulers.program_control import (
+    ProgramControlReceiver,
+    program_control_enabled,
+)
+from dynamo.vllm.schedulers.work_step_telemetry import (
+    WorkStepTelemetryCollector,
+    work_steps_enabled,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -184,14 +192,6 @@ except ImportError:  # pragma: no cover - depends on the environment
     pynvml = None
 
 configure_dynamo_logging()
-from dynamo.vllm.schedulers.program_control import (
-    ProgramControlReceiver,
-    program_control_enabled,
-)
-from dynamo.vllm.schedulers.work_step_telemetry import (
-    WorkStepTelemetryCollector,
-    work_steps_enabled,
-)
 
 logger = logging.getLogger(__name__)
 
