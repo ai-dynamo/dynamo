@@ -184,6 +184,10 @@ except ImportError:  # pragma: no cover - depends on the environment
     pynvml = None
 
 configure_dynamo_logging()
+from dynamo.vllm.schedulers.program_control import (
+    ProgramControlReceiver,
+    program_control_enabled,
+)
 from dynamo.vllm.schedulers.work_step_telemetry import (
     WorkStepTelemetryCollector,
     work_steps_enabled,
@@ -2766,6 +2770,14 @@ class InstrumentedScheduler(AsyncScheduler):
             if work_steps_enabled()
             else None
         )
+        self._program_control: ProgramControlReceiver | None = (
+            ProgramControlReceiver(
+                worker_id=self._fpm_worker_id,
+                dp_rank=dp_rank,
+            )
+            if program_control_enabled()
+            else None
+        )
 
         logger.info(
             "InstrumentedScheduler: ZMQ PUB bound on tcp://*:%d "
@@ -2800,6 +2812,8 @@ class InstrumentedScheduler(AsyncScheduler):
         return super().has_requests()
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        if self._program_control is not None and not self._bench_active:
+            self._program_control.reorder_waiting_in_place(self.waiting)
         if self._bench_active and self._bench_phase != _BenchPhase.IDLE:
             try:
                 output = self._bench_step()
@@ -2909,6 +2923,9 @@ class InstrumentedScheduler(AsyncScheduler):
         """Finish requests without forgetting batches still awaiting output."""
         self._mark_heartbeat_busy()
         aborted = super().finish_requests(request_ids, finished_status)
+        if self._program_control is not None:
+            for req in aborted:
+                self._program_control.evict_request(str(getattr(req, "request_id", "")))
         self._refresh_heartbeat_state()
         return aborted
 
@@ -2965,6 +2982,8 @@ class InstrumentedScheduler(AsyncScheduler):
         if self._bench_synchronizer is not None:
             self._bench_synchronizer.close()
             self._bench_synchronizer = None
+        if self._program_control is not None:
+            self._program_control.shutdown()
         if self._work_step_telemetry is not None:
             self._work_step_telemetry.shutdown()
         self._publisher.shutdown()

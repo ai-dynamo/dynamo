@@ -498,6 +498,71 @@ impl std::fmt::Debug for DispatchRecheck {
     }
 }
 
+/// Scope targeted by an out-of-band [`ProgramControlCommand`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ControlScope {
+    Request(String),
+    Session(String),
+    Program(String),
+}
+
+/// Extensible, engine-agnostic runtime control command emitted by a router plugin.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramControlCommand {
+    /// Update the live backend scheduling priority for `scope` (higher = served first).
+    SetPriority {
+        scope: ControlScope,
+        priority: i32,
+        seq: u64,
+    },
+}
+
+/// Directed control command targeting a specific `(worker, dp_rank)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramControlEnvelope {
+    pub target: WorkerWithDpRank,
+    pub command: ProgramControlCommand,
+}
+
+/// Handle handed to a [`DispatchGate`] to send out-of-band runtime control
+/// commands to backend workers without coupling plugins to transport details.
+#[derive(Clone)]
+pub struct ProgramControlSender(Arc<dyn Fn(ProgramControlEnvelope) + Send + Sync>);
+
+impl ProgramControlSender {
+    pub fn new(send: Arc<dyn Fn(ProgramControlEnvelope) + Send + Sync>) -> Self {
+        Self(send)
+    }
+
+    pub fn send_control(&self, envelope: ProgramControlEnvelope) {
+        (self.0)(envelope);
+    }
+
+    pub fn set_priority(
+        &self,
+        target: WorkerWithDpRank,
+        scope: ControlScope,
+        priority: i32,
+        seq: u64,
+    ) {
+        self.send_control(ProgramControlEnvelope {
+            target,
+            command: ProgramControlCommand::SetPriority {
+                scope,
+                priority,
+                seq,
+            },
+        });
+    }
+}
+
+impl std::fmt::Debug for ProgramControlSender {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ProgramControlSender")
+    }
+}
+
 /// Per-head admission decision consulted by the router queue at dispatch time.
 ///
 /// Experimental: this contract, [`DispatchDecision`], and [`DispatchHead`] may change in a
@@ -524,4 +589,7 @@ pub trait DispatchGate: Send + Sync + 'static {
     /// Handed the recheck handle once, when the gate is installed. Keep it to wake the queue
     /// when a hold's reason goes away.
     fn attach(&self, _recheck: DispatchRecheck) {}
+
+    /// Handed the out-of-band runtime control sender when the host supports `send_control`.
+    fn attach_control(&self, _sender: ProgramControlSender) {}
 }

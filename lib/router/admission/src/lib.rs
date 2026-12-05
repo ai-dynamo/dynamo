@@ -27,7 +27,8 @@ mod queue;
 
 pub use classifier::{
     AbortCause, ClassificationError, ClassificationOverrides, ClassifyEvent, ClassifyRequest,
-    DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck, RequestClassifier,
+    ControlScope, DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
+    ProgramControlCommand, ProgramControlEnvelope, ProgramControlSender, RequestClassifier,
     RequestClassifierContext, RequestClassifierError, RequestClassifierRuntime, RequestLifecycle,
     RequestProgress, RequestProgressUpdater, WorkStepEvent, WorkStepPhase,
 };

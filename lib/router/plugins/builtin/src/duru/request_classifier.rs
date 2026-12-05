@@ -7,12 +7,14 @@
 //! ledger so Duru runs natively on Dynamo's Rust router plugin surface without external IPC.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
-    DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
+    ControlScope, DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
+    ProgramControlSender,
 };
 use dynamo_kv_router::plugins::request_classifier::*;
 use parking_lot::Mutex;
@@ -49,6 +51,7 @@ struct RequestMeta {
     observed_work_steps: bool,
     work_steps_gapped: bool,
     step_work_secs: f64,
+    last_sent_priority: Option<i32>,
 }
 
 struct CachedCapacity {
@@ -69,6 +72,8 @@ struct SharedState {
     capacity_provider: Arc<dyn WorkerCapacityProvider>,
     cached_capacity: Mutex<Option<CachedCapacity>>,
     recheck: OnceLock<DispatchRecheck>,
+    control: OnceLock<ProgramControlSender>,
+    control_seq: AtomicU64,
 }
 
 impl SharedState {
@@ -90,6 +95,8 @@ impl SharedState {
             capacity_provider,
             cached_capacity: Mutex::new(None),
             recheck: OnceLock::new(),
+            control: OnceLock::new(),
+            control_seq: AtomicU64::new(0),
         }
     }
 
@@ -112,6 +119,39 @@ impl SharedState {
     fn notify_recheck(&self) {
         if let Some(recheck) = self.recheck.get() {
             recheck.notify();
+        }
+    }
+
+    fn emit_live_priorities(&self, inner: &mut DuruInnerState) {
+        if !self.config.enable_live_priority_control {
+            return;
+        }
+        let Some(sender) = self.control.get() else {
+            return;
+        };
+        let mut updates: Vec<(WorkerWithDpRank, String, i32)> = Vec::new();
+        for (req_id, meta) in inner.requests.iter_mut() {
+            let Some(worker) = meta.assigned_worker else {
+                continue;
+            };
+            let score = inner.live_u.effective_score(
+                &meta.root_id,
+                meta.prompt_tokens,
+                0,
+                &self.cost_model,
+                self.config.prefill_budget,
+            );
+            let Some(priority) = self.config.quantize_priority(score) else {
+                continue;
+            };
+            if meta.last_sent_priority != Some(priority) {
+                meta.last_sent_priority = Some(priority);
+                updates.push((worker, req_id.clone(), priority));
+            }
+        }
+        for (worker, req_id, priority) in updates {
+            let seq = self.control_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            sender.set_priority(worker, ControlScope::Request(req_id), priority, seq);
         }
     }
 
@@ -211,6 +251,7 @@ impl RequestClassifier for DuruClassifier {
                     observed_work_steps: false,
                     work_steps_gapped: false,
                     step_work_secs: 0.0,
+                    last_sent_priority: None,
                 },
             );
             score
@@ -252,6 +293,7 @@ impl RequestClassifier for DuruClassifier {
                         meta.step_work_secs += step_secs;
                         let root_id = meta.root_id.clone();
                         inner.live_u.record_work(&root_id, step_secs, now);
+                        self.inner.emit_live_priorities(&mut inner);
                     }
                 }
                 ClassifyEvent::WorkStepGap { worker, .. } => {
@@ -336,6 +378,10 @@ struct DuruGate {
 impl DispatchGate for DuruGate {
     fn attach(&self, recheck: DispatchRecheck) {
         let _ = self.inner.recheck.set(recheck);
+    }
+
+    fn attach_control(&self, sender: ProgramControlSender) {
+        let _ = self.inner.control.set(sender);
     }
 
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
@@ -583,5 +629,62 @@ mod tests {
         assert_eq!(config.quantize_priority(Some(2.5)), Some(250));
         assert_eq!(config.quantize_priority(Some(99.0)), Some(500));
         assert_eq!(config.quantize_priority(None), None);
+    }
+
+    #[tokio::test]
+    async fn live_priority_control_emits_monotonic_set_priority_on_work_step() {
+        let config = DuruConfig {
+            backend_priority_scale: Some(100.0),
+            backend_priority_min: 0,
+            backend_priority_max: 1_000,
+            enable_live_priority_control: true,
+            ..DuruConfig::default()
+        };
+        let mut classifier = test_classifier(config);
+        let gate = classifier.dispatch_gate().unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        gate.attach_control(ProgramControlSender::new(Arc::new(move |envelope| {
+            captured_clone.lock().push(envelope);
+        })));
+
+        let worker = WorkerWithDpRank::new(1, 0);
+        let session = SessionContext::new("s1".into(), None, None, None);
+        let req = classify_request(100, Some("r1"), Some(session), None);
+        classify(&mut classifier, req).unwrap();
+        classifier
+            .on_event(ClassifyEvent::Sent {
+                request_id: "r1".into(),
+                worker,
+            })
+            .await;
+        classifier
+            .on_event(ClassifyEvent::WorkStep(WorkStepEvent {
+                request_id: "r1".into(),
+                worker,
+                phase: WorkStepPhase::Prefill,
+                scheduled_tokens: 100,
+                computed_tokens: 0,
+                accepted: true,
+                wall_time_ns: 1_000,
+            }))
+            .await;
+
+        let sent = captured.lock();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].target, worker);
+        match &sent[0].command {
+            dynamo_kv_router::plugins::experimental::dispatch_gate::ProgramControlCommand::SetPriority {
+                scope,
+                priority,
+                seq,
+            } => {
+                assert_eq!(scope, &ControlScope::Request("r1".into()));
+                assert!((0..=1_000).contains(priority));
+                assert_eq!(*seq, 1);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
