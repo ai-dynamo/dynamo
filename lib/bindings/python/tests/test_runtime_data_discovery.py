@@ -394,7 +394,11 @@ async def test_tensor_registration_preserves_distinct_source_path(temp_file_stor
     [(ModelType.Audios, "Audios", True), (ModelType.Actions, "Actions", False)],
 )
 async def test_external_registration_skips_model_assets(
-    tmp_path, monkeypatch, model_type, card_type, skip_assets
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_type: ModelType,
+    card_type: str,
+    skip_assets: bool,
 ):
     monkeypatch.setenv("DYN_FILE_KV", str(tmp_path))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
