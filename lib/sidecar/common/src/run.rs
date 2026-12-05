@@ -81,7 +81,10 @@ where
     })
 }
 
-async fn run_until_shutdown<E: LLMEngine + 'static>(
+/// Serves `bootstrap`'s engine from inside a [`run_task`] task: the body of
+/// [`run`], for a sidecar that must do other work in the same task before it
+/// knows that it serves.
+pub async fn run_until_shutdown<E: LLMEngine + 'static>(
     runtime_config: RuntimeConfig,
     bootstrap: impl Future<Output = EngineBootstrapResult<E>>,
     runtime: &Runtime,
