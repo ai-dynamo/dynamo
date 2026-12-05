@@ -103,8 +103,9 @@ class OmniArgGroup(ArgGroup):
                 "Path to vLLM-Omni stage configuration YAML file (optional). "
                 "If omitted, vLLM-Omni uses the model's default profile; with "
                 "--realtime, the worker uses qwen3_omni_duplex_mrv2.yaml for "
-                "Qwen3-Omni. Other models have no default duplex profile, so "
-                "--realtime needs this path for them."
+                "Qwen3-Omni. Other duplex-capable models have no default duplex "
+                "profile, so --realtime needs this path for them. Models without "
+                "vLLM-Omni duplex support cannot use --realtime."
             ),
         )
 

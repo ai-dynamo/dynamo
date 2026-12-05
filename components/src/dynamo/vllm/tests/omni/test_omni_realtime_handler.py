@@ -405,7 +405,6 @@ def test_session_output_modalities_forwarded_to_engine(session, default, expecte
     assert "modalities" not in engine.opened[0]
     assert "turn_detection" not in engine.opened[0]
     assert engine.opened[0]["audio"] == {"input": {"format": "pcm16"}}
-    # A later session.update reaches the open session, also without VAD.
     assert ("update", {"output_modalities": ["audio"]}) in engine.sessions[0].commands
 
 
@@ -762,8 +761,6 @@ def test_connection_keeps_its_slot_between_turns():
 
 
 def test_clear_discards_uncommitted_input():
-    # After the clear the commit finds no audio: the session refuses it with an
-    # error and no response, and the connection still ends.
     engine = _FakeEngine()
     handler = _make_handler(engine)
     events = [
