@@ -4,6 +4,7 @@
 #[cfg(feature = "bench")]
 use std::time::Instant;
 
+use std::time::Duration;
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
@@ -16,13 +17,18 @@ use super::{
     ApproximateLruClient, ApproximateLruIncarnation, ApproximateLruLease, ApproximateLruStats,
     ApproximateLruTask, ApproximateRetentionConfig, ContainsWorkerBlockRequest, DumpRequest,
     EventKind, FlushRequest, GetWorkersRequest, KvIndexerInterface, KvIndexerMetrics,
-    KvRouterError, MatchDetails, MatchDetailsRequest, MatchRequest, PreBoundEventCounters,
-    RadixTree, ResidentBlockCountsHandle, panic_payload_message,
+    KvRouterError, MatchDetails, MatchDetailsRequest, MatchObserver, MatchRequest,
+    PreBoundEventCounters, RadixTree, ResidentBlockCountsHandle, panic_payload_message,
 };
 use crate::prelude::*;
 use crate::pruning::{BlockEntry, PruneConfig, WorkerPruneManager};
 use dynamo_router_protocol::attempt::AttemptId;
 use dynamo_tokens::SequenceHash;
+
+enum MatchDetailsTask {
+    Request(MatchDetailsRequest),
+    Observed(Box<dyn FnOnce(&RadixTree) + Send>),
+}
 
 fn apply_event_with_counters(
     trie: &mut RadixTree,
@@ -348,7 +354,7 @@ pub struct KvIndexer {
     /// A sender for `MatchRequest`s.
     match_tx: mpsc::Sender<MatchRequest>,
     /// A sender for `MatchDetailsRequest`s.
-    match_details_tx: mpsc::Sender<MatchDetailsRequest>,
+    match_details_tx: mpsc::Sender<MatchDetailsTask>,
     /// A sender for exact worker/block residency checks.
     contains_worker_block_tx: mpsc::Sender<ContainsWorkerBlockRequest>,
     /// A sender for get workers requests.
@@ -367,6 +373,8 @@ pub struct KvIndexer {
     approximate_lru: Option<ApproximateLruClient>,
     /// The size of the KV block this indexer can handle.
     kv_block_size: u32,
+    /// How long an approximate entry lives. None in event-driven mode.
+    approximate_ttl: Option<Duration>,
     /// Reference counter for Clone-aware Drop.
     /// Only the last clone should cancel the token on drop.
     _ref_count: Arc<()>,
@@ -375,6 +383,12 @@ pub struct KvIndexer {
 impl KvIndexer {
     pub fn approximate_lru_enabled(&self) -> bool {
         self.approximate_lru.is_some()
+    }
+
+    /// How long a recorded routing decision stays in this index: the TTL of
+    /// approximate mode, or the fallback TTL under LRU retention.
+    pub fn approximate_ttl(&self) -> Option<Duration> {
+        self.approximate_ttl
     }
 
     /// Create a new `KvIndexer`.
@@ -445,11 +459,12 @@ impl KvIndexer {
             Some(ApproximateRetentionConfig::Lru { fallback_ttl }) => (Some(fallback_ttl), true),
             None => (None, false),
         };
+        let approximate_ttl = prune_config.as_ref().map(|config| config.ttl);
         super::warn_on_unit_block_size("single", kv_block_size);
 
         let (mutation_tx, mutation_rx) = mpsc::channel::<MutationRequest>(16384);
         let (match_tx, match_rx) = mpsc::channel::<MatchRequest>(128);
-        let (match_details_tx, match_details_rx) = mpsc::channel::<MatchDetailsRequest>(128);
+        let (match_details_tx, match_details_rx) = mpsc::channel::<MatchDetailsTask>(128);
         let (contains_worker_block_tx, contains_worker_block_rx) =
             mpsc::channel::<ContainsWorkerBlockRequest>(128);
         let (get_workers_tx, get_workers_rx) = mpsc::channel::<GetWorkersRequest>(16);
@@ -548,13 +563,18 @@ impl KvIndexer {
                                 let _ = req.resp.send(matches);
                             }
 
-                            Some(req) = match_details_rx.recv() => {
-                                let matches = trie.find_match_details_with_options(
-                                    req.sequence,
-                                    req.early_exit,
-                                    req.retain_kv_transfer_chain,
-                                );
-                                let _ = req.resp.send(matches);
+                            Some(task) = match_details_rx.recv() => {
+                                match task {
+                                    MatchDetailsTask::Request(req) => {
+                                        let matches = trie.find_match_details_with_options(
+                                            req.sequence,
+                                            req.early_exit,
+                                            req.retain_kv_transfer_chain,
+                                        );
+                                        let _ = req.resp.send(matches);
+                                    }
+                                    MatchDetailsTask::Observed(query) => query(&trie),
+                                }
                             }
 
                             Some(req) = contains_worker_block_rx.recv() => {
@@ -683,6 +703,7 @@ impl KvIndexer {
             routing_tx,
             approximate_lru,
             kv_block_size,
+            approximate_ttl,
             _ref_count: Arc::new(()),
         }
     }
@@ -760,15 +781,41 @@ impl KvIndexer {
     ) -> Result<MatchDetails, KvRouterError> {
         let (resp_tx, resp_rx) = oneshot::channel();
         self.match_details_tx
-            .send(MatchDetailsRequest::new(
+            .send(MatchDetailsTask::Request(MatchDetailsRequest::new(
                 sequence,
                 false,
                 retain_kv_transfer_chain,
                 resp_tx,
-            ))
+            )))
             .await
             .map_err(|_| KvRouterError::IndexerOffline)?;
 
+        resp_rx
+            .await
+            .map_err(|_| KvRouterError::IndexerDroppedRequest)
+    }
+
+    /// Run an owned evidence collector on the indexer thread and return it with the matches.
+    /// The collector is boxed, so that this future and the reply carry a pointer to it.
+    pub(crate) async fn find_match_details_with_observer<O: MatchObserver + 'static>(
+        &self,
+        sequence: Vec<LocalBlockHash>,
+        retain_kv_transfer_chain: bool,
+        mut observer: Box<O>,
+    ) -> Result<(MatchDetails, Box<O>), KvRouterError> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.match_details_tx
+            .send(MatchDetailsTask::Observed(Box::new(move |trie| {
+                let details = trie.find_match_details_with_observer(
+                    sequence,
+                    false,
+                    retain_kv_transfer_chain,
+                    &mut *observer,
+                );
+                let _ = resp_tx.send((details, observer));
+            })))
+            .await
+            .map_err(|_| KvRouterError::IndexerOffline)?;
         resp_rx
             .await
             .map_err(|_| KvRouterError::IndexerDroppedRequest)

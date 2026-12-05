@@ -12,10 +12,16 @@
 //! they were queued. A worker's lane is picked by its id, so that one lane
 //! holds every rank of the worker; a cache owner's by its digest.
 //!
+//! A routing decision's predicted checkpoint is not an event and takes no
+//! lane. The thread that routes the request records it in a map of its own
+//! ([`KvCacheGroupResidency::predict_checkpoint`]), and the worker's lane
+//! drops it with the worker's checkpoints.
+//!
 //! The lanes start with the first tagged event or declared owner. A fleet
 //! without hybrid workers starts none and queues nothing: its table stays
 //! empty, so a clear or a removal has nothing to do there.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::oneshot;
@@ -32,7 +38,8 @@ use crate::{KvCacheGroupResidency, KvRouterError, panic_payload_message};
 enum Task {
     /// A tagged `Stored` or `Removed`.
     Event(RouterEvent),
-    Declare(ResidencyOwner),
+    /// The owners of one call that take this lane.
+    Declare(Vec<ResidencyOwner>),
     Clear(ResidencyOwner),
     RemoveWorker(WorkerId),
     RemoveWorkerRank(WorkerWithDpRank),
@@ -77,14 +84,39 @@ impl Lane {
     }
 }
 
+/// The most queued tasks a lane holds ahead of their turn, to see which
+/// owners their events register. It bounds what one registration reads.
+const REGISTRATION_LOOKAHEAD: usize = 4096;
+
 /// Runs until the lanes are dropped.
 fn apply_queued(table: &KvCacheGroupResidency, queued: &flume::Receiver<Task>) {
-    while let Ok(task) = queued.recv() {
+    // Tasks taken off the queue ahead of their turn, in the order they were
+    // queued.
+    let mut ahead: VecDeque<Task> = VecDeque::new();
+    while let Some(task) = ahead.pop_front().or_else(|| {
+        // The lane does not keep the lookahead's buffer while it waits.
+        ahead.shrink_to_fit();
+        queued.recv().ok()
+    }) {
         match task {
             Task::Event(event) => {
-                table.apply(&event);
+                // An event that registers its owner publishes a registry
+                // snapshot, and a burst of first events, as a recovery dump
+                // is, would publish one per owner. The owners that the
+                // queued events register go into the same snapshot. That
+                // registers them ahead of the tasks queued before their
+                // events: a removal among those tasks still unlists its
+                // owner, and the owner's next event registers it again.
+                table.apply_registering(&event, |owners| {
+                    let room = REGISTRATION_LOOKAHEAD.saturating_sub(ahead.len());
+                    ahead.extend(queued.try_iter().take(room));
+                    owners.extend(ahead.iter().filter_map(|task| match task {
+                        Task::Event(event) => KvCacheGroupResidency::owner_registered_by(event),
+                        _ => None,
+                    }));
+                });
             }
-            Task::Declare(owner) => table.declare_layout(owner),
+            Task::Declare(owners) => table.declare_layouts(&owners),
             Task::Clear(owner) => table.clear_checkpoints(owner),
             Task::RemoveWorker(worker_id) => table.remove_worker(worker_id),
             Task::RemoveWorkerRank(worker) => table.remove_worker_rank(worker),
@@ -136,7 +168,7 @@ impl CheckpointLanes {
         }
     }
 
-    /// The table, for dumps. Its changes go through the lanes.
+    /// The table, for lookups. Its changes go through the lanes.
     pub(crate) fn table(&self) -> &KvCacheGroupResidency {
         &self.table
     }
@@ -154,7 +186,7 @@ impl CheckpointLanes {
         })
     }
 
-    fn lane<'a>(&self, lanes: &'a [Lane], owner: ResidencyOwner) -> &'a Lane {
+    fn lane_index(&self, owner: ResidencyOwner) -> usize {
         let key = match owner {
             ResidencyOwner::Worker(worker) => worker.worker_id,
             ResidencyOwner::CacheOwner(_) => u64::from_be_bytes(
@@ -163,7 +195,11 @@ impl CheckpointLanes {
                     .expect("residency owner digest is 16 bytes"),
             ),
         };
-        &lanes[(key % self.lane_count as u64) as usize]
+        (key % self.lane_count as u64) as usize
+    }
+
+    fn lane<'a>(&self, lanes: &'a [Lane], owner: ResidencyOwner) -> &'a Lane {
+        &lanes[self.lane_index(owner)]
     }
 
     /// Queue the event's part in checkpoint presence.
@@ -216,13 +252,32 @@ impl CheckpointLanes {
         Ok(barrier)
     }
 
-    /// See [`KvCacheGroupResidency::declare_layout`]. The declaration is
-    /// queued behind the owner's earlier changes, so that it does not
-    /// overtake a removal of the same owner.
-    pub(crate) fn declare(&self, owner: ResidencyOwner) {
+    /// See [`KvCacheGroupResidency::declare_layouts`]. A declaration is
+    /// queued behind its owner's earlier changes, so that it does not
+    /// overtake a removal of the same owner. Each lane takes its owners as
+    /// one task, so it publishes one registry snapshot for the call.
+    pub(crate) fn declare(&self, owners: &[ResidencyOwner]) {
+        if owners.is_empty() {
+            return;
+        }
         let lanes = self.start();
-        if let Err(error) = self.lane(lanes, owner).send(Task::Declare(owner)) {
-            tracing::error!(%error, ?owner, "Failed to queue a recurrent layout declaration");
+        let mut per_lane = vec![Vec::new(); lanes.len()];
+        for &owner in owners {
+            per_lane[self.lane_index(owner)].push(owner);
+        }
+        for (index, (lane, owners)) in lanes.iter().zip(per_lane).enumerate() {
+            if owners.is_empty() {
+                continue;
+            }
+            let count = owners.len();
+            if let Err(error) = lane.send(Task::Declare(owners)) {
+                tracing::error!(
+                    %error,
+                    lane = index,
+                    owners = count,
+                    "Failed to queue a recurrent layout declaration"
+                );
+            }
         }
     }
 
@@ -331,11 +386,13 @@ mod tests {
     }
 
     fn has_checkpoint(lanes: &CheckpointLanes, worker: WorkerWithDpRank, hash: u64) -> bool {
-        lanes.table().holds(
-            ResidencyOwner::worker(worker),
+        let mut held = false;
+        lanes.table().device_records().visit(
             ExternalSequenceBlockHash(hash),
-            DEVICE,
-        )
+            u64::MAX,
+            |workers| held = workers.contains(&worker),
+        );
+        held
     }
 
     /// Queue an event that checkpoint presence consumes.
@@ -400,9 +457,9 @@ mod tests {
         let other = WorkerWithDpRank::new(8, 0);
 
         // A removal queued before a declaration does not undo it.
-        lanes.declare(ResidencyOwner::worker(other));
+        lanes.declare(&[ResidencyOwner::worker(other)]);
         let removed_first = lanes.remove_worker(other.worker_id).unwrap();
-        lanes.declare(ResidencyOwner::worker(other));
+        lanes.declare(&[ResidencyOwner::worker(other)]);
         removed_first.wait().await.unwrap();
 
         for hash in 0..1_000 {
@@ -420,6 +477,95 @@ mod tests {
         assert!(has_checkpoint(&lanes, worker, 2_000));
         assert!(has_checkpoint(&lanes, sibling, 5));
         assert!(lanes.table().is_hybrid(other));
+    }
+
+    /// One call declares a fleet: each lane takes its owners as one task,
+    /// and a call that names no owner starts no lane.
+    #[tokio::test]
+    async fn a_declaration_of_many_owners_is_one_task_per_lane() {
+        let lanes = lanes(2);
+        lanes.declare(&[]);
+        assert!(lanes.started().is_none());
+
+        // Workers 0 and 2 take the first lane, 1 and 3 the second; every
+        // rank of a worker takes its worker's lane.
+        let ranks: Vec<WorkerWithDpRank> = (0..4)
+            .flat_map(|id| (0..2).map(move |rank| WorkerWithDpRank::new(id, rank)))
+            .collect();
+        let owners: Vec<ResidencyOwner> =
+            ranks.iter().copied().map(ResidencyOwner::worker).collect();
+        lanes.declare(&owners);
+        lanes.flush().await.unwrap();
+        assert!(ranks.iter().all(|&worker| lanes.table().is_hybrid(worker)));
+        // Two snapshots were published, one per lane: the one before the
+        // current one lists the four ranks of the lane that went first.
+        assert_eq!(lanes.table().replaced_snapshot_workers(), Some(4));
+    }
+
+    /// A burst of first events registers its owners with one registry
+    /// snapshot. The tasks are still applied in the order they were queued:
+    /// a removal unlists its worker, and the worker's next event registers
+    /// it again.
+    #[test]
+    fn a_burst_of_first_events_registers_its_owners_with_one_snapshot() {
+        // No lane starts: the test applies what it queues.
+        let lanes = lanes(1);
+        let table = lanes.table();
+        let workers: Vec<WorkerWithDpRank> =
+            (0..8).map(|id| WorkerWithDpRank::new(id, 0)).collect();
+        let apply = |queue: Vec<Task>| {
+            let (tasks, queued) = flume::unbounded();
+            for task in queue {
+                assert!(tasks.send(task).is_ok());
+            }
+            drop(tasks);
+            apply_queued(table, &queued);
+        };
+
+        apply(
+            workers
+                .iter()
+                .zip(1..)
+                .map(|(&worker, hash)| Task::Event(tagged(event(worker, stored(hash)))))
+                .collect(),
+        );
+        for (&worker, hash) in workers.iter().zip(1..) {
+            assert!(table.is_hybrid(worker) && has_checkpoint(&lanes, worker, hash));
+        }
+        // One publish: the snapshot before the current one lists no worker.
+        assert_eq!(table.replaced_snapshot_workers(), Some(0));
+
+        let late = WorkerWithDpRank::new(9, 0);
+        apply(vec![
+            Task::Event(tagged(event(late, stored(20)))),
+            Task::Event(tagged(event(workers[0], removed(1)))),
+            Task::RemoveWorkerRank(workers[1]),
+            Task::Event(tagged(event(workers[1], stored(21)))),
+        ]);
+        assert!(has_checkpoint(&lanes, late, 20));
+        assert!(table.is_hybrid(workers[0]) && !has_checkpoint(&lanes, workers[0], 1));
+        assert!(table.is_hybrid(workers[1]) && !has_checkpoint(&lanes, workers[1], 2));
+        assert!(has_checkpoint(&lanes, workers[1], 21));
+        // The removal's snapshot, which the last registration replaced,
+        // lists the other eight.
+        assert_eq!(table.replaced_snapshot_workers(), Some(8));
+
+        // An owner that is registered ahead of its own removal, which is
+        // queued before its events: the removal unlists it, and its event
+        // registers it again. Its two queued events name it once.
+        let another = WorkerWithDpRank::new(10, 0);
+        let fresh = WorkerWithDpRank::new(11, 0);
+        apply(vec![
+            Task::Event(tagged(event(another, stored(30)))),
+            Task::RemoveWorkerRank(fresh),
+            Task::Event(tagged(event(fresh, stored(31)))),
+            Task::Event(tagged(event(fresh, stored(32)))),
+        ]);
+        assert!(has_checkpoint(&lanes, another, 30));
+        assert!(table.is_hybrid(fresh) && has_checkpoint(&lanes, fresh, 31));
+        assert!(has_checkpoint(&lanes, fresh, 32));
+        // The removal's snapshot lists the other ten.
+        assert_eq!(table.replaced_snapshot_workers(), Some(10));
     }
 
     /// A clear, a rank reset and a removal are complete when their wait

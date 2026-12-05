@@ -4,6 +4,7 @@
 //! Read-only partition queries: loads, potential loads and overlap scores.
 
 use super::*;
+use dynamo_kv_indexer::max_reusable_blocks;
 
 impl SelectionCore {
     /// The initialized partitions the filters select, ordered by model name and routing
@@ -124,6 +125,12 @@ impl SelectionCore {
     ) -> Result<OverlapScoresResponse, SelectionError> {
         let key = RoutingPartitionId::new(req.model_name.clone(), req.routing_group.clone());
         let entry = self.ready_entry(&key)?;
+        let prompt = req.prompt.view();
+        let max_reusable_blocks = prompt
+            .routing_tokens_and_mm_infos()
+            .map(|(tokens, _)| tokens.len())
+            .or(prompt.isl_tokens)
+            .map(|tokens| max_reusable_blocks(tokens, entry.block_size));
         let block_hashes = req
             .prompt
             .view()
@@ -131,7 +138,11 @@ impl SelectionCore {
         let num_blocks = block_hashes.len();
         let tiered = entry
             .indexer
-            .find_tiered_matches(block_hashes)
+            .find_tiered_matches_with_limit(
+                block_hashes,
+                LowerTierQueryOptions::default(),
+                max_reusable_blocks,
+            )
             .await
             .map_err(|error| SelectionError::Internal(error.to_string()))?;
         let schedulable_workers = self.schedulable_worker_ranks(&key);

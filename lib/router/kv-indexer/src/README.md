@@ -20,6 +20,9 @@ The concurrent indexers achieve a combined throughput of over **10 million event
 | `thread_pool.rs` | `ThreadPoolIndexer<T: SyncIndexer>` — N OS threads for sticky-routed writes, inline reads; wraps `ConcurrentRadixTreeCompressed` or `PositionalIndexer` |
 | `local.rs` | `LocalKvIndexer` — thin wrapper around `KvIndexer` with a circular event buffer for worker-side decentralized routing |
 | `pruning.rs` | `PruneManager` — TTL-based approximate expiration via 100ms buckets and per-worker pruning queues |
+| `kv_cache_groups.rs` | `KvCacheGroupResidency` — which worker holds which recurrent-state checkpoint, per storage tier; see [Hybrid workers](#hybrid-workers-recurrent-checkpoints) |
+| `match_observer.rs` | `MatchObserver` — query-local callbacks a tree runs during a match walk |
+| `forward_prefix.rs`, `hybrid_prefix.rs` | The two evaluators that cut a hybrid worker's match at a checkpoint |
 | `naive.rs` | Brute-force baseline indexers (bench-only, behind `bench` feature flag) |
 | `tests.rs` | Integration tests for all indexer variants |
 
@@ -412,3 +415,66 @@ Start
          └─ Need routing-correct sharding without approximate pruning?
                 └─ BranchShardedIndexer<CRTC>
 ```
+
+## Hybrid Workers: Recurrent Checkpoints
+
+A hybrid model (attention plus recurrent state) can resume a prefix only where
+the worker still holds a recurrent-state checkpoint. An attention match that
+ends between two checkpoints is worth only the blocks up to the earlier one.
+
+**Checkpoint table.** A hybrid worker publishes one tagged event per complete
+checkpoint: a store when its state arrives in a storage tier, a removal when it
+leaves. `KvCacheGroupResidency` keeps one record per checkpoint hash: the
+workers that hold it on Device, and, only while there are any, the owners that
+hold it on each lower tier. Tagged events never enter the attention indexes. A
+worker is hybrid from its first tagged event or from the layout its runtime
+configuration declares, and stays hybrid when it holds no checkpoint.
+
+**Device filter.** A table of 16-byte slots in front of the records tells a
+lookup, from one slot, whether any worker it still has to settle can hold a
+checkpoint at a hash; only a "maybe" reads the record. The table is allocated
+at the first Device checkpoint with 2^18 slots (4 MiB). When more than an
+eighth of its slots hold two or more checkpoints, it is rebuilt at twice the
+live Device checkpoints: at least double, at most 2^26 slots (1 GiB). The
+rebuild walks every record on a thread named `kv-ckpt-filter`. Lookups keep
+reading the old table meanwhile. A worker's Device checkpoint events keep
+updating it, and update the new table too once that table counts the
+checkpoint they change. Such an event waits for the rebuild while it hands its
+table to the events, while it swaps the tables, and while it reads the
+directory shard the event writes. A cache owner's event and a worker's
+lower-tier event wait only for that shard read. Until the
+swap, the rebuild keeps the hashes its table counts, about sixteen bytes a
+Device checkpoint. If checkpoints that arrived during the walk crowd the new
+table, the rebuild runs again.
+
+**Evaluators.** A lookup first walks the attention tree as for a dense worker,
+then cuts each hybrid worker's match at its deepest checkpoint on the matched
+path. Dense workers keep their attention match.
+
+| Evaluator | Used when | How it reads checkpoints |
+|-----------|-----------|--------------------------|
+| `ForwardDeviceEvaluator` | Device-only lookup on the concurrent tree: no lower-tier content and no predict-on-route overlay | Notes the matched blocks during the walk. Afterwards reads the Device records from each worker's deepest matched block downward and stops at the first that holds the worker. |
+| `HybridPrefixEvaluator` | Every other lookup: lower tiers, the overlay, or the single-thread tree | Settles Device the same way, then cuts lower-tier hits, predicted credit and transfer hints at a checkpoint of the tier that restores them. |
+
+**Callbacks under the node read guard.** The concurrent tree calls
+`MatchObserver::observe_edge` once per matched edge, with the edge's coverage
+and its matched blocks, while it holds the read guard of that node. A callback
+may only touch state that belongs to the query: no indexer call, no lock that
+an event thread takes. Only the concurrent tree calls `observe_edge` and
+`emit_match_details`; the single-thread `RadixTree` and the lower-tier walks
+use the per-worker and per-block callbacks, and that tree emits the credit
+itself.
+
+**Limit.** An engine's prefix lookup excludes the final prompt token, so a
+caller that knows the prompt length passes `max_reusable_blocks` through the
+`_with_limit` lookups, and no hybrid worker is credited past it. A dense
+worker keeps its attention match.
+
+**Predicted checkpoints.** With a predict-on-route side indexer, a routing
+decision predicts that the chosen hybrid worker keeps a checkpoint at the last
+full block of the routed prompt. The prediction lives as long as the side
+indexer keeps the decision, and a worker holds at most 64 of them. A
+continuation of that prompt is credited up to the predicted block. So is a
+repeat of it, unless the prompt ends exactly at a block boundary: the limit
+above then stops the repeat one block short of the prediction. A request that
+shares only a shorter prefix is not credited.
