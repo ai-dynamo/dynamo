@@ -14,6 +14,9 @@ use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineSpec, instance_id_for_url,
     serve_direct_engines_with_shutdown_drain,
 };
+use dynamo_backend_common::experimental::action_engine::{
+    ActionEngine, ActionFrame, ActionResponse,
+};
 use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, EngineKind, ErrorType, GenerateContext, KvEventSource,
     LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest,
@@ -28,7 +31,9 @@ use dynamo_model_card::router_config::RouterConfig;
 use dynamo_runtime::discovery::DiscoveryQuery;
 use dynamo_runtime::distributed::DistributedConfig;
 use dynamo_runtime::namespace::NamespaceFilter;
-use dynamo_runtime::pipeline::Context;
+use dynamo_runtime::pipeline::{
+    AsyncEngineContextProvider, Context, ManyIn, ManyOut, RequestStream, ResponseStream,
+};
 use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::protocols::maybe_error::MaybeError;
 use dynamo_runtime::{DistributedRuntime, Runtime};
@@ -591,4 +596,124 @@ async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishe
     .expect("the router must score the blocks `A` published");
     assert_eq!(a.cached_tokens.load(Ordering::SeqCst), blocks * BLOCK_SIZE);
     assert_eq!(frontend.states[B].cached_tokens.load(Ordering::SeqCst), 0);
+}
+
+/// An action policy that echoes every client frame back.
+struct EchoPolicy;
+
+#[async_trait]
+impl ActionEngine for EchoPolicy {
+    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+        Ok(EngineConfig {
+            model: "policy".to_string(),
+            ..EngineConfig::default()
+        })
+    }
+
+    async fn generate(
+        &self,
+        frames: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+        let context = frames.context();
+        let (frames, _) = frames.into_parts();
+        let frames = frames.take().expect("a session's frames are taken once");
+        Ok(ResponseStream::new(
+            Box::pin(frames.map(ActionResponse::from_data)),
+            context,
+        ))
+    }
+
+    async fn cleanup(&self) -> Result<(), DynamoError> {
+        Ok(())
+    }
+}
+
+/// A session reaches a directly hosted action policy the way the frontend sends it: the
+/// watcher builds the policy's router from its card, the model manager selects it, and
+/// the router's final hop is the direct dispatch registered for action frames.
+#[tokio::test]
+async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
+    let namespace = "direct-action-policy";
+    let runtime = Runtime::from_current().unwrap();
+    let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let config = WorkerConfig {
+        namespace: namespace.to_string(),
+        ..WorkerConfig::default()
+    };
+    let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
+        let engine = EngineKind::Action(Arc::new(EchoPolicy));
+        futures::future::ready(Ok((engine, config.clone()))).boxed()
+    });
+    let specs = vec![DirectEngineSpec { url: A.to_string() }];
+    serve_direct_engines_with_shutdown_drain(&drt, specs, factory, SHUTDOWN_DRAIN)
+        .await
+        .unwrap();
+
+    let manager = Arc::new(ModelManager::new());
+    let watcher = Arc::new(ModelWatcher::new(
+        drt.clone(),
+        manager.clone(),
+        RouterConfig::default(),
+        0,
+        None,
+        None,
+        None,
+        Arc::new(Metrics::new()),
+    ));
+    let filter = NamespaceFilter::Exact(namespace.to_string());
+    let models = drt
+        .discovery()
+        .list_and_watch(filter.model_query(), Some(drt.primary_token()))
+        .await
+        .unwrap();
+    tokio::spawn(watcher.clone().watch(models, filter));
+
+    let frames = vec![
+        ActionFrame::binary(vec![0xc1, 0xff]),
+        ActionFrame::text("observation"),
+    ];
+    // The policy's card and its endpoint instance reach the catalog and the router
+    // separately, so wait for both.
+    let session = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let opened = match manager.select_action_engine(None) {
+                Ok(policy) => {
+                    let input = Context::new(RequestStream::new(Box::pin(futures::stream::iter(
+                        frames.clone(),
+                    ))));
+                    policy
+                        .generate(input)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            match opened {
+                Ok(session) => break session,
+                Err(error) => {
+                    assert!(
+                        [
+                            "no action policy is registered",
+                            "Model unavailable",
+                            "no instances available",
+                        ]
+                        .iter()
+                        .any(|not_yet| error.contains(not_yet)),
+                        "{error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the hosted policy must be served");
+    let echoed: Vec<ActionFrame> = session
+        .map(|response| response.0.data.expect("an echoed frame"))
+        .collect()
+        .await;
+    assert_eq!(echoed, frames);
+    drt.shutdown();
 }
