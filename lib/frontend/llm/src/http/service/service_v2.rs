@@ -800,7 +800,12 @@ impl HostedHttpService {
     }
 
     pub(crate) fn enable_in_process_model_endpoints(&self) -> Result<()> {
-        enable_in_process_endpoints_for_state(&self.state)
+        for endpoint_type in EndpointType::all() {
+            if !matches!(endpoint_type, EndpointType::Batch | EndpointType::SystemOne) {
+                enable_endpoint_for_state(&self.state, endpoint_type, true)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn run(self, shutdown: impl Future<Output = Duration>) -> Result<()> {
@@ -1217,15 +1222,6 @@ fn sync_model_endpoints_for_state(state: &State, served: &mut ModelType) -> Resu
         enable_endpoint_for_state(state, *endpoint_type, true)?;
     }
     *served = present;
-    Ok(())
-}
-
-fn enable_in_process_endpoints_for_state(state: &State) -> Result<()> {
-    for endpoint_type in EndpointType::all() {
-        if !matches!(endpoint_type, EndpointType::Batch | EndpointType::SystemOne) {
-            enable_endpoint_for_state(state, endpoint_type, true)?;
-        }
-    }
     Ok(())
 }
 
