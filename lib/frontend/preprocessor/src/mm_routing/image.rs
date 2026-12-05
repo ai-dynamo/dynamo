@@ -414,7 +414,7 @@ fn extract_bos_token_from_tokenizer_config(cfg: &serde_json::Value) -> Option<St
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         ModelDeploymentCard, NvCreateChatCompletionRequest, OpenAIPreprocessor,
@@ -530,7 +530,7 @@ mod tests {
         }
     }
 
-    fn write_nemotron_omni_configs(model_dir: &Path) {
+    pub(crate) fn write_nemotron_omni_configs(model_dir: &Path) {
         std::fs::write(
             model_dir.join("config.json"),
             serde_json::json!({
