@@ -2208,64 +2208,18 @@ impl Client {
     ) -> PyResult<Bound<'p, PyAny>> {
         let endpoint = self.endpoint.clone();
         crate::future_into_py(py, async move {
-            let last_matches = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
-            let wait_state = last_matches.clone();
-            let error_key = key.clone();
-            let error_value = value.clone();
-            let wait = async move {
-                let mut rx = dynamo_state_sync::runtime_configs::runtime_config_watch(
-                    &endpoint,
-                    endpoint.drt().primary_token(),
-                )
-                .await
-                .map_err(to_pyerr)?;
-
-                loop {
-                    let matches: Vec<u64> = rx
-                        .borrow_and_update()
-                        .iter()
-                        .filter_map(|(worker_id, runtime_config)| {
-                            let matched = runtime_config
-                                .runtime_data
-                                .get(&key)
-                                .and_then(|value| value.as_str())
-                                == Some(value.as_str());
-                            matched.then_some(*worker_id)
-                        })
-                        .collect();
-
-                    if let Ok(mut last) = wait_state.lock() {
-                        *last = matches.clone();
-                    }
-
-                    if let [worker_id] = matches.as_slice() {
-                        return Ok(*worker_id);
-                    }
-
-                    rx.changed().await.map_err(to_pyerr)?;
-                }
-            };
-
-            if let Some(timeout_s) = timeout_s {
-                if !timeout_s.is_finite() || timeout_s < 0.0 {
-                    return Err(PyValueError::new_err(
-                        "timeout_s must be a finite non-negative number",
-                    ));
-                }
-                let timeout = std::time::Duration::from_secs_f64(timeout_s);
-                tokio::time::timeout(timeout, wait).await.map_err(|_| {
-                    let matches = last_matches
-                        .lock()
-                        .map(|matches| matches.clone())
-                        .unwrap_or_default();
-                    PyTimeoutError::new_err(format!(
-                        "Timed out waiting for one endpoint instance with runtime_data[{error_key:?}] == {error_value:?}; last_match_count={}, matching_ids={matches:?}",
-                        matches.len(),
-                    ))
-                })?
-            } else {
-                wait.await
-            }
+            let lifecycle = endpoint.drt().primary_token().child_token();
+            let matches = wait_for_runtime_data_matches(
+                &endpoint,
+                lifecycle,
+                &key,
+                &value,
+                timeout_s,
+                "one endpoint instance",
+                |matches| matches.len() == 1,
+            )
+            .await?;
+            Ok(matches[0])
         })
     }
 
@@ -2285,60 +2239,17 @@ impl Client {
         }
         let endpoint = self.endpoint.clone();
         crate::future_into_py(py, async move {
-            // Scope the discovery watcher to this lookup so every exit path stops it.
             let lifecycle = endpoint.drt().primary_token().child_token();
-            let _guard = lifecycle.clone().drop_guard();
-            let mut last_matches: Vec<u64> = Vec::new();
-            let wait = async {
-                let mut rx = dynamo_state_sync::runtime_configs::runtime_config_watch(
-                    &endpoint,
-                    lifecycle.clone(),
-                )
-                .await
-                .map_err(to_pyerr)?;
-
-                loop {
-                    let mut matches: Vec<u64> = rx
-                        .borrow_and_update()
-                        .iter()
-                        .filter_map(|(worker_id, runtime_config)| {
-                            let matched = runtime_config
-                                .runtime_data
-                                .get(&key)
-                                .and_then(|value| value.as_str())
-                                == Some(value.as_str());
-                            matched.then_some(*worker_id)
-                        })
-                        .collect();
-                    matches.sort_unstable();
-
-                    if matches.len() >= min_count {
-                        return Ok(matches);
-                    }
-                    last_matches = matches;
-
-                    rx.changed().await.map_err(to_pyerr)?;
-                }
-            };
-
-            if let Some(timeout_s) = timeout_s {
-                if !timeout_s.is_finite() || timeout_s < 0.0 {
-                    return Err(PyValueError::new_err(
-                        "timeout_s must be a finite non-negative number",
-                    ));
-                }
-                let timeout = std::time::Duration::from_secs_f64(timeout_s);
-                let result = tokio::time::timeout(timeout, wait).await;
-                match result {
-                    Ok(result) => result,
-                    Err(_) => Err(PyTimeoutError::new_err(format!(
-                        "Timed out waiting for {min_count} endpoint instances with runtime_data[{key:?}] == {value:?}; last_match_count={}, matching_ids={last_matches:?}",
-                        last_matches.len(),
-                    ))),
-                }
-            } else {
-                wait.await
-            }
+            wait_for_runtime_data_matches(
+                &endpoint,
+                lifecycle,
+                &key,
+                &value,
+                timeout_s,
+                &format!("{min_count} endpoint instances"),
+                |matches| matches.len() >= min_count,
+            )
+            .await
         })
     }
 
@@ -2501,6 +2412,74 @@ impl Client {
 
             Ok(AsyncResponseStream::new(rx, annotated))
         })
+    }
+}
+
+/// Waits until `accept` takes the sorted ids of the endpoint instances whose MDC
+/// `runtime_data[key]` is the JSON string `value`, and returns them. `wanted` names the
+/// awaited instances in the timeout message.
+///
+/// `lifecycle` scopes the discovery watcher and is cancelled on every exit, including a
+/// dropped Python await, so pass a child token rather than the runtime's primary token.
+async fn wait_for_runtime_data_matches(
+    endpoint: &rs::component::Endpoint,
+    lifecycle: rs::CancellationToken,
+    key: &str,
+    value: &str,
+    timeout_s: Option<f64>,
+    wanted: &str,
+    accept: impl Fn(&[u64]) -> bool,
+) -> PyResult<Vec<u64>> {
+    let _guard = lifecycle.clone().drop_guard();
+    let timeout = match timeout_s {
+        Some(timeout_s) if !timeout_s.is_finite() || timeout_s < 0.0 => {
+            return Err(PyValueError::new_err(
+                "timeout_s must be a finite non-negative number",
+            ));
+        }
+        Some(timeout_s) => Some(std::time::Duration::from_secs_f64(timeout_s)),
+        None => None,
+    };
+
+    let mut last_matches: Vec<u64> = Vec::new();
+    let wait = async {
+        let mut rx = dynamo_state_sync::runtime_configs::runtime_config_watch(endpoint, lifecycle)
+            .await
+            .map_err(to_pyerr)?;
+
+        loop {
+            let mut matches: Vec<u64> = rx
+                .borrow_and_update()
+                .iter()
+                .filter_map(|(worker_id, runtime_config)| {
+                    let matched = runtime_config
+                        .runtime_data
+                        .get(key)
+                        .and_then(|value| value.as_str())
+                        == Some(value);
+                    matched.then_some(*worker_id)
+                })
+                .collect();
+            matches.sort_unstable();
+
+            if accept(&matches) {
+                return Ok(matches);
+            }
+            last_matches = matches;
+
+            rx.changed().await.map_err(to_pyerr)?;
+        }
+    };
+
+    let Some(timeout) = timeout else {
+        return wait.await;
+    };
+    match tokio::time::timeout(timeout, wait).await {
+        Ok(result) => result,
+        Err(_) => Err(PyTimeoutError::new_err(format!(
+            "Timed out waiting for {wanted} with runtime_data[{key:?}] == {value:?}; last_match_count={}, matching_ids={last_matches:?}",
+            last_matches.len(),
+        ))),
     }
 }
 
