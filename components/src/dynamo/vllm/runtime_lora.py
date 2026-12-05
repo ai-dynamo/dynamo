@@ -115,7 +115,12 @@ def _lora_request(record: RuntimeLoRAInfo) -> LoRARequest:
 
 
 class RuntimeLoRACoordinator:
-    """Coordinates private runtime resolver work for one vLLM handler."""
+    """Coordinates private runtime resolver work for one vLLM handler.
+
+    Remember each validated snapshot identity until worker restart so eviction
+    cannot allow an adapter key to resolve to a different snapshot. Once the
+    identity table is full, new keys receive 429; known keys remain eligible.
+    """
 
     def __init__(self, handler: Any):
         self._handler = handler
