@@ -18,7 +18,8 @@ use crate::CancellationToken;
 use crate::discovery::{
     Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryMetadata,
     DiscoveryQuery, DiscoverySpec, DiscoveryStream, MAX_JSON_SAFE_PUBLISHER_ID,
-    ModelCardInstanceId, reconcile_discovery_snapshot, resync_discovery_events,
+    ModelCardInstanceId, classify_discovery_change, reconcile_discovery_snapshot,
+    resync_discovery_events,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -30,6 +31,31 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast, watch};
+
+const EVENT_CHANNEL_CAPACITY: usize = 4096;
+
+/// Removes same-ID model cards whose immutable fields changed from `known`, returning
+/// `DiscoveryEvent::Removed` for each so a subsequent snapshot reconciliation emits
+/// `DiscoveryEvent::Added` for the replacement instead of rejecting it.
+fn remove_replaced_model_cards(
+    known: &mut HashMap<DiscoveryInstanceId, DiscoveryInstance>,
+    current: &HashMap<DiscoveryInstanceId, DiscoveryInstance>,
+) -> Vec<DiscoveryEvent> {
+    let mut removed = Vec::new();
+    known.retain(|id, old| {
+        if matches!(id, DiscoveryInstanceId::Model(_))
+            && current
+                .get(id)
+                .is_some_and(|new| classify_discovery_change(Some(old), new).is_err())
+        {
+            removed.push(DiscoveryEvent::Removed(id.clone()));
+            false
+        } else {
+            true
+        }
+    });
+    removed
+}
 
 fn validate_kubernetes_publisher_id(publisher_id: u64) -> Result<()> {
     if publisher_id > MAX_JSON_SAFE_PUBLISHER_ID {
@@ -254,7 +280,7 @@ impl KubeDiscoveryClient {
         }
 
         let list_state: ListState = Arc::new(RwLock::new(HashMap::new()));
-        let (event_tx, _) = broadcast::channel::<DiscoveryEvent>(4096);
+        let (event_tx, _) = broadcast::channel::<DiscoveryEvent>(EVENT_CHANNEL_CAPACITY);
         let (state_tx, daemon_state) = watch::channel(DaemonState::Pending);
         let (starting_model_cards, starting_model_cards_rx) = watch::channel(false);
 
@@ -572,9 +598,28 @@ impl Discovery for KubeDiscoveryClient {
                             }
                             DiscoveryEvent::ModelTaintsUpdated(update) => {
                                 let id = DiscoveryInstanceId::Model(update.id.clone());
-                                known
-                                    .contains_key(&id)
-                                    .then_some(("model_taints_updated", id))
+                                if let Some(existing) = known.get_mut(&id) {
+                                    if let DiscoveryInstance::Model { card_json, .. } = existing
+                                        && let Some(runtime_config) = card_json
+                                            .get_mut("runtime_config")
+                                            .and_then(serde_json::Value::as_object_mut)
+                                    {
+                                        runtime_config.insert(
+                                            "taints".to_string(),
+                                            serde_json::Value::Array(
+                                                update
+                                                    .taints
+                                                    .iter()
+                                                    .cloned()
+                                                    .map(serde_json::Value::String)
+                                                    .collect(),
+                                            ),
+                                        );
+                                    }
+                                    Some(("model_taints_updated", id))
+                                } else {
+                                    None
+                                }
                             }
                             // The daemon publishes incremental events only.
                             DiscoveryEvent::Resync(_) => None,
@@ -607,7 +652,13 @@ impl Discovery for KubeDiscoveryClient {
                             .map(|i| (i.id(), i))
                             .collect();
                         drop(state);
-                        for event in resync_discovery_events(&mut known, current) {
+                        // list_state only holds daemon-accepted cards, so a same-ID immutable
+                        // change here is a replacement missed while lagged.
+                        let removed = remove_replaced_model_cards(&mut known, &current);
+                        for event in removed
+                            .into_iter()
+                            .chain(resync_discovery_events(&mut known, current))
+                        {
                             if out_tx.send(Ok(event)).is_err() {
                                 return;
                             }
@@ -816,22 +867,54 @@ mod tests {
         }
     }
 
+    fn model_with_blocks(instance_id: u64, total_kv_blocks: u64, taint: &str) -> DiscoveryInstance {
+        DiscoveryInstance::Model {
+            namespace: "ns".to_string(),
+            component: "worker".to_string(),
+            endpoint: "generate".to_string(),
+            instance_id,
+            card_json: serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {
+                    "total_kv_blocks": total_kv_blocks,
+                    "taints": [taint]
+                }
+            }),
+            model_suffix: None,
+        }
+    }
+
     /// A client over `instances` with no cluster behind it, and the sender for its daemon
     /// state, which starts `Pending`.
-    fn client_with(
+    fn client_with_capacity(
         instances: &[DiscoveryInstance],
+        channel_capacity: usize,
     ) -> (KubeDiscoveryClient, watch::Sender<DaemonState>) {
         let kube_client =
             KubeClient::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap())).unwrap();
-        let list_state = instances
-            .iter()
-            .map(|instance| {
-                let mut metadata = DiscoveryMetadata::new();
-                metadata.register_endpoint(instance.clone()).unwrap();
-                (instance.instance_id(), Arc::new(metadata))
-            })
+        let mut list_state: HashMap<u64, DiscoveryMetadata> = HashMap::new();
+        for instance in instances {
+            let metadata = list_state.entry(instance.instance_id()).or_default();
+            match instance {
+                DiscoveryInstance::Endpoint(_) => {
+                    metadata.register_endpoint(instance.clone()).unwrap();
+                }
+                DiscoveryInstance::Model { .. } => {
+                    metadata.register_model_card(instance.clone()).unwrap();
+                }
+                DiscoveryInstance::EventChannel { .. } => {
+                    metadata.register_event_channel(instance.clone()).unwrap();
+                }
+                DiscoveryInstance::EventSource { .. } => {
+                    metadata.register_event_source(instance.clone()).unwrap();
+                }
+            }
+        }
+        let list_state = list_state
+            .into_iter()
+            .map(|(id, metadata)| (id, Arc::new(metadata)))
             .collect();
-        let (event_tx, _) = broadcast::channel(16);
+        let (event_tx, _) = broadcast::channel(channel_capacity);
         let (state_tx, daemon_state) = watch::channel(DaemonState::Pending);
         let client = KubeDiscoveryClient {
             instance_id: 1,
@@ -852,6 +935,12 @@ mod tests {
             },
         };
         (client, state_tx)
+    }
+
+    fn client_with(
+        instances: &[DiscoveryInstance],
+    ) -> (KubeDiscoveryClient, watch::Sender<DaemonState>) {
+        client_with_capacity(instances, 16)
     }
 
     #[tokio::test]
@@ -957,6 +1046,345 @@ mod tests {
             contract::next(&mut events).await,
             DiscoveryEvent::Added(joined)
         );
+    }
+
+    #[tokio::test]
+    async fn lagged_watch_replaces_model_card_when_list_state_holds_replacement() {
+        let old = model_with_blocks(1, 100, "initial");
+        let replacement = model_with_blocks(1, 99, "initial");
+        let (client, state_tx) =
+            client_with_capacity(std::slice::from_ref(&old), EVENT_CHANNEL_CAPACITY);
+        state_tx.send_replace(DaemonState::Ready);
+        let mut events = client
+            .list_and_watch(DiscoveryQuery::AllModels, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut events).await,
+            DiscoveryEvent::Added(old.clone())
+        );
+        assert_eq!(
+            contract::next(&mut events).await,
+            DiscoveryEvent::Resync(vec![old.clone()])
+        );
+
+        // Update list_state to the replacement card and overflow the 4096-slot broadcast
+        // channel without yielding so the watch deterministically hits RecvError::Lagged.
+        {
+            let mut state = client.list_state.write().await;
+            let mut metadata = DiscoveryMetadata::new();
+            metadata.register_model_card(replacement.clone()).unwrap();
+            state.insert(1, Arc::new(metadata));
+            client
+                .event_tx
+                .send(DiscoveryEvent::Removed(old.id()))
+                .unwrap();
+            client
+                .event_tx
+                .send(DiscoveryEvent::Added(replacement.clone()))
+                .unwrap();
+            for i in 0..=(EVENT_CHANNEL_CAPACITY as u64) {
+                client
+                    .event_tx
+                    .send(DiscoveryEvent::Removed(
+                        endpoint_instance(10_000 + i, "127.0.0.1:8000").id(),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        assert_eq!(
+            contract::next(&mut events).await,
+            DiscoveryEvent::Removed(old.id())
+        );
+        assert_eq!(
+            contract::next(&mut events).await,
+            DiscoveryEvent::Added(replacement.clone())
+        );
+        assert_eq!(
+            contract::next(&mut events).await,
+            DiscoveryEvent::Resync(vec![replacement.clone()])
+        );
+        assert_eq!(
+            client.list(DiscoveryQuery::AllModels).await.unwrap(),
+            vec![replacement.clone()]
+        );
+
+        // Normal updates on the replaced card continue working after lag recovery.
+        let DiscoveryInstanceId::Model(model_id) = replacement.id() else {
+            unreachable!()
+        };
+        let taint_update = DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            id: model_id,
+            taints: vec!["updated".to_string()],
+        });
+        client.event_tx.send(taint_update.clone()).unwrap();
+        assert_eq!(contract::next(&mut events).await, taint_update);
+
+        client
+            .event_tx
+            .send(DiscoveryEvent::Removed(replacement.id()))
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut events).await,
+            DiscoveryEvent::Removed(replacement.id())
+        );
+
+        let third = model_with_blocks(1, 98, "initial");
+        client
+            .event_tx
+            .send(DiscoveryEvent::Added(third.clone()))
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut events).await,
+            DiscoveryEvent::Added(third)
+        );
+    }
+
+    #[tokio::test]
+    async fn lagged_watch_reconciles_replacements_removals_additions_and_unchanged_cards() {
+        let query = DiscoveryQuery::EndpointModels {
+            namespace: "ns".to_string(),
+            component: "worker".to_string(),
+            endpoint: "generate".to_string(),
+        };
+        let other_endpoint_model = |blocks: u64| DiscoveryInstance::Model {
+            namespace: "ns".to_string(),
+            component: "worker".to_string(),
+            endpoint: "other".to_string(),
+            instance_id: 99,
+            card_json: serde_json::json!({
+                "display_name": "other-model",
+                "runtime_config": {
+                    "total_kv_blocks": blocks,
+                    "taints": ["a"]
+                }
+            }),
+            model_suffix: None,
+        };
+        let m1_old = model_with_blocks(1, 100, "a");
+        let m2_old = model_with_blocks(2, 200, "a");
+        let m3_removed = model_with_blocks(3, 300, "a");
+        let m4_unchanged = model_with_blocks(4, 400, "a");
+        let m5_taint_old = model_with_blocks(5, 500, "a");
+        let out_of_scope_old = other_endpoint_model(900);
+        let (client, state_tx) = client_with_capacity(
+            &[
+                m1_old.clone(),
+                m2_old.clone(),
+                m3_removed.clone(),
+                m4_unchanged.clone(),
+                m5_taint_old.clone(),
+                out_of_scope_old,
+            ],
+            16,
+        );
+        state_tx.send_replace(DaemonState::Ready);
+        let mut events = client.list_and_watch(query.clone(), None).await.unwrap();
+        while !matches!(contract::next(&mut events).await, DiscoveryEvent::Resync(_)) {}
+
+        let m1_new = model_with_blocks(1, 99, "a");
+        let m2_new = model_with_blocks(2, 199, "a");
+        let m5_taint_new = model_with_blocks(5, 500, "b");
+        let m6_added = model_with_blocks(6, 600, "a");
+        let out_of_scope_new = other_endpoint_model(899);
+        {
+            let mut state = client.list_state.write().await;
+            state.clear();
+            for card in [
+                &m1_new,
+                &m2_new,
+                &m4_unchanged,
+                &m5_taint_new,
+                &m6_added,
+                &out_of_scope_new,
+            ] {
+                let mut metadata = DiscoveryMetadata::new();
+                metadata.register_model_card(card.clone()).unwrap();
+                state.insert(card.instance_id(), Arc::new(metadata));
+            }
+            for i in 0..32u64 {
+                client
+                    .event_tx
+                    .send(DiscoveryEvent::Removed(
+                        endpoint_instance(10_000 + i, "127.0.0.1:8000").id(),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        let mut received = Vec::new();
+        let snapshot = loop {
+            match contract::next(&mut events).await {
+                DiscoveryEvent::Resync(snapshot) => break snapshot,
+                event => received.push(event),
+            }
+        };
+
+        let DiscoveryInstanceId::Model(m5_id) = m5_taint_new.id() else {
+            unreachable!()
+        };
+        let pos = |target: &DiscoveryEvent| {
+            received
+                .iter()
+                .position(|event| event == target)
+                .unwrap_or_else(|| panic!("missing expected event {target:?} in {received:?}"))
+        };
+
+        // Replacements emit Removed strictly before Added.
+        assert!(
+            pos(&DiscoveryEvent::Removed(m1_old.id()))
+                < pos(&DiscoveryEvent::Added(m1_new.clone()))
+        );
+        assert!(
+            pos(&DiscoveryEvent::Removed(m2_old.id()))
+                < pos(&DiscoveryEvent::Added(m2_new.clone()))
+        );
+        // Removed, added, and taint-updated cards are reported accurately.
+        pos(&DiscoveryEvent::Removed(m3_removed.id()));
+        pos(&DiscoveryEvent::Added(m6_added.clone()));
+        pos(&DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            id: m5_id,
+            taints: vec!["b".to_string()],
+        }));
+        // Unchanged and out-of-scope cards emit no events, and no duplicates are emitted.
+        assert_eq!(received.len(), 7, "{received:?}");
+        assert!(
+            !received.contains(&DiscoveryEvent::Removed(m4_unchanged.id()))
+                && !received.contains(&DiscoveryEvent::Added(m4_unchanged.clone()))
+                && !received.contains(&DiscoveryEvent::Removed(out_of_scope_new.id()))
+                && !received.contains(&DiscoveryEvent::Added(out_of_scope_new.clone()))
+        );
+
+        let expected_snapshot = vec![m1_new, m2_new, m4_unchanged, m5_taint_new, m6_added];
+        assert_eq!(snapshot.len(), expected_snapshot.len());
+        for card in &expected_snapshot {
+            assert!(snapshot.contains(card), "missing {card:?} in {snapshot:?}");
+        }
+        assert!(!snapshot.contains(&out_of_scope_new));
+        let listed = client.list(query).await.unwrap();
+        assert_eq!(listed.len(), expected_snapshot.len());
+        for card in &expected_snapshot {
+            assert!(listed.contains(card), "missing {card:?} in {listed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lagged_watch_emits_taint_reversal_after_live_taint_update() {
+        let card_with_topology = |taint: &str| DiscoveryInstance::Model {
+            namespace: "ns".to_string(),
+            component: "worker".to_string(),
+            endpoint: "generate".to_string(),
+            instance_id: 1,
+            card_json: serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {
+                    "total_kv_blocks": 100,
+                    "taints": [taint, "dynamo.topology/zone=west"],
+                    "topology_domains": {"zone": "west"}
+                }
+            }),
+            model_suffix: None,
+        };
+        let m1_a = card_with_topology("a");
+        let m1_b = card_with_topology("b");
+        let m2_old = model_with_blocks(2, 200, "a");
+        let m2_new = model_with_blocks(2, 199, "a");
+        let DiscoveryInstanceId::Model(m1_id) = m1_a.id() else {
+            unreachable!()
+        };
+
+        let (client, state_tx) =
+            client_with_capacity(&[m1_a.clone(), m2_old.clone()], EVENT_CHANNEL_CAPACITY);
+        state_tx.send_replace(DaemonState::Ready);
+        let mut events = client
+            .list_and_watch(DiscoveryQuery::AllModels, None)
+            .await
+            .unwrap();
+        while !matches!(contract::next(&mut events).await, DiscoveryEvent::Resync(_)) {}
+
+        // Live taint update A -> B must update watch-local `known`.
+        {
+            let mut state = client.list_state.write().await;
+            let mut meta = DiscoveryMetadata::new();
+            meta.register_model_card(m1_b.clone()).unwrap();
+            state.insert(1, Arc::new(meta));
+            client
+                .event_tx
+                .send(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+                    id: m1_id.clone(),
+                    taints: vec!["b".to_string(), "dynamo.topology/zone=west".to_string()],
+                }))
+                .unwrap();
+        }
+        assert_eq!(
+            contract::next(&mut events).await,
+            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+                id: m1_id.clone(),
+                taints: vec!["b".to_string(), "dynamo.topology/zone=west".to_string()],
+            })
+        );
+
+        // An unrelated lag while worker 1 still holds B must not replay B spuriously.
+        for i in 0..=(EVENT_CHANNEL_CAPACITY as u64) {
+            client
+                .event_tx
+                .send(DiscoveryEvent::Removed(
+                    endpoint_instance(10_000 + i, "127.0.0.1:8000").id(),
+                ))
+                .unwrap();
+        }
+        let DiscoveryEvent::Resync(snapshot) = contract::next(&mut events).await else {
+            panic!("expected Resync without spurious taint replay");
+        };
+        assert_eq!(snapshot.len(), 2);
+        assert!(snapshot.contains(&m1_b));
+        assert!(snapshot.contains(&m2_old));
+
+        // Now lag across taint reversal B -> A on worker 1 plus card replacement on worker 2.
+        {
+            let mut state = client.list_state.write().await;
+            let mut meta1 = DiscoveryMetadata::new();
+            meta1.register_model_card(m1_a.clone()).unwrap();
+            state.insert(1, Arc::new(meta1));
+            let mut meta2 = DiscoveryMetadata::new();
+            meta2.register_model_card(m2_new.clone()).unwrap();
+            state.insert(2, Arc::new(meta2));
+            for i in 0..=(EVENT_CHANNEL_CAPACITY as u64) {
+                client
+                    .event_tx
+                    .send(DiscoveryEvent::Removed(
+                        endpoint_instance(20_000 + i, "127.0.0.1:8000").id(),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        let mut received = Vec::new();
+        let snapshot = loop {
+            match contract::next(&mut events).await {
+                DiscoveryEvent::Resync(snapshot) => break snapshot,
+                event => received.push(event),
+            }
+        };
+        let pos = |target: &DiscoveryEvent| {
+            received
+                .iter()
+                .position(|event| event == target)
+                .unwrap_or_else(|| panic!("missing expected event {target:?} in {received:?}"))
+        };
+        assert!(
+            pos(&DiscoveryEvent::Removed(m2_old.id()))
+                < pos(&DiscoveryEvent::Added(m2_new.clone()))
+        );
+        pos(&DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            id: m1_id,
+            taints: vec!["a".to_string(), "dynamo.topology/zone=west".to_string()],
+        }));
+        assert_eq!(received.len(), 3, "{received:?}");
+        assert_eq!(snapshot.len(), 2);
+        assert!(snapshot.contains(&m1_a));
+        assert!(snapshot.contains(&m2_new));
     }
 
     #[tokio::test]
