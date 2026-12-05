@@ -68,6 +68,13 @@ def _make_config(
     return config
 
 
+def test_registered_frontend_decoder_applies_video_rotation():
+    from dynamo.sglang.register import _build_media_decoder_and_fetcher
+
+    decoder, _ = _build_media_decoder_and_fetcher()
+    assert decoder.apply_video_rotation is True
+
+
 def test_validate_accepts_frontend_decoding_with_encode_worker():
     config = _make_config(frontend_decoding=True, multimodal_encode_worker=True)
 

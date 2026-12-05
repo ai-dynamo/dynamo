@@ -509,6 +509,10 @@ impl MediaLoader {
     ) -> Result<Self> {
         warn_if_unavailable_backends(&media_decoder);
         media_decoder.configure_image_decoder();
+        #[cfg(feature = "media-ffmpeg")]
+        if let Some(video) = &mut media_decoder.video {
+            video.apply_display_rotation = media_decoder.apply_video_rotation;
+        }
 
         // Fall back to env-aware defaults so `DYN_MM_ALLOW_INTERNAL=1` is
         // honored even when the caller doesn't pass an explicit fetcher.
