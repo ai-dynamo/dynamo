@@ -353,8 +353,10 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 {% endif %}
 
 {% if device == "xpu" %}
+# --no-upgrade keeps these base-image packages at the versions the licenses stage
+# subtracts by exact version; an upgrade (e.g. LGPL libsndfile1) fails the policy gate.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends --fix-missing \
+    apt-get install -y --no-install-recommends --no-upgrade --fix-missing \
     #ffmpeg \
     libsndfile1 \
     libsm6 \
