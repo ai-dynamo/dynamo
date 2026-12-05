@@ -133,6 +133,18 @@ def worker_info_from_mdc(
     if not isinstance(runtime_cfg, dict):
         runtime_cfg = {}
 
+    runtime_data = runtime_cfg.get("runtime_data")
+    sglang_data = (
+        runtime_data if backend == "sglang" and isinstance(runtime_data, dict) else {}
+    )
+    mixed_chunk = sglang_data.get("enable_mixed_chunk")
+    chunk_size = sglang_data.get("prefill_chunk_size")
+    if type(chunk_size) is not int or chunk_size < 0:
+        chunk_size = None
+    page_size = sglang_data.get("prefill_page_size")
+    if type(page_size) is not int or page_size <= 0:
+        page_size = None
+
     component_name = entry.component or defaults.component_name
     endpoint = entry.endpoint or defaults.endpoint
 
@@ -163,4 +175,7 @@ def worker_info_from_mdc(
         max_num_batched_tokens=runtime_cfg.get("max_num_batched_tokens"),
         context_length=context_length,
         speculative_nextn=_parse_speculative_nextn(runtime_cfg),
+        sglang_mixed_chunk=mixed_chunk if isinstance(mixed_chunk, bool) else None,
+        sglang_prefill_chunk_size=chunk_size,
+        sglang_prefill_page_size=page_size,
     )
