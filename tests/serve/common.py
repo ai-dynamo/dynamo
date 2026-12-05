@@ -96,6 +96,7 @@ def _with_endpoint_readiness_checks(
                 frontend_port,
                 config.model,
                 max_tokens=config.completions_health_check_max_tokens,
+                request_timeout=config.completions_health_check_request_timeout,
             )
             if factory is make_completions_health_check
             else factory(frontend_port, config.model)

@@ -697,6 +697,8 @@ vllm_configs = {
         # No sm_120 FA2 SASS: Blackwell JIT-compiles a kernel at 256 KV tokens, too slow
         # for the 60 s timed request, so readiness (which retries) decodes past 256.
         completions_health_check_max_tokens=256,
+        # 256 tokens take about 3.5 s on an A100; leave room for a slower GPU.
+        completions_health_check_request_timeout=30.0,
         # TinyLlama-1.1B caps at 2048 positions; agg.sh defaults to 4096.
         env={"MAX_MODEL_LEN": "2048"},
         script_args=[
