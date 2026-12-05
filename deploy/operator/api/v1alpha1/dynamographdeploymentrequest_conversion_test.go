@@ -153,7 +153,10 @@ func newV1beta1DGDR() *v1beta1.DynamoGraphDeploymentRequest {
 				KVRouter: &v1beta1.KVRouterSpec{Enabled: true},
 				Planner:  &runtime.RawExtension{Raw: rawPlanner},
 			},
-			Overrides: &v1beta1.OverridesSpec{TrustRemoteCode: true},
+			Overrides: &v1beta1.OverridesSpec{
+				TrustRemoteCode:                true,
+				OmitHuggingFaceTokenSecretRefs: true,
+			},
 		},
 		Status: v1beta1.DynamoGraphDeploymentRequestStatus{
 			Phase:              v1beta1.DGDRPhaseProfiling,

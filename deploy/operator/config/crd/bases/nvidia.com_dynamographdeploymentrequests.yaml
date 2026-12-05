@@ -784,6 +784,15 @@ spec:
                       type: object
                       x-kubernetes-embedded-resource: true
                       x-kubernetes-preserve-unknown-fields: true
+                    omitHuggingFaceTokenSecretRefs:
+                      default: false
+                      description: |-
+                        OmitHuggingFaceTokenSecretRefs removes every reference to the hf-token-secret
+                        Secret from the generated profiling Job and DynamoGraphDeployment after
+                        overrides are applied. Set this for public models that need no Hugging Face
+                        credentials. When false or omitted, both keep referencing the Secret as
+                        required and their pods block until it exists.
+                      type: boolean
                     profilingJob:
                       description: |-
                         ProfilingJob allows overriding the profiling Job specification.

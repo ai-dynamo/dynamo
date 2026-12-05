@@ -27,7 +27,7 @@ import (
 // The webhook boundary protects raw conversion carriers, so a missing admission request must
 // fail the call instead of counting as a native write.
 func TestDGDRValidatorRequiresTheAdmissionRequest(t *testing.T) {
-	validator := NewDynamoGraphDeploymentRequestValidator()
+	validator := NewDynamoGraphDeploymentRequestValidator("")
 	request := &nvidiacomv1beta1.DynamoGraphDeploymentRequest{}
 
 	if _, err := validator.Validate(context.Background(), request); err == nil {

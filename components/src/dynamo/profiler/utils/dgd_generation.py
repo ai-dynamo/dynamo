@@ -112,7 +112,11 @@ def assemble_final_config(
        initialize its direct AISimulate model with native identity. When
        ``aic_spec`` is given (rapid mode), it is embedded so the planner can
        run AIC interpolation at bootstrap if the endpoint is unavailable.
-    6. **Profile data** — attach interpolation-data ConfigMap when mocker
+    6. **Unauthenticated** — when ``overrides.omitHuggingFaceTokenSecretRefs``
+       is true, strip every hf-token-secret reference from the generated
+       component and role pod templates and the graph-level env defaults;
+       volume references to the Secret are rejected with their field path.
+    7. **Profile data** — attach interpolation-data ConfigMap when mocker
        or planner-thorough is enabled. The ConfigMap is only emitted when
        the picked config is disaggregated AND the interpolation NPZ files
        were produced on disk; rapid-mode deployments never emit it (the
@@ -134,6 +138,7 @@ def assemble_final_config(
         if kv_router:
             enable_kv_router(dgd_config)
         apply_runtime_version_override(dgdr, dgd_config)
+        apply_unauthenticated_mode(dgdr, dgd_config)
         return dgd_config
 
     # Save picked config for auditing
@@ -181,9 +186,154 @@ def assemble_final_config(
             config_maps.append(profile_cm)
 
     apply_runtime_version_override(dgdr, base)
+    apply_unauthenticated_mode(dgdr, base)
     if config_maps:
         return config_maps + [base]
     return base
+
+
+def apply_unauthenticated_mode(dgdr, config_dict: dict) -> None:
+    """Omit hf-token-secret references for the omitHuggingFaceTokenSecretRefs opt-in.
+
+    When the DGDR declares the model needs no Hugging Face credentials, the
+    generated deployment must not reference hf-token-secret at all. Every
+    container and init container — in component pod templates and role pod
+    templates alike — is scanned for both envFrom secretRef entries and env
+    valueFrom secretKeyRef entries, and graph-level spec.env defaults are
+    stripped the same way. Volumes referencing the Secret cannot be stripped
+    safely (containers may still mount them), so they are rejected with their
+    field path instead. The default keeps the reference required, preserving
+    the wait-for-credentials behavior.
+    """
+    if not _omit_hf_token_secret_refs(dgdr):
+        return
+    spec = config_dict.get("spec")
+    if not isinstance(spec, dict):
+        return
+    if "env" in spec and isinstance(spec["env"], list):
+        spec["env"] = [
+            entry for entry in spec["env"] if not _is_hf_token_secret_env_entry(entry)
+        ]
+    components = spec.get("components", [])
+    if not isinstance(components, list):
+        return
+    for index, component in enumerate(components):
+        if not isinstance(component, dict):
+            continue
+        component_path = f"spec.components[{index}]"
+        _strip_hf_token_secret_from_pod_template(
+            component.get("podTemplate"), f"{component_path}.podTemplate"
+        )
+        roles = component.get("roles")
+        if not isinstance(roles, list):
+            continue
+        for role_index, role in enumerate(roles):
+            if isinstance(role, dict):
+                _strip_hf_token_secret_from_pod_template(
+                    role.get("podTemplate"),
+                    f"{component_path}.roles[{role_index}].podTemplate",
+                )
+
+
+def finalize_unauthenticated_output(dgdr, final_config: Any) -> Any:
+    if not final_config:
+        return final_config
+    dgd_doc = final_config[-1] if isinstance(final_config, list) else final_config
+    apply_unauthenticated_mode(dgdr, dgd_doc)
+    return final_config
+
+
+def _omit_hf_token_secret_refs(dgdr) -> bool:
+    return bool(dgdr.overrides and dgdr.overrides.omitHuggingFaceTokenSecretRefs)
+
+
+HF_TOKEN_SECRET_NAME = "hf-token-secret"
+
+
+def _is_hf_token_secret_ref(ref: Any) -> bool:
+    return isinstance(ref, dict) and ref.get("name") == HF_TOKEN_SECRET_NAME
+
+
+def _is_hf_token_secret_env_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    value_from = entry.get("valueFrom")
+    return _is_hf_token_secret_ref(
+        value_from.get("secretKeyRef") if isinstance(value_from, dict) else None
+    )
+
+
+def _strip_hf_token_secret_from_pod_template(pod_template: Any, fld_path: str) -> None:
+    if not isinstance(pod_template, dict):
+        return
+    pod_spec = pod_template.get("spec")
+    if not isinstance(pod_spec, dict):
+        return
+    for key in ("containers", "initContainers"):
+        containers = pod_spec.get(key)
+        if isinstance(containers, list):
+            for container in containers:
+                _strip_hf_token_secret(container)
+    _reject_hf_token_secret_volumes(pod_spec.get("volumes"), f"{fld_path}.spec.volumes")
+
+
+def _reject_hf_token_secret_volumes(volumes: Any, fld_path: str) -> None:
+    # A Secret volume cannot be dropped safely,containers may still mount it.
+    # so the opt-in rejects the config with the exact field path instead.
+    if not isinstance(volumes, list):
+        return
+    for index, volume in enumerate(volumes):
+        if not isinstance(volume, dict):
+            continue
+        volume_path = f"{fld_path}[{index}]"
+        secret = volume.get("secret")
+        if (
+            isinstance(secret, dict)
+            and secret.get("secretName") == HF_TOKEN_SECRET_NAME
+        ):
+            raise ValueError(
+                f"omitHuggingFaceTokenSecretRefs: {volume_path}.secret references "
+                f"{HF_TOKEN_SECRET_NAME}; remove the volume or disable the opt-in"
+            )
+        projected = volume.get("projected")
+        if not isinstance(projected, dict):
+            continue
+        sources = projected.get("sources")
+        if not isinstance(sources, list):
+            continue
+        for source_index, source in enumerate(sources):
+            projected_secret = (
+                source.get("secret") if isinstance(source, dict) else None
+            )
+            if (
+                isinstance(projected_secret, dict)
+                and projected_secret.get("name") == HF_TOKEN_SECRET_NAME
+            ):
+                raise ValueError(
+                    f"omitHuggingFaceTokenSecretRefs: "
+                    f"{volume_path}.projected.sources[{source_index}].secret references "
+                    f"{HF_TOKEN_SECRET_NAME}; remove the volume or disable the opt-in"
+                )
+
+
+def _strip_hf_token_secret(container: Any) -> None:
+    if not isinstance(container, dict):
+        return
+    env_from = container.get("envFrom")
+    if isinstance(env_from, list):
+        container["envFrom"] = [
+            entry
+            for entry in env_from
+            if not (
+                isinstance(entry, dict)
+                and _is_hf_token_secret_ref(entry.get("secretRef"))
+            )
+        ]
+    env = container.get("env")
+    if isinstance(env, list):
+        container["env"] = [
+            entry for entry in env if not _is_hf_token_secret_env_entry(entry)
+        ]
 
 
 def apply_runtime_version_override(dgdr, config_dict: dict) -> None:

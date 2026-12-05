@@ -37,11 +37,13 @@ const (
 
 // DynamoGraphDeploymentRequestHandler is a handler for validating DynamoGraphDeploymentRequest resources.
 // It is a thin wrapper around DynamoGraphDeploymentRequestValidator.
-type DynamoGraphDeploymentRequestHandler struct{}
+type DynamoGraphDeploymentRequestHandler struct {
+	operatorVersion string
+}
 
 // NewDynamoGraphDeploymentRequestHandler creates a new handler for DynamoGraphDeploymentRequest Webhook.
-func NewDynamoGraphDeploymentRequestHandler() *DynamoGraphDeploymentRequestHandler {
-	return &DynamoGraphDeploymentRequestHandler{}
+func NewDynamoGraphDeploymentRequestHandler(operatorVersion string) *DynamoGraphDeploymentRequestHandler {
+	return &DynamoGraphDeploymentRequestHandler{operatorVersion: operatorVersion}
 }
 
 // ValidateCreate validates a DynamoGraphDeploymentRequest create request.
@@ -54,7 +56,7 @@ func (h *DynamoGraphDeploymentRequestHandler) ValidateCreate(ctx context.Context
 
 	logger.Info("validate create", "name", request.Name, "namespace", request.Namespace)
 
-	validator := NewDynamoGraphDeploymentRequestValidator()
+	validator := NewDynamoGraphDeploymentRequestValidator(h.operatorVersion)
 	return validator.Validate(ctx, request)
 }
 
@@ -74,7 +76,7 @@ func (h *DynamoGraphDeploymentRequestHandler) ValidateUpdate(ctx context.Context
 		return nil, nil
 	}
 
-	validator := NewDynamoGraphDeploymentRequestValidator()
+	validator := NewDynamoGraphDeploymentRequestValidator(h.operatorVersion)
 	return validator.ValidateUpdate(ctx, oldRequest, newRequest)
 }
 

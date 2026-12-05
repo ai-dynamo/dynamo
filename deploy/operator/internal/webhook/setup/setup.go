@@ -74,7 +74,7 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 		return fmt.Errorf("unable to register DynamoModel webhook: %w", err)
 	}
 
-	dgdrHandler := webhookvalidation.NewDynamoGraphDeploymentRequestHandler()
+	dgdrHandler := webhookvalidation.NewDynamoGraphDeploymentRequestHandler(opts.OperatorVersion)
 	if err := dgdrHandler.RegisterWithManager(mgr, gate); err != nil {
 		return fmt.Errorf("unable to register DynamoGraphDeploymentRequest webhook: %w", err)
 	}
