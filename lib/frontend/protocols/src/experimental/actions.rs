@@ -26,6 +26,10 @@ pub enum ActionFrameKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionFrame {
     pub kind: ActionFrameKind,
+    /// The payload, for a text frame too. A worker reads and writes it as binary on the
+    /// msgpack request-plane codec and as a base64 string on the JSON one; a plain string
+    /// is rejected on msgpack, so that it cannot mean text on one codec and base64 on the
+    /// other.
     #[serde(default, with = "payload")]
     pub data: Bytes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,14 +74,18 @@ impl ActionFrame {
 /// type, which carries the payload as it is. Its JSON codec has none: serde_json writes a
 /// byte slice as an array of numbers, about 3.6 bytes per payload byte, and reads it back
 /// element by element. There the payload is a base64 string instead. An array is still
-/// read, for a peer that writes one.
+/// read on either codec, for a peer that writes one.
+///
+/// A string is base64 and nothing else. The msgpack codec never writes one, and reading
+/// one there as its UTF-8 bytes would make the same frame from a worker mean two things:
+/// raw text on msgpack, base64 on JSON. So msgpack rejects it.
 mod payload {
     use base64::Engine as _;
     use base64::display::Base64Display;
     use base64::engine::general_purpose::STANDARD;
     use bytes::Bytes;
     use serde::de::{Error, SeqAccess, Visitor};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(data: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
@@ -89,28 +97,52 @@ mod payload {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
-        if deserializer.is_human_readable() {
-            deserializer.deserialize_any(TextPayload)
+        let base64 = deserializer.is_human_readable();
+        if base64 {
+            deserializer.deserialize_any(Payload { base64 })
         } else {
-            Bytes::deserialize(deserializer)
+            deserializer.deserialize_byte_buf(Payload { base64 })
         }
     }
 
-    struct TextPayload;
+    struct Payload {
+        /// Whether the codec writes a payload as a base64 string.
+        base64: bool,
+    }
 
-    impl<'de> Visitor<'de> for TextPayload {
+    impl<'de> Visitor<'de> for Payload {
         type Value = Bytes;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a base64 string or an array of bytes")
+            formatter.write_str(if self.base64 {
+                "a base64 string or an array of bytes"
+            } else {
+                "bytes"
+            })
         }
 
         fn visit_str<E: Error>(self, text: &str) -> Result<Bytes, E> {
+            if !self.base64 {
+                // Without the string itself: it is a session's payload.
+                return Err(E::custom(
+                    "a frame's `data` must be bytes on this codec; a string is read, as \
+                     base64, on the JSON codec only",
+                ));
+            }
             STANDARD.decode(text).map(Bytes::from).map_err(E::custom)
         }
 
+        fn visit_bytes<E: Error>(self, bytes: &[u8]) -> Result<Bytes, E> {
+            Ok(Bytes::copy_from_slice(bytes))
+        }
+
+        fn visit_byte_buf<E: Error>(self, bytes: Vec<u8>) -> Result<Bytes, E> {
+            Ok(Bytes::from(bytes))
+        }
+
         fn visit_seq<A: SeqAccess<'de>>(self, mut bytes: A) -> Result<Bytes, A::Error> {
-            let mut data = Vec::with_capacity(bytes.size_hint().unwrap_or(0));
+            // The peer names the length; do not reserve whatever it claims.
+            let mut data = Vec::with_capacity(bytes.size_hint().unwrap_or(0).min(4096));
             while let Some(byte) = bytes.next_element::<u8>()? {
                 data.push(byte);
             }
@@ -235,6 +267,31 @@ mod tests {
             rmp_serde::from_slice::<ActionFrame>(&msgpack).unwrap(),
             frame
         );
+    }
+
+    /// A string payload is base64, which only the JSON codec writes. Msgpack rejects one
+    /// instead of taking its UTF-8 bytes, so that a worker's `{"kind": "text", "data":
+    /// "ping"}` cannot be text on msgpack and three other bytes on JSON.
+    #[test]
+    fn a_string_payload_is_base64_on_json_and_rejected_on_msgpack() {
+        let from_worker = serde_json::json!({"kind": "text", "data": "ping"});
+
+        let json: ActionFrame = serde_json::from_value(from_worker.clone()).unwrap();
+        assert_eq!(json.data.as_ref(), [0xa6, 0x29, 0xe0]);
+
+        let msgpack = rmp_serde::to_vec_named(&from_worker).unwrap();
+        let rejected = rmp_serde::from_slice::<ActionFrame>(&msgpack).unwrap_err();
+        assert!(rejected.to_string().contains("must be bytes"), "{rejected}");
+        assert!(!rejected.to_string().contains("ping"), "{rejected}");
+
+        // Bytes, and an array of them, are the payload itself.
+        let frame = ActionFrame::text("ping");
+        for wire in [
+            rmp_serde::to_vec_named(&frame).unwrap(),
+            rmp_serde::to_vec_named(&serde_json::json!({"kind": "text", "data": b"ping"})).unwrap(),
+        ] {
+            assert_eq!(rmp_serde::from_slice::<ActionFrame>(&wire).unwrap(), frame);
+        }
     }
 
     #[test]

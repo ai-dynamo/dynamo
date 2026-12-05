@@ -1932,6 +1932,9 @@ class ModelType:
     Actions is experimental and is not an OpenAI surface: a robot action policy,
     served on one bidirectional stream of opaque frames per client session. What
     an Actions worker serves, and its frame format, can change in any release.
+    A worker reads and writes a frame's `data` as `bytes` on the default msgpack
+    request-plane codec, where a `str` is rejected, and as a base64 `str` with
+    `DYN_REQUEST_PLANE_CODEC=json`. That holds for text frames too.
     """
     # No OpenAI surface — used by prefill / encode workers whose role is
     # carried by WorkerType. Symmetric with the other ModelType.Foo members.
