@@ -448,6 +448,13 @@ jobs:
     - name: Check the generated API code
       working-directory: deploy/global-discovery-mcs
       run: make proto-check
+    - name: Run DynamoDB integration tests
+      # testcontainers skips these tests when Docker is unreachable, so check
+      # the daemon first to fail instead of passing with nothing run.
+      working-directory: deploy/global-discovery-mcs
+      run: |
+        docker version
+        make test-integration
 
   rust-tests:
     needs: changed-files
