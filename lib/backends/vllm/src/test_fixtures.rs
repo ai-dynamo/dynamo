@@ -72,6 +72,7 @@ pub(crate) fn server_info() -> pb::ServerInfo {
             draft_weight_updates_enabled: true,
         }),
         proto_version: pb::VERSION.to_string(),
+        kv_transfer_role: pb::KvTransferRole::None.into(),
     }
 }
 
@@ -112,6 +113,9 @@ pub(crate) fn sequence_response(
                 kv_transfer_params,
                 ec_transfer_params: None,
                 num_cached_tokens: None,
+                weight_versions: None,
+                kv_transfer_params_json: None,
+                ec_transfer_params_json: None,
             }),
             ..Default::default()
         }),
@@ -163,6 +167,9 @@ pub(crate) fn encode_response(
                 kv_transfer_params: None,
                 ec_transfer_params,
                 num_cached_tokens: None,
+                weight_versions: None,
+                kv_transfer_params_json: None,
+                ec_transfer_params_json: None,
             }),
             ..Default::default()
         }),
@@ -382,6 +389,7 @@ pub(crate) fn prompt_logprob_response(
                     .collect(),
             })
             .collect(),
+        ..Default::default()
     });
     response
 }

@@ -52,6 +52,7 @@ velo-ucx = ["dynamo-runtime/velo-ucx"]
 # `.devcontainer/post-create.sh` also enables it for local workflows.
 mm-routing = [
     "dynamo-llm/mm-routing",
+    "dynamo-vllm/mm-routing",
     "dynamo-vllm-sidecar/mm-routing",
     "dynamo-sglang-sidecar/mm-routing",
 ]
@@ -84,6 +85,7 @@ dynamo-fpm = { path = "../../fpm" }
 dynamo-kv-state-agent = { path = "../../router/kv-state-agent" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
 dynamo-sglang = { path = "../../backends/sglang" }
+dynamo-vllm = { path = "../../backends/vllm" }
 # default-features = false: sidecar defaults (mm-routing, jemalloc) must not reach the wheel.
 dynamo-sglang-sidecar = { path = "../../sidecar/sglang", default-features = false }
 dynamo-trtllm-sidecar = { path = "../../sidecar/trtllm", default-features = false }

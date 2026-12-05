@@ -370,7 +370,8 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             ctx.clone(),
             first_token.clone(),
             handle.metadata().clone(),
-        );
+        )
+        .with_disaggregation_mode(self.mode);
         // `.instrument()` the setup call so a setup-time error lands on the
         // same span as the streaming body.
         let chunks = self

@@ -14,6 +14,7 @@
 
 mod client;
 mod convert;
+pub mod direct;
 mod engine;
 pub mod generate_format;
 mod lora;
