@@ -1934,7 +1934,10 @@ class ModelType:
     an Actions worker serves, and its frame format, can change in any release.
     A worker reads and writes a frame's `data` as `bytes` on the default msgpack
     request-plane codec, where a `str` is rejected, and as a base64 `str` with
-    `DYN_REQUEST_PLANE_CODEC=json`. That holds for text frames too.
+    `DYN_REQUEST_PLANE_CODEC=json`. That holds for text frames too. On the JSON
+    codec write the base64 `str`: `bytes` is accepted there, but it travels as
+    an array of numbers, nearly three times the size and over ten times slower
+    for the frontend to decode.
 
     A frontend from before Actions rejects a whole model card that has it, so
     `ModelType.Chat | ModelType.Actions` hides the chat model from that frontend

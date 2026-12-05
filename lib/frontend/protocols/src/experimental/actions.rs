@@ -74,7 +74,8 @@ impl ActionFrame {
 /// type, which carries the payload as it is. Its JSON codec has none: serde_json writes a
 /// byte slice as an array of numbers, about 3.6 bytes per payload byte, and reads it back
 /// element by element. There the payload is a base64 string instead. An array is still
-/// read on either codec, for a peer that writes one.
+/// read on either codec, for a peer that writes one: a Python worker that yields `bytes`
+/// on the JSON codec does, and pays that cost.
 ///
 /// A string is base64 and nothing else. The msgpack codec never writes one, and reading
 /// one there as its UTF-8 bytes would make the same frame from a worker mean two things:
