@@ -53,18 +53,8 @@ pub(super) struct Encoded {
     pub hash: String,
 }
 
-/// Replicas from before registrations dropped `model` skip an item without
-/// one, so items keep this stand-in, which newer readers ignore. Compatibility
-/// with those replicas during a rolling upgrade of the discovery service.
-/// TODO: remove once no replica older than this change reads the table.
-const OLDER_READERS_MODEL: &str = "unknown";
-
 pub(super) fn encode(registration: &PoolRegistration) -> Result<Encoded, serde_json::Error> {
-    let mut json = serde_json::to_value(registration)?;
-    if let Some(fields) = json.as_object_mut() {
-        fields.insert("model".to_owned(), OLDER_READERS_MODEL.into());
-    }
-    let json = serde_json::to_string(&json)?;
+    let json = serde_json::to_string(registration)?;
     Ok(Encoded {
         sort_key: keys::sort_key(&registration.key),
         hash: hash(&json),
@@ -151,9 +141,6 @@ pub(super) fn number(value: u64) -> AttributeValue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Stored {
     pub registration: PoolRegistration,
-    /// The hash of the registration as this reader encodes it, not the
-    /// writer's: a field the reader drops, as an older writer's
-    /// `capabilities`, must not count as a change.
     pub hash: String,
     pub renewed_at_ms: u64,
     pub lease_s: u64,
@@ -195,12 +182,9 @@ pub(super) fn decode(item: &HashMap<String, AttributeValue>) -> anyhow::Result<S
         None => None,
         Some(_) => Some(string(item, keys::WRITTEN_IN)?.to_owned()),
     };
-    let hash = encode(&registration)
-        .with_context(|| format!("{sort_key}: cannot encode the registration again"))?
-        .hash;
     Ok(Stored {
         registration,
-        hash,
+        hash: string(item, keys::HASH)?.to_owned(),
         renewed_at_ms: unsigned(item, keys::RENEWED_AT)?,
         lease_s: unsigned(item, keys::LEASE_S)?,
         written_in,
@@ -342,38 +326,6 @@ mod tests {
         assert_eq!(decode(&item).unwrap().written_in, None);
     }
 
-    /// An older writer's JSON still has `capabilities` and `capacity`. This
-    /// reader drops them, so the item hashes as one it wrote itself.
-    #[test]
-    fn fields_this_reader_drops_are_no_change() {
-        let encoded = encode(&registration()).unwrap();
-        let mut older: serde_json::Value = serde_json::from_str(&encoded.registration).unwrap();
-        older["capabilities"] = serde_json::json!(["aggregated"]);
-        older["capacity"] = serde_json::json!([{"sku": "H100", "workers": 8}]);
-        let older = older.to_string();
-        let mut item = item(&encoded, 1_000, 15);
-        item.insert(keys::HASH.to_owned(), AttributeValue::S(hash(&older)));
-        item.insert(keys::REGISTRATION.to_owned(), AttributeValue::S(older));
-        let stored = decode(&item).unwrap();
-        assert_eq!(stored.registration, registration());
-        assert_eq!(stored.hash, encoded.hash);
-    }
-
-    #[test]
-    fn a_replica_from_before_the_model_was_dropped_reads_what_this_one_writes() {
-        // Such a replica needs a `model` that is not blank, trimmed and
-        // without control characters, or it skips the item.
-        let encoded = encode(&registration()).unwrap();
-        let older: serde_json::Value = serde_json::from_str(&encoded.registration).unwrap();
-        let model = older["model"].as_str().unwrap();
-        assert!(!model.is_empty() && model.trim() == model && !model.contains(char::is_control));
-        // And this one reads it back unchanged, with the same hash.
-        let item = item(&encoded, 1_000_999, 15);
-        let stored = decode(&item).unwrap();
-        assert_eq!(stored.registration, registration());
-        assert_eq!(stored.hash, encoded.hash);
-    }
-
     #[test]
     fn the_hash_follows_the_content() {
         let first = encode(&registration()).unwrap();
@@ -430,7 +382,7 @@ mod tests {
         let good = item(&encoded, 1_000, 15);
         let mut other = registration();
         other.key = PoolKey::new("aws-east", "dynamo", "mocker").unwrap();
-        let damaged: [(&str, Option<AttributeValue>); 9] = [
+        let damaged: [(&str, Option<AttributeValue>); 10] = [
             (keys::WRITTEN_IN, Some(number(1))),
             (keys::SK, None),
             (keys::SK, Some(AttributeValue::S("a#b".to_owned()))),
@@ -440,6 +392,7 @@ mod tests {
                 keys::REGISTRATION,
                 Some(AttributeValue::S(serde_json::to_string(&other).unwrap())),
             ),
+            (keys::HASH, Some(number(1))),
             (keys::RENEWED_AT, None),
             (keys::RENEWED_AT, Some(AttributeValue::N("-1".to_owned()))),
             (keys::LEASE_S, Some(AttributeValue::S("15".to_owned()))),

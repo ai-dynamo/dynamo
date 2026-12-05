@@ -45,7 +45,7 @@ One item per `PoolKey`:
 | `pk` | S | `pool` (constant; see "Partitioning") |
 | `sk` | S | `<cluster_id>#<namespace>#<dgd_name>`, each part with `#` escaped as `\#` and `\` as `\\` (see below) |
 | `registration` | S | the `PoolRegistration` as JSON, `frontends` sorted and deduplicated |
-| `hash` | S | blake3 hex of `registration`. Readers detect changes by hashing the registration as they decode it, so a field they do not know is no change |
+| `hash` | S | blake3 hex of `registration`, for change detection |
 | `renewed_at` | N | unix milliseconds on the accepting replica's clock when the last `register` was stored |
 | `lease_s` | N | the lease duration the accepting replica granted, in seconds |
 | `created_at` | N | unix milliseconds of the first store of this key since it was last absent |

@@ -128,7 +128,8 @@ is not such a version: its Pool Relays register no pools, and its Global Routers
      scale the Deployment to zero, then apply the new manifest, which sets one replica again:
      `kubectl -n global-discovery scale deployment/global-discovery-service --replicas=0`.
      Elsewhere, use `strategy: Recreate`. Routers and Pool Relays keep their last lists meanwhile.
-   - With `registrations`, a rolling update works.
+   - With `registrations`, a rolling update works with `memory`. With `dynamodb`, replace every
+     replica at once too: older replicas skip the pools that newer ones store, which have no model.
 3. Upgrade the Pool Relays: set the new image in each `DynamoPoolRelay`'s Pod template. Until then,
    with `karmada` or `mcs`, each older Pool Relay warns once that it cannot register, and once that
    its registration lapsed, and keeps working.
@@ -266,7 +267,7 @@ the sort key is `sk` (string), and TTL is enabled on `expires_at`.
 | `pk` | S | The constant `pool`. |
 | `sk` | S | `<cluster_id>#<namespace>#<dgd_name>`, with `#` escaped as `\#` and `\` as `\\` in each part. At most 1,024 bytes, DynamoDB's limit for a sort key. |
 | `registration` | S | The registration as JSON, with `frontends` sorted and deduplicated. |
-| `hash` | S | blake3 hex digest of `registration`. Readers detect changes by hashing the registration as they decode it, so a field they do not know is no change. |
+| `hash` | S | blake3 hex digest of `registration`, used to detect changes. |
 | `renewed_at` | N | Unix milliseconds, on the accepting replica's clock, of the last stored registration. |
 | `lease_s` | N | The lease duration the accepting replica granted, in seconds. |
 | `created_at` | N | Unix milliseconds of the first store of this key since it was last absent. |

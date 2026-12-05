@@ -267,9 +267,10 @@ replica out of the Service at once:
   `POST /pools` and any replica answers `GET /pools`. A pool registered through one replica shows on
   the others at their next read of the table, within `--dynamodb-poll-interval-secs`.
 - **Rolling restarts.** Nothing special is needed. A new replica lists every live pool at once, with
-  `complete: false` for one lease, and Pool Relays keep heartbeating through the Service. Replicas from
-  before registrations dropped `model` read the items newer replicas write, since those keep a stand-in
-  `model` for them.
+  `complete: false` for one lease, and Pool Relays keep heartbeating through the Service. To upgrade
+  from a version whose registrations named a model, replace all replicas at once instead, as
+  [the upgrade steps](../../reference/components/global-discovery-service-configuration.md#upgrade-from-a-version-whose-registrations-named-a-model)
+  say.
 - **Moving to DynamoDB, or to another table.** During a rolling update, old and new replicas keep
   different registrations, and each Pool Relay keeps registering with the replica it is connected to. A
   new replica reports `complete: false` for only one lease, so replace all replicas at once
