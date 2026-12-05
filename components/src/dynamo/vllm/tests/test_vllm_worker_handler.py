@@ -963,7 +963,8 @@ async def test_tito_images_take_the_multimodal_path(rejected, uuid_only):
         "extra_args": {"vllm_tito": tito},
     }
     # A UUID-only slot has no data; vLLM resolves it from its sender cache.
-    images = [None, "loaded-image"] if uuid_only else ["loaded-image"]
+    # The second image is also a sender-cache hit, the third is new.
+    images = [None, "cached-image", "new-image"] if uuid_only else ["new-image"]
     prompt = {"multi_modal_data": {"image": images}}
     prepare_input = handler._multimodal_request_processor.prepare_input = AsyncMock(
         return_value=PreparedMultimodalInput(request, None, None, prompt)
@@ -972,7 +973,11 @@ async def test_tito_images_take_the_multimodal_path(rejected, uuid_only):
     rendered = {
         "type": "multimodal",
         "prompt_token_ids": [1, 7, 7, 7, 2],
-        "mm_hashes": {"image": ["seen-hash", "image-hash"][-len(images) :]},
+        "mm_hashes": {
+            "image": ["seen-hash", "cached-hash", "image-hash"][-len(images) :]
+        },
+        # Sender-cache hits carry no data.
+        "mm_kwargs": {"image": [None, None, "new-data"][-len(images) :]},
         "mm_placeholders": placeholders,
     }
     renderer = SimpleNamespace(
@@ -1015,8 +1020,8 @@ async def test_tito_images_take_the_multimodal_path(rejected, uuid_only):
     assert seen_max_tokens == [11]
     # A rejected request must not leave its images marked as sent in vLLM's
     # sender cache. Without a UUID-only image the render never writes to it.
-    # With one, only the image sent with data is invalidated, so the UUID
-    # stays reusable.
+    # With one, only the image this render sent is invalidated, so cached
+    # images stay reusable by UUID.
     renderer.render_cmpl_async.assert_awaited_once_with(
         [prompt], skip_mm_cache=not uuid_only
     )

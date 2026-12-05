@@ -4218,8 +4218,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             # so skip the sender cache: it must not mark images as sent before
             # the engine has them. The rendered prompt carries the image data.
             # Only the sender cache can resolve a UUID-only image, so a request
-            # with one renders through it, and the images it sends with data
-            # are invalidated if the engine never runs it.
+            # with one renders through it, and the images this render sent are
+            # invalidated if the engine never runs it.
             mm_items = {
                 modality: items if isinstance(items, list) else [items]
                 for modality, items in mm_data.items()
@@ -4231,11 +4231,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 [prompt], skip_mm_cache=not uuid_only
             )
             if uuid_only:
+                # Sender-cache hits come back without data; keep those entries.
                 newly_sent_mm_hashes = [
                     mm_hash
                     for modality, hashes in prompt["mm_hashes"].items()
-                    for mm_hash, item in zip(hashes, mm_items.get(modality, []))
-                    if item is not None
+                    for mm_hash, kwargs in zip(hashes, prompt["mm_kwargs"][modality])
+                    if kwargs is not None
                 ]
         engine_output_seen = False
 
