@@ -44,12 +44,24 @@ impl ActionFrame {
         }
     }
 
+    /// `data` is taken as it is, so a relay hands over a WebSocket text payload without
+    /// copying it. The peer that turns the frame back into a text message checks the UTF-8.
     pub fn text(data: impl Into<Bytes>) -> Self {
         Self {
             kind: ActionFrameKind::Text,
             data: data.into(),
             code: None,
             reason: None,
+        }
+    }
+
+    /// A close, with the close code and reason the peer gave, if any.
+    pub fn close(code: Option<u16>, reason: Option<String>) -> Self {
+        Self {
+            kind: ActionFrameKind::Close,
+            data: Bytes::new(),
+            code,
+            reason,
         }
     }
 }
@@ -115,12 +127,10 @@ mod tests {
             (1013, Some(ErrorType::WorkerOverloaded)),
             (4001, None),
         ] {
-            let worker = Annotated::from_data(ActionFrame {
-                kind: ActionFrameKind::Close,
-                data: Bytes::new(),
-                code: Some(code),
-                reason: Some("policy response".to_string()),
-            });
+            let worker = Annotated::from_data(ActionFrame::close(
+                Some(code),
+                Some("policy response".to_string()),
+            ));
             assert!(worker.err().is_none());
             let plain = rmp_serde::to_vec_named(&worker).unwrap();
             let response: ActionResponse = rmp_serde::from_slice(&plain).unwrap();
@@ -131,17 +141,18 @@ mod tests {
 
     #[test]
     fn typed_errors_win_and_binary_payloads_stay_opaque() {
+        // Only a close reports an error: the fields are public, so a data frame can
+        // carry a code, and its payload stays opaque.
         let mut frame = ActionFrame::binary(Bytes::from_static(&[0xc1, 0xff]));
         frame.code = Some(1011);
-        assert!(ActionResponse::from_data(frame.clone()).err().is_none());
+        assert!(ActionResponse::from_data(frame).err().is_none());
 
-        frame.kind = ActionFrameKind::Close;
         let original = DynamoError::builder()
             .error_type(ErrorType::Disconnected)
             .message("transport")
             .build();
         let mut annotated = Annotated::from_err(original);
-        annotated.data = Some(frame);
+        annotated.data = Some(ActionFrame::close(Some(1011), None));
         assert_eq!(
             ActionResponse(annotated).err().unwrap().error_type(),
             ErrorType::Disconnected
