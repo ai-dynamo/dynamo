@@ -42,9 +42,7 @@ curl -s localhost:8000/v1/chat/completions \
 See [`lib/sidecar/sglang/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/sglang/deploy)
 for all manifests. For example, aggregated serving:
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](../../../concepts/system-architecture/sidecar-backends.md#container-packaging) and create the `hf-token-secret`
-Secret that the manifest reads.
+Before applying, set the image placeholders in the manifest: `<your-registry>` and `<your-version>` to a Dynamo release of the frontend and [sidecar image](../../../concepts/system-architecture/sidecar-backends.md#container-packaging), and `<tag>` to a SGLang image tag that meets the [protocol version requirements](../../../../../reference/general/compatibility.mdx#sidecar-protocol-versions). Create the `hf-token-secret` Secret that the manifest reads.
 
 ```bash
 kubectl create secret generic hf-token-secret -n <namespace> \

@@ -38,8 +38,7 @@ curl -s localhost:8000/v1/chat/completions \
 See [`lib/sidecar/vllm/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/deploy)
 for all manifests. For example, aggregated serving:
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](../../../concepts/system-architecture/sidecar-backends.md#container-packaging).
+Before applying, set the image placeholders in the manifest: `<your-registry>` and `<your-version>` to a Dynamo release of the frontend and [sidecar image](../../../concepts/system-architecture/sidecar-backends.md#container-packaging), and `<tag>` to a vLLM image tag that meets the [protocol version requirements](../../../../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
 ```bash
 kubectl apply -f lib/sidecar/vllm/deploy/agg.yaml -n <namespace>

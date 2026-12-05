@@ -22,7 +22,7 @@ Before you switch, check the [sidecar support matrix](../../developer-guide/know
 
 The sidecar and engine each speak a versioned gRPC contract. For the proto version of every Dynamo and engine release, see [Sidecar Protocol Versions](../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
-The vLLM example manifests in [`lib/sidecar/vllm/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/deploy) still pin `dynamo-sidecar:1.6.0` with vLLM v0.28.0 or v0.32.0. Replace both images when you copy them.
+The example manifests use `<your-registry>`, `<your-version>`, and `<tag>` placeholders for every image. Set them to versions that meet the requirements above.
 
 ## DGD Changes
 
