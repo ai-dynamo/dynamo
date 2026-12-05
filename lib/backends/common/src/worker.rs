@@ -2245,8 +2245,6 @@ fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<
     }
 }
 
-/// A `Worker` cannot be built with an [`ActionEngine`]; only direct mode
-/// serves one.
 fn action_engine_in_worker() -> DynamoError {
     err(
         ErrorType::Backend(BackendError::InvalidArgument),
@@ -4708,7 +4706,6 @@ mod handoff_and_lifecycle_tests {
         worker.begin_engine_route_shutdown().await;
     }
 
-    /// What a test controls about an engine it loses.
     #[derive(Default)]
     struct LostEngineState {
         lost: CancellationToken,

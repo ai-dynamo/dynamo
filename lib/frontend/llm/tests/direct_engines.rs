@@ -598,7 +598,6 @@ async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishe
     assert_eq!(frontend.states[B].cached_tokens.load(Ordering::SeqCst), 0);
 }
 
-/// An action policy that echoes every client frame back.
 struct EchoPolicy;
 
 #[async_trait]

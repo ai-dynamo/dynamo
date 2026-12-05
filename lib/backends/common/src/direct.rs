@@ -1573,7 +1573,6 @@ mod tests {
         )))
     }
 
-    /// Open a session with the action engine at `A`.
     async fn open_action_session(
         dispatch: &DirectDispatch,
         input: ManyIn<ActionFrame>,
