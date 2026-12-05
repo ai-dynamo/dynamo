@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import functools
 import json
 from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
@@ -37,6 +38,7 @@ from dynamo.sglang.request_handlers.llm.decode_handler import (
     _openai_stop_sampling_params,
     _ordered_cancellation_request_id,
     _public_native_response_id,
+    _sampling_option_params,
     _user_stop_token_ids,
 )
 from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
@@ -2038,6 +2040,120 @@ def test_build_sampling_params_forwards_sampling_options_for_openai_requests():
     assert sampling_params["logit_bias"] == {"18": -10.0}
     assert sampling_params["sampling_seed"] == 1234
     assert "seed" not in sampling_params
+
+
+@pytest.mark.parametrize("watermarking", [None, False, True])
+@pytest.mark.parametrize("use_sglang_tokenizer", [False, True])
+def test_build_sampling_params_forwards_request_watermarking(
+    use_sglang_tokenizer, watermarking
+):
+    """An explicit watermark policy reaches SGLang; omission keeps its default."""
+    handler = _new_decode_handler(use_sglang_tokenizer=use_sglang_tokenizer)
+    if use_sglang_tokenizer:
+        request = {"watermarking": watermarking, "max_tokens": 8}
+    else:
+        request = {
+            "sampling_options": {"watermarking": watermarking},
+            "stop_conditions": {"max_tokens": 8},
+        }
+
+    # Imported here: marker-only collection stubs just part of sglang.
+    from sglang.srt.sampling.sampling_params import (
+        SamplingParams as SglangSamplingParams,
+    )
+
+    sampling_params = handler._build_sampling_params(request)
+
+    assert "watermarking" not in sampling_params
+    if watermarking is None:
+        assert "watermark" not in sampling_params
+    else:
+        assert sampling_params["watermark"] == {"enabled": watermarking}
+    # The pinned SGLang accepts the mapped params and keeps the policy.
+    engine_params = SglangSamplingParams(**sampling_params)
+    if watermarking is None:
+        assert engine_params.watermark is None
+    else:
+        assert engine_params.watermark.enabled is watermarking
+        assert engine_params.watermark.key is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("watermarking", [None, False, True])
+async def test_prefill_forwards_request_watermarking(watermarking):
+    calls = []
+
+    async def async_generate(**kwargs):
+        calls.append(kwargs)
+
+        async def results():
+            yield {"meta_info": {"id": "prefill-request"}}
+
+        return results()
+
+    handler = PrefillWorkerHandler.__new__(PrefillWorkerHandler)
+    handler.engine = SimpleNamespace(async_generate=async_generate)
+    handler.config = SimpleNamespace(
+        server_args=SimpleNamespace(), dynamo_args=SimpleNamespace(enable_rl=False)
+    )
+    handler._default_sampling_params = {}
+    handler.bootstrap_host = "prefill.invalid"
+    handler.bootstrap_port = None
+    handler.enable_trace = False
+    handler._generate_bootstrap_room = lambda: 1
+    handler._get_input_param = lambda request: {"input_ids": request["token_ids"]}
+    handler.use_sglang_tokenizer = False
+    handler._resolve_lora = lambda request: None
+    handler._priority_kwargs = lambda priority: {}
+    request = {
+        "token_ids": [1, 2, 3],
+        "sampling_options": {"watermarking": watermarking},
+    }
+
+    context = SimpleNamespace(id=lambda: "request-id", trace_id="trace-id")
+    async with aclosing(handler.generate(request, context)) as stream:
+        await anext(stream)
+
+    expected = None if watermarking is None else {"enabled": watermarking}
+    assert calls[0]["sampling_params"].get("watermark") == expected
+
+
+@pytest.mark.parametrize(
+    ("default_enabled", "enforce_all", "watermarking", "expected"),
+    [
+        (True, False, None, True),
+        (True, False, False, False),
+        (False, False, True, True),
+        (False, False, None, False),
+        (True, True, False, "enforce_all"),
+    ],
+)
+def test_sglang_resolves_request_watermark_policy(
+    default_enabled, enforce_all, watermarking, expected
+):
+    """Pin the SGLang policy the mapped `watermark` object relies on."""
+    # Imported here: marker-only collection stubs just part of sglang.
+    from sglang.srt.sampling.sampling_params import (
+        SamplingParams as SglangSamplingParams,
+    )
+    from sglang.srt.sampling.watermarking.core import resolve_watermark_request
+
+    params = _sampling_option_params({"watermarking": watermarking})
+    request = SglangSamplingParams(watermark=params.get("watermark")).watermark
+    resolve = functools.partial(
+        resolve_watermark_request,
+        request,
+        server_enabled=True,
+        default_key="abc123",
+        default_context_window=4,
+        default_enabled=default_enabled,
+        enforce_all=enforce_all,
+    )
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            resolve()
+    else:
+        assert resolve()[2] is expected
 
 
 class TestMultimodalGuard:

@@ -233,6 +233,26 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
     @pytest.mark.parametrize(
         ("request_data", "expected"),
         [
+            pytest.param({}, None, id="omitted"),
+            pytest.param({"watermarking": None}, None, id="null"),
+            pytest.param({"watermarking": False}, False, id="false"),
+            pytest.param({"watermarking": True}, True, id="true"),
+        ],
+    )
+    def test_watermarking_projection(self, request_data, expected):
+        """Forward an explicit watermark policy; omission keeps the engine default."""
+        request = {"model": "test", "messages": [], **request_data}
+        sampling = _build_dynamo_preproc(request, [1, 2], "test", None)[
+            "sampling_options"
+        ]
+        if expected is None:
+            assert "watermarking" not in sampling
+        else:
+            assert sampling["watermarking"] is expected
+
+    @pytest.mark.parametrize(
+        ("request_data", "expected"),
+        [
             ({"thinking_token_budget": 32}, 32),
             ({"thinking_token_budget": 0}, 0),
             ({"nvext": {"max_thinking_tokens": 16}}, 16),
