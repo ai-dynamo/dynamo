@@ -73,6 +73,7 @@ impl ActionFrame {
 /// read, for a peer that writes one.
 mod payload {
     use base64::Engine as _;
+    use base64::display::Base64Display;
     use base64::engine::general_purpose::STANDARD;
     use bytes::Bytes;
     use serde::de::{Error, SeqAccess, Visitor};
@@ -80,7 +81,8 @@ mod payload {
 
     pub fn serialize<S: Serializer>(data: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
-            serializer.serialize_str(&STANDARD.encode(data))
+            // Encoded straight into the output, without a `String` of 4/3 the payload.
+            serializer.collect_str(&Base64Display::new(data, &STANDARD))
         } else {
             serializer.serialize_bytes(data)
         }
