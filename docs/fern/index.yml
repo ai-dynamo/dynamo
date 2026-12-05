@@ -147,6 +147,8 @@ navigation:
             path: pages/kubernetes/model-deployment/introduction.mdx
           - page: Deploy with DGD
             path: pages/kubernetes/model-deployment/deploy-with-dgd.md
+          - page: Migrate to Sidecar Backends
+            path: pages/kubernetes/model-deployment/migrate-to-sidecar-backends.md
           - link: Generate a DGD with AISim
             href: /dynamo/dev/kubernetes/auto-deployment/generate-a-dgd-with-aisim
             icon: link
@@ -436,7 +438,7 @@ navigation:
                     path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/graceful-shutdown-architecture.md
                   - page: Fault Tolerance Testing
                     path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/fault-tolerance-testing.md
-              - page: Sidecar Backends (Experimental)
+              - page: Sidecar Backends
                 slug: system-architecture/sidecar-backends
                 path: pages/developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md
           - section: Modular Components
