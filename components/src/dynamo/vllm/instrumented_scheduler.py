@@ -184,6 +184,11 @@ except ImportError:  # pragma: no cover - depends on the environment
     pynvml = None
 
 configure_dynamo_logging()
+from dynamo.vllm.schedulers.work_step_telemetry import (
+    WorkStepTelemetryCollector,
+    work_steps_enabled,
+)
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_FPM_PORT = 20380
@@ -2753,6 +2758,15 @@ class InstrumentedScheduler(AsyncScheduler):
                 self._bench_synchronizer.close()
             raise
 
+        self._work_step_telemetry: WorkStepTelemetryCollector | None = (
+            WorkStepTelemetryCollector(
+                worker_id=self._fpm_worker_id,
+                dp_rank=dp_rank,
+            )
+            if work_steps_enabled()
+            else None
+        )
+
         logger.info(
             "InstrumentedScheduler: ZMQ PUB bound on tcp://*:%d "
             "(worker_id=%s, dp_rank=%d)",
@@ -2876,6 +2890,8 @@ class InstrumentedScheduler(AsyncScheduler):
         if not self._bench_active and output.total_num_scheduled_tokens > 0:
             # Retain the output so a missing completion cannot reuse its id.
             self._inflight_outputs[id(output)] = output
+            if self._work_step_telemetry is not None:
+                self._work_step_telemetry.capture_scheduled(self, output)
         self._refresh_heartbeat_state()
         return output
 
@@ -2949,6 +2965,8 @@ class InstrumentedScheduler(AsyncScheduler):
         if self._bench_synchronizer is not None:
             self._bench_synchronizer.close()
             self._bench_synchronizer = None
+        if self._work_step_telemetry is not None:
+            self._work_step_telemetry.shutdown()
         self._publisher.shutdown()
         super().shutdown()
 
@@ -3057,6 +3075,13 @@ class InstrumentedScheduler(AsyncScheduler):
                         ),
                     }
             self._publish_or_record_metrics(metrics, benchmark_sample)
+            if self._work_step_telemetry is not None and not self._bench_active:
+                self._work_step_telemetry.emit_completed(
+                    self,
+                    scheduler_output,
+                    model_runner_output,
+                    wall_time,
+                )
         else:
             self._last_update_time = 0.0
             self._refresh_heartbeat_state()
