@@ -135,6 +135,7 @@ struct QueuedRequest {
     /// When the request expires: its explicit deadline, else its class due time when the
     /// class expires them. It stays fixed through refresh and admission.
     due_at: Option<Instant>,
+    class_budget: bool,
     /// The request's overlap refresh, for a queue that refreshes after a long wait.
     refresh: RefCell<HeadRefresh>,
     /// Actor turn that received the request. Its prepared rows last only that turn.
@@ -327,6 +328,7 @@ struct AdmissionContext {
     /// When the request expires: checked again before selection and before booking or
     /// delivery.
     due_at: Option<Instant>,
+    class_budget: bool,
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
     eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
@@ -3220,6 +3222,7 @@ mod tests {
             Self {
                 class_index,
                 due_at,
+                class_budget: false,
                 attempt_tx: None,
                 lifecycle_transfer: None,
                 eligibility_refresh: None,
@@ -5664,7 +5667,7 @@ mod tests {
         queue.enqueue(expires).await;
         assert!(matches!(
             expires_rx.await.unwrap(),
-            Err(KvSchedulerError::DeadlineExceeded)
+            Err(KvSchedulerError::QueueBudgetExpired)
         ));
         assert_eq!(Instant::now() - start, Duration::from_millis(110));
         assert_eq!(queue.pending_count(), 0);
@@ -7143,11 +7146,20 @@ mod tests {
     }
 
     /// Waits for a deadline rejection and returns its arrival time, counted from `start`.
-    async fn rejected_after(response_rx: SchedulingResponseReceiver, start: Instant) -> Duration {
-        assert!(matches!(
-            response_rx.await.unwrap(),
-            Err(KvSchedulerError::DeadlineExceeded)
-        ));
+    async fn rejected_after(
+        response_rx: SchedulingResponseReceiver,
+        start: Instant,
+        expected: KvSchedulerError,
+    ) -> Duration {
+        let Err(actual) = response_rx.await.unwrap() else {
+            panic!("expected expiry: {expected}")
+        };
+        assert_eq!(
+            std::mem::discriminant(&actual),
+            std::mem::discriminant(&expected),
+            "{actual}"
+        );
+
         Instant::now() - start
     }
 
@@ -7381,18 +7393,39 @@ mod tests {
         tokio::time::advance(millis(10)).await;
         let medium_later = enqueue_to_class(&queue, "medium-later", "medium", None, None).await;
 
-        assert_eq!(rejected_after(fast, start).await, millis(100));
+        assert_eq!(
+            rejected_after(fast, start, KvSchedulerError::QueueBudgetExpired).await,
+            millis(100)
+        );
         tokio::time::advance(millis(20)).await;
         let fast_later = enqueue_to_class(&queue, "fast-later", "fast", None, None).await;
-        assert_eq!(rejected_after(slow_explicit, start).await, millis(150));
-        assert_eq!(rejected_after(medium, start).await, millis(200));
+        assert_eq!(
+            rejected_after(slow_explicit, start, KvSchedulerError::DeadlineExceeded).await,
+            millis(150)
+        );
+        assert_eq!(
+            rejected_after(medium, start, KvSchedulerError::QueueBudgetExpired).await,
+            millis(200)
+        );
         // Two queues due at the same instant both expire on that wake.
-        assert_eq!(rejected_after(medium_later, start).await, millis(220));
-        assert_eq!(rejected_after(fast_later, start).await, millis(220));
-        assert_eq!(rejected_after(slow, start).await, millis(300));
+        assert_eq!(
+            rejected_after(medium_later, start, KvSchedulerError::QueueBudgetExpired).await,
+            millis(220)
+        );
+        assert_eq!(
+            rejected_after(fast_later, start, KvSchedulerError::QueueBudgetExpired).await,
+            millis(220)
+        );
+        assert_eq!(
+            rejected_after(slow, start, KvSchedulerError::QueueBudgetExpired).await,
+            millis(300)
+        );
         // An emptied queue has a due time again when an arrival refills it.
         let refill = enqueue_to_class(&queue, "refill", "fast", None, None).await;
-        assert_eq!(rejected_after(refill, start).await, millis(400));
+        assert_eq!(
+            rejected_after(refill, start, KvSchedulerError::QueueBudgetExpired).await,
+            millis(400)
+        );
 
         assert_eq!(queue.pending_count(), 0);
         for (class_index, outcomes) in [(0, (4, 3, 0)), (1, (2, 2, 0)), (2, (2, 2, 0))] {
@@ -7469,7 +7502,7 @@ mod tests {
         actor.handle_update(Some(RecheckScope::All));
         assert!(matches!(
             later_rx.try_recv(),
-            Ok(Err(KvSchedulerError::DeadlineExceeded))
+            Ok(Err(KvSchedulerError::QueueBudgetExpired))
         ));
         assert_eq!(actor.pending.next_due_at(0), None);
 
@@ -7527,7 +7560,7 @@ mod tests {
         // does, before the refresh timeout. Its refresh ends with it and the drain resumes
         // in class order.
         assert_eq!(
-            rejected_after(expiring, start).await,
+            rejected_after(expiring, start, KvSchedulerError::DeadlineExceeded).await,
             Duration::from_millis(11_100)
         );
         queue.update().await;
@@ -7613,7 +7646,7 @@ mod tests {
         // timeout. That class rejects its own overdue request on time, and the candidate, which
         // has no due time, is neither expired nor admitted.
         assert_eq!(
-            rejected_after(budgeted, start).await,
+            rejected_after(budgeted, start, KvSchedulerError::QueueBudgetExpired).await,
             Duration::from_millis(11_100)
         );
         assert!(matches!(
@@ -8540,11 +8573,11 @@ mod tests {
         ));
 
         assert_eq!(
-            rejected_after(overridden_rx, start).await,
+            rejected_after(overridden_rx, start, KvSchedulerError::QueueBudgetExpired).await,
             Duration::from_millis(50)
         );
         assert_eq!(
-            rejected_after(omitted_rx, start).await,
+            rejected_after(omitted_rx, start, KvSchedulerError::QueueBudgetExpired).await,
             Duration::from_millis(300)
         );
         assert_eq!(class_outcomes(&queue, 0), (2, 1, 0));
@@ -8637,7 +8670,7 @@ mod tests {
         actor.handle_update(Some(RecheckScope::All));
         assert!(matches!(
             heads[0].try_recv(),
-            Ok(Err(KvSchedulerError::DeadlineExceeded))
+            Ok(Err(KvSchedulerError::QueueBudgetExpired))
         ));
         for head in &mut heads[1..] {
             assert!(matches!(
@@ -8731,7 +8764,7 @@ mod tests {
         let mut to_ordered = moved.pop().unwrap();
         let to_enforced = moved.pop().unwrap();
         assert_eq!(
-            rejected_after(to_enforced, start).await,
+            rejected_after(to_enforced, start, KvSchedulerError::QueueBudgetExpired).await,
             Duration::from_millis(100)
         );
         // Long past its budget, the request moved to the ordering-only class still waits.
@@ -8843,8 +8876,9 @@ mod tests {
                         // The held entry leaves first, and the arrival takes its slot.
                         assert!(queued);
                         assert!(matches!(
-                            held_rx.try_recv(),
-                            Ok(Err(KvSchedulerError::DeadlineExceeded))
+                            (head_budget, held_rx.try_recv()),
+                            (true, Ok(Err(KvSchedulerError::QueueBudgetExpired)))
+                                | (false, Ok(Err(KvSchedulerError::DeadlineExceeded)))
                         ));
                         assert!(matches!(
                             arrival_rx.as_mut().unwrap().try_recv(),
@@ -8882,8 +8916,9 @@ mod tests {
                     assert_eq!(actor.due_times(), [at(100), None]);
                     actor.handle_update(Some(RecheckScope::All));
                     assert!(matches!(
-                        held_rx.try_recv(),
-                        Ok(Err(KvSchedulerError::DeadlineExceeded))
+                        (head_budget, held_rx.try_recv()),
+                        (true, Ok(Err(KvSchedulerError::QueueBudgetExpired)))
+                            | (false, Ok(Err(KvSchedulerError::DeadlineExceeded)))
                     ));
                     assert_eq!(actor.due_times(), [None, None]);
                 }
@@ -9539,7 +9574,7 @@ mod tests {
         assert!(!queued);
         assert!(matches!(
             waiting_rx.try_recv(),
-            Ok(Err(KvSchedulerError::DeadlineExceeded))
+            Ok(Err(KvSchedulerError::QueueBudgetExpired))
         ));
         assert!(matches!(
             limited_rx.try_recv(),
@@ -9645,7 +9680,7 @@ mod tests {
         actor.handle_update(Some(RecheckScope::All));
         assert!(matches!(
             live_queued_rx.try_recv(),
-            Ok(Err(KvSchedulerError::DeadlineExceeded))
+            Ok(Err(KvSchedulerError::QueueBudgetExpired))
         ));
         assert_eq!(actor.pending.pending_count(), 0);
         assert_eq!(class_outcomes(&queue, 0), (7, 2, 1));

@@ -450,9 +450,10 @@ impl ErrorReason {
             | "request.deadline_exceeded"
             | "router.queue_deadline_exceeded" => Some(ErrorClass::DeadlineExceeded),
             "request.cancelled" | "backend.cancelled" => Some(ErrorClass::Cancelled),
-            "capacity.pool_exhausted" | "capacity.worker_overloaded" | "capacity.exhausted" => {
-                Some(ErrorClass::CapacityExhausted)
-            }
+            QUEUE_BUDGET_EXPIRED_REASON
+            | "capacity.pool_exhausted"
+            | "capacity.worker_overloaded"
+            | "capacity.exhausted" => Some(ErrorClass::CapacityExhausted),
             "backend.unknown" => Some(ErrorClass::Internal),
             "backend.protocol" => Some(ErrorClass::BackendProtocol),
             "request.unauthenticated" => Some(ErrorClass::Unauthenticated),
@@ -1245,6 +1246,9 @@ pub fn request_was_rejected(err: &(dyn std::error::Error + 'static)) -> bool {
     match_error_chain(err, REJECTION, NON_REJECTION)
 }
 
+/// A request dropped after exhausting its controlled-delay policy class budget.
+pub const QUEUE_BUDGET_EXPIRED_REASON: &str = "router.queue_budget_expired";
+
 /// User-facing body for a request whose caller-supplied deadline elapsed
 /// before dispatch; shared by every HTTP surface so the wording stays uniform.
 pub const REQUEST_DEADLINE_EXCEEDED_MESSAGE: &str = "request deadline exceeded";
@@ -1257,10 +1261,23 @@ pub fn request_deadline_exceeded(err: &(dyn std::error::Error + 'static)) -> boo
 pub fn queue_deadline_error<'a>(
     err: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a DynamoError> {
+    find_error_with_reason(err, "router.queue_deadline_exceeded")
+}
+
+pub fn queue_budget_error<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a DynamoError> {
+    find_error_with_reason(err, QUEUE_BUDGET_EXPIRED_REASON)
+}
+
+fn find_error_with_reason<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+    reason: &str,
+) -> Option<&'a DynamoError> {
     let mut current = Some(err);
     while let Some(error) = current {
         if let Some(error) = error.downcast_ref::<DynamoError>()
-            && error.reason().as_str() == "router.queue_deadline_exceeded"
+            && error.reason().as_str() == reason
         {
             return Some(error);
         }

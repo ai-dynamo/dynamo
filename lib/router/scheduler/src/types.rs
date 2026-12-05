@@ -177,6 +177,9 @@ pub enum KvSchedulerError {
     #[error("request lifecycle for request ID {0:?} ended before classification completed")]
     ClassificationLifecycleEnded(String),
 
+    #[error("router queue time budget exhausted")]
+    QueueBudgetExpired,
+
     #[error("request deadline exceeded")]
     DeadlineExceeded,
 

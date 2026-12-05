@@ -557,6 +557,20 @@ fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyho
     // retried elsewhere; a pool with no free worker cannot, and migrating it
     // would just bounce the request around. A filter rejection is unavailable,
     // not overload, and becomes HTTP 503.
+    if matches!(
+        error,
+        dynamo_scheduler::host::KvSchedulerError::QueueBudgetExpired
+    ) {
+        return DynamoError::builder()
+            .error_type(ErrorType::ResourceExhausted)
+            .reason(
+                dynamo_runtime::error::ErrorReason::new(dynamo_error::QUEUE_BUDGET_EXPIRED_REASON)
+                    .expect("registered queue budget reason"),
+            )
+            .message(error.to_string())
+            .build()
+            .into();
+    }
     let unknown_policy_class = matches!(
         error,
         dynamo_scheduler::host::KvSchedulerError::UnknownPolicyClass(_)
@@ -2093,6 +2107,18 @@ mod tests {
             dynamo_error::http::find_canonical_error_in_chain(error.as_ref()),
             Some(dynamo_error)
         );
+    }
+
+    #[test]
+    fn class_queue_budget_is_a_terminal_capacity_rejection_after_serialization() {
+        let error = map_scheduler_error(KvSchedulerError::QueueBudgetExpired);
+        let error = error.downcast_ref::<DynamoError>().unwrap();
+        let decoded: DynamoError =
+            serde_json::from_value(serde_json::to_value(error).unwrap()).unwrap();
+        assert_eq!(decoded.class(), ErrorType::CapacityExhausted);
+        assert_eq!(decoded.reason().as_str(), "router.queue_budget_expired");
+        assert!(dynamo_error::request_was_rejected(&decoded));
+        assert!(!dynamo_error::request_deadline_exceeded(&decoded));
     }
 
     #[test]

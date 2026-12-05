@@ -526,50 +526,130 @@ fn assert_error_metrics_for_model(
     }
 }
 
-/// A router deadline rejection reaches the Anthropic surface as HTTP 429
-/// `rate_limit_error` with the `Cancelled` metric label, the same contract as
-/// the OpenAI surface, rather than falling through to a 500 `api_error`.
 #[tokio::test]
 #[serial]
-async fn anthropic_deadline_exceeded_maps_to_rate_limit_error_with_cancelled_metric() {
+async fn queue_budget_expiry_http_body_and_metrics() {
     temp_env::async_with_vars(BASE_ENV, async {
-        let error = DynamoError::builder()
-            .error_type(DynamoErrorType::DeadlineExceeded)
-            .reason(
-                dynamo_runtime::error::ErrorReason::new("router.queue_deadline_exceeded").unwrap(),
+        let status = std::env::var(dynamo_error::DYN_HTTP_OVERLOAD_STATUS_CODE)
+            .ok()
+            .and_then(|value| value.trim().parse::<reqwest::StatusCode>().ok())
+            .filter(|status| !status.is_informational())
+            .unwrap_or(reqwest::StatusCode::from_u16(529).unwrap());
+        for (path, endpoint) in [
+            ("/v1/messages", Endpoint::AnthropicMessages),
+            ("/v1/chat/completions", Endpoint::ChatCompletions),
+        ] {
+            let error = DynamoError::builder()
+                .error_type(DynamoErrorType::ResourceExhausted)
+                .reason(
+                    dynamo_runtime::error::ErrorReason::new(
+                        dynamo_error::QUEUE_BUDGET_EXPIRED_REASON,
+                    )
+                    .unwrap(),
+                )
+                .message("internal queue budget detail")
+                .build();
+            let svc = HarnessService::start_with_generate_error(error).await;
+            let response = post_json(
+                &svc,
+                path,
+                json!({
+                    "model": MODEL,
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "ping"}]
+                }),
             )
-            .message("internal deadline detail")
-            .build();
-        let svc = HarnessService::start_with_generate_error(error).await;
+            .await;
+            assert!(!response.headers().contains_key("retry-after"));
+            assert_eq!(response.status(), status);
+            if path == "/v1/messages" {
+                assert_anthropic_status(
+                    response,
+                    status,
+                    "overloaded_error",
+                    "Service temporarily overloaded",
+                )
+                .await;
+            } else {
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(body["type"], "Overloaded");
+                assert_eq!(body["code"], status.as_u16());
+                assert_eq!(body["message"], "Service temporarily overloaded");
+            }
+            assert_error_metrics(
+                &svc,
+                &endpoint,
+                &RequestType::Unary,
+                &[
+                    (ErrorType::Overload, 1),
+                    (ErrorType::Cancelled, 0),
+                    (ErrorType::Internal, 0),
+                ],
+            );
+            assert_eq!(svc.metrics.get_rejection_count(MODEL, endpoint), 1);
+            svc.shutdown().await;
+        }
+    })
+    .await;
+}
 
-        let response = post_json(
-            &svc,
-            "/v1/messages",
-            json!({
-                "model": MODEL,
-                "max_tokens": 16,
-                "messages": [{"role": "user", "content": "ping"}]
-            }),
-        )
-        .await;
+#[tokio::test]
+#[serial]
+async fn queue_deadline_preserves_http_429_and_cancellation_accounting() {
+    temp_env::async_with_vars(BASE_ENV, async {
+        for (path, endpoint) in [
+            ("/v1/messages", Endpoint::AnthropicMessages),
+            ("/v1/chat/completions", Endpoint::ChatCompletions),
+        ] {
+            let error = DynamoError::builder()
+                .error_type(DynamoErrorType::DeadlineExceeded)
+                .reason(
+                    dynamo_runtime::error::ErrorReason::new("router.queue_deadline_exceeded")
+                        .unwrap(),
+                )
+                .message("internal deadline detail")
+                .build();
+            let svc = HarnessService::start_with_generate_error(error).await;
 
-        assert_anthropic_error(
-            response,
-            ExpectedError::DeadlineExceeded,
-            "request deadline exceeded",
-        )
-        .await;
-        assert_error_metrics(
-            &svc,
-            &Endpoint::AnthropicMessages,
-            &RequestType::Unary,
-            &[
-                (ErrorType::Cancelled, 1),
-                (ErrorType::Overload, 0),
-                (ErrorType::Internal, 0),
-            ],
-        );
-        svc.shutdown().await;
+            let response = post_json(
+                &svc,
+                path,
+                json!({
+                    "model": MODEL,
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "ping"}]
+                }),
+            )
+            .await;
+
+            if path == "/v1/messages" {
+                assert_anthropic_error(
+                    response,
+                    ExpectedError::DeadlineExceeded,
+                    "request deadline exceeded",
+                )
+                .await;
+            } else {
+                assert_openai_error(
+                    response,
+                    ExpectedError::DeadlineExceeded,
+                    "request deadline exceeded",
+                )
+                .await;
+            }
+            assert_error_metrics(
+                &svc,
+                &endpoint,
+                &RequestType::Unary,
+                &[
+                    (ErrorType::Cancelled, 1),
+                    (ErrorType::Overload, 0),
+                    (ErrorType::Internal, 0),
+                ],
+            );
+            assert_eq!(svc.metrics.get_rejection_count(MODEL, endpoint), 0);
+            svc.shutdown().await;
+        }
     })
     .await;
 }

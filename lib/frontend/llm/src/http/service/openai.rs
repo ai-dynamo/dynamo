@@ -1458,6 +1458,7 @@ fn engine_error_response(error: anyhow::Error, runtime_lora: bool, message: &str
     if !runtime_lora
         || find_queue_rejection_in_chain(error.as_ref()).is_some()
         || dynamo_error::queue_deadline_error(error.as_ref()).is_some()
+        || dynamo_error::queue_budget_error(error.as_ref()).is_some()
     {
         return ErrorMessage::from_anyhow(error, message);
     }
@@ -10026,6 +10027,35 @@ mod tests {
         .with_subscriber(subscriber)
         .await;
         assert_eq!(*capture.0.lock().unwrap(), ["cancelled"]);
+    }
+
+    #[test]
+    fn queue_budget_expiry_maps_to_configured_overload() {
+        use axum::response::IntoResponse;
+        for runtime_lora in [false, true] {
+            let error = dynamo_runtime::error::DynamoError::builder()
+                .error_type(ErrorClass::ResourceExhausted)
+                .reason(
+                    dynamo_runtime::error::ErrorReason::new(
+                        dynamo_error::QUEUE_BUDGET_EXPIRED_REASON,
+                    )
+                    .unwrap(),
+                )
+                .build();
+            let response = engine_error_response(error.into(), runtime_lora, "failed");
+            assert_eq!(response.0, overload_status_code());
+            assert_eq!(response.1.error_type, "Overloaded");
+            assert_eq!(
+                extract_error_type_from_response(&response),
+                ErrorType::Overload
+            );
+            assert!(
+                !response
+                    .into_response()
+                    .headers()
+                    .contains_key("retry-after")
+            );
+        }
     }
 
     #[test]

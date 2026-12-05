@@ -802,6 +802,12 @@ async fn anthropic_messages(
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
+            if let Some(error) = dynamo_error::queue_budget_error(e.as_ref())
+                && let Some(response) = anthropic_semantic_error(error)
+            {
+                inflight_guard.mark_error(ErrorType::Overload);
+                return response;
+            }
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Overloaded,
                 format!("{e:#}"),
@@ -2114,6 +2120,28 @@ mod tests {
                 .as_deref(),
             Some("tenant-body")
         );
+    }
+
+    #[tokio::test]
+    async fn queue_budget_expiry_maps_to_configured_overload() {
+        let error = dynamo_runtime::error::DynamoError::builder()
+            .error_type(ErrorClass::ResourceExhausted)
+            .reason(
+                dynamo_runtime::error::ErrorReason::new(dynamo_error::QUEUE_BUDGET_EXPIRED_REASON)
+                    .unwrap(),
+            )
+            .build();
+        let response = anthropic_semantic_error(&error).unwrap();
+        assert_eq!(
+            response.status(),
+            dynamo_error::http::overload_status_code()
+        );
+        assert!(!response.headers().contains_key("retry-after"));
+        let bytes = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: AnthropicErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.error.error_type, "overloaded_error");
     }
 
     #[tokio::test]
