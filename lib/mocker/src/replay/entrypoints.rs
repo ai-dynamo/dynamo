@@ -2550,7 +2550,7 @@ mod tests {
         ForwardPassSnapshot, ReplayRequestPool, ReplayScalingDecision, ReplayScalingPolicy,
         ReplayScalingSnapshot,
     };
-    use aisim_core::replay::{PerRequestRecord, PerRequestRoutingRecord};
+    use aisim_core::replay::{PerRequestRecord, PerRequestRoutingRecord, ReplayRoutingOutcome};
     use rstest::rstest;
     use std::cell::RefCell;
     use std::collections::BTreeSet;
@@ -3545,6 +3545,63 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn offline_replay_queue_limit_counts_worker_endpoints() {
+        let mut policy = NamedTempFile::new().unwrap();
+        writeln!(
+            policy,
+            "policy_classes:
+  - name: standard
+    quantum: 1
+    queue_policy: fcfs
+    prefill_busy_threshold_frac: 0.0
+    request_queue_limit_per_worker: 1"
+        )
+        .unwrap();
+        let args = MockerConfig::from_value(serde_json::json!({
+            "dp_size": 2,
+            "engine": {
+                "block_size": 4,
+                "num_gpu_blocks": 128,
+                "max_num_batched_tokens": 64,
+                "max_num_seqs": 8,
+                "timing_model": {"type": "fixed", "prefill_ms": 100.0, "decode_ms": 1.0}
+            }
+        }))
+        .unwrap();
+        let config = KvRouterConfig {
+            router_policy_config: Some(policy.path().display().to_string()),
+            ..KvRouterConfig::default()
+        };
+        let replay = |count| {
+            simulate_trace_requests_with_router_mode_and_runtime_observers(
+                args.clone(),
+                Some(config.clone()),
+                None,
+                attention_dp_requests(count, 0.0),
+                2,
+                1.0,
+                ReplayRouterMode::KvRouter,
+                true,
+                SlaThresholds::default(),
+                ReplayRuntimeObservers::default(),
+            )
+        };
+        let report = replay(6).unwrap();
+        let queued = report
+            .per_request
+            .iter()
+            .filter(|request| request.routing_history[0].outcome == ReplayRoutingOutcome::Queued)
+            .count();
+        assert_eq!(report.per_request.len(), 6);
+        assert_eq!(queued, 2);
+        let error = replay(7).expect_err("both endpoint queue slots are occupied");
+        assert!(
+            format!("{error:#}").contains("queue requests limit reached (current=2, limit=2)"),
+            "{error:#}"
+        );
     }
 
     fn routed_ranks_per_pool(
