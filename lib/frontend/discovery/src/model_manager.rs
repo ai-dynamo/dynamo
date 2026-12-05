@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
 };
 
 use arc_swap::ArcSwap;
@@ -103,11 +103,31 @@ pub struct CommittedCatalog {
     cards: Arc<HashMap<String, Arc<ModelDeploymentCard>>>,
     pub(crate) aliases: Arc<HashMap<String, String>>,
     pub(crate) runtime_lora_groups: Option<Arc<HashSet<String>>>,
+    /// See [`Self::action_policies`].
+    action_policies: OnceLock<Vec<Arc<Model>>>,
 }
 
 impl CommittedCatalog {
     pub(crate) fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases.get(name).map_or(name, String::as_str)
+    }
+
+    /// The primary models with an action engine: what a session that names no policy
+    /// chooses among. Finding them walks the whole catalog, so the first such session
+    /// does it and the catalog keeps the result; a committed catalog does not change. A
+    /// frontend with no such session never pays for it.
+    fn action_policies(&self) -> &[Arc<Model>] {
+        self.action_policies.get_or_init(|| {
+            // The engine test first: it is false for nearly every entry, and the
+            // alias lookup hashes the name.
+            self.models
+                .iter()
+                .filter(|(name, model)| {
+                    model.has_action_engine() && !self.aliases.contains_key(*name)
+                })
+                .map(|(_, model)| model.clone())
+                .collect()
+        })
     }
 
     pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
@@ -292,6 +312,7 @@ impl ModelManager {
             cards: Arc::new(cards),
             aliases: Arc::new(aliases),
             runtime_lora_groups,
+            action_policies: OnceLock::new(),
         }));
     }
 
@@ -1414,20 +1435,11 @@ impl ModelManager {
                 .models
                 .get(name)
                 .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_string()))?,
-            None => {
-                // The engine test first: it is false for nearly every entry, and the
-                // alias lookup hashes the name.
-                let mut policies = catalog.models.iter().filter(|(name, model)| {
-                    model.has_action_engine() && !catalog.aliases.contains_key(*name)
-                });
-                let (_, only) = policies
-                    .next()
-                    .ok_or(ModelManagerError::NoModelRegistered)?;
-                if policies.next().is_some() {
-                    return Err(ModelManagerError::ModelNameRequired);
-                }
-                only
-            }
+            None => match catalog.action_policies() {
+                [] => return Err(ModelManagerError::NoModelRegistered),
+                [only] => only,
+                _ => return Err(ModelManagerError::ModelNameRequired),
+            },
         };
         model.get_action_engine()
     }
