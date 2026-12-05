@@ -69,3 +69,46 @@ tests:
               - update
               - watch
         documentIndex: 0
+
+  - it: lets the cert rotator list and watch Secrets in the release namespace when targetNamespace differs
+    template: charts/dynamo-operator/templates/webhook-rbac.yaml
+    release:
+      namespace: dynamo-system
+    set:
+      dynamo-operator.namespaceRestriction.enabled: true
+      dynamo-operator.namespaceRestriction.targetNamespace: dynamo-eval
+      dynamo-operator.upgradeCRD: false
+    asserts:
+      - isKind:
+          of: Role
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: dynamo-system
+        documentIndex: 0
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - ""
+            resources:
+              - secrets
+            verbs:
+              - create
+              - list
+              - watch
+        documentIndex: 0
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - ""
+            resources:
+              - secrets
+            resourceNames:
+              - webhook-server-cert
+            verbs:
+              - get
+              - update
+              - patch
+        documentIndex: 0
