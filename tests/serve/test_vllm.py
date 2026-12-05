@@ -694,11 +694,8 @@ vllm_configs = {
             pytest.mark.post_merge,
         ],
         model="TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T",
-        # vLLM's FA2 build has no sm_120 SASS, so on Blackwell the driver JIT-
-        # compiles the head-dim-64 split-KV kernels when decode reaches 256 KV
-        # tokens. That cold compile outlasts the timed request's 60 s timeout,
-        # and the killed engine never caches it. Readiness retries until the
-        # compile finishes, so decode past 256 tokens there instead.
+        # No sm_120 FA2 SASS: Blackwell JIT-compiles a kernel at 256 KV tokens, too slow
+        # for the 60 s timed request, so readiness (which retries) decodes past 256.
         completions_health_check_max_tokens=256,
         # TinyLlama-1.1B caps at 2048 positions; agg.sh defaults to 4096.
         env={"MAX_MODEL_LEN": "2048"},
