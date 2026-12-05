@@ -6338,6 +6338,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "gp-rollout"
+version = "1.9.0"
+dependencies = [
+ "async-trait",
+ "axum 0.8.4",
+ "dynamo-global-common",
+ "dynamo-global-discovery-client",
+ "dynamo-global-discovery-service",
+ "dynamo-global-frontend",
+ "dynamo-global-router",
+ "gp-schema",
+ "prometheus",
+ "reqwest 0.12.28",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "gp-schema"
 version = "1.9.0"
 dependencies = [

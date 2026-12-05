@@ -84,6 +84,7 @@ members = [
     "global-planner/crates/gp-schema",
     "global-planner/crates/gp-traffic",
     "global-planner/crates/gp-sim",
+    "global-planner/crates/gp-rollout",
 ]
 resolver = "3"
 
@@ -143,6 +144,7 @@ dynamo-global-router-store-dynamodb = { path = "lib/global/router-store-dynamodb
 gp-schema = { path = "global-planner/crates/gp-schema", version = "1.9.0" }
 gp-traffic = { path = "global-planner/crates/gp-traffic", version = "1.9.0" }
 gp-sim = { path = "global-planner/crates/gp-sim", version = "1.9.0" }
+gp-rollout = { path = "global-planner/crates/gp-rollout", version = "1.9.0" }
 dynamo-http-server = { path = "lib/http-server", version = "1.9.0" }
 dynamo-memory = { path = "lib/memory", version = "1.9.0" }
 dynamo-mocker = { path = "lib/mocker", version = "1.9.0" }
