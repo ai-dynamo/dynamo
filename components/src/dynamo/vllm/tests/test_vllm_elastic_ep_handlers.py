@@ -25,6 +25,7 @@ pytest.importorskip("vllm.config")
 
 from vllm.v1.engine.exceptions import EngineDeadError  # noqa: E402
 
+import dynamo.vllm.handlers as mod  # noqa: E402
 from dynamo.vllm.handlers import BaseWorkerHandler  # noqa: E402
 
 pytestmark = [
@@ -52,6 +53,9 @@ def _make_handler(
                 tensor_parallel_size=tensor_parallel_size,
                 prefill_context_parallel_size=prefill_context_parallel_size,
                 data_parallel_size=data_parallel_size,
+                data_parallel_rank=0,
+                data_parallel_external_lb=False,
+                data_parallel_hybrid_lb=False,
                 # Elastic EP enabled + Ray backend so the capability gate passes.
                 enable_elastic_ep=True,
                 data_parallel_backend="ray",
@@ -125,6 +129,52 @@ async def test_integer_valued_sizes_are_accepted(size, stub_ray):
     handler = _make_handler(tensor_parallel_size=1)
 
     result = await handler.scale_elastic_ep({"new_data_parallel_size": size})
+
+    assert result["status"] == "ok"
+    handler.engine_client.scale_elastic_ep.assert_awaited_once_with(2)
+
+
+@pytest.mark.asyncio
+async def test_successful_scale_refreshes_dp_range(stub_ray):
+    """Prefill DP-rank pinning reads dp_range, so it must follow a shrink."""
+    handler = _make_handler(tensor_parallel_size=1, data_parallel_size=4)
+    handler.dp_range = (0, 4)
+    parallel_config = handler.engine_client.vllm_config.parallel_config
+
+    async def scale(size):  # vLLM updates the config when the scale completes
+        parallel_config.data_parallel_size = size
+
+    handler.engine_client.scale_elastic_ep.side_effect = scale
+    result = await handler.scale_elastic_ep({"new_data_parallel_size": 2})
+
+    assert result["status"] == "ok"
+    assert handler.dp_range == (0, 2)
+
+
+@pytest.mark.parametrize("old_size, new_size", [(4, 1), (1, 4)])
+@pytest.mark.asyncio
+async def test_mooncake_scale_across_dp_one_is_rejected(
+    old_size, new_size, monkeypatch, stub_ray
+):
+    """vLLM fixes each core's engine-id suffix at start (only when DP > 1), so a
+    Mooncake worker must not scale across DP=1."""
+    handler = _make_handler(tensor_parallel_size=2, data_parallel_size=old_size)
+    monkeypatch.setattr(mod, "_uses_mooncake_protocol", lambda _cfg: True)
+
+    result = await handler.scale_elastic_ep({"new_data_parallel_size": new_size})
+
+    assert result["status"] == "error"
+    assert "cannot cross data_parallel_size=1" in result["message"]
+    handler.engine_client.scale_elastic_ep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_mooncake_scale_within_dp_above_one_is_allowed(monkeypatch, stub_ray):
+    handler = _make_handler(tensor_parallel_size=1, data_parallel_size=4)
+    handler.dp_range = (0, 4)
+    monkeypatch.setattr(mod, "_uses_mooncake_protocol", lambda _cfg: True)
+
+    result = await handler.scale_elastic_ep({"new_data_parallel_size": 2})
 
     assert result["status"] == "ok"
     handler.engine_client.scale_elastic_ep.assert_awaited_once_with(2)
@@ -214,6 +264,9 @@ class _FakeVllmEngine:
         self.vllm_config = SimpleNamespace(
             parallel_config=SimpleNamespace(
                 data_parallel_size=prev_dp,
+                data_parallel_rank=0,
+                data_parallel_external_lb=False,
+                data_parallel_hybrid_lb=False,
                 tensor_parallel_size=tensor_parallel_size,
                 enable_elastic_ep=enable_elastic_ep,
                 data_parallel_backend=data_parallel_backend,

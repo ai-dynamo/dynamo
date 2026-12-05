@@ -108,6 +108,7 @@ from dynamo.runtime import Client
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.kv_connector_protocols import (
     KvConnectorProtocol,
+    MooncakeConnectorProtocol,
     make_kv_connector_protocol,
 )
 from dynamo.vllm.kv_hints import publish_kv_hint_capabilities
@@ -164,6 +165,18 @@ _RL_INIT_WEIGHTS_TIMEOUT_DEFAULT_S = 30.0
 # that endpoint, so an unbounded wait on a degraded GCS would pile up control
 # requests; a capacity read is advisory and stale-or-absent beats slow.
 _EP_CAPACITY_RAY_TIMEOUT_S = 5.0
+
+
+def _uses_mooncake_protocol(vllm_config: Any) -> bool:
+    """Whether PD on this engine goes through the Mooncake protocol, whose
+    engine id depends on the DP size (see ``MooncakeConnectorProtocol``)."""
+    if getattr(vllm_config, "kv_transfer_config", None) is None:
+        return False
+    try:
+        protocol = make_kv_connector_protocol(vllm_config)
+    except (RuntimeError, ValueError):
+        return False
+    return isinstance(protocol, MooncakeConnectorProtocol)
 
 
 def _discard_orphan_result(fut: "asyncio.Future[dict]") -> None:
@@ -1526,6 +1539,23 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 ),
             }
 
+        # vLLM decides an engine's `_dp{rank}` engine_id suffix when the engine
+        # core starts (DP > 1) and never revisits it, while the Mooncake protocol
+        # reads the live data_parallel_size. A scale across DP=1 would leave the
+        # surviving or new cores registered under ids the protocol no longer sends.
+        old_dp_size = parallel_config.data_parallel_size
+        if (old_dp_size > 1) != (new_dp_size > 1) and _uses_mooncake_protocol(
+            self.engine_client.vllm_config
+        ):
+            return {
+                "status": "error",
+                "message": (
+                    "elastic EP scaling of a MooncakeConnector worker cannot cross "
+                    f"data_parallel_size=1 (got {old_dp_size} -> {new_dp_size}): vLLM "
+                    "fixes each engine's KV transfer engine_id when the engine starts"
+                ),
+            }
+
         logger.info(f"[ElasticEP] Scaling to new_data_parallel_size={new_dp_size}")
 
         # Early-reject if another scale is already in progress rather than
@@ -1611,6 +1641,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 )
                 self._shutdown_worker()  # NoReturn: runtime.shutdown() + os._exit(1)
 
+            # vLLM updates data_parallel_size when the scale completes; keep the
+            # DP range used for rank selection in step with it.
+            self.dp_range = get_dp_range_for_worker(self.engine_client.vllm_config)
             logger.info(f"[ElasticEP] Scaling to dp={new_dp_size} complete")
             return {
                 "status": "ok",
@@ -4473,6 +4506,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         )
 
         self._multimodal_request_processor.initialize_prefill_handoff()
+        # Round-robin over this worker's DP ranks for requests the router did
+        # not pin, when the KV connector must know the serving rank.
+        self._next_pinned_dp_rank = 0
 
     async def generate(self, request, context):
         normalize_request_token_ids(request)
@@ -4523,6 +4559,32 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             kv_protocol.prefill_request_kv_transfer_params(),
         )
         return kv_protocol
+
+    def _prefill_dp_rank(
+        self, kv_protocol: "KvConnectorProtocol | None", routed_dp_rank: int | None
+    ) -> int | None:
+        """The local DP rank to pass to vLLM for this prefill.
+
+        Normally this is the router's rank (or None, letting vLLM pick). When
+        the KV connector's decode-side params depend on the serving engine
+        (Mooncake with data parallelism), the prefill must run on a known
+        rank: an unpinned request is pinned round-robin over this worker's
+        ranks, and the global rank is reported to the protocol.
+        """
+        dp_rank = self._to_local_dp_rank(routed_dp_rank)
+        if kv_protocol is None or not kv_protocol.needs_dp_rank:
+            return dp_rank
+        dp_start, dp_size = self.dp_range
+        if dp_rank is None:
+            dp_rank = self._next_pinned_dp_rank % dp_size
+            self._next_pinned_dp_rank = (dp_rank + 1) % dp_size
+            logger.debug(
+                "Pinned the prefill to DP rank %d (round-robin; routed rank: %s)",
+                dp_start + dp_rank,
+                routed_dp_rank,
+            )
+        kv_protocol.set_dp_rank(dp_start + dp_rank)
+        return dp_rank
 
     def _prefill_disaggregated_params(
         self,
@@ -4607,7 +4669,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             )
 
         routing = request.get("routing") or {}
-        dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
+        dp_rank = self._prefill_dp_rank(kv_protocol, routing.get("dp_rank"))
         priority = -int(routing.get("priority", 0))
 
         trace_headers = context.trace_headers()
