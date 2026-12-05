@@ -407,7 +407,9 @@ struct HostedEngine {
     registered: Vec<DiscoveryInstance>,
     /// Cancelled as `engine.cleanup()` starts, so the adapter reports requests
     /// the engine ends during cleanup as `EngineShutdown`, which the frontend
-    /// migrates; see `EngineAdapter::with_engine_cleanup`.
+    /// migrates; see `EngineAdapter::with_engine_cleanup`. Nothing observes it
+    /// for an action engine: its `cleanup` ends its sessions, which do not
+    /// migrate.
     engine_cleanup: CancellationToken,
 }
 

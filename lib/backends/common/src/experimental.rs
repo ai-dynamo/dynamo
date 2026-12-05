@@ -33,6 +33,11 @@ pub mod action_engine {
     /// The lifecycle methods keep the contract of the [`LLMEngine`](crate::LLMEngine) methods
     /// of the same name. Today only the direct-mode host serves these engines; see
     /// [`crate::direct`].
+    ///
+    /// A frontend routes sessions to action engines round-robin or at random only. Under any
+    /// other router mode, discovery rejects the engine's model card and logs why: the policy
+    /// is then not served, although the direct-mode host has started the engine and reports
+    /// it as serving.
     #[async_trait]
     pub trait ActionEngine: Send + Sync + 'static {
         /// Start the engine, or check that it serves, and return what it serves. See
@@ -54,6 +59,10 @@ pub mod action_engine {
 
         /// Release all engine resources. Called exactly once; must be null-safe against
         /// partial state and idempotent. See [`LLMEngine::cleanup`](crate::LLMEngine::cleanup).
+        ///
+        /// It must also end every session that is still open. By now the host has stopped
+        /// routing new sessions to the engine, but it does not track the streams
+        /// [`generate`](Self::generate) returned, so only the engine can end them.
         async fn cleanup(&self) -> Result<(), DynamoError>;
     }
 }
