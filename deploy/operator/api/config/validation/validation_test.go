@@ -110,32 +110,6 @@ func TestValidateOperatorConfiguration_MCSImplementation(t *testing.T) {
 	}
 }
 
-func TestValidateOperatorConfiguration_MultiClusterClusterID(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		clusterID  string
-		wantErrors int
-	}{
-		{name: "unset", clusterID: ""},
-		{name: "a stable name", clusterID: "aws-east"},
-		{name: "surrounding whitespace", clusterID: " aws-east", wantErrors: 1},
-		{name: "a separator that the PoolRelay strips", clusterID: "aws-east\x1f", wantErrors: 1},
-		{name: "a control character", clusterID: "aws\teast", wantErrors: 1},
-		{name: "a slash, which the pool's registration key cannot hold", clusterID: "aws/east", wantErrors: 1},
-		{name: "longer than a clusterId", clusterID: strings.Repeat("e", MaxClusterIDLength+1), wantErrors: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Validate a configuration that gives every DynamoPoolRelay without a clusterId this cluster ID")
-			cfg := validConfig()
-			cfg.MultiCluster.ClusterID = tc.clusterID
-			errs := ValidateOperatorConfiguration(cfg)
-			if len(errs) != tc.wantErrors {
-				t.Errorf("expected %d errors, got %d: %v", tc.wantErrors, len(errs), errs)
-			}
-		})
-	}
-}
-
 func TestValidateOperatorConfiguration_ClusterWideMissingPlannerRole(t *testing.T) {
 	cfg := validConfig()
 	cfg.RBAC.PlannerClusterRoleName = ""
@@ -217,62 +191,6 @@ func TestValidateOperatorConfiguration_CheckpointDisabledSkipsValidation(t *test
 	errs := ValidateOperatorConfiguration(cfg)
 	if len(errs) != 0 {
 		t.Errorf("expected no errors when checkpoint is disabled, got: %v", errs)
-	}
-}
-
-func TestValidateOperatorConfiguration_GlobalDiscovery(t *testing.T) {
-	// TestCheckHTTPURL covers the URL rule itself.
-	for _, tc := range []struct {
-		name, url, region string
-		// wantField is the field of the one expected error, if any.
-		wantField string
-	}{
-		{name: "unset"},
-		{name: "valid", url: "http://global-discovery.global-router.svc:8080/", region: "us-east-1"},
-		{name: "a URL without a region, enough where the service takes no registrations", url: "http://discovery:8080/"},
-		{name: "a region without a URL", region: "us-east-1", wantField: "globalDiscovery.url"},
-		{name: "a URL that the PoolRelay cannot parse", url: "http://discovery:0/", region: "us-east-1", wantField: "globalDiscovery.url"},
-		{name: "region with whitespace", url: "http://discovery:8080/", region: " us-east-1", wantField: "globalDiscovery.region"},
-		{name: "region ending in a separator the PoolRelay strips", url: "http://discovery:8080/", region: "us-east-1\x1f", wantField: "globalDiscovery.region"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Validate the settings for relays that register with Global Discovery")
-			cfg := validConfig()
-			cfg.GlobalDiscovery = configv1alpha1.GlobalDiscoveryConfiguration{URL: tc.url, Region: tc.region}
-			errs := ValidateOperatorConfiguration(cfg)
-			if tc.wantField == "" && len(errs) != 0 || tc.wantField != "" && (len(errs) != 1 || errs[0].Field != tc.wantField) {
-				t.Errorf("errors = %v, want one for %q", errs, tc.wantField)
-			}
-		})
-	}
-}
-
-func TestCheckHTTPURL(t *testing.T) {
-	for _, tc := range []struct {
-		value string
-		valid bool
-	}{
-		{"http://frontend.inference.svc:8000", true},
-		{"https://Frontend.Example.com/v1", true},
-		{"http://10.0.0.1:8000", true},
-		{"http://[fd00::1]:8000/", true},
-		{"grpc://green:8000", false},
-		{"http:///green", false},
-		{"http://green:0/", false},
-		{"http://green:99999", false},
-		{"http://10.0.0.256:8000/", false},
-		{"http://frontend.123:8000/", false},
-		{"http://[fe80::1%25eth0]:8000/", false},
-		{"http://a<b:8000/", false},
-		{"http://green:8000/a,b", false},
-		{"http://green:8000/v1 ", false},
-	} {
-		t.Run(tc.value, func(t *testing.T) {
-			t.Log("Check the URL against the rule that the PoolRelay's URL parser needs")
-			if err := CheckHTTPURL(tc.value); (err == nil) != tc.valid {
-				t.Errorf("CheckHTTPURL(%q) = %v, want valid = %v", tc.value, err, tc.valid)
-			}
-		})
 	}
 }
 

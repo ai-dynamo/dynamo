@@ -45,9 +45,7 @@ contain only lowercase letters, digits, and hyphens, and be at most 52 character
 can create a `<dgd>-pool-relay` Service.
 
 Save the following as `pool-relay-operator.yaml`. Replace the image and cluster ID, then match the
-transport settings to the DGD's workers. You can leave `clusterId` out when the operator sets
-`multiCluster.clusterId`, or with standard MCS when the cluster's `ClusterProperty` holds a valid ID;
-see [Export to Other Clusters with MCS](#export-to-other-clusters-with-mcs). The [operator sample](https://github.com/ai-dynamo/dynamo/blob/main/deploy/operator/samples/dynamo-pool-relay.yaml)
+transport settings to the DGD's workers. The [operator sample](https://github.com/ai-dynamo/dynamo/blob/main/deploy/operator/samples/dynamo-pool-relay.yaml)
 has the same fields.
 
 ```yaml
@@ -103,45 +101,41 @@ operator does not manage your Relay.
 
 To let Global Routers send requests to the pool, set `globalDiscovery` on the `DynamoPoolRelay`.
 The Relay then finds the Global Routers through the Global Discovery Service and publishes the pool
-to them as `<cluster ID>/<namespace>/<name>`, where the cluster ID is the relay's `clusterId` or the
-one that the operator fills in (see [Export to Other Clusters with MCS](#export-to-other-clusters-with-mcs)).
-When the Global Discovery Service runs with `--pool-discovery registrations`, the Relay also
-registers the pool with it.
+to them as `<clusterId>/<namespace>/<name>`. When the Global Discovery Service runs with
+`--pool-discovery registrations`, the Relay also registers the pool with it.
 
 ```yaml
 spec:
   clusterId: example-cluster
   globalDiscovery:
+    url: http://global-discovery.global-router.svc:8080/
+    region: us-east-1
     frontends:
       - http://green.example.com:8000
 ```
 
-- The Global Discovery Service's URL and the cluster's region are operator settings, the same for
-  every relay. Set them at install with the Helm values
-  `dynamo-operator.dynamo.globalDiscovery.url` and `dynamo-operator.dynamo.globalDiscovery.region`.
-  Only a Global Discovery Service run with `--pool-discovery registrations` needs the region:
-  without it, the Relay does not register the pool. The operator does not start with a region but
-  no URL, or with a URL that breaks the rule for frontends below. Until the URL is set, the
-  operator leaves an otherwise valid relay with `globalDiscovery` as it is: its Pods keep running,
-  and its `Ready` condition is `False` with reason `GlobalDiscoveryNotConfigured`. A relay without
-  a cluster ID reports `ClusterIDUnavailable` instead, until it has one.
+- `url` is the root of the Global Discovery Service, and is required. The API server accepts only
+  an absolute `http` or `https` URL with a host. The Relay parses the URL again when it starts, and
+  does not start with one that it cannot parse, such as a URL with a port above 65535.
+- `region` is the region that the pool registers in, and is optional. Only a Global Discovery
+  Service run with `--pool-discovery registrations` needs it: without it, the Relay does not
+  register the pool. With MCS, the service finds each pool's region through MCS. When set, it
+  cannot be empty or start or end with white space.
 - `frontends` are the HTTP(S) URLs that Global Routers send the pool's requests to. Only a Global
   Discovery Service run with `--pool-discovery registrations` needs them; with MCS, it finds the
-  frontends through the imported frontend Services. The API server accepts only `http` and `https`
-  URLs whose host is a DNS name whose last label is not all digits, an IPv4 address, or an IPv6
-  address in brackets, whose port, if any, is from 1 to 65535, and that hold no white space or
-  comma. It also rejects a frontend that is listed twice.
-- The cluster ID becomes the first part of the pool name, so it cannot contain `/` or control
-  characters. The API server rejects a new `clusterId` that has them. For an older one, with
-  `globalDiscovery` set, the operator removes the Relay's Deployment and Service, and the relay's
-  `Ready` condition is `False` with reason `InvalidConfiguration`.
+  frontends through the imported frontend Services. The API server accepts only absolute `http` and
+  `https` URLs with a host, and rejects a frontend that is listed twice, contains a comma, or starts
+  or ends with white space: the operator joins the frontends with commas, and the Relay splits them
+  there and strips white space. Like `url`, the Relay parses each frontend again when it starts, and
+  does not start with one that it cannot parse, such as a URL with a port above 65535.
+- With `globalDiscovery` set, `clusterId` cannot contain `/` or control characters, because it
+  becomes the first part of the pool name. The API server rejects a relay that breaks this rule.
 - With `globalDiscovery` set, `DYN_RELAY_GLOBAL_DISCOVERY_URL`, `DYN_RELAY_ROUTING_POOL`,
   `DYN_RELAY_ROUTING_POOL_REGION`, and `DYN_RELAY_ROUTING_POOL_FRONTENDS` are reserved. Without it,
   the operator sets none of them, so a relay that sets them in its `podTemplate` keeps working. To
   move such a relay to `globalDiscovery`, remove those entries from its `podTemplate` in the same
   change, or the relay is invalid and its Deployment and Service are removed.
-- Adding, changing, or removing `globalDiscovery`, or changing the operator's URL or region,
-  restarts the Relay Pods that it affects.
+- Adding, changing, or removing `globalDiscovery` restarts the Relay's Pods.
 - `Ready` reports the Relay's listeners, not its registration. The Relay's health field
   `routing_pool_unregistered_reason` says why the pool is not registered; see
   [Pool Relay Configuration](../../reference/components/pool-relay-configuration.md).
@@ -468,28 +462,14 @@ it is deleted, the operator creates its own. Without a configured implementation
 creates no exports. Clearing the implementation leaves the exports that it created in place, no longer
 maintained, until their `DynamoPoolRelay`s are deleted.
 
-A relay's cluster ID is, in this order, with every Global Discovery mode:
-
-1. the relay's `clusterId`;
-2. the operator's `multiCluster.clusterId` (Helm `dynamo-operator.dynamo.multiCluster.clusterId`),
-   set once per cluster;
-3. with `mcs`, the cluster's ID in its ClusterSet, which the About API's `ClusterProperty`
-   `cluster.clusterset.k8s.io` holds. The cluster must serve the About API when the operator starts,
-   and the operator watches the property.
-
-With MCS, the ID must be the name that the MCS implementation gives this cluster. The Global
+With MCS, set `clusterId` to the name that the MCS implementation gives this cluster. The Global
 Discovery Service lists the pool under that name, and Global Routers match the relay's state
 streams, which name the pool by its ID, to that listing.
 
-- With `mcs`, omit `clusterId` and leave `multiCluster.clusterId` unset to use the About API.
+- With `mcs`, use the cluster's ID in its ClusterSet, which the About API's `ClusterProperty`
+  `cluster.clusterset.k8s.io` holds.
 - With `karmada`, use this cluster's member cluster name in Karmada.
 - With `--pool-discovery registrations`, any stable name that is unique per cluster works.
-
-A relay that sets `DYN_RELAY_ROUTING_POOL` itself needs its own `clusterId`, since that variable
-names the cluster too. A change of a relay's cluster ID restarts its Pods. While the operator cannot
-settle a relay's cluster ID, for example because the property is missing or unusable, it leaves the
-relay as it is, without updating or removing it, and reports `Ready` `False` with reason
-`ClusterIDUnavailable`.
 
 The MCS implementation reports on each export in the export's status, with the conditions `Valid`,
 `Ready` and `Conflict`; Karmada writes none. The operator reports on the pool's exports in the
@@ -505,8 +485,8 @@ shows both.
 | `InvalidServiceName` | No Service can have a name that the pool needs, so that Service is not exported. For example, a frontend component's Service name, `<dgd>-<component name>`, is longer than 63 characters. |
 | `ServiceNameTooLong` | With `karmada`, a Service name is longer than 55 characters, which Karmada cannot import, so that Service is not exported. |
 | `NoFrontend` | The DGD has no frontend component, so the Global Router has nowhere to send the pool's requests. |
-| `ClusterIDMismatch` | With `mcs`, the relay's cluster ID, from its `clusterId` or the operator's `multiCluster.clusterId`, differs from the cluster's ID in its ClusterSet. The Global Discovery Service lists the pool only when they match. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
-| `ExportFailed` | Listing, creating, repairing or deleting an export, reading one of the pool's Services, or reading the cluster's ID in its ClusterSet for the `ClusterIDMismatch` check failed. The operator retries with backoff. |
+| `ClusterIDMismatch` | With `mcs`, the relay's `clusterId` differs from the cluster's ID in its ClusterSet. The Global Discovery Service lists the pool only when they match. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
+| `ExportFailed` | Listing, creating, repairing or deleting an export, reading one of the pool's Services, or reading the cluster's ID in its ClusterSet failed. The operator retries with backoff. |
 
 ## Optional mTLS Sidecar
 

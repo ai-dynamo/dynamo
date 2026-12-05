@@ -11,17 +11,16 @@ import (
 )
 
 // DynamoPoolRelaySpec configures Relay Pods for the DGD with the same name and namespace.
+// +kubebuilder:validation:XValidation:rule=`!has(self.globalDiscovery) || !self.clusterId.matches(r'[/\p{Cc}]')`,message="clusterId cannot contain '/' or control characters when globalDiscovery is set",fieldPath=".clusterId"
 type DynamoPoolRelaySpec struct {
-	// ClusterID is the Relay's logical cluster ID. Omitted, it is the operator's
-	// multiCluster.clusterId, or else, with mcsImplementation mcs, the cluster's ID in
-	// its ClusterSet from the About API's ClusterProperty cluster.clusterset.k8s.io.
-	// Set it when the main container sets DYN_RELAY_ROUTING_POOL itself. A changed ID
-	// restarts the Relay's Pods.
-	// +optional
+	// ClusterID is the Relay's stable logical cluster ID across restarts. With
+	// globalDiscovery, it names the pool, so it cannot contain a slash or a control
+	// character.
+	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[^\p{Cc}\p{Z}/]([^\p{Cc}/]*[^\p{Cc}\p{Z}/])?$`
-	ClusterID string `json:"clusterId,omitempty"`
+	// +kubebuilder:validation:Pattern=`^[^[:space:]\p{Z}\x85\x1c-\x1f](.*[^[:space:]\p{Z}\x85\x1c-\x1f])?$`
+	ClusterID string `json:"clusterId"`
 
 	// PodTemplate configures Relay Pods. Its main container needs an image with
 	// dynamo.pool_relay and --sources-file support from the operator's revision. The
@@ -37,26 +36,43 @@ type DynamoPoolRelaySpec struct {
 	// +kubebuilder:validation:Minimum=1
 	Replicas *int32 `json:"replicas,omitempty"`
 
-	// GlobalDiscovery connects the pool, as `<cluster ID>/<namespace>/<name>`, to the
-	// operator's Global Discovery Service and its Global Routers, so that the routers send
-	// it requests. Unset, the operator sets no registration env. Set, it reserves the env
-	// names that the "Deploy the Pool Relay" guide lists; until the operator has a Global
-	// Discovery URL, the Relay is left as it is and reported unready.
+	// GlobalDiscovery connects the pool, as `<clusterId>/<namespace>/<name>`, to a
+	// Global Discovery Service and its Global Routers, so that the routers send it
+	// requests. Unset, the operator sets no registration env. Set, it reserves the env
+	// names that the "Deploy the Pool Relay" guide lists.
 	// +optional
 	GlobalDiscovery *DynamoPoolRelayGlobalDiscovery `json:"globalDiscovery,omitempty"`
 }
 
-// DynamoPoolRelayGlobalDiscovery connects the pool to Global Discovery. The Global
-// Discovery Service's URL and the region are the operator's settings.
+// DynamoPoolRelayGlobalDiscovery says which Global Discovery Service the pool
+// connects to, and where Global Routers send its requests.
+// +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, isURL(f) && url(f).getScheme() in ['http', 'https'] && size(url(f).getHostname()) > 0)",message="each frontend must be an absolute HTTP(S) URL with a hostname",fieldPath=".frontends"
+// +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, !f.contains(','))",message="frontends must not contain a comma, which separates them in the Relay's settings",fieldPath=".frontends"
+// +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, f == f.trim())",message="frontends must not have surrounding whitespace, which the Relay strips",fieldPath=".frontends"
 type DynamoPoolRelayGlobalDiscovery struct {
+	// URL is the root of the Global Discovery Service, an absolute HTTP(S) URL with
+	// a host.
+	// +required
+	// +kubebuilder:validation:XValidation:rule="isURL(self) && url(self).getScheme() in ['http', 'https'] && size(url(self).getHostname()) > 0",message="must be an absolute HTTP(S) URL with a hostname"
+	URL string `json:"url"`
+
+	// Region is the region that the pool registers in, with no surrounding white
+	// space. Only a Global Discovery Service run with --pool-discovery registrations
+	// needs it, and without it the pool is not registered. One that finds pools
+	// through MCS takes their regions from MCS instead.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule=`self == self.trim() && !self.matches(r'^[\x1c-\x1f]|[\x1c-\x1f]$')`,message="region must not have surrounding whitespace"
+	Region string `json:"region,omitempty"`
+
 	// Frontends are the HTTP(S) URLs that Global Routers send the pool's
-	// requests to. Only a Global Discovery Service that takes pools from
+	// requests to, each absolute, with a host, and with no comma or surrounding
+	// white space. Only a Global Discovery Service that takes pools from
 	// registrations, rather than from MCS, needs them.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:MaxLength=512
-	// +kubebuilder:validation:items:Pattern=`^https?://(([A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?[.])*([0-9]*[A-Za-z]([-A-Za-z0-9]*[A-Za-z0-9])?|[0-9]+-[-A-Za-z0-9]*[A-Za-z0-9])|((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])|\[[0-9A-Fa-f:.]+\])(:(6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[1-9][0-9]{0,3}))?([/?#][^\p{Cc}\p{Z},]*)?$`
 	Frontends []string `json:"frontends,omitempty"`
 }
 
@@ -72,11 +88,14 @@ type DynamoPoolRelayStatus struct {
 	// AvailableReplicas is the number of Relay Pods the Deployment reports available.
 	// +optional
 	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
-	// Conditions includes Ready, whose reason is ListenerAvailable, DeploymentProgressing,
-	// DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
-	// InvalidConfiguration, ClusterIDUnavailable, GlobalDiscoveryNotConfigured, ReconcileFailed,
-	// or ResourceOwnershipConflict. With multi-cluster export configured, it also includes
-	// Exported, whose reasons the "Deploy the Pool Relay" guide lists.
+	// Conditions includes Ready for listener availability, not model or KV readiness.
+	// Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound,
+	// DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
+	// InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict.
+	// With multi-cluster export configured, Conditions also includes Exported: True
+	// with reason Exported once the pool's Services are exported, or False with
+	// reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong,
+	// NoFrontend, ClusterIDMismatch, or ExportFailed.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

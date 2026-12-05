@@ -12,16 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
-	configvalidation "github.com/ai-dynamo/dynamo/deploy/operator/api/config/validation"
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
@@ -29,7 +25,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -41,7 +36,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/yaml"
 )
 
 func relaySpec(clusterID string) v1alpha1.DynamoPoolRelaySpec {
@@ -736,7 +730,7 @@ func TestDeploymentApplyUsesResponseWhenCacheIsStale(t *testing.T) {
 			{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeWorker},
 		}},
 	}
-	_, old, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	_, old, err := render(relay, []string{"green-runtime"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -750,7 +744,7 @@ func TestDeploymentApplyUsesResponseWhenCacheIsStale(t *testing.T) {
 	}
 	stale := old.DeepCopy()
 	relay.Spec.PodTemplate.Spec.Containers[0].Image = "relay:new"
-	_, wanted, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	_, wanted, err := render(relay, []string{"green-runtime"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -937,7 +931,7 @@ func TestRelayEnvironmentOwnership(t *testing.T) {
 	}
 	relay.Spec.PodTemplate.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "relay-registry"}}
 	relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_RELAY_PUBLICATION_THRESHOLD", Value: "32"}}
-	_, deployment, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	_, deployment, err := render(relay, []string{"green-runtime"})
 	if err != nil {
 		t.Fatalf("supported Relay tuning was rejected: %v", err)
 	}
@@ -950,7 +944,7 @@ func TestRelayEnvironmentOwnership(t *testing.T) {
 		t.Fatal("PodTemplate image pull secrets were not preserved")
 	}
 	relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_RELAY_CONNECTION_REVISION", Value: "wrong"}}
-	if _, _, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{}); err == nil {
+	if _, _, err := render(relay, []string{"green-runtime"}); err == nil {
 		t.Fatal("operator-owned connection revision was accepted")
 	}
 }
@@ -964,7 +958,7 @@ func TestRelayClusterIDRejectsSurroundingWhitespace(t *testing.T) {
 				ObjectMeta: relayMeta,
 				Spec:       relaySpec(clusterID),
 			}
-			if _, _, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{}); err == nil {
+			if _, _, err := render(relay, []string{"green-runtime"}); err == nil {
 				t.Fatalf("accepted cluster ID %q", clusterID)
 			}
 		})
@@ -972,36 +966,25 @@ func TestRelayClusterIDRejectsSurroundingWhitespace(t *testing.T) {
 }
 
 func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
-	settings := configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/", Region: "us-west-2"}
 	for _, tc := range []struct {
 		name string
-		// clusterID defaults to east.
+		// clusterID is the relay's clusterId; it defaults to east.
 		clusterID       string
 		globalDiscovery *v1alpha1.DynamoPoolRelayGlobalDiscovery
-		settings        configv1alpha1.GlobalDiscoveryConfiguration
 		// want are the registration settings that the Relay gets.
 		want map[string]string
 		// wantArg is the Relay's --cluster-id argument; it defaults to the cluster ID.
 		wantArg string
-		// wantErr says render fails, and held that it fails only for want of the
-		// operator's settings.
-		wantErr, held bool
 	}{
 		{
-			name:     "without the block the operator sets nothing",
-			settings: settings,
+			name: "without the block the operator sets nothing",
 		},
 		{
-			name:      "without the block, a cluster ID that cannot name a pool still deploys",
-			clusterID: "aws/east",
-			settings:  settings,
-		},
-		{
-			name: "the operator's settings and the frontends in order, with the pool named after the relay",
+			name: "the block's settings and the frontends in order, with the pool named after the relay",
 			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
+				URL: "http://discovery:8080/", Region: "us-west-2",
 				Frontends: []string{"https://green-b.example.com", "http://green-a.example.com:8000"},
 			},
-			settings: settings,
 			want: map[string]string{
 				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/",
 				"DYN_RELAY_ROUTING_POOL":           "east/inference/green",
@@ -1011,8 +994,7 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 		},
 		{
 			name:            "no frontends sets no frontends",
-			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{},
-			settings:        settings,
+			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-west-2"},
 			want: map[string]string{
 				"DYN_RELAY_GLOBAL_DISCOVERY_URL": "http://discovery:8080/",
 				"DYN_RELAY_ROUTING_POOL":         "east/inference/green",
@@ -1020,21 +1002,23 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 			},
 		},
 		{
-			name:            "a URL without a region sets no region, which only registrations need",
-			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{},
-			settings:        configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/"},
+			name: "no region sets no region",
+			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
+				URL: "http://discovery:8080/", Frontends: []string{"http://green-a.example.com:8000"},
+			},
 			want: map[string]string{
-				"DYN_RELAY_GLOBAL_DISCOVERY_URL": "http://discovery:8080/",
-				"DYN_RELAY_ROUTING_POOL":         "east/inference/green",
+				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/",
+				"DYN_RELAY_ROUTING_POOL":           "east/inference/green",
+				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green-a.example.com:8000",
 			},
 		},
 		{
 			name:      "a $ reaches the Relay as it is, not as a reference to a variable such as POD_NAME",
 			clusterID: "$(POD_NAME)",
 			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
+				URL: "http://discovery:8080/$(POD_NAMESPACE)/", Region: "$(POD_UID)",
 				Frontends: []string{"http://green.example.com/$(POD_UID)"},
 			},
-			settings: configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/$(POD_NAMESPACE)/", Region: "$(POD_UID)"},
 			want: map[string]string{
 				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/$$(POD_NAMESPACE)/",
 				"DYN_RELAY_ROUTING_POOL":           "$$(POD_NAME)/inference/green",
@@ -1042,32 +1026,6 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green.example.com/$$(POD_UID)",
 			},
 			wantArg: "$$(POD_NAME)",
-		},
-		{
-			name:            "the operator has no settings",
-			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{},
-			wantErr:         true,
-			held:            true,
-		},
-		{
-			name:            "a cluster ID that cannot name a pool is invalid even without operator settings",
-			clusterID:       "aws/east",
-			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{},
-			wantErr:         true,
-		},
-		{
-			name:            "a cluster ID with a slash cannot name a pool",
-			clusterID:       "aws/east",
-			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{},
-			settings:        settings,
-			wantErr:         true,
-		},
-		{
-			name:            "a cluster ID with a control character cannot name a pool",
-			clusterID:       "ea\x01st",
-			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{},
-			settings:        settings,
-			wantErr:         true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1077,15 +1035,9 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 				Spec: relaySpec(cmp.Or(tc.clusterID, "east")),
 			}
 			relay.Spec.GlobalDiscovery = tc.globalDiscovery
-			_, deployment, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, tc.settings)
-			if tc.wantErr {
-				if err == nil || errors.Is(err, errGlobalDiscoveryNotConfigured) != tc.held {
-					t.Fatalf("render error = %v, want held = %v", err, tc.held)
-				}
-				return
-			}
+			_, deployment, err := render(relay, []string{"green-runtime"})
 			if err != nil {
-				t.Fatalf("render: %v", err)
+				t.Fatal(err)
 			}
 
 			t.Log("Check the registration settings and the cluster ID that the Relay gets")
@@ -1099,58 +1051,7 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 	}
 }
 
-func TestAMissingClusterIDHoldsOnlyAValidRelay(t *testing.T) {
-	t.Log("Render a relay with the block, without a cluster ID or the operator's settings")
-	relay := &v1alpha1.DynamoPoolRelay{
-		Name: "green", Namespace: "inference",
-		Spec: relaySpec(""),
-	}
-	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{}
-	none := configv1alpha1.GlobalDiscoveryConfiguration{}
-	if _, _, err := render(relay, "", []string{"green-runtime"}, none); !errors.Is(err, errNoClusterID) {
-		t.Fatalf("render error = %v, want the missing cluster ID ahead of the missing settings", err)
-	}
-
-	t.Log("An invalid spec fails ahead of the missing cluster ID")
-	relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_CLUSTER_ID", Value: "east"}}
-	if _, _, err := render(relay, "", []string{"green-runtime"}, none); err == nil || errors.Is(err, errNoClusterID) {
-		t.Fatalf("render error = %v, want the spec error", err)
-	}
-}
-
-func TestSchemaPatternsAreTheOperatorsChecks(t *testing.T) {
-	t.Log("Read the DynamoPoolRelay schema from the generated CRD")
-	data, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "crd", "bases", "nvidia.com_dynamopoolrelays.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	crd := &apiextensionsv1.CustomResourceDefinition{}
-	if err := yaml.Unmarshal(data, crd); err != nil {
-		t.Fatal(err)
-	}
-	spec := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
-
-	t.Log("clusterId's schema accepts exactly what CheckClusterID accepts")
-	clusterID := spec.Properties["clusterId"]
-	if clusterID.MaxLength == nil || *clusterID.MaxLength != configvalidation.MaxClusterIDLength {
-		t.Fatalf("clusterId's MaxLength is %v, but MaxClusterIDLength is %d", clusterID.MaxLength, configvalidation.MaxClusterIDLength)
-	}
-	pattern := regexp.MustCompile(clusterID.Pattern)
-	for _, value := range []string{"aws-east", "a", "us east", " east", "east\u00a0", "east\x1f", "aws/east", "ea\tst", "ea\u0085st"} {
-		if accepted := configvalidation.CheckClusterID(value) == nil; pattern.MatchString(value) != accepted {
-			t.Errorf("for %q, the pattern says %v but CheckClusterID says %v", value, !accepted, accepted)
-		}
-	}
-
-	t.Log("Each frontend must match the pattern that CheckHTTPURL uses for the operator's URL")
-	frontends := spec.Properties["globalDiscovery"].Properties["frontends"]
-	if frontends.Items == nil || frontends.Items.Schema == nil || frontends.Items.Schema.Pattern != configvalidation.HTTPURLPattern {
-		t.Fatalf("the frontends' pattern is not HTTPURLPattern: %+v", frontends.Items)
-	}
-}
-
 func TestRegistrationNamesAreReservedOnlyWithTheBlock(t *testing.T) {
-	settings := configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/", Region: "us-east-1"}
 	for _, name := range registrationEnvNames {
 		t.Run(name, func(t *testing.T) {
 			t.Log("Without the block, a hand-set value reaches the Relay")
@@ -1159,7 +1060,7 @@ func TestRegistrationNamesAreReservedOnlyWithTheBlock(t *testing.T) {
 				Spec: relaySpec("east"),
 			}
 			relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: name, Value: "hand-set"}}
-			_, deployment, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, settings)
+			_, deployment, err := render(relay, []string{"green-runtime"})
 			if err != nil {
 				t.Fatalf("render: %v", err)
 			}
@@ -1169,126 +1070,12 @@ func TestRegistrationNamesAreReservedOnlyWithTheBlock(t *testing.T) {
 				t.Fatalf("hand-set %s was not forwarded", name)
 			}
 
-			t.Log("With the block, the operator owns the name and refuses a hand-set value, with or without its settings")
-			relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{}
-			for _, operatorSettings := range []configv1alpha1.GlobalDiscoveryConfiguration{settings, {}} {
-				if _, _, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, operatorSettings); err == nil || !strings.Contains(err.Error(), "env "+name+" is reserved") {
-					t.Fatalf("hand-set %s next to the block was not refused as reserved: %v", name, err)
-				}
+			t.Log("With the block, the operator owns the name and refuses a hand-set value, also one that the block leaves unset")
+			relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}
+			if _, _, err := render(relay, []string{"green-runtime"}); err == nil || !strings.Contains(err.Error(), "env "+name+" is reserved") {
+				t.Fatalf("hand-set %s next to the block was not refused as reserved: %v", name, err)
 			}
 		})
-	}
-}
-
-//nolint:gocyclo // This test follows one Relay through a hold and out of it.
-func TestARelayThatRegistersWaitsForTheOperatorsSettings(t *testing.T) {
-	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{
-		v1alpha1.AddToScheme, v1beta1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme, rbacv1.AddToScheme,
-	} {
-		if err := add(scheme); err != nil {
-			t.Fatal(err)
-		}
-	}
-	key := types.NamespacedName{Namespace: "inference", Name: "green"}
-	relay := &v1alpha1.DynamoPoolRelay{
-		Name: key.Name, Namespace: key.Namespace, UID: "relay-uid",
-		Spec: relaySpec("east"),
-	}
-	dgd := &v1beta1.DynamoGraphDeployment{
-		Name: key.Name, Namespace: key.Namespace,
-		Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
-			{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeWorker},
-		}},
-	}
-	childKey := types.NamespacedName{Namespace: key.Namespace, Name: multicluster.PoolRelayServiceName(key.Name)}
-	apiClient := fake.NewClientBuilder().WithScheme(scheme).
-		WithStatusSubresource(relay, dgd, &appsv1.Deployment{}).
-		WithObjects(relay, dgd).Build()
-	r := &reconciler{Client: apiClient, scheme: scheme, defaultBackend: configv1alpha1.DiscoveryBackendKubernetes}
-
-	t.Log("Publish the Relay without the block, with all its listeners available")
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-		t.Fatal(err)
-	}
-	var published appsv1.Deployment
-	if err := apiClient.Get(ctx, childKey, &published); err != nil {
-		t.Fatalf("Relay Deployment was not published: %v", err)
-	}
-	published.Status = appsv1.DeploymentStatus{
-		ObservedGeneration: published.Generation, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 2,
-	}
-	if err := apiClient.Status().Update(ctx, &published); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-		t.Fatal(err)
-	}
-	if err := apiClient.Get(ctx, key, relay); err != nil {
-		t.Fatal(err)
-	}
-	running := relay.Status.DeepCopy()
-	if running.Endpoint == "" || running.AvailableReplicas != 2 {
-		t.Fatalf("Relay is not running: %+v", running)
-	}
-
-	t.Log("Adding the block while the operator has no settings leaves the Relay as it is, and it reports why")
-	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{}
-	relay.Generation++
-	if err := apiClient.Update(ctx, relay); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-		t.Fatal(err)
-	}
-	var held appsv1.Deployment
-	if err := apiClient.Get(ctx, childKey, &held); err != nil {
-		t.Fatalf("Relay Deployment was removed: %v", err)
-	}
-	if !equality.Semantic.DeepEqual(held.Spec.Template, published.Spec.Template) {
-		t.Fatal("the held Relay's Pods changed")
-	}
-	if err := apiClient.Get(ctx, childKey, &corev1.Service{}); err != nil {
-		t.Fatalf("Relay Service was removed: %v", err)
-	}
-	if err := apiClient.Get(ctx, key, relay); err != nil {
-		t.Fatal(err)
-	}
-	condition := meta.FindStatusCondition(relay.Status.Conditions, "Ready")
-	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "GlobalDiscoveryNotConfigured" ||
-		relay.Status.Endpoint != running.Endpoint || relay.Status.AvailableReplicas != running.AvailableReplicas ||
-		relay.Status.ObservedGeneration != running.ObservedGeneration {
-		t.Fatalf("held Relay reports %+v", relay.Status)
-	}
-
-	t.Log("A held Relay reports the listeners that its Deployment still has")
-	held.Status.AvailableReplicas = 1
-	if err := apiClient.Status().Update(ctx, &held); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-		t.Fatal(err)
-	}
-	if err := apiClient.Get(ctx, key, relay); err != nil {
-		t.Fatal(err)
-	}
-	if relay.Status.AvailableReplicas != 1 || meta.FindStatusCondition(relay.Status.Conditions, "Ready").Reason != "GlobalDiscoveryNotConfigured" {
-		t.Fatalf("held Relay reports %+v", relay.Status)
-	}
-
-	t.Log("Once the operator has its settings, the Relay registers")
-	r.globalDiscovery = configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/", Region: "us-east-1"}
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-		t.Fatal(err)
-	}
-	var registered appsv1.Deployment
-	if err := apiClient.Get(ctx, childKey, &registered); err != nil {
-		t.Fatal(err)
-	}
-	if got := registrationEnvOf(t, &registered); got["DYN_RELAY_GLOBAL_DISCOVERY_URL"] != "http://discovery:8080/" ||
-		got["DYN_RELAY_ROUTING_POOL_REGION"] != "us-east-1" {
-		t.Fatalf("the Relay registers with %v", got)
 	}
 }
 
@@ -1327,24 +1114,16 @@ func TestRegisteringChangesTheConnectionRevision(t *testing.T) {
 		Name: "green", Namespace: "inference",
 		Spec: relaySpec("east"),
 	}
-	settings := configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/", Region: "us-east-1"}
 
-	t.Log("Operator settings do not roll a relay without the block")
-	_, plain, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	t.Log("Render the relay without the block")
+	_, plain, err := render(relay, []string{"green-runtime"})
 	if err != nil {
 		t.Fatalf("render: %v", err)
-	}
-	_, withSettings, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, settings)
-	if err != nil {
-		t.Fatalf("render: %v", err)
-	}
-	if connectionRevision(t, plain) != connectionRevision(t, withSettings) {
-		t.Fatal("operator settings changed the revision of a relay that does not register")
 	}
 
 	t.Log("Registering rolls the Relay's Pods")
-	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{}
-	_, registered, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, settings)
+	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}
+	_, registered, err := render(relay, []string{"green-runtime"})
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}

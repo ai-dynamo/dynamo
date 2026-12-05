@@ -72,7 +72,7 @@ func TestDeploymentAPIDefaultsDoNotCauseRolloutLoop(t *testing.T) {
 	key := types.NamespacedName{Namespace: relay.Namespace, Name: multicluster.PoolRelayServiceName(relay.Name)}
 	var firstResourceVersion string
 	for attempt := range 2 {
-		_, wanted, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+		_, wanted, err := render(relay, []string{"green-runtime"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -102,7 +102,7 @@ func TestDeploymentAPIDefaultsDoNotCauseRolloutLoop(t *testing.T) {
 	if err := apiClient.Update(ctx, &drifted); err != nil {
 		t.Fatal(err)
 	}
-	_, wanted, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	_, wanted, err := render(relay, []string{"green-runtime"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestDeploymentAPIDefaultsDoNotCauseRolloutLoop(t *testing.T) {
 		corev1.Container{Name: "metrics", Image: "metrics:test"})
 	relay.Spec.PodTemplate.Spec.Containers[0].Env = append(relay.Spec.PodTemplate.Spec.Containers[0].Env,
 		corev1.EnvVar{Name: "DYN_EVENT_PLANE", Value: "zmq"})
-	_, wanted, err = render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	_, wanted, err = render(relay, []string{"green-runtime"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestDeploymentAPIDefaultsDoNotCauseRolloutLoop(t *testing.T) {
 	}
 	relay.Spec.PodTemplate.Spec.Containers = relay.Spec.PodTemplate.Spec.Containers[:1]
 	relay.Spec.PodTemplate.Spec.Containers[0].Env = nil
-	_, wanted, err = render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, configv1alpha1.GlobalDiscoveryConfiguration{})
+	_, wanted, err = render(relay, []string{"green-runtime"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,6 @@ func TestAnOperatorUpgradeRollsOnlyRelaysThatDriftedFromTheirSpec(t *testing.T) 
 		t.Fatal(err)
 	}
 	r := &reconciler{Client: apiClient, scheme: scheme, defaultBackend: configv1alpha1.DiscoveryBackendKubernetes}
-	none := configv1alpha1.GlobalDiscoveryConfiguration{}
 	for _, tc := range []struct {
 		name string
 		// createdEnv is env that the relay had when release 1.7.0 created its
@@ -196,7 +195,7 @@ func TestAnOperatorUpgradeRollsOnlyRelaysThatDriftedFromTheirSpec(t *testing.T) 
 				Spec: relaySpec("east"),
 			}
 			relay.Spec.PodTemplate.Spec.Containers[0].Env = tc.createdEnv
-			_, created, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, none)
+			_, created, err := render(relay, []string{"green-runtime"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -207,7 +206,7 @@ func TestAnOperatorUpgradeRollsOnlyRelaysThatDriftedFromTheirSpec(t *testing.T) 
 				t.Fatal(err)
 			}
 			relay.Spec.PodTemplate.Spec.Containers[0].Env = nil
-			_, current, err := render(relay, relay.Spec.ClusterID, []string{"green-runtime"}, none)
+			_, current, err := render(relay, []string{"green-runtime"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -276,8 +275,7 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := Setup(manager, &configv1alpha1.OperatorConfiguration{
-		Discovery:       configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes},
-		GlobalDiscovery: configv1alpha1.GlobalDiscoveryConfiguration{URL: "http://discovery:8080/", Region: "us-east-1"},
+		Discovery: configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes},
 	}, &commoncontroller.RuntimeConfig{}); err != nil {
 		t.Fatal(err)
 	}
@@ -316,13 +314,49 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 	if err := apiClient.Create(ctx, invalidRelay); !apierrors.IsInvalid(err) {
 		t.Fatalf("expected invalid cluster ID to be rejected, got %v", err)
 	}
-	t.Log("The API server applies the frontends' URL rule and rejects a repeated frontend")
-	for _, frontends := range [][]string{{"http://frontend.123:8000/"}, {"http://green:8000", "http://green:8000"}} {
-		invalid := relay.DeepCopy()
-		invalid.Name = "invalid-frontends"
-		invalid.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{Frontends: frontends}
-		if err := apiClient.Create(ctx, invalid, client.DryRunAll); !apierrors.IsInvalid(err) {
-			t.Fatalf("expected frontends %q to be rejected, got %v", frontends, err)
+	t.Log("The API server applies the globalDiscovery rules, and the region is optional")
+	for _, tc := range []struct {
+		globalDiscovery v1alpha1.DynamoPoolRelayGlobalDiscovery
+		valid           bool
+	}{
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https://discovery.example.com", Region: "us-east-1"}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "discovery:8080"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https:///"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "grpc://discovery:8080"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: " us-east-1"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1\x1f"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"HTTPS://Green.Example.com/v1", "http://[fd00::1]:8000/"}}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"grpc://green:8000"}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http:///green"}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000/a,b"}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000/v1 "}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000", "http://green:8000"}}, false},
+	} {
+		candidate := relay.DeepCopy()
+		candidate.Name = "global-discovery"
+		candidate.Spec.GlobalDiscovery = &tc.globalDiscovery
+		if err := apiClient.Create(ctx, candidate, client.DryRunAll); tc.valid && err != nil || !tc.valid && !apierrors.IsInvalid(err) {
+			t.Fatalf("globalDiscovery %+v: want valid = %v, got %v", tc.globalDiscovery, tc.valid, err)
+		}
+	}
+	t.Log("With globalDiscovery, the API server keeps slashes and control characters out of the cluster ID")
+	for _, tc := range []struct {
+		clusterID       string
+		globalDiscovery *v1alpha1.DynamoPoolRelayGlobalDiscovery
+		valid           bool
+	}{
+		{"aws/east", nil, true},
+		{"aws/east", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, false},
+		{"ea\u0085st", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, false},
+	} {
+		candidate := relay.DeepCopy()
+		candidate.Name = "cluster-id"
+		candidate.Spec.ClusterID = tc.clusterID
+		candidate.Spec.GlobalDiscovery = tc.globalDiscovery
+		if err := apiClient.Create(ctx, candidate, client.DryRunAll); tc.valid && err != nil || !tc.valid && !apierrors.IsInvalid(err) {
+			t.Fatalf("clusterId %q with globalDiscovery set = %v: want valid = %v, got %v", tc.clusterID, tc.globalDiscovery != nil, tc.valid, err)
 		}
 	}
 	dgdMeta := metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}
@@ -338,6 +372,7 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 
 	t.Log("Create the Relay with a globalDiscovery block")
 	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{
+		URL: "http://discovery:8080/", Region: "us-east-1",
 		Frontends: []string{"http://frontend-a.example.com:8000", "https://frontend-b.example.com"},
 	}
 	if err := apiClient.Create(ctx, &relay); err != nil {
@@ -377,7 +412,7 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 		deployment.Spec.Template.Spec.Containers[0].Image != relay.Spec.PodTemplate.Spec.Containers[0].Image {
 		t.Fatalf("Relay Deployment does not match the sample: %+v", deployment.Spec)
 	}
-	t.Log("The Relay registers the pool with the operator's settings")
+	t.Log("The Relay registers the pool with the block's settings")
 	want := map[string]string{
 		"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/",
 		"DYN_RELAY_ROUTING_POOL":           relay.Spec.ClusterID + "/" + key.Namespace + "/" + key.Name,
