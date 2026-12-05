@@ -1514,7 +1514,6 @@ mod tests {
         );
     }
 
-    /// An action policy that echoes every client frame back.
     struct FakeActionEngine {
         state: Arc<EngineState>,
     }

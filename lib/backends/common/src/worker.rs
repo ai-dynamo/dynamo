@@ -4734,8 +4734,6 @@ mod handoff_and_lifecycle_tests {
         }
     }
 
-    /// Serve `worker`, lose its engine, and check that the worker withdraws,
-    /// runs cleanup once and returns the engine's error.
     async fn lost_engine_stops_the_worker(worker: Worker, engine: &LostEngineState) {
         let runtime = dynamo_runtime::Runtime::from_current().unwrap();
         let config = dynamo_runtime::distributed::DistributedConfig::process_local();
@@ -4827,7 +4825,6 @@ mod handoff_and_lifecycle_tests {
         lost_engine_stops_the_worker(worker, &state).await;
     }
 
-    /// The same for a `RawEngine`, whose `engine_lost` the worker also watches.
     #[tokio::test]
     #[serial_test::serial]
     async fn lost_raw_engine_withdraws_the_worker_and_returns_its_error() {
