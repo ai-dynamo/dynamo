@@ -241,8 +241,6 @@ mod tests {
         }
     }
 
-    /// On the JSON codec a payload is a base64 string, not serde_json's array of numbers;
-    /// an array is still read. Msgpack keeps its binary type.
     #[test]
     fn json_carries_the_payload_as_base64_and_msgpack_as_binary() {
         use base64::Engine as _;
