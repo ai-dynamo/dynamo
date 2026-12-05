@@ -8913,7 +8913,7 @@ impl
         >,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         // unpack the request
-        let (mut request, context) = request.into_parts();
+        let (mut request, mut context) = request.into_parts();
         let lifecycle = preprocessing_lifecycle(&context);
         let preprocessing = lifecycle.start(LifecycleStage::RequestPreprocessing);
 
@@ -8939,8 +8939,8 @@ impl
         let original_stream_flag = request.inner.stream.unwrap_or(false);
 
         // Build request payload handle (None if request trace is disabled / not eligible).
-        // The handle snapshots the pristine request and its arrival time here;
-        // the single payload record is published once at stream completion
+        // Reuse the HTTP snapshot when images were omitted; otherwise capture here.
+        // The single payload record is published once at stream completion
         // (or with an empty response on cancel/timeout), off the request path.
         let payload_http_headers =
             if dynamo_telemetry::request_trace::payload::http_header_capture_active() {
@@ -8957,15 +8957,25 @@ impl
             .get_optional::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY)
             .ok()
             .flatten();
-        let payload_handle =
-            dynamo_telemetry::request_trace::payload::create_handle_with_model_override(
-                &request,
-                &request_id,
-                payload_http_headers,
-                runtime_lora
-                    .as_deref()
-                    .map(|selection| selection.base_model_name.as_str()),
-            );
+        let payload_handle = if dynamo_telemetry::request_trace::payload::capture_active() {
+            context
+                .take_unique::<dynamo_telemetry::request_trace::payload::RequestPayloadHandle>(
+                    dynamo_telemetry::request_trace::payload::HANDLE_CONTEXT_KEY,
+                )
+                .ok()
+                .or_else(|| {
+                    dynamo_telemetry::request_trace::payload::create_handle_with_model_override(
+                        &request,
+                        &request_id,
+                        payload_http_headers,
+                        runtime_lora
+                            .as_deref()
+                            .map(|selection| selection.base_model_name.as_str()),
+                    )
+                })
+        } else {
+            None
+        };
 
         // For non-streaming requests (stream=false), enable usage by default
         // This ensures compliance with OpenAI API spec where non-streaming responses

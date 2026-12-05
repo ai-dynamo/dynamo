@@ -4757,6 +4757,27 @@ async fn chat_completions(
         request.inner.model = model.clone();
     }
     if engine_selection.omit_images {
+        let payload_http_headers = request
+            .get_optional::<std::collections::BTreeMap<String, String>>(
+                dynamo_telemetry::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
+            )
+            .ok()
+            .flatten();
+        if let Some(payload) =
+            dynamo_telemetry::request_trace::payload::create_handle_with_model_override(
+                request.content(),
+                request.id(),
+                payload_http_headers,
+                runtime_lora
+                    .as_deref()
+                    .map(|selection| selection.base_model_name.as_str()),
+            )
+        {
+            request.insert_unique(
+                dynamo_telemetry::request_trace::payload::HANDLE_CONTEXT_KEY,
+                payload,
+            );
+        }
         let replaced_images = super::image_omission::omit_chat_images(&mut request.inner.messages);
         super::image_omission::log_image_omission(&model, replaced_images);
     }
@@ -5552,6 +5573,29 @@ async fn responses(
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
     }
+    let payload_handle = if engine_selection
+        .as_ref()
+        .is_ok_and(|(_, selected)| selected.omit_images)
+        && dynamo_telemetry::request_trace::payload::capture_active()
+    {
+        // Trace the converted client input before replacing its images.
+        NvCreateChatCompletionRequest::from_response_for_trace(request.content().clone())
+            .ok()
+            .and_then(|snapshot| {
+                dynamo_telemetry::request_trace::payload::create_handle(
+                    &snapshot,
+                    request.id(),
+                    request
+                        .get_optional::<std::collections::BTreeMap<String, String>>(
+                            dynamo_telemetry::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
+                        )
+                        .ok()
+                        .flatten(),
+                )
+            })
+    } else {
+        None
+    };
     if engine_selection
         .as_ref()
         .is_ok_and(|(_, selected)| selected.omit_images)
@@ -5686,6 +5730,12 @@ async fn responses(
         parsing_options.responses_preserve_bare_tool_spelling();
 
     let mut request = context.map(|mut _req| chat_request);
+    if let Some(payload) = payload_handle {
+        request.insert_unique(
+            dynamo_telemetry::request_trace::payload::HANDLE_CONTEXT_KEY,
+            payload,
+        );
+    }
     if response_params.max_output_tokens.is_none() {
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }
