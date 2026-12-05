@@ -91,7 +91,7 @@ use dynamo_frontend_protocols::openai::{
     rerank::{NvCreateRerankRequest, NvCreateRerankResponse},
     responses::{
         NvCreateResponse, NvResponse, ResponseParams, ResponsesConversionError,
-        chat_completion_to_response,
+        chat_completion_to_response, request_compat::ResponseToolIndices,
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
@@ -5337,7 +5337,7 @@ async fn handler_responses_input_tokens(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
-    let body = normalize_responses_input("responses input_tokens", &body)?;
+    let (body, _) = normalize_responses_input("responses input_tokens", &body)?;
     let request: CountInputTokensRequest =
         serde_json::from_value(body).map_err(json_deserialize_error)?;
     let tokens = dynamo_frontend_protocols::openai::responses::estimate_input_tokens(request)
@@ -5368,11 +5368,14 @@ fn responses_context_from_headers(
 fn normalize_responses_input(
     endpoint: &'static str,
     body: &[u8],
-) -> Result<serde_json::Value, ErrorResponse> {
+) -> Result<(serde_json::Value, Option<ResponseToolIndices>), ErrorResponse> {
     let UniqueJsonValue(mut body_value) = parse_json_request(endpoint, body)?;
-    dynamo_frontend_protocols::openai::responses::request_compat::normalize_input(&mut body_value)
+    let tool_indices =
+        dynamo_frontend_protocols::openai::responses::request_compat::normalize_input_with_tool_indices(
+            &mut body_value,
+        )
         .map_err(|error| responses_conversion_error_response(error.into()))?;
-    Ok(body_value)
+    Ok((body_value, tool_indices))
 }
 
 /// OpenAI Responses Request Handler
@@ -5384,7 +5387,7 @@ async fn handler_responses(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
-    let body_value = normalize_responses_input("responses", &body)?;
+    let (body_value, tool_indices) = normalize_responses_input("responses", &body)?;
     let body_affinity =
         dynamo_frontend_protocols::openai::responses::request_compat::body_affinity(&body_value)
             .map(str::to_owned);
@@ -5460,15 +5463,16 @@ async fn handler_responses(
     )
     .await;
 
-    let response =
-        tokio::spawn(responses(state, template, request, stream_handle).in_current_span())
-            .await
-            .map_err(|e| {
-                ErrorMessage::internal_server_error_with_details(
-                    "Failed to await responses task",
-                    format!("{e:?}"),
-                )
-            })?;
+    let response = tokio::spawn(
+        responses(state, template, request, stream_handle, tool_indices).in_current_span(),
+    )
+    .await
+    .map_err(|e| {
+        ErrorMessage::internal_server_error_with_details(
+            "Failed to await responses task",
+            format!("{e:?}"),
+        )
+    })?;
 
     // if we got here, then we will return a response and the potentially long running task has completed successfully
     // without need to be cancelled.
@@ -5485,6 +5489,7 @@ async fn responses(
     template: Option<RequestTemplate>,
     mut request: Context<NvCreateResponse>,
     stream_handle: ConnectionHandle,
+    tool_indices: Option<ResponseToolIndices>,
 ) -> Result<Response, ErrorResponse> {
     // return a 503 if the service is not ready
     check_ready(&state)?;
@@ -5643,6 +5648,9 @@ async fn responses(
     // that the stream converter needs for faithful response reconstruction.
     let responses_ctx = unified_request.responses_context().cloned();
     let mut chat_request = unified_request.into_inner();
+    if let Some(indices) = tool_indices {
+        chat_request.restore_responses_tool_locations(&indices);
+    }
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut chat_request);
     if let Err(err_response) = normalize_chat_reasoning_template_args(&mut chat_request) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
