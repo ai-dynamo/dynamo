@@ -545,7 +545,7 @@ impl
                         error.as_ref(),
                         &[ErrorType::Cancelled, ErrorType::InvalidArgument],
                         &[],
-                    ) =>
+                    ) || dynamo_error::queue_budget_error(error.as_ref()).is_some() =>
                 {
                     return Err(error);
                 }
