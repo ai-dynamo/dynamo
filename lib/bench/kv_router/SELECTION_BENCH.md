@@ -94,20 +94,22 @@ over the window, every request is booked or rejected, requests issue within 50 Â
 and engine actions within 10 ms (p99), admission p99 stays within 20 ms, and the
 last answer lands within 1.1x of the window.
 
-**Saturation** (`--mode saturation`): trace time advances only as fast as the
-router admits, with at most `--admission-window` admissions in flight, so the
-in-flight load stays the trace's. Engine actions may trail a request's arrival by
-up to 10 ms of trace time, as a real router hears of them late. If a queueing
-router holds every admission slot waiting on an engine action, trace time moves
-on to the next one (`stall_advances`). The result is booked requests per second,
+**Saturation** (`--mode saturation`): trace time is the arrival of the next
+request, and a request is issued once fewer than `--admission-window` admissions
+are with the router: issued, not yet answered, and not parked in its queue. Trace
+time therefore advances only as fast as the router takes requests in. A request
+the router has parked waits on capacity, which only trace time frees, so it holds
+no slot and the requests behind it keep arriving, as in fixed mode.
+`admissions_queued` is the queue's depth as each window request was issued; a
+busy router with nothing parked reads 1, the arrival its scheduler is taking in.
+Bookings in flight trail the trace's by the admissions not yet booked. Engine
+actions may trail a request's arrival by up to 10 ms of trace time, as a real
+router hears of them late. The result is booked requests per second,
 from the first window request issued to the last one answered, booked or
 rejected. `harness_wait_share` is the share of the window the bench's own
 threads, not the router, held back: the request issuer's waits on prompt
 preparation and engine actions, each weighted by the share of admission slots
-free as it ended. Above 5% the run is invalid. With a queueing router the
-bench's engine timing can still set the rate while both signals read clean: a
-wait with every slot taken counts nothing, and `stall_advances` counts only full
-windows that went 10 ms without an admission finishing.
+free as it ended. Above 5% the run is invalid.
 
 In both modes, an index more than 20,000 events behind during the window means
 the router routed on a stale index because it could not take the load: the run
@@ -138,9 +140,6 @@ cargo bench -p dynamo-bench --no-default-features --features selection-replay \
   which cover that same interval; its prompt hit rate is
   `window.cache.prompt_hits / prompt_blocks`. `cache`, `index_events_applied` and
   `prompt_hit_rate` cover the whole run, including the warmup that fills the caches.
-  In saturation the window follows trace time: after a stall moves trace time across
-  a window boundary (`stall_advances`), `admitted` and the `window` counters cover
-  slightly different requests.
 
 ## A/B protocol
 
