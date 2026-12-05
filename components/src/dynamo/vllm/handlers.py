@@ -2475,7 +2475,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         if not path_ok:
             return {"status": "error", "message": lora_path_or_error}
         lora_path = lora_path_or_error
-        lora_id = lora_name_to_id(lora_name)
+        lora_id = old_info.id
 
         # A metadata-only prefill registration has no engine weights to replace.
         if lora_name in self._engine_loaded_loras:
@@ -2899,7 +2899,14 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     and env_bool("DYN_LORA_HOTSWAP_ENABLED")
                     and not self._lora_state.is_runtime_managed(lora_name)
                 ):
-                    yield await self._swap_lora_in_place(lora_name, lora_uri, old_info)
+                    cancelled, response, error = await run_lora_mutation(
+                        self._swap_lora_in_place(lora_name, lora_uri, old_info)
+                    )
+                    if cancelled:
+                        raise asyncio.CancelledError
+                    if error is not None:
+                        raise error
+                    yield response
                     return
                 result = await AdminLoRALoadTransaction(self, lora_name, lora_uri).run()
 
@@ -3507,9 +3514,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 for output in res.outputs:
                     output_idx = getattr(output, "index", 0) or 0
                     token_ids = list(output.token_ids or [])
-                    total_output_tokens_by_index[
-                        output_idx
-                    ] = total_output_tokens_by_index.get(output_idx, 0) + len(token_ids)
+                    total_output_tokens_by_index[output_idx] = (
+                        total_output_tokens_by_index.get(output_idx, 0) + len(token_ids)
+                    )
                     finish_reason = getattr(output, "finish_reason", None)
                     stop_reason = getattr(output, "stop_reason", None)
                     if not token_ids and not finish_reason and not stop_reason:
@@ -3574,11 +3581,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         finish_reason
                         or usage_metadata_by_index.get(output_idx) != usage_metadata
                     ):
-                        out[
-                            "completion_usage"
-                        ] = BaseWorkerHandler._build_completion_usage(
-                            request_output=res,
-                            completion_tokens=total_output_tokens,
+                        out["completion_usage"] = (
+                            BaseWorkerHandler._build_completion_usage(
+                                request_output=res,
+                                completion_tokens=total_output_tokens,
+                            )
                         )
                         usage_metadata_by_index[output_idx] = usage_metadata
 
@@ -3652,10 +3659,10 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                             output.routed_experts = None
                             raw_routed_experts = None
                             if not failed_artifact_terminal:
-                                out.setdefault("engine_data", {})[
-                                    "metadata_upload"
-                                ] = await artifact_session.finalize(
-                                    release_capture=False
+                                out.setdefault("engine_data", {})["metadata_upload"] = (
+                                    await artifact_session.finalize(
+                                        release_capture=False
+                                    )
                                 )
 
                         # Log completion with LoRA info (debug level to avoid log spam)
@@ -4664,9 +4671,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         if embedding_params is not None:
             disaggregated_params["embedding_params"] = embedding_params
         if expanded_prompt_token_ids is not None:
-            disaggregated_params[
-                "expanded_prompt_token_ids"
-            ] = expanded_prompt_token_ids
+            disaggregated_params["expanded_prompt_token_ids"] = (
+                expanded_prompt_token_ids
+            )
 
         return disaggregated_params if disaggregated_params else None
 

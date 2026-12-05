@@ -231,6 +231,54 @@ async def test_hot_swap_rejects_paused_adapter_with_active_request(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_load_inplace_cancellation_waits_for_engine_mutation(monkeypatch):
+    handler = _make_prefill_handler()
+    handler._lora_state.loaded_loras = {"adapterA": LoRAInfo(id=123, path="/cache/old")}
+    handler._engine_loaded_loras = {"adapterA"}
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def add_lora(_request):
+        started.set()
+        await finish.wait()
+        return True
+
+    handler.engine_client.add_lora = AsyncMock(side_effect=add_lora)
+    monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
+    monkeypatch.setattr(
+        handlers_mod,
+        "get_lora_manager",
+        lambda: SimpleNamespace(
+            download_lora=AsyncMock(
+                return_value={"status": "success", "local_path": "/cache/new"}
+            )
+        ),
+    )
+
+    async def load():
+        return [
+            result
+            async for result in handler.load_lora(
+                {
+                    "lora_name": "adapterA",
+                    "source": {"uri": "file:///adapter"},
+                    "load_inplace": True,
+                }
+            )
+        ]
+
+    task = asyncio.create_task(load())
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert handler._lora_state.loaded_loras["adapterA"].path == "/cache/new"
+    assert handler.engine_client.add_lora.await_args.args[0].lora_int_id == 123
+
+
+@pytest.mark.asyncio
 async def test_load_inplace_hot_swap_reloads_under_active_requests(monkeypatch):
     handler = _make_prefill_handler()
     handler.config.disaggregation_mode = DisaggregationMode.AGGREGATED
