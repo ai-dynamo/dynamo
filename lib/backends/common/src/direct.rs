@@ -1663,7 +1663,14 @@ mod tests {
     /// An action policy registers as an aggregated, text-input Actions model
     /// that is routed round-robin, serves its sessions through the direct
     /// dispatch, and leaves discovery and dispatch when it is lost.
-    #[tokio::test]
+    ///
+    /// The clock is paused: once the policy is lost the host probes it again
+    /// after `REPROBE_INITIAL_DELAY`, and each failed probe cleans up the
+    /// engine it built, on the counter this test reads. Paused, no probe is
+    /// due before the test reads the counter, whether or not its check
+    /// yields. On a real clock that holds only while the check does not
+    /// yield between its sleep and its read.
+    #[tokio::test(start_paused = true)]
     async fn an_action_engine_serves_sessions_until_it_is_lost() {
         let drt = DistributedRuntime::new(
             Runtime::from_current().unwrap(),
