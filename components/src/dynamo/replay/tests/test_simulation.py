@@ -1615,3 +1615,132 @@ def test_use_engine_marker_must_be_true_and_without_mapping(
         simulation.DynamoReplayRunnerFactory().create(0).run(replay)
 
     assert native_calls == []
+
+
+def _canonical_mtp_host_offload_spec():
+    from pathlib import Path
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config.cli import CorePredictionConfig
+
+    model_dir = str(
+        Path(__file__).parent / "e2e/configs/unified_cli/fixtures/tiny-model"
+    )
+    cfg = CorePredictionConfig.model_validate(
+        {
+            "traffic": {
+                "source": {
+                    "type": "synthetic",
+                    "input_tokens": 128,
+                    "output_tokens": 16,
+                },
+                "load": {"type": "concurrency", "concurrency": 2},
+                "stop": {"requests": 4},
+            },
+            "engine": {
+                "mode": "disaggregated",
+                "model": model_dir,
+                "hardware": "h200_sxm",
+                "backend": "vllm",
+                "speculation": {
+                    "kind": "mtp",
+                    "params": {"depth": 3},
+                    "expected_accepted_tokens": 2.0,
+                },
+                "context_length": 2048,
+                "workers": {
+                    "prefill": {
+                        "parallelism": {
+                            "replicas": 1,
+                            "tensor": 1,
+                            "pipeline": 1,
+                            "attention_data": 1,
+                            "moe_tensor": 1,
+                            "moe_expert": 1,
+                        },
+                        "scheduler": {"max_batched_tokens": 8192, "max_sequences": 32},
+                        "kv_cache": {
+                            "block_size": 64,
+                            "prefix_caching": True,
+                            "bytes_per_token": 4096,
+                            "capacity": {"type": "fixed", "blocks": 128},
+                            "host_offload": {
+                                "scope": "cluster_shared",
+                                "num_host_blocks": 64,
+                                "shared_d2h_bandwidth_gbps": 50.0,
+                                "shared_h2d_bandwidth_gbps": 50.0,
+                            },
+                        },
+                        "timing": {"type": "default"},
+                    },
+                    "decode": {
+                        "parallelism": {
+                            "replicas": 1,
+                            "tensor": 1,
+                            "pipeline": 1,
+                            "attention_data": 1,
+                            "moe_tensor": 1,
+                            "moe_expert": 1,
+                        },
+                        "scheduler": {"max_batched_tokens": 8192, "max_sequences": 32},
+                        "kv_cache": {
+                            "block_size": 64,
+                            "prefix_caching": True,
+                            "bytes_per_token": 4096,
+                            "capacity": {"type": "fixed", "blocks": 128},
+                        },
+                        "timing": {"type": "default"},
+                    },
+                },
+            },
+        }
+    )
+    return prediction_to_replay_spec(cfg)
+
+
+def test_canonical_mtp_speculation_and_host_offload_are_supported() -> None:
+    engine_caps = simulation.EngineReplayRunnerFactory().capabilities()
+    dynamo_caps = simulation.DynamoReplayRunnerFactory().capabilities()
+    assert (
+        dynamo_caps.supports_generic_speculation
+        is engine_caps.supports_generic_speculation
+    )
+    assert (
+        dynamo_caps.supports_mtp_expected_acceptance
+        is engine_caps.supports_mtp_expected_acceptance
+    )
+    assert (
+        dynamo_caps.supports_mtp_host_offload is engine_caps.supports_mtp_host_offload
+    )
+
+    spec = _canonical_mtp_host_offload_spec()
+    dynamo_caps.require_compatible(spec)
+
+    prefill_args = simulation.DynamoReplayRunner._engine_args(
+        spec.backend_deployment, "prefill"
+    )
+    decode_args = simulation.DynamoReplayRunner._engine_args(
+        spec.backend_deployment, "decode"
+    )
+    assert prefill_args["engine"]["aic_nextn"] == 3
+    assert prefill_args["engine"]["native_host_offload"]["scope"] == "cluster_shared"
+    assert prefill_args["engine"]["timing_model"]["config"]["speculation"] == {
+        "kind": "mtp",
+        "params": {"depth": 3},
+    }
+    assert decode_args["engine"]["aic_nextn"] == 3
+    assert decode_args["engine"]["timing_model"]["config"]["speculation"] == {
+        "kind": "mtp",
+        "params": {"depth": 3},
+    }
+
+
+def test_dynamo_replay_runs_canonical_mtp_with_host_offload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The mocker validates each rank's canonical MTP timing identity, which
+    # resolves the depth through the AISimulate Python registry.
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    spec = _canonical_mtp_host_offload_spec()
+    report = simulation.DynamoReplayRunnerFactory().create(0).run(spec)
+    assert report.metrics["completed_requests"] == 4.0

@@ -8,6 +8,7 @@ import json
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from dynamo.common.ais_perf_model import timing_model
 from dynamo.llm import KvRouterConfig
 from dynamo.mocker.config import normalize_mocker_config, performance_config
 
@@ -35,11 +36,7 @@ def _build_candidate_engine_args(
     perf_config.setdefault("backend_version", AIS_BACKEND_VERSIONS[backend])
     if "block_size" in engine:
         perf_config.setdefault("kv_block_size", engine["block_size"])
-    engine["timing_model"] = {
-        "type": "external",
-        "provider": "ais",
-        "config": perf_config,
-    }
+    engine["timing_model"] = timing_model(perf_config)
     return normalize_mocker_config(payload)
 
 
