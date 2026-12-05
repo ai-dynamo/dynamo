@@ -222,6 +222,13 @@ def test_decode_data_uri_accepts_padding_after_a_complete_quartet() -> None:
         decode_data_uri(url, max_bytes=2)
 
 
+@pytest.mark.parametrize("body", ["", "QUJD", "QQ==", "QUJD" + "=" * 5000, "=" * 9000])
+def test_padding_len_counts_every_trailing_pad(body: str) -> None:
+    """The count walks back in blocks, so that it never copies the payload."""
+    expected = len(body) - len(body.rstrip("="))
+    assert media_source_module._padding_len(body) == expected
+
+
 def test_decode_data_uri_finds_the_payload_after_non_ascii_metadata() -> None:
     """The payload is handed to the decoder by character index. A non-ASCII
     character before it makes that index differ from the byte offset."""
