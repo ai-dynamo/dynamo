@@ -119,12 +119,16 @@ mod tests {
         for (code, expected) in [
             (1000, None),
             (1001, None),
+            (1002, Some(ErrorType::InvalidRequest)),
+            (1003, Some(ErrorType::InvalidRequest)),
+            (1007, Some(ErrorType::InvalidRequest)),
             (1008, Some(ErrorType::InvalidRequest)),
             (1009, Some(ErrorType::PayloadTooLarge)),
             (1010, Some(ErrorType::BackendProtocol)),
             (1011, Some(ErrorType::Internal)),
             (1012, Some(ErrorType::WorkerUnavailable)),
             (1013, Some(ErrorType::WorkerOverloaded)),
+            (1014, Some(ErrorType::BackendProtocol)),
             (4001, None),
         ] {
             let worker = Annotated::from_data(ActionFrame::close(
