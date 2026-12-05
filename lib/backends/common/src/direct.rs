@@ -1567,7 +1567,6 @@ mod tests {
         }
     }
 
-    /// A client session that sends `frames`.
     fn action_frames(frames: Vec<ActionFrame>) -> ManyIn<ActionFrame> {
         Context::new(dynamo_runtime::pipeline::RequestStream::new(Box::pin(
             futures::stream::iter(frames),
@@ -1609,7 +1608,6 @@ mod tests {
             .await)
     }
 
-    /// A dispatch that hosts one action engine that fails to open every session.
     fn dispatch_to_refusing_action_engine() -> DirectDispatch {
         let dispatch = DirectDispatch::default();
         dispatch.actions.write().insert(
