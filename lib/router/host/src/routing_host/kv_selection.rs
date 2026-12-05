@@ -9,10 +9,15 @@ use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hints::KvHint;
 use dynamo_kv_indexer::host::RoutingDecisionHashes;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
-use dynamo_runtime::{dynamo_nvtx_keyed_range, nvtx, pipeline::Error};
+use dynamo_runtime::{
+    dynamo_nvtx_keyed_range,
+    error::{DynamoError, ErrorType},
+    nvtx,
+    pipeline::Error,
+};
 use dynamo_scheduler::host::{
     AdvisoryWorkerLoad, BookingHandle, RequestLifecycle, RouterConfigOverride, RoutingConstraints,
-    RoutingEligibility,
+    RoutingEligibility, WorkerEligibilityError,
 };
 use dynamo_session_affinity::host::WorkerAffinityTarget;
 
@@ -318,6 +323,9 @@ impl RoutingHost {
         // affinity target so the scheduler logs and measures it as one.
         let pin_is_affinity_only = explicit_pin.is_none() && affinity_pin.is_some();
         let requested_pin = merge_affinity_pin(explicit_pin, affinity_pin);
+        // The router chose this worker itself, through a preview or a session binding, so
+        // losing it is a service failure, not a client error.
+        let pin_chosen_by_router = planned_worker.is_some() || pin_is_affinity_only;
         let pinned_worker = match planned_worker {
             Some(planned_worker) => {
                 if let Some((worker_id, dp_rank)) = requested_pin
@@ -402,10 +410,10 @@ impl RoutingHost {
                 &routing_constraints,
             );
             if let Err(error) = eligibility.validate_worker_rank(&configs, pinned_worker) {
-                return Err(anyhow::anyhow!(
-                    "Pinned worker {} dp_rank {} is not eligible: {error}",
-                    pinned_worker.worker_id,
-                    pinned_worker.dp_rank
+                return Err(pinned_worker_not_eligible(
+                    pinned_worker,
+                    &error,
+                    pin_chosen_by_router,
                 ));
             }
         }
@@ -485,6 +493,28 @@ fn resolve_pinned_worker_rank(
     };
 
     Ok(WorkerWithDpRank::new(worker_id, dp_rank))
+}
+
+/// A pin the router chose itself (a preview or a session binding) whose worker is no longer
+/// eligible is `Unavailable`, HTTP 503, like an empty candidate set. A pin the request
+/// supplied keeps the untyped error.
+fn pinned_worker_not_eligible(
+    pinned_worker: WorkerWithDpRank,
+    error: &WorkerEligibilityError,
+    pin_chosen_by_router: bool,
+) -> Error {
+    let message = format!(
+        "Pinned worker {} dp_rank {} is not eligible: {error}",
+        pinned_worker.worker_id, pinned_worker.dp_rank
+    );
+    if !pin_chosen_by_router {
+        return anyhow::anyhow!(message);
+    }
+    DynamoError::builder()
+        .error_type(ErrorType::Unavailable)
+        .message(message)
+        .build()
+        .into()
 }
 
 fn pinned_worker_hint(
@@ -758,6 +788,34 @@ mod tests {
             pinned_worker_hint(RequestPhase::Aggregated, Some(&routing)),
             Some((5, Some(7)))
         );
+    }
+
+    #[test]
+    fn router_chosen_pin_that_left_is_unavailable() {
+        let worker = WorkerWithDpRank::new(7, 0);
+        let error = WorkerEligibilityError::WorkerNotAllowed { worker_id: 7 };
+
+        let error = pinned_worker_not_eligible(worker, &error, true);
+        let dynamo_error = error
+            .downcast_ref::<DynamoError>()
+            .expect("a lost session or preview pin should produce a DynamoError");
+
+        assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
+        assert!(
+            error
+                .to_string()
+                .contains("Pinned worker 7 dp_rank 0 is not eligible")
+        );
+    }
+
+    #[test]
+    fn request_supplied_pin_error_stays_untyped() {
+        let worker = WorkerWithDpRank::new(7, 0);
+        let error = WorkerEligibilityError::WorkerNotAllowed { worker_id: 7 };
+
+        let error = pinned_worker_not_eligible(worker, &error, false);
+
+        assert!(error.downcast_ref::<DynamoError>().is_none());
     }
 
     #[test]
