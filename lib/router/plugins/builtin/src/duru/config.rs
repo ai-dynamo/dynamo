@@ -44,7 +44,7 @@ pub struct DuruConfig {
     pub backend_priority_min: i32,
     /// Inclusive upper bound for quantized `backend_priority` values.
     pub backend_priority_max: i32,
-    /// When `true` and the host attaches a `ProgramControlSender`, emit live
+    /// When `true` and the host attaches a `SchedulerControlSender`, emit live
     /// `SetPriority` control updates as `U` evolves during execution.
     pub enable_live_priority_control: bool,
     /// Underlying ThunderAgent capacity, retention, and placement parameters.

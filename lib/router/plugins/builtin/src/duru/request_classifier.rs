@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
     ControlScope, DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
-    ProgramControlSender,
+    SchedulerControlSender,
 };
 use dynamo_kv_router::plugins::request_classifier::*;
 use parking_lot::Mutex;
@@ -72,7 +72,7 @@ struct SharedState {
     capacity_provider: Arc<dyn WorkerCapacityProvider>,
     cached_capacity: Mutex<Option<CachedCapacity>>,
     recheck: OnceLock<DispatchRecheck>,
-    control: OnceLock<ProgramControlSender>,
+    control: OnceLock<SchedulerControlSender>,
     control_seq: AtomicU64,
 }
 
@@ -380,7 +380,7 @@ impl DispatchGate for DuruGate {
         let _ = self.inner.recheck.set(recheck);
     }
 
-    fn attach_control(&self, sender: ProgramControlSender) {
+    fn attach_control(&self, sender: SchedulerControlSender) {
         let _ = self.inner.control.set(sender);
     }
 
@@ -645,7 +645,7 @@ mod tests {
 
         let captured = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = Arc::clone(&captured);
-        gate.attach_control(ProgramControlSender::new(Arc::new(move |envelope| {
+        gate.attach_control(SchedulerControlSender::new(Arc::new(move |envelope| {
             captured_clone.lock().push(envelope);
         })));
 
@@ -675,7 +675,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].target, worker);
         match &sent[0].command {
-            dynamo_kv_router::plugins::experimental::dispatch_gate::ProgramControlCommand::SetPriority {
+            dynamo_kv_router::plugins::experimental::dispatch_gate::SchedulerControlCommand::SetPriority {
                 scope,
                 priority,
                 seq,

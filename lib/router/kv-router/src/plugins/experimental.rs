@@ -18,7 +18,7 @@
 pub mod dispatch_gate {
     pub use dynamo_admission::{
         ControlScope, DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
-        ProgramControlCommand, ProgramControlEnvelope, ProgramControlSender,
+        SchedulerControlCommand, SchedulerControlEnvelope, SchedulerControlSender,
     };
 }
 

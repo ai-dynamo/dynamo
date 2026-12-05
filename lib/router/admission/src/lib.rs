@@ -27,10 +27,10 @@ mod queue;
 
 pub use classifier::{
     AbortCause, ClassificationError, ClassificationOverrides, ClassifyEvent, ClassifyRequest,
-    ControlScope, DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
-    ProgramControlCommand, ProgramControlEnvelope, ProgramControlSender, RequestClassifier,
+    ControlScope, DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck, RequestClassifier,
     RequestClassifierContext, RequestClassifierError, RequestClassifierRuntime, RequestLifecycle,
-    RequestProgress, RequestProgressUpdater, WorkStepEvent, WorkStepPhase,
+    RequestProgress, RequestProgressUpdater, SchedulerControlCommand, SchedulerControlEnvelope,
+    SchedulerControlSender, WorkStepEvent, WorkStepPhase,
 };
 pub use lane_key::LaneKey;
 pub use profile::{

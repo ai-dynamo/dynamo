@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in generic router-to-worker program control receiver and priority waiting queue.
+"""Opt-in generic router-to-worker scheduler control receiver and priority waiting queue.
 
-Consumes ``ProgramControlMessage`` commands (starting with ``set_priority``)
+Consumes ``SchedulerControlMessage`` commands (starting with ``set_priority``)
 and applies generic ``i32`` priority ordering with KV-fit skip/backfill on the
 engine waiting queue without embedding any fairness-algorithm logic in vLLM.
 """
@@ -15,17 +15,20 @@ import os
 import threading
 from typing import Any, Callable, Iterable
 
-from dynamo.common.program_control import ProgramControlMessage, decode_program_control
+from dynamo.common.scheduler_control import (
+    SchedulerControlMessage,
+    decode_scheduler_control,
+)
 
 logger = logging.getLogger(__name__)
 
-ENV_ENABLE_PROGRAM_CONTROL = "DYN_ENABLE_PROGRAM_CONTROL"
-ENV_PROGRAM_CONTROL_ENDPOINT = "DYN_PROGRAM_CONTROL_ENDPOINT"
+ENV_ENABLE_SCHEDULER_CONTROL = "DYN_ENABLE_SCHEDULER_CONTROL"
+ENV_SCHEDULER_CONTROL_ENDPOINT = "DYN_SCHEDULER_CONTROL_ENDPOINT"
 
 
-def program_control_enabled() -> bool:
-    """Return True when generic runtime program control is explicitly enabled."""
-    return os.environ.get(ENV_ENABLE_PROGRAM_CONTROL, "").strip().lower() in {
+def scheduler_control_enabled() -> bool:
+    """Return True when generic runtime scheduler control is explicitly enabled."""
+    return os.environ.get(ENV_ENABLE_SCHEDULER_CONTROL, "").strip().lower() in {
         "1",
         "true",
         "yes",
@@ -33,7 +36,7 @@ def program_control_enabled() -> bool:
     }
 
 
-class ProgramControlReceiver:
+class SchedulerControlReceiver:
     """Thread-safe receiver maintaining latest-seq live priority overrides."""
 
     def __init__(
@@ -53,7 +56,7 @@ class ProgramControlReceiver:
         self._thread: threading.Thread | None = None
 
         resolved_endpoint = (
-            endpoint or os.environ.get(ENV_PROGRAM_CONTROL_ENDPOINT, "").strip()
+            endpoint or os.environ.get(ENV_SCHEDULER_CONTROL_ENDPOINT, "").strip()
         )
         if resolved_endpoint:
             self._start_subscriber(resolved_endpoint)
@@ -76,12 +79,14 @@ class ProgramControlReceiver:
                     except zmq.Again:
                         continue
                     except Exception:
-                        logger.debug("ProgramControlReceiver recv error", exc_info=True)
+                        logger.debug(
+                            "SchedulerControlReceiver recv error", exc_info=True
+                        )
                         continue
                     try:
-                        msg = decode_program_control(payload)
+                        msg = decode_scheduler_control(payload)
                     except Exception:
-                        logger.debug("Invalid program-control frame", exc_info=True)
+                        logger.debug("Invalid scheduler-control frame", exc_info=True)
                         continue
                     self.apply_message(msg)
             finally:
@@ -92,18 +97,18 @@ class ProgramControlReceiver:
 
         self._thread = threading.Thread(
             target=_loop,
-            name="dynamo-program-control-sub",
+            name="dynamo-scheduler-control-sub",
             daemon=True,
         )
         self._thread.start()
         logger.info(
-            "ProgramControlReceiver: ZMQ SUB connected to %s (worker_id=%s, dp_rank=%d)",
+            "SchedulerControlReceiver: ZMQ SUB connected to %s (worker_id=%s, dp_rank=%d)",
             endpoint,
             self._worker_id,
             self._dp_rank,
         )
 
-    def apply_message(self, msg: ProgramControlMessage) -> bool:
+    def apply_message(self, msg: SchedulerControlMessage) -> bool:
         """Apply one decoded control message if it targets this rank and advances seq."""
         if msg.worker_id and self._worker_id and msg.worker_id != self._worker_id:
             return False

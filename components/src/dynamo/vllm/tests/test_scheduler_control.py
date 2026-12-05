@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for generic router-to-worker program control on vLLM."""
+"""Unit tests for generic router-to-worker scheduler control on vLLM."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from dynamo.common.program_control import ProgramControlMessage
-from dynamo.vllm.schedulers.program_control import ProgramControlReceiver
+from dynamo.common.scheduler_control import SchedulerControlMessage
+from dynamo.vllm.schedulers.scheduler_control import SchedulerControlReceiver
 
 pytestmark = [
     pytest.mark.unit,
@@ -26,12 +26,12 @@ def _waiting_req(request_id: str, priority: int = 0, tokens: int = 100):
     return SimpleNamespace(request_id=request_id, priority=priority, tokens=tokens)
 
 
-def test_program_control_enforces_monotonic_seq_and_reorders_waiting():
-    receiver = ProgramControlReceiver(worker_id="w1", dp_rank=0)
+def test_scheduler_control_enforces_monotonic_seq_and_reorders_waiting():
+    receiver = SchedulerControlReceiver(worker_id="w1", dp_rank=0)
 
     # Apply live priority updates; older seq must be ignored.
     assert receiver.apply_message(
-        ProgramControlMessage(
+        SchedulerControlMessage(
             worker_id="w1",
             dp_rank=0,
             seq=2,
@@ -42,7 +42,7 @@ def test_program_control_enforces_monotonic_seq_and_reorders_waiting():
         )
     )
     assert not receiver.apply_message(
-        ProgramControlMessage(
+        SchedulerControlMessage(
             worker_id="w1",
             dp_rank=0,
             seq=1,

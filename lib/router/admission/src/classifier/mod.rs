@@ -498,7 +498,7 @@ impl std::fmt::Debug for DispatchRecheck {
     }
 }
 
-/// Scope targeted by an out-of-band [`ProgramControlCommand`].
+/// Scope targeted by an out-of-band [`SchedulerControlCommand`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ControlScope {
     Request(String),
@@ -506,10 +506,10 @@ pub enum ControlScope {
     Program(String),
 }
 
-/// Extensible, engine-agnostic runtime control command emitted by a router plugin.
+/// Extensible, engine-agnostic runtime scheduler control command emitted by a router plugin.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProgramControlCommand {
+pub enum SchedulerControlCommand {
     /// Update the live backend scheduling priority for `scope` (higher = served first).
     SetPriority {
         scope: ControlScope,
@@ -518,24 +518,24 @@ pub enum ProgramControlCommand {
     },
 }
 
-/// Directed control command targeting a specific `(worker, dp_rank)`.
+/// Directed scheduler control command targeting a specific `(worker, dp_rank)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProgramControlEnvelope {
+pub struct SchedulerControlEnvelope {
     pub target: WorkerWithDpRank,
-    pub command: ProgramControlCommand,
+    pub command: SchedulerControlCommand,
 }
 
-/// Handle handed to a [`DispatchGate`] to send out-of-band runtime control
-/// commands to backend workers without coupling plugins to transport details.
+/// Handle handed to a [`DispatchGate`] to send out-of-band runtime scheduler
+/// control commands to backend workers without coupling plugins to transport details.
 #[derive(Clone)]
-pub struct ProgramControlSender(Arc<dyn Fn(ProgramControlEnvelope) + Send + Sync>);
+pub struct SchedulerControlSender(Arc<dyn Fn(SchedulerControlEnvelope) + Send + Sync>);
 
-impl ProgramControlSender {
-    pub fn new(send: Arc<dyn Fn(ProgramControlEnvelope) + Send + Sync>) -> Self {
+impl SchedulerControlSender {
+    pub fn new(send: Arc<dyn Fn(SchedulerControlEnvelope) + Send + Sync>) -> Self {
         Self(send)
     }
 
-    pub fn send_control(&self, envelope: ProgramControlEnvelope) {
+    pub fn send_control(&self, envelope: SchedulerControlEnvelope) {
         (self.0)(envelope);
     }
 
@@ -546,9 +546,9 @@ impl ProgramControlSender {
         priority: i32,
         seq: u64,
     ) {
-        self.send_control(ProgramControlEnvelope {
+        self.send_control(SchedulerControlEnvelope {
             target,
-            command: ProgramControlCommand::SetPriority {
+            command: SchedulerControlCommand::SetPriority {
                 scope,
                 priority,
                 seq,
@@ -557,9 +557,9 @@ impl ProgramControlSender {
     }
 }
 
-impl std::fmt::Debug for ProgramControlSender {
+impl std::fmt::Debug for SchedulerControlSender {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("ProgramControlSender")
+        formatter.write_str("SchedulerControlSender")
     }
 }
 
@@ -590,6 +590,6 @@ pub trait DispatchGate: Send + Sync + 'static {
     /// when a hold's reason goes away.
     fn attach(&self, _recheck: DispatchRecheck) {}
 
-    /// Handed the out-of-band runtime control sender when the host supports `send_control`.
-    fn attach_control(&self, _sender: ProgramControlSender) {}
+    /// Handed the out-of-band runtime scheduler control sender when the host supports `send_control`.
+    fn attach_control(&self, _sender: SchedulerControlSender) {}
 }
