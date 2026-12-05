@@ -17,6 +17,7 @@ use dynamo_kv_events::zmq_wire::{
 };
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 
+use super::copy_lifetime::CopyLifetimeTracker;
 use super::{PublisherInput, ZmqRecoveryConfig};
 use crate::kv_router::metrics::kv_publisher_metrics;
 use crate::utils::zmq::{connect_sub_socket, multipart_message};
@@ -72,6 +73,7 @@ pub(super) async fn start_zmq_listener(
     expected_rank: Option<u32>,
     liveness: Option<(u32, std::time::Duration)>,
     engine_owned_mm_identity: bool,
+    idempotent_stores: bool,
     recovery: Option<ZmqRecoveryConfig>,
 ) {
     tracing::debug!(
@@ -84,6 +86,7 @@ pub(super) async fn start_zmq_listener(
         .with_image_token_id(image_token_id)
         .with_video_token_id(video_token_id)
         .with_engine_owned_mm_identity(engine_owned_mm_identity);
+    let mut copy_lifetimes = CopyLifetimeTracker::new(kv_publisher_metrics(), idempotent_stores);
     if let Some(recovery) = recovery {
         let ingest = super::zmq_recovery::RecoveryIngest::new(
             &mut normalizer,
@@ -91,6 +94,7 @@ pub(super) async fn start_zmq_listener(
             &next_event_id,
             WorkerWithDpRank::new(worker_id, recovery.dp_rank),
             expected_rank,
+            copy_lifetimes,
         );
         super::zmq_recovery::recovering_listener(
             &zmq_endpoint,
@@ -138,6 +142,7 @@ pub(super) async fn start_zmq_listener(
             }, if !expired => {
                 let (rank, _) = liveness.expect("deadline requires negotiated liveness");
                 let worker = WorkerWithDpRank::new(worker_id, rank);
+                copy_lifetimes.clear(rank);
                 let clear = normalizer.preprocess_with_reason(
                     RawKvEvent::AllBlocksCleared { ownership: None }, worker
                 ).expect("clear is accepted");
@@ -194,6 +199,7 @@ pub(super) async fn start_zmq_listener(
                 // continue without discarding their cached residency.
                 let clear_on_gap = discontinuity && liveness.is_some();
                 if discontinuity {
+                    copy_lifetimes.clear(dp_rank);
                     tracing::warn!(
                         endpoint = %zmq_endpoint,
                         source_cursor = engine_seq,
@@ -215,7 +221,14 @@ pub(super) async fn start_zmq_listener(
                         .expect("synthetic clear event always normalizes");
                     events.push(event);
                 }
-                normalize_batch(batch, &mut normalizer, worker, &next_event_id, &mut events);
+                normalize_batch(
+                    batch,
+                    &mut normalizer,
+                    worker,
+                    &next_event_id,
+                    &mut events,
+                    &mut copy_lifetimes,
+                );
                 if !events.is_empty() {
                     let event_count = events.len() as u64;
                     if tx.send(PublisherInput::Events(events)).is_err() {
@@ -247,7 +260,9 @@ pub(super) fn normalize_batch(
     worker: WorkerWithDpRank,
     next_event_id: &AtomicU64,
     events: &mut Vec<PlacementEvent>,
+    copy_lifetimes: &mut CopyLifetimeTracker,
 ) {
+    copy_lifetimes.observe(&batch, worker.dp_rank);
     let metrics = kv_publisher_metrics();
     events.reserve(batch.events.len());
     for raw_event in batch.events {

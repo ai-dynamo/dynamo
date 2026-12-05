@@ -52,7 +52,7 @@ pub fn decode_event_batch(payload: &[u8]) -> Result<KvEventBatch, rmps::decode::
     rmps::from_slice(payload)
 }
 
-fn storage_tier_of(raw: &RawKvEvent) -> Option<StorageTier> {
+pub fn storage_tier_of(raw: &RawKvEvent) -> Option<StorageTier> {
     match raw.medium() {
         None => Some(StorageTier::Device),
         Some(medium) => StorageTier::from_kv_medium(medium),

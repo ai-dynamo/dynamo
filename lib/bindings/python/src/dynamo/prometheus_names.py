@@ -332,6 +332,12 @@ class kv_publisher:
     ZMQ_CONVERSION_ISSUES_TOTAL = "kv_publisher_zmq_conversion_issues_total"
     # Total number of suspicious-but-forwarded ZMQ KV events, labeled by event type and reason
     ZMQ_SUSPICIOUS_EVENTS_TOTAL = "kv_publisher_zmq_suspicious_events_total"
+    # Reusable KV copy lifetime, measured from engine store to remove timestamps.
+    COPY_LIFETIME_SECONDS = "kv_publisher_copy_lifetime_seconds"
+    # Reusable KV copies observed stored and not yet removed.
+    COPIES_RESIDENT = "kv_publisher_copies_resident"
+    # KV copy accounting by outcome.
+    COPY_EVENTS_TOTAL = "kv_publisher_copy_events_total"
 
 
 class kvindexer:

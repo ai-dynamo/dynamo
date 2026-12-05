@@ -25,7 +25,7 @@
 //!   - Standalone router (`python -m dynamo.router`): available on `DYN_SYSTEM_PORT`
 //!     when set (default is `-1`, disabled), populated per-request
 //!
-//! - `KvPublisherMetrics`: Worker-local KV event publisher and ZMQ relay counters.
+//! - `KvPublisherMetrics`: Worker-local KV event publisher and ZMQ relay metrics.
 //!   Registered on the DRT `MetricsRegistry` hierarchy via `Component::metrics()`.
 //!   Populated by `KvEventPublisher` and the ZMQ listener when engines publish KV
 //!   events.
@@ -94,6 +94,12 @@ pub(crate) struct KvPublisherMetrics {
     pub zmq_conversion_issues_total: IntCounterVec,
     /// Total number of suspicious-but-forwarded ZMQ KV events.
     pub zmq_suspicious_events_total: IntCounterVec,
+    /// Reusable copy lifetime, using engine timestamps before routing filters.
+    pub copy_lifetime_seconds: HistogramVec,
+    /// Copies observed stored and not yet removed.
+    pub copies_resident: IntGaugeVec,
+    /// Copy transitions and accounting gaps by outcome.
+    pub copy_events_total: IntCounterVec,
 }
 
 static KV_PUBLISHER_METRICS: OnceLock<Arc<KvPublisherMetrics>> = OnceLock::new();
@@ -157,13 +163,50 @@ impl KvPublisherMetrics {
             )
             .expect("failed to create kv_publisher_zmq_suspicious_events_total");
 
+        let copy_labels = &["storage_tier", "cache_group", "dp_rank"];
+        let copy_lifetime_seconds = metrics
+            .create_histogramvec(
+                kv_publisher::COPY_LIFETIME_SECONDS,
+                "Reusable KV copy lifetime from engine store to remove timestamps",
+                copy_labels,
+                &[],
+                Some(prometheus::exponential_buckets(0.03125, 2.0, 20).unwrap()),
+            )
+            .expect("failed to create kv_publisher_copy_lifetime_seconds");
+        let copies_resident = metrics
+            .create_intgaugevec(
+                kv_publisher::COPIES_RESIDENT,
+                "Observed reusable KV copies stored and not yet removed",
+                copy_labels,
+                &[],
+            )
+            .expect("failed to create kv_publisher_copies_resident");
+        let copy_events_total = metrics
+            .create_intcountervec(
+                kv_publisher::COPY_EVENTS_TOTAL,
+                "KV copy accounting outcomes",
+                &["storage_tier", "cache_group", "dp_rank", "outcome"],
+                &[],
+            )
+            .expect("failed to create kv_publisher_copy_events_total");
+
         Self {
+            copy_lifetime_seconds,
+            copies_resident,
+            copy_events_total,
             engines_dropped_events_total,
             zmq_events_total,
             zmq_filtered_events_total,
             zmq_conversion_issues_total,
             zmq_suspicious_events_total,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::build(&kv_publisher_registration_tests::FakeHierarchy::component(
+            "test", "worker", 1,
+        ))
     }
 
     /// Increment the engines dropped events counter by the given amount.
@@ -1412,8 +1455,21 @@ mod kv_publisher_registration_tests {
         metrics.increment_zmq_conversion_issue("stored", "bad_hash");
         metrics.increment_zmq_suspicious_event("stored", "large_batch");
 
+        let copy_labels = &["host_pinned", "3", "0"];
+        metrics
+            .copy_lifetime_seconds
+            .with_label_values(copy_labels)
+            .observe(350.);
+        metrics.copies_resident.with_label_values(copy_labels).inc();
+        metrics
+            .copy_events_total
+            .with_label_values(&["host_pinned", "3", "0", "stored"])
+            .inc();
         let expfmt = hierarchy.expfmt();
         for suffix in [
+            format!("{}_count", kv_publisher::COPY_LIFETIME_SECONDS).as_str(),
+            kv_publisher::COPIES_RESIDENT,
+            kv_publisher::COPY_EVENTS_TOTAL,
             kv_publisher::ENGINES_DROPPED_EVENTS_TOTAL,
             kv_publisher::ZMQ_EVENTS_TOTAL,
             kv_publisher::ZMQ_FILTERED_EVENTS_TOTAL,

@@ -832,6 +832,13 @@ pub mod kv_publisher {
 
     /// Total number of suspicious-but-forwarded ZMQ KV events, labeled by event type and reason
     pub const ZMQ_SUSPICIOUS_EVENTS_TOTAL: &str = "kv_publisher_zmq_suspicious_events_total";
+
+    /// Reusable KV copy lifetime, measured from engine store to remove timestamps.
+    pub const COPY_LIFETIME_SECONDS: &str = "kv_publisher_copy_lifetime_seconds";
+    /// Reusable KV copies observed stored and not yet removed.
+    pub const COPIES_RESIDENT: &str = "kv_publisher_copies_resident";
+    /// KV copy accounting by outcome.
+    pub const COPY_EVENTS_TOTAL: &str = "kv_publisher_copy_events_total";
 }
 
 /// Additional TRT-LLM worker metrics beyond what the engine natively provides.

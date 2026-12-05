@@ -42,6 +42,7 @@ use dynamo_state_sync::membership::KvEventSource as DiscoveredKvEventSource;
 
 mod attachment_owner;
 mod batching;
+mod copy_lifetime;
 mod event_processor;
 mod multimodal_embedding_cache;
 mod sinks;
@@ -169,7 +170,7 @@ impl KvEventSource {
                 expected_rank,
                 liveness,
                 engine_owned_mm_identity,
-                idempotent_stores: _,
+                idempotent_stores,
                 recovery,
             } => {
                 anyhow::ensure!(
@@ -194,6 +195,7 @@ impl KvEventSource {
                             expected_rank,
                             liveness,
                             engine_owned_mm_identity,
+                            idempotent_stores,
                             recovery,
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();

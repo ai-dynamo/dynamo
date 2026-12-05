@@ -4,6 +4,7 @@
 //! Opt-in replay recovery for a rank's ZMQ KV event listener.
 
 use super::PublisherInput;
+use super::copy_lifetime::CopyLifetimeTracker;
 use super::zmq_listener::{is_mismatched_rank, normalize_batch, split_zmq_kv_batch};
 use crate::utils::zmq::multipart_message;
 #[cfg(test)]
@@ -232,6 +233,7 @@ impl Drop for ReportStop<'_> {
 /// Applies batches in sequence order through the live path's normalizer and event processor.
 pub(super) struct RecoveryIngest<'a> {
     cursor: ReplayCursor,
+    copy_lifetimes: CopyLifetimeTracker,
     normalizer: &'a mut ZmqEventNormalizer,
     tx: &'a mpsc::UnboundedSender<PublisherInput>,
     next_event_id: &'a AtomicU64,
@@ -246,9 +248,11 @@ impl<'a> RecoveryIngest<'a> {
         next_event_id: &'a AtomicU64,
         worker: WorkerWithDpRank,
         expected_rank: Option<u32>,
+        copy_lifetimes: CopyLifetimeTracker,
     ) -> Self {
         Self {
             cursor: ReplayCursor::new(MAX_REPLAY_BYTES),
+            copy_lifetimes,
             normalizer,
             tx,
             next_event_id,
@@ -264,7 +268,10 @@ impl<'a> RecoveryIngest<'a> {
             self.cursor.bytes -= payload.len();
             let sequence = self.cursor.next;
             match decode_event_batch(&payload) {
-                Err(error) => tracing::warn!(%error, sequence, "Failed to decode ZMQ KV batch"),
+                Err(error) => {
+                    tracing::warn!(%error, sequence, "Failed to decode ZMQ KV batch");
+                    self.copy_lifetimes.clear(self.worker.dp_rank);
+                }
                 Ok(batch) if is_mismatched_rank(batch.data_parallel_rank, self.expected_rank) => {
                     tracing::warn!(
                         sequence,
@@ -280,6 +287,7 @@ impl<'a> RecoveryIngest<'a> {
                         self.worker,
                         self.next_event_id,
                         &mut events,
+                        &mut self.copy_lifetimes,
                     );
                     if !events.is_empty() {
                         self.tx
@@ -369,6 +377,7 @@ pub(super) async fn recovering_listener(
         set_status(&config.status, KvStreamStatus::Recovering);
         let _ = accepted.send(());
     };
+    ingest.copy_lifetimes.clear(config.dp_rank);
     set_status(&config.status, outcome);
     // Hold the final status, refusing restarts, until the owner stops this source.
     loop {
@@ -555,6 +564,7 @@ mod socket_tests {
                 None,
                 Some(0),
                 None,
+                false,
                 false,
                 Some(ZmqRecoveryConfig {
                     replay_endpoint: replay.get_socket().get_last_endpoint().unwrap().unwrap(),
@@ -920,6 +930,44 @@ mod socket_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv_router::metrics::KvPublisherMetrics;
+    use std::sync::Arc;
+
+    #[test]
+    fn recovery_ingest_feeds_copy_tracker() {
+        let metrics = Arc::new(KvPublisherMetrics::for_test());
+        let mut normalizer = ZmqEventNormalizer::new(1);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let next = AtomicU64::new(0);
+        let mut ingest = RecoveryIngest::new(
+            &mut normalizer,
+            &tx,
+            &next,
+            WorkerWithDpRank::new(1, 0),
+            Some(0),
+            CopyLifetimeTracker::new(Some(metrics.clone()), false),
+        );
+        let event = serde_json::json!({
+            "type": "BlockStored", "block_hashes": [42], "medium": "GPU", "group_idx": 0,
+            "parent_block_hash": null, "token_ids": [1], "block_size": 1
+        });
+        let payload = rmp_serde::to_vec_named(&(1., vec![&event], Some(0))).unwrap();
+        ingest.apply(0, payload).unwrap();
+        let resident = metrics
+            .copies_resident
+            .with_label_values(&["device", "0", "0"]);
+        assert_eq!(resident.get(), 1);
+        ingest.apply(1, vec![0xff]).unwrap();
+        assert_eq!(resident.get(), 0);
+        assert_eq!(
+            metrics
+                .copy_events_total
+                .with_label_values(&["device", "0", "0", "cleared"])
+                .get(),
+            1
+        );
+    }
+
     #[test]
     fn end_marker_is_explicit() {
         assert_eq!(

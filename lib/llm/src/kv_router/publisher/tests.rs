@@ -1407,6 +1407,7 @@ mod tests_startup_helpers {
                 Some(0),
                 heartbeat_source.then_some((0, std::time::Duration::from_millis(500))),
                 false,
+                false,
                 None,
             )
         });
@@ -1607,6 +1608,7 @@ mod tests_startup_helpers {
                 None,
                 None,
                 false,
+                false,
                 None,
             )
         });
@@ -1710,6 +1712,7 @@ mod tests_startup_helpers {
                 None,
                 None,
                 false,
+                false,
                 None,
             )
         });
@@ -1805,6 +1808,7 @@ mod tests_startup_helpers {
                 None,
                 None,
                 None,
+                false,
                 false,
                 None,
             )

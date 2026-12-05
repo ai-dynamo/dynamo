@@ -360,7 +360,12 @@ Workers that publish KV cache events to the router: vLLM and SGLang with `--kv-e
 | `dynamo_component_kv_publisher_zmq_filtered_events_total` | counter | `event_type`, `reason` | KV events filtered out before conversion. | |
 | `dynamo_component_kv_publisher_zmq_conversion_issues_total` | counter | `event_type`, `reason` | KV events dropped because they could not be converted. | |
 | `dynamo_component_kv_publisher_zmq_suspicious_events_total` | counter | `event_type`, `reason` | Suspicious KV events that were still forwarded. | |
+| `dynamo_component_kv_publisher_copy_lifetime_seconds` | histogram | `storage_tier`, `cache_group`, `dp_rank` | Reusable KV copy lifetime from engine store to remove timestamps. | Experimental |
+| `dynamo_component_kv_publisher_copies_resident` | gauge | `storage_tier`, `cache_group`, `dp_rank` | Reusable copies observed stored and not yet removed. | Experimental |
+| `dynamo_component_kv_publisher_copy_events_total` | counter | `storage_tier`, `cache_group`, `dp_rank`, `outcome` | Copy accounting by `outcome`: `stored`, `removed`, `removed_without_store`, `cleared`, `invalid_timestamp`. | Experimental |
 | `dynamo_component_worker_prefill_completion_enqueue_failures_total` | counter | `reason` | Prefill-completion events dropped because the local publish queue was full or closed. vLLM, SGLang, and TensorRT-LLM aggregated and decode workers only, whether or not they publish KV events. | |
+
+Lifetimes use engine batch timestamps. A remove pairs with the oldest live store of the same block; an engine that re-announces stores keeps the first. Copies count as `cleared` on engine clear-all, sequence gap, heartbeat expiry, missing history, fatal recovery error, undecodable recovery batch, or shutdown. Events with unknown medium, remote locality, or cache-owner ownership are skipped; missing medium counts as device. `cache_group` is the engine group index or `unknown`.
 
 ### Engine State
 
