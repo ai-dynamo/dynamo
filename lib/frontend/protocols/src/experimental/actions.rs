@@ -117,7 +117,7 @@ mod payload {
             formatter.write_str(if self.base64 {
                 "a base64 string or an array of bytes"
             } else {
-                "bytes"
+                "bytes or an array of bytes"
             })
         }
 
