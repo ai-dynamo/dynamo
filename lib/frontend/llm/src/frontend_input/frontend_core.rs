@@ -205,7 +205,6 @@ pub(crate) struct FrontendCoreConfig {
 /// metrics and Prometheus registry, discovery for `/health`, and the lifecycle
 /// controller.
 pub(crate) struct FrontendCore {
-    catalog: Arc<ModelManager>,
     handle: Arc<FrontendHandle>,
     lifecycle_controller: LifecycleController,
     model_changes: watch::Sender<u64>,
@@ -298,7 +297,7 @@ impl FrontendCore {
         let (lifecycle, lifecycle_controller) = InputLifecycle::new_pair();
         let (model_changes, model_changes_rx) = watch::channel(0);
         let handle = Arc::new(FrontendHandle {
-            catalog: catalog.clone(),
+            catalog,
             model_changes: model_changes_rx,
             request_metrics,
             registry,
@@ -309,7 +308,6 @@ impl FrontendCore {
             runtime_metrics_attachment: OnceLock::new(),
         });
         Ok(Self {
-            catalog,
             handle,
             lifecycle_controller,
             model_changes,
@@ -317,7 +315,7 @@ impl FrontendCore {
     }
 
     pub(crate) fn catalog(&self) -> &Arc<ModelManager> {
-        &self.catalog
+        self.handle.catalog()
     }
 
     pub(crate) fn handle(&self) -> &Arc<FrontendHandle> {
