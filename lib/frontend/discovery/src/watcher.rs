@@ -21,10 +21,8 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
+use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
-use dynamo_frontend_protocols::types::generic::realtime::{
-    DynamoRealtimeClientEvent, RealtimeServerEvent,
-};
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 use dynamo_frontend_protocols::{
     openai::{
@@ -411,6 +409,10 @@ impl ModelWatcher {
         discovery_stream: DiscoveryStream,
         namespace_filter: NamespaceFilter,
     ) {
+        // Build a worker's pipeline from its card while the worker starts. Routing still waits
+        // for its endpoint, which discovery lists only once the worker is ready.
+        self.drt.discovery().include_starting_model_cards();
+
         let dispatch_handle = self.model_update_tx.clone().map(|external_tx| {
             let (dispatch_tx, mut dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
             *self.model_update_dispatch.lock() = Some(dispatch_tx);
@@ -531,6 +533,8 @@ impl ModelWatcher {
             excludes_images: spec.excludes_images,
         });
         worker_set.set_instance_watcher(instance_watcher);
+        crate::lora::catalog::attach_runtime_configs(&mut worker_set, &self.manager, &endpoint)
+            .await?;
 
         // A surface-less Encode worker is reached only through EncoderRouter.
         // Register it for serving readiness, publish its endpoint to any
@@ -1300,7 +1304,8 @@ impl ControllerHost for ModelWatcher {
             worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
         };
         let mdc_checksum = card.mdcsum().to_string();
-        let projection_fingerprint = lora_projection_fingerprint(&card)?;
+        let projection_fingerprint =
+            lora_projection_fingerprint(&card, self.manager.lora_enabled())?;
         let video_contract = qwen_video_contract_digest(&card);
         let excludes_images = super::worker_set::card_excludes_images(&card);
         Ok(Some(DesiredInstance {
@@ -1677,13 +1682,17 @@ fn validate_policy_worker_role(
     Ok(())
 }
 
-fn lora_projection_fingerprint(card: &ModelDeploymentCard) -> anyhow::Result<String> {
+fn lora_projection_fingerprint(
+    card: &ModelDeploymentCard,
+    lora_enabled: bool,
+) -> anyhow::Result<String> {
     let mut value = serde_json::json!({
         "display_name": &card.display_name,
         "aliases": &card.aliases,
         "lora": &card.lora,
         "base_capacity": card.runtime_config.max_gpu_lora_count,
         "requires_registration": card.runtime_config.runtime_flag_enabled(dynamo_lora::LORA_REQUIRES_REGISTRATION),
+        "runtime_lora_v2": lora_enabled && crate::lora::catalog::advertises_runtime_lora(card),
     });
     canonicalize_json_object_keys(&mut value);
     Ok(blake3::hash(&serde_json::to_vec(&value)?).to_string())
@@ -3373,7 +3382,7 @@ request_classifier:
             mcid,
             endpoint_id,
             mdc_checksum: card.mdcsum().to_string(),
-            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
             excludes_images: super::super::worker_set::card_excludes_images(&card),
             card,
@@ -3471,7 +3480,7 @@ request_classifier:
                 mcid,
                 endpoint_id,
                 mdc_checksum: card.mdcsum().to_string(),
-                projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+                projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
                 video_contract: qwen_video_contract_digest(&card),
                 excludes_images: super::super::worker_set::card_excludes_images(&card),
                 card,
@@ -3786,7 +3795,7 @@ request_classifier:
             mcid,
             endpoint_id,
             mdc_checksum: card.mdcsum().to_string(),
-            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
             excludes_images: super::super::worker_set::card_excludes_images(&card),
             card,
@@ -3826,7 +3835,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
         assert!(!spec.representative.card.is_systemone_serial_eligible());
@@ -3865,7 +3874,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
 
@@ -3895,7 +3904,7 @@ request_classifier:
             mcid,
             endpoint_id,
             mdc_checksum: card.mdcsum().to_string(),
-            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            projection_fingerprint: lora_projection_fingerprint(&card, false).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
             excludes_images: true,
             card,
@@ -4478,7 +4487,7 @@ request_classifier:
 
     #[tokio::test]
     async fn parser_validation_respects_engine_factory_ownership() {
-        use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+        use crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
         use std::sync::atomic::Ordering;
 
         const SCENARIO: &str = "DYNAMO_FACTORY_PARSER_SCENARIO";
