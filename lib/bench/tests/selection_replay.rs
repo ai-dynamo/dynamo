@@ -150,13 +150,15 @@ fn saturation_runs_on_while_the_router_queues() {
     assert_eq!(result.admitted + result.rejected, result.window_requests);
     // A parked request waits on an engine action, which only trace time brings, and
     // trace time moves only as requests are issued. So parked requests hold no
-    // admission slot: requests were issued with a window's worth already parked.
+    // admission slot: requests were issued with a window's worth already parked. The
+    // scheduler has at most one arrival in hand, so more than a window's worth in its
+    // queue means at least that many parked.
     let queued = result
         .admissions_queued
         .expect("window requests were issued");
     assert!(
-        queued.max >= admission_window as u64,
-        "at most {} requests were parked as one was issued",
+        queued.max > admission_window as u64,
+        "at most {} requests were queued as one was issued",
         queued.max
     );
 }

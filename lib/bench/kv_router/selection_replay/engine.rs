@@ -12,11 +12,13 @@
 //! the index through `try_apply_event`, the frontend's ingestion call.
 //!
 //! Fixed mode maps trace time to wall time with a scale. Saturation mode instead
-//! advances trace time only as fast as the router takes requests in, with at most
-//! `admission_window` admissions with the router: issued, not yet answered, and
-//! not parked in its queue. A parked admission waits on capacity that only trace
-//! time frees, so it holds no slot and the requests behind it keep arriving, as
-//! in fixed mode. Engine actions may trail a request's
+//! advances trace time only as fast as the router takes requests in: a request is
+//! issued only while fewer than `admission_window` admissions are with the router,
+//! which are those issued, not yet answered, and not in its queue. A queued
+//! admission waits on capacity that only trace time frees, so it holds no slot and
+//! the requests behind it keep arriving, as in fixed mode. The window gates what
+//! the bench issues, not what the router has in hand: admissions it takes back out
+//! of its queue count again until answered. Engine actions may trail a request's
 //! arrival by `Limits::engine_lag_us`, as a real router hears of them late, so a
 //! turn's release can race the next turn's arrival as it does in a frontend.
 
@@ -55,8 +57,9 @@ use super::kv_cache::{CacheStats, KvCaches, PromptBlocks};
 pub enum Mode {
     /// Wall time = trace time / scale.
     Fixed { scale: f64 },
-    /// Trace time advances as fast as the router takes requests in, with at most
-    /// `admission_window` of them unanswered and not parked in its queue.
+    /// Trace time advances as fast as the router takes requests in: a request is
+    /// issued only while fewer than `admission_window` are unanswered and not in the
+    /// router's queue.
     Saturation { admission_window: usize },
 }
 
@@ -144,7 +147,8 @@ pub struct RunResult {
     pub request_issue_lag_ns: Option<PercentileStats<u64>>,
     pub engine_issue_lag_ns: Option<PercentileStats<u64>>,
     /// Saturation: the request issuer's waits on prompt preparation and engine actions,
-    /// each weighted by the share of admission slots free as it ended, over the window.
+    /// each weighted by the larger share of admission slots free at its start or its
+    /// end, over the window.
     pub harness_wait_share: Option<f64>,
     /// Worker-origin prefill marks dropped because the router's replica channel was
     /// full, as the frontend's ingress drops them: the router did not keep up.
@@ -155,8 +159,9 @@ pub struct RunResult {
     /// selected.
     pub admissions_waiting: Option<PercentileStats<u64>>,
     /// Admissions in the router's queue as each window request was issued. In
-    /// saturation they hold no admission slot. An arrival passes through the queue as
-    /// the scheduler takes it in, so a busy router with nothing parked reads 1.
+    /// saturation they hold no admission slot, and a busy router with nothing parked
+    /// reads up to 1: an arrival entering the queue frees the slot the next request
+    /// was waiting for.
     pub admissions_queued: Option<PercentileStats<u64>>,
     pub booked_at_end: u64,
     /// The index's applied events by `type/outcome` at the end of the run.
@@ -331,10 +336,7 @@ impl Shared {
             && self.outstanding.load(Ordering::Acquire) == 0
     }
 
-    /// Saturation: admissions with the router, which are those issued, not yet
-    /// answered and not parked in its queue. A parked admission waits on capacity
-    /// that only trace time frees. If it held an admission slot, a full queue would
-    /// stop the arrivals that move trace time, and nothing could free it.
+    /// Saturation: admissions issued, not yet answered, and not in the scheduler's queue.
     fn admissions_with_router(&self) -> usize {
         let outstanding = self.outstanding.load(Ordering::Acquire);
         outstanding.saturating_sub(self.host.partition.scheduler().pending_count())
@@ -562,18 +564,21 @@ type PreparedPrompt = Result<(Vec<u32>, PromptBlocks)>;
 struct Issued {
     /// Fixed mode: how late each was issued, in ns.
     lags: Vec<u64>,
-    /// Saturation: the waits on the bench's own threads, each weighted by the share
-    /// of admission slots free as it ended.
+    /// Saturation: the waits on the bench's own threads, each weighted by the larger
+    /// share of admission slots free at its start or its end.
     harness_wait_ns: u64,
-    /// Admissions parked in the router's queue as each was issued.
+    /// Admissions in the router's queue as each was issued.
     queued: Vec<u64>,
 }
 
 /// Issues each request at its arrival.
 fn issue_requests(shared: &Arc<Shared>, prep: Vec<Receiver<PreparedPrompt>>) -> Result<Issued> {
     let mut issued = Issued::default();
+    let saturation = matches!(shared.mode, Mode::Saturation { .. });
     for (index, request) in shared.corpus.requests.iter().enumerate() {
         let waited_from = shared.clock.now_ns();
+        let taken_at_start = (saturation && shared.in_window(request.arrival_us))
+            .then(|| shared.admissions_with_router());
         let (tokens, prompt) = prep[index % prep.len()]
             .recv()
             .context("prompt preparation stopped")??;
@@ -593,11 +598,11 @@ fn issue_requests(shared: &Arc<Shared>, prep: Vec<Receiver<PreparedPrompt>>) -> 
                     .virtual_us
                     .fetch_max(request.arrival_us, Ordering::AcqRel);
                 wait_for_engines(shared, request.arrival_us)?;
-                if shared.in_window(request.arrival_us) {
-                    // Only this thread issues, so the slots free now are the most that were
-                    // free during the wait.
+                if let Some(taken_at_start) = taken_at_start {
+                    // The count falls as the router answers and rises as it takes queued
+                    // admissions back in, so weight the wait by the fewer taken at either end.
                     let waited_ns = u128::from(shared.clock.now_ns() - waited_from);
-                    let taken = shared.admissions_with_router();
+                    let taken = taken_at_start.min(shared.admissions_with_router());
                     let free = admission_window.saturating_sub(taken) as u128;
                     issued.harness_wait_ns += (waited_ns * free / admission_window as u128) as u64;
                 }
