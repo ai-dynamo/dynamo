@@ -157,6 +157,6 @@ class TestBaselineUnavailable:
         write_diff_csv(baseline_unavailable_rows("lbl"), out)
         text = out.read_text()
         assert text.startswith(
-            "change,ecosystem,name,old_version,new_version,old_spdx,new_spdx,source_url,notes\n"
+            "change,ecosystem,name,old_version,new_version,old_spdx,new_spdx,source_url,notes,chosen_license\n"
         )
         assert BASELINE_UNAVAILABLE in text
