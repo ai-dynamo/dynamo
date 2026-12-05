@@ -241,9 +241,10 @@ aggregates it when present. `usage(prompt, completion)` computes
   second type.
 
   An experimental engine kind is the exception to "not a new trait or
-  variant": its trait is a submodule of `experimental.rs`, imported by
-  name, with no compatibility guarantee, and it has its own `EngineKind`
-  variant until it is ready to join `engine.rs`. This follows the router's
+  variant": its trait has its own file under `experimental/`, declared in
+  `experimental.rs` and imported by name, with no compatibility guarantee,
+  and it has its own `EngineKind` variant until it is ready to join
+  `engine.rs`. This follows the router's
   `plugins::experimental` convention
   ([`lib/router/kv-router/AGENTS.md`](../../router/kv-router/AGENTS.md)).
 
@@ -588,7 +589,7 @@ Also available: `testing::mock_context()` and
 | `snapshot_publisher.rs` | `SnapshotPublisher` — single push surface. `publish(dp_rank, ComponentSnapshot)` fans out inline to `ComponentGauges` and per-rank `WorkerMetricsPublisher`. |
 | `publisher.rs` | `setup_publishers` — constructs `KvEventPublisher`s + `SnapshotPublisher` from engine bindings; owned by `Worker` until shutdown. |
 | `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` and the public `EngineKind` live here. |
-| `experimental.rs` | Experimental APIs with no compatibility guarantee, one submodule each. `action_engine` holds the `ActionEngine` trait and re-exports its frame types. |
+| `experimental.rs`, `experimental/` | Experimental APIs with no compatibility guarantee. `experimental.rs` only declares the submodules, one file per API. `experimental/action_engine.rs` holds the `ActionEngine` trait and re-exports its frame types. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
 | `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
 | `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value), its parser, and `resolve_structural_tag`. |
