@@ -2431,6 +2431,9 @@ pub struct ChoiceState {
     parser_call_completion: HashMap<usize, bool>,
     /// Pass-through OpenAI call argument fragments awaiting terminal or JSON completion.
     pending_parsed_tool_calls: HashMap<usize, String>,
+    /// Native Kimi K3 deltas have no OpenAI completion marker until the parser
+    /// confirms a call. Keep their fragments private until that confirmation.
+    pending_kimi_native_tool_calls: HashMap<usize, BufferedKimiNativeToolCall>,
     /// Whether any tool-call delta was emitted, including a streamed fragment.
     tool_emitted: bool,
     /// The parser errored. Later chunks pass through as plain text instead of failing
@@ -2439,6 +2442,12 @@ pub struct ChoiceState {
     parse_error: Option<anyhow::Error>,
     /// Leading JSON document of a structured response, while open.
     structured_json: Option<StructuredJsonDocument>,
+}
+
+#[derive(Default)]
+struct BufferedKimiNativeToolCall {
+    name: Option<String>,
+    arguments: String,
 }
 
 impl ChoiceState {
@@ -2610,6 +2619,7 @@ impl ChoiceState {
             pending_tool_calls: HashSet::new(),
             parser_call_completion: HashMap::new(),
             pending_parsed_tool_calls: HashMap::new(),
+            pending_kimi_native_tool_calls: HashMap::new(),
             tool_emitted: false,
             failed: false,
             parse_error: None,
@@ -3045,6 +3055,7 @@ impl ChoiceState {
         self.message_boundaries.push(boundary);
         match delta {
             UnifiedParserEvent::MessageStart(_) | UnifiedParserEvent::MessageEnd => {}
+            UnifiedParserEvent::ToolCallAbandoned { .. } => {}
             UnifiedParserEvent::Text(text) => {
                 choice.delta.content = Some(ChatCompletionMessageContent::Text(text));
             }
@@ -3053,11 +3064,19 @@ impl ChoiceState {
             }
             UnifiedParserEvent::ToolCall(call) => {
                 let parser_index = call.tool_index + self.tool_index_offset;
+                let allocation = if self.family == KIMI_K3_UNIFIED_FAMILY
+                    && matches!(self.tool_output_mode, UnifiedToolOutputMode::Native)
+                {
+                    ToolIndexAllocation::Sequential
+                } else {
+                    ToolIndexAllocation::PreserveSource
+                };
                 let tool_index = stable_tool_index(
                     parser_index,
                     &mut self.parser_tool_indices,
                     &self.opened_calls,
                     &mut self.next_tool_index,
+                    allocation,
                 );
                 self.tool_emitted = true;
                 let complete = self
@@ -3114,6 +3133,16 @@ impl ChoiceState {
         emit_tool_calls: bool,
         finish_reason: Option<FinishReason>,
     ) -> Vec<ChatChoiceStream> {
+        let only_abandonment = finish_reason.is_none()
+            && deltas.len() == 1
+            && matches!(
+                deltas.first(),
+                Some(UnifiedParserEvent::ToolCallAbandoned { .. })
+            );
+        let deltas = self.complete_only_kimi_native_tool_calls(deltas);
+        if only_abandonment {
+            return Vec::new();
+        }
         self.message_boundaries.clear();
         let terminal_tool_call_delta = finish_reason_closes_tool_calls(finish_reason.as_ref());
         // Queued reasoning belongs to its earlier source response. Coalescing it
@@ -3131,11 +3160,12 @@ impl ChoiceState {
         for (position, delta) in deltas.into_iter().enumerate() {
             // Muse Spark boundaries feed the Responses API through the sidecar.
             // Other families must not create empty chunks for optional metadata.
-            if self.family != MUSE_SPARK_UNIFIED_FAMILY
-                && matches!(
-                    delta,
-                    UnifiedParserEvent::MessageStart(_) | UnifiedParserEvent::MessageEnd
-                )
+            if matches!(delta, UnifiedParserEvent::ToolCallAbandoned { .. })
+                || (self.family != MUSE_SPARK_UNIFIED_FAMILY
+                    && matches!(
+                        delta,
+                        UnifiedParserEvent::MessageStart(_) | UnifiedParserEvent::MessageEnd
+                    ))
             {
                 continue;
             }
@@ -3304,6 +3334,54 @@ impl ChoiceState {
         choices
     }
 
+    fn complete_only_kimi_native_tool_calls(
+        &mut self,
+        deltas: Vec<UnifiedParserEvent>,
+    ) -> Vec<UnifiedParserEvent> {
+        if self.family != KIMI_K3_UNIFIED_FAMILY
+            || !matches!(self.tool_output_mode, UnifiedToolOutputMode::Native)
+        {
+            return deltas;
+        }
+
+        let mut ready = Vec::with_capacity(deltas.len());
+        for delta in deltas {
+            let mut call = match delta {
+                UnifiedParserEvent::ToolCall(call) => call,
+                UnifiedParserEvent::ToolCallAbandoned { tool_index } => {
+                    self.pending_kimi_native_tool_calls.remove(&tool_index);
+                    continue;
+                }
+                other => {
+                    ready.push(other);
+                    continue;
+                }
+            };
+            let index = call.tool_index;
+            let completed = {
+                let buffered = self
+                    .pending_kimi_native_tool_calls
+                    .entry(index)
+                    .or_default();
+                if let Some(name) = call.name.take() {
+                    buffered.name = Some(name);
+                }
+                buffered.arguments.push_str(&call.arguments);
+                call.complete.then(|| {
+                    self.pending_kimi_native_tool_calls
+                        .remove(&index)
+                        .expect("completed Kimi call has a buffer")
+                })
+            };
+            if let Some(buffered) = completed {
+                call.name = buffered.name.or(call.name);
+                call.arguments = buffered.arguments;
+                ready.push(UnifiedParserEvent::ToolCall(call));
+            }
+        }
+        ready
+    }
+
     pub(crate) fn unterminated_finish_reason(&self) -> Option<FinishReason> {
         self.normalize_finish_reason(Some(FinishReason::Stop))
             .filter(|reason| *reason == FinishReason::Length || *reason == FinishReason::ToolCalls)
@@ -3390,23 +3468,33 @@ fn finish_reason_closes_tool_calls(finish_reason: Option<&FinishReason>) -> bool
     )
 }
 
+#[derive(Clone, Copy)]
+enum ToolIndexAllocation {
+    PreserveSource,
+    Sequential,
+}
+
 fn stable_tool_index(
     source_index: usize,
     indices: &mut HashMap<usize, usize>,
     opened_calls: &HashSet<usize>,
     next_tool_index: &mut usize,
+    allocation: ToolIndexAllocation,
 ) -> usize {
     if let Some(tool_index) = indices.get(&source_index) {
         return *tool_index;
     }
-    let tool_index = if opened_calls.contains(&source_index) {
-        let mut candidate = *next_tool_index;
-        while opened_calls.contains(&candidate) {
-            candidate += 1;
+    let tool_index = match allocation {
+        ToolIndexAllocation::PreserveSource if !opened_calls.contains(&source_index) => {
+            source_index
         }
-        candidate
-    } else {
-        source_index
+        ToolIndexAllocation::PreserveSource | ToolIndexAllocation::Sequential => {
+            let mut candidate = *next_tool_index;
+            while opened_calls.contains(&candidate) {
+                candidate += 1;
+            }
+            candidate
+        }
     };
     indices.insert(source_index, tool_index);
     *next_tool_index = (*next_tool_index).max(tool_index + 1);
@@ -3421,7 +3509,13 @@ fn normalize_passthrough_tool_call(
     types_emitted: &mut HashSet<usize>,
     next_tool_index: &mut usize,
 ) -> usize {
-    let tool_index = stable_tool_index(call.index as usize, indices, opened_calls, next_tool_index);
+    let tool_index = stable_tool_index(
+        call.index as usize,
+        indices,
+        opened_calls,
+        next_tool_index,
+        ToolIndexAllocation::PreserveSource,
+    );
     if call.id.is_some() && !ids_emitted.insert(tool_index) {
         call.id = None;
     }
@@ -7101,6 +7195,100 @@ pub(crate) mod tests {
             arguments: arguments.to_string(),
             complete: false,
         })
+    }
+
+    #[test]
+    fn native_kimi_calls_wait_for_completion_and_receive_compact_public_indices() {
+        let mut state = ChoiceState::new(
+            KIMI_K3_UNIFIED_FAMILY,
+            &[],
+            UnifiedParserStartingState::None,
+            UnifiedToolOutputMode::Native,
+            true,
+            ArgumentFraming::default(),
+        )
+        .unwrap();
+        let base = empty_choice(0);
+        let before_retry = state.choices_for(
+            &base,
+            vec![
+                partial_call_delta(0, Some("abandoned"), "{\"partial\":"),
+                UnifiedParserEvent::Text("assistant text still streams".into()),
+            ],
+            true,
+            None,
+        );
+        assert_eq!(before_retry.len(), 1);
+        assert_eq!(
+            before_retry[0].delta.content,
+            Some(ChatCompletionMessageContent::Text(
+                "assistant text still streams".into()
+            ))
+        );
+        assert!(before_retry[0].delta.tool_calls.is_none());
+        assert!(state.opened_calls.is_empty());
+        assert_eq!(state.next_tool_index, 0);
+        assert_eq!(state.pending_kimi_native_tool_calls.len(), 1);
+
+        let abandoned = state.choices_for(
+            &base,
+            vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 0 }],
+            true,
+            None,
+        );
+        assert!(abandoned.is_empty());
+        assert!(state.pending_kimi_native_tool_calls.is_empty());
+
+        let completed = state.choices_for(
+            &base,
+            vec![
+                partial_call_delta(8, Some("retry"), "{\"path\":"),
+                call_delta(8, None, "\"ok\"}"),
+            ],
+            true,
+            None,
+        );
+        assert_eq!(completed.len(), 1);
+        let calls = completed[0].delta.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].index, 0, "abandoned parser indices stay private");
+        assert!(calls[0].id.is_some());
+        let function = calls[0].function.as_ref().unwrap();
+        assert_eq!(function.name.as_deref(), Some("retry"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(function.arguments.as_deref().unwrap())
+                .unwrap(),
+            serde_json::json!({"path":"ok"})
+        );
+        assert_eq!(state.opened_calls, HashSet::from([0]));
+    }
+
+    #[test]
+    fn other_families_keep_streaming_incomplete_tool_call_deltas() {
+        let mut state = test_state();
+        let choices = state.choices_for(
+            &empty_choice(0),
+            vec![partial_call_delta(4, Some("get_weather"), "{\"city\":")],
+            true,
+            None,
+        );
+        assert_eq!(choices.len(), 1);
+        let call = &choices[0].delta.tool_calls.as_ref().unwrap()[0];
+        let function = call.function.as_ref().unwrap();
+        assert_eq!(function.name.as_deref(), Some("get_weather"));
+        assert_eq!(function.arguments.as_deref(), Some("{\"city\":"));
+    }
+
+    #[test]
+    fn abandoned_call_does_not_create_an_empty_non_kimi_choice() {
+        let mut state = test_state();
+        let choices = state.choices_for(
+            &empty_choice(0),
+            vec![UnifiedParserEvent::ToolCallAbandoned { tool_index: 4 }],
+            true,
+            None,
+        );
+        assert!(choices.is_empty());
     }
 
     fn test_state() -> ChoiceState {
@@ -11584,6 +11772,7 @@ pub(crate) mod tests {
             pending_tool_calls: HashSet::new(),
             parser_call_completion: HashMap::new(),
             pending_parsed_tool_calls: HashMap::new(),
+            pending_kimi_native_tool_calls: HashMap::new(),
             tool_emitted: false,
             failed: false,
             parse_error: None,
@@ -13540,7 +13729,12 @@ pub(crate) mod tests {
                     eprintln!(
                         "progress {family}/{shape}/guided={guided}/named={named}: {progress:?} final=true"
                     );
-                    if progress != [(true, true), (true, true)] {
+                    let progress_is_valid = if !guided && family == KIMI_K3_UNIFIED_FAMILY {
+                        progress == [(true, false), (true, false)]
+                    } else {
+                        progress.iter().all(|(library, adapter)| library == adapter)
+                    };
+                    if !progress_is_valid {
                         failures.push(format!("{family}/{shape}/{named}: {progress:?}"));
                     }
                 }

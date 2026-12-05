@@ -10633,6 +10633,9 @@ pub mod test_fixtures {
         pub native: String,
         pub arguments: String,
         pub release: Option<Arc<tokio::sync::Semaphore>>,
+        pub split_at: Option<usize>,
+        pub pause_reached: Option<Arc<tokio::sync::Semaphore>>,
+        pub chunk_sizes: Option<Vec<usize>>,
     }
 
     #[async_trait]
@@ -10676,10 +10679,29 @@ pub mod test_fixtures {
                 }
                 _ => self.native.clone(),
             };
+            let parts: Vec<String> = if let Some(chunk_sizes) = &self.chunk_sizes {
+                assert!(self.split_at.is_none());
+                let characters: Vec<char> = raw.chars().collect();
+                assert_eq!(chunk_sizes.iter().sum::<usize>(), characters.len());
+                let mut offset = 0;
+                chunk_sizes
+                    .iter()
+                    .map(|size| {
+                        let end = offset + size;
+                        let part = characters[offset..end].iter().collect();
+                        offset = end;
+                        part
+                    })
+                    .collect()
+            } else if let Some(split_at) = self.split_at {
+                vec![raw[..split_at].to_string(), raw[split_at..].to_string()]
+            } else {
+                raw.chars().map(|character| character.to_string()).collect()
+            };
             let mut chunks = Vec::new();
-            for (index, character) in raw.chars().enumerate() {
+            for (index, part) in parts.into_iter().enumerate() {
                 let response = serde_json::from_value(
-                    serde_json::json!({"id":"replay", "object":"chat.completion.chunk", "created":0,"model":"replay","choices":[{"index":0,"delta":{"role":if index == 0 {Some("assistant")} else {None},"content":character.to_string()},"finish_reason":null}]}),
+                    serde_json::json!({"id":"replay", "object":"chat.completion.chunk", "created":0,"model":"replay","choices":[{"index":0,"delta":{"role":if index == 0 {Some("assistant")} else {None},"content":part},"finish_reason":null}]}),
                 )?;
                 chunks.push(Annotated::from_data(response));
             }
@@ -10688,9 +10710,19 @@ pub mod test_fixtures {
                 .into_iter()
                 .filter_map(|marker| raw.find(marker).map(|at| raw[..at].chars().count()))
                 .collect();
+            let split_at = self.split_at;
+            let pause_reached = self.pause_reached.clone();
             let release = self.release.clone();
             let source = async_stream::stream! {
                 for (index, chunk) in chunks.into_iter().enumerate() {
+                    if split_at.is_some() && index == 1 {
+                        if let Some(reached) = &pause_reached {
+                            reached.add_permits(1);
+                        }
+                        if let Some(release) = &release {
+                            release.acquire().await.expect("replay barrier closed").forget();
+                        }
+                    }
                     if pauses.contains(&index) && let Some(release) = &release {
                         release.acquire().await.expect("replay barrier closed").forget();
                     }
