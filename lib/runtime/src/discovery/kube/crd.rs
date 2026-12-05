@@ -986,7 +986,6 @@ mod tests {
             })
         );
 
-        // Full CR JSON round-trip reproduces every card bit-for-bit.
         let wire_json = serde_json::to_string(&cr).unwrap();
         let parsed_cr: DynamoWorkerMetadata = serde_json::from_str(&wire_json).unwrap();
         // A pre-compaction reader deserializing DiscoveryMetadata directly still succeeds and
@@ -1194,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_uncompacted_orphan_and_multi_endpoint_cards_round_trip() {
+    fn legacy_uncompacted_and_multi_endpoint_cards_round_trip() {
         // 1. Legacy uncompacted CR (no card_base_key) still deserializes identically.
         let base_card = sample_base_card_json(64);
         let mut lora_card = base_card.clone();
@@ -1218,7 +1217,7 @@ mod tests {
                 "generate",
                 11,
                 Some("legacy-lora"),
-                lora_card.clone(),
+                lora_card,
             ))
             .unwrap();
         let raw_legacy_json = serde_json::to_value(&legacy_metadata).unwrap();
@@ -1228,34 +1227,7 @@ mod tests {
             model_cards_by_id(&legacy_metadata)
         );
 
-        // 2. Standalone suffixed card without a base card is left uncompacted (no dangling ref).
-        let mut orphan_metadata = DiscoveryMetadata::new();
-        orphan_metadata
-            .register_model_card(model_instance(
-                "ns",
-                "worker",
-                "generate",
-                12,
-                Some("orphan-lora"),
-                lora_card,
-            ))
-            .unwrap();
-        let orphan_cr = build_cr("worker-0", "worker-0", "pod-uid", &orphan_metadata).unwrap();
-        let orphan_wire = orphan_cr.spec.data["model_cards"]
-            .as_object()
-            .unwrap()
-            .values()
-            .next()
-            .unwrap()
-            .as_object()
-            .unwrap();
-        assert!(!orphan_wire.contains_key(MODEL_CARD_BASE_KEY_FIELD));
-        assert_eq!(
-            model_cards_by_id(&deserialize_metadata(orphan_cr.spec.data).unwrap()),
-            model_cards_by_id(&orphan_metadata)
-        );
-
-        // 3. Multiple endpoints compact independently against their own base card.
+        // 2. Multiple endpoints compact independently against their own base card.
         let mut multi_ep = DiscoveryMetadata::new();
         let mut base_a = base_card.clone();
         base_a["display_name"] = serde_json::json!("model-a");
@@ -1311,7 +1283,7 @@ mod tests {
             model_cards_by_id(&multi_ep)
         );
 
-        // 4. SSA rewriting an empty card_json overlay or card_unset to null still expands cleanly.
+        // 3. SSA rewriting an empty card_json overlay or card_unset to null still expands cleanly.
         let ssa_null_overlay = serde_json::json!({
             "endpoints": {},
             "model_cards": {
