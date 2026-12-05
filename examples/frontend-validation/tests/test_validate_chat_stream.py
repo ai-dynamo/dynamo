@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 Dynamo contributors
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved
 # SPDX-License-Identifier: Apache-2.0
 
 import json
@@ -44,17 +44,30 @@ class CandidateHandler(BaseHTTPRequestHandler):
 
         if self.path == "/truncated":
             self.wfile.write(
-                sse_event({"choices": [{"delta": {"content": "ok"}, "finish_reason": None}]})
+                sse_event(
+                    {"choices": [{"delta": {"content": "ok"}, "finish_reason": None}]}
+                )
             )
             self.wfile.flush()
             self.close_connection = True
             return
 
         self.wfile.write(
-            sse_event({"choices": [{"delta": {"role": "assistant", "content": None}, "finish_reason": None}]})
+            sse_event(
+                {
+                    "choices": [
+                        {
+                            "delta": {"role": "assistant", "content": None},
+                            "finish_reason": None,
+                        }
+                    ]
+                }
+            )
         )
         self.wfile.write(
-            sse_event({"choices": [{"delta": {"content": "ok"}, "finish_reason": None}]})
+            sse_event(
+                {"choices": [{"delta": {"content": "ok"}, "finish_reason": None}]}
+            )
         )
         self.wfile.write(
             sse_event({"choices": [{"delta": {}, "finish_reason": "stop"}]})
@@ -95,7 +108,9 @@ class ProbeCandidateTest(unittest.TestCase):
             self.probe("/truncated")
 
     def test_wrong_answer_fails(self):
-        with self.assertRaisesRegex(AdmissionCheckError, "did not match expected answer"):
+        with self.assertRaisesRegex(
+            AdmissionCheckError, "did not match expected answer"
+        ):
             self.probe("/complete", expected="different")
 
     def test_non_200_response_fails(self):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-FileCopyrightText: Copyright (c) 2026 Dynamo contributors
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved
 # SPDX-License-Identifier: Apache-2.0
 """Validate that a candidate frontend completes a non-empty chat stream."""
 
@@ -57,7 +57,11 @@ def _post_chat_request(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    connection_class = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    connection_class = (
+        http.client.HTTPSConnection
+        if parsed.scheme == "https"
+        else http.client.HTTPConnection
+    )
     connection = connection_class(parsed.hostname, parsed.port, timeout=timeout)
     try:
         connection.request("POST", path, body=body, headers=headers)
@@ -88,7 +92,9 @@ def probe_candidate(
     try:
         if response.status != 200:
             detail = response.read(4096).decode("utf-8", errors="replace")
-            raise AdmissionCheckError(f"candidate returned HTTP {response.status}: {detail}")
+            raise AdmissionCheckError(
+                f"candidate returned HTTP {response.status}: {detail}"
+            )
 
         while True:
             remaining = deadline - time.monotonic()
@@ -135,7 +141,9 @@ def probe_candidate(
         if not received_done:
             raise AdmissionCheckError("stream ended before [DONE]")
         if finish_reason != "stop":
-            raise AdmissionCheckError(f"expected finish_reason=stop, got {finish_reason!r}")
+            raise AdmissionCheckError(
+                f"expected finish_reason=stop, got {finish_reason!r}"
+            )
         if content.strip() != expected.strip():
             raise AdmissionCheckError(
                 f"visible content {content!r} did not match expected answer {expected!r}"
@@ -147,10 +155,18 @@ def probe_candidate(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", required=True, help="Full candidate /v1/chat/completions URL")
-    parser.add_argument("--model", required=True, help="Model name to send in the probe")
-    parser.add_argument("--expected", required=True, help="Exact short visible answer to require")
-    parser.add_argument("--timeout", type=float, default=10.0, help="Overall stream deadline in seconds")
+    parser.add_argument(
+        "--url", required=True, help="Full candidate /v1/chat/completions URL"
+    )
+    parser.add_argument(
+        "--model", required=True, help="Model name to send in the probe"
+    )
+    parser.add_argument(
+        "--expected", required=True, help="Exact short visible answer to require"
+    )
+    parser.add_argument(
+        "--timeout", type=float, default=10.0, help="Overall stream deadline in seconds"
+    )
     parser.add_argument(
         "--api-key-env",
         default="DYNAMO_API_KEY",
@@ -170,7 +186,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
 
-    print(json.dumps({"status": "pass", "content": result.content, "finish_reason": result.finish_reason}))
+    print(
+        json.dumps(
+            {
+                "status": "pass",
+                "content": result.content,
+                "finish_reason": result.finish_reason,
+            }
+        )
+    )
     return 0
 
 

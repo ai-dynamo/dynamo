@@ -9,6 +9,7 @@ areas:
   - components/src/dynamo/frontend/
   - components/src/dynamo/frontend/tests/
   - examples/chat_templates/
+  - examples/frontend-validation/
   - lib/bindings/python/rust/parsers.rs
   - lib/frontend/generate-format-catalog/
   - lib/frontend/generate-format/
