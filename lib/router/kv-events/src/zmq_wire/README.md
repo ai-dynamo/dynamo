@@ -13,6 +13,10 @@ Rust test fixtures must use `rmp_serde::to_vec_named` or
 `Serializer::with_struct_map()` to produce this shape. Plain
 `rmp_serde::to_vec` encodes structs positionally.
 
+Raw event replay must use named-map serialization. The decoder classifies `BlockStored` provenance before projecting `extra_keys` into routing metadata. The raw `shared_cache_eligible` field is always serialized, including `false`, so replay cannot erase a negative decision after the original keys have been discarded. A supplied `true` value cannot override unsupported provenance.
+
+Known text stores can carry eligibility into the normalized event envelope as `sce`. Unknown identity metadata, multimodal keys, EAGLE tokens, and unnamed nonzero LoRA IDs remain ineligible. Binary extra keys retain the existing exclusion of the affected block and its descendants from GPU indexing. Classification does not otherwise change GPU event acceptance.
+
 ## Positional Events
 
 Array-like events are positional tuples. The parser treats each event as a

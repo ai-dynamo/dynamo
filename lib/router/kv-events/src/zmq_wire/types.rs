@@ -138,6 +138,8 @@ pub enum RawKvEvent {
         /// Session that triggered this store or reuse report.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        /// Always serialized so re-encoding cannot erase a negative eligibility decision.
+        shared_cache_eligible: bool,
     },
     BlockRemoved {
         block_hashes: Vec<BlockHashValue>,
