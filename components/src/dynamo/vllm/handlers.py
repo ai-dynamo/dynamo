@@ -18,7 +18,12 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager, closing, nullcontext
+from contextlib import (
+    AsyncExitStack,
+    aclosing,
+    asynccontextmanager,
+    closing,
+)
 from dataclasses import replace
 from typing import (
     Any,
@@ -3978,7 +3983,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
                 async with (
                     aclosing(generator),
-                    aclosing(_translate_vllm_client_errors(generator, request, request_id)) as translated,
+                    aclosing(
+                        _translate_vllm_client_errors(generator, request, request_id)
+                    ) as translated,
                 ):
                     async for chunk in translated:
                         if first_token:
@@ -4422,7 +4429,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             )
             if return_token_ids and prompt.get("multi_modal_data"):
                 # Expand images to return their positions in the prompt.
-                (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+                (prompt,) = await self.engine_client.renderer.render_cmpl_async(
+                    [prompt]
+                )
 
             async with self._abort_monitor(context, request_id):
                 # nvext.engine_data opt-in: if the client requested
@@ -4677,7 +4686,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 )
                 async with (
                     aclosing(generator),
-                    aclosing(_translate_vllm_client_errors(generator, request, request_id)) as translated,
+                    aclosing(
+                        _translate_vllm_client_errors(generator, request, request_id)
+                    ) as translated,
                 ):
                     async for chunk in translated:
                         yield chunk
