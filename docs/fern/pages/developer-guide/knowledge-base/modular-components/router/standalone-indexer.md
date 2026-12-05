@@ -56,11 +56,15 @@ Multiple indexer replicas can subscribe to the same ZMQ worker endpoints for fau
 
 1. Workers are registered via `--workers` or `/register`. Each ZMQ listener enters `pending` state and begins its initial subscribe/connect attempt in the background.
 2. A 1-second delay biases peer recovery past the slow-joiner window, so the dump covers events that may have occurred before a fresh listener can safely start draining.
-3. The indexer fetches a `/dump` from the first reachable peer in `--peers`.
+3. The indexer tries peers in `--peers` order until it accepts a `/dump`.
 4. Dump events populate the radix tree. For translated SGLang sources, normalization state and the raw-event cursor are restored before live ingestion.
 5. After recovery completes, the ready gate opens. Any listener whose initial ZMQ connect has already succeeded transitions to `active` and begins draining buffered events; listeners for workers that are still down remain `pending` until they connect.
 
-If no peers are reachable, the indexer starts with an empty state.
+A peer is rejected if any dumped partition's `block_size` differs from the local size
+for the same `(model_name, routing_group)`. This check covers every partition before
+importing events or listener state, so rejection preserves existing local data. The
+indexer then tries the next peer. If no peer is accepted, the indexer still completes
+startup.
 
 ### Example: Two-Replica Setup
 

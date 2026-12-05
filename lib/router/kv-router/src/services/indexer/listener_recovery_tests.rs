@@ -570,6 +570,137 @@ async fn source_removal_keeps_recovered_entries_and_metadata_aligned(
 }
 
 #[rstest::rstest]
+#[case::raw(true)]
+#[case::index_only(false)]
+#[tokio::test]
+async fn peer_block_size_mismatch_preserves_local_state(#[case] raw: bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let context = zmq::Context::new();
+        let publisher = context.socket(zmq::PUB).unwrap();
+        publisher.bind("tcp://127.0.0.1:*").unwrap();
+        let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
+        let cancel = CancellationToken::new();
+        let donor = Arc::new(AppState::new_with_cancel_token(1, cancel.clone()).unwrap());
+        register(&donor.registry, &endpoint, true).await;
+        registered_listener(&donor.registry, &endpoint)
+            .apply_live_batch(
+                0,
+                &wire(json!({
+                    "type": "BlockStored", "block_hashes": [100], "token_ids": [1, 1, 1, 1],
+                    "block_size": 4, "cache_salt": "tenant"
+                })),
+            )
+            .await
+            .unwrap();
+        let local = Arc::new(AppState::new_with_cancel_token(1, cancel.clone()).unwrap());
+        local
+            .registry
+            .register(
+                2,
+                endpoint.clone(),
+                0,
+                "model".into(),
+                "default".into(),
+                8,
+                None,
+                true,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let mut live = registered_worker_listener(&local.registry, 2, &endpoint);
+        live.apply_live_batch(
+            7,
+            &wire(json!({
+                "type": "BlockStored", "block_hashes": [200], "token_ids": vec![2; 8],
+                "block_size": 8, "cache_salt": "tenant"
+            })),
+        )
+        .await
+        .unwrap();
+        let hashes = compute_block_hash_for_seq(
+            &[2; 8],
+            8,
+            BlockHashOptions {
+                cache_namespace: Some("tenant"),
+                ..Default::default()
+            },
+        );
+        live.indexer.dump_events().await.unwrap();
+        assert_eq!(
+            live.indexer
+                .find_matches(hashes.clone())
+                .await
+                .unwrap()
+                .scores
+                .get(&WorkerWithDpRank::new(2, 0)),
+            Some(&1)
+        );
+        let before = local.registry.dump_with_normalization().await.unwrap();
+        let mut urls = Vec::new();
+        let mut servers = Vec::new();
+        for state in [donor, local.clone()] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}", listener.local_addr().unwrap()));
+            let server_cancel = cancel.clone();
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, create_router(state))
+                    .with_graceful_shutdown(server_cancel.cancelled_owned())
+                    .await
+                    .unwrap();
+            }));
+        }
+        let client = reqwest::Client::new();
+        let error = crate::services::indexer::recovery::try_recover_from_peer(
+            &client,
+            &urls[0],
+            local.registry.index(),
+            raw.then_some(&local.registry),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("block size mismatch"), "{error}");
+        assert_eq!(
+            local.registry.dump_with_normalization().await.unwrap(),
+            before
+        );
+        assert!(local.registry.recovered.lock().is_empty());
+        assert!(local.registry.legacy_recovered.lock().is_empty());
+        assert_eq!(live.watermark.load(Ordering::Acquire), 7);
+
+        let next = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
+        crate::services::indexer::recovery::try_recover_from_peer(
+            &client,
+            &urls[1],
+            next.index(),
+            Some(&next),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next.dump_with_normalization().await.unwrap(), before);
+        live.apply_live_batch(8, &wire(json!(["BlockRemoved", [200], "GPU"])))
+            .await
+            .unwrap();
+        live.indexer.dump_events().await.unwrap();
+        assert!(
+            live.indexer
+                .find_matches(hashes)
+                .await
+                .unwrap()
+                .scores
+                .is_empty()
+        );
+        cancel.cancel();
+        for server in servers {
+            server.await.unwrap();
+        }
+    })
+    .await
+    .expect("incompatible recovery preserves a valid local snapshot");
+}
+
+#[rstest::rstest]
 #[case::registered_before_snapshot(true)]
 #[case::registered_after_snapshot(false)]
 #[tokio::test]

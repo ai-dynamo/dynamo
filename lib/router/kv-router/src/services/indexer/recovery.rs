@@ -99,19 +99,37 @@ async fn apply_dump(
             }
         }
     }
-    let _registration = registry.lock_lifecycle().await;
+    let registration = registry.lock_lifecycle().await;
     if let Some(listeners) = listeners {
         listeners.ensure_recovery_can_start()?;
     }
+    // Validate every partition before creating indexers or importing any peer state.
+    let dump = dump
+        .into_iter()
+        .map(|(map_key, entry)| {
+            let (model_name, routing_group) = map_key
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("invalid dump key format: {map_key}"))?;
+            let key = RoutingPartitionId::new(model_name, routing_group);
+            if let Some(local_size) = registry.block_size(&key) {
+                anyhow::ensure!(
+                    local_size == entry.block_size,
+                    "peer block size mismatch for {map_key}: local={local_size}, peer={}",
+                    entry.block_size
+                );
+            }
+            Ok((key, entry))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let dump = dump
+        .into_iter()
+        .map(|(key, entry)| {
+            let indexer = registry.claim(&registration, &key, entry.block_size)?;
+            Ok((key, entry, indexer))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut total_events = 0usize;
-    for (map_key, entry) in dump {
-        let (model_name, routing_group) = map_key
-            .split_once(':')
-            .ok_or_else(|| anyhow::anyhow!("invalid dump key format: {map_key}"))?;
-
-        let key = RoutingPartitionId::new(model_name, routing_group);
-
-        let indexer = registry.get_or_create_indexer(key.clone(), entry.block_size);
+    for (key, entry, indexer) in dump {
         if let Some(listeners) = listeners {
             let recovered: std::collections::HashSet<_> = entry
                 .normalization_state
@@ -149,4 +167,63 @@ async fn apply_dump(
 
     tracing::info!(total_events, "applied dump events from peer");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynamo_kv_events::residency::StorageTier;
+    use dynamo_kv_indexer::testing::store_event;
+
+    #[rstest::rstest]
+    #[case::raw(true)]
+    #[case::index_only(false)]
+    #[tokio::test]
+    async fn peer_block_size_preflight_checks_all_partitions(#[case] raw: bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let dump: HashMap<_, _> = ["one:default", "two:default", "three:default"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        name.to_owned(),
+                        DumpEntry {
+                            block_size: 4,
+                            events: vec![store_event(1, 0, 0, &[], &[11], StorageTier::Device)],
+                            normalization_state: vec![],
+                        },
+                    )
+                })
+                .collect();
+            // Put the mismatch last in this map's iteration order to catch partial imports.
+            let keys: Vec<_> = dump
+                .keys()
+                .map(|name| {
+                    let (model, group) = name.split_once(':').unwrap();
+                    RoutingPartitionId::new(model, group)
+                })
+                .collect();
+            let local = WorkerRegistry::new(1);
+            let existing = local.get_or_create_indexer(keys[0].clone(), 4);
+            existing
+                .apply_event_routed(store_event(2, 0, 0, &[], &[22], StorageTier::Device))
+                .await
+                .unwrap();
+            let before = serde_json::to_value(existing.dump_events().await.unwrap()).unwrap();
+            local.get_or_create_indexer(keys[2].clone(), 8);
+            let error = apply_dump(dump, local.index(), raw.then_some(&local))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("block size mismatch"), "{error}");
+            assert_eq!(local.index().len(), 2);
+            assert!(!local.index().contains(&keys[1]));
+            assert_eq!(
+                serde_json::to_value(existing.dump_events().await.unwrap()).unwrap(),
+                before
+            );
+            assert!(local.recovered.lock().is_empty());
+            assert!(local.legacy_recovered.lock().is_empty());
+        })
+        .await
+        .expect("partition validation completes without partial recovery");
+    }
 }
