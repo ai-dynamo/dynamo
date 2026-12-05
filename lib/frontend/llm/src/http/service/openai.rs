@@ -4528,6 +4528,12 @@ impl SingleToolCallFilter {
                             .function
                             .as_ref()
                             .and_then(|function| function.name.as_ref())
+                            .or_else(|| {
+                                tool_call
+                                    .custom
+                                    .as_ref()
+                                    .and_then(|custom| custom.name.as_ref())
+                            })
                             .is_some_and(|name| !name.is_empty());
                         candidate.fragments.push(tool_call);
                     }

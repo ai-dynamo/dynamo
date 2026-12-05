@@ -392,6 +392,20 @@ fn tool_call(
 /// Stream `script` for a request with `parallel_tool_calls: false` and return
 /// the tool calls the client receives, as `index:id:name:arguments` per frame.
 async fn single_tool_wire_calls(script: Vec<NvCreateChatCompletionStreamResponse>) -> Vec<String> {
+    single_tool_wire_calls_with_tools(
+        script,
+        json!([
+            {"type": "function", "function": {"name": "get_weather"}},
+            {"type": "function", "function": {"name": "get_time"}},
+        ]),
+    )
+    .await
+}
+
+async fn single_tool_wire_calls_with_tools(
+    script: Vec<NvCreateChatCompletionStreamResponse>,
+    tools: serde_json::Value,
+) -> Vec<String> {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
         .port(port)
@@ -436,10 +450,7 @@ async fn single_tool_wire_calls(script: Vec<NvCreateChatCompletionStreamResponse
         "model": MODEL,
         "messages": [{"role": "user", "content": "hi"}],
         "stream": true,
-        "tools": [
-            {"type": "function", "function": {"name": "get_weather"}},
-            {"type": "function", "function": {"name": "get_time"}},
-        ],
+        "tools": tools,
         "parallel_tool_calls": false,
     });
     let body = client
@@ -472,8 +483,14 @@ async fn single_tool_wire_calls(script: Vec<NvCreateChatCompletionStreamResponse
                 "{}:{}:{}:{}",
                 call["index"],
                 call["id"].as_str().unwrap_or("-"),
-                call["function"]["name"].as_str().unwrap_or("-"),
-                call["function"]["arguments"].as_str().unwrap_or("-"),
+                call["function"]["name"]
+                    .as_str()
+                    .or(call["custom"]["name"].as_str())
+                    .unwrap_or("-"),
+                call["function"]["arguments"]
+                    .as_str()
+                    .or(call["custom"]["input"].as_str())
+                    .unwrap_or("-"),
             ));
         }
     }
@@ -517,4 +534,23 @@ async fn single_tool_call_falls_back_when_the_stream_ends_without_a_finish_reaso
     ])
     .await;
     assert_eq!(calls, ["0:call_2:get_time:{}"]);
+}
+
+/// Custom-tool calls reach the filter with their name in `custom.name`.
+#[tokio::test]
+async fn single_tool_call_forwards_a_custom_tool_call() {
+    let calls = single_tool_wire_calls_with_tools(
+        vec![
+            tool_call(
+                0,
+                Some("call_1"),
+                Some("run_python"),
+                Some(r#"{"input":"print(1)"}"#),
+            ),
+            finish(FinishReason::ToolCalls),
+        ],
+        json!([{"type": "custom", "custom": {"name": "run_python", "format": {"type": "text"}}}]),
+    )
+    .await;
+    assert_eq!(calls, ["0:call_1:run_python:print(1)"]);
 }
