@@ -19,12 +19,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Awaitable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import (
-    AsyncExitStack,
-    aclosing,
-    asynccontextmanager,
-    closing,
-)
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, closing
 from dataclasses import replace
 from typing import (
     Any,
