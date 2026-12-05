@@ -22,7 +22,7 @@ media-ffmpeg = [
 ]
 # Per-image token counts for multimodal-aware KV routing. dynamo-llm forwards its own
 # mm-routing feature here.
-mm-routing = ["dep:dynamo-multimodal"]
+mm-routing = []
 # Exports the `test_fixtures` module that dynamo-llm's HTTP tests reuse.
 testing = []
 # Compiles the media tests that need a NIXL installation.
@@ -112,10 +112,10 @@ memfile = { version = "0.3.2", optional = true }
 tokio-rayon = { version = "2" }
 ndarray = { version = "0.16" }
 
-# Metadata-only image planners for the families in mm_routing/dmm.rs; routing
-# needs no parallel pixel processing. Pinned exactly: image token counts can
-# change between releases, so re-check a bump against transformers.
-dynamo-multimodal = { version = "=0.2.28", default-features = false, optional = true }
+# Bounded media fetching and metadata-only image planners. Pinned exactly: image
+# token counts can change between releases, so re-check a bump against transformers.
+# Pin the HTTP error-source fix until it is released: ai-dynamo/frontend-crates#735.
+dynamo-multimodal = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "10118146a8be2fada3ca79e9905a02d637dc4f44", default-features = false, features = ["fetch"] }
 
 [dev-dependencies]
 dynamo-admission = { workspace = true }
