@@ -154,7 +154,7 @@ fn replay_spec(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_aggregated(
+pub(crate) fn run_aggregated(
     args: MockerConfig,
     router_config: Option<ReplayKvRouterConfig>,
     prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
@@ -294,7 +294,7 @@ fn run_kv_composition(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_disaggregated(
+pub(crate) fn run_disaggregated(
     config: OfflineDisaggReplayConfig,
     router_config: Option<ReplayKvRouterConfig>,
     prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
@@ -719,44 +719,6 @@ pub(crate) fn simulate_agentic_trace_workload(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn simulate_agentic_trace_workload_disagg(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<ReplayKvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    agentic_options: crate::replay::AgenticReplayOptions,
-    sla: SlaThresholds,
-    scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
-    telemetry: Option<ReplayTelemetryOptions>,
-) -> Result<TraceSimulationReport> {
-    let config = config.normalized()?;
-    let driver = agentic_options.into_driver(
-        trace,
-        config.prefill_args.block_size,
-        router_mode == ReplayRouterMode::KvRouter,
-        agentic_lanes,
-        max_sim_time_ms,
-    )?;
-    run_disaggregated(
-        config,
-        router_config,
-        prefill_load_estimator,
-        ReplayRuntimeInput::Workload(driver),
-        None,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_trace_disagg_with_scaling_policy(
     config: OfflineDisaggReplayConfig,
     router_config: Option<ReplayKvRouterConfig>,
@@ -885,44 +847,6 @@ pub(crate) fn simulate_trace_workload_disagg_with_capture_options(
         sla,
         None,
         None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn simulate_concurrency_workload_disagg_with_scaling_policy(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<ReplayKvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: Trace,
-    max_in_flight: usize,
-    router_mode: ReplayRouterMode,
-    accumulate_session_deltas: bool,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-    scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
-    telemetry: Option<ReplayTelemetryOptions>,
-) -> Result<TraceSimulationReport> {
-    let config = config.normalized()?;
-    let driver = concurrency_workload_driver(
-        trace,
-        config.prefill_args.block_size,
-        max_in_flight,
-        router_mode,
-        accumulate_session_deltas,
-    )?;
-    run_disaggregated(
-        config,
-        router_config,
-        prefill_load_estimator,
-        ReplayRuntimeInput::Workload(driver),
-        Some(max_in_flight),
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
     )
 }
 

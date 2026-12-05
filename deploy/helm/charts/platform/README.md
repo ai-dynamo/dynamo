@@ -218,9 +218,9 @@ this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
 #### Dependency compatibility
 
-##### AISimulate 0.15.0.dev202611230000000114
+##### AISimulate 0.15.0.dev202612010000000115
 
-**Change:** Dynamo now pins AISimulate `0.15.0.dev202611230000000114`, replacing
+**Change:** Dynamo now pins AISimulate `0.15.0.dev202612010000000115`, replacing
 `0.15.0.dev202611130000000104`. Planner, the DGDR profiler, and mocker workers run the AISimulate
 that their image installs. On `b200_sxm`, `b300_sxm`, `gb200`, `gb300`, `h100_sxm`, `h200_sxm`,
 `l40s`, and `rtx_pro_6000_server`, the new release accepts these backend versions:
@@ -237,6 +237,13 @@ execution profile loads only when the pinned release compiles the same engine as
 the profile, so profiles generated with the old pin can fail to load, although both releases use
 engine spec schema version 30.
 
+The new release no longer packages its operation-latency tables. The first process in a container
+that needs them downloads them from the public Hugging Face dataset `ai-dynamo/aisim-data`, at the
+revision the release pins, into `AISIM_DATA_CACHE` (default `~/.cache/aisim`), and verifies their
+hashes. The download is about 250 MiB, and the tables that the process then writes next to it take
+about 250 MiB more. Later processes that share the cache make no network call. Without the tables
+and without network access, the process fails with `MissingDataError`.
+
 **Affected:**
 
 - Planner configurations whose `ais_perf_model` entries set a `backend_version` that the new
@@ -244,6 +251,8 @@ engine spec schema version 30.
 - Planner configurations that load an execution-profile dataset generated with the old pin. Loading
   can fail with `compiled baseline differs from the profile basis`.
 - Mocker workers whose `--ais-perf-model` sets a version that the new release no longer accepts.
+- Planner, DGDR profiler, and mocker Pods that use an AISimulate performance model and cannot reach
+  `huggingface.co`.
 
 **Action:**
 
@@ -265,6 +274,10 @@ engine spec schema version 30.
    This field selects AISimulate performance data. It does not upgrade the inference engine. The
    new release has no data for the versions that it no longer accepts. If your workers keep such a
    version, select the accepted version that is closest to it.
+3. Where those Pods cannot reach `huggingface.co`, download the dataset revision that the release
+   pins on a host that can, mount it into the Pods, and set `AISIM_OP_LATENCY_LOCAL` to that
+   directory. `AISIM_DATA_CACHE` must still be writable. To keep the download across Pod restarts
+   elsewhere, point `AISIM_DATA_CACHE` at a persistent volume.
 
 **Existing deployments:** A running DGD keeps the AISimulate version of the images that it names
 until you change those images. An operator upgrade alone moves new profiling work to the new pin:
