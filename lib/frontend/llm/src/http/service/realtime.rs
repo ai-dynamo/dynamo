@@ -551,7 +551,10 @@ where
             .await;
             continue;
         };
-        match state.manager().get_realtime_engine(model_name) {
+        match state
+            .manager()
+            .get_engine::<dynamo_discovery::engine_kind::Realtime>(model_name)
+        {
             Ok(engine) => return Some((engine, session_update)),
             Err(ModelManagerError::ModelNotFound(_)) => {
                 send_error_event(

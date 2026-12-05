@@ -49,7 +49,11 @@ async fn wait_for_health(port: u16) {
 fn register_echo(service: &HttpService) {
     service
         .model_manager()
-        .add_realtime_model(ECHO_MODEL, "0", Arc::new(EchoBidirectionalEngine))
+        .add_model::<dynamo_discovery::engine_kind::Realtime>(
+            ECHO_MODEL,
+            "0",
+            Arc::new(EchoBidirectionalEngine),
+        )
         .expect("register echo realtime engine");
 }
 

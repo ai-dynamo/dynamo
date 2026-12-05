@@ -169,7 +169,7 @@ impl TestService {
             .expect("failed to enable transcription endpoint");
         service
             .model_manager()
-            .add_transcriptions_model(MODEL, "0", engine)
+            .add_model::<dynamo_discovery::engine_kind::Transcriptions>(MODEL, "0", engine)
             .expect("failed to register transcription model");
         assert!(
             service.model_manager().register_alias(ALIAS, MODEL),

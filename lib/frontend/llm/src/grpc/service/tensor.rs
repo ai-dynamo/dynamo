@@ -91,7 +91,7 @@ pub async fn tensor_response_stream(
     // todo - error handling should be more robust
     let engine = state
         .manager()
-        .get_tensor_engine(model)
+        .get_engine::<dynamo_discovery::engine_kind::Tensor>(model)
         .map_err(|e| match e {
             dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                 Status::unavailable("model temporarily unavailable")

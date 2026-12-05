@@ -14,7 +14,7 @@ use rand::Rng;
 use serde::Serialize;
 
 use super::ModelManagerError;
-use super::worker_set::WorkerSet;
+use super::worker_set::{EngineKind, WorkerSet, engine_kind};
 use crate::chat_input::ChatInputPolicy;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_model_card::local_model::runtime_config::{
@@ -24,18 +24,8 @@ use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_preprocessor::OpenAIPreprocessor;
 
-use crate::types::{
-    RealtimeBidirectionalEngine,
-    generic::tensor::TensorStreamingEngine,
-    openai::{
-        audios::OpenAIAudiosStreamingEngine,
-        chat_completions::OpenAIChatCompletionsStreamingEngine,
-        classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
-        embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
-        images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
-        rerank::OpenAIRerankStreamingEngine, transcriptions::OpenAITranscriptionsStreamingEngine,
-        videos::OpenAIVideosStreamingEngine,
-    },
+use crate::types::openai::{
+    chat_completions::OpenAIChatCompletionsStreamingEngine, generate::GenerateStreamingEngine,
 };
 
 const SYSTEMONE_MAX_QUESTIONS: usize = 128;
@@ -284,121 +274,18 @@ impl Model {
             .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
     }
 
-    /// Check if any WorkerSet has a chat engine.
-    pub fn has_chat_engine(&self) -> bool {
+    /// Check if any WorkerSet has an engine of kind `K`.
+    pub fn has_engine<K: EngineKind>(&self) -> bool {
         self.worker_sets
             .load()
             .values()
-            .any(|worker_set| worker_set.has_chat_engine())
+            .any(|worker_set| worker_set.has_engine::<K>())
     }
 
-    /// Check if any WorkerSet has a completions engine.
-    pub fn has_completions_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_completions_engine())
-    }
-
-    /// Check if any WorkerSet has an embeddings engine.
-    pub fn has_embeddings_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_embeddings_engine())
-    }
-
-    /// Check if any WorkerSet has a classify engine.
-    pub fn has_classify_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_classify_engine())
-    }
-
-    /// Check if any WorkerSet has a pooling engine.
-    pub fn has_pooling_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_pooling_engine())
-    }
-
-    /// Check if any WorkerSet has a rerank engine.
-    pub fn has_rerank_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_rerank_engine())
-    }
-
-    /// Check if any WorkerSet has a tensor engine.
-    pub fn has_tensor_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_tensor_engine())
-    }
-
-    /// Check if any WorkerSet has an images engine.
-    pub fn has_images_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_images_engine())
-    }
-
-    /// Check if any WorkerSet has a videos engine.
-    pub fn has_videos_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_videos_engine())
-    }
-
-    /// Check if any WorkerSet has an audios engine.
-    pub fn has_audios_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_audios_engine())
-    }
-
-    /// Check if any WorkerSet has a transcriptions engine.
-    pub fn has_transcriptions_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_transcriptions_engine())
-    }
-
-    /// Check if any WorkerSet has a realtime engine.
-    pub fn has_realtime_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_realtime_engine())
-    }
-
-    /// Check if any WorkerSet has a generate engine.
-    pub fn has_generate_engine(&self) -> bool {
-        self.worker_sets
-            .load()
-            .values()
-            .any(|worker_set| worker_set.has_generate_engine())
-    }
-
-    /// Check whether a chat worker also advertises `capability`.
-    fn has_chat_engine_for_capability(&self, capability: &str) -> bool {
+    /// Check whether a worker with an engine of kind `K` also advertises `capability`.
+    pub(crate) fn has_engine_for_capability<K: EngineKind>(&self, capability: &str) -> bool {
         self.worker_sets.load().values().any(|worker_set| {
-            worker_set.has_chat_engine() && worker_set.supports_runtime_capability(capability)
-        })
-    }
-
-    /// Check whether a Generate worker also advertises `capability`.
-    pub(crate) fn has_generate_engine_for_capability(&self, capability: &str) -> bool {
-        self.worker_sets.load().values().any(|worker_set| {
-            worker_set.has_generate_engine() && worker_set.supports_runtime_capability(capability)
+            worker_set.has_engine::<K>() && worker_set.supports_runtime_capability(capability)
         })
     }
 
@@ -668,46 +555,9 @@ impl Model {
 
     // -- Engine accessors: select a WorkerSet, return its engine --
 
-    pub(crate) fn get_chat_engine(
-        &self,
-    ) -> Result<OpenAIChatCompletionsStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.chat_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_chat_engine()))
-    }
-
-    pub(crate) fn get_embeddings_engine(
-        &self,
-    ) -> Result<OpenAIEmbeddingsStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.embeddings_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_embeddings_engine()))
-    }
-
-    pub(crate) fn get_classify_engine(
-        &self,
-    ) -> Result<OpenAIClassifyStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.classify_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_classify_engine()))
-    }
-
-    pub(crate) fn get_pooling_engine(
-        &self,
-    ) -> Result<OpenAIPoolingStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.pooling_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_pooling_engine()))
-    }
-
-    pub(crate) fn get_rerank_engine(
-        &self,
-    ) -> Result<OpenAIRerankStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.rerank_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_rerank_engine()))
-    }
-
-    pub(crate) fn get_images_engine(
-        &self,
-    ) -> Result<OpenAIImagesStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.images_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_images_engine()))
+    pub(crate) fn get_engine<K: EngineKind>(&self) -> Result<K::Engine, ModelManagerError> {
+        self.select_worker_set_with(|ws| K::get(ws).cloned())
+            .ok_or_else(|| self.engine_error(self.has_engine::<K>()))
     }
 
     /// Choose a ready WorkerSet whose admitted members all accept the reference count.
@@ -734,42 +584,9 @@ impl Model {
         });
         if selection.is_none() {
             // Distinguish an unsupported count from an unavailable model.
-            self.get_images_engine()?;
+            self.get_engine::<engine_kind::Images>()?;
         }
         Ok(selection)
-    }
-
-    pub(crate) fn get_videos_engine(
-        &self,
-    ) -> Result<OpenAIVideosStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.videos_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_videos_engine()))
-    }
-
-    pub(crate) fn get_audios_engine(
-        &self,
-    ) -> Result<OpenAIAudiosStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.audios_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_audios_engine()))
-    }
-
-    pub(crate) fn get_transcriptions_engine(
-        &self,
-    ) -> Result<OpenAITranscriptionsStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.transcriptions_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_transcriptions_engine()))
-    }
-
-    pub(crate) fn get_tensor_engine(&self) -> Result<TensorStreamingEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.tensor_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_tensor_engine()))
-    }
-
-    pub(crate) fn get_realtime_engine(
-        &self,
-    ) -> Result<RealtimeBidirectionalEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.realtime_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_realtime_engine()))
     }
 
     /// Select a generate engine and its routing metadata atomically from the
@@ -802,7 +619,9 @@ impl Model {
                         .unwrap_or_default(),
                 })
         })
-        .ok_or_else(|| self.engine_error(self.has_generate_engine_for_capability(capability)))
+        .ok_or_else(|| {
+            self.engine_error(self.has_engine_for_capability::<engine_kind::Generate>(capability))
+        })
     }
 
     pub(crate) fn get_systemone_execution_selection(
@@ -868,21 +687,14 @@ impl Model {
     // -- Combined engine + parsing options (atomically from one WorkerSet) --
 
     /// Keep omission aligned with the selected deployment, including its media-processing peers.
-    pub(crate) fn get_chat_engine_with_image_policy(
-        &self,
-    ) -> Result<ChatEngineSelection, ModelManagerError> {
-        self.get_chat_engine_with_image_policy_for_capability(None)?
-            .ok_or_else(|| self.engine_error(self.has_chat_engine()))
-    }
-
     pub(crate) fn get_chat_engine_with_image_policy_for_capability(
         &self,
         capability: Option<&str>,
     ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
         if let Some(capability) = capability
-            && !self.has_chat_engine_for_capability(capability)
+            && !self.has_engine_for_capability::<engine_kind::Chat>(capability)
         {
-            return if self.has_chat_engine() {
+            return if self.has_engine::<engine_kind::Chat>() {
                 Ok(None)
             } else {
                 Err(self.engine_error(false))
@@ -908,18 +720,20 @@ impl Model {
         )
         .map(Some)
         // A capable WorkerSet existed when the filter passed.
-        .ok_or_else(|| self.engine_error(capability.is_some() || self.has_chat_engine()))
+        .ok_or_else(|| {
+            self.engine_error(capability.is_some() || self.has_engine::<engine_kind::Chat>())
+        })
     }
 
-    pub(crate) fn get_completions_engine_with_parsing(
+    pub(crate) fn get_engine_with_parsing<K: EngineKind>(
         &self,
-    ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
+    ) -> Result<(K::Engine, ParsingOptions), ModelManagerError> {
         self.select_worker_set_with(|ws| {
-            ws.completions_engine
-                .clone()
-                .map(|e| (e, ws.parsing_options()))
+            K::get(ws)
+                .cloned()
+                .map(|engine| (engine, ws.parsing_options()))
         })
-        .ok_or_else(|| self.engine_error(self.has_completions_engine()))
+        .ok_or_else(|| self.engine_error(self.has_engine::<K>()))
     }
 
     // -- Worker monitoring (aggregated across WorkerSets) --
@@ -1094,6 +908,7 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::openai::images::OpenAIImagesStreamingEngine;
     use async_trait::async_trait;
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_frontend_protocols::{Annotated, worker::llm_backend::LLMEngineOutput};
@@ -1335,12 +1150,16 @@ mod tests {
         let model = Model::new("llama".to_string());
         model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
 
-        assert!(model.get_chat_engine().is_err());
-        assert!(model.get_completions_engine_with_parsing().is_err());
-        assert!(model.get_embeddings_engine().is_err());
-        assert!(model.get_images_engine().is_err());
-        assert!(model.get_tensor_engine().is_err());
-        assert!(model.get_realtime_engine().is_err());
+        assert!(model.get_engine::<engine_kind::Chat>().is_err());
+        assert!(
+            model
+                .get_engine_with_parsing::<engine_kind::Completions>()
+                .is_err()
+        );
+        assert!(model.get_engine::<engine_kind::Embeddings>().is_err());
+        assert!(model.get_engine::<engine_kind::Images>().is_err());
+        assert!(model.get_engine::<engine_kind::Tensor>().is_err());
+        assert!(model.get_engine::<engine_kind::Realtime>().is_err());
     }
 
     struct StubChatEngine;
@@ -1381,7 +1200,10 @@ mod tests {
         for native_active in [false, true] {
             standard_tx.send_replace(if native_active { vec![] } else { vec![1] });
             native_tx.send_replace(if native_active { vec![2] } else { vec![] });
-            let selection = model.get_chat_engine_with_image_policy().unwrap();
+            let selection = model
+                .get_chat_engine_with_image_policy_for_capability(None)
+                .unwrap()
+                .unwrap();
             assert!(Arc::ptr_eq(
                 &selection.engine,
                 if native_active {
@@ -1854,8 +1676,8 @@ mod tests {
     fn test_realtime_engine_round_trip() {
         let model = Model::new("realtime-mock".to_string());
         model.add_worker_set("ns1".to_string(), make_realtime_worker_set("ns1"));
-        assert!(model.has_realtime_engine());
-        assert!(model.get_realtime_engine().is_ok());
+        assert!(model.has_engine::<engine_kind::Realtime>());
+        assert!(model.get_engine::<engine_kind::Realtime>().is_ok());
     }
 
     #[test]
@@ -1874,15 +1696,15 @@ mod tests {
         let model = Model::new("llama".to_string());
 
         // Empty model
-        assert!(model.get_chat_engine().is_err());
+        assert!(model.get_engine::<engine_kind::Chat>().is_err());
 
         // Single set (fast path)
         model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-        assert!(model.get_chat_engine().is_err()); // No engine → filtered out
+        assert!(model.get_engine::<engine_kind::Chat>().is_err()); // No engine → filtered out
 
         // Multiple sets (weighted path)
         model.add_worker_set("ns2".to_string(), make_worker_set("ns2", "abc"));
-        assert!(model.get_chat_engine().is_err()); // Still no engines → all filtered out
+        assert!(model.get_engine::<engine_kind::Chat>().is_err()); // Still no engines → all filtered out
     }
 
     #[test]
@@ -1939,8 +1761,12 @@ mod tests {
         model.add_worker_set("ns1".to_string(), ws);
 
         // WorkerSet exists but has 0 workers → selection filtered out → Err
-        assert!(model.get_chat_engine().is_err());
-        assert!(model.get_completions_engine_with_parsing().is_err());
+        assert!(model.get_engine::<engine_kind::Chat>().is_err());
+        assert!(
+            model
+                .get_engine_with_parsing::<engine_kind::Completions>()
+                .is_err()
+        );
     }
 
     #[test]
@@ -1954,7 +1780,7 @@ mod tests {
         model.add_worker_set("ns2".to_string(), ws2);
 
         // Both have 0 workers → all filtered → Err
-        assert!(model.get_chat_engine().is_err());
+        assert!(model.get_engine::<engine_kind::Chat>().is_err());
     }
 
     // -- Disaggregated prefill death tests --
@@ -2700,7 +2526,7 @@ mod tests {
 
         assert!(!model.is_workers_ready("bad"));
         assert!(
-            model.get_chat_engine().is_err(),
+            model.get_engine::<engine_kind::Chat>().is_err(),
             "decode-only namespace (missing prefill) must not be selectable"
         );
         // KServe readiness must agree with routability: an incomplete namespace
@@ -2755,7 +2581,7 @@ mod tests {
 
         // The ready namespace keeps the model servable.
         assert!(
-            model.get_chat_engine().is_ok(),
+            model.get_engine::<engine_kind::Chat>().is_ok(),
             "a ready namespace must keep the model servable"
         );
         assert!(
@@ -2768,7 +2594,7 @@ mod tests {
         model.remove_worker_set("good:prefill");
         model.remove_worker_set("good");
         assert!(
-            model.get_chat_engine().is_err(),
+            model.get_engine::<engine_kind::Chat>().is_err(),
             "unready namespace must never be selected for serving"
         );
         assert!(
@@ -2842,7 +2668,8 @@ mod tests {
         model.add_worker_set("text".into(), Arc::new(text));
         assert!(
             model
-                .get_chat_engine_with_image_policy()
+                .get_chat_engine_with_image_policy_for_capability(None)
+                .unwrap()
                 .unwrap()
                 .omit_images
         );
@@ -2865,7 +2692,10 @@ mod tests {
         {
             text_workers.send_replace(text_ids);
             vision_workers.send_replace(vision_ids);
-            let selected = model.get_chat_engine_with_image_policy().unwrap();
+            let selected = model
+                .get_chat_engine_with_image_policy_for_capability(None)
+                .unwrap()
+                .unwrap();
             let expected_engine = if text_selected {
                 &text_engine
             } else {
@@ -2888,7 +2718,8 @@ mod tests {
         model.add_worker_set("text:idle".into(), Arc::new(inactive));
         assert!(
             model
-                .get_chat_engine_with_image_policy()
+                .get_chat_engine_with_image_policy_for_capability(None)
+                .unwrap()
                 .unwrap()
                 .omit_images
         );
@@ -2927,7 +2758,8 @@ mod tests {
             model.add_worker_set("text:peer".into(), Arc::new(peer));
             assert!(
                 model
-                    .get_chat_engine_with_image_policy()
+                    .get_chat_engine_with_image_policy_for_capability(None)
+                    .unwrap()
                     .unwrap()
                     .omit_images
             );
@@ -2939,7 +2771,8 @@ mod tests {
             // The current-thread runtime has not run asynchronous activation yet.
             assert!(
                 !model
-                    .get_chat_engine_with_image_policy()
+                    .get_chat_engine_with_image_policy_for_capability(None)
+                    .unwrap()
                     .unwrap()
                     .omit_images,
                 "a pending {role:?} target must preserve images"
@@ -2965,7 +2798,8 @@ mod tests {
             .expect("committed peer target must become active");
             assert_eq!(
                 model
-                    .get_chat_engine_with_image_policy()
+                    .get_chat_engine_with_image_policy_for_capability(None)
+                    .unwrap()
                     .unwrap()
                     .omit_images,
                 omit_images,

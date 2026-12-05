@@ -42,6 +42,134 @@ use dynamo_state_sync::{
     runtime_configs::RuntimeConfigWatch,
 };
 
+/// Maps a serving engine kind marker to its concrete engine type and `WorkerSet` slot.
+pub trait EngineKind: 'static {
+    type Engine: Clone;
+
+    /// Suffix used in synthetic `__local_<prefix>_<model>` namespaces for in-process models.
+    const LOCAL_PREFIX: &'static str;
+
+    fn get(ws: &WorkerSet) -> Option<&Self::Engine>;
+    fn set(ws: &mut WorkerSet, engine: Self::Engine);
+
+    fn prepare_local_card(_card: &mut ModelDeploymentCard) {}
+    fn after_local_worker_set(_ws: &mut WorkerSet) {}
+}
+
+/// Zero-sized marker types implementing [`EngineKind`] for each serving engine slot on [`WorkerSet`].
+pub mod engine_kind {
+    use super::{EngineKind, WorkerSet};
+    use crate::chat_input::ChatInputPolicy;
+    use crate::types::{
+        RealtimeBidirectionalEngine,
+        generic::tensor::TensorStreamingEngine,
+        openai::{
+            audios::OpenAIAudiosStreamingEngine,
+            chat_completions::OpenAIChatCompletionsStreamingEngine,
+            classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
+            embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
+            images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
+            rerank::OpenAIRerankStreamingEngine,
+            transcriptions::OpenAITranscriptionsStreamingEngine,
+            videos::OpenAIVideosStreamingEngine,
+        },
+    };
+    use dynamo_model_card::{
+        local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
+        model_card::ModelDeploymentCard,
+    };
+
+    macro_rules! define_engine_kind {
+        ($name:ident, $engine:ty, $field:ident, $prefix:literal $(, { $($extra:item)* })?) => {
+            pub struct $name;
+
+            impl EngineKind for $name {
+                type Engine = $engine;
+                const LOCAL_PREFIX: &'static str = $prefix;
+
+                #[inline]
+                fn get(ws: &WorkerSet) -> Option<&Self::Engine> {
+                    ws.$field.as_ref()
+                }
+
+                #[inline]
+                fn set(ws: &mut WorkerSet, engine: Self::Engine) {
+                    ws.$field = Some(engine);
+                }
+
+                $($($extra)*)?
+            }
+        };
+    }
+
+    define_engine_kind!(
+        Chat,
+        OpenAIChatCompletionsStreamingEngine,
+        chat_engine,
+        "chat",
+        {
+            fn after_local_worker_set(ws: &mut WorkerSet) {
+                ws.set_input_policy(ChatInputPolicy::from_card(ws.card()));
+            }
+        }
+    );
+    define_engine_kind!(
+        Completions,
+        OpenAICompletionsStreamingEngine,
+        completions_engine,
+        "completions"
+    );
+    define_engine_kind!(
+        Embeddings,
+        OpenAIEmbeddingsStreamingEngine,
+        embeddings_engine,
+        "embeddings"
+    );
+    define_engine_kind!(
+        Classify,
+        OpenAIClassifyStreamingEngine,
+        classify_engine,
+        "classify"
+    );
+    define_engine_kind!(
+        Pooling,
+        OpenAIPoolingStreamingEngine,
+        pooling_engine,
+        "pooling"
+    );
+    define_engine_kind!(Rerank, OpenAIRerankStreamingEngine, rerank_engine, "rerank");
+    define_engine_kind!(Images, OpenAIImagesStreamingEngine, images_engine, "images");
+    define_engine_kind!(Videos, OpenAIVideosStreamingEngine, videos_engine, "videos");
+    define_engine_kind!(Audios, OpenAIAudiosStreamingEngine, audios_engine, "audios");
+    define_engine_kind!(
+        Transcriptions,
+        OpenAITranscriptionsStreamingEngine,
+        transcriptions_engine,
+        "transcriptions"
+    );
+    define_engine_kind!(Tensor, TensorStreamingEngine, tensor_engine, "tensor");
+    define_engine_kind!(
+        Realtime,
+        RealtimeBidirectionalEngine,
+        realtime_engine,
+        "realtime"
+    );
+    define_engine_kind!(
+        Generate,
+        GenerateStreamingEngine,
+        generate_engine,
+        "generate",
+        {
+            fn prepare_local_card(card: &mut ModelDeploymentCard) {
+                card.runtime_config.runtime_data.insert(
+                    VLLM_INFERENCE_V1_GENERATE_CAPABILITY.to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+        }
+    );
+}
+
 type StreamingEngine<Req, Resp> = Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error>>;
 
 /// Whether a card advertises a complete input-modality list without images.
@@ -348,56 +476,9 @@ impl WorkerSet {
         &self.card
     }
 
-    pub fn has_chat_engine(&self) -> bool {
-        self.chat_engine.is_some()
-    }
-
-    pub fn has_completions_engine(&self) -> bool {
-        self.completions_engine.is_some()
-    }
-
-    pub fn has_embeddings_engine(&self) -> bool {
-        self.embeddings_engine.is_some()
-    }
-
-    pub fn has_classify_engine(&self) -> bool {
-        self.classify_engine.is_some()
-    }
-
-    pub fn has_pooling_engine(&self) -> bool {
-        self.pooling_engine.is_some()
-    }
-
-    pub fn has_rerank_engine(&self) -> bool {
-        self.rerank_engine.is_some()
-    }
-
-    pub fn has_images_engine(&self) -> bool {
-        self.images_engine.is_some()
-    }
-
-    pub fn has_videos_engine(&self) -> bool {
-        self.videos_engine.is_some()
-    }
-
-    pub fn has_audios_engine(&self) -> bool {
-        self.audios_engine.is_some()
-    }
-
-    pub fn has_transcriptions_engine(&self) -> bool {
-        self.transcriptions_engine.is_some()
-    }
-
-    pub fn has_tensor_engine(&self) -> bool {
-        self.tensor_engine.is_some()
-    }
-
-    pub fn has_realtime_engine(&self) -> bool {
-        self.realtime_engine.is_some()
-    }
-
-    pub fn has_generate_engine(&self) -> bool {
-        self.generate_engine.is_some()
+    #[inline]
+    pub fn has_engine<K: EngineKind>(&self) -> bool {
+        K::get(self).is_some()
     }
 
     /// Check whether this worker set advertises `capability` in its runtime configuration.
@@ -409,7 +490,7 @@ impl WorkerSet {
 
     /// Whether this set has any decode engine (chat or completions)
     pub(crate) fn has_decode_engine(&self) -> bool {
-        self.has_chat_engine() || self.has_completions_engine()
+        self.has_engine::<engine_kind::Chat>() || self.has_engine::<engine_kind::Completions>()
     }
 
     /// Largest log-probability count every admitted worker of this set
@@ -433,19 +514,19 @@ impl WorkerSet {
     /// that can serve a request?" question — keep the engine-kind list here so
     /// new modalities don't need to be added in multiple readiness predicates.
     pub(crate) fn has_any_serving_engine(&self) -> bool {
-        self.has_chat_engine()
-            || self.has_completions_engine()
-            || self.has_embeddings_engine()
-            || self.has_classify_engine()
-            || self.has_pooling_engine()
-            || self.has_rerank_engine()
-            || self.has_images_engine()
-            || self.has_tensor_engine()
-            || self.has_videos_engine()
-            || self.has_audios_engine()
-            || self.has_transcriptions_engine()
-            || self.has_realtime_engine()
-            || self.has_generate_engine()
+        self.has_engine::<engine_kind::Chat>()
+            || self.has_engine::<engine_kind::Completions>()
+            || self.has_engine::<engine_kind::Embeddings>()
+            || self.has_engine::<engine_kind::Classify>()
+            || self.has_engine::<engine_kind::Pooling>()
+            || self.has_engine::<engine_kind::Rerank>()
+            || self.has_engine::<engine_kind::Images>()
+            || self.has_engine::<engine_kind::Tensor>()
+            || self.has_engine::<engine_kind::Videos>()
+            || self.has_engine::<engine_kind::Audios>()
+            || self.has_engine::<engine_kind::Transcriptions>()
+            || self.has_engine::<engine_kind::Realtime>()
+            || self.has_engine::<engine_kind::Generate>()
     }
 
     /// Whether this set tracks an Encode worker. Encode WorkerSets carry
@@ -1013,8 +1094,8 @@ mod tests {
 
         let adapter = base.adapter_view(adapter_card);
 
-        assert!(base.has_realtime_engine());
-        assert!(!adapter.has_realtime_engine());
+        assert!(base.has_engine::<engine_kind::Realtime>());
+        assert!(!adapter.has_engine::<engine_kind::Realtime>());
     }
 
     /// `is_prefill_set` must exclude every serving-engine field on `WorkerSet`. If a new
@@ -1025,10 +1106,10 @@ mod tests {
     #[test]
     fn test_any_serving_engine_excludes_prefill() {
         macro_rules! check {
-            ($field:ident, $has:ident, $engine:expr, $label:literal) => {{
+            ($field:ident, $kind:ty, $engine:expr, $label:literal) => {{
                 let mut ws = make_worker_set("ns1", "abc123");
                 ws.$field = Some($engine);
-                assert!(ws.$has());
+                assert!(ws.has_engine::<$kind>());
                 assert!(
                     !ws.is_prefill_set(),
                     concat!($label, "-only WorkerSet must not be classified as prefill")
@@ -1038,80 +1119,80 @@ mod tests {
 
         check!(
             chat_engine,
-            has_chat_engine,
+            engine_kind::Chat,
             StubEngine::<NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse>::new(
             ),
             "chat"
         );
         check!(
             completions_engine,
-            has_completions_engine,
+            engine_kind::Completions,
             StubEngine::<NvCreateCompletionRequest, NvCreateCompletionResponse>::new(),
             "completions"
         );
         check!(
             embeddings_engine,
-            has_embeddings_engine,
+            engine_kind::Embeddings,
             StubEngine::<NvCreateEmbeddingRequest, NvCreateEmbeddingResponse>::new(),
             "embeddings"
         );
         check!(
             classify_engine,
-            has_classify_engine,
+            engine_kind::Classify,
             StubEngine::<NvCreateClassifyRequest, NvCreateClassifyResponse>::new(),
             "classify"
         );
         check!(
             pooling_engine,
-            has_pooling_engine,
+            engine_kind::Pooling,
             StubEngine::<NvCreatePoolingRequest, NvCreatePoolingResponse>::new(),
             "pooling"
         );
         check!(
             rerank_engine,
-            has_rerank_engine,
+            engine_kind::Rerank,
             StubEngine::<NvCreateRerankRequest, NvCreateRerankResponse>::new(),
             "rerank"
         );
         check!(
             images_engine,
-            has_images_engine,
+            engine_kind::Images,
             StubEngine::<NvCreateImageRequest, NvImagesResponse>::new(),
             "images"
         );
         check!(
             videos_engine,
-            has_videos_engine,
+            engine_kind::Videos,
             StubEngine::<NvCreateVideoRequest, NvVideosResponse>::new(),
             "videos"
         );
         check!(
             audios_engine,
-            has_audios_engine,
+            engine_kind::Audios,
             StubEngine::<NvCreateAudioSpeechRequest, NvAudioSpeechResponse>::new(),
             "audios"
         );
         check!(
             transcriptions_engine,
-            has_transcriptions_engine,
+            engine_kind::Transcriptions,
             StubEngine::<NvCreateAudioTranscriptionRequest, NvAudioTranscriptionResponse>::new(),
             "transcriptions"
         );
         check!(
             tensor_engine,
-            has_tensor_engine,
+            engine_kind::Tensor,
             StubEngine::<NvCreateTensorRequest, NvCreateTensorResponse>::new(),
             "tensor"
         );
         check!(
             realtime_engine,
-            has_realtime_engine,
+            engine_kind::Realtime,
             Arc::new(crate::engines::EchoBidirectionalEngine),
             "realtime"
         );
         check!(
             generate_engine,
-            has_generate_engine,
+            engine_kind::Generate,
             StubEngine::<PreprocessedRequest, LLMEngineOutput>::new(),
             "generate"
         );

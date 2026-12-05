@@ -98,7 +98,12 @@ impl HarnessService {
         let checksum = card.mdcsum().to_string();
         service
             .model_manager()
-            .add_chat_completions_model_with_card(MODEL, &checksum, card, engine.clone())
+            .add_model_with_card::<dynamo_discovery::engine_kind::Chat>(
+                MODEL,
+                &checksum,
+                card,
+                engine.clone(),
+            )
             .expect("failed to register scripted harness model");
 
         let cancel = CancellationToken::new();

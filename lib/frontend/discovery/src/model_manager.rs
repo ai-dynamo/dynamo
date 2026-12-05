@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::controller::EncoderPolicy;
 use super::{
-    ChatEngineSelection, GenerateEngineSelection, Model, SystemOneExecutionSelection,
-    SystemOneSelectionError, WorkerSet,
+    ChatEngineSelection, EngineKind, GenerateEngineSelection, Model, SystemOneExecutionSelection,
+    SystemOneSelectionError, WorkerSet, engine_kind,
 };
 use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_state_sync::{
@@ -36,18 +36,6 @@ use dynamo_runtime::{
     protocols::EndpointId,
 };
 
-use crate::types::{
-    RealtimeBidirectionalEngine,
-    generic::tensor::TensorStreamingEngine,
-    openai::{
-        audios::OpenAIAudiosStreamingEngine,
-        chat_completions::OpenAIChatCompletionsStreamingEngine,
-        classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
-        embeddings::OpenAIEmbeddingsStreamingEngine, images::OpenAIImagesStreamingEngine,
-        pooling::OpenAIPoolingStreamingEngine, rerank::OpenAIRerankStreamingEngine,
-        transcriptions::OpenAITranscriptionsStreamingEngine, videos::OpenAIVideosStreamingEngine,
-    },
-};
 use crate::{lora::host::LoraHost, shared_cache::HicacheSharedKvCache};
 use dynamo_lora::LoraFilter;
 use dynamo_model_card::{
@@ -990,53 +978,23 @@ impl ModelManager {
             .collect()
     }
 
-    pub fn list_chat_completions_models(&self) -> Vec<String> {
+    pub fn list_models<K: EngineKind>(&self) -> Vec<String> {
         self.catalog
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_chat_engine())
+            .filter(|(_, model)| model.has_engine::<K>())
             .map(|(name, _)| name.clone())
             .collect()
     }
 
-    pub fn list_completions_models(&self) -> Vec<String> {
+    /// List models of kind `K` with an engine that advertises `capability`.
+    pub fn list_models_for_capability<K: EngineKind>(&self, capability: &str) -> Vec<String> {
         self.catalog
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_completions_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub fn list_tensor_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_tensor_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    pub fn list_transcriptions_models(&self) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_transcriptions_engine())
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    /// List Generate models with an engine that advertises `capability`.
-    pub fn list_generate_models_for_capability(&self, capability: &str) -> Vec<String> {
-        self.catalog
-            .load()
-            .models
-            .iter()
-            .filter(|(_, model)| model.has_generate_engine_for_capability(capability))
+            .filter(|(_, model)| model.has_engine_for_capability::<K>(capability))
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1052,104 +1010,56 @@ impl ModelManager {
     /// disables an endpoint that still has models or leaves one enabled with none.
     pub fn has_models_of_type(&self, model_type: ModelType) -> bool {
         self.catalog.load().models.values().any(|model| {
-            (model_type.contains(ModelType::Chat) && model.has_chat_engine())
-                || (model_type.contains(ModelType::Completions) && model.has_completions_engine())
-                || (model_type.contains(ModelType::Embedding) && model.has_embeddings_engine())
-                || (model_type.contains(ModelType::Images) && model.has_images_engine())
-                || (model_type.contains(ModelType::Audios) && model.has_audios_engine())
+            (model_type.contains(ModelType::Chat) && model.has_engine::<engine_kind::Chat>())
+                || (model_type.contains(ModelType::Completions)
+                    && model.has_engine::<engine_kind::Completions>())
+                || (model_type.contains(ModelType::Embedding)
+                    && model.has_engine::<engine_kind::Embeddings>())
+                || (model_type.contains(ModelType::Images)
+                    && model.has_engine::<engine_kind::Images>())
+                || (model_type.contains(ModelType::Audios)
+                    && model.has_engine::<engine_kind::Audios>())
                 || (model_type.contains(ModelType::Transcriptions)
-                    && model.has_transcriptions_engine())
-                || (model_type.contains(ModelType::Videos) && model.has_videos_engine())
-                || (model_type.contains(ModelType::TensorBased) && model.has_tensor_engine())
-                || (model_type.contains(ModelType::Realtime) && model.has_realtime_engine())
-                || (model_type.contains(ModelType::Classify) && model.has_classify_engine())
-                || (model_type.contains(ModelType::Pooling) && model.has_pooling_engine())
-                || (model_type.contains(ModelType::Rerank) && model.has_rerank_engine())
+                    && model.has_engine::<engine_kind::Transcriptions>())
+                || (model_type.contains(ModelType::Videos)
+                    && model.has_engine::<engine_kind::Videos>())
+                || (model_type.contains(ModelType::TensorBased)
+                    && model.has_engine::<engine_kind::Tensor>())
+                || (model_type.contains(ModelType::Realtime)
+                    && model.has_engine::<engine_kind::Realtime>())
+                || (model_type.contains(ModelType::Classify)
+                    && model.has_engine::<engine_kind::Classify>())
+                || (model_type.contains(ModelType::Pooling)
+                    && model.has_engine::<engine_kind::Pooling>())
+                || (model_type.contains(ModelType::Rerank)
+                    && model.has_engine::<engine_kind::Rerank>())
         })
     }
 
-    pub fn get_embeddings_engine(
+    #[inline]
+    fn with_committed_model<T>(
         &self,
         model: &str,
-    ) -> Result<OpenAIEmbeddingsStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
+        f: impl FnOnce(&Model) -> Result<T, ModelManagerError>,
+    ) -> Result<T, ModelManagerError> {
+        let catalog = self.catalog.load();
+        let entry = catalog
             .models
             .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_embeddings_engine()
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?;
+        f(entry)
     }
 
-    pub fn get_classify_engine(
-        &self,
-        model: &str,
-    ) -> Result<OpenAIClassifyStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_classify_engine()
+    pub fn get_engine<K: EngineKind>(&self, model: &str) -> Result<K::Engine, ModelManagerError> {
+        self.with_committed_model(model, Model::get_engine::<K>)
     }
 
-    pub fn get_pooling_engine(
+    pub fn get_engine_with_parsing<K: EngineKind>(
         &self,
         model: &str,
-    ) -> Result<OpenAIPoolingStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_pooling_engine()
-    }
-
-    pub fn get_rerank_engine(
-        &self,
-        model: &str,
-    ) -> Result<OpenAIRerankStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_rerank_engine()
-    }
-
-    pub fn get_chat_completions_engine(
-        &self,
-        model: &str,
-    ) -> Result<OpenAIChatCompletionsStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine()
-    }
-
-    pub fn get_tensor_engine(
-        &self,
-        model: &str,
-    ) -> Result<TensorStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_tensor_engine()
-    }
-
-    pub fn get_images_engine(
-        &self,
-        model: &str,
-    ) -> Result<OpenAIImagesStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_images_engine()
+    ) -> Result<(K::Engine, dynamo_frontend_protocols::openai::ParsingOptions), ModelManagerError>
+    {
+        self.with_committed_model(model, Model::get_engine_with_parsing::<K>)
     }
 
     /// Resolve the model before applying its WorkerSet-level edit admission policy.
@@ -1158,60 +1068,7 @@ impl ModelManager {
         model: &str,
         count: usize,
     ) -> Result<Option<super::image_edits::ImageEngineSelection>, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .select_image_edit_engine(count)
-    }
-
-    pub fn get_videos_engine(
-        &self,
-        model: &str,
-    ) -> Result<OpenAIVideosStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_videos_engine()
-    }
-
-    pub fn get_audios_engine(
-        &self,
-        model: &str,
-    ) -> Result<OpenAIAudiosStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_audios_engine()
-    }
-
-    pub fn get_transcriptions_engine(
-        &self,
-        model: &str,
-    ) -> Result<OpenAITranscriptionsStreamingEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_transcriptions_engine()
-    }
-
-    pub fn get_realtime_engine(
-        &self,
-        model: &str,
-    ) -> Result<RealtimeBidirectionalEngine, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_realtime_engine()
+        self.with_committed_model(model, |entry| entry.select_image_edit_engine(count))
     }
 
     /// Select a Generate engine and its routing metadata from one worker set
@@ -1221,12 +1078,9 @@ impl ModelManager {
         model: &str,
         capability: &str,
     ) -> Result<GenerateEngineSelection, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_generate_engine_for_capability_with_routing(capability)
+        self.with_committed_model(model, |entry| {
+            entry.get_generate_engine_for_capability_with_routing(capability)
+        })
     }
 
     /// Resolve an alias and select all System One execution inputs from one catalog snapshot.
@@ -1236,11 +1090,7 @@ impl ModelManager {
         required_candidates: usize,
     ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
         let catalog = self.catalog.load();
-        let canonical_model = catalog
-            .aliases
-            .get(requested_model)
-            .map(String::as_str)
-            .unwrap_or(requested_model);
+        let canonical_model = catalog.canonical_name(requested_model);
         if let Some(model) = catalog.models.get(canonical_model) {
             return model.get_systemone_execution_selection(required_candidates);
         }
@@ -1253,7 +1103,7 @@ impl ModelManager {
     /// registered.
     pub fn max_logprobs(&self, model: &str) -> u8 {
         let catalog = self.catalog.load();
-        let canonical = catalog.aliases.get(model).map_or(model, String::as_str);
+        let canonical = catalog.canonical_name(model);
         catalog
             .models
             .get(canonical)
@@ -1263,22 +1113,27 @@ impl ModelManager {
 
     // -- Combined engine + parsing options (atomically from one WorkerSet) --
 
-    pub fn get_chat_completions_selection(
+    fn select_chat_completions(
         &self,
         model: &str,
-    ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
+        capability: Option<&str>,
+    ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
         let catalog = self.catalog.load();
-        let canonical = catalog
-            .aliases
-            .get(model)
-            .map(String::as_str)
-            .unwrap_or(model);
+        let canonical = catalog.canonical_name(model);
         let selection = catalog
             .models
             .get(canonical)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_image_policy()?;
-        Ok((canonical.to_owned(), selection))
+            .get_chat_engine_with_image_policy_for_capability(capability)?;
+        Ok(selection.map(|selection| (canonical.to_owned(), selection)))
+    }
+
+    pub fn get_chat_completions_selection(
+        &self,
+        model: &str,
+    ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
+        self.select_chat_completions(model, None)?
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn get_chat_completions_selection_for_capability(
@@ -1286,45 +1141,14 @@ impl ModelManager {
         model: &str,
         capability: &str,
     ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
-        let catalog = self.catalog.load();
-        let canonical = catalog
-            .aliases
-            .get(model)
-            .map(String::as_str)
-            .unwrap_or(model);
-        let selection = catalog
-            .models
-            .get(canonical)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_image_policy_for_capability(Some(capability))?;
-        Ok(selection.map(|selection| (canonical.to_owned(), selection)))
-    }
-
-    pub fn get_completions_engine_with_parsing(
-        &self,
-        model: &str,
-    ) -> Result<
-        (
-            OpenAICompletionsStreamingEngine,
-            dynamo_frontend_protocols::openai::ParsingOptions,
-        ),
-        ModelManagerError,
-    > {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_completions_engine_with_parsing()
+        self.select_chat_completions(model, Some(capability))
     }
 
     // -- Convenience methods for in-process models (http.rs, grpc.rs) --
     // These create a WorkerSet with a default namespace for local models.
     // Synthetic in-process worker sets are always `Aggregated` (they own
     // their engine inline and don't depend on a peer worker), so we stamp
-    // that role onto the card here. The `Prefill` helper, in contrast,
-    // tags itself with `WorkerType::Prefill` so the serving-readiness
-    // gate sees it correctly.
+    // that role onto the card here.
     // TODO: These methods use ModelDeploymentCard::default() for the WorkerSet, which means
     // parsing_options() returns defaults (no tool_call_parser/reasoning_parser). Pass the real
     // MDC from callers so ParsingOptions reflect the model's actual configuration.
@@ -1336,331 +1160,42 @@ impl ModelManager {
         card
     }
 
-    pub fn add_chat_completions_model(
+    pub fn add_model<K: EngineKind>(
         &self,
         model: &str,
         card_checksum: &str,
-        engine: OpenAIChatCompletionsStreamingEngine,
+        engine: K::Engine,
     ) -> Result<(), ModelManagerError> {
-        self.add_chat_completions_model_with_card_inner(
-            model,
-            card_checksum,
-            Self::aggregated_local_card(),
-            engine,
-        )
+        let mut card = Self::aggregated_local_card();
+        K::prepare_local_card(&mut card);
+        self.add_model_with_card::<K>(model, card_checksum, card, engine)
     }
 
-    /// Like [`Self::add_chat_completions_model`], but the worker set carries `card`, so
-    /// the parsing options the HTTP handlers read (tool-call / reasoning parser, structural
-    /// tag, ...) reflect that card instead of the defaults. The card is still stamped as a
+    /// Like [`Self::add_model`], but the worker set carries `card`, so the parsing
+    /// options the HTTP handlers read (tool-call / reasoning parser, structural tag, ...)
+    /// reflect that card instead of the defaults. The card is still stamped as a
     /// synthetic aggregated in-process worker.
     ///
     /// In-process inputs register the default card; Mistral v11+ needs discovered workers.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn add_chat_completions_model_with_card(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        card: ModelDeploymentCard,
-        engine: OpenAIChatCompletionsStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        self.add_chat_completions_model_with_card_inner(model, card_checksum, card, engine)
-    }
-
-    fn add_chat_completions_model_with_card_inner(
+    pub fn add_model_with_card<K: EngineKind>(
         &self,
         model: &str,
         card_checksum: &str,
         mut card: ModelDeploymentCard,
-        engine: OpenAIChatCompletionsStreamingEngine,
+        engine: K::Engine,
     ) -> Result<(), ModelManagerError> {
         card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
         card.needs = Vec::new();
-        let input_policy = crate::chat_input::ChatInputPolicy::from_card(&card);
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_chat_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_chat_{}", model);
+        let namespace = format!("__local_{}_{}", K::LOCAL_PREFIX, model);
         let mut ws = WorkerSet::new(namespace.clone(), card_checksum.to_string(), card);
-        ws.set_input_policy(input_policy);
-        ws.chat_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    pub fn add_completions_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: OpenAICompletionsStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
+        K::after_local_worker_set(&mut ws);
+        K::set(&mut ws, engine);
         let _reservation = self.reservation_lock.lock();
         self.ensure_name_not_alias(model)?;
         let model_entry = self.get_or_create_model(model);
-        if model_entry.has_completions_engine() {
+        if model_entry.has_engine::<K>() {
             return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
         }
-        let namespace = format!("__local_completions_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.completions_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn add_classify_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: OpenAIClassifyStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_classify_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_classify_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.classify_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn add_pooling_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: OpenAIPoolingStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_pooling_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_pooling_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.pooling_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn add_rerank_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: OpenAIRerankStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_rerank_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_rerank_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.rerank_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    pub fn add_tensor_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: TensorStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_tensor_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_tensor_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.tensor_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn add_images_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: OpenAIImagesStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_images_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_images_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.images_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn add_videos_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: OpenAIVideosStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_videos_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_videos_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.videos_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn add_audios_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: OpenAIAudiosStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_audios_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_audios_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.audios_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn add_transcriptions_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: OpenAITranscriptionsStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_transcriptions_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_transcriptions_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.transcriptions_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn add_realtime_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: RealtimeBidirectionalEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_realtime_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_realtime_{}", model);
-        let mut ws = WorkerSet::new(
-            namespace.clone(),
-            card_checksum.to_string(),
-            Self::aggregated_local_card(),
-        );
-        ws.realtime_engine = Some(engine);
-        model_entry.add_worker_set(namespace, Arc::new(ws));
-        self.publish_catalog_locked();
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn add_generate_model(
-        &self,
-        model: &str,
-        card_checksum: &str,
-        engine: crate::types::openai::generate::GenerateStreamingEngine,
-    ) -> Result<(), ModelManagerError> {
-        let _reservation = self.reservation_lock.lock();
-        self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_generate_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
-        let namespace = format!("__local_generate_{}", model);
-        let mut card = Self::aggregated_local_card();
-        card.runtime_config.runtime_data.insert(
-            dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY
-                .to_string(),
-            serde_json::Value::Bool(true),
-        );
-        let mut ws = WorkerSet::new(namespace.clone(), card_checksum.to_string(), card);
-        ws.generate_engine = Some(engine);
         model_entry.add_worker_set(namespace, Arc::new(ws));
         self.publish_catalog_locked();
         Ok(())
@@ -1668,25 +1203,9 @@ impl ModelManager {
 
     // -- Model removal --
 
-    // Per-type remove methods for in-process models (used by Python bindings).
-    // These remove the specific synthetic WorkerSet created by the corresponding add_*_model method.
-
-    pub fn remove_chat_completions_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_chat_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_completions_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_completions_{}", model);
-        self.remove_worker_set(model, &namespace)
-            .map(|_| ())
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
-    }
-
-    pub fn remove_tensor_model(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_tensor_{}", model);
+    /// Remove the synthetic in-process WorkerSet created by [`Self::add_model`] for kind `K`.
+    pub fn remove_model<K: EngineKind>(&self, model: &str) -> Result<(), ModelManagerError> {
+        let namespace = format!("__local_{}_{}", K::LOCAL_PREFIX, model);
         self.remove_worker_set(model, &namespace)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
@@ -3526,18 +3045,15 @@ mod tests {
         let mm = ModelManager::new();
         let engine = std::sync::Arc::new(crate::engines::EchoBidirectionalEngine);
 
-        mm.add_realtime_model("rt-echo", "0", engine.clone())
+        mm.add_model::<engine_kind::Realtime>("rt-echo", "0", engine.clone())
             .unwrap();
         assert!(mm.has_registered_model("rt-echo"));
-        assert!(mm.get_realtime_engine("rt-echo").is_ok());
+        assert!(mm.get_engine::<engine_kind::Realtime>("rt-echo").is_ok());
 
-        assert!(
-            mm.remove_worker_set("rt-echo", "__local_realtime_rt-echo")
-                .is_some()
-        );
+        mm.remove_model::<engine_kind::Realtime>("rt-echo").unwrap();
         assert!(!mm.has_registered_model("rt-echo"));
         assert!(matches!(
-            mm.get_realtime_engine("rt-echo"),
+            mm.get_engine::<engine_kind::Realtime>("rt-echo"),
             Err(ModelManagerError::ModelNotFound(_))
         ));
     }
@@ -3546,10 +3062,10 @@ mod tests {
     fn test_add_realtime_model_duplicate() {
         let mm = ModelManager::new();
         let engine = std::sync::Arc::new(crate::engines::EchoBidirectionalEngine);
-        mm.add_realtime_model("rt-echo", "0", engine.clone())
+        mm.add_model::<engine_kind::Realtime>("rt-echo", "0", engine.clone())
             .unwrap();
         assert!(matches!(
-            mm.add_realtime_model("rt-echo", "0", engine),
+            mm.add_model::<engine_kind::Realtime>("rt-echo", "0", engine),
             Err(ModelManagerError::ModelAlreadyExists(_))
         ));
     }
@@ -3558,7 +3074,7 @@ mod tests {
     fn test_get_realtime_engine_missing() {
         let mm = ModelManager::new();
         assert!(matches!(
-            mm.get_realtime_engine("does-not-exist"),
+            mm.get_engine::<engine_kind::Realtime>("does-not-exist"),
             Err(ModelManagerError::ModelNotFound(_))
         ));
     }
@@ -4423,7 +3939,7 @@ mod tests {
     #[test]
     fn test_is_model_ready_to_serve_true_after_chat_engine_added() {
         let mm = ModelManager::new();
-        mm.add_chat_completions_model("llama", "abc", make_chat_engine())
+        mm.add_model::<engine_kind::Chat>("llama", "abc", make_chat_engine())
             .unwrap();
 
         assert!(mm.is_model_ready_to_serve("llama"));
@@ -4441,7 +3957,7 @@ mod tests {
 
         assert!(!mm.has_any_ready_model());
 
-        mm.add_chat_completions_model("ready-llama", "abc", make_chat_engine())
+        mm.add_model::<engine_kind::Chat>("ready-llama", "abc", make_chat_engine())
             .unwrap();
 
         assert!(mm.has_any_ready_model());
@@ -4480,7 +3996,7 @@ mod tests {
         let mm = ModelManager::new();
 
         // Complete, serving-ready model (aggregated, live).
-        mm.add_chat_completions_model("ready", "mdc-r", make_chat_engine())
+        mm.add_model::<engine_kind::Chat>("ready", "mdc-r", make_chat_engine())
             .unwrap();
 
         // Incomplete model: decode-only, needs a prefill peer that never joins.
@@ -4527,7 +4043,7 @@ mod tests {
         // the engine exists but the namespace is incomplete.
         assert!(
             matches!(
-                mm.get_chat_completions_engine("broken"),
+                mm.get_engine::<engine_kind::Chat>("broken"),
                 Err(ModelManagerError::ModelUnavailable(_))
             ),
             "incomplete-but-engine-present model must be ModelUnavailable (503), not 404"
@@ -4559,20 +4075,24 @@ mod tests {
     #[test]
     fn test_add_get_remove_transcriptions_model_round_trip() {
         let mm = ModelManager::new();
-        mm.add_transcriptions_model("stt", "0", Arc::new(UncalledEngine))
+        mm.add_model::<engine_kind::Transcriptions>("stt", "0", Arc::new(UncalledEngine))
             .unwrap();
-        assert!(mm.list_transcriptions_models().contains(&"stt".to_string()));
-        assert!(mm.get_transcriptions_engine("stt").is_ok());
+        assert!(
+            mm.list_models::<engine_kind::Transcriptions>()
+                .contains(&"stt".to_string())
+        );
+        assert!(mm.get_engine::<engine_kind::Transcriptions>("stt").is_ok());
 
+        mm.remove_model::<engine_kind::Transcriptions>("stt")
+            .unwrap();
         assert!(
-            mm.remove_worker_set("stt", "__local_transcriptions_stt")
-                .is_some()
+            !mm.list_models::<engine_kind::Transcriptions>()
+                .contains(&"stt".to_string())
         );
-        assert!(!mm.list_transcriptions_models().contains(&"stt".to_string()));
-        assert!(
-            mm.remove_worker_set("stt", "__local_transcriptions_stt")
-                .is_none()
-        );
+        assert!(matches!(
+            mm.remove_model::<engine_kind::Transcriptions>("stt"),
+            Err(ModelManagerError::ModelNotFound(_))
+        ));
     }
 
     /// Registers one model that occupies `model_type`. Returns false when this test has no
@@ -4580,40 +4100,33 @@ mod tests {
     fn register_model_occupying(manager: &ModelManager, model_type: ModelType) -> bool {
         let name = "occupancy-probe";
         let outcome = if model_type == ModelType::Chat {
-            manager.add_chat_completions_model(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model::<engine_kind::Chat>(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Completions {
-            manager.add_completions_model(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model::<engine_kind::Completions>(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Embedding {
-            let mut ws = WorkerSet::new(
-                format!("__local_embeddings_{name}"),
-                "ck".to_string(),
-                ModelManager::aggregated_local_card(),
-            );
-            ws.embeddings_engine = Some(Arc::new(UncalledEngine));
-            assert!(manager.add_worker_set(name, &format!("__local_embeddings_{name}"), ws));
-            Ok(())
+            manager.add_model::<engine_kind::Embeddings>(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Images {
-            manager.add_images_model(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model::<engine_kind::Images>(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Audios {
-            manager.add_audios_model(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model::<engine_kind::Audios>(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Transcriptions {
-            manager.add_transcriptions_model(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model::<engine_kind::Transcriptions>(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Videos {
-            manager.add_videos_model(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model::<engine_kind::Videos>(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::TensorBased {
-            manager.add_tensor_model(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model::<engine_kind::Tensor>(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Realtime {
-            manager.add_realtime_model(
+            manager.add_model::<engine_kind::Realtime>(
                 name,
                 "ck",
                 Arc::new(crate::engines::EchoBidirectionalEngine),
             )
         } else if model_type == ModelType::Classify {
-            manager.add_classify_model(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model::<engine_kind::Classify>(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Pooling {
-            manager.add_pooling_model(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model::<engine_kind::Pooling>(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Rerank {
-            manager.add_rerank_model(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model::<engine_kind::Rerank>(name, "ck", Arc::new(UncalledEngine))
         } else {
             return false;
         };

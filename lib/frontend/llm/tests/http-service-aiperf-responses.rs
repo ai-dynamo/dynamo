@@ -115,7 +115,11 @@ async fn boot_service_with_model(model_name: &str) -> (u16, CancellationToken) {
 
     let card = ModelDeploymentCard::with_name_only(model_name);
     manager
-        .add_chat_completions_model(model_name, card.mdcsum(), Arc::new(EchoEngine))
+        .add_model::<dynamo_discovery::engine_kind::Chat>(
+            model_name,
+            card.mdcsum(),
+            Arc::new(EchoEngine),
+        )
         .expect("register chat model");
 
     (port, token)

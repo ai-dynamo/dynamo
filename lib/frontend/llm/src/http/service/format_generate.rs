@@ -300,7 +300,9 @@ async fn handler(
                 state.manager(),
                 state
                     .manager()
-                    .list_generate_models_for_capability(capability),
+                    .list_models_for_capability::<dynamo_discovery::engine_kind::Generate>(
+                        capability,
+                    ),
             );
             match models.len() {
                 1 => Ok(models.remove(0)),

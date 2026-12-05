@@ -1627,7 +1627,7 @@ mod tests {
         for model in ["original", "replacement"] {
             state
                 .manager()
-                .add_chat_completions_model(model, model, engine.clone())
+                .add_model::<dynamo_discovery::engine_kind::Chat>(model, model, engine.clone())
                 .unwrap();
         }
         let selection = state.manager().get_chat_completions_selection("original");

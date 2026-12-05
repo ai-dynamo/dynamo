@@ -328,7 +328,11 @@ pub mod kserve_test {
         card.model_type = ModelType::Completions;
         card.model_input = ModelInput::Text;
         manager
-            .add_completions_model("split", card.mdcsum(), split.clone())
+            .add_model::<dynamo_discovery::engine_kind::Completions>(
+                "split",
+                card.mdcsum(),
+                split.clone(),
+            )
             .unwrap();
         let _ = manager.save_model_card("split", card.clone());
 
@@ -336,10 +340,18 @@ pub mod kserve_test {
         card.model_type = ModelType::Completions | ModelType::Chat;
         card.model_input = ModelInput::Text;
         manager
-            .add_chat_completions_model("failure", card.mdcsum(), failure.clone())
+            .add_model::<dynamo_discovery::engine_kind::Chat>(
+                "failure",
+                card.mdcsum(),
+                failure.clone(),
+            )
             .unwrap();
         manager
-            .add_completions_model("failure", card.mdcsum(), failure.clone())
+            .add_model::<dynamo_discovery::engine_kind::Completions>(
+                "failure",
+                card.mdcsum(),
+                failure.clone(),
+            )
             .unwrap();
         let _ = manager.save_model_card("failure", card);
 
@@ -347,7 +359,11 @@ pub mod kserve_test {
         card.model_type = ModelType::Completions;
         card.model_input = ModelInput::Text;
         manager
-            .add_completions_model("long_running", card.mdcsum(), long_running.clone())
+            .add_model::<dynamo_discovery::engine_kind::Completions>(
+                "long_running",
+                card.mdcsum(),
+                long_running.clone(),
+            )
             .unwrap();
         let _ = manager.save_model_card("long_running", card);
 
@@ -1249,7 +1265,11 @@ pub mod kserve_test {
         service_with_engines
             .0
             .model_manager()
-            .add_tensor_model("tensor", card.mdcsum(), tensor.clone())
+            .add_model::<dynamo_discovery::engine_kind::Tensor>(
+                "tensor",
+                card.mdcsum(),
+                tensor.clone(),
+            )
             .unwrap();
         let _ = service_with_engines
             .0
@@ -1337,7 +1357,11 @@ pub mod kserve_test {
         service_with_engines
             .0
             .model_manager()
-            .add_tensor_model("tensor", card.mdcsum(), tensor.clone())
+            .add_model::<dynamo_discovery::engine_kind::Tensor>(
+                "tensor",
+                card.mdcsum(),
+                tensor.clone(),
+            )
             .unwrap();
         let _ = service_with_engines
             .0
@@ -1475,7 +1499,11 @@ pub mod kserve_test {
         service_with_engines
             .0
             .model_manager()
-            .add_tensor_model("tensor", card.mdcsum(), tensor.clone())
+            .add_model::<dynamo_discovery::engine_kind::Tensor>(
+                "tensor",
+                card.mdcsum(),
+                tensor.clone(),
+            )
             .unwrap();
 
         // start server
@@ -1948,7 +1976,11 @@ pub mod kserve_test {
         card.model_type = ModelType::Completions;
         card.model_input = ModelInput::Text;
         manager
-            .add_completions_model("test_model", card.mdcsum(), Arc::new(SplitEngine {}))
+            .add_model::<dynamo_discovery::engine_kind::Completions>(
+                "test_model",
+                card.mdcsum(),
+                Arc::new(SplitEngine {}),
+            )
             .unwrap();
         manager.save_model_card("test_model", card).unwrap();
 
@@ -1973,7 +2005,7 @@ pub mod kserve_test {
             triton_model_config: None,
         });
         manager
-            .add_tensor_model(
+            .add_model::<dynamo_discovery::engine_kind::Tensor>(
                 "test_tensor_model",
                 tensor_card.mdcsum(),
                 Arc::new(TensorEngine {}),
@@ -2117,7 +2149,11 @@ pub mod kserve_test {
         let tensor = Arc::new(TensorEngine {});
         service
             .model_manager()
-            .add_tensor_model("tensor", card.mdcsum(), tensor.clone())
+            .add_model::<dynamo_discovery::engine_kind::Tensor>(
+                "tensor",
+                card.mdcsum(),
+                tensor.clone(),
+            )
             .unwrap();
         let _ = service.model_manager().save_model_card("key", card);
 

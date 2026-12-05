@@ -97,10 +97,10 @@ async fn echo_pool_frontend() -> Server {
     let engine = Arc::new(StreamingEngineAdapter::new(make_echo_engine()));
     let manager = service.model_manager();
     manager
-        .add_chat_completions_model(MODEL, "echo", engine.clone())
+        .add_model::<dynamo_discovery::engine_kind::Chat>(MODEL, "echo", engine.clone())
         .unwrap();
     manager
-        .add_completions_model(MODEL, "echo", engine)
+        .add_model::<dynamo_discovery::engine_kind::Completions>(MODEL, "echo", engine)
         .unwrap();
     for endpoint in [
         EndpointType::Chat,
