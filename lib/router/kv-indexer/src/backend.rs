@@ -271,6 +271,94 @@ pub enum Indexer {
 }
 
 impl Indexer {
+    /// Resolve the selected source's routing chain to live native transfer IDs.
+    /// Legacy sources keep their original chain; an incomplete canonical mapping
+    /// cannot produce a transfer hint.
+    pub fn transfer_block_hashes<'a>(
+        &self,
+        source: crate::KvTransferCandidateSource,
+        hashes: &'a [ExternalSequenceBlockHash],
+    ) -> Option<std::borrow::Cow<'a, [ExternalSequenceBlockHash]>> {
+        self.transfer_block_hashes_with_local_prefix(source, hashes, 0, [])
+    }
+
+    /// Keep the hint root-aligned while requiring source aliases only for the
+    /// fetched suffix. Earlier positions may use the target's live native IDs.
+    pub fn transfer_block_hashes_with_local_prefix<'a>(
+        &self,
+        source: crate::KvTransferCandidateSource,
+        hashes: &'a [ExternalSequenceBlockHash],
+        local_prefix_blocks: usize,
+        local_sources: impl IntoIterator<Item = crate::KvTransferCandidateSource>,
+    ) -> Option<std::borrow::Cow<'a, [ExternalSequenceBlockHash]>> {
+        if local_prefix_blocks > hashes.len() {
+            return None;
+        }
+        let mut translated = None;
+        self.resolve_transfer_block_hashes(source, hashes, &mut translated);
+        if let Some(ids) = &translated {
+            if ids[local_prefix_blocks..].iter().any(Option::is_none) {
+                return None;
+            }
+            if ids[..local_prefix_blocks].iter().any(Option::is_none) {
+                for local in local_sources {
+                    self.resolve_transfer_block_hashes(
+                        local,
+                        &hashes[..local_prefix_blocks],
+                        &mut translated,
+                    );
+                }
+            }
+        }
+        match translated {
+            None => Some(std::borrow::Cow::Borrowed(hashes)),
+            Some(translated) => translated
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .map(std::borrow::Cow::Owned),
+        }
+    }
+
+    fn resolve_transfer_block_hashes(
+        &self,
+        source: crate::KvTransferCandidateSource,
+        hashes: &[ExternalSequenceBlockHash],
+        translated: &mut Option<Vec<Option<ExternalSequenceBlockHash>>>,
+    ) {
+        let lower_tier = match self {
+            Self::Single {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary
+                    .native_block_ids
+                    .resolve_into(source, hashes, translated);
+                Some(lower_tier)
+            }
+            Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary
+                    .backend()
+                    .native_block_ids
+                    .resolve_into(source, hashes, translated);
+                Some(lower_tier)
+            }
+            Self::Remote { .. } | Self::None => None,
+        };
+        if let Some(lower_tier) = lower_tier {
+            for indexer in lower_tier.all() {
+                indexer
+                    .backend()
+                    .native_block_ids
+                    .resolve_into(source, hashes, translated);
+            }
+        }
+    }
+
     fn approx(&self) -> Option<&SideIndexer> {
         match self {
             Self::Single { approx, .. }

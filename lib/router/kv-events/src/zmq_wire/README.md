@@ -81,3 +81,70 @@ parsed by name, with `lora_name` on `BlockStored`. Other SGLang shapes are
 legacy and parsed only for compatibility: the default format, and the
 positional `BlockStored` of releases before 0.5.20, which ends at `lora_id` and
 parses because the tuple terminates early.
+
+SGLang builds with routing-label support add the optional named field
+`mm_routing_spans` to `BlockStored` in the `dynamo` format. It is a list aligned
+with `block_hashes`; each block contains `[start, length, label]` spans with
+block-relative token offsets and lengths. The label echoes Dynamo's hexadecimal
+`u64` media hash. For example, `[[], [[0, 4, "0123456789abcdef"]]]` labels the
+first four tokens of the second block. The field adds no positional slot.
+The `engine_owned_mm_identity` flag enables conservative wide-pad exclusion.
+The independent, default-false `mm_request_cache_scope` flag enables span
+translation only for sources satisfying the complete request-scope contract.
+
+SGLang's `dynamo` format can also report `request_cache_salt`, the request
+namespace supplied to the engine, including one set by a proxy. Selection is by field
+presence: a string selects that namespace, explicit `null` selects unsalted
+routing, and only an omitted field falls back to `cache_salt` and the legacy
+namespace rules. Empty strings are unsalted. LoRA identity remains independent.
+For example, `{"cache_salt": "sglang-mm-v1:...", "request_cache_salt": null}`
+selects the unsalted namespace during decoding. An engine-owned media source
+without a compatible whole-request scope is then filtered as described below. This adds no
+positional slot. SGLang omits the field when it equals `cache_salt`.
+
+For `mm_request_cache_scope` sources, all indexed blocks receive canonical
+routing IDs, including text-only requests and text before media. The internal
+media salt gives identical text prefixes different engine IDs; translating only
+media blocks would leave those prefixes aliased during eviction. A continuation
+whose parent mapping is unknown is excluded until its chain can be reconstructed.
+
+## Whole-Request Media Scope
+
+A worker advertising `indexer_identity.semantics.kv_event_request_scope` as
+`sglang-routing-labels-v1` uses one routing namespace for the whole request.
+For requests with a complete media layout, compute BLAKE3 over this byte frame:
+
+1. The UTF-8 bytes `dynamo-sglang-mm-v1:`.
+2. The original caller namespace's byte length as little-endian `u64`, then its
+   UTF-8 bytes. Absent and empty namespaces both encode length zero.
+3. The number of media entries as little-endian `u64`.
+4. Each entry in prompt order: one modality byte (`0` for image, `1` for video),
+   then its full routing-label hash as little-endian `u64`.
+
+The effective namespace is `dynamo-sglang-mm-v1:` followed by the digest's 64
+lowercase hexadecimal characters. Use it for request hashing and forward it as
+SGLang's `cache_salt`. SGLang reports it as `request_cache_salt`, including on
+leading text-only pages. LoRA remains an independent hash input. Requests with
+no media keep their original namespace.
+
+For engine-owned sources, an event whose `cache_salt` starts with
+`sglang-mm-v1:` and differs from its explicit `request_cache_salt` is accepted
+only when `mm_request_cache_scope` is enabled and the request namespace has
+this prefix and a 64-digit hexadecimal digest. Otherwise the entire store is filtered as `unscoped_multimodal_request`.
+An omitted `request_cache_salt` retains legacy decoding behavior.
+
+## Normalized Native-ID Metadata
+
+Normalized `PlacementEvent` and `RouterEvent` envelopes optionally carry
+`block_id_mapping`: `stored` contains `{native, routing}` pairs and `removed`
+contains native IDs. The event's owner and tier scope each update. Presence,
+including empty lists, identifies a translated source. Alias-only updates must
+survive batching and deduplication even when the routing mutation is an empty
+removal. Clear events retire aliases with the same owner/domain semantics as
+the index reset. Legacy envelopes omit this field.
+
+Indexes preserve native aliases separately from their canonical tree IDs and
+include them in normalized recovery dumps. Fetch hints resolve the selected
+source's live aliases; an incomplete translated chain produces no hint.
+Raw-ZMQ peer dumps also carry listener normalization state and cursor so that
+native removals and continuation parents remain interpretable after recovery.
