@@ -693,7 +693,7 @@ async def test_admin_load_skips_runtime_reserved_integer_id(monkeypatch):
     monkeypatch.delenv("DYN_LORA_HOTSWAP_ENABLED", raising=False)
     monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
     monkeypatch.setattr(handlers_mod, "lora_name_to_id", lambda _name: 123)
-    monkeypatch.setattr(handlers_mod, "register_model", AsyncMock())
+    handler._register_lora_discovery = AsyncMock()
 
     results = [
         result
