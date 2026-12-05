@@ -48,7 +48,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4.dev202611130009@sha256:b210fb5baf50a5513f5ab9aebeae8c0794aeccf900862fd447dc2593c6f26147
+          image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007@sha256:fd6ded81b7a06f035b576fc8df58c450b4337190325c38ccf761cacb89fe8131
           # Probe Control.Health without importing TensorRT-LLM; field 1 is state, READY = 2.
           startupProbe:
             exec:
