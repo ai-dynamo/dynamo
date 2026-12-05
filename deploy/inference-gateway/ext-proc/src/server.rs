@@ -2136,7 +2136,7 @@ mod tests {
     #[test]
     fn metadata_headers_too_large_maps_to_431() {
         let err = ExtProcError::from_pick_error(PickError::MetadataHeadersTooLarge(
-            dynamo_llm::http::service::metadata::MetadataHeaderError::TooManyEntries { limit: 64 },
+            dynamo_frontend_protocols::metadata::MetadataHeaderError::TooManyEntries { limit: 64 },
         ));
         assert_eq!(err.status_code, StatusCode::RequestHeaderFieldsTooLarge);
     }
