@@ -4708,68 +4708,48 @@ mod handoff_and_lifecycle_tests {
         worker.begin_engine_route_shutdown().await;
     }
 
-    /// A lost engine withdraws the serving worker, runs cleanup, and makes the
-    /// worker return the engine's error.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn lost_engine_withdraws_the_worker_and_returns_its_error() {
-        struct LostEngine {
-            lost: CancellationToken,
-            cleanup_calls: std::sync::atomic::AtomicUsize,
-        }
+    /// What a test controls about an engine it loses.
+    #[derive(Default)]
+    struct LostEngineState {
+        lost: CancellationToken,
+        cleanup_calls: std::sync::atomic::AtomicUsize,
+    }
 
-        #[async_trait]
-        impl LLMEngine for LostEngine {
-            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-                Ok(EngineConfig {
-                    model: "lost-mock".to_string(),
-                    ..EngineConfig::default()
-                })
-            }
-
-            async fn generate(
-                &self,
-                _request: PreprocessedRequest,
-                _ctx: crate::engine::GenerateContext,
-            ) -> Result<
-                BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
-                DynamoError,
-            > {
-                unreachable!("not used in engine-loss tests")
-            }
-
-            async fn cleanup(&self) -> Result<(), DynamoError> {
-                self.cleanup_calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
-            }
-
-            async fn engine_lost(&self) -> DynamoError {
-                self.lost.cancelled().await;
-                DynamoError::builder()
-                    .error_type(ErrorType::Backend(BackendError::EngineShutdown))
-                    .message("synthetic engine loss")
-                    .build()
+    impl LostEngineState {
+        fn config() -> EngineConfig {
+            EngineConfig {
+                model: "lost-mock".to_string(),
+                ..EngineConfig::default()
             }
         }
 
+        fn cleanup(&self) {
+            self.cleanup_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn engine_lost(&self) -> DynamoError {
+            self.lost.cancelled().await;
+            DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::EngineShutdown))
+                .message("synthetic engine loss")
+                .build()
+        }
+    }
+
+    /// Serve `worker`, lose its engine, and check that the worker withdraws,
+    /// runs cleanup once and returns the engine's error.
+    async fn lost_engine_stops_the_worker(worker: Worker, engine: &LostEngineState) {
         let runtime = dynamo_runtime::Runtime::from_current().unwrap();
         let config = dynamo_runtime::distributed::DistributedConfig::process_local();
         let drt = DistributedRuntime::new(runtime, config).await.unwrap();
-        let engine = Arc::new(LostEngine {
-            lost: CancellationToken::new(),
-            cleanup_calls: Default::default(),
-        });
-        let config = WorkerConfig::default();
         let query = DiscoveryQuery::Endpoint {
-            namespace: config.namespace.clone(),
-            component: config.component.clone(),
-            endpoint: config.endpoint.clone(),
+            namespace: worker.config.namespace.clone(),
+            component: worker.config.component.clone(),
+            endpoint: worker.config.endpoint.clone(),
         };
         let shutdown = CancellationToken::new();
-        let run = tokio::spawn(
-            Worker::new(engine.clone(), config).run_with_drt(drt.clone(), shutdown.clone()),
-        );
+        let run = tokio::spawn(worker.run_with_drt(drt.clone(), shutdown.clone()));
         tokio::time::timeout(Duration::from_secs(30), async {
             while drt
                 .discovery()
@@ -4809,6 +4789,86 @@ mod handoff_and_lifecycle_tests {
             1
         );
         assert!(shutdown.is_cancelled(), "engine loss uses the SIGTERM path");
+    }
+
+    /// A lost engine withdraws the serving worker, runs cleanup, and makes the
+    /// worker return the engine's error.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn lost_engine_withdraws_the_worker_and_returns_its_error() {
+        struct LostEngine(Arc<LostEngineState>);
+
+        #[async_trait]
+        impl LLMEngine for LostEngine {
+            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+                Ok(LostEngineState::config())
+            }
+
+            async fn generate(
+                &self,
+                _request: PreprocessedRequest,
+                _ctx: crate::engine::GenerateContext,
+            ) -> Result<
+                BoxStream<'static, Result<crate::engine::LLMEngineOutput, DynamoError>>,
+                DynamoError,
+            > {
+                unreachable!("not used in engine-loss tests")
+            }
+
+            async fn cleanup(&self) -> Result<(), DynamoError> {
+                self.0.cleanup();
+                Ok(())
+            }
+
+            async fn engine_lost(&self) -> DynamoError {
+                self.0.engine_lost().await
+            }
+        }
+
+        let state = Arc::new(LostEngineState::default());
+        let worker = Worker::new(Arc::new(LostEngine(state.clone())), WorkerConfig::default());
+        lost_engine_stops_the_worker(worker, &state).await;
+    }
+
+    /// The same for a `RawEngine`, whose `engine_lost` the worker also watches.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn lost_raw_engine_withdraws_the_worker_and_returns_its_error() {
+        struct LostRawEngine(Arc<LostEngineState>);
+
+        #[async_trait]
+        impl RawEngine for LostRawEngine {
+            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+                Ok(LostEngineState::config())
+            }
+
+            async fn generate(
+                &self,
+                _request: serde_json::Value,
+                _ctx: crate::engine::GenerateContext,
+            ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
+            {
+                unreachable!("not used in engine-loss tests")
+            }
+
+            async fn cleanup(&self) -> Result<(), DynamoError> {
+                self.0.cleanup();
+                Ok(())
+            }
+
+            async fn engine_lost(&self) -> DynamoError {
+                self.0.engine_lost().await
+            }
+        }
+
+        let state = Arc::new(LostEngineState::default());
+        let config = WorkerConfig {
+            model_input: ModelInput::Text,
+            endpoint_types: "images".to_string(),
+            ..WorkerConfig::default()
+        };
+        let worker = Worker::new_raw(Arc::new(LostRawEngine(state.clone())), config);
+        lost_engine_stops_the_worker(worker, &state).await;
     }
 
     /// Ensures a payload-free Rust backend publishes readiness while it is

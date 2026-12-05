@@ -91,7 +91,8 @@ opt-out and lets `run.rs` stay non-generic.
 - `engine_lost(&self) -> DynamoError` — optional, default never resolves.
   Resolves once the engine can no longer serve. The `Worker` then shuts down
   as on SIGTERM (withdraw, grace period, drain, `cleanup`) and returns this
-  error, so the process exits and its supervisor restarts it.
+  error, so the process exits and its supervisor restarts it. `RawEngine`
+  has the same method, and the `Worker` watches it the same way.
 - `cleanup(&self) -> Result<(), DynamoError>` — called exactly once.
   Runs after `start()` returns Ok on shutdown (even if registration /
   serve fails), **and** after `start()` raises — so implementations
