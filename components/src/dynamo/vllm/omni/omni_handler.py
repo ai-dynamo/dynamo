@@ -576,7 +576,7 @@ class OmniHandler(BaseOmniHandler):
         admission_id: str | None = None,
         runtime_lora: bool = False,
         sampling_params_list: list | None = None,
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any, None]:
         """Yield engine outputs after atomically admitting a LoRA request.
 
         Lock behavior depends on the pipeline structure:

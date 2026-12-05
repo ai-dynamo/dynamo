@@ -6,7 +6,7 @@
 import logging
 import re
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any, TypeVar
 
 from vllm.exceptions import (
@@ -81,7 +81,7 @@ async def _translate_vllm_client_errors(
     generator: AsyncIterator[ResponseT],
     request: dict[str, Any] | None = None,
     request_id: str = "",
-) -> AsyncIterator[ResponseT]:
+) -> AsyncGenerator[ResponseT, None]:
     """Keep request-side vLLM errors client-visible on worker endpoints."""
     try:
         async for chunk in generator:
