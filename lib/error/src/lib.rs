@@ -753,6 +753,9 @@ impl Serialize for DynamoError {
 
         let public = self.public_details();
         let retry_hint = self.retry_hint();
+        // v1.6/v1.7 readers must see an established capacity reason. Keep the
+        // router-specific cause additive until v1.7 leaves the N-2 window.
+        let queue_budget_expired = self.reason().as_str() == QUEUE_BUDGET_EXPIRED_REASON;
         let dp_rank = match self.error_type() {
             ErrorClass::WorkerRankOverloaded(rank) => Some(rank),
             _ => None,
@@ -766,13 +769,19 @@ impl Serialize for DynamoError {
             "DynamoError",
             4 + usize::from(self.diagnostic.is_some())
                 + usize::from(public.is_some())
+                + usize::from(queue_budget_expired)
                 + usize::from(dp_rank.is_some())
                 + usize::from(caused_by.is_some())
                 + usize::from(retry_hint.is_some()),
         )?;
         state.serialize_field("error_type", &self.legacy_wire_error_type())?;
         state.serialize_field("class", &self.class())?;
-        state.serialize_field("reason", self.reason())?;
+        if queue_budget_expired {
+            state.serialize_field("reason", "capacity.exhausted")?;
+            state.serialize_field("queue_budget_expired", &true)?;
+        } else {
+            state.serialize_field("reason", self.reason())?;
+        }
         state.serialize_field("message", &self.message())?;
         if let Some(diagnostic) = &self.diagnostic {
             state.serialize_field("diagnostic", diagnostic)?;
@@ -806,6 +815,8 @@ impl<'de> Deserialize<'de> for DynamoError {
             error_type: Option<ErrorClass>,
             #[serde(default)]
             reason: Option<String>,
+            #[serde(default)]
+            queue_budget_expired: serde_json::Value,
             #[serde(default)]
             diagnostic: Option<Diagnostic>,
             #[serde(default)]
@@ -856,7 +867,13 @@ impl<'de> Deserialize<'de> for DynamoError {
                     }
                     _ => stored_class,
                 },
-                reason,
+                if reason.as_str() == "capacity.exhausted"
+                    && representation.queue_budget_expired.as_bool() == Some(true)
+                {
+                    ErrorReason::from_static(QUEUE_BUDGET_EXPIRED_REASON)
+                } else {
+                    reason
+                },
                 representation.public,
             ),
             _ => (
@@ -1326,6 +1343,30 @@ mod tests {
     use std::error::Error;
 
     /// Compiles only while `DynamoError` is `std::error::Error + Send + Sync + 'static`.
+    #[test]
+    fn queue_budget_expiry_uses_a_legacy_capacity_envelope() {
+        let error = DynamoError::builder()
+            .error_type(ErrorClass::ResourceExhausted)
+            .reason(ErrorReason::new(QUEUE_BUDGET_EXPIRED_REASON).unwrap())
+            .build();
+        let mut wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(wire["reason"], "capacity.exhausted");
+        assert_eq!(wire["error_type"], "ResourceExhausted");
+        assert_eq!(wire["queue_budget_expired"], true);
+        let decoded: DynamoError = serde_json::from_value(wire.clone()).unwrap();
+        assert!(queue_budget_error(&decoded).is_some());
+
+        // A reader unaware of the optional marker sees ordinary pool exhaustion.
+        wire.as_object_mut().unwrap().remove("queue_budget_expired");
+        let decoded: DynamoError = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded.reason().as_str(), "capacity.exhausted");
+        assert!(request_was_rejected(&decoded));
+        wire["class"] = serde_json::json!("Internal");
+        wire["queue_budget_expired"] = serde_json::json!(true);
+        let invalid: DynamoError = serde_json::from_value(wire).unwrap();
+        assert_eq!(invalid.reason().as_str(), "runtime.invalid_error");
+    }
+
     #[test]
     fn dynamo_error_is_error_send_sync_static() {
         fn assert_bounds<T: std::error::Error + Send + Sync + 'static>() {}
