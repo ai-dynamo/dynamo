@@ -14,6 +14,7 @@ fn sidecar() -> Command {
         command.env_remove(key);
     }
     command.env_remove("DYNAMO_RANK");
+    command.env_remove("DYNAMO_RANK_FILE");
     command
 }
 
@@ -246,4 +247,215 @@ fn an_empty_node_rank_fails() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--node-rank"), "{stderr}");
+}
+
+/// Starts a sidecar that reads its rank from `rank_file`, with a system
+/// server on a free port and JSON logs in `logs`.
+fn sidecar_with_rank_file(
+    rank_file: &std::path::Path,
+    logs: &tempfile::NamedTempFile,
+    peer_address: SocketAddr,
+) -> Sidecar {
+    Sidecar(
+        sidecar()
+            .args([
+                "--grpc-endpoint",
+                &format!("http://{peer_address}"),
+                "--model-path",
+                "model-source",
+            ])
+            // A launcher may pass the file through the environment instead of --node-rank-file.
+            .env("DYNAMO_RANK_FILE", rank_file)
+            .env("DYN_DISCOVERY_BACKEND", "mem")
+            .env("DYN_REQUEST_PLANE", "tcp")
+            .env("DYN_EVENT_PLANE", "zmq")
+            .env("DYN_SYSTEM_HOST", "127.0.0.1")
+            .env("DYN_SYSTEM_PORT", "0")
+            .env("DYN_SYSTEM_HEALTH_PATH", "/ready")
+            .env("DYN_LOG", "info")
+            .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl")
+            .stderr(logs.reopen().expect("reopen the log file"))
+            .spawn()
+            .expect("start the sidecar"),
+    )
+}
+
+/// Waits for the sidecar to wait for its rank, and returns the address of
+/// its probes. The sidecar is live and not ready, and it has dialed no one.
+fn wait_for_the_rank_wait(
+    child: &mut Sidecar,
+    logs: &tempfile::NamedTempFile,
+    peer: &TcpListener,
+) -> SocketAddr {
+    let event = wait_for_log(
+        child,
+        logs.path(),
+        "Sidecar waiting for its rank in the rank file",
+    );
+    let address: SocketAddr = event["address"]
+        .as_str()
+        .and_then(|address| address.parse().ok())
+        .unwrap_or_else(|| panic!("no bound address in {event}"));
+    // The startup and liveness probes pass, so Kubernetes keeps the sidecar.
+    assert_eq!(get(address, "/live").0, 200);
+    // The readiness probe fails, so the Pod is not Ready.
+    let (status, _, body) = get(address, "/ready");
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(get(address, "/metrics").0, 200);
+    // A rank file without a value is not a rank yet.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(child.0.try_wait().expect("poll the sidecar").is_none());
+    match peer.accept() {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        accepted => panic!("a waiting sidecar dialed out: {accepted:?}"),
+    }
+    address
+}
+
+/// The rank of a Pod can arrive after its sidecar starts. The sidecar then
+/// waits for the rank file: it is live, it is not ready, and it dials no
+/// one. A nonzero rank makes it a standby on the same address.
+#[test]
+fn a_nonzero_rank_from_a_late_rank_file_stands_by() {
+    let peer = TcpListener::bind("127.0.0.1:0").expect("bind the peer listener");
+    peer.set_nonblocking(true)
+        .expect("nonblocking peer listener");
+    let dir = tempfile::tempdir().expect("rank directory");
+    let rank_file = dir.path().join("rank");
+    let logs = tempfile::NamedTempFile::new().expect("log file");
+    let mut child =
+        sidecar_with_rank_file(&rank_file, &logs, peer.local_addr().expect("peer address"));
+    let address = wait_for_the_rank_wait(&mut child, &logs, &peer);
+
+    // Kubernetes writes a downward API value without a newline; an operator
+    // who writes the file by hand adds one.
+    std::fs::write(&rank_file, "1\n").expect("write the rank");
+    let event = wait_for_log(
+        &mut child,
+        logs.path(),
+        "Sidecar standing by; only rank 0 serves",
+    );
+    assert_eq!(event["rank"], 1, "{event}");
+    assert_eq!(event["address"], address.to_string(), "{event}");
+    for path in ["/ready", "/live"] {
+        let (status, _, body) = get(address, path);
+        assert_eq!(status, 200, "{path}");
+        assert!(body.contains("standby"), "{path}: {body}");
+    }
+    match peer.accept() {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        accepted => panic!("a standby dialed out: {accepted:?}"),
+    }
+
+    // The rank is read once.
+    std::fs::write(&rank_file, "0").expect("change the rank");
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(get(address, "/ready").2.contains("standby"));
+
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.0.id().to_string()])
+            .status()
+            .expect("run kill")
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("poll the sidecar") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "SIGTERM did not stop the standby"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "standby shutdown failed: {status}");
+}
+
+/// Rank 0 from a late rank file serves: the sidecar starts the runtime and
+/// dials the engine only after it has read the rank.
+#[test]
+fn rank_zero_from_a_late_rank_file_serves() {
+    let peer = TcpListener::bind("127.0.0.1:0").expect("bind the peer listener");
+    peer.set_nonblocking(true)
+        .expect("nonblocking peer listener");
+    let dir = tempfile::tempdir().expect("rank directory");
+    let rank_file = dir.path().join("rank");
+    // A downward API file for an annotation that is not set yet is empty.
+    std::fs::write(&rank_file, "").expect("write the empty rank file");
+    let logs = tempfile::NamedTempFile::new().expect("log file");
+    let mut child =
+        sidecar_with_rank_file(&rank_file, &logs, peer.local_addr().expect("peer address"));
+    wait_for_the_rank_wait(&mut child, &logs, &peer);
+
+    std::fs::write(&rank_file, "0").expect("write the rank");
+    let event = wait_for_log(
+        &mut child,
+        logs.path(),
+        "Sidecar read its rank from the rank file",
+    );
+    assert_eq!(event["rank"], 0, "{event}");
+    wait_for_log(
+        &mut child,
+        logs.path(),
+        "Sidecar runtime connected; discovering engine metadata",
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while let Err(error) = peer.accept() {
+        assert_eq!(error.kind(), ErrorKind::WouldBlock, "{error}");
+        assert!(Instant::now() < deadline, "rank 0 did not dial the engine");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A rank file with a value that is not a rank fails as an invalid
+/// `--node-rank` does.
+#[test]
+fn an_invalid_rank_file_value_fails() {
+    let dir = tempfile::tempdir().expect("rank directory");
+    let rank_file = dir.path().join("rank");
+    std::fs::write(&rank_file, "leader\n").expect("write the rank");
+    let output = sidecar()
+        .args([
+            "--grpc-endpoint",
+            "http://127.0.0.1:1",
+            "--model-path",
+            "model-source",
+            "--node-rank-file",
+        ])
+        .arg(&rank_file)
+        .env("DYN_SYSTEM_PORT", "-1")
+        .output()
+        .expect("run the sidecar");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid rank 'leader'"), "{stderr}");
+    assert!(stderr.contains("--node-rank-file"), "{stderr}");
+}
+
+/// The rank has one source. A rank from the environment counts, so a
+/// launcher that sets `DYNAMO_RANK` must not also pass a rank file.
+#[test]
+fn a_node_rank_with_a_node_rank_file_fails() {
+    for (rank_args, rank_env) in [(&["--node-rank", "0"][..], None), (&[][..], Some("1"))] {
+        let mut command = sidecar();
+        command
+            .args([
+                "--grpc-endpoint",
+                "http://127.0.0.1:1",
+                "--model-path",
+                "model-source",
+                "--node-rank-file",
+                "/nonexistent/rank",
+            ])
+            .args(rank_args);
+        if let Some(rank) = rank_env {
+            command.env("DYNAMO_RANK", rank);
+        }
+        let output = command.output().expect("run the sidecar");
+        assert_eq!(output.status.code(), Some(2), "{rank_args:?} {rank_env:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot be used with"), "{stderr}");
+    }
 }

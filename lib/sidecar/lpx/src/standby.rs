@@ -2,17 +2,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Standby for the Pods of a multi-Pod engine that do not serve, so that each
-//! becomes Ready with the engine without registering a second worker.
+//! becomes Ready with the engine without registering a second worker, and the
+//! wait of a Pod that gets its rank after the sidecar starts.
 
+use std::future::IntoFuture as _;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::Context as _;
-use axum::{Json, Router, http::header::CONTENT_TYPE, response::IntoResponse, routing::get};
+use axum::{
+    Json, Router,
+    http::{StatusCode, header::CONTENT_TYPE},
+    response::IntoResponse,
+    routing::get,
+};
+use dynamo_lpx::LpxEngine;
 use dynamo_runtime::config::RuntimeConfig;
-use dynamo_sidecar_common::run_task;
+use dynamo_sidecar_common::{run_task, run_until_shutdown};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+
+use crate::args::Args;
+use crate::rank_file::{POLL_INTERVAL, wait_for_rank};
+
+/// Time the probe server gets to close its connections before rank 0 serves.
+const PROBE_SERVER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Stands by as `rank` of a multi-Pod engine, in which only rank 0 serves.
 ///
@@ -62,22 +79,121 @@ async fn stand_by(
         address = %listener.local_addr()?,
         "Sidecar standing by; only rank 0 serves"
     );
-    axum::serve(listener, probes(rank, config))
+    axum::serve(listener, probes(Arc::new(OnceLock::from(rank)), config))
         .with_graceful_shutdown(shutdown.cancelled_owned())
         .await?;
     tracing::info!(rank, "Sidecar standby stopped");
     Ok(())
 }
 
-/// Answers 200 on the health, live and metrics paths; axum answers 404
-/// elsewhere.
-fn probes(rank: u32, config: &RuntimeConfig) -> Router {
-    let ready = get(move || async move {
-        Json(json!({"status": "ready", "role": "standby", "rank": rank}))
+/// Reads the rank from the file at `path`, waiting until the file holds one,
+/// then serves `args` on rank 0 and stands by on any other rank, as
+/// `--node-rank` does. It returns `Ok` on SIGTERM or SIGINT.
+///
+/// While it waits, the sidecar answers the system live path with 200, so that
+/// Kubernetes does not restart it, and the system health path with 503, so
+/// that the Pod is not Ready. It connects to neither the engine nor Dynamo.
+pub fn run_with_rank_file(path: PathBuf, args: Args) -> anyhow::Result<()> {
+    run_task(|runtime, shutdown| async move {
+        let config = RuntimeConfig::from_settings()?;
+        let listener = bind(&config).await?;
+        let address = listener
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()?
+            .map(|address| address.to_string());
+        let address = address.as_deref();
+        let rank_seen = Arc::new(OnceLock::new());
+        // Stops the probe server when this task returns for any reason.
+        let stop = shutdown.child_token();
+        let _stop_on_return = stop.clone().drop_guard();
+        let mut server = listener.map(|listener| {
+            let server = axum::serve(listener, probes(rank_seen.clone(), &config))
+                .with_graceful_shutdown(stop.clone().cancelled_owned());
+            tokio::spawn(server.into_future())
+        });
+
+        tracing::info!(
+            path = %path.display(),
+            address,
+            "Sidecar waiting for its rank in the rank file"
+        );
+        let Some(rank) = wait_for_rank(&path, POLL_INTERVAL, &shutdown).await? else {
+            return Ok(());
+        };
+        tracing::info!(
+            rank,
+            path = %path.display(),
+            "Sidecar read its rank from the rank file"
+        );
+
+        // As for `--node-rank`: decided before any other argument is checked.
+        if rank != 0 {
+            let _ = rank_seen.set(rank);
+            let Some(server) = server else {
+                tracing::info!(
+                    rank,
+                    "Sidecar standing by without a system server; only rank 0 serves"
+                );
+                shutdown.cancelled().await;
+                return Ok(());
+            };
+            tracing::info!(rank, address, "Sidecar standing by; only rank 0 serves");
+            server.await??;
+            tracing::info!(rank, "Sidecar standby stopped");
+            return Ok(());
+        }
+
+        // The runtime's system server takes over the address.
+        stop.cancel();
+        if let Some(server) = &mut server
+            && tokio::time::timeout(PROBE_SERVER_STOP_TIMEOUT, &mut *server)
+                .await
+                .is_err()
+        {
+            // A client holds a connection open.
+            server.abort();
+            let _ = server.await;
+        }
+        let options = args.engine_options();
+        options.validate()?;
+        run_until_shutdown(
+            options.worker.runtime.clone(),
+            LpxEngine::connect(options),
+            &runtime,
+            shutdown,
+        )
+        .await
+    })
+}
+
+/// Answers the health, live and metrics paths; axum answers 404 elsewhere.
+///
+/// With a rank the sidecar stands by, and each path answers 200. Without one
+/// the sidecar waits for its rank: it is live, and it is not ready.
+fn probes(rank: Arc<OnceLock<u32>>, config: &RuntimeConfig) -> Router {
+    let standby = |rank: u32| Json(json!({"status": "ready", "role": "standby", "rank": rank}));
+    let health = get({
+        let rank = rank.clone();
+        move || async move {
+            match rank.get() {
+                Some(&rank) => (StatusCode::OK, standby(rank)),
+                None => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"status": "notready", "role": "waiting"})),
+                ),
+            }
+        }
+    });
+    let live = get(move || async move {
+        match rank.get() {
+            Some(&rank) => standby(rank),
+            None => Json(json!({"status": "live", "role": "waiting"})),
+        }
     });
     Router::new()
-        .route(&config.system_health_path, ready.clone())
-        .route(&config.system_live_path, ready)
+        .route(&config.system_health_path, health)
+        .route(&config.system_live_path, live)
         // The runtime's system server serves its metrics on this fixed path.
         .route("/metrics", get(metrics))
 }
@@ -92,8 +208,6 @@ async fn metrics() -> impl IntoResponse {
 // The executable's tests cover a standby with a system server.
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[tokio::test]

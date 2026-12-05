@@ -18,18 +18,23 @@ use dynamo_sidecar_common::SidecarStartupError;
 use args::Args;
 
 pub mod args;
+mod rank_file;
 mod standby;
 
-use standby::run_standby;
+use standby::{run_standby, run_with_rank_file};
 
 /// Parses `argv` and runs the sidecar until SIGTERM or SIGINT. A nonzero
-/// `--node-rank` stands by; only rank 0 serves the engine. When the engine's
+/// `--node-rank` stands by; only rank 0 serves the engine. With
+/// `--node-rank-file` the sidecar first waits for the rank in that file. When the engine's
 /// load stays unavailable, the engine reports itself lost: the worker
 /// withdraws from discovery and drains, and the sidecar exits with an error.
 /// A command-line error is a [`SidecarStartupError::Cli`], so the executable
 /// can exit as clap does.
 pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     let args = <Args as clap::Parser>::try_parse_from(argv).map_err(SidecarStartupError::from)?;
+    if let Some(path) = args.node_rank_file.clone() {
+        return run_with_rank_file(path, args);
+    }
     // Decided before any other argument is checked, so a standby never
     // depends on the serving configuration.
     if let Some(rank) = NonZeroU32::new(args.node_rank) {
