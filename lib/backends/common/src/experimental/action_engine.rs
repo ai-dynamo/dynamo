@@ -34,6 +34,9 @@ pub trait ActionEngine: Send + Sync + 'static {
 
     /// Serve one client session. `frames` yields the client's frames until it closes;
     /// the returned stream yields the engine's frames until the session ends.
+    ///
+    /// It must fail once [`cleanup`](Self::cleanup) has begun: a session the host was
+    /// already opening when it withdrew the engine can still arrive after that.
     async fn generate(
         &self,
         frames: ManyIn<ActionFrame>,
@@ -50,6 +53,8 @@ pub trait ActionEngine: Send + Sync + 'static {
     ///
     /// It must also end every session that is still open. By now the host has stopped
     /// routing new sessions to the engine, but it does not track the streams
-    /// [`generate`](Self::generate) returned, so only the engine can end them.
+    /// [`generate`](Self::generate) returned, so only the engine can end them. One
+    /// session can still reach `generate` after this call starts, which no later
+    /// `cleanup` would end; `generate` must refuse it.
     async fn cleanup(&self) -> Result<(), DynamoError>;
 }
