@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -17,17 +17,35 @@ from dynamo.common.lora.manager import LoRAInfo
 from dynamo.common.rl import env_bool
 
 logger = logging.getLogger(__name__)
+_ADMIN_LORA_RPC_TIMEOUT_S = 60.0
+
+
+class AdminLoRAMutationTimeout(TimeoutError):
+    def __init__(self, pending: asyncio.Future[Any]):
+        super().__init__("Timed out waiting for LoRA mutation acknowledgement")
+        self.pending = pending
+
+
+def _observe_late_mutation(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.warning("Late LoRA mutation failed (%s)", type(error).__name__)
 
 
 async def run_lora_mutation(
-    operation: Awaitable[Any],
+    operation: Awaitable[Any], *, timeout_s: float | None = None
 ) -> tuple[bool, Any | None, BaseException | None]:
     """Finish a state mutation even when its caller is cancelled."""
     task = asyncio.ensure_future(operation)
+    loop = asyncio.get_running_loop()
+    deadline = None if timeout_s is None else loop.time() + timeout_s
     cancellation_requested = False
     while not task.done():
+        remaining = None if deadline is None else deadline - loop.time()
+        if remaining is not None and remaining <= 0:
+            task.add_done_callback(_observe_late_mutation)
+            return cancellation_requested, None, AdminLoRAMutationTimeout(task)
         try:
-            await asyncio.wait({task})
+            await asyncio.wait({task}, timeout=remaining)
         except asyncio.CancelledError:
             cancellation_requested = True
     try:
@@ -47,6 +65,71 @@ async def run_lora_engine_mutation(
             return await operation
 
     return await run_lora_mutation(mutate())
+
+
+async def run_admin_lora_engine_mutation(
+    pause_lock: asyncio.Lock,
+    operation: Callable[[], Awaitable[Any]],
+    *,
+    finish_on_cancel: bool = False,
+) -> tuple[bool, Any | None, BaseException | None]:
+    """Acquire pause before submission; bound the shielded wait for an engine RPC."""
+
+    async def mutate():
+        if finish_on_cancel:
+            # Rollback must survive cancellation while acquiring pause as well.
+            async with asyncio.timeout(_ADMIN_LORA_RPC_TIMEOUT_S):
+                await pause_lock.acquire()
+        else:
+            await pause_lock.acquire()
+        try:
+            cancelled, value, error = await run_lora_mutation(
+                operation(), timeout_s=_ADMIN_LORA_RPC_TIMEOUT_S
+            )
+            if isinstance(error, AdminLoRAMutationTimeout):
+                # Cancel the local wait, not the already-submitted engine RPC.
+                error.pending.cancel()
+            return cancelled, value, error
+        finally:
+            pause_lock.release()
+
+    if finish_on_cancel:
+        cancelled, result, error = await run_lora_mutation(mutate())
+        if result is None or error is not None:
+            return cancelled, None, error
+        inner_cancelled, value, inner_error = result
+        return cancelled or inner_cancelled, value, inner_error
+
+    try:
+        return await mutate()
+    except asyncio.CancelledError:
+        # The caller cancelled before the operation was sent.
+        return True, None, None
+
+
+async def run_admin_lora_discovery_mutation(
+    pending: dict[str, asyncio.Future[Any]],
+    lora_name: str,
+    operation: Callable[[], Awaitable[Any]],
+) -> tuple[bool, Any | None, BaseException | None]:
+    """Fence discovery compensation behind the acknowledgement of a prior write."""
+    previous = pending.get(lora_name)
+    if previous is not None:
+        if not previous.done():
+            return False, None, TimeoutError("Previous LoRA discovery write is pending")
+        del pending[lora_name]
+    cancelled, value, error = await run_lora_mutation(
+        operation(), timeout_s=_ADMIN_LORA_RPC_TIMEOUT_S
+    )
+    if isinstance(error, AdminLoRAMutationTimeout):
+        pending[lora_name] = error.pending
+
+        def clear_completed(task: asyncio.Future[Any]) -> None:
+            if pending.get(lora_name) is task:
+                del pending[lora_name]
+
+        error.pending.add_done_callback(clear_completed)
+    return cancelled, value, error
 
 
 class AdminLoRALifecycleOwner(Protocol):
@@ -92,6 +175,14 @@ class AdminLoRALifecycleOwner(Protocol):
         ...
 
     def _is_lora_not_loaded_error(self, error: Exception) -> bool:
+        ...
+
+    def _quarantine_admin_lora(self, lora_name: str, lora_id: int) -> None:
+        ...
+
+    async def _mutate_admin_discovery(
+        self, lora_name: str, operation: Callable[[], Awaitable[Any]]
+    ) -> tuple[bool, Any | None, BaseException | None]:
         ...
 
 
@@ -149,7 +240,9 @@ class AdminLoRALoadTransaction:
             hot_swap=hot_swap,
         )
 
-    async def run(self) -> AdminLoRALoadResult:
+    async def run(
+        self, resolved_source: tuple[bool, str] | None = None
+    ) -> AdminLoRALoadResult:
         try:
             self.old_info = self.owner._lora_state.loaded_loras.get(self.lora_name)
             if self.old_info is not None:
@@ -169,6 +262,11 @@ class AdminLoRALoadTransaction:
             result = await self._reconcile_discovery()
             if result is not None:
                 return result
+            if self.lora_name in self.owner._lora_state.admin_quarantined_loras:
+                return self._result(
+                    "error",
+                    f"LoRA '{self.lora_name}' is quarantined; restart the worker to reload it",
+                )
             if self.old_info is not None and not self.is_hot_swap:
                 logger.info(
                     "LoRA adapter already loaded: %s with ID %s",
@@ -185,7 +283,7 @@ class AdminLoRALoadTransaction:
             result = await self._reserve_capacity()
             if result is not None:
                 return result
-            result, lora_path = await self._resolve_source_path()
+            result, lora_path = await self._resolve_source_path(resolved_source)
             if result is not None:
                 return result
 
@@ -200,7 +298,7 @@ class AdminLoRALoadTransaction:
                 return result
 
             self._commit_candidate(lora_path)
-            result = await self._reset_prefix_cache()
+            result = await self._reset_prefix_cache(lora_path)
             if result is not None:
                 return result
             result = await self._publish_discovery()
@@ -234,14 +332,19 @@ class AdminLoRALoadTransaction:
             return False
         uncertain = self.owner._lora_state.discovery_uncertain_loras
         uncertain.add(self.lora_name)
-        cancelled, _result, error = await run_lora_mutation(
-            self.owner._unregister_lora_discovery(self.lora_name)
+        cancelled, _result, error = await self._mutate_discovery(
+            lambda: self.owner._unregister_lora_discovery(self.lora_name)
         )
         if error is None:
             uncertain.discard(self.lora_name)
         else:
             logger.error("Failed to withdraw quarantined LoRA %s", self.lora_name)
         return cancelled
+
+    async def _mutate_discovery(
+        self, operation: Callable[[], Awaitable[Any]]
+    ) -> tuple[bool, Any | None, BaseException | None]:
+        return await self.owner._mutate_admin_discovery(self.lora_name, operation)
 
     async def _reconcile_discovery(self) -> AdminLoRALoadResult | None:
         cancelled, error = await self.owner._reconcile_uncertain_lora_discovery(
@@ -285,13 +388,12 @@ class AdminLoRALoadTransaction:
 
     async def _resolve_source_path(
         self,
+        resolved_source: tuple[bool, str] | None,
     ) -> tuple[AdminLoRALoadResult | None, str]:
-        logger.info(
-            "Downloading LoRA adapter: %s from %s", self.lora_name, self.lora_uri
-        )
-        path_ok, path_or_error = await self.owner._resolve_lora_source_path(
-            self.lora_uri
-        )
+        if resolved_source is None:
+            logger.info("Downloading LoRA adapter: %s", self.lora_name)
+            resolved_source = await self.owner._resolve_lora_source_path(self.lora_uri)
+        path_ok, path_or_error = resolved_source
         if not path_ok:
             if self.capacity_reserved:
                 self.owner._lora_state.loaded_loras.pop(self.lora_name, None)
@@ -319,10 +421,17 @@ class AdminLoRALoadTransaction:
                     "abort the requests first",
                 )
         await self.owner._lora_state.wait_until_idle(self.lora_name)
-        remove_cancelled, _removed, remove_error = await run_lora_engine_mutation(
+        remove_cancelled, removed, remove_error = await run_admin_lora_engine_mutation(
             self.owner._pause_lock,
-            self.owner.engine_client.remove_lora(self.old_info.id),
+            lambda: self.owner.engine_client.remove_lora(self.lora_id),
         )
+        if isinstance(remove_error, TimeoutError):
+            self.owner._quarantine_admin_lora(self.lora_name, self.lora_id)
+            if remove_cancelled:
+                raise asyncio.CancelledError
+            return self._result("error", str(remove_error))
+        if remove_cancelled and removed is None and remove_error is None:
+            raise asyncio.CancelledError
         if remove_error is not None and not (
             isinstance(remove_error, Exception)
             and self.owner._is_lora_not_loaded_error(remove_error)
@@ -379,9 +488,9 @@ class AdminLoRALoadTransaction:
     async def _add_candidate(self, lora_path: str) -> AdminLoRALoadResult | None:
         if not self.preload_into_engine:
             return None
-        add_cancelled, added, add_error = await run_lora_engine_mutation(
+        add_cancelled, added, add_error = await run_admin_lora_engine_mutation(
             self.owner._pause_lock,
-            self.owner.engine_client.add_lora(
+            lambda: self.owner.engine_client.add_lora(
                 LoRARequest(
                     lora_name=self.lora_name,
                     lora_int_id=self.lora_id,
@@ -392,6 +501,11 @@ class AdminLoRALoadTransaction:
         if not (add_cancelled or add_error is not None or added is not True):
             self.owner._engine_loaded_loras.add(self.lora_name)
             return None
+        if isinstance(add_error, TimeoutError):
+            self.owner._quarantine_admin_lora(self.lora_name, self.lora_id)
+            if add_cancelled:
+                raise asyncio.CancelledError
+            return self._result("error", str(add_error))
 
         (
             rollback_cancelled,
@@ -429,40 +543,44 @@ class AdminLoRALoadTransaction:
             self.lora_id,
         )
 
-    async def _reset_prefix_cache(self) -> AdminLoRALoadResult | None:
-        if not self.is_hot_swap:
+    async def _reset_prefix_cache(self, lora_path: str) -> AdminLoRALoadResult | None:
+        old_info = self.old_info
+        # vLLM includes the checkpoint path in the prefix-cache key.
+        if not self.is_hot_swap or old_info is None or lora_path != old_info.path:
             return None
-        reset_cancelled, reset, reset_error = await run_lora_engine_mutation(
-            self.owner._pause_lock, self.owner.engine_client.reset_prefix_cache()
+        reset_cancelled, reset, reset_error = await run_admin_lora_engine_mutation(
+            self.owner._pause_lock, self.owner.engine_client.reset_prefix_cache
         )
-        if not (reset_cancelled or reset_error is not None or reset is not True):
+        if isinstance(reset_error, TimeoutError):
+            self.owner._quarantine_admin_lora(self.lora_name, self.lora_id)
+            if reset_cancelled:
+                raise asyncio.CancelledError
+            return self._result("error", str(reset_error))
+        if reset_error is None and reset is True:
+            if reset_cancelled:
+                raise asyncio.CancelledError
             return None
 
-        rolled_back = "tracking only"
-        if self.old_info is not None:
-            (
-                rollback_cancelled,
-                rollback_error,
-            ) = await self.owner._rollback_admin_lora_engine(
-                self.lora_name,
-                self.old_info,
-                old_engine_loaded=self.old_engine_loaded,
-                remove_lora_id=(self.lora_id if self.preload_into_engine else None),
+        (
+            rollback_cancelled,
+            rollback_error,
+        ) = await self.owner._rollback_admin_lora_engine(
+            self.lora_name,
+            old_info,
+            old_engine_loaded=self.old_engine_loaded,
+            remove_lora_id=(self.lora_id if self.preload_into_engine else None),
+        )
+        if rollback_error is None:
+            rolled_back = (
+                "engine+tracking" if self.old_engine_loaded else "tracking only"
             )
-            if rollback_error is None:
-                rolled_back = (
-                    "engine+tracking" if self.old_engine_loaded else "tracking only"
-                )
-            else:
-                rolled_back = "quarantined"
-                logger.error(
-                    "LoRA '%s' hot-swap engine rollback failed: %s",
-                    self.lora_name,
-                    rollback_error,
-                )
         else:
-            rollback_cancelled = False
-            self.owner._lora_state.loaded_loras.pop(self.lora_name, None)
+            rolled_back = "quarantined"
+            logger.error(
+                "LoRA '%s' hot-swap engine rollback failed: %s",
+                self.lora_name,
+                rollback_error,
+            )
         if reset_cancelled or rollback_cancelled:
             raise asyncio.CancelledError
         failure = reset_error or RuntimeError(
@@ -490,8 +608,8 @@ class AdminLoRALoadTransaction:
             registration_cancelled,
             _registered,
             registration_error,
-        ) = await run_lora_mutation(
-            self.owner._register_lora_discovery(self.lora_name, self.lora_id)
+        ) = await self._mutate_discovery(
+            lambda: self.owner._register_lora_discovery(self.lora_name, self.lora_id)
         )
         if registration_error is None:
             self.owner._lora_state.discovery_uncertain_loras.discard(self.lora_name)
@@ -507,8 +625,12 @@ class AdminLoRALoadTransaction:
             self.lora_name,
             registration_error,
         )
-        unregister_cancelled, _unregistered, unregister_error = await run_lora_mutation(
-            self.owner._unregister_lora_discovery(self.lora_name)
+        (
+            unregister_cancelled,
+            _unregistered,
+            unregister_error,
+        ) = await self._mutate_discovery(
+            lambda: self.owner._unregister_lora_discovery(self.lora_name)
         )
         if unregister_error is not None:
             self.owner._lora_state.discovery_uncertain_loras.add(self.lora_name)

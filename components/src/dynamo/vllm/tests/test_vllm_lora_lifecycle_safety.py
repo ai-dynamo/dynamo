@@ -11,6 +11,9 @@ import pytest
 
 pytest.importorskip("vllm.lora.request")
 
+from vllm.lora.request import LoRARequest  # noqa: E402
+from vllm.v1.core.kv_cache_utils import generate_block_hash_extra_keys  # noqa: E402
+
 from dynamo.common.constants import DisaggregationMode  # noqa: E402
 from dynamo.common.lora.manager import LoRAInfo  # noqa: E402
 from dynamo.vllm import handlers as handlers_mod  # noqa: E402
@@ -71,6 +74,20 @@ def _make_prefill_handler():
     return handler
 
 
+def test_vllm_prefix_cache_keys_distinguish_lora_checkpoint_paths():
+    def extra_keys(path):
+        request = SimpleNamespace(
+            lora_request=LoRARequest("adapterA", 123, path),
+            mm_features=[],
+            cache_salt=None,
+            prompt_embeds=None,
+        )
+        keys, _ = generate_block_hash_extra_keys(request, 0, 16, 0)
+        return keys
+
+    assert extra_keys("/cache/old") != extra_keys("/cache/new")
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize("hotswap_env", ["true", "on", " true "])
@@ -90,6 +107,7 @@ async def test_admin_hot_swap_drains_active_requests_before_engine_mutation(
 
     handler._lora_state.wait_until_idle = wait_until_idle
     handler._resolve_lora_source_path = AsyncMock(return_value=(True, "/cache/new"))
+    handler.engine_client.reset_prefix_cache.return_value = False
     handler._register_lora_discovery = AsyncMock()
     monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", hotswap_env)
 
@@ -116,7 +134,11 @@ async def test_admin_hot_swap_drains_active_requests_before_engine_mutation(
         await asyncio.gather(drain_waiter, return_exceptions=True)
         results = await task
     assert results[-1]["status"] == "success"
+    assert handler._lora_state.loaded_loras["adapterA"] == LoRAInfo(
+        id=123, path="/cache/new"
+    )
     handler.engine_client.remove_lora.assert_awaited_once_with(123)
+    handler.engine_client.reset_prefix_cache.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -183,7 +205,7 @@ async def test_admin_hot_swap_and_rollback_serialize_engine_mutations(
     old_info = LoRAInfo(id=123, path="/cache/old")
     handler._lora_state.loaded_loras["adapterA"] = old_info
     handler._engine_loaded_loras.add("adapterA")
-    handler._resolve_lora_source_path = AsyncMock(return_value=(True, "/cache/new"))
+    handler._resolve_lora_source_path = AsyncMock(return_value=(True, old_info.path))
     handler._register_lora_discovery = AsyncMock()
     monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
 
@@ -205,9 +227,8 @@ async def test_admin_hot_swap_and_rollback_serialize_engine_mutations(
         )
     ]
     assert results[-1]["status"] == ("success" if reset_succeeds else "error")
-    assert handler._lora_state.loaded_loras["adapterA"].path == (
-        "/cache/new" if reset_succeeds else old_info.path
-    )
+    assert handler._lora_state.loaded_loras["adapterA"] == old_info
+    handler.engine_client.reset_prefix_cache.assert_awaited_once()
     assert handler.engine_client.add_lora.await_count == (1 if reset_succeeds else 2)
 
 
@@ -806,7 +827,7 @@ async def test_admin_hot_swap_false_prefix_reset_restores_old_adapter(monkeypatc
     handler.engine_client.reset_prefix_cache.return_value = False
     manager = SimpleNamespace(
         download_lora=AsyncMock(
-            return_value={"status": "success", "local_path": "/cache/new"}
+            return_value={"status": "success", "local_path": original.path}
         )
     )
     monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
@@ -827,6 +848,48 @@ async def test_admin_hot_swap_false_prefix_reset_restores_old_adapter(monkeypatc
     assert "adapterA" in handler._engine_loaded_loras
     assert handler.engine_client.remove_lora.await_count == 2
     assert handler.engine_client.add_lora.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_admin_hot_swap_cancellation_keeps_candidate_after_successful_reset(
+    monkeypatch,
+):
+    handler = _make_prefill_handler()
+    original = LoRAInfo(id=123, path="/cache/old")
+    handler._lora_state.loaded_loras["adapterA"] = original
+    handler._engine_loaded_loras.add("adapterA")
+    handler._resolve_lora_source_path = AsyncMock(return_value=(True, original.path))
+    monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
+    reset_started, finish_reset = asyncio.Event(), asyncio.Event()
+
+    async def reset():
+        reset_started.set()
+        await finish_reset.wait()
+        return True
+
+    handler.engine_client.reset_prefix_cache.side_effect = reset
+
+    async def load():
+        return [
+            result
+            async for result in handler.load_lora(
+                {"lora_name": "adapterA", "source": {"uri": "file:///new"}}
+            )
+        ]
+
+    task = asyncio.create_task(load())
+    try:
+        await reset_started.wait()
+        task.cancel()
+    finally:
+        finish_reset.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    handler.engine_client.remove_lora.assert_awaited_once_with(original.id)
+    handler.engine_client.add_lora.assert_awaited_once()
+    assert handler._lora_state.loaded_loras["adapterA"] == original
+    assert "adapterA" in handler._engine_loaded_loras
 
 
 @pytest.mark.asyncio
@@ -1089,7 +1152,8 @@ async def test_hot_swap_failed_candidate_remove_keeps_engine_id_quarantined(
     old_info = LoRAInfo(id=123, path="/cache/old")
     handler._lora_state.loaded_loras["adapterA"] = old_info
     handler._engine_loaded_loras.add("adapterA")
-    handler._resolve_lora_source_path = AsyncMock(return_value=(True, "/cache/new"))
+    candidate_path = old_info.path if failure_stage == "prefix-reset" else "/cache/new"
+    handler._resolve_lora_source_path = AsyncMock(return_value=(True, candidate_path))
     engine_paths = {123: old_info.path}
     published = {"adapterA"}
     remove_calls = 0
@@ -1133,7 +1197,7 @@ async def test_hot_swap_failed_candidate_remove_keeps_engine_id_quarantined(
 
     assert results[-1]["status"] == "error"
     assert engine_paths == {
-        123: "/cache/old" if failure_stage == "remove-twice" else "/cache/new"
+        123: old_info.path if failure_stage == "remove-twice" else candidate_path
     }
     assert "adapterA" not in handler._lora_state.loaded_loras
     assert "adapterA" not in handler._engine_loaded_loras
@@ -1175,7 +1239,7 @@ async def test_failed_hot_swap_finishes_discovery_withdrawal_when_cancelled(
     handler = _make_prefill_handler()
     handler._lora_state.loaded_loras["adapterA"] = LoRAInfo(id=123, path="/cache/old")
     handler._engine_loaded_loras.add("adapterA")
-    handler._resolve_lora_source_path = AsyncMock(return_value=(True, "/cache/new"))
+    handler._resolve_lora_source_path = AsyncMock(return_value=(True, "/cache/old"))
     handler.engine_client.remove_lora.side_effect = [
         True,
         RuntimeError("candidate removal response lost"),

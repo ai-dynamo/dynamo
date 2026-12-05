@@ -408,7 +408,7 @@ async def test_failed_load_inplace_restores_previous_adapter(monkeypatch):
     handler.config.disaggregation_mode = DisaggregationMode.AGGREGATED
     handler._lora_state.loaded_loras = {"adapterA": LoRAInfo(id=123, path="/cache/old")}
     handler._engine_loaded_loras = {"adapterA"}
-    handler.engine_client.add_lora.side_effect = [RuntimeError("bad adapter"), None]
+    handler.engine_client.add_lora.side_effect = [RuntimeError("bad adapter"), True]
     manager = SimpleNamespace(
         download_lora=AsyncMock(
             return_value={"status": "success", "local_path": "/cache/new"}
@@ -439,21 +439,21 @@ async def test_failed_load_inplace_restores_previous_adapter(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("old_adapter_listed", [True, False])
-async def test_failed_inplace_restore_keeps_tracking_only_if_engine_lists_adapter(
-    monkeypatch, old_adapter_listed
+@pytest.mark.parametrize(
+    "failed_restore", [False, RuntimeError("old checkpoint deleted")]
+)
+async def test_failed_inplace_restore_quarantines_ambiguous_engine_residency(
+    monkeypatch, failed_restore
 ):
     handler = _make_prefill_handler()
     handler.config.disaggregation_mode = DisaggregationMode.AGGREGATED
     handler._lora_state.loaded_loras = {"adapterA": LoRAInfo(id=123, path="/cache/old")}
     handler._engine_loaded_loras = {"adapterA"}
     handler.engine_client.add_lora.side_effect = [
-        RuntimeError("bad adapter"),
-        RuntimeError("old checkpoint deleted"),
+        False,
+        failed_restore,
     ]
-    handler.engine_client.list_loras = AsyncMock(
-        return_value={123} if old_adapter_listed else set()
-    )
+    handler.engine_client.list_loras = AsyncMock(return_value={123})
     manager = SimpleNamespace(
         download_lora=AsyncMock(
             return_value={"status": "success", "local_path": "/cache/new"}
@@ -462,6 +462,8 @@ async def test_failed_inplace_restore_keeps_tracking_only_if_engine_lists_adapte
     monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
     monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
     monkeypatch.setattr(handlers_mod, "lora_name_to_id", lambda _name: 123)
+    unregister = AsyncMock()
+    monkeypatch.setattr(handlers_mod, "unregister_model", unregister)
 
     results = [
         result
@@ -475,8 +477,11 @@ async def test_failed_inplace_restore_keeps_tracking_only_if_engine_lists_adapte
     ]
 
     assert results[-1]["status"] == "error"
-    assert ("adapterA" in handler._lora_state.loaded_loras) is old_adapter_listed
-    assert ("adapterA" in handler._engine_loaded_loras) is old_adapter_listed
+    assert "adapterA" not in handler._lora_state.loaded_loras
+    assert "adapterA" not in handler._engine_loaded_loras
+    assert 123 in handler._lora_state.rollback_reserved_ids
+    handler.engine_client.list_loras.assert_not_awaited()
+    unregister.assert_awaited_once()
 
 
 @pytest.mark.asyncio
