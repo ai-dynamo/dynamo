@@ -23,9 +23,10 @@ from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 from dynamo import prometheus_names
 from dynamo.common.lora.runtime import RuntimeLoRAConfigurationError
 from dynamo.common.model_taints import register_model_taint_route
-from dynamo.common.rl import env_bool, first_endpoint_response, register_rl_routes
+from dynamo.common.rl import first_endpoint_response, register_rl_routes
 from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
+from dynamo.common.utils.env import env_bool
 from dynamo.common.utils.prometheus import (
     LLMBackendMetrics,
     register_embedding_cache_metrics,
@@ -1832,7 +1833,11 @@ class WorkerFactory:
         """Create the appropriate worker based on config flags."""
 
         if env_bool("DYN_LORA_RUNTIME_LOAD_ENABLED") and (
-            config.realtime or config.embedding_worker or config.classify_worker
+            config.realtime
+            or config.transcription_worker
+            or config.embedding_worker
+            or config.classify_worker
+            or config.disaggregation_mode == DisaggregationMode.ENCODE
         ):
             raise RuntimeLoRAConfigurationError(
                 "runtime LoRA protocol version 2 requires tokenized chat/completions workers"

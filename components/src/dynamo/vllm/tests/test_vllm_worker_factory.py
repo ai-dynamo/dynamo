@@ -15,6 +15,7 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
+from dynamo.common.lora.runtime import RuntimeLoRAConfigurationError
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.llm import ModelInput, ModelType, WorkerType
 from dynamo.vllm.args import Config
@@ -341,6 +342,10 @@ async def test_hung_async_drain_does_not_prevent_engine_shutdown(
         monkeypatch.setattr(
             "dynamo.vllm.worker_factory.ASYNC_HANDLER_DRAIN_TIMEOUT_SECONDS", 0.01
         )
+        monkeypatch.setattr(
+            "dynamo.vllm.worker_factory.get_engine_process_shutdown_timeout",
+            lambda *_: 15.0,
+        )
     factory = _make_factory(state_agent_lifecycle=SimpleNamespace(close=AsyncMock()))
     released = asyncio.Event()
     settled = asyncio.Event()
@@ -394,7 +399,7 @@ async def test_hung_async_drain_does_not_prevent_engine_shutdown(
         released.set()
         await asyncio.wait_for(settled.wait(), timeout=1)
 
-    engine_client.shutdown.assert_called_once_with(timeout=configured_timeout)
+    engine_client.shutdown.assert_called_once_with(timeout=configured_timeout or 15.0)
     await asyncio.gather(*tuple(factory._pending_handler_drains))
     await asyncio.sleep(0)
     assert shutdown_saw_pending_drain
@@ -1057,15 +1062,20 @@ class TestCreate:
     # Tests for non-legacy worker config, 'route_to_encode' is worker internal config
     # so either case should hit creation function.
     @pytest.mark.parametrize(
-        "surface", ["realtime", "embedding_worker", "classify_worker"]
+        "settings",
+        [
+            {"realtime": True},
+            {"transcription_worker": True},
+            {"embedding_worker": True},
+            {"classify_worker": True},
+            {"disaggregation_mode": DisaggregationMode.ENCODE},
+        ],
     )
     async def test_runtime_lora_rejects_unsupported_surface_before_engine_setup(
-        self, factory: WorkerFactory, monkeypatch, surface
+        self, factory: WorkerFactory, monkeypatch, settings
     ) -> None:
-        from dynamo.common.lora.runtime import RuntimeLoRAConfigurationError
-
         monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", "true")
-        config = _make_config(**{surface: True})
+        config = _make_config(**settings)
 
         with pytest.raises(RuntimeLoRAConfigurationError, match="tokenized chat"):
             await factory.create(Mock(), config, asyncio.Event(), [])
@@ -1073,8 +1083,10 @@ class TestCreate:
         factory.setup_vllm_engine.assert_not_called()
         factory.register_vllm_model.assert_not_awaited()
         factory._create_realtime_worker.assert_not_awaited()
+        factory._create_transcription_worker.assert_not_awaited()
         factory._create_embedding_worker.assert_not_awaited()
         factory._create_classify_worker.assert_not_awaited()
+        factory._create_multimodal_encode_worker.assert_not_awaited()
 
     @pytest.mark.parametrize("route_to_encode", [True, False])
     async def test_aggregated(
