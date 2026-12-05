@@ -25,6 +25,9 @@ pub struct ThunderAgentConfig {
     pub acting_decay_tau_seconds: f64,
     pub buffer_per_program: usize,
     pub max_tracked_requests: usize,
+    /// Rank programs by their latest turn's policy class, earlier in the profile first: pause lower
+    /// classes first; a held higher-class turn may pause idle lower-class programs on one worker.
+    pub class_aware: bool,
 }
 
 impl Default for ThunderAgentConfig {
@@ -39,6 +42,7 @@ impl Default for ThunderAgentConfig {
             acting_decay_tau_seconds: 1.0,
             buffer_per_program: 100,
             max_tracked_requests: 10_000,
+            class_aware: false,
         }
     }
 }

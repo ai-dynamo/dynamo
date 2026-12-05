@@ -358,6 +358,7 @@ impl DispatchGate for SessionGate {
 }
 ```
 
+- `DispatchHead` shows the head's `info()`, its `policy_class()`, its `class_rank()`, and its `queued_at()`. `class_rank()` is the class's position in the policy file's `policy_classes` list, `0` for the first. The queue itself prefers no class by it; a gate that ranks classes treats a smaller rank as more important, as ThunderAgent's `class_aware` mode does. A test head from `DispatchHead::new` or `SelectionCase::dispatch_head` has rank `0`; chain `with_class_rank` to set another.
 - `check` runs inside the router's dispatch loop and may be asked more than once about the same head: keep it a read, with no waiting.
 - `Hold` keeps the request queued. Dynamo asks again when the gate calls `notify` on the handle it received in `attach`, when the worker set changes, and no later than `until`. A worker freeing capacity does not re-ask a held request, so call `notify` when what the gate waits for changes. An `until` that has already passed sets no timer, so return `Go` once a hold should end rather than a past `until`. A held request still spends its policy class's waiting budget.
 - `Go` lets the request through Dynamo's own capacity checks; `target` becomes its soft worker preference unless it carries a hard pin. `dispatched` runs once when Dynamo takes the request out of the queue, before selection. Admission can still fail, and the request's lifecycle then ends with `Aborted`.

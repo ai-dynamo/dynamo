@@ -168,6 +168,7 @@ impl ThunderAgentClassifier {
             target: "thunderagent",
             resume_timeout_seconds = config.resume_timeout_seconds,
             max_tracked_requests = config.max_tracked_requests,
+            class_aware = config.class_aware,
             "ThunderAgent admission enabled"
         );
         Ok(Self {
@@ -244,7 +245,7 @@ impl DispatchGate for ThunderAgentGate {
         self.inner
             .state
             .lock()
-            .check(request_id, &capacities, Instant::now())
+            .check(request_id, head.class_rank(), &capacities, Instant::now())
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {
@@ -253,13 +254,26 @@ impl DispatchGate for ThunderAgentGate {
             return;
         };
         let capacities = self.inner.capacities();
-        let changed =
-            self.inner
-                .state
-                .lock()
-                .dispatched(request_id, target, &capacities, Instant::now());
+        let class_rank = head.class_rank();
+        let (changed, paused) = self.inner.state.lock().dispatched(
+            request_id,
+            target,
+            Some(class_rank),
+            &capacities,
+            Instant::now(),
+        );
         if changed {
             self.inner.notify();
+        }
+        if paused > 0 {
+            tracing::debug!(
+                target: "thunderagent",
+                request_id,
+                class_rank,
+                worker = ?target,
+                paused_programs = paused,
+                "ThunderAgent paused lower-class programs for a higher-class turn"
+            );
         }
     }
 
