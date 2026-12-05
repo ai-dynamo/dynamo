@@ -1668,17 +1668,18 @@ def _noise_png_data_url(side: int) -> str:
 
 async def test_data_url_leaves_the_loop_only_when_large() -> None:
     """Hashing and decoding a large data: URL on the event loop stalls it, so
-    both run in worker threads. A short one is quicker to handle in place."""
-    caller_thread = threading.get_ident()
-    seen: dict[str, list[bool]] = {"hash": [], "decode": []}
+    both run on the loader's own two threads, not on asyncio's default
+    executor. A short one is quicker to handle in place."""
+    caller_thread = threading.current_thread().name
+    seen: dict[str, list[str]] = {"hash": [], "decode": []}
     real_hash, real_decode = il_mod.sha256_hex, il_mod.decode_data_uri
 
     def _recording_hash(url):
-        seen["hash"].append(threading.get_ident() == caller_thread)
+        seen["hash"].append(threading.current_thread().name)
         return real_hash(url)
 
     def _recording_decode(url, max_bytes=None):
-        seen["decode"].append(threading.get_ident() == caller_thread)
+        seen["decode"].append(threading.current_thread().name)
         return real_decode(url, max_bytes=max_bytes)
 
     small, large = _noise_png_data_url(8), _noise_png_data_url(160)
@@ -1692,4 +1693,6 @@ async def test_data_url_leaves_the_loop_only_when_large() -> None:
         assert (await loader.load_image(small)).size == (8, 8)
         assert (await loader.load_image(large)).size == (160, 160)
 
-    assert seen == {"hash": [True, False], "decode": [True, False]}
+    for small_thread, large_thread in seen.values():
+        assert small_thread == caller_thread
+        assert large_thread.startswith("mm-data-url")
