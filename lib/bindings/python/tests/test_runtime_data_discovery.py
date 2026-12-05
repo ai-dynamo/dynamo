@@ -32,6 +32,21 @@ def _runtime() -> DistributedRuntime:
     return DistributedRuntime(asyncio.get_running_loop(), "file", "tcp")
 
 
+@pytest.fixture
+async def make_runtime(temp_file_store):
+    """Create runtimes on demand and shut down every one created, even on error."""
+    runtimes: list[DistributedRuntime] = []
+
+    def make() -> DistributedRuntime:
+        runtime = _runtime()
+        runtimes.append(runtime)
+        return runtime
+
+    yield make
+    for runtime in runtimes:
+        runtime.shutdown()
+
+
 async def _register_leader(
     runtime: DistributedRuntime, group_id, endpoint_path=ENDPOINT_PATH
 ):
@@ -117,30 +132,6 @@ async def test_wait_for_instance_by_runtime_data_times_out_without_match(
                 timeout_s=0.1,
             )
     finally:
-        resolver.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_wait_for_instance_by_runtime_data_times_out_on_duplicate_match(
-    temp_file_store,
-):
-    leader_a = _runtime()
-    leader_b = _runtime()
-    resolver = _runtime()
-    try:
-        await _register_leader(leader_a, "group-a")
-        await _register_leader(leader_b, "group-a")
-        client = await resolver.endpoint(ENDPOINT_PATH).client()
-
-        with pytest.raises(TimeoutError, match="last_match_count=2"):
-            await client.wait_for_instance_by_runtime_data(
-                SGLANG_WORKER_GROUP_ID_KEY,
-                "group-a",
-                timeout_s=0.1,
-            )
-    finally:
-        leader_a.shutdown()
-        leader_b.shutdown()
         resolver.shutdown()
 
 
@@ -240,6 +231,71 @@ async def test_wait_for_instance_by_runtime_data_links_two_late_subscribers(
         leader_b.shutdown()
         nonleader_a.shutdown()
         nonleader_b.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_wait_for_instances_by_runtime_data_returns_all_sorted_matches(
+    make_runtime,
+):
+    leader_a = make_runtime()
+    leader_b = make_runtime()
+    leader_other = make_runtime()
+    resolver = make_runtime()
+    leader_a_id = await _register_leader(leader_a, "group-a")
+    leader_b_id = await _register_leader(leader_b, "group-a")
+    await _register_leader(leader_other, "group-b")
+    client = await resolver.endpoint(ENDPOINT_PATH).client()
+
+    expected_ids = sorted([leader_a_id, leader_b_id])
+    worker_ids = await client.wait_for_instances_by_runtime_data(
+        SGLANG_WORKER_GROUP_ID_KEY,
+        "group-a",
+        2,
+        timeout_s=5.0,
+    )
+    assert worker_ids == expected_ids
+
+    # Each lookup starts a new watcher that sees the registered records one at
+    # a time, so min_count=1 may return before the second match arrives.
+    worker_ids = await client.wait_for_instances_by_runtime_data(
+        SGLANG_WORKER_GROUP_ID_KEY,
+        "group-a",
+        1,
+        timeout_s=5.0,
+    )
+    assert worker_ids
+    assert worker_ids == sorted(worker_ids)
+    assert set(worker_ids) <= set(expected_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_wait_for_instances_by_runtime_data_times_out_below_min_count(
+    make_runtime,
+):
+    leader = make_runtime()
+    resolver = make_runtime()
+    await _register_leader(leader, "group-a")
+    client = await resolver.endpoint(ENDPOINT_PATH).client()
+
+    with pytest.raises(
+        TimeoutError,
+        match="Timed out waiting for 2 endpoint instances.*last_match_count=1",
+    ):
+        await client.wait_for_instances_by_runtime_data(
+            SGLANG_WORKER_GROUP_ID_KEY,
+            "group-a",
+            2,
+            timeout_s=1.0,
+        )
+
+    with pytest.raises(ValueError, match="min_count must be positive"):
+        client.wait_for_instances_by_runtime_data(
+            SGLANG_WORKER_GROUP_ID_KEY,
+            "group-a",
+            0,
+        )
 
 
 # ---------------------------------------------------------------------------
