@@ -10,11 +10,11 @@
 - **Adding an exporter or a route.** Not here. The OTLP exporter is `lib/runtime/src/metrics/otlp_export.rs`, and the `/metrics` scrape route is `lib/http-server/src/scrape.rs`.
 - **Adding an environment variable that configures a metric.** Define the name, with its documentation, in the `dynamo-env-names` registry (`lib/env-names/src/lib.rs`, `llm::metrics`) and re-export it from `src/environment_names.rs`.
 - **Setting a label.** `create_metric` adds `dynamo_namespace`, `dynamo_component`, `dynamo_endpoint` and `worker_id` from the hierarchy and rejects a caller that sets one of them. Take label names from `prometheus_names::labels`.
-- **Changing a load frame.** `load::FrontendLoadFrame` crosses the wire to the Pool Relay between versions; `frames_decode_across_versions` in `lib/frontend/llm/src/frontend_load.rs` pins what a reader must accept.
+- **Changing a load frame.** `load::FrontendLoadFrame` crosses the wire to the Pool Relay between versions; `frames_decode_across_versions` in `lib/frontend/llm/src/frontend_input/frontend_load.rs` pins what a reader must accept.
 
 ## Frontend Serving-Load Metrics
 
-The frontend's request metrics (`src/request.rs`) also feed the frame (`src/load.rs`) that `dynamo-llm` publishes for the Pool Relay's `SubscribeServingLoad` (`lib/frontend/llm/src/frontend_load.rs`), so `/metrics` and the Relay report the same numbers. Three are specific to that use and are experimental (see the Metrics Catalog):
+The frontend's request metrics (`src/request.rs`) also feed the frame (`src/load.rs`) that `dynamo-llm` publishes for the Pool Relay's `SubscribeServingLoad` (`lib/frontend/llm/src/frontend_input/frontend_load.rs`), so `/metrics` and the Relay report the same numbers. Three are specific to that use and are experimental (see the Metrics Catalog):
 
 - `dynamo_frontend_awaiting_first_token_requests{model}` (gauge): admitted requests with no output token yet. Requests producing output are `clamp_min(dynamo_frontend_active_requests - dynamo_frontend_awaiting_first_token_requests, 0)`; the frame derives that value (saturating) rather than exporting a second gauge.
 - `dynamo_frontend_inflight_input_tokens{model, state}` (gauge, `state` is `awaiting_first_token` or `generating`): known prompt tokens of in-flight requests. Sum over `state` for the total.
