@@ -18,8 +18,14 @@ use crate::protocol::{EngineReport, EngineStatus, FtState};
 /// Knobs of the decision core.
 #[derive(Clone, Debug)]
 pub struct Policy {
-    /// A rank whose status endpoint keeps failing this long counts as dead.
-    pub dead_after: Duration,
+    /// While vLLM reports a fault, how long a rank may stay unreachable (its
+    /// status polls fail) before the controller escalates: nothing proves
+    /// such a rank dead, so no round can recover the world without it. A
+    /// survivor of a sent round gets the same time. Without a fault report,
+    /// an unreachable rank never makes the controller escalate. A recovery
+    /// in flight that no round of this incident started is waited for first,
+    /// up to the recovery deadline.
+    pub unreachable_grace: Duration,
     /// Survivors that still report healthy this long after the fault was
     /// suspected get woken with one tiny request.
     pub wake_after: Duration,
@@ -44,7 +50,10 @@ pub struct Policy {
 pub enum Observation {
     /// The front end answered the last status poll.
     Report(EngineReport),
-    /// Status polls have failed since `since`.
+    /// Status polls have failed since `since`: no connection, a timeout, any
+    /// non-2xx answer (such as vLLM's 503 while an elastic-EP resize runs, or
+    /// a 401) or a body this controller cannot read. That is no fault report
+    /// from vLLM, and never proof that the rank is dead.
     Unreachable { since: Instant, error: String },
 }
 
@@ -111,11 +120,10 @@ pub enum Decision {
 /// Why a rank counts as dead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeadCause {
-    /// Its front end reports `dead`: vLLM itself gave the engine up.
+    /// Its front end reports `dead`: vLLM itself gave the engine up. Until
+    /// fencing (phase 3), this is the only proof of death: an unreachable
+    /// rank may be alive behind a network fault.
     Reported,
-    /// Its status endpoint failed for `dead_after`. Only the controller lost
-    /// contact, which a network problem can cause too.
-    Unreachable,
 }
 
 /// What the core remembers about one fault, from first suspicion to recovery
@@ -125,9 +133,9 @@ pub struct Incident {
     started: Instant,
     faulted_at: Option<Instant>,
     rounds_sent: u32,
-    /// Ranks declared dead. A rank declared dead only because it was
-    /// unreachable is a member again if it answers before any round was
-    /// sent; any other dead rank that answers again is conflicting evidence.
+    /// Ranks that reported `dead`. The mark lasts for the whole incident: a
+    /// rank that then becomes unreachable stays dead, and one that answers
+    /// anything but `dead` again is conflicting evidence.
     dead: BTreeMap<u32, DeadCause>,
     /// Every rank a round of this incident was sent to.
     sent_to: BTreeSet<u32>,
@@ -159,7 +167,7 @@ impl Incident {
 
     /// When a survivor first reported anything but `healthy`. The recovery
     /// deadline runs from here, as vLLM's own recovery clock does. `None`
-    /// while every survivor reports healthy.
+    /// until then; an unreachable rank never sets it.
     pub fn faulted_at(&self) -> Option<Instant> {
         self.faulted_at
     }
@@ -191,10 +199,7 @@ impl Incident {
     }
 
     fn mark_dead(&mut self, rank: u32, cause: DeadCause) {
-        let known = self.dead.entry(rank).or_insert(cause);
-        if cause == DeadCause::Reported {
-            *known = DeadCause::Reported;
-        }
+        self.dead.insert(rank, cause);
     }
 
     fn wake_due(&self, rank: u32, policy: &Policy, now: Instant) -> bool {
@@ -220,8 +225,10 @@ enum Class {
         why: String,
         cause: DeadCause,
     },
-    /// Unreachable, but not for `dead_after` yet.
-    Suspect,
+    /// Unreachable since `since`: no fault report, and never proof of death.
+    Suspect {
+        since: Instant,
+    },
     Healthy,
     Unhealthy,
     /// Taking part in a recovery already in flight.
@@ -230,19 +237,9 @@ enum Class {
     NotReady(String),
 }
 
-fn classify(observation: &Observation, dead_after: Duration, now: Instant) -> Class {
+fn classify(observation: &Observation) -> Class {
     match observation {
-        Observation::Unreachable { since, error } => {
-            let down = now.saturating_duration_since(*since);
-            if down >= dead_after {
-                Class::Dead {
-                    why: format!("unreachable for {}: {error}", secs(down)),
-                    cause: DeadCause::Unreachable,
-                }
-            } else {
-                Class::Suspect
-            }
-        }
+        Observation::Unreachable { since, .. } => Class::Suspect { since: *since },
         Observation::Report(report) => match &report.status {
             EngineStatus::Dead => Class::Dead {
                 why: match &report.ft_error {
@@ -261,12 +258,19 @@ fn classify(observation: &Observation, dead_after: Duration, now: Instant) -> Cl
 
 /// Decides what to do about a suspected fault.
 ///
-/// `observations` holds every member of the world. Sends a round only when
-/// every survivor reports `unhealthy` (vLLM accepts orders from no other
-/// state): a retry when nobody is dead, otherwise a scale-down of the dead.
-/// The recovery deadline runs from the first survivor that reports anything
-/// but `healthy`; while every survivor stays healthy (say the controller only
-/// lost contact with one rank) nothing escalates.
+/// `observations` holds every member of the world. Only a rank that reports
+/// `dead` counts as dead; an unreachable rank (its status polls fail) is no
+/// fault report and never proof of death. Until vLLM reports a fault (say
+/// the controller only lost contact with some ranks), nothing escalates and
+/// only idle survivors are woken. Once vLLM reports a fault, a rank that has
+/// been unreachable for `unreachable_grace` escalates: nothing proves it
+/// dead. A recovery in flight that no round of this incident started is
+/// waited for first, up to the recovery deadline. Otherwise a round goes out
+/// once every survivor reports `unhealthy` (vLLM accepts orders from no
+/// other state): a retry when no rank reported `dead`, otherwise a
+/// scale-down of exactly the ranks that did. The recovery deadline runs
+/// from the first survivor that reports anything but `healthy`, never from
+/// an unreachable rank.
 pub fn decide(
     observations: &BTreeMap<u32, Observation>,
     store: &StoreState,
@@ -278,11 +282,14 @@ pub fn decide(
     let mut healthy = Vec::new();
     let mut recovering = Vec::new();
     let mut suspects = Vec::new();
+    // Suspects unreachable for the whole grace, and why.
+    let mut lost = Vec::new();
+    let mut lost_why = Vec::new();
     let mut not_ready = Vec::new();
     let mut faulted = false;
 
     for (&rank, observation) in observations {
-        let class = classify(observation, policy.dead_after, now);
+        let class = classify(observation);
         if let Class::Dead { why, cause } = &class {
             if incident.sent_to.contains(&rank) {
                 return Decision::Escalate(format!(
@@ -292,21 +299,15 @@ pub fn decide(
             incident.mark_dead(rank, *cause);
             continue;
         }
-        if let Some(&cause) = incident.dead.get(&rank) {
-            if matches!(class, Class::Suspect) {
-                // Dead, then out of reach again: consistent.
+        if incident.dead.contains_key(&rank) {
+            if matches!(class, Class::Suspect { .. }) {
+                // Reported dead, then unreachable: still dead.
                 continue;
             }
-            if cause == DeadCause::Unreachable && incident.rounds_sent == 0 {
-                // Only the controller had lost contact, and no round has
-                // named the rank yet: it is a member again.
-                incident.dead.remove(&rank);
-            } else {
-                return Decision::Escalate(format!(
-                    "conflicting evidence: rank {rank} was declared dead but answers again ({})",
-                    describe(observation)
-                ));
-            }
+            return Decision::Escalate(format!(
+                "conflicting evidence: rank {rank} was declared dead but answers again ({})",
+                describe(observation)
+            ));
         }
         survivors.push(rank);
         match class {
@@ -316,7 +317,18 @@ pub fn decide(
                 faulted = true;
                 recovering.push(rank);
             }
-            Class::Suspect => suspects.push(rank),
+            Class::Suspect { since } => {
+                suspects.push(rank);
+                let down = now.saturating_duration_since(since);
+                if down >= policy.unreachable_grace {
+                    lost.push(rank);
+                    lost_why.push(format!(
+                        "{rank} for {}: {}",
+                        secs(down),
+                        describe(observation)
+                    ));
+                }
+            }
             Class::NotReady(status) => {
                 faulted = true;
                 not_ready.push(format!("{rank} ({status})"));
@@ -335,15 +347,39 @@ pub fn decide(
     if incident.rounds_sent == 0 && incident.dead.is_empty() && healthy.len() == survivors.len() {
         return Decision::Cleared;
     }
+    // vLLM reports a fault: a survivor reports one, survivors did before a
+    // round was sent, or a rank answered `dead` while every survivor is
+    // unreachable (then the only report the controller can see).
+    let fault_reported = faulted
+        || incident.rounds_sent > 0
+        || (!incident.dead.is_empty() && suspects.len() == survivors.len());
+    // Nothing proves a lost rank dead: it may be alive behind a network
+    // fault. No round can recover the world without it, so only a full
+    // restart can. A recovery in flight that no round of this incident
+    // started is left to the deadline.
+    if fault_reported && !lost.is_empty() && (recovering.is_empty() || incident.rounds_sent > 0) {
+        return Decision::Escalate(format!(
+            "ranks {lost:?} are unreachable during a fault; they cannot be proven dead, so no round can recover the world without them ({})",
+            lost_why.join("; ")
+        ));
+    }
 
     let blocker = if !recovering.is_empty() {
         Some(format!(
             "ranks {recovering:?} report a recovery already in flight"
         ))
+    } else if !suspects.is_empty() && fault_reported {
+        Some(format!(
+            "ranks {suspects:?} are unreachable; escalating once one has been unreachable for {}",
+            secs(policy.unreachable_grace)
+        ))
+    } else if !suspects.is_empty() && incident.faulted_at.is_some() {
+        Some(format!(
+            "ranks {suspects:?} are unreachable; no survivor reports a fault now, but the recovery deadline that an earlier survivor fault started still runs"
+        ))
     } else if !suspects.is_empty() {
         Some(format!(
-            "ranks {suspects:?} are unreachable but not yet dead (dead after {})",
-            secs(policy.dead_after)
+            "ranks {suspects:?} are unreachable, which is no fault report; waiting for a survivor to report a fault"
         ))
     } else if !healthy.is_empty() || !not_ready.is_empty() {
         let mut waiting = String::new();
@@ -486,7 +522,7 @@ pub fn judge_round(
         let report = match observation {
             Observation::Unreachable { since, error } => {
                 let down = now.saturating_duration_since(*since);
-                if down >= policy.dead_after {
+                if down >= policy.unreachable_grace {
                     return Verdict::Fatal(format!(
                         "survivor rank {rank} unreachable for {} during round {id}: {error}",
                         secs(down)
@@ -649,7 +685,7 @@ mod tests {
 
     fn policy() -> Policy {
         Policy {
-            dead_after: 10 * S,
+            unreachable_grace: 10 * S,
             wake_after: 2 * S,
             wake_max_gap: 30 * S,
             checkin_timeout: 10 * S,
@@ -773,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreachable_rank_is_dead_only_after_dead_after() {
+    fn an_unreachable_rank_during_a_fault_escalates_after_the_grace() {
         let t0 = Instant::now();
         let obs = world(vec![unhealthy(), unreachable(t0), unhealthy()]);
         let mut incident = Incident::new(t0);
@@ -782,15 +818,75 @@ mod tests {
             matches!(early, Decision::Wait(ref why) if why.contains("[1]")),
             "{early:?}"
         );
-        let late = decide(&obs, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        // From the grace on it escalates, never scales down, and comes before
+        // the recovery deadline.
+        for at in [10, 1000] {
+            let late = decide(&obs, &store(3), &mut incident, &policy(), t0 + at * S);
+            assert!(
+                matches!(late, Decision::Escalate(ref why) if why.contains("ranks [1]") && why.contains("cannot be proven dead") && !why.contains("recovery deadline")),
+                "at {at}: {late:?}"
+            );
+        }
+        assert!(incident.dead().is_empty());
+        assert_eq!(incident.faulted_at(), Some(t0 + 9 * S));
+
+        // vLLM's 503 is no proof of death either; the reason shows it.
+        let gated = Observation::Unreachable {
+            since: t0,
+            error: "HTTP 503 Service Unavailable".to_string(),
+        };
+        let obs = world(vec![unhealthy(), gated, unhealthy()]);
+        let mut incident = Incident::new(t0);
+        let decision = decide(&obs, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        assert!(
+            matches!(decision, Decision::Escalate(ref why) if why.contains("cannot be proven dead") && why.contains("HTTP 503")),
+            "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn a_dead_rank_and_an_unreachable_rank_escalate_instead_of_scaling_down() {
+        let t0 = Instant::now();
+        let mixed = world(vec![unhealthy(), dead(), unreachable(t0), unhealthy()]);
+        // Inside the grace it waits, and once rank 2 answers again the dead
+        // rank alone is scaled down.
+        let mut incident = Incident::new(t0);
+        let wait = decide(&mixed, &store(4), &mut incident, &policy(), t0 + 9 * S);
+        assert!(
+            matches!(wait, Decision::Wait(ref why) if why.contains("[2]")),
+            "{wait:?}"
+        );
+        let back = world(vec![unhealthy(), dead(), unhealthy(), unhealthy()]);
         assert_eq!(
-            late,
+            decide(&back, &store(4), &mut incident, &policy(), t0 + 9 * S),
             Decision::ScaleDown {
                 removed: vec![1],
                 store: None
             }
         );
-        assert_eq!(incident.dead().get(&1), Some(&DeadCause::Unreachable));
+
+        // Past the grace, the unreachable rank cannot be proven dead: no
+        // scale-down at all.
+        let mut incident = Incident::new(t0);
+        let decision = decide(&mixed, &store(4), &mut incident, &policy(), t0 + 10 * S);
+        assert!(
+            matches!(decision, Decision::Escalate(ref why) if why.contains("ranks [2]") && why.contains("cannot be proven dead")),
+            "{decision:?}"
+        );
+        assert_eq!(incident.dead().keys().copied().collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn an_unreachable_rank_that_answers_within_the_grace_is_retried() {
+        let t0 = Instant::now();
+        let mut incident = Incident::new(t0);
+        let blip = world(vec![unhealthy(), unreachable(t0), unhealthy()]);
+        let wait = decide(&blip, &store(3), &mut incident, &policy(), t0 + 9 * S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        // It answers again, unhealthy like the others: the usual retry.
+        let back = world(vec![unhealthy(); 3]);
+        let decision = decide(&back, &store(3), &mut incident, &policy(), t0 + 9 * S);
+        assert_eq!(decision, Decision::Retry { store: None });
     }
 
     #[test]
@@ -856,7 +952,7 @@ mod tests {
                 other => panic!("at {second} s: {other:?}"),
             }
         }
-        assert_eq!(incident.dead().get(&1), Some(&DeadCause::Unreachable));
+        assert!(incident.dead().is_empty());
         assert_eq!(incident.faulted_at(), None);
         // Wakes go on at a bounded rate: 2, 6, 14, 30 s, then every 30 s.
         assert_eq!(wakes[..5], [2, 6, 14, 30, 60]);
@@ -871,7 +967,7 @@ mod tests {
 
         let mut incident = Incident::new(t0);
         decide(&gone, &store(3), &mut incident, &policy(), t0 + 10 * S);
-        assert_eq!(incident.dead().get(&1), Some(&DeadCause::Unreachable));
+        assert!(incident.dead().is_empty());
         let back = world(vec![healthy(); 3]);
         let decision = decide(&back, &store(3), &mut incident, &policy(), t0 + 11 * S);
         assert_eq!(decision, Decision::Cleared);
@@ -887,17 +983,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unreachable_rank_that_answers_after_a_round_is_conflicting_evidence() {
+    fn a_scaled_down_rank_that_answers_again_is_conflicting_evidence() {
         let t0 = Instant::now();
         let mut incident = Incident::new(t0);
-        let gone = world(vec![unhealthy(), unreachable(t0), unhealthy()]);
-        assert!(matches!(
-            decide(&gone, &store(3), &mut incident, &policy(), t0 + 10 * S),
-            Decision::ScaleDown { .. }
-        ));
+        let first = world(vec![unhealthy(), dead(), unhealthy()]);
+        assert_eq!(
+            decide(&first, &store(3), &mut incident, &policy(), t0),
+            Decision::ScaleDown {
+                removed: vec![1],
+                store: None
+            }
+        );
+        // The round failed, and the rank it removed answers again.
         incident.record_round([0, 2]);
         let back = world(vec![unhealthy(), healthy(), unhealthy()]);
-        let decision = decide(&back, &store(3), &mut incident, &policy(), t0 + 11 * S);
+        let decision = decide(&back, &store(3), &mut incident, &policy(), t0 + S);
         assert!(
             matches!(decision, Decision::Escalate(ref why) if why.contains("conflicting")),
             "{decision:?}"
@@ -920,8 +1020,9 @@ mod tests {
             );
         }
         assert_eq!(incident.faulted_at(), None);
-        // Rank 0 faults at 500 s: vLLM's clock and the deadline start now.
-        let faulted = world(vec![unhealthy(), unreachable(t0), healthy()]);
+        // Rank 1 answers again, reporting dead, and rank 0 faults at 500 s:
+        // vLLM's clock and the deadline start now.
+        let faulted = world(vec![unhealthy(), dead(), healthy()]);
         decide(&faulted, &state, &mut incident, &p, t0 + 500 * S);
         assert_eq!(incident.faulted_at(), Some(t0 + 500 * S));
         let before = decide(&faulted, &state, &mut incident, &p, t0 + 609 * S);
@@ -953,11 +1054,35 @@ mod tests {
     fn a_recovery_in_flight_is_left_alone() {
         let t0 = Instant::now();
         let busy = after_round(ID, EngineStatus::Unhealthy, Some(FtState::Recovering));
-        let obs = world(vec![busy, unhealthy(), healthy()]);
+        let obs = world(vec![busy.clone(), unhealthy(), healthy()]);
         let mut incident = Incident::new(t0);
         let decision = decide(&obs, &store(3), &mut incident, &policy(), t0 + 5 * S);
         assert!(
             matches!(decision, Decision::Wait(ref why) if why.contains("in flight")),
+            "{decision:?}"
+        );
+
+        // No round of this incident started it, so a rank unreachable past
+        // the grace does not cut it short: the deadline bounds it.
+        let partial = world(vec![busy, unhealthy(), unreachable(t0)]);
+        let mut incident = Incident::new(t0);
+        let decision = decide(&partial, &store(3), &mut incident, &policy(), t0 + 50 * S);
+        assert!(
+            matches!(decision, Decision::Wait(ref why) if why.contains("in flight")),
+            "{decision:?}"
+        );
+        // The deadline ends that wait while the recovery is still in flight.
+        let late = decide(&partial, &store(3), &mut incident, &policy(), t0 + 160 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("recovery deadline") && why.contains("in flight")),
+            "{late:?}"
+        );
+        // Once it is over and the survivors are healthy, the deadline that
+        // its fault started still runs while rank 2 stays unreachable.
+        let over = world(vec![healthy(), healthy(), unreachable(t0)]);
+        let decision = decide(&over, &store(3), &mut incident, &policy(), t0 + 160 * S);
+        assert!(
+            matches!(decision, Decision::Escalate(ref why) if why.contains("recovery deadline")),
             "{decision:?}"
         );
     }
@@ -991,6 +1116,53 @@ mod tests {
         }
         let spent = decide(&obs, &store(2), &mut incident, &p, t0 + S);
         assert!(matches!(spent, Decision::Escalate(ref why) if why.contains("budget")));
+    }
+
+    #[test]
+    fn losing_contact_with_every_rank_is_not_a_fault() {
+        let t0 = Instant::now();
+        let obs = world(vec![unreachable(t0); 3]);
+        let mut incident = Incident::new(t0);
+        for at in [0, 10, 110, 1000] {
+            let decision = decide(&obs, &store(3), &mut incident, &policy(), t0 + at * S);
+            assert!(
+                matches!(decision, Decision::Wait(ref why) if why.contains("[0, 1, 2]")),
+                "at {at}: {decision:?}"
+            );
+        }
+        assert!(incident.dead().is_empty());
+        assert_eq!(incident.faulted_at(), None);
+    }
+
+    #[test]
+    fn an_unreachable_round_survivor_escalates_after_the_grace() {
+        let t0 = Instant::now();
+        // A round sent to ranks 0, 1 and 2 failed; rank 0 got its order late
+        // and still works on it, and rank 2 is unreachable.
+        let busy = after_round(ID, EngineStatus::Unhealthy, Some(FtState::Recovering));
+        let obs = world(vec![busy, unhealthy(), unreachable(t0)]);
+        let mut incident = Incident::new(t0);
+        incident.record_round([0, 1, 2]);
+        let early = decide(&obs, &store(3), &mut incident, &policy(), t0 + 9 * S);
+        assert!(
+            matches!(early, Decision::Wait(ref why) if why.contains("in flight")),
+            "{early:?}"
+        );
+        let late = decide(&obs, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("ranks [2]") && why.contains("cannot be proven dead")),
+            "{late:?}"
+        );
+
+        // So do round survivors that are all unreachable.
+        let gone = world(vec![unreachable(t0); 3]);
+        let mut incident = Incident::new(t0);
+        incident.record_round([0, 1, 2]);
+        let decision = decide(&gone, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        assert!(
+            matches!(decision, Decision::Escalate(ref why) if why.contains("ranks [0, 1, 2]")),
+            "{decision:?}"
+        );
     }
 
     #[test]
@@ -1029,6 +1201,62 @@ mod tests {
             matches!(decision, Decision::Escalate(ref why) if why.contains("conflicting")),
             "{decision:?}"
         );
+    }
+
+    #[test]
+    fn a_rank_that_reported_dead_stays_dead_when_it_becomes_unreachable() {
+        let t0 = Instant::now();
+        let mut incident = Incident::new(t0);
+        let reported = world(vec![healthy(), dead(), healthy()]);
+        assert!(matches!(
+            decide(&reported, &store(3), &mut incident, &policy(), t0),
+            Decision::Wait(_)
+        ));
+        // Its front end exits; long after the grace the survivors fault.
+        let gone = world(vec![unhealthy(), unreachable(t0 + S), unhealthy()]);
+        assert_eq!(
+            decide(&gone, &store(3), &mut incident, &policy(), t0 + 30 * S),
+            Decision::ScaleDown {
+                removed: vec![1],
+                store: None
+            }
+        );
+        assert_eq!(incident.dead().get(&1), Some(&DeadCause::Reported));
+    }
+
+    #[test]
+    fn a_dead_rank_with_every_other_rank_unreachable_escalates_after_the_grace() {
+        let t0 = Instant::now();
+        // Rank 0's `dead` answer is the only fault report the controller can
+        // see: no survivor answers.
+        let obs = world(vec![dead(), unreachable(t0), unreachable(t0)]);
+        let mut incident = Incident::new(t0);
+        let early = decide(&obs, &store(3), &mut incident, &policy(), t0 + 9 * S);
+        assert!(
+            matches!(early, Decision::Wait(ref why) if why.contains("[1, 2]")),
+            "{early:?}"
+        );
+        let late = decide(&obs, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("ranks [1, 2]") && why.contains("cannot be proven dead")),
+            "{late:?}"
+        );
+        assert_eq!(incident.dead().keys().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(incident.faulted_at(), None);
+
+        // While another survivor answers, this is the usual start of an
+        // incident: wait for the survivors to notice, and wake them.
+        let obs = world(vec![healthy(), dead(), unreachable(t0), healthy()]);
+        let mut incident = Incident::new(t0);
+        for second in 0..=200u64 {
+            let now = t0 + Duration::from_secs(second);
+            match decide(&obs, &store(4), &mut incident, &policy(), now) {
+                Decision::Wake(ranks) => incident.record_wakes(&ranks, now),
+                Decision::Wait(_) => {}
+                other => panic!("at {second} s: {other:?}"),
+            }
+        }
+        assert_eq!(incident.faulted_at(), None);
     }
 
     #[test]

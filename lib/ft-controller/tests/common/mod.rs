@@ -20,9 +20,14 @@
 //!   vote after check-in ends a scale_down with the engine `dead`.
 //! - Only a scale_down that removes the store's host (the lowest live rank)
 //!   rebuilds the store, on the round's `dp_master_ip` and `dp_store_port`.
+//! - While an elastic-EP resize runs, and once a rank is retired, vLLM's
+//!   front end answers HTTP 503 on every route but `/health` and
+//!   `/is_scaling_elastic_ep`. The fake does so on its status route only
+//!   ([`FakeWorld::answer_503`]); the engine behind it keeps running.
 //!
 //! Every controller mistake the fake can see (a reused request id, an order
-//! to a rank that is not a survivor or is gone, orders that differ between
+//! to a rank that is not a survivor or is unreachable, an order that removes
+//! a rank whose front end never reported `dead`, orders that differ between
 //! ranks, a missing store address, an order while another is in flight) is
 //! recorded in [`FakeWorld::violations`].
 
@@ -51,6 +56,12 @@ use tokio::task::JoinHandle;
 
 /// First store port the test controllers use.
 pub const STORE_PORT_BASE: u16 = 40000;
+
+/// vLLM's 503 error while an elastic-EP resize runs.
+pub const SCALING: &str = "The model is currently scaling. Please try again later.";
+
+/// vLLM's 503 error from a retired data-parallel rank.
+pub const RETIRED: &str = "This data-parallel rank has been retired and is awaiting shutdown.";
 
 pub fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
@@ -144,6 +155,12 @@ struct Engine {
     /// The front end does not answer (process gone, or the controller's
     /// network cannot reach it).
     unreachable: bool,
+    /// The front end answers its status route with HTTP 503 and this error,
+    /// as vLLM's gate does while an elastic-EP resize runs or once a rank is
+    /// retired. The engine behind it keeps running.
+    gate: Option<&'static str>,
+    /// The front end has answered a status poll with `dead`.
+    served_dead: bool,
     /// Dies when the next order arrives, before checking in.
     die_on_order: bool,
     /// The next order is lost before it reaches the engine.
@@ -160,6 +177,8 @@ impl Engine {
             ft: None,
             idle: false,
             unreachable: false,
+            gate: None,
+            served_dead: false,
             die_on_order: false,
             drop_next_order: false,
             request_ids: BTreeSet::new(),
@@ -294,6 +313,13 @@ impl FakeWorld {
         self.engine(rank, |engine| engine.unreachable = false);
     }
 
+    /// The rank's front end answers its status route with HTTP 503 and
+    /// `{"error": error}`, as vLLM's gate does; `None` serves it again. The
+    /// engine behind it keeps running and still notices faults.
+    pub fn answer_503(&self, rank: u32, error: Option<&'static str>) {
+        self.engine(rank, |engine| engine.gate = error);
+    }
+
     /// The rank's engine dies; its front end reports `dead`.
     pub fn engine_dies(&self, rank: u32) {
         {
@@ -321,6 +347,8 @@ impl FakeWorld {
         for engine in world.engines.values_mut() {
             engine.push(Status::Healthy);
             engine.unreachable = false;
+            engine.gate = None;
+            engine.served_dead = false;
             engine.die_on_order = false;
             engine.drop_next_order = false;
         }
@@ -428,11 +456,20 @@ async fn hang_if_unreachable(front: &Front) {
     }
 }
 
-async fn status(State(front): State<Front>) -> Json<Value> {
+async fn status(State(front): State<Front>) -> (StatusCode, Json<Value>) {
     hang_if_unreachable(&front).await;
     let mut world = front.world.lock().unwrap();
     let engine = world.engines.get_mut(&front.rank).unwrap();
     engine.polls += 1;
+    if let Some(error) = engine.gate {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error})),
+        );
+    }
+    if engine.status == Status::Dead {
+        engine.served_dead = true;
+    }
     let mut entry = json!({"id": front.rank, "status": engine.status.as_str()});
     if engine.status == Status::Unhealthy {
         entry["fault_info"] = json!("EPPeerFailure");
@@ -444,7 +481,10 @@ async fn status(State(front): State<Front>) -> Json<Value> {
             entry["ft_error"] = json!(error);
         }
     }
-    Json(json!({"schema_version": 1, "total_engines": 1, "engines": [entry]}))
+    (
+        StatusCode::OK,
+        Json(json!({"schema_version": 1, "total_engines": 1, "engines": [entry]})),
+    )
 }
 
 async fn models(State(front): State<Front>) -> Json<Value> {
@@ -485,7 +525,7 @@ async fn apply(State(front): State<Front>, Json(body): Json<Value>) -> StatusCod
     let params = body["params"].clone();
     {
         let mut world = front.world.lock().unwrap();
-        if world.engines[&rank].unreachable {
+        if world.engines[&rank].unreachable || world.engines[&rank].gate.is_some() {
             world.violations.push(format!(
                 "order {request_id} sent to unreachable rank {rank}"
             ));
@@ -566,10 +606,13 @@ impl World {
                 "order {id} sent to rank {rank}, which is not a survivor"
             ));
         }
+        // Only a rank whose front end answered `dead` may be removed: an
+        // unreachable rank may be alive behind a network fault.
         for &gone in &removed {
-            if !self.is_gone(gone) {
-                self.violations
-                    .push(format!("order {id} removes rank {gone}, which is alive"));
+            if !self.engines[&gone].served_dead {
+                self.violations.push(format!(
+                    "order {id} removes rank {gone}, whose front end never reported dead"
+                ));
             }
         }
         match self.first_order.get(id) {
@@ -753,13 +796,14 @@ async fn run_round(world: Shared, rank: u32, id: String, instruction: String, pa
     }
 }
 
-/// Controller settings scaled for tests: 20 ms polls, dead after 400 ms.
+/// Controller settings scaled for tests: 20 ms polls, and a 400 ms grace for
+/// a rank that is unreachable during a fault.
 pub fn settings(world: &str) -> Settings {
     Settings {
         world: world.to_string(),
         poll_interval: ms(20),
         policy: Policy {
-            dead_after: ms(400),
+            unreachable_grace: ms(400),
             wake_after: ms(100),
             wake_max_gap: ms(400),
             checkin_timeout: ms(300),

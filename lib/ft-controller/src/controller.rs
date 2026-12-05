@@ -67,8 +67,8 @@ pub struct Settings {
     /// and write no state.
     pub dry_run: bool,
     /// How often a standing problem is logged again: ranks that have not
-    /// answered while forming, and ranks counted dead while every survivor
-    /// reports healthy.
+    /// answered while forming, and ranks that are dead or unreachable while
+    /// no survivor reports a fault.
     pub remind_every: Duration,
 }
 
@@ -78,7 +78,10 @@ impl Settings {
     pub fn validate(&self) -> Result<(), ConfigError> {
         let durations = [
             ("poll_interval", Some(self.poll_interval)),
-            ("policy.dead_after", Some(self.policy.dead_after)),
+            (
+                "policy.unreachable_grace",
+                Some(self.policy.unreachable_grace),
+            ),
             ("policy.wake_max_gap", Some(self.policy.wake_max_gap)),
             ("policy.checkin_timeout", Some(self.policy.checkin_timeout)),
             (
@@ -398,8 +401,8 @@ struct Episode {
     first_round_at: Option<Instant>,
     /// The last wait reason logged, so each is logged once.
     last_note: Option<String>,
-    /// Rate limit of the error logged while ranks count as dead but every
-    /// survivor still reports healthy.
+    /// Rate limit of the error logged while ranks are dead or unreachable but
+    /// no survivor has reported a fault.
     stalled: Reminder,
 }
 
@@ -424,15 +427,17 @@ impl Episode {
         }
     }
 
-    /// Logs an error, at a bounded rate, while ranks count as dead but every
-    /// survivor still reports healthy, once the incident has lasted `grace`:
-    /// the controller lost contact with a rank, or the survivors never notice
-    /// a dead peer. Before that this is the normal start of every incident
-    /// (vLLM survivors notice a dead peer only after a collective timeout,
-    /// 30 s in 0.34.0), so it is not an error. Returns whether it logged.
-    fn alarm_if_stalled(&mut self, now: Instant, grace: Duration) -> bool {
+    /// Logs an error, at a bounded rate, while ranks are dead or unreachable
+    /// but no survivor has reported a fault, once the incident has lasted
+    /// `grace`: the controller lost contact with ranks, or the survivors never
+    /// notice a dead peer. Before that this is the normal start of every
+    /// incident (vLLM survivors notice a dead peer only after a collective
+    /// timeout, 30 s in 0.34.0), so it is not an error. `unreachable` lists
+    /// the unreachable members that did not report `dead`. Returns whether it
+    /// logged.
+    fn alarm_if_stalled(&mut self, now: Instant, grace: Duration, unreachable: &[u32]) -> bool {
         if self.incident.faulted_at().is_some()
-            || self.incident.dead().is_empty()
+            || (self.incident.dead().is_empty() && unreachable.is_empty())
             || now.saturating_duration_since(self.incident.started()) < grace
             || !self.stalled.due(now)
         {
@@ -442,8 +447,9 @@ impl Episode {
         error!(
             phase = "detect",
             dead = ?dead,
+            unreachable = ?unreachable,
             elapsed = %self.elapsed(now),
-            "ranks count as dead but every survivor still reports healthy; acting only once a survivor faults, when vLLM's recovery clock and the recovery deadline start"
+            "ranks are dead or unreachable, but no survivor reports a fault; acting only once a survivor faults, when vLLM's recovery clock and the recovery deadline start"
         );
         true
     }
@@ -617,17 +623,27 @@ impl Runner {
             now,
         );
         self.log_dead_marks(&dead_before, &episode.incident);
+        // Members that are unreachable and did not report `dead`.
+        let unreachable: Vec<u32> = self
+            .observations
+            .iter()
+            .filter(|&(rank, observation)| {
+                matches!(observation, Observation::Unreachable { .. })
+                    && !episode.incident.dead().contains_key(rank)
+            })
+            .map(|(&rank, _)| rank)
+            .collect();
         // A stall that outlasts a whole recovery's budget is no longer the
         // normal wait for the survivors' collective timeouts.
         let stall_grace = self.settings.policy.recovery_deadline;
         match next {
             Decision::Wait(why) => {
-                episode.alarm_if_stalled(now, stall_grace);
+                episode.alarm_if_stalled(now, stall_grace, &unreachable);
                 episode.note(why, now);
                 ControlFlow::Continue(Phase::Deciding(episode))
             }
             Decision::Wake(ranks) => {
-                episode.alarm_if_stalled(now, stall_grace);
+                episode.alarm_if_stalled(now, stall_grace, &unreachable);
                 self.wake(&ranks, &episode, now);
                 episode.incident.record_wakes(&ranks, now);
                 ControlFlow::Continue(Phase::Deciding(episode))
@@ -653,7 +669,8 @@ impl Runner {
         }
     }
 
-    /// Logs every rank that starts or stops counting as dead.
+    /// Logs every rank that starts counting as dead. Within an incident no
+    /// rank stops counting as dead.
     fn log_dead_marks(&self, before: &BTreeMap<u32, DeadCause>, incident: &Incident) {
         for (&rank, cause) in incident.dead() {
             if before.get(&rank) != Some(cause) {
@@ -663,14 +680,6 @@ impl Runner {
                     .map(describe)
                     .unwrap_or_default();
                 warn!(phase = "detect", rank, cause = ?cause, %detail, "rank counts as dead");
-            }
-        }
-        for &rank in before.keys() {
-            if !incident.dead().contains_key(&rank) {
-                warn!(
-                    phase = "detect",
-                    rank, "rank answers again before any round named it; it is a member again"
-                );
             }
         }
     }
@@ -1024,7 +1033,7 @@ mod tests {
             world: "w".to_string(),
             poll_interval: Duration::from_millis(500),
             policy: Policy {
-                dead_after: 10 * S,
+                unreachable_grace: 10 * S,
                 wake_after: 2 * S,
                 wake_max_gap: 30 * S,
                 checkin_timeout: 10 * S,
@@ -1082,8 +1091,8 @@ mod tests {
         .into_iter()
         .collect();
         let mut episode = Episode::new(t0, 30 * S);
-        // No rank counts as dead yet: nothing to alarm about.
-        assert!(!episode.alarm_if_stalled(t0 + 200 * S, grace));
+        // No rank is dead or unreachable yet: nothing to alarm about.
+        assert!(!episode.alarm_if_stalled(t0 + 200 * S, grace, &[]));
 
         decision::decide(&observations, &store, &mut episode.incident, &policy, t0);
         assert_eq!(
@@ -1092,12 +1101,18 @@ mod tests {
         );
         // Survivors notice a dead peer only after a collective timeout (30 s
         // in vLLM 0.34.0): an error then would fire on every recovery.
-        assert!(!episode.alarm_if_stalled(t0, grace));
-        assert!(!episode.alarm_if_stalled(t0 + 60 * S, grace));
+        assert!(!episode.alarm_if_stalled(t0, grace, &[]));
+        assert!(!episode.alarm_if_stalled(t0 + 60 * S, grace, &[]));
         // A stall that outlasts the grace is an error, repeated every 30 s.
-        assert!(episode.alarm_if_stalled(t0 + grace, grace));
-        assert!(!episode.alarm_if_stalled(t0 + grace + 29 * S, grace));
-        assert!(episode.alarm_if_stalled(t0 + grace + 30 * S, grace));
+        assert!(episode.alarm_if_stalled(t0 + grace, grace, &[]));
+        assert!(!episode.alarm_if_stalled(t0 + grace + 29 * S, grace, &[]));
+        assert!(episode.alarm_if_stalled(t0 + grace + 30 * S, grace, &[]));
+
+        // An unreachable rank never counts as dead, but a stall that
+        // outlasts the grace with no survivor fault is an error too.
+        let mut lost_contact = Episode::new(t0, 30 * S);
+        assert!(!lost_contact.alarm_if_stalled(t0 + 60 * S, grace, &[1]));
+        assert!(lost_contact.alarm_if_stalled(t0 + grace, grace, &[1]));
     }
 
     #[test]
@@ -1121,6 +1136,15 @@ mod tests {
         let mut zero = settings();
         zero.poll_interval = Duration::ZERO;
         assert!(zero.validate().unwrap_err().0.contains("poll_interval"));
+        let mut grace = settings();
+        grace.policy.unreachable_grace = Duration::ZERO;
+        assert!(
+            grace
+                .validate()
+                .unwrap_err()
+                .0
+                .contains("policy.unreachable_grace")
+        );
         let mut huge = settings();
         huge.policy.recovery_deadline = MAX_DURATION + S;
         assert!(

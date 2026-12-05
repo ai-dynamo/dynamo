@@ -15,8 +15,9 @@ use reqwest::Url;
 use crate::controller::{MAX_DURATION, Settings};
 use crate::decision::Policy;
 
-/// How often a standing problem (ranks that never answer, ranks counted dead
-/// while every survivor is healthy) is logged again.
+/// How often a standing problem (ranks that never answer while forming, and
+/// ranks that are dead or unreachable while no survivor reports a fault) is
+/// logged again.
 pub const REMIND_EVERY: Duration = Duration::from_secs(30);
 
 /// One decider per vLLM fault-tolerance world. Watches every rank's front
@@ -61,9 +62,18 @@ pub struct Cli {
     #[arg(long, value_parser = humantime::parse_duration, default_value = "2s")]
     pub call_timeout: Duration,
 
-    /// A rank whose status endpoint fails this long counts as dead.
+    /// During a fault, escalate once a rank has been unreachable this long:
+    /// its status calls fail (no connection, a timeout, or any non-2xx answer
+    /// such as HTTP 503 or 401), and nothing proves it dead, so no round can
+    /// recover the world without it. A survivor of a sent round gets the same
+    /// time; a recovery already in flight that no round of this incident
+    /// started (for example one sent before the controller restarted) is
+    /// waited for first, up to --recovery-deadline. Without a fault report
+    /// from vLLM, an unreachable rank only makes the controller wake idle
+    /// survivors. Keep it well above --call-timeout: a status call that hangs
+    /// counts from when it was sent.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "10s")]
-    pub dead_after: Duration,
+    pub unreachable_grace: Duration,
 
     /// Wake survivors still healthy this long after a fault is suspected.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "2s")]
@@ -196,7 +206,7 @@ impl Cli {
         let positive = [
             ("--poll-interval", self.poll_interval),
             ("--call-timeout", self.call_timeout),
-            ("--dead-after", self.dead_after),
+            ("--unreachable-grace", self.unreachable_grace),
             ("--wake-max-gap", self.wake_max_gap),
             ("--wake-timeout", self.wake_timeout),
             ("--checkin-timeout", self.checkin_timeout),
@@ -218,7 +228,7 @@ impl Cli {
             world: self.world.clone(),
             poll_interval: self.poll_interval,
             policy: Policy {
-                dead_after: self.dead_after,
+                unreachable_grace: self.unreachable_grace,
                 wake_after: self.wake_after,
                 wake_max_gap: self.wake_max_gap,
                 checkin_timeout: self.checkin_timeout,
@@ -360,7 +370,7 @@ mod tests {
         assert_eq!(hosts, ["10.0.0.5", "fd00::6", "10.1.0.2"]);
         let settings = cli.settings();
         assert_eq!(settings.poll_interval, Duration::from_millis(500));
-        assert_eq!(settings.policy.dead_after, Duration::from_secs(10));
+        assert_eq!(settings.policy.unreachable_grace, Duration::from_secs(10));
         assert_eq!(settings.policy.wake_max_gap, Duration::from_secs(30));
         assert_eq!(settings.policy.checkin_timeout, Duration::from_secs(10));
         assert_eq!(settings.policy.recovery_deadline, Duration::from_secs(110));
@@ -455,6 +465,17 @@ mod tests {
             explicit.settings().round_timeout,
             Some(Duration::from_secs(90))
         );
+        // No duration flag defaults to 7 s, so a swapped field cannot pass.
+        let grace = parse(&["--rank", "0=http://a:1", "--unreachable-grace", "7s"]).unwrap();
+        assert_eq!(
+            grace.settings().policy.unreachable_grace,
+            Duration::from_secs(7)
+        );
+        let zero_grace = members_error(&["--rank", "0=http://a:1", "--unreachable-grace", "0s"]);
+        assert!(
+            zero_grace.contains("--unreachable-grace must be positive"),
+            "{zero_grace}"
+        );
     }
 
     #[test]
@@ -462,7 +483,9 @@ mod tests {
         assert!(parse(&["--rank", "http://a:1"]).is_err());
         assert!(parse(&["--rank", "x=http://a:1"]).is_err());
         assert!(parse(&["--rank", "0=ftp://a:1"]).is_err());
-        assert!(parse(&["--rank", "0=http://a:1", "--dead-after", "ten"]).is_err());
+        assert!(parse(&["--rank", "0=http://a:1", "--unreachable-grace", "ten"]).is_err());
+        // Replaced by --unreachable-grace.
+        assert!(parse(&["--rank", "0=http://a:1", "--dead-after", "10s"]).is_err());
         assert!(parse(&[]).is_err(), "at least one --rank is required");
         // --state-dir is required unless --dry-run.
         assert!(Cli::try_parse_from(["x", "--world", "w", "--rank", "0=http://a:1"]).is_err());

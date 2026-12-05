@@ -25,7 +25,7 @@ fn base_args(world: &str, fake: &FakeWorld, ranks: &[u32]) -> Vec<String> {
     for (flag, value) in [
         ("--poll-interval", "20ms"),
         ("--call-timeout", "250ms"),
-        ("--dead-after", "400ms"),
+        ("--unreachable-grace", "400ms"),
         ("--wake-after", "100ms"),
         ("--wake-max-gap", "400ms"),
         ("--wake-timeout", "250ms"),

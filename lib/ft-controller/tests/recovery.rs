@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use common::{
-    FakeWorld, Running, STORE_PORT_BASE, Status, Timing, file_store, ms, settings, store_host,
-    wait_until,
+    FakeWorld, RETIRED, Running, SCALING, STORE_PORT_BASE, Status, Timing, file_store, ms,
+    settings, store_host, wait_until,
 };
 use dynamo_ft_controller::controller::{ConfigError, Event, Outcome};
 use dynamo_ft_controller::decision::StoreAddr;
@@ -377,29 +377,55 @@ async fn a_round_that_cannot_be_recorded_is_never_sent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unreachable_rank_counts_as_dead_after_dead_after() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
-    let state = tempfile::tempdir().unwrap();
-    let config = settings("w-gone");
-    let dead_after = config.policy.dead_after;
-    let mut controller = Running::start(&fake, config, file_store(state.path(), "w-gone"));
-    controller.formed().await;
+async fn an_unreachable_rank_during_a_fault_escalates() {
+    // Rank 2's front end hangs (its process is gone), or answers 503 (vLLM's
+    // gate in front of a retired rank).
+    for gated in [false, true] {
+        let fake = FakeWorld::start(4, Timing::default()).await;
+        let state = tempfile::tempdir().unwrap();
+        let config = settings("w-gone");
+        let grace = config.policy.unreachable_grace;
+        let mut controller = Running::start(&fake, config, file_store(state.path(), "w-gone"));
+        controller.formed().await;
+        let escalator = controller.escalator.clone();
 
-    let killed_at = Instant::now();
-    fake.kill(2);
-    let (rounds, recovery) = controller.recovered().await;
-    assert_eq!(rounds.len(), 1);
-    assert_eq!(rounds[0].removed, [2]);
-    assert_eq!(recovery.survivors, [0, 1, 3]);
-    let first_order = fake.orders().iter().map(|order| order.at).min().unwrap();
-    assert!(
-        first_order.duration_since(killed_at) >= dead_after,
-        "scaled down {:?} after the rank vanished, before dead-after {dead_after:?}",
-        first_order.duration_since(killed_at)
-    );
-    assert_eq!(order_ranks(&fake, &rounds[0].request_id), [0, 1, 3]);
-    assert_clean(&fake);
-    controller.stop().await;
+        // The busy survivors report the fault, but nothing proves rank 2
+        // dead: no round goes out, and once rank 2 has been unreachable for
+        // the grace the controller escalates.
+        let fault_at = Instant::now();
+        if gated {
+            fake.answer_503(2, Some(RETIRED));
+            fake.transient_fault();
+        } else {
+            fake.kill(2);
+        }
+        let Outcome::Escalated(reason) = controller.outcome().await else {
+            panic!("gated={gated}: expected an escalation");
+        };
+        // A poll that started just before the fault can be the first to fail.
+        assert!(
+            fault_at.elapsed() >= grace - ms(20),
+            "gated={gated}: escalated {:?} after the fault, before the grace",
+            fault_at.elapsed()
+        );
+        assert!(
+            reason.contains("ranks [2]") && reason.contains("cannot be proven dead"),
+            "gated={gated}: {reason}"
+        );
+        assert!(
+            !reason.contains("recovery deadline"),
+            "gated={gated}: {reason}"
+        );
+        assert_eq!(reason.contains("HTTP 503"), gated, "{reason}");
+        assert!(fake.orders().is_empty(), "gated={gated}: a round was sent");
+        assert_eq!(
+            *escalator.calls.lock().unwrap(),
+            [("w-gone".to_string(), reason.clone())]
+        );
+        let recorded = FileRoundStore::new(state.path(), "w-gone").last().unwrap();
+        assert!(recorded.is_none(), "gated={gated}: a round was recorded");
+        assert_clean(&fake);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -417,8 +443,8 @@ async fn an_unreachable_rank_with_healthy_survivors_is_not_escalated() {
     // however long it lasts.
     let lost_at = Instant::now();
     fake.partition(2);
-    // Three wakes per survivor take 100 + 200 + 400 ms: past dead_after
-    // (400 ms) and the 300 ms recovery deadline.
+    // Three wakes per survivor take 100 + 200 + 400 ms: past the 400 ms
+    // unreachable grace and the 300 ms recovery deadline.
     wait_until(|| [0, 1, 3].iter().all(|&rank| fake.wakes_of(rank) >= 3)).await;
     assert!(lost_at.elapsed() >= ms(700), "{:?}", lost_at.elapsed());
     for rank in [0, 1, 3] {
@@ -427,11 +453,145 @@ async fn an_unreachable_rank_with_healthy_survivors_is_not_escalated() {
     }
     assert_eq!(fake.wakes_of(2), 0);
 
-    // Contact is back before any round named rank 2: the fault clears.
+    // Contact is back and every rank is healthy: the fault clears.
     fake.heal(2);
     controller.cleared().await;
     assert!(fake.orders().is_empty());
     assert!(escalator.calls.lock().unwrap().is_empty());
+    assert_clean(&fake);
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_survivors_are_woken_when_a_rank_becomes_unreachable() {
+    let fake = FakeWorld::start(4, Timing::default()).await;
+    for rank in [0, 1, 3] {
+        fake.set_idle(rank, true);
+    }
+    let state = tempfile::tempdir().unwrap();
+    let mut controller = Running::start(
+        &fake,
+        settings("w-idle-gone"),
+        file_store(state.path(), "w-idle-gone"),
+    );
+    controller.formed().await;
+
+    // Rank 2's process dies while the world is idle. Nobody notices until
+    // the controller wakes the survivors; their fault report, while rank 2
+    // stays unreachable, escalates. Without the wakes nothing would happen.
+    fake.kill(2);
+    let Outcome::Escalated(reason) = controller.outcome().await else {
+        panic!("expected an escalation");
+    };
+    assert!(
+        reason.contains("ranks [2]") && reason.contains("cannot be proven dead"),
+        "{reason}"
+    );
+    let woken: BTreeSet<u32> = fake.wakes().iter().map(|wake| wake.rank).collect();
+    assert_eq!(woken, BTreeSet::from([0, 1, 3]));
+    assert!(fake.orders().is_empty());
+    assert_clean(&fake);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resize_that_answers_503_on_every_rank_is_ridden_out() {
+    let fake = FakeWorld::start(4, Timing::default()).await;
+    let state = tempfile::tempdir().unwrap();
+    let config = settings("w-resize");
+    let grace = config.policy.unreachable_grace;
+    let mut controller = Running::start(&fake, config, file_store(state.path(), "w-resize"));
+    controller.formed().await;
+    let escalator = controller.escalator.clone();
+
+    // vLLM's resize gate answers 503 at every rank for longer than the
+    // grace. That is no fault report: the controller keeps polling, wakes
+    // nobody (no rank answers healthy) and acts on nothing.
+    let polls = fake.polls(0);
+    for rank in 0..4 {
+        fake.answer_503(rank, Some(SCALING));
+    }
+    tokio::time::sleep(grace + ms(200)).await;
+    assert!(
+        fake.polls(0) >= polls + 10,
+        "the controller stopped polling"
+    );
+    assert!(fake.wakes().is_empty());
+    for rank in 0..4 {
+        fake.answer_503(rank, None);
+    }
+    controller.cleared().await;
+    assert!(fake.orders().is_empty());
+    assert!(escalator.calls.lock().unwrap().is_empty());
+    assert_clean(&fake);
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_blip_within_the_grace_still_retries() {
+    let fake = FakeWorld::start(4, Timing::default()).await;
+    let state = tempfile::tempdir().unwrap();
+    let mut controller = Running::start(
+        &fake,
+        settings("w-blip"),
+        file_store(state.path(), "w-blip"),
+    );
+    controller.formed().await;
+    let escalator = controller.escalator.clone();
+
+    // Every engine faults while rank 2's front end answers 503 for a few
+    // polls, well within the 400 ms grace. Once it answers again, unhealthy
+    // like the others, the world is retried as usual.
+    let polls = fake.polls(2);
+    fake.answer_503(2, Some(SCALING));
+    fake.transient_fault();
+    wait_until(|| fake.polls(2) >= polls + 3).await;
+    fake.answer_503(2, None);
+    let (rounds, recovery) = controller.recovered().await;
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].instruction, Instruction::Retry);
+    assert_eq!(order_ranks(&fake, &rounds[0].request_id), [0, 1, 2, 3]);
+    assert_eq!(recovery.survivors, [0, 1, 2, 3]);
+    assert!(escalator.calls.lock().unwrap().is_empty());
+    assert_clean(&fake);
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_host_that_reported_dead_then_became_unreachable_is_scaled_down() {
+    let fake = FakeWorld::start(4, Timing::default()).await;
+    for rank in [1, 2, 3] {
+        fake.set_idle(rank, true);
+    }
+    let state = tempfile::tempdir().unwrap();
+    let mut config = settings("w-sticky");
+    // The idle survivors notice the dead peer only when woken: wake them
+    // late, after rank 0 has become unreachable.
+    config.policy.wake_after = ms(300);
+    let mut controller = Running::start(&fake, config, file_store(state.path(), "w-sticky"));
+    controller.formed().await;
+
+    // Rank 0, the store host, reports dead (the controller decides on that
+    // answer at least once), then its front end exits.
+    let polls = fake.polls(0);
+    fake.engine_dies(0);
+    wait_until(|| fake.polls(0) >= polls + 3).await;
+    fake.partition(0);
+    let unreachable_at = Instant::now();
+    let (rounds, recovery) = controller.recovered().await;
+    // The survivors were woken, faulted and got the round only after rank 0
+    // had become unreachable.
+    let wakes = fake.wakes();
+    assert!(!wakes.is_empty());
+    assert!(wakes.iter().all(|wake| wake.at > unreachable_at));
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].instruction, Instruction::ScaleDown);
+    assert_eq!(rounds[0].removed, [0]);
+    assert_eq!(
+        rounds[0].params,
+        json!({"removed_dp_ranks": [0], "dp_master_ip": store_host(1), "dp_store_port": STORE_PORT_BASE})
+    );
+    assert_eq!(order_ranks(&fake, &rounds[0].request_id), [1, 2, 3]);
+    assert_eq!(recovery.survivors, [1, 2, 3]);
     assert_clean(&fake);
     assert_eq!(controller.stop().await, Outcome::Stopped);
 }

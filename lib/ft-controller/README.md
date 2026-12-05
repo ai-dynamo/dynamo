@@ -30,28 +30,51 @@ controller polls once per `--call-timeout`.
    controller with exit code 2. While ranks have not answered, it logs a
    warning every 30 s: the world is not protected until every rank answers.
 2. **Detect.** A fault is suspected as soon as any rank is not healthy. A
-   rank is *dead* when it reports `dead`, or when its status endpoint has
-   failed for `--dead-after`.
+   rank is *dead* only when its own front end answers a status poll with
+   `dead`, and it stays dead for the rest of the incident, even if its front
+   end then becomes unreachable. A rank is *unreachable* while its status
+   calls fail: no connection, a timeout, any non-2xx answer (such as vLLM's
+   503 while an elastic-EP resize runs or from a retired rank, or a 401), or
+   an answer the controller cannot read. That is no fault report, and never
+   proof that the rank is dead: a network fault looks the same.
 3. **Start the clock.** The recovery deadline (`--recovery-deadline`) runs
    from the first survivor that reports anything but `healthy`, the moment
    vLLM's own recovery clock (`engine_recovery_timeout_sec`, 120 s) starts.
-   While every survivor still reports healthy, for example because the
-   controller lost contact with one rank, nothing escalates: the controller
-   keeps waking survivors and, once this has lasted `--recovery-deadline`,
-   logs an error every 30 s. (Survivors normally notice a dead peer only
-   after a collective timeout, 30 s in vLLM 0.34.0, so the first 30 s or so
-   of every incident look like this.) If the rank answers again before any
-   round named it, it counts as a member again, and once every rank is
-   healthy the controller goes back to watching.
+   An unreachable rank never starts it. While no survivor reports a fault,
+   for example because the controller lost contact with some ranks or with
+   all of them, nothing escalates: the controller keeps waking healthy
+   survivors and, once this has lasted `--recovery-deadline`, logs an error
+   every 30 s. (Survivors normally notice a dead peer only after a
+   collective timeout, 30 s in vLLM 0.34.0, so the first 30 s or so of
+   every incident look like this.) Two exceptions: a deadline that an
+   earlier survivor fault started keeps running, and a rank that reported
+   `dead` while every other rank is unreachable counts as a fault report
+   (see Decide). If no rank reported `dead`, the controller goes back to
+   watching once every rank answers `healthy` again.
 4. **Wake.** An idle survivor only notices a dead peer when a request runs.
-   Survivors still `healthy` `--wake-after` after the fault was suspected get
-   one tiny completion (`POST {base}/v1/completions`, model from
+   Survivors still `healthy` `--wake-after` after the fault was suspected (an
+   unreachable rank is enough, so an idle world notices a lost node) get one
+   tiny completion (`POST {base}/v1/completions`, model from
    `GET {base}/v1/models`, `max_tokens` 1, short timeout, result ignored).
    The gap between wakes of one rank doubles up to `--wake-max-gap` and
    stays there while the fault lasts.
-5. **Decide.** Once every survivor reports `unhealthy` (vLLM accepts orders
-   from no other state): no dead ranks means `retry`; dead ranks mean
-   `scale_down` of exactly those ranks.
+5. **Decide.**
+   - No fault report from vLLM (say, only some ranks are unreachable):
+     nothing but the wakes.
+   - vLLM reports a fault while a rank has been unreachable for
+     `--unreachable-grace`: escalate, and send no round. Nothing proves
+     that rank dead, so no round can recover the world without it; until
+     fencing exists (phase 3), only a full restart can. The fault report is
+     a survivor's, or a rank's `dead` answer while every other rank is
+     unreachable; a survivor of a sent round that becomes unreachable
+     escalates the same way. While a survivor still works on a recovery
+     that no round of this incident started (for example one the
+     controller sent before it restarted), the controller first waits for
+     that recovery to end; `--recovery-deadline` bounds the wait.
+   - Otherwise, once every survivor reports `unhealthy` (vLLM accepts
+     orders from no other state): no rank reported `dead` means `retry` on
+     every rank; ranks that reported `dead` mean `scale_down` of exactly
+     those ranks.
 6. **Send one round.** The round is recorded on disk, then the same
    instruction and request id go to every survivor at once
    (`POST {base}/v1/fault_tolerance/apply`), each exactly once.
@@ -65,14 +88,14 @@ controller polls once per `--call-timeout`.
    keeps watching. **Failed:** a new round with a new request id, within
    `--max-rounds` and the deadline. **Fatal:** escalate.
 
-The controller escalates when no survivor is left (every rank dead or
-unreachable), a survivor of a sent round dies (reports `dead` or stays
-unreachable for `--dead-after`), the evidence conflicts (a rank that reported
-`dead` answers again; a rank declared dead answers again after a round named
-it; a round recovers some survivors and fails on others; a survivor works on,
-or finished, a round this controller did not send), the round budget is
-spent, the recovery deadline passes, or a round cannot be recorded (it is
-then never sent).
+The controller escalates when no survivor is left (every rank reported
+`dead`), vLLM reports a fault while a rank has been unreachable for
+`--unreachable-grace`, a survivor of a sent round dies (reports `dead` or
+stays unreachable for `--unreachable-grace`), the evidence conflicts (a rank
+that reported `dead` answers again; a round recovers some survivors and
+fails on others; a survivor works on, or finished, a round this controller
+did not send), the round budget is spent, the recovery deadline passes, or a
+round cannot be recorded (it is then never sent).
 
 ## vLLM prerequisites
 
@@ -89,6 +112,11 @@ The GPU world must be set up as follows, or recovery cannot work:
   balancing (one front end per rank) and `--api-server-count 1`. Without
   them vLLM refuses to start or serves no `/v1/fault_tolerance/*` routes,
   and the controller waits in forming.
+- **Elastic EP off.** While every rank answers vLLM's 503 resize gate, the
+  controller sees no fault report and does nothing. A resize that fails can
+  leave that gate up, and the world then stays down with only an error
+  logged every 30 s. DEP #19575 requires elastic EP off in fault-tolerance
+  worlds.
 - **A store host the other ranks can reach.** `dp_master_ip` defaults to the
   host of the rank's `--rank` URL. That is wrong when the URL is a Service, a
   gateway or a port-forward: pass `--store-host R=<pod IP>` for every rank.
@@ -96,7 +124,7 @@ The GPU world must be set up as follows, or recovery cannot work:
   (for single-node tests).
 - **No API key.** The controller sends no API key. A rank started with
   `--api-key` answers 401, which the controller counts as unreachable, so it
-  never forms (or counts the rank dead).
+  never forms.
 - **Separate store ports per world.** Each store rebuild takes the next port
   from `--store-port-base`. Worlds that share nodes need ranges that do not
   overlap.
@@ -169,7 +197,7 @@ and so on.
 | `--store-port-base` | `29650` | Port of the first store rebuild |
 | `--poll-interval` | `500ms` | Time between status polls |
 | `--call-timeout` | `2s` | Timeout of each status poll and order |
-| `--dead-after` | `10s` | An unreachable rank counts as dead after this |
+| `--unreachable-grace` | `10s` | During a fault, escalate once a rank has been unreachable this long (nothing proves it dead); keep it well above `--call-timeout` |
 | `--wake-after` | `2s` | Wake survivors still healthy this long after the fault |
 | `--wake-max-gap` | `30s` | Longest gap between two wakes of one rank |
 | `--wake-timeout` | `2s` | Timeout of a wake request |
@@ -261,12 +289,18 @@ GPUs.
 - No API key or client certificate support.
 - The controller decides and orders; it never kills a process. A rank that
   is removed but still alive is left to vLLM and the supervisor.
+- No fencing. Nothing can prove an unreachable rank dead, so a fault while a
+  rank stays unreachable for `--unreachable-grace` ends in a full restart
+  (escalation), never in a `scale_down` of that rank. This includes a rank
+  whose front end exits before any status poll sees it answer `dead`.
 
 ## Later phases
 
 - Membership from discovery instead of flags.
 - A lease with epoch fencing, for highly available controller replicas.
-- Sidecar agents next to each rank, for evidence beyond the HTTP status.
+- Sidecar agents next to each rank, for evidence beyond the HTTP status and
+  for fencing: a fenced rank is proven dead even when it is unreachable, so
+  the world can scale it down instead of restarting.
 - Rendering the controller and its world from Kubernetes resources.
 
 ## Tests
@@ -281,7 +315,8 @@ controller over real HTTP against a fake vLLM front end per rank (axum). The
 fake follows vLLM 0.34.0: the status machine, the check-in rule (scaled down
 from 10 s), failures before the vote that leave survivors `unhealthy`, status
 pushes that replace the front end's entry, the rejection of a second order
-in flight, store rebuilds, idle engines, lost orders and lost contact. It
-records every controller mistake it can see. `tests/binary.rs` runs the
-binary itself. Timeouts are scaled down to milliseconds, so the whole suite
-runs in a few seconds.
+in flight, store rebuilds, idle engines, lost orders, lost contact, and the
+503 answers of vLLM's elastic-EP resize gate. It records every controller
+mistake it can see, including an order that removes a rank whose front end
+never reported `dead`. `tests/binary.rs` runs the binary itself. Timeouts
+are scaled down to milliseconds, so the whole suite runs in a few seconds.
