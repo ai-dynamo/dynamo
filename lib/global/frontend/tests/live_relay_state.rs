@@ -489,6 +489,10 @@ async fn shared_state_contract(router_initiated: bool) {
     })
     .await;
     assert_eq!(signals.occupancy(&pool).unwrap().slots, 0.125);
+    assert_eq!(
+        signals.occupancy(&pool).unwrap().active_prefill_tokens,
+        None
+    );
     if router_initiated {
         let peers = peers.lock();
         assert_eq!(peers.len(), 4);
@@ -520,11 +524,20 @@ async fn shared_state_contract(router_initiated: bool) {
         signals.occupancy(&pool).is_none(),
         "old generation must remain unknown"
     );
-    input.update(state(true, 2, 2, 3)).await;
+    let mut with_prefill = state(true, 2, 2, 3);
+    let mut serving = relay::ServingLoadUpdate::decode(with_prefill.serving_load).unwrap();
+    let pool_load = serving.pools[0].load.as_mut().unwrap();
+    pool_load.status = relay::DataStatus::Complete as i32;
+    let tokens = pool_load.tokens.as_mut().unwrap();
+    tokens.active_prefill_tokens = Some(4096);
+    tokens.active_decode_blocks = Some(12);
+    relay::validate_pool_serving_load(&serving.pools[0]).unwrap();
+    with_prefill.serving_load = serving.encode_to_vec().into();
+    input.update(with_prefill).await;
     until(|| {
         signals
             .occupancy(&pool)
-            .is_some_and(|load| load.kv == Some(0.2))
+            .is_some_and(|load| load.kv == Some(0.2) && load.active_prefill_tokens == Some(4096))
     })
     .await;
     if router_initiated {
