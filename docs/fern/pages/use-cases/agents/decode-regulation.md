@@ -18,7 +18,7 @@ The policy builds on published work: per-step admission of extra decodes against
 
 Agentic workloads, such as coding, research and browsing agents, keep many long-context sessions in the decode batch at once, and agent frameworks add subagents on top. Each decode step reads every running request's KV cache, so step time grows with the number of running requests and their total context. An interactive request that joins this batch gets its first token on time but then waits for every step:
 
-- In a 24-agent Claude Code workload on MiniMax-M2.7, 81–85% of interactive requests that missed a 3× unloaded inter-token-latency deadline had an on-time first token. Their inter-token latency was 30–35 ms against an 18.5 ms budget.
+- In an overload test with 32–36 Claude Code agents on MiniMax-M2.7 with stock vLLM, about 90% of interactive requests missed a deadline of 3× the unloaded inter-token latency, and nearly all of them had an on-time first token. Their median inter-token latency was 28–32 ms against an 18.48 ms budget.
 - Request priority does not help. Router and engine priority order requests that are waiting; they do not change which running requests decode in a step. See [Prioritize Requests](priority-scheduling.mdx).
 
 ## How It Works
@@ -176,22 +176,48 @@ The worker's `/metrics` endpoint exposes the same counts, labeled by `model` and
 
 ## Measured Effect
 
-Measured so far with coding agents only. MiniMax-M2.7 on 4 H200 GPUs with NVLink (tensor parallelism 4, FP8 KV cache), vLLM 0.34.0 with async scheduling, 24 or 28 Claude Code agents on 64 SWE-bench Verified tasks, and one interactive request every 2 s on average with `max_tokens` 64 and Dynamo priority 1. Deadline: 500 ms plus 18.48 ms per token after the first. Regulation used `DYN_DECODE_REGULATION_MODE=class_blind`, `DYN_DECODE_REGULATION_PRIORITY_MIN=1` and `DYN_DECODE_REGULATION_DEADLINE=500,18.48`.
+Measured so far with coding agents only. MiniMax-M2.7 on 4 H200 GPUs with NVLink (tensor parallelism 4, FP8 KV cache), vLLM 0.34.0 with async scheduling, Claude Code 2.1.336 agents on SWE-bench Verified tasks, and one interactive request every 2 s on average with `max_tokens` 64 and Dynamo priority 1. Deadline: 500 ms plus 18.48 ms per token after the first. Regulation used `DYN_DECODE_REGULATION_MODE=class_blind`, `DYN_DECODE_REGULATION_PRIORITY_MIN=1`, `DYN_DECODE_REGULATION_DEADLINE=500,18.48` and the defaults for every other setting.
 
-Each value is the mean over three runs (two for priority scheduling), with the range in parentheses. Tasks per hour is measured until 80% of the tasks finish.
+Each value is the mean over three runs (two for priority scheduling at 24 and 28 agents), with the range in parentheses. Tasks per hour is measured until 80% of the tasks finish.
+
+At normal load, with 24 or 28 agents on 64 tasks:
 
 | Agents | Configuration | Interactive requests on deadline | Agent tasks per hour | Agent task time, p90 | Tasks solved |
 |---|---|---|---|---|---|
-| 24 | Stock vLLM | 55% (45–67%) | 248 (236–266) | 8.1 min (7.1–9.1) | 48.3 |
-| 24 | vLLM `--scheduling-policy priority` | 65% (64–67%) | 249 (237–261) | 7.4 min (6.2–8.5) | 47.0 |
-| 24 | Decode regulation | 95% (95–96%) | 252 (223–280) | 7.4 min (6.4–8.5) | 45.7 |
-| 28 | Stock vLLM | 52% (41–67%) | 290 (278–311) | 7.5 min (7.0–8.1) | 48.0 |
-| 28 | vLLM `--scheduling-policy priority` | 38% (26–50%) | 265 (241–288) | 8.5 min (7.7–9.3) | 48.5 |
-| 28 | Decode regulation | 91% (90–92%) | 269 (250–283) | 8.7 min (7.7–9.7) | 47.0 |
+| 24 | Stock vLLM | 55% (45–67%) | 248 (236–266) | 8.1 min (7.1–9.1) | 48.3 of 64 |
+| 24 | vLLM `--scheduling-policy priority` | 65% (64–67%) | 249 (237–261) | 7.4 min (6.2–8.5) | 47.0 of 64 |
+| 24 | Decode regulation | 95% (95–96%) | 252 (223–280) | 7.4 min (6.4–8.5) | 45.7 of 64 |
+| 28 | Stock vLLM | 52% (41–67%) | 290 (278–311) | 7.5 min (7.0–8.1) | 48.0 of 64 |
+| 28 | vLLM `--scheduling-policy priority` | 38% (26–50%) | 265 (241–288) | 8.5 min (7.7–9.3) | 48.5 of 64 |
+| 28 | Decode regulation | 91% (90–92%) | 269 (250–283) | 8.7 min (7.7–9.7) | 47.0 of 64 |
 
-Regulation deferred 4–5% of agent decode steps at 24 agents and 10–13% at 28. At 24 agents it cost no measurable agent throughput. At 28 it cost 7% on average (from 12% to none across the three runs), against an 11% spread in tasks per hour between identical stock runs. Regulation solved 1–3 fewer tasks per run than stock on average, and fewer in five of the six paired runs. With 60 tasks per run that gap is within run-to-run variation, but these runs do not rule out a small effect. Four of the 64 tasks did not run in any configuration, because their task images could not be unpacked under rootless Podman.
+Regulation deferred 4–5% of agent decode steps at 24 agents and cost no measurable agent throughput. At 28 agents it deferred 10–13% and cost 7% of agent throughput on average (from 12% to none across the three runs), against an 11% spread in tasks per hour between identical stock runs.
+
+The overload test ran 32 or 36 agents on 96 tasks, so the agents stay busy for the whole measurement. Here stock vLLM keeps fewer than one interactive request in ten on deadline; a deployment would normally scale out before reaching this point.
+
+| Agents | Configuration | Interactive requests on deadline | Agent tasks per hour | Agent task time, p90 | Tasks solved |
+|---|---|---|---|---|---|
+| 32 | Stock vLLM | 10% (4–16%) | 293 (273–313) | 10.2 min (8.0–12.5) | 64.7 of 96 |
+| 32 | vLLM `--scheduling-policy priority` | 8% (5–10%) | 260 (250–279) | 10.2 min (9.3–11.9) | 68.3 of 96 |
+| 32 | Decode regulation | 88% (86–90%) | 250 (229–278) | 12.0 min (11.0–13.6) | 65.3 of 96 |
+| 36 | Stock vLLM | 9% (6–15%) | 295 (280–320) | 9.7 min (8.6–10.6) | 66.3 of 96 |
+| 36 | vLLM `--scheduling-policy priority` | 9% (8–10%) | 284 (278–293) | 10.3 min (10.0–10.5) | 66.3 of 96 |
+| 36 | Decode regulation | 83% (78–88%) | 244 (229–270) | 14.1 min (11.7–15.4) | 62.7 of 96 |
+
+Regulation kept more than four in five interactive requests on deadline. Once the worker is past capacity, that takes decode time from the agents: regulation deferred 15–22% of agent decode steps and cost 15% and 17% of agent throughput at 32 and 36 agents, against a 12–13% spread between identical stock runs, or 4% and 14% against priority scheduling. Without regulation, the way to protect interactive requests at this load is another replica.
+
+Tasks solved per run stayed within run-to-run variation at every load, but regulation solved fewer than stock in most paired runs, so these runs do not rule out a small effect. Some tasks did not run in any configuration, because their task images could not be unpacked under rootless Podman.
 
 Two choices matter for the agents' cost. A fixed per-token target (`DYN_DECODE_REGULATION_DEADLINE` unset) protects every step as if an interactive request were about to miss: in an earlier version it reached 97% on deadline but cut agent throughput to 173 tasks per hour, with a 14.0 min task p90. An earlier version that also regulated agents while no interactive request was running deferred 20% of agent decode steps instead of about 4%.
+
+### Tuning
+
+The defaults leave headroom against step-time variation, and that headroom is what keeps interactive requests on deadline. In the overload test at 36 agents:
+
+- `DYN_DECODE_REGULATION_SLACK_MARGIN=1.0` with `DYN_DECODE_REGULATION_RHO=1.0` planned each step on the full remaining budget. Interactive requests on deadline fell to 25–29% over two runs, and agent throughput stayed within the range of the defaults.
+- `DYN_DECODE_REGULATION_K=2`, which never defers a request two steps in a row, brought agent task p90 to 10.5 min, close to stock, with 73% of interactive requests on deadline and no change in throughput, in one run.
+
+Keep the defaults to protect interactive requests. Lower `K` when worst-case agent task time matters more than interactive attainment.
 
 ## Limitations
 
