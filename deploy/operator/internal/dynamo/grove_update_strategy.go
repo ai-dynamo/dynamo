@@ -72,3 +72,27 @@ func GroveScalingBlocked(pcs *grovev1alpha1.PodCliqueSet) bool {
 
 	return pcs.Status.UpdateProgress != nil && pcs.Status.UpdateProgress.UpdateEndedAt == nil
 }
+
+// GroveMultinodeRestartUnsupportedReason reports why a multinode component cannot use
+// Grove multinode restart cascade, or "" when it is eligible.
+func GroveMultinodeRestartUnsupportedReason(comp *v1beta1.DynamoComponentDeploymentSharedSpec) string {
+	if comp == nil {
+		return ""
+	}
+	if comp.Experimental != nil && comp.Experimental.Failover != nil {
+		return "failover"
+	}
+	if comp.IsInterPodGMSEnabled() {
+		return "standalone inter-pod GPU Memory Service"
+	}
+	if comp.IsLPX() {
+		return "LPX"
+	}
+	return ""
+}
+
+// IsGroveMultinodeRestartEligibleComponent reports whether comp is a multinode component
+// eligible for Grove multinode restart cascade.
+func IsGroveMultinodeRestartEligibleComponent(comp *v1beta1.DynamoComponentDeploymentSharedSpec) bool {
+	return comp != nil && comp.GetNumberOfNodes() > 1 && GroveMultinodeRestartUnsupportedReason(comp) == ""
+}
