@@ -220,7 +220,7 @@ pub(crate) struct FrontendHandle {
     discovery: Arc<dyn Discovery>,
     cancel_token: CancellationToken,
     runtime_metrics: Option<MetricsRegistry>,
-    runtime_metrics_attachment: OnceLock<Option<Arc<AttachedPrometheusRegistry>>>,
+    runtime_metrics_attachment: OnceLock<Option<AttachedPrometheusRegistry>>,
 }
 
 impl FrontendCore {
@@ -421,7 +421,7 @@ impl FrontendHandle {
         self.runtime_metrics_attachment.get_or_init(|| {
             self.runtime_metrics
                 .as_ref()
-                .map(|runtime| Arc::new(runtime.add_prometheus_registry(self.registry.clone())))
+                .map(|runtime| runtime.add_prometheus_registry(self.registry.clone()))
         });
     }
 }
