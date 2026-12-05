@@ -29,7 +29,7 @@ type BoxedPublicationStream = Pin<Box<dyn Stream<Item = PublicationResult> + Sen
 pub(super) type TerminalPublicationFailure = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Canonical snapshot chunks followed by contiguous deltas for one producer.
-pub struct PoolPublicationStream {
+pub(crate) struct PoolPublicationStream {
     inner: BoxedPublicationStream,
     _active_stream_permit: OwnedSemaphorePermit,
 }
