@@ -799,8 +799,9 @@ impl Model {
             .ok_or_else(|| self.engine_error(self.has_tensor_engine()))
     }
 
-    pub(crate) fn get_action_engine(&self) -> Option<ActionBidirectionalEngine> {
+    pub(crate) fn get_action_engine(&self) -> Result<ActionBidirectionalEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.action_engine.clone())
+            .ok_or_else(|| self.engine_error(self.has_action_engine()))
     }
 
     pub fn get_realtime_engine(&self) -> Result<RealtimeBidirectionalEngine, ModelManagerError> {
