@@ -262,7 +262,21 @@ impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
                     format!("engine {instance_id} is not serving"),
                 )
             })?;
-        Ok(engine.generate(input).await?)
+        // As for an `LLMEngine` above: a session the engine fails to open
+        // reports the engine down, unless the client went away first.
+        let session = input.context();
+        match engine.generate(input).await {
+            Ok(stream) => Ok(stream),
+            Err(_) if session.is_stopped() || session.is_killed() => Ok(ResponseStream::new(
+                Box::pin(futures::stream::empty()),
+                session,
+            )),
+            Err(setup_error) => Err(pre_stream_failure_error(StreamPrologueError::new(
+                setup_error.to_string(),
+                setup_error,
+            ))
+            .into()),
+        }
     }
 }
 
@@ -1504,6 +1518,12 @@ mod tests {
             &self,
             frames: ManyIn<ActionFrame>,
         ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+            if self.state.refuses.load(Ordering::SeqCst) {
+                return Err(error(
+                    ErrorType::Backend(BackendError::CannotConnect),
+                    "policy is unreachable",
+                ));
+            }
             let context = frames.context();
             let (frames, _) = frames.into_parts();
             let frames = frames.take().expect("a session's frames are taken once");
@@ -1527,10 +1547,18 @@ mod tests {
         }
     }
 
-    async fn action_session(
+    /// A client session that sends `frames`.
+    fn action_frames(frames: Vec<ActionFrame>) -> ManyIn<ActionFrame> {
+        Context::new(dynamo_runtime::pipeline::RequestStream::new(Box::pin(
+            futures::stream::iter(frames),
+        )))
+    }
+
+    /// Open a session with the action engine at `A`.
+    async fn open_action_session(
         dispatch: &DirectDispatch,
-        frames: Vec<ActionFrame>,
-    ) -> Result<Vec<ActionFrame>, Error> {
+        input: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, Error> {
         let config = WorkerConfig::default();
         let instance = Instance {
             namespace: config.namespace,
@@ -1541,20 +1569,78 @@ mod tests {
             device_type: None,
             request_plane_codec: None,
         };
-        let input = Context::new(dynamo_runtime::pipeline::RequestStream::new(Box::pin(
-            futures::stream::iter(frames),
-        )));
-        let responses = StreamingDispatch::<ActionFrame, ActionResponse>::generate_bidirectional(
+        StreamingDispatch::<ActionFrame, ActionResponse>::generate_bidirectional(
             dispatch,
             instance,
             String::new(),
             input,
         )
-        .await?;
+        .await
+    }
+
+    async fn action_session(
+        dispatch: &DirectDispatch,
+        frames: Vec<ActionFrame>,
+    ) -> Result<Vec<ActionFrame>, Error> {
+        let responses = open_action_session(dispatch, action_frames(frames)).await?;
         Ok(responses
             .map(|response| response.0.data.expect("an echoed frame"))
             .collect()
             .await)
+    }
+
+    /// A dispatch that hosts one action engine that fails to open every session.
+    fn dispatch_to_refusing_action_engine() -> DirectDispatch {
+        let dispatch = DirectDispatch::default();
+        dispatch.actions.write().insert(
+            instance_id_for_url(A),
+            Arc::new(FakeActionEngine {
+                state: Arc::new(EngineState {
+                    refuses: AtomicBool::new(true),
+                    ..EngineState::default()
+                }),
+            }),
+        );
+        dispatch
+    }
+
+    #[tokio::test]
+    async fn an_action_session_that_fails_to_open_reports_the_engine_down() {
+        let dispatch = dispatch_to_refusing_action_engine();
+        let Err(setup_error) = open_action_session(&dispatch, action_frames(Vec::new())).await
+        else {
+            panic!("the engine refuses the session");
+        };
+        // As for an `LLMEngine`: the outer `CannotConnect` is what the router
+        // reports an instance down for; the engine's own error is its cause.
+        assert_eq!(
+            setup_error
+                .downcast_ref::<DynamoError>()
+                .map(DynamoError::error_type),
+            Some(ErrorType::CannotConnect),
+            "{setup_error}"
+        );
+        assert!(
+            dynamo_runtime::error::match_error_chain(
+                setup_error.as_ref(),
+                &[ErrorType::Backend(BackendError::CannotConnect)],
+                &[],
+            ),
+            "{setup_error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_action_session_that_fails_to_open_ends_without_an_error() {
+        let dispatch = dispatch_to_refusing_action_engine();
+        // The client goes away, and the engine fails the session for it. That
+        // is not the engine's fault: an error here would report it down.
+        let input = action_frames(Vec::new());
+        input.context().stop_generating();
+        let Ok(stream) = open_action_session(&dispatch, input).await else {
+            panic!("a closed session must not fail as a pre-stream failure");
+        };
+        assert_eq!(stream.count().await, 0);
     }
 
     /// An action policy registers as an aggregated, text-input Actions model,
