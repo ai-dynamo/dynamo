@@ -26,7 +26,11 @@ const STRICT: GeneralPurpose = GeneralPurpose::new(
 /// CPython's `hashlib` uses the same bound.
 const GIL_RELEASE_MIN_BYTES: usize = 2048;
 
-fn without_gil<T: Send>(py: Python<'_>, input_len: usize, work: impl FnOnce() -> T + Send) -> T {
+fn without_gil_if_large<T: Send>(
+    py: Python<'_>,
+    input_len: usize,
+    work: impl FnOnce() -> T + Send,
+) -> T {
     if input_len < GIL_RELEASE_MIN_BYTES {
         work()
     } else {
@@ -89,7 +93,8 @@ pub(crate) fn b64decode<'py>(
     let (encoded, len) =
         split_padding(encoded).ok_or_else(|| PyValueError::new_err("Incorrect padding"))?;
     PyBytes::new_with(py, len, |out| {
-        without_gil(py, encoded.len(), || decode_into(encoded, out)).map_err(PyValueError::new_err)
+        without_gil_if_large(py, encoded.len(), || decode_into(encoded, out))
+            .map_err(PyValueError::new_err)
     })
 }
 
@@ -100,7 +105,7 @@ pub(crate) fn b64decode<'py>(
 #[pyfunction]
 pub(crate) fn sha256_hex(py: Python<'_>, data: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    without_gil(py, data.len(), || {
+    without_gil_if_large(py, data.len(), || {
         let mut hex = String::with_capacity(64);
         for byte in Sha256::digest(data.as_bytes()) {
             hex.push(HEX[usize::from(byte >> 4)] as char);
