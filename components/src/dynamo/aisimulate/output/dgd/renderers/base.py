@@ -124,6 +124,22 @@ def _apply_router_config(dgd: dict[str, Any], candidate: CandidateLike) -> None:
             "candidate adapters.dynamo.router must be an object"
         )
 
+    startup_fields = [
+        field
+        for field in (
+            "policy_config",
+            "router_policy_config",
+            "use_kv_events",
+            "conversation_affinity",
+        )
+        if field in router
+    ]
+    if startup_fields:
+        raise CandidateMaterializationError(
+            "DGD generation cannot materialize router startup fields: "
+            + ", ".join(startup_fields)
+        )
+
     policy = router.get("policy", router.get("mode"))
     if not isinstance(policy, str):
         raise CandidateMaterializationError(

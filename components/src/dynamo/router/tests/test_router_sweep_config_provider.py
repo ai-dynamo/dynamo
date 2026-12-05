@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 
 import pytest
@@ -715,3 +716,355 @@ def test_both_kv_router_plan_shapes_expand_knob_domains_identically() -> None:
     )
     assert flat.fragment.log_float_ranges_by_branch["agg"] == []
     assert conditional.log_float_ranges == []
+
+
+def test_recommendation_policy_config_scalar_and_round_trip() -> None:
+    adapter = create_provider()
+    rec_ctx = RecommendationAdapterContext(
+        engine={},
+        traffic={},
+        evaluation={},
+        optimization={},
+        sweep=_sweep_context(),
+    )
+    pred_ctx = PredictionAdapterContext(engine={}, traffic={}, evaluation={})
+
+    plan = adapter.compile_recommendation(
+        {
+            "policy": "kv_router",
+            "prefill_load_model": {"type": "none"},
+            "overlap_score_credit": 0.5,
+            "prefill_load_scale": 2.0,
+            "temperature": 0.0,
+            "policy_config": "two-tier.yaml",
+        },
+        rec_ctx,
+    )
+
+    assert plan.fragment.choices_by_branch["agg"]["policy_config"] == ["two-tier.yaml"]
+    assert json.loads(json.dumps(plan.state)) == plan.state
+
+    selection = {
+        name: values[0]
+        for name, values in plan.fragment.choices_by_branch["agg"].items()
+    }
+    replay_spec = adapter.materialize_candidate(plan, selection, _candidate_context())
+
+    assert replay_spec.config == {
+        "policy": "kv_router",
+        "prefill_load_model": {"type": "none"},
+        "overlap_score_credit": 0.5,
+        "prefill_load_scale": 2.0,
+        "temperature": 0.0,
+        "policy_config": "two-tier.yaml",
+    }
+    assert (
+        replay_spec.runtime_hooks[0].config["router_config"]["router_policy_config"]
+        == "two-tier.yaml"
+    )
+    predicted = adapter.compile_prediction(replay_spec.config, pred_ctx)
+    assert predicted == replay_spec
+
+    with pytest.raises(KeyError, match="policy_config"):
+        adapter.materialize_candidate(
+            plan,
+            {k: v for k, v in selection.items() if k != "policy_config"},
+            _candidate_context(),
+        )
+    with pytest.raises(TypeError, match="policy_config selection must be a string"):
+        adapter.materialize_candidate(
+            plan,
+            {**selection, "policy_config": 123},
+            _candidate_context(),
+        )
+
+
+def test_recommendation_policy_config_choices_with_null_and_mixed_policy() -> None:
+    adapter = create_provider()
+    rec_ctx = RecommendationAdapterContext(
+        engine={},
+        traffic={},
+        evaluation={},
+        optimization={},
+        sweep=_sweep_context(),
+    )
+    pred_ctx = PredictionAdapterContext(engine={}, traffic={}, evaluation={})
+
+    plan = adapter.compile_recommendation(
+        {
+            "policy": {"choices": ["round_robin", "kv_router"]},
+            "prefill_load_model": {"type": "none"},
+            "overlap_score_credit": 1.0,
+            "prefill_load_scale": 1.0,
+            "temperature": 0.0,
+            "policy_config": {"choices": [None, "sticky.yaml", "two-tier.yaml"]},
+        },
+        rec_ctx,
+    )
+
+    assert plan.fragment.choices_by_branch["agg"] == {
+        "mode": ["round_robin", "kv_router"]
+    }
+    (conditional,) = plan.fragment.conditional_by_branch["agg"]
+    assert conditional.choices["policy_config"] == [
+        None,
+        "sticky.yaml",
+        "two-tier.yaml",
+    ]
+    assert json.loads(json.dumps(plan.state)) == plan.state
+
+    rr_spec = adapter.materialize_candidate(
+        plan, {"mode": "round_robin"}, _candidate_context()
+    )
+    assert rr_spec.config == {
+        "policy": "round_robin",
+        "prefill_load_model": {"type": "none"},
+    }
+    assert rr_spec.runtime_hooks == ()
+    assert adapter.compile_prediction(rr_spec.config, pred_ctx) == rr_spec
+
+    base_selection = {
+        "mode": "kv_router",
+        "prefill_load_model_type": "none",
+        "overlap_score_credit": 1.0,
+        "prefill_load_scale": 1.0,
+        "temperature": 0.0,
+    }
+    default_spec = adapter.materialize_candidate(
+        plan, {**base_selection, "policy_config": None}, _candidate_context()
+    )
+    assert "policy_config" not in default_spec.config
+    assert (
+        "router_policy_config"
+        not in default_spec.runtime_hooks[0].config["router_config"]
+    )
+    assert adapter.compile_prediction(default_spec.config, pred_ctx) == default_spec
+
+    sticky_spec = adapter.materialize_candidate(
+        plan, {**base_selection, "policy_config": "sticky.yaml"}, _candidate_context()
+    )
+    assert sticky_spec.config["policy_config"] == "sticky.yaml"
+    assert (
+        sticky_spec.runtime_hooks[0].config["router_config"]["router_policy_config"]
+        == "sticky.yaml"
+    )
+    assert adapter.compile_prediction(sticky_spec.config, pred_ctx) == sticky_spec
+
+    flat_choices_plan = adapter.compile_recommendation(
+        {
+            "policy": "kv_router",
+            "policy_config": {"choices": ["a.yaml", "b.yaml"]},
+        },
+        rec_ctx,
+    )
+    assert flat_choices_plan.fragment.choices_by_branch["agg"]["policy_config"] == [
+        "a.yaml",
+        "b.yaml",
+    ]
+    explicit_none_plan = adapter.compile_recommendation(
+        {"policy": "kv_router", "policy_config": None},
+        rec_ctx,
+    )
+    assert "policy_config" not in explicit_none_plan.fragment.choices_by_branch["agg"]
+
+
+@pytest.mark.parametrize(
+    "bad_policy_config",
+    [
+        {"range": {"min": 0, "max": 1}},
+        ["a.yaml", "b.yaml"],
+        {"choices": []},
+        {"choices": ["a.yaml", "a.yaml"]},
+        {"choices": [None, None]},
+        {"choices": [123]},
+        123,
+    ],
+)
+def test_recommendation_rejects_invalid_policy_config_domains(
+    bad_policy_config: object,
+) -> None:
+    with pytest.raises(ValueError):
+        create_provider().compile_recommendation(
+            {"policy": "kv_router", "policy_config": bad_policy_config},
+            RecommendationAdapterContext(
+                engine={},
+                traffic={},
+                evaluation={},
+                optimization={},
+                sweep=_sweep_context(),
+            ),
+        )
+
+
+def test_recommendation_conversation_affinity_and_use_kv_events_round_trip() -> None:
+    adapter = create_provider()
+    rec_ctx = RecommendationAdapterContext(
+        engine={},
+        traffic={},
+        evaluation={},
+        optimization={},
+        sweep=_sweep_context(),
+    )
+    pred_ctx = PredictionAdapterContext(engine={}, traffic={}, evaluation={})
+
+    plan = adapter.compile_recommendation(
+        {
+            "policy": {"choices": ["round_robin", "kv_router"]},
+            "prefill_load_model": {"type": "none"},
+            "overlap_score_credit": 1.0,
+            "prefill_load_scale": 1.0,
+            "temperature": 0.0,
+            "use_kv_events": False,
+            "conversation_affinity": {"mode": "sibling_group", "ttl_seconds": 600.0},
+        },
+        rec_ctx,
+    )
+    assert json.loads(json.dumps(plan.state)) == plan.state
+
+    rr_spec = adapter.materialize_candidate(
+        plan, {"mode": "round_robin"}, _candidate_context()
+    )
+    assert rr_spec.config == {
+        "policy": "round_robin",
+        "prefill_load_model": {"type": "none"},
+    }
+    assert rr_spec.runtime_hooks == ()
+
+    kv_spec = adapter.materialize_candidate(
+        plan,
+        {
+            "mode": "kv_router",
+            "prefill_load_model_type": "none",
+            "overlap_score_credit": 1.0,
+            "prefill_load_scale": 1.0,
+            "temperature": 0.0,
+        },
+        _candidate_context(),
+    )
+    assert kv_spec.config["use_kv_events"] is False
+    assert kv_spec.config["conversation_affinity"] == {
+        "mode": "sibling_group",
+        "ttl_seconds": 600.0,
+    }
+    hook_cfg = kv_spec.runtime_hooks[0].config
+    assert hook_cfg["router_config"]["use_kv_events"] is False
+    assert hook_cfg["conversation_affinity"] == {
+        "mode": "sibling_group",
+        "ttl_seconds": 600.0,
+    }
+    assert adapter.compile_prediction(kv_spec.config, pred_ctx) == kv_spec
+
+    with pytest.raises(ValueError, match="do not accept null"):
+        adapter.compile_recommendation(
+            {"policy": "kv_router", "use_kv_events": None}, rec_ctx
+        )
+    with pytest.raises(ValueError, match="less than or equal to 31536000"):
+        adapter.compile_recommendation(
+            {
+                "policy": "kv_router",
+                "conversation_affinity": {"ttl_seconds": 31_536_001},
+            },
+            rec_ctx,
+        )
+
+
+@pytest.mark.parametrize("policy", ["round_robin", {"choices": ["round_robin"]}])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"policy_config": "two-tier.yaml"},
+        {"policy_config": {"choices": [None, "two-tier.yaml"]}},
+        {"policy_config": None},
+        {"conversation_affinity": {"mode": "session"}},
+        {"use_kv_events": False},
+    ],
+)
+def test_recommendation_round_robin_rejects_kv_startup_fields(
+    policy: object, extra: dict[str, object]
+) -> None:
+    with pytest.raises(ValueError, match="round_robin rejects KV-router fields"):
+        create_provider().compile_recommendation(
+            {"policy": policy, **extra},
+            RecommendationAdapterContext(
+                engine={},
+                traffic={},
+                evaluation={},
+                optimization={},
+                sweep=_sweep_context(),
+            ),
+        )
+
+
+def test_public_router_search_without_policy_supports_policy_config_and_affinity() -> (
+    None
+):
+    adapter = create_provider()
+    plan = adapter.generate_search_space(
+        {
+            "policy_config": {"choices": [None, "two-tier.yaml"]},
+            "conversation_affinity": {"mode": "session", "ttl_seconds": 120.0},
+            "use_kv_events": False,
+        },
+        _sweep_context(),
+    )
+
+    assert plan.state["public_schema"] is True
+    (conditional,) = plan.fragment.conditional_by_branch["agg"]
+    assert conditional.choices["policy_config"] == [None, "two-tier.yaml"]
+    assert plan.state["use_kv_events"] is False
+    assert plan.state["conversation_affinity"] == {
+        "mode": "session",
+        "ttl_seconds": 120.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("policy_config", "two-tier.yaml"),
+        ("use_kv_events", False),
+        ("conversation_affinity", {"mode": "session", "ttl_seconds": 120.0}),
+    ],
+)
+def test_public_router_search_with_kv_router_policy_supports_startup_field(
+    field: str, value: object
+) -> None:
+    adapter = create_provider()
+    plan = adapter.generate_search_space(
+        {"policy": "kv_router", field: value}, _sweep_context()
+    )
+
+    assert plan.state["public_schema"] is True
+    choices = plan.fragment.choices_by_branch["agg"]
+    assert choices["mode"] == ["kv_router"]
+    selection = {name: values[0] for name, values in choices.items()}
+    replay_spec = adapter.materialize_candidate(plan, selection, _candidate_context())
+    assert replay_spec.config["policy"] == "kv_router"
+    assert replay_spec.config[field] == value
+
+
+def test_public_router_search_with_mixed_policy_supports_policy_config_choices() -> (
+    None
+):
+    plan = create_provider().generate_search_space(
+        {
+            "policy": {"choices": ["round_robin", "kv_router"]},
+            "policy_config": {"choices": [None, "two-tier.yaml"]},
+        },
+        _sweep_context(),
+    )
+
+    assert plan.state["public_schema"] is True
+    assert plan.fragment.choices_by_branch["agg"]["mode"] == [
+        "round_robin",
+        "kv_router",
+    ]
+    (conditional,) = plan.fragment.conditional_by_branch["agg"]
+    assert conditional.choices["policy_config"] == [None, "two-tier.yaml"]
+
+
+def test_public_router_search_round_robin_rejects_startup_fields() -> None:
+    with pytest.raises(ValueError, match="use_kv_events"):
+        create_provider().generate_search_space(
+            {"policy": "round_robin", "use_kv_events": False}, _sweep_context()
+        )

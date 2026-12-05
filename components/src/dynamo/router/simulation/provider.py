@@ -402,14 +402,31 @@ class DynamoRouterSweepConfigProvider:
             else:
                 expanded[name] = domain
 
+        kv_choices: dict[str, list[JSONValue]] = {
+            "prefill_load_model_type": list(load_models),
+            **{name: list(values) for name, values in expanded.items()},
+        }
+        pinned_state: dict[str, JSONValue] = {}
+        if public.policy_config is not None:
+            policy_configs: list[JSONValue] = (
+                list(public.policy_config.choices)
+                if isinstance(public.policy_config, Choices)
+                else [public.policy_config]
+            )
+            kv_choices["policy_config"] = policy_configs
+            pinned_state["has_policy_config"] = True
+        if public.use_kv_events is not None:
+            pinned_state["use_kv_events"] = public.use_kv_events
+        if public.conversation_affinity is not None:
+            pinned_state[
+                "conversation_affinity"
+            ] = public.conversation_affinity.model_dump(mode="json")
+
         if set(policies) == {"round_robin", "kv_router"}:
             conditional = ConditionalSearchSpace(
                 selector="mode",
                 values=["kv_router"],
-                choices={
-                    "prefill_load_model_type": list(load_models),
-                    **{name: list(values) for name, values in expanded.items()},
-                },
+                choices=deepcopy(kv_choices),
                 float_ranges=deepcopy(ranges),
                 log_float_ranges=list(log_ranges),
             )
@@ -423,6 +440,7 @@ class DynamoRouterSweepConfigProvider:
                     "public_schema": True,
                     "conditional_public": True,
                     **perf_model_state,
+                    **pinned_state,
                     "core_search_space": deepcopy(dict(context.core_search_space)),
                 },
                 potential_runtime_hooks=(_HOOK,),
@@ -430,8 +448,7 @@ class DynamoRouterSweepConfigProvider:
 
         choices: dict[str, list[JSONValue]] = {
             "mode": ["kv_router"],
-            "prefill_load_model_type": list(load_models),
-            **expanded,
+            **kv_choices,
         }
         return AdapterSearchPlan(
             fragment=SearchSpaceFragment(
@@ -442,6 +459,7 @@ class DynamoRouterSweepConfigProvider:
             state={
                 "public_schema": True,
                 **perf_model_state,
+                **pinned_state,
                 "core_search_space": deepcopy(dict(context.core_search_space)),
             },
             potential_runtime_hooks=(_HOOK,),
@@ -460,9 +478,13 @@ class DynamoRouterSweepConfigProvider:
         search_spec: Mapping[str, JSONValue],
         context: SweepContext,
     ) -> AdapterSearchPlan:
-        if "policy" not in search_spec and "prefill_load_model" in search_spec:
-            # Without policy this is a recommendation spec: both policies, with
-            # the load model and knobs searched only under kv_router.
+        startup_fields = ("policy_config", "conversation_affinity", "use_kv_events")
+        if any(key in search_spec for key in startup_fields) or (
+            "policy" not in search_spec and "prefill_load_model" in search_spec
+        ):
+            # RouterSearchSpace does not model the router startup fields. Without
+            # policy this is a recommendation spec: both policies, with the load
+            # model and knobs searched only under kv_router.
             return self._compile_public_search(
                 RouterRecommendationConfig.model_validate(search_spec), context
             )
@@ -537,6 +559,23 @@ class DynamoRouterSweepConfigProvider:
         load_model = str(selection.get("prefill_load_model_type", "none"))
         if public_schema:
             router_config["router_prefill_load_model"] = load_model
+        use_kv_events = plan.state.get("use_kv_events")
+        if use_kv_events is not None:
+            if not isinstance(use_kv_events, bool):
+                raise TypeError("Router use_kv_events state must be a bool")
+            router_config["use_kv_events"] = use_kv_events
+        conversation_affinity = plan.state.get("conversation_affinity")
+        if conversation_affinity is not None and not isinstance(
+            conversation_affinity, dict
+        ):
+            raise TypeError("Router conversation_affinity state must be a mapping")
+        if plan.state.get("has_policy_config") and "policy_config" not in selection:
+            raise KeyError("policy_config")
+        policy_config = selection.get("policy_config")
+        if policy_config is not None:
+            if not isinstance(policy_config, str):
+                raise TypeError("Router policy_config selection must be a string")
+            router_config["router_policy_config"] = policy_config
         concrete_config: dict[str, JSONValue]
         if public_schema:
             concrete_config = {
@@ -547,6 +586,14 @@ class DynamoRouterSweepConfigProvider:
                     for public, live in ROUTER_PUBLIC_TO_LIVE.items()
                 },
             }
+            if use_kv_events is not None:
+                concrete_config["use_kv_events"] = use_kv_events
+            if conversation_affinity is not None:
+                concrete_config["conversation_affinity"] = deepcopy(
+                    conversation_affinity
+                )
+            if policy_config is not None:
+                concrete_config["policy_config"] = policy_config
         else:
             concrete_config = {"mode": mode, **router_config}
         uses_ais = public_schema and load_model == "ais"
@@ -593,6 +640,8 @@ class DynamoRouterSweepConfigProvider:
             "router_mode": mode,
             "router_config": router_config,
         }
+        if conversation_affinity is not None:
+            hook_config["conversation_affinity"] = deepcopy(conversation_affinity)
         if public_schema:
             hook_config["ais_perf_config"] = ais_perf_config
         hook = RuntimeHookSpec(
