@@ -123,7 +123,7 @@ def construct_environment(
             namespace=config.namespace,
             resolver=cast(RuntimeNamespaceResolver, connector),
             resolve_identity=connector.get_worker_runtime_identity
-            if isinstance(connector, KubernetesConnector)
+            if isinstance(connector, (KubernetesConnector, GlobalPlannerConnector))
             else None,
         )
         environment.runtime_namespace_source = namespace_binding
