@@ -5,7 +5,8 @@ use std::error::Error;
 use std::time::Duration;
 
 use dynamo_global_common::{
-    Lease, PoolRegistration, PoolsResponse, RouterRegistration, RouterReplica, RoutersResponse,
+    Lease, PolicyCasConflict, PoolRegistration, PoolsResponse, PutRoutingPolicyRequest,
+    RouterRegistration, RouterReplica, RoutersResponse, RoutingPolicyResponse,
 };
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
@@ -45,6 +46,17 @@ pub enum DiscoveryClientError {
         #[source]
         source: serde_json::Error,
     },
+    /// `PUT /routing-policy` failed optimistic CAS because `expected_version`
+    /// did not match the server's current version (HTTP 409 Conflict).
+    #[error(
+        "{url} rejected routing policy update with CAS conflict (expected {}, current {})",
+        conflict.expected_version,
+        conflict.current_version
+    )]
+    PolicyConflict {
+        url: Url,
+        conflict: PolicyCasConflict,
+    },
 }
 
 /// Cloning is cheap: clones share one connection pool, so give each task its
@@ -54,6 +66,7 @@ pub struct GlobalDiscoveryClient {
     http: reqwest::Client,
     routers_url: Url,
     pools_url: Url,
+    routing_policy_url: Url,
 }
 
 impl GlobalDiscoveryClient {
@@ -72,6 +85,7 @@ impl GlobalDiscoveryClient {
             http,
             routers_url: endpoint(&base_url, "routers")?,
             pools_url: endpoint(&base_url, "pools")?,
+            routing_policy_url: endpoint(&base_url, "routing-policy")?,
         })
     }
 
@@ -130,6 +144,57 @@ impl GlobalDiscoveryClient {
             .send(self.http.post(url.clone()).json(registration), url)
             .await?;
         read_json(response, url).await
+    }
+
+    /// Calls `GET /routing-policy` and returns the active routing policy
+    /// (or version `0` with `document: None` when no policy is set).
+    pub async fn routing_policy(&self) -> Result<RoutingPolicyResponse, DiscoveryClientError> {
+        let url = &self.routing_policy_url;
+        let response = self.send(self.http.get(url.clone()), url).await?;
+        read_json(response, url).await
+    }
+
+    /// Calls `PUT /routing-policy` with optimistic CAS on `expected_version`.
+    /// Returns [`DiscoveryClientError::PolicyConflict`] when the server
+    /// responds with HTTP 409 and a [`PolicyCasConflict`] JSON body.
+    pub async fn put_routing_policy(
+        &self,
+        request: &PutRoutingPolicyRequest,
+    ) -> Result<RoutingPolicyResponse, DiscoveryClientError> {
+        let url = &self.routing_policy_url;
+        let response = self
+            .http
+            .put(url.clone())
+            .json(request)
+            .send()
+            .await
+            .map_err(|source| DiscoveryClientError::Request {
+                url: url.clone(),
+                source,
+            })?;
+        let status = response.status();
+        if status.is_success() {
+            return read_json(response, url).await;
+        }
+        if status == StatusCode::CONFLICT {
+            let body = read_error_body(response).await;
+            if let Ok(conflict) = serde_json::from_str::<PolicyCasConflict>(&body) {
+                return Err(DiscoveryClientError::PolicyConflict {
+                    url: url.clone(),
+                    conflict,
+                });
+            }
+            return Err(DiscoveryClientError::Status {
+                url: url.clone(),
+                status,
+                body,
+            });
+        }
+        Err(DiscoveryClientError::Status {
+            url: url.clone(),
+            status,
+            body: read_error_body(response).await,
+        })
     }
 
     async fn send(

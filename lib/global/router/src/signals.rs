@@ -236,6 +236,35 @@ impl PoolSignals {
         })
     }
 
+    /// Fraction of the pool's capacity currently queued ahead of generation
+    /// (`(in_flight - generating) / max_concurrency`). `None` without a fresh
+    /// load report or reported `max_concurrency`.
+    pub fn prefill_queue_ratio(&self, pool: &PoolId) -> Option<f64> {
+        let now = Instant::now();
+        let sources = self.reports.get(pool)?;
+        let (_, current) = sources
+            .iter()
+            .filter_map(|(source, source_report)| {
+                source_report
+                    .load
+                    .as_ref()
+                    .filter(|current| {
+                        now <= current.expires
+                            && current.report.max_concurrency.is_some_and(|n| n > 0)
+                    })
+                    .map(|current| (source, current))
+            })
+            .max_by_key(|(source, current)| (current.received, **source))?;
+        let capacity = current
+            .report
+            .max_concurrency
+            .filter(|capacity| *capacity > 0)?;
+        let in_flight =
+            (current.report.in_flight + self.in_flight.get(pool)).saturating_sub(current.ours);
+        let queued = in_flight.saturating_sub(current.report.generating);
+        Some(queued as f64 / capacity as f64)
+    }
+
     /// Replaces the measured round trip to each region.
     pub fn set_region_round_trips(&self, round_trips: HashMap<String, Duration>) {
         *self.regions.write() = Arc::new(round_trips);

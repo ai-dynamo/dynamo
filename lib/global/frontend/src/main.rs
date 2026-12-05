@@ -11,14 +11,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
-use dynamo_global_common::{PoolIdDeriver, PoolKey, RouterRegistration, V1PoolIdDeriver};
+use dynamo_global_common::{
+    PoolIdDeriver, PoolKey, RouterRegistration, RouterReplicaId, V1PoolIdDeriver,
+};
 use dynamo_global_frontend::{
-    Metrics, PoolSnapshot, RelayGatedPoolCatalog, affinity_store_ms, app, app_with_selection_core,
-    discover_pools, follow_relays, measure_round_trips, serve, serve_relay_views,
+    Metrics, PolicyController, PoolSnapshot, RelayGatedPoolCatalog, affinity_store_ms, app,
+    app_with_policy, app_with_selection_core, discover_pools, follow_relays, measure_round_trips,
+    serve, serve_relay_views,
 };
 use dynamo_global_router::{
-    AffinitySelector, InFlightTracker, LeastInFlightSelector, Pool, PoolSelector, PoolSignals,
-    RoundRobinSelector, SelectionCorePolicy, SelectionCoreSelector,
+    AffinitySelector, InFlightTracker, LeastInFlightSelector, PolicySelector, Pool, PoolSelector,
+    PoolSignals, RoundRobinSelector, SelectionCorePolicy, SelectionCoreSelector,
 };
 use dynamo_runtime::config::environment_names::logging as env_logging;
 use tokio::sync::watch;
@@ -42,6 +45,9 @@ enum RouterPolicy {
     /// for a pool with much more room (see `--headroom-factor`). Reads each
     /// pool's load from its Relay (`--pool-relay`).
     Affinity,
+    /// Evaluate dynamic arrival-time routing policies and `virtual_pool_id`
+    /// bindings watched live from Global Discovery (`GET /routing-policy`).
+    Dynamic,
 }
 
 #[derive(Parser)]
@@ -192,8 +198,12 @@ async fn run() -> Result<()> {
     if !(args.headroom_factor >= 1.0 && args.headroom_factor.is_finite()) {
         bail!("--headroom-factor must be at least 1");
     }
-    if args.router_policy != RouterPolicy::Affinity && args.affinity.uses_dynamodb() {
-        bail!("--affinity-store dynamodb requires --router-policy affinity");
+    if !matches!(
+        args.router_policy,
+        RouterPolicy::Affinity | RouterPolicy::Dynamic
+    ) && args.affinity.uses_dynamodb()
+    {
+        bail!("--affinity-store dynamodb requires --router-policy affinity or dynamic");
     }
     let selection_core_policy = (args.use_selection_core)
         .then(|| selection_core_policy(args.router_policy))
@@ -277,6 +287,24 @@ async fn run() -> Result<()> {
         .build()
         .context("build the pool HTTP client")?;
     let mut metrics = Metrics::new(args.region.clone(), in_flight.clone());
+    let replica_id = RouterReplicaId(
+        registration
+            .as_ref()
+            .map_or_else(|| "local/global-frontend".to_owned(), |r| r.replica.clone()),
+    );
+    let policy_controller = if let Some(client) = &discovery {
+        let controller = Arc::new(PolicyController::from_gds(
+            replica_id,
+            client.clone(),
+            Duration::from_secs(5),
+            Some(metrics.policy_version_gauge()),
+            shutdown.child_token(),
+        ));
+        controller.load_initial().await;
+        Some(controller)
+    } else {
+        None
+    };
     let app = if let Some(policy) = selection_core_policy {
         let selection_core = Arc::new(SelectionCoreSelector::new(policy, in_flight.clone()).await?);
         // Serve the pools the core has applied, from the first snapshot on,
@@ -341,11 +369,38 @@ async fn run() -> Result<()> {
                 affinity_metrics = Some((counters, store_ms));
                 selector
             }
+            RouterPolicy::Dynamic => {
+                tokio::spawn(measure_round_trips(
+                    pools.clone(),
+                    signals.clone(),
+                    ROUND_TRIP_INTERVAL,
+                    shutdown.child_token(),
+                ));
+                let idle = Duration::from_secs(args.session_idle_secs);
+                let (affinity, config, counters) =
+                    args.affinity.build(idle, shutdown.child_token()).await?;
+                let store_ms = affinity_store_ms();
+                let policy_rx = policy_controller.as_ref().map_or_else(
+                    || watch::channel(None).1,
+                    |controller| controller.subscribe_document(),
+                );
+                let fallback: Arc<dyn PoolSelector> = Arc::new(RoundRobinSelector::new());
+                let selector = Arc::new(
+                    PolicySelector::new(policy_rx, signals, args.region.clone(), fallback)
+                        .with_affinity(affinity, config),
+                );
+                affinity_metrics = Some((counters, store_ms));
+                selector
+            }
         };
         if let Some((counters, store_ms)) = affinity_metrics {
             metrics = metrics.with_affinity(counters.affinity, counters.cache, store_ms);
         }
-        app(pools, selector, in_flight, http, metrics)
+        if let Some(controller) = policy_controller {
+            app_with_policy(pools, selector, in_flight, http, metrics, controller)
+        } else {
+            app(pools, selector, in_flight, http, metrics)
+        }
     };
     let address = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&address)
@@ -381,7 +436,7 @@ async fn run() -> Result<()> {
 fn selection_core_policy(policy: RouterPolicy) -> Result<SelectionCorePolicy> {
     match policy {
         RouterPolicy::RoundRobin => Ok(SelectionCorePolicy::RoundRobin),
-        RouterPolicy::LeastInFlight | RouterPolicy::Affinity => {
+        RouterPolicy::LeastInFlight | RouterPolicy::Affinity | RouterPolicy::Dynamic => {
             bail!("--use-selection-core supports only --router-policy round-robin for now")
         }
     }

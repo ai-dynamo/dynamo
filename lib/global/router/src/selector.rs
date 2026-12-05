@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use dynamo_global_common::PoolId;
+use dynamo_global_common::{ArrivalContext, PoolId};
 use url::Url;
 
 use crate::Pool;
@@ -28,6 +28,8 @@ pub struct RoutingRequest<'a> {
     /// tenants reusing one session ID are kept apart. Never the credential
     /// itself, and never an admission decision.
     pub tenant: &'a str,
+    /// Optional arrival-time attributes for dynamic routing policy evaluation.
+    pub arrival: Option<&'a ArrivalContext>,
 }
 
 impl<'a> RoutingRequest<'a> {
@@ -36,6 +38,7 @@ impl<'a> RoutingRequest<'a> {
             model,
             session: None,
             tenant: ANONYMOUS_TENANT,
+            arrival: None,
         }
     }
 
@@ -47,6 +50,13 @@ impl<'a> RoutingRequest<'a> {
     /// `tenant` is an opaque identifier, not the caller's credential.
     pub fn with_tenant(mut self, tenant: &'a str) -> Self {
         self.tenant = tenant;
+        self
+    }
+
+    /// Attaches arrival-time observables for dynamic [`crate::PolicySelector`]
+    /// rule evaluation.
+    pub fn with_arrival(mut self, arrival: Option<&'a ArrivalContext>) -> Self {
+        self.arrival = arrival;
         self
     }
 }
