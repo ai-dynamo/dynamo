@@ -75,10 +75,8 @@ pub(crate) trait FrontendInput: Send + 'static {
 }
 
 /// How the host handles `/health`, `/live`, `/metrics`, and route extensions.
-#[derive(Default)]
 pub(crate) enum SystemRoutesMode {
     /// No HTTP system listener (e.g., interactive text/stdin).
-    #[default]
     None,
     /// The host binds and serves the system HTTP server on this address, in
     /// plaintext: the TLS flags cover only a listener an input serves itself.
@@ -89,10 +87,9 @@ pub(crate) enum SystemRoutesMode {
 }
 
 /// The name an in-process engine is registered under in the catalog.
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) enum InProcessModelName {
     /// The model's display name (used by HTTP).
-    #[default]
     Display,
     /// The slug of the model's name (used by gRPC and text).
     Service,
