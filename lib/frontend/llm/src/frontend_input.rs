@@ -277,7 +277,7 @@ async fn start_models(
     engine_config: &EngineConfig,
     plugins: RouterPluginBuilder,
     setup: &InputSetup,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     let catalog = core.catalog();
     let in_process_name = |model: &LocalModel| match setup.in_process_model_name {
         InProcessModelName::Display => model.display_name().to_string(),
@@ -363,7 +363,6 @@ async fn start_models(
             let _watcher_task = tokio::spawn(async move {
                 watch_obj.watch(discovery_stream, namespace_filter).await;
             });
-            Ok(true)
         }
         EngineConfig::InProcessText { engine, model } => {
             let engine = Arc::new(StreamingEngineAdapter::new(engine.clone()));
@@ -371,7 +370,6 @@ async fn start_models(
             let checksum = model.card().mdcsum();
             catalog.add_completions_model(&name, checksum, engine.clone())?;
             catalog.add_chat_completions_model(&name, checksum, engine)?;
-            Ok(false)
         }
         EngineConfig::InProcessTokens { engine, model, .. } => {
             let name = in_process_name(model);
@@ -386,9 +384,9 @@ async fn start_models(
             let cmpl_pipeline =
                 pipeline::build_completions_pipeline(model.card(), engine.clone(), tokenizer)?;
             catalog.add_completions_model(&name, checksum, cmpl_pipeline)?;
-            Ok(false)
         }
     }
+    Ok(())
 }
 
 /// Run `input` as this process's frontend until it exits.
@@ -486,12 +484,13 @@ async fn host_and_run(
     route_extensions: Vec<FrontendRouteExtension>,
 ) -> anyhow::Result<()> {
     let model = engine_config.local_model();
+    let models_are_discovered = matches!(&engine_config, EngineConfig::Dynamic { .. });
 
     // `/health?instances=true` lists the discovered instances only on an input's own
     // listener. A system listener the host serves beside an input lists none, as
     // the KServe gRPC metrics port never has.
-    let lists_instances = matches!(&engine_config, EngineConfig::Dynamic { .. })
-        && matches!(setup.system_routes, SystemRoutesMode::Embedded);
+    let lists_instances =
+        models_are_discovered && matches!(setup.system_routes, SystemRoutesMode::Embedded);
     let core = FrontendCore::new(FrontendCoreConfig {
         metrics_prefix: model.metrics_config().prefix(),
         cancel_token: Some(runtime.primary_token()),
@@ -557,8 +556,7 @@ async fn host_and_run(
     let _graceful_task = setup
         .graceful_shutdown
         .then(|| runtime.register_graceful_task());
-    let models_are_discovered =
-        start_models(&core, runtime, &engine_config, plugins, &setup).await?;
+    start_models(&core, runtime, &engine_config, plugins, &setup).await?;
 
     if setup.publish_frontend_load && dynamo_state_sync::load::serving_load_publishing_enabled() {
         let observer = frontend.lifecycle().observer().clone();
