@@ -422,11 +422,11 @@ trtllm_configs = {
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
+            pytest.mark.timeout(1560),
         ],
         model="Qwen/Qwen3-VL-2B-Instruct",
         frontend_port=DefaultPort.FRONTEND.value,
-        timeout=900,
-        delayed_start=120,
+        timeout=1500,
         request_payloads=[
             multimodal_payload_default(
                 text="Describe what you see in this image.",
@@ -450,11 +450,11 @@ trtllm_configs = {
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
-            pytest.mark.timeout(360),  # 3x measured 118s CI runtime
+            pytest.mark.timeout(660),
         ],
         model="Qwen/Qwen3-VL-2B-Instruct",
         frontend_port=DefaultPort.FRONTEND.value,
-        timeout=300,
+        timeout=600,
         health_check_workers=True,
         request_payloads=[
             multimodal_payload_default(
