@@ -768,6 +768,7 @@ impl Drop for WorkerSet {
 mod tests {
     use super::*;
     use crate::types::Annotated;
+    use crate::types::experimental::actions::{ActionFrame, ActionResponse};
     use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
     use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
     use crate::types::openai::chat_completions::{
@@ -790,7 +791,7 @@ mod tests {
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::engine::AsyncEngine;
-    use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
+    use dynamo_runtime::pipeline::{Error, ManyIn, ManyOut, SingleIn};
     use std::{marker::PhantomData, sync::Mutex};
 
     fn make_worker_set(namespace: &str, mdcsum: &str) -> WorkerSet {
@@ -843,6 +844,19 @@ mod tests {
         Resp: dynamo_runtime::engine::Data,
     {
         async fn generate(&self, _req: SingleIn<Req>) -> Result<ManyOut<Annotated<Resp>>, Error> {
+            unimplemented!("stub for is_prefill_set classification tests only")
+        }
+    }
+
+    /// [`StubEngine`] for the action slot, whose response is not an `Annotated`.
+    struct StubActionEngine;
+
+    #[async_trait]
+    impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, Error> for StubActionEngine {
+        async fn generate(
+            &self,
+            _frames: ManyIn<ActionFrame>,
+        ) -> Result<ManyOut<ActionResponse>, Error> {
             unimplemented!("stub for is_prefill_set classification tests only")
         }
     }
@@ -1129,6 +1143,12 @@ mod tests {
             has_realtime_engine,
             Arc::new(crate::engines::EchoBidirectionalEngine),
             "realtime"
+        );
+        check!(
+            action_engine,
+            has_action_engine,
+            Arc::new(StubActionEngine),
+            "action"
         );
         check!(
             generate_engine,
