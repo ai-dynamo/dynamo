@@ -996,17 +996,6 @@ func TestRelayRegistersWithGlobalDiscovery(t *testing.T) {
 				"DYN_RELAY_ROUTING_POOL_REGION":  "us-west-2",
 			},
 		},
-		{
-			name: "no region sets no region",
-			globalDiscovery: &v1alpha1.DynamoPoolRelayGlobalDiscovery{
-				URL: "http://discovery:8080/", Frontends: []string{"http://green-a.example.com:8000"},
-			},
-			want: map[string]string{
-				"DYN_RELAY_GLOBAL_DISCOVERY_URL":   "http://discovery:8080/",
-				"DYN_RELAY_ROUTING_POOL":           "east/inference/green",
-				"DYN_RELAY_ROUTING_POOL_FRONTENDS": "http://green-a.example.com:8000",
-			},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Render the relay of DGD green")
@@ -1048,7 +1037,7 @@ func TestRegistrationNamesAreReservedOnlyWithTheBlock(t *testing.T) {
 			}
 
 			t.Log("With the block, the operator owns the name and refuses a hand-set value, also one that the block leaves unset")
-			relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}
+			relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}
 			if _, _, err := render(relay, []string{"green-runtime"}); err == nil || !strings.Contains(err.Error(), "env "+name+" is reserved") {
 				t.Fatalf("hand-set %s next to the block was not refused as reserved: %v", name, err)
 			}
@@ -1099,7 +1088,7 @@ func TestRegisteringChangesTheConnectionRevision(t *testing.T) {
 	}
 
 	t.Log("Registering rolls the Relay's Pods")
-	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}
+	relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}
 	_, registered, err := render(relay, []string{"green-runtime"})
 	if err != nil {
 		t.Fatalf("render: %v", err)
