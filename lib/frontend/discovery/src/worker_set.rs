@@ -1043,9 +1043,10 @@ mod tests {
     }
 
     #[test]
-    fn adapter_view_does_not_advertise_unwrapped_realtime_engine() {
+    fn adapter_view_does_not_advertise_unwrapped_bidirectional_engines() {
         let mut base = make_worker_set("ns1", "abc123");
         base.realtime_engine = Some(Arc::new(crate::engines::EchoBidirectionalEngine));
+        base.action_engine = Some(Arc::new(StubActionEngine));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
         adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
@@ -1056,6 +1057,8 @@ mod tests {
 
         assert!(base.has_realtime_engine());
         assert!(!adapter.has_realtime_engine());
+        assert!(base.has_action_engine());
+        assert!(!adapter.has_action_engine());
     }
 
     /// `is_prefill_set` must exclude every serving-engine field on `WorkerSet`. If a new
