@@ -1,0 +1,1564 @@
+{
+  "rows": {
+    "A-HT-S01": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-HT-S01-knowline31b.yaml",
+        "sha256": "756e8922f3186c2adb0fdd85a4de7ec2c53189fd2c1fccee8137c8609befbb18"
+      }
+    },
+    "A-HT-S02": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-HT-S02-knowline31b.yaml",
+        "sha256": "eb7e16cd37ce5dacabf943d269658561092002215c6d576cab9eb22a8db250fe"
+      }
+    },
+    "A-HT-S03": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-HT-S03-knowline31b.yaml",
+        "sha256": "dc4af6b4679982460ae4226a845a8a32d7f61c0bec1cabeaa235e31a979d97a4"
+      }
+    },
+    "A-HT-S04": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-HT-S04-knowline31b.yaml",
+        "sha256": "a47cb1cae9b67dc4a8864e31581b7d3fdc21f43fe9f99ef7354413b28441a9f0"
+      }
+    },
+    "A-HT-S05": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-HT-S05-knowline31b.yaml",
+        "sha256": "c5014f112c724779f67726d28fcba63de55e6b883f6506c250cb6f713cb98433"
+      }
+    },
+    "A-HT-S06": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-HT-S06-knowline31b.yaml",
+        "sha256": "a2daee8341fc7a1ef8717d490dcafed8e520242f618089e52ed431ac8bfa8b28"
+      }
+    },
+    "A-HT-S07": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-HT-S07-knowline31b.yaml",
+        "sha256": "2abedb91007179bf6e805b69f64cfb4cf944fda53766f08eddeb6d38b0aca62e"
+      }
+    },
+    "A-HT-S08": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-HT-S08-knowline31b.yaml",
+        "sha256": "1bad09b549b90ab39de40db552f5206890ed0a6858e90d18d06e73316fe7cc04"
+      }
+    },
+    "A-HT-S09": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-HT-S09-knowline31b.yaml",
+        "sha256": "003858db74c7c200744b3b908b9c60e60d4ed49220b8b1e7a22029521de465d6"
+      }
+    },
+    "A-HT-S10": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-HT-S10-knowline31b.yaml",
+        "sha256": "c5d9fc85fe3fa88ea91fc65d73416c99db7c0f453c460c36b9a1cf309e675e7f"
+      }
+    },
+    "A-HT-L01": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 16
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 19
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 19
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/A-HT-L01-knowline31b.yaml",
+        "sha256": "7a4721b9cd1942488d06a704c0c5c9bb146f19692c309ce292cecb84b04539f8"
+      }
+    },
+    "A-HT-L02": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 16
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 19
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 19
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/A-HT-L02-knowline31b.yaml",
+        "sha256": "0bbefb1702732f2fef89aef822f66c89efa342eeb964a1cb399a21e3cc106c6a"
+      }
+    },
+    "A-HT-L03": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 16
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 19
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 19
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/A-HT-L03-knowline31b.yaml",
+        "sha256": "b672a50d0b273c1e27598280351bb369b0399a33b412d28e94321610c29b9c45"
+      }
+    },
+    "A-HT-L04": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 16
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 19
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 19
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/A-HT-L04-knowline31b.yaml",
+        "sha256": "26af8916dd852d2b381c77d37eeb7b9054db33c76415d234705ca52b77d0367d"
+      }
+    },
+    "A-HT-L05": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 16
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 19
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 19
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/A-HT-L05-knowline31b.yaml",
+        "sha256": "5985da28f021e51ab439947ed57555f7da870c954e29cfa365dd88d83dd597d1"
+      }
+    },
+    "A-LC-S01": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-LC-S01-knowline31b.yaml",
+        "sha256": "7c54d558525f5e4cf480669bf855150e463d0ae781c8d56172d870f2fac1c8b0"
+      }
+    },
+    "A-LC-S02": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-LC-S02-knowline31b.yaml",
+        "sha256": "55b6401e2fe6a9e79d5a074ed012b2c748b3d3d96db07d3e6598d69c6ed6f634"
+      }
+    },
+    "A-LC-S03": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-LC-S03-knowline31b.yaml",
+        "sha256": "39d3eca29e6147de454d4e00d856106764f31ae44268b88d90a5e8b46a0a4947"
+      }
+    },
+    "A-LC-S04": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-LC-S04-knowline31b.yaml",
+        "sha256": "fdb988767b4688ff302565ec235f3b10e66b3987b605cf27b891d1b49ce926d4"
+      }
+    },
+    "A-LC-S05": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-LC-S05-knowline31b.yaml",
+        "sha256": "cfa9dd173262e33921d49bdb8a4222bce5e5278f417671ac89eb91eeef8664fc"
+      }
+    },
+    "A-LC-S06": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-LC-S06-knowline31b.yaml",
+        "sha256": "ffef67cd5e71910e280d8232356f924da37b3b5057726c45408ff87159e760e5"
+      }
+    },
+    "A-LC-S07": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-LC-S07-knowline31b.yaml",
+        "sha256": "4e0bd962a3cf6109208e2c115a504691fd3fee25171c371233cc26d6ec6855ae"
+      }
+    },
+    "A-LC-S08": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-LC-S08-knowline31b.yaml",
+        "sha256": "fddb47ca8db391dd1eabdfcbe926d4e74d1f173d436c96ceb5919c67f284ebf0"
+      }
+    },
+    "A-LC-S09": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-LC-S09-knowline31b.yaml",
+        "sha256": "f6f3d735f810037fd5bdc72e772eb6659a06701ac43e0a08562a33ab3706a318"
+      }
+    },
+    "A-LC-S10": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 2
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 5
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 5
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/A-LC-S10-knowline31b.yaml",
+        "sha256": "2fd36d1c113864a777ab01160346074c9620bb8f9ed55c16813c77084a37869b"
+      }
+    },
+    "A-LC-L01": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 16
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 19
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 19
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/A-LC-L01-knowline31b.yaml",
+        "sha256": "5bdb7cf8e5ca17d5e38f4629249ffcb294d52eb8b7e38e532acbe947299bcd62"
+      }
+    },
+    "A-LC-L02": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 16
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 19
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 19
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/A-LC-L02-knowline31b.yaml",
+        "sha256": "2dce2cd904633b85aacf952b739c500156ba5ddd7b3bd4ea610d466f7264969c"
+      }
+    },
+    "A-LC-L03": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 16
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 19
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 19
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/A-LC-L03-knowline31b.yaml",
+        "sha256": "a5b306b7316edf21f23ecf3eefeb49a51cfb9456a431ceff8427b5838486ca1f"
+      }
+    },
+    "A-LC-L04": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 16
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 19
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 19
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/A-LC-L04-knowline31b.yaml",
+        "sha256": "7875997369a81fd51f75b40249a73e8c3fc950328d7e6a597896c75dba54fe71"
+      }
+    },
+    "A-LC-L05": {
+      "topology": "agg",
+      "gpus_per_worker": {
+        "aggregate": 8
+      },
+      "initial_workers": {
+        "aggregate": 16
+      },
+      "worker_limits": {
+        "min_total": 1,
+        "max_total": 19
+      },
+      "min_workers": {
+        "aggregate": 1
+      },
+      "max_workers": {
+        "aggregate": 19
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/A-LC-L05-knowline31b.yaml",
+        "sha256": "6baabbcb37e40a1a7037589b4396b27abf33caff7b6cb5ee64f9e6143024203b"
+      }
+    },
+    "D-HT-S01": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 5
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 4,
+        "decode": 4
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/D-HT-S01-knowline31b.yaml",
+        "sha256": "0575373adaaaeb79e054788332671cd40d6121821b6364ced5d1b059083bc1db"
+      }
+    },
+    "D-HT-S02": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 5
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 4,
+        "decode": 4
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/D-HT-S02-knowline31b.yaml",
+        "sha256": "7494ce2d3d73fb751934f4738a8780d78011d816bebd25e2dcede90daccef777"
+      }
+    },
+    "D-HT-S03": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 5
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 4,
+        "decode": 4
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/D-HT-S03-knowline31b.yaml",
+        "sha256": "24bb3c17e2af951f6fa017ddeac2712a9cffe7046d5c7c082e0c3a1358d3365d"
+      }
+    },
+    "D-HT-S04": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 5
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 4,
+        "decode": 4
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/D-HT-S04-knowline31b.yaml",
+        "sha256": "0bdaa2a07943d52f20ff4e6ae99069702d70d6bfd084e5fdbc9e3126684e141c"
+      }
+    },
+    "D-HT-S05": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 5
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 4,
+        "decode": 4
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/D-HT-S05-knowline31b.yaml",
+        "sha256": "e99c66bdc90c7af0069a5db08a36485cc3056696eff4b1afec4b91f6f5ce17ff"
+      }
+    },
+    "D-HT-S06": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 5
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 4,
+        "decode": 4
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/D-HT-S06-knowline31b.yaml",
+        "sha256": "2de7891105e7a31d5fa43085ae5da89484021e9e11ab2a047a45d5ab8d4d50a7"
+      }
+    },
+    "D-HT-S07": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 5
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 4,
+        "decode": 4
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/D-HT-S07-knowline31b.yaml",
+        "sha256": "671db3518e5d0a5a07b49bf3deb425d88f10fd481fb8071f1a9aec34943f60d5"
+      }
+    },
+    "D-HT-S08": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 5
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 4,
+        "decode": 4
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/D-HT-S08-knowline31b.yaml",
+        "sha256": "f6ab7febd7becd64d0c2fe817749fba85a3229870bcb40e4a3eed5c74ceda579"
+      }
+    },
+    "D-HT-S09": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 5
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 4,
+        "decode": 4
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/D-HT-S09-knowline31b.yaml",
+        "sha256": "29f303a363fe803d747290598275d497e741b578eb04c97d1ee5b922355eaa4a"
+      }
+    },
+    "D-HT-S10": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 5
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 4,
+        "decode": 4
+      },
+      "gpu_budget": 40,
+      "source_config": {
+        "path": "configs/D-HT-S10-knowline31b.yaml",
+        "sha256": "f69f45b40881eb97abc0087676bab9989452eeb5c734266e6df23fa1868dfa38"
+      }
+    },
+    "D-HT-L01": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 19
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 18,
+        "decode": 18
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/D-HT-L01-knowline31b.yaml",
+        "sha256": "f58eab27853d013d51c5f814a847fbae02e6d00992cc02ef746c142af7147848"
+      }
+    },
+    "D-HT-L02": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 19
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 18,
+        "decode": 18
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/D-HT-L02-knowline31b.yaml",
+        "sha256": "c607f8596f593598209aa3a55069fe1d9d2161297ad1626dca4330f492e94ccb"
+      }
+    },
+    "D-HT-L03": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 19
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 18,
+        "decode": 18
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/D-HT-L03-knowline31b.yaml",
+        "sha256": "e757239e060cb0b292b80081bf01372d0e35210c908776041558c9307b7b100d"
+      }
+    },
+    "D-HT-L04": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 19
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 18,
+        "decode": 18
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/D-HT-L04-knowline31b.yaml",
+        "sha256": "4921d5c03b9ea954683e48ca2c89c3fb6ef5d6292ad9b71042096074b5c1ea86"
+      }
+    },
+    "D-HT-L05": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 8,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 19
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 18,
+        "decode": 18
+      },
+      "gpu_budget": 152,
+      "source_config": {
+        "path": "configs/D-HT-L05-knowline31b.yaml",
+        "sha256": "f24dc0baafbc4e5ffbae30285654aeb1b21d1c5931a1b1c5dff5f032830d2fac"
+      }
+    },
+    "D-LC-S01": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 8
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 7,
+        "decode": 4
+      },
+      "gpu_budget": 36,
+      "source_config": {
+        "path": "configs/D-LC-S01-knowline31b.yaml",
+        "sha256": "f0789b497b4b9a04323f51c73e15eb4fbcfc4e0a3d0eeb034447b4ad77baf502"
+      }
+    },
+    "D-LC-S02": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 8
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 7,
+        "decode": 4
+      },
+      "gpu_budget": 36,
+      "source_config": {
+        "path": "configs/D-LC-S02-knowline31b.yaml",
+        "sha256": "9d5a58d400dae5218c496856882a7e7f0c6fe7f26a8a791bcedf7615b76901e0"
+      }
+    },
+    "D-LC-S03": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 8
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 7,
+        "decode": 4
+      },
+      "gpu_budget": 36,
+      "source_config": {
+        "path": "configs/D-LC-S03-knowline31b.yaml",
+        "sha256": "d6d075ce2f1c40bbc85a9e8ea301ce26774d1bfa8039b2c94c770798aea886ef"
+      }
+    },
+    "D-LC-S04": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 8
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 7,
+        "decode": 4
+      },
+      "gpu_budget": 36,
+      "source_config": {
+        "path": "configs/D-LC-S04-knowline31b.yaml",
+        "sha256": "cff325c6b5a78e34056ea6263904300aa098023d837a7d25eb41a54b6c7eab83"
+      }
+    },
+    "D-LC-S05": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 8
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 7,
+        "decode": 4
+      },
+      "gpu_budget": 36,
+      "source_config": {
+        "path": "configs/D-LC-S05-knowline31b.yaml",
+        "sha256": "5d0e8e0bb47f4caa15e3fc7815ceab5f114b086c5dd274062508b3610d6700c9"
+      }
+    },
+    "D-LC-S06": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 8
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 7,
+        "decode": 4
+      },
+      "gpu_budget": 36,
+      "source_config": {
+        "path": "configs/D-LC-S06-knowline31b.yaml",
+        "sha256": "509a74131844156bc8ec9212d39aa19d1f445e8b5c02808c099cdb31e6c26a70"
+      }
+    },
+    "D-LC-S07": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 8
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 7,
+        "decode": 4
+      },
+      "gpu_budget": 36,
+      "source_config": {
+        "path": "configs/D-LC-S07-knowline31b.yaml",
+        "sha256": "48dbdd649560235eca9c7c9ac2f670e81d1c5951c21121265b5d234bf5fc1463"
+      }
+    },
+    "D-LC-S08": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 8
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 7,
+        "decode": 4
+      },
+      "gpu_budget": 36,
+      "source_config": {
+        "path": "configs/D-LC-S08-knowline31b.yaml",
+        "sha256": "529edf9c54fa3ab721cae0c468ff413027c40a300dce95f5a258737247da78fb"
+      }
+    },
+    "D-LC-S09": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 8
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 7,
+        "decode": 4
+      },
+      "gpu_budget": 36,
+      "source_config": {
+        "path": "configs/D-LC-S09-knowline31b.yaml",
+        "sha256": "1f49478c6a07503640f3da9a43a00a6cf86d4c6c08dfc7669481aec9a0da2261"
+      }
+    },
+    "D-LC-S10": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 8
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 7,
+        "decode": 4
+      },
+      "gpu_budget": 36,
+      "source_config": {
+        "path": "configs/D-LC-S10-knowline31b.yaml",
+        "sha256": "e14cfd26554d1ae09383bd63edad44aff7a7677e0c3de7db0918ffff8faab44a"
+      }
+    },
+    "D-LC-L01": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 4,
+        "decode": 12
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 33
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 32,
+        "decode": 16
+      },
+      "gpu_budget": 136,
+      "source_config": {
+        "path": "configs/D-LC-L01-knowline31b.yaml",
+        "sha256": "1e4465d01ddf50d4473bba7bf475720caa1adc2d473fe95359e7d52cd19bcdfe"
+      }
+    },
+    "D-LC-L02": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 25
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 24,
+        "decode": 12
+      },
+      "gpu_budget": 104,
+      "source_config": {
+        "path": "configs/D-LC-L02-knowline31b.yaml",
+        "sha256": "5171f8d680d87d0e546f37148739d5db37079a7fe5dd68f2a9898d3db4877fc8"
+      }
+    },
+    "D-LC-L03": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 4,
+        "decode": 12
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 33
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 32,
+        "decode": 16
+      },
+      "gpu_budget": 136,
+      "source_config": {
+        "path": "configs/D-LC-L03-knowline31b.yaml",
+        "sha256": "5a1eaaf9be78a84a3a9abdac3e3af9a8ae670ac9a793e1d57ce13bf3f3af43e9"
+      }
+    },
+    "D-LC-L04": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 25
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 24,
+        "decode": 12
+      },
+      "gpu_budget": 104,
+      "source_config": {
+        "path": "configs/D-LC-L04-knowline31b.yaml",
+        "sha256": "7c30e87e6c433e22097abdbc844117d6b83c1c84a013de59badc0e954fd474e1"
+      }
+    },
+    "D-LC-L05": {
+      "topology": "disagg",
+      "gpus_per_worker": {
+        "prefill": 4,
+        "decode": 8
+      },
+      "initial_workers": {
+        "prefill": 12,
+        "decode": 4
+      },
+      "worker_limits": {
+        "min_total": 2,
+        "max_total": 25
+      },
+      "min_workers": {
+        "prefill": 1,
+        "decode": 1
+      },
+      "max_workers": {
+        "prefill": 24,
+        "decode": 12
+      },
+      "gpu_budget": 104,
+      "source_config": {
+        "path": "configs/D-LC-L05-knowline31b.yaml",
+        "sha256": "c7dfb2f53a8cd1818e6b9c93a591bf4f1095bf5804a777f3b4414d40d2d484a6"
+      }
+    }
+  }
+}
