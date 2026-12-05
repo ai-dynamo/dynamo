@@ -78,9 +78,7 @@ use dynamo_frontend_protocols::openai::completions::{
     NvCreateCompletionRequest, NvCreateCompletionResponse,
 };
 
-pub mod inference {
-    tonic::include_proto!("inference");
-}
+pub use dynamo_kserve::inference;
 use inference::grpc_inference_service_server::{GrpcInferenceService, GrpcInferenceServiceServer};
 use inference::{
     ModelConfig, ModelConfigRequest, ModelConfigResponse, ModelInferRequest, ModelInferResponse,

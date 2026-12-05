@@ -47,6 +47,7 @@ dynamo-preprocessor = { workspace = true }
 # repo
 dynamo-backend-common = { workspace = true }
 dynamo-http-server = { workspace = true }
+dynamo-kserve = { workspace = true, features = ["convert"] }
 dynamo-admission = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-kv-router = { workspace = true, features = ["metrics", "ingest-zmq"] }
@@ -71,7 +72,6 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 derive_builder = { workspace = true }
 futures = { workspace = true }
-half = { version = "2", features = ["serde", "num-traits"] }
 http-body-util = "0.1"
 oneshot = { workspace = true }
 parking_lot = { workspace = true }
@@ -84,7 +84,6 @@ tokio = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
-validator = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 
@@ -117,7 +116,7 @@ utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
 # ping version to 0.13.1 so it depends on prost 0.13.5
 # which is used across other libraries
 tonic = { version = "0.13.1", features = ["zstd"] }
-# Request prost specifically so tonic-build properly compiles protobuf message
+# kserve.rs decodes and encodes the dynamo-kserve messages
 prost = { version = "0.13.5" }
 
 # http-service: image edits, batch proxy, System One
@@ -178,6 +177,3 @@ tokio-tungstenite = "0.26"
 [[bin]]
 name = "generate-frontend-openapi"
 path = "src/bin/generate_frontend_openapi.rs"
-
-[build-dependencies]
-tonic-build = { version = "0.13.1" }

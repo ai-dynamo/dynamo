@@ -13,8 +13,8 @@ description = "Dynamo's NVIDIA Triton Inference Server integration: engines for 
 
 [dependencies]
 dynamo-backend-common = { workspace = true }
-dynamo-llm = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
+dynamo-kserve = { workspace = true, features = ["convert"] }
 dynamo-model-card = { workspace = true }
 dynamo-protocols = { workspace = true }
 

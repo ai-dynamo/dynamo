@@ -12,7 +12,7 @@ use dynamo_backend_common::error::connection_timeout;
 use dynamo_backend_common::transport::{
     GrpcEndpoint, GrpcTransportConfig, HttpEndpoint, protocol_error,
 };
-use dynamo_llm::grpc::service::kserve::inference;
+use dynamo_kserve::inference;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::grpc::GrpcClient;
@@ -219,7 +219,7 @@ mod tests {
 
     use dynamo_backend_common::transport::GrpcTransportConfig;
     use dynamo_backend_common::{BackendError, ErrorType};
-    use dynamo_llm::grpc::service::kserve::inference;
+    use dynamo_kserve::inference;
     use serde_json::json;
 
     use super::{Transport, TritonClient, wait_until_ready};

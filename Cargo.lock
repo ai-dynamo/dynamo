@@ -2974,6 +2974,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-kserve"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "dynamo-frontend-protocols",
+ "dynamo-model-card",
+ "dynamo-protocols 10.0.2",
+ "half",
+ "prost 0.13.5",
+ "serde",
+ "serde_json",
+ "tonic 0.13.1",
+ "tonic-build 0.13.1",
+ "validator",
+]
+
+[[package]]
 name = "dynamo-kv-events"
 version = "1.8.0"
 dependencies = [
@@ -3145,6 +3162,7 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-generate-format",
  "dynamo-http-server",
+ "dynamo-kserve",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
  "dynamo-kv-router",
@@ -3167,7 +3185,6 @@ dependencies = [
  "dynamo-telemetry",
  "dynamo-tokenizers",
  "futures",
- "half",
  "hf-hub",
  "http-body-util",
  "image",
@@ -3201,7 +3218,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tonic 0.13.1",
- "tonic-build 0.13.1",
  "tower 0.5.3",
  "tower-http",
  "tracing",
@@ -3210,7 +3226,6 @@ dependencies = [
  "utoipa 5.5.0",
  "utoipa-swagger-ui",
  "uuid",
- "validator",
  "zmq",
 ]
 
@@ -4234,7 +4249,7 @@ dependencies = [
  "base64 0.22.1",
  "dynamo-backend-common",
  "dynamo-frontend-protocols",
- "dynamo-llm",
+ "dynamo-kserve",
  "dynamo-model-card",
  "dynamo-protocols",
  "dynamo-triton-mocker",
@@ -4259,7 +4274,7 @@ name = "dynamo-triton-mocker"
 version = "1.8.0"
 dependencies = [
  "async-trait",
- "dynamo-llm",
+ "dynamo-kserve",
  "futures",
  "tonic 0.13.1",
 ]

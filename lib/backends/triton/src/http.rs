@@ -14,7 +14,7 @@ use dynamo_backend_common::transport::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcTransportConfig, HttpEndpoint, format_error_chain,
 };
 use dynamo_backend_common::{BackendError, DynamoError};
-use dynamo_llm::grpc::service::kserve::inference;
+use dynamo_kserve::inference;
 use reqwest::{RequestBuilder, Response, StatusCode, header};
 use serde::Deserialize;
 
@@ -310,7 +310,7 @@ pub(crate) mod tests {
 
     use dynamo_backend_common::transport::{GrpcTransportConfig, HttpEndpoint};
     use dynamo_backend_common::{BackendError, ErrorType};
-    use dynamo_llm::grpc::service::kserve::inference;
+    use dynamo_kserve::inference;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

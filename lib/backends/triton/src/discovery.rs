@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use dynamo_backend_common::error::{cannot_connect, invalid_argument};
 use dynamo_backend_common::{DisaggregationMode, DynamoError, ModelInput, RawEngine, WorkerConfig};
-use dynamo_llm::grpc::service::kserve::inference;
+use dynamo_kserve::inference;
 use dynamo_model_card::tensor_model::TensorModelConfig;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -247,7 +247,7 @@ mod tests {
     use crate::engine::TritonEngineOptions;
     use crate::http::tests::{Reply, triton};
     use dynamo_backend_common::{BackendError, ErrorType};
-    use dynamo_llm::grpc::service::kserve::inference;
+    use dynamo_kserve::inference;
     use serde_json::json;
 
     fn names(models: &[&str]) -> Vec<String> {

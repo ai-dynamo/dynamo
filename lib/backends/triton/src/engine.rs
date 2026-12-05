@@ -359,8 +359,8 @@ mod tests {
         use dynamo_backend_common::RawEngine;
         use dynamo_backend_common::transport::GrpcEndpoint;
         use dynamo_frontend_protocols::tensor::{FlattenTensor, NvCreateTensorResponse};
-        use dynamo_llm::grpc::service::kserve::inference;
-        use dynamo_llm::grpc::service::kserve::inference::grpc_inference_service_server::GrpcInferenceServiceServer;
+        use dynamo_kserve::inference;
+        use dynamo_kserve::inference::grpc_inference_service_server::GrpcInferenceServiceServer;
         use dynamo_triton_mocker::{TritonMockerConfig, TritonMockerService};
         use futures::StreamExt;
         use tokio::net::TcpListener;

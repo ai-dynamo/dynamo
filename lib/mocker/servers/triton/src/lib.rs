@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use dynamo_llm::grpc::service::kserve::inference;
-use dynamo_llm::grpc::service::kserve::inference::grpc_inference_service_server::GrpcInferenceService;
+use dynamo_kserve::inference;
+use dynamo_kserve::inference::grpc_inference_service_server::GrpcInferenceService;
 use tonic::{Request, Response, Status};
 
 /// Fixed responses the service hands back; grow as more behaviors are mocked.
