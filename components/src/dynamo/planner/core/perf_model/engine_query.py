@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from itertools import pairwise
 from typing import Any, Callable, Literal, Optional
@@ -27,6 +27,7 @@ from dynamo.common.forward_pass_metrics import (
     QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
+from dynamo.planner.core.types import PrefillKVAllocation, PrefillKVLayout
 
 MAX_CAPACITY_SEARCH_CANDIDATES = 128
 MAX_KV_HIT_RATE_DISCOUNT = 0.95
@@ -43,17 +44,33 @@ class EnginePerfLimits:
     max_num_batched_tokens: int
     max_num_seqs: int
     max_kv_tokens: int
+    # None preserves mixed pricing for older worker cards with unknown mode.
+    prefill_shares_decode_budget: Optional[bool] = True
+    prefill_chunk_size: Optional[int] = None
+    prefill_page_size: int = 1
+    prefill_kv_allocation: Optional[PrefillKVLayout] = field(default=None, kw_only=True)
+    prefill_context_limit: Optional[int] = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         for name, value in (
             ("max_num_batched_tokens", self.max_num_batched_tokens),
             ("max_num_seqs", self.max_num_seqs),
             ("max_kv_tokens", self.max_kv_tokens),
+            ("prefill_page_size", self.prefill_page_size),
         ):
             if value <= 0:
                 raise ValueError(f"{name} must be positive, got {value}")
             if value > _U32_MAX:
                 raise ValueError(f"{name} exceeds u32::MAX")
+
+
+class EngineLoadStatus(Enum):
+    """A valid load signal without a finite estimated duration."""
+
+    SATURATED = "prefill_budget_saturated"
+
+
+LoadEstimate = float | EngineLoadStatus | None
 
 
 class OptimizationTarget(str, Enum):
@@ -357,21 +374,49 @@ class AISCoreEnginePerfModel:
 
     def get_queued_prefill_time(
         self, metrics_by_rank: list[ForwardPassMetrics]
-    ) -> Optional[float]:
-        """Estimate queued-prefill drain time in seconds."""
+    ) -> LoadEstimate:
+        """Estimate queue drain or report known prefill budget saturation."""
         if self._worker_type == "decode":
             return None
         self._validate_metrics_by_rank(metrics_by_rank)
 
-        plans = [
-            _PrefillChunkPlan.build(
-                metrics.queued_requests.sum_prefill_tokens,
-                self._limits.max_num_batched_tokens,
+        if all(
+            metrics.queued_requests.sum_prefill_tokens == 0
+            for metrics in metrics_by_rank
+        ):
+            return 0.0
+
+        shares_budget = self._limits.prefill_shares_decode_budget
+        mixed = self._worker_type == "aggregated" and shares_budget is not False
+        chunk_limits = [
+            self._prefill_step_budget()
+            - (
+                metrics.scheduled_requests.num_decode_requests
+                if mixed and shares_budget is True
+                else 0
             )
             for metrics in metrics_by_rank
         ]
-        if all(plan.full_chunks == 0 and plan.tail_tokens == 0 for plan in plans):
-            return 0.0
+        if any(
+            limit <= 0 and row.queued_requests.sum_prefill_tokens > 0
+            for row, limit in zip(metrics_by_rank, chunk_limits, strict=True)
+        ):
+            return EngineLoadStatus.SATURATED
+
+        plans: list[_PrefillChunkPlan] = []
+        for metrics, max_chunk in zip(metrics_by_rank, chunk_limits, strict=True):
+            queued_tokens = metrics.queued_requests.sum_prefill_tokens
+            if (
+                max_chunk < 0
+                and metrics.scheduled_requests.num_decode_requests
+                > self._limits.max_num_batched_tokens
+            ):
+                return None
+            plans.append(
+                _PrefillChunkPlan.build(queued_tokens, max_chunk)
+                if max_chunk > 0
+                else _PrefillChunkPlan(full_chunks=0, tail_tokens=0)
+            )
 
         breakpoints = {0}
         for plan in plans:
@@ -384,8 +429,10 @@ class AISCoreEnginePerfModel:
         for start, end in pairwise(sorted(breakpoints)):
             repeat_count = end - start
             chunk_metrics: list[ForwardPassMetrics] = []
-            for snapshot, plan in zip(metrics_by_rank, plans, strict=True):
-                chunk = plan.chunk_at(start, self._limits.max_num_batched_tokens)
+            for snapshot, plan, max_chunk in zip(
+                metrics_by_rank, plans, chunk_limits, strict=True
+            ):
+                chunk = plan.chunk_at(start, max_chunk)
                 scheduled = ScheduledRequestMetrics(
                     num_prefill_requests=_estimate_prefill_request_count(
                         snapshot.queued_requests.num_prefill_requests, chunk
@@ -393,18 +440,14 @@ class AISCoreEnginePerfModel:
                     sum_prefill_tokens=chunk,
                     var_prefill_length=(snapshot.queued_requests.var_prefill_length),
                     num_decode_requests=(
-                        snapshot.scheduled_requests.num_decode_requests
-                        if self._worker_type == "aggregated"
-                        else 0
+                        snapshot.scheduled_requests.num_decode_requests if mixed else 0
                     ),
                     sum_decode_kv_tokens=(
-                        snapshot.scheduled_requests.sum_decode_kv_tokens
-                        if self._worker_type == "aggregated"
-                        else 0
+                        snapshot.scheduled_requests.sum_decode_kv_tokens if mixed else 0
                     ),
                     var_decode_kv_tokens=(
                         snapshot.scheduled_requests.var_decode_kv_tokens
-                        if self._worker_type == "aggregated"
+                        if mixed
                         else 0.0
                     ),
                 )
@@ -542,17 +585,25 @@ class AISCoreEnginePerfModel:
         self, request: EngineCapacityRequest
     ) -> Optional[EngineCapacity]:
         prefill_isl = _effective_prefill_isl(request)
-        max_batch = self._prefill_max_batch(prefill_isl)
+        max_batch = self._prefill_max_batch(prefill_isl, request.isl)
         if max_batch == 0:
             return None
 
         best: Optional[EngineCapacity] = None
         for batch_size in _capacity_batch_sizes(max_batch):
-            ttft_s = self._prefill_time_for_tokens(
-                _saturating_mul_u32(prefill_isl, batch_size)
-            )
+            if (
+                self._attention_dp_size > 1
+                or self._limits.prefill_chunk_size is not None
+            ):
+                ttft_s = self._standalone_agg_prefill_time(prefill_isl, batch_size)
+            else:
+                ttft_s = self._prefill_time_for_tokens(
+                    _saturating_mul_u32(prefill_isl, batch_size)
+                )
             if ttft_s is None:
-                return None
+                if self._attention_dp_size == 1:
+                    return None
+                continue
             if ttft_s == 0:
                 continue
             capacity = EngineCapacity(
@@ -602,64 +653,67 @@ class AISCoreEnginePerfModel:
     def _find_aggregated_capacity(
         self, request: EngineCapacityRequest
     ) -> Optional[EngineCapacity]:
-        if request.osl == 0 or self._limits.max_num_batched_tokens <= 1:
+        if request.osl == 0:
             return None
 
+        shares_budget = self._limits.prefill_shares_decode_budget is not False
         prefill_isl = _effective_prefill_isl(request)
         accept_length = _normalized_accept_length(request.accept_length)
         context_length = _decode_context_length(request)
-        hard_cap = min(
-            self._decode_max_batch(context_length),
-            max(1, self._limits.max_num_batched_tokens - 1),
-        )
+        hard_cap = self._decode_max_batch(context_length)
+        if shares_budget:
+            hard_cap = min(hard_cap, self._prefill_step_budget() - 1)
         if hard_cap == 0:
             return None
 
         best: Optional[EngineCapacity] = None
         for batch_size in _capacity_batch_sizes(hard_cap):
-            if not _prefill_decode_balanced(
-                prefill_isl,
-                request.osl,
-                batch_size,
-                self._limits.max_num_batched_tokens,
-                accept_length,
-            ):
-                continue
-
-            decode_kv = _saturating_mul_u32(batch_size, context_length)
-            prefill_per_iteration = min(
-                self._limits.max_num_batched_tokens,
-                _aggregate_prefill_per_iteration(
+            if shares_budget:
+                if not _prefill_decode_balanced(
                     prefill_isl,
                     request.osl,
                     batch_size,
+                    self._prefill_step_budget() - batch_size,
                     accept_length,
-                ),
-            )
-            forward_s = self._mixed_time(prefill_per_iteration, batch_size, decode_kv)
-            if forward_s is None:
+                ):
+                    continue
+                decode_kv = _saturating_mul_u32(batch_size, context_length)
+                prefill_per_iteration = min(
+                    self._prefill_step_budget(),
+                    _aggregate_prefill_per_iteration(
+                        prefill_isl, request.osl, batch_size, accept_length
+                    ),
+                )
+                forward_s = self._mixed_time(
+                    prefill_per_iteration, batch_size, decode_kv
+                )
+                ttft_s = self._aggregated_ttft(
+                    min(_U32_MAX, prefill_per_iteration + prefill_isl),
+                    batch_size,
+                    decode_kv,
+                )
+            else:
+                # One prefill sequence per request, then its remaining decode steps.
+                forward_s = (
+                    self._decode_time_for_batch(batch_size, context_length)
+                    if request.osl > 1
+                    else 0.0
+                )
+                ttft_s = self._standalone_agg_prefill_time(prefill_isl, batch_size)
+            if forward_s is None or ttft_s is None:
                 return None
             itl_s = forward_s / accept_length
-            if itl_s == 0:
-                continue
-
-            ttft_s = self._aggregated_ttft(
-                min(_U32_MAX, prefill_per_iteration + prefill_isl),
-                batch_size,
-                decode_kv,
-            )
-            if ttft_s is None:
-                return None
             decode_tail_s = _checked_duration_mul(
-                itl_s,
-                max(0, request.osl - 1),
-                "aggregate E2E latency",
+                itl_s, request.osl - 1, "aggregate E2E latency"
             )
             e2e_s = _checked_duration_add(
                 ttft_s, decode_tail_s, "aggregate E2E latency"
             )
+            batch_s = request.osl * itl_s if shares_budget else e2e_s
+            if batch_s == 0:
+                continue
             capacity = EngineCapacity(
-                rps=self._attention_dp_size * batch_size / (request.osl * itl_s),
+                rps=self._attention_dp_size * batch_size / batch_s,
                 ttft_s=ttft_s,
                 itl_s=itl_s,
                 e2e_latency_s=e2e_s,
@@ -709,22 +763,94 @@ class AISCoreEnginePerfModel:
         current_decode_requests: int,
         current_decode_kv: int,
     ) -> Optional[float]:
+        if self._limits.prefill_shares_decode_budget is False:
+            return self._standalone_agg_prefill_time(queued_prefill_tokens)
+
+        if self._limits.prefill_shares_decode_budget is None:
+            return self._prefill_chunk_time(
+                queued_prefill_tokens,
+                lambda chunk: self._mixed_time(
+                    chunk, current_decode_requests, current_decode_kv
+                ),
+            )
+
+        max_chunk = self._prefill_step_budget() - current_decode_requests
         return self._prefill_chunk_time(
             queued_prefill_tokens,
             lambda chunk: self._mixed_time(
                 chunk, current_decode_requests, current_decode_kv
             ),
+            max_chunk=max_chunk,
         )
+
+    def _prefill_step_budget(self) -> int:
+        budget = self._limits.max_num_batched_tokens
+        chunk_size = self._limits.prefill_chunk_size
+        return min(budget, chunk_size) if chunk_size else budget
+
+    def _standalone_agg_prefill_time(
+        self, prompt_tokens: int, batch_size: int = 1
+    ) -> Optional[float]:
+        if prompt_tokens == 0:
+            return 0.0
+        budget = self._prefill_step_budget()
+        page_size = self._limits.prefill_page_size
+        charged_prompt = -(-prompt_tokens // page_size) * page_size
+        if self._limits.prefill_chunk_size == 0:
+            # SGLang admits whole prompts. It permits an oversized first
+            # request but defers subsequent requests that fill the budget.
+            per_step = max(1, (budget - 1) // charged_prompt)
+            full, tail = divmod(batch_size, per_step)
+            shapes = [
+                (per_step, per_step * prompt_tokens, full),
+                (tail, tail * prompt_tokens, int(tail > 0)),
+            ]
+        else:
+            budget -= budget % page_size
+            if budget == 0:
+                return None
+            shapes = _chunked_prefill_shapes(
+                prompt_tokens, charged_prompt, batch_size, budget
+            )
+
+        total = 0.0
+        for requests, tokens, frequency in shapes:
+            if frequency == 0:
+                continue
+            seconds = self._estimate_forward_pass_seconds(
+                _same_on_every_rank(
+                    ScheduledRequestMetrics(
+                        num_prefill_requests=requests, sum_prefill_tokens=tokens
+                    ),
+                    self._attention_dp_size,
+                )
+            )
+            if seconds is None:
+                return None
+            total = _checked_duration_add(
+                total,
+                _checked_duration_mul(seconds, frequency, "standalone prefill steps"),
+                "standalone prefill time",
+            )
+        return total
 
     def _prefill_chunk_time(
         self,
         tokens: int,
         estimate_chunk: Callable[[int], Optional[float]],
+        *,
+        max_chunk: Optional[int] = None,
     ) -> Optional[float]:
-        plan = _PrefillChunkPlan.build(tokens, self._limits.max_num_batched_tokens)
+        if tokens == 0:
+            return 0.0
+        if max_chunk is None:
+            max_chunk = self._prefill_step_budget()
+        if max_chunk <= 0:
+            return None
+        plan = _PrefillChunkPlan.build(tokens, max_chunk)
         total_s = 0.0
         if plan.full_chunks > 0:
-            duration_s = estimate_chunk(self._limits.max_num_batched_tokens)
+            duration_s = estimate_chunk(max_chunk)
             if duration_s is None:
                 return None
             total_s = _checked_duration_add(
@@ -741,13 +867,40 @@ class AISCoreEnginePerfModel:
             total_s = _checked_duration_add(total_s, duration_s, "prefill chunk time")
         return total_s
 
-    def _prefill_max_batch(self, isl: int) -> int:
-        if isl > self._limits.max_num_batched_tokens:
-            return 1
-        return min(
-            self._limits.max_num_seqs,
-            self._limits.max_num_batched_tokens // max(1, isl),
-        )
+    def _prefill_max_batch(self, fresh_isl: int, context_length: int) -> int:
+        context_limit = self._limits.prefill_context_limit
+        if context_limit is not None and context_length > context_limit:
+            return 0
+
+        step_budget = self._prefill_step_budget()
+        page_size = self._limits.prefill_page_size
+        admission_cost = -(-fresh_isl // page_size) * page_size
+        if self._limits.prefill_chunk_size == 0:
+            step_budget -= 1
+        slots = min(max(1, step_budget // admission_cost), self._limits.max_num_seqs)
+        allocation = self._limits.prefill_kv_allocation
+        if self._attention_dp_size == 1 or allocation is None:
+            return slots
+        if not isinstance(allocation, PrefillKVAllocation):
+            # A hybrid pool or an older worker card lacks verified per-request
+            # geometry. Do not expand the batch based on guessed full retention.
+            return min(slots, 1)
+
+        tokens = context_length + allocation.lookahead_tokens
+        if context_limit is not None:
+            tokens = min(tokens, context_limit)
+        block_size = allocation.block_size
+        blocks_per_prompt = -(-tokens // block_size)
+        if allocation.max_admission_blocks is not None:
+            blocks_per_prompt = min(blocks_per_prompt, allocation.max_admission_blocks)
+        pool_blocks = self._limits.max_kv_tokens // block_size
+        usable_blocks = pool_blocks - allocation.reserved_blocks
+        if blocks_per_prompt > usable_blocks:
+            return 0
+
+        # The first admission into an empty step can use the watermark reserve.
+        after_watermark = usable_blocks - int(pool_blocks * allocation.watermark)
+        return min(slots, max(1, after_watermark // blocks_per_prompt))
 
     def _decode_max_batch(self, context_length: int) -> int:
         if context_length == 0:
@@ -881,6 +1034,32 @@ def _synthetic_mixed_by_rank(
     )
 
 
+def _chunked_prefill_shapes(
+    prompt_tokens: int, charged_prompt: int, batch_size: int, budget: int
+) -> list[tuple[int, int, int]]:
+    """Count equal-prompt step shapes as (requests, computed tokens, repeats)."""
+    full, tail = divmod(batch_size * charged_prompt, budget)
+    completed, remainder = divmod(budget, charged_prompt)
+    padding = charged_prompt - prompt_tokens
+    if remainder == 0:
+        shapes = [(completed, budget - completed * padding, full)]
+    else:
+        # A step completes either q or q+1 prompts. An aligned end touches
+        # exactly the prompts it completes. Other steps also touch the next one.
+        dense = full * remainder // charged_prompt
+        aligned = full // (charged_prompt // math.gcd(charged_prompt, budget))
+        dense_tokens = budget - (completed + 1) * padding
+        shapes = [
+            (completed + 1, budget - completed * padding, full - dense),
+            (completed + 1, dense_tokens, aligned),
+            (completed + 2, dense_tokens, dense - aligned),
+        ]
+    if tail:
+        tail_requests = -(-tail // charged_prompt)
+        shapes.append((tail_requests, tail - tail_requests * padding, 1))
+    return shapes
+
+
 def _saturating_mul_u32(lhs: int, rhs: int) -> int:
     return min(_U32_MAX, lhs * rhs)
 
@@ -936,10 +1115,9 @@ def _prefill_decode_balanced(
     isl: int,
     osl: int,
     batch_size: int,
-    max_num_batched_tokens: int,
+    prefill_budget: int,
     accept_length: float,
 ) -> bool:
-    prefill_budget = max(0, max_num_batched_tokens - batch_size)
     if prefill_budget == 0:
         return False
     return (
