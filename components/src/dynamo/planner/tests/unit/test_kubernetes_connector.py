@@ -26,6 +26,7 @@ from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.connectors.base import PlannerConnector
 from dynamo.planner.connectors.clients.kubernetes_api import KubernetesAPI
 from dynamo.planner.connectors.kubernetes import KubernetesConnector
+from dynamo.planner.environment.runtime import RuntimeNamespaceBinding
 from dynamo.planner.errors import (
     DeploymentModelNameMismatchError,
     DeploymentValidationError,
@@ -358,8 +359,6 @@ def test_get_worker_runtime_namespace_uses_status_runtime_namespace(
 async def test_worker_hash_cutover_in_unchanged_runtime_namespace(
     kubernetes_connector, mock_kube_api
 ):
-    from dynamo.planner.environment.runtime import RuntimeNamespaceBinding
-
     binding = RuntimeNamespaceBinding(
         namespace="base-ns",
         resolver=kubernetes_connector,
