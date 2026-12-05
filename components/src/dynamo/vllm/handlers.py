@@ -17,7 +17,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Awaitable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, closing
 from dataclasses import replace
@@ -1089,7 +1089,7 @@ def _translate_vllm_client_errors(
     generator: AsyncIterator[ResponseT],
     request: dict[str, Any] | None = None,
     request_id: str = "",
-) -> AsyncIterator[ResponseT]:
+) -> AsyncGenerator[ResponseT, None]:
     # Keep exception imports lazy for optional-SDK module discovery.
     from .errors import _translate_vllm_client_errors as translate
 
@@ -2945,7 +2945,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         request_id: str | None = None,
         admission_id: str | None = None,
         runtime_lora: bool = False,
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any, None]:
         """Yield results after atomically admitting a LoRA request.
 
         Admission is synchronized with pause and adapter mutations. Request
