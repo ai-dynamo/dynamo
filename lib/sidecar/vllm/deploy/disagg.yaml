@@ -16,7 +16,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: <your-registry>/dynamo-frontend:1.6.0
+          image: <your-registry>/dynamo-frontend:<your-version>
   - name: prefill
     type: prefill
     replicas: 1
@@ -25,7 +25,7 @@ spec:
       spec:
         initContainers:
         - name: runtime
-          image: <your-registry>/dynamo-sidecar:1.6.0
+          image: <your-registry>/dynamo-sidecar:<your-version>
           command:
           - dynamo-vllm-sidecar
           args:
@@ -36,7 +36,7 @@ spec:
           restartPolicy: Always
         containers:
         - name: main
-          image: vllm/vllm-openai:v0.28.0
+          image: vllm/vllm-openai:<tag>
           securityContext:
             runAsUser: 0
             capabilities:
@@ -46,8 +46,8 @@ spec:
           startupProbe:
             grpc:
               port: 30001
-              # vLLM 0.28.0: overall health mirrors Control and Inference.
-              # Reverify this behavior when upgrading vLLM.
+              # Overall gRPC health mirrors Control and Inference (verified on vLLM
+              # v0.28.0); reverify when upgrading vLLM.
               service: ""
             periodSeconds: 10
             timeoutSeconds: 5
@@ -106,7 +106,7 @@ spec:
       spec:
         initContainers:
         - name: runtime
-          image: <your-registry>/dynamo-sidecar:1.6.0
+          image: <your-registry>/dynamo-sidecar:<your-version>
           command:
           - dynamo-vllm-sidecar
           args:
@@ -117,7 +117,7 @@ spec:
           restartPolicy: Always
         containers:
         - name: main
-          image: vllm/vllm-openai:v0.28.0
+          image: vllm/vllm-openai:<tag>
           securityContext:
             runAsUser: 0
             capabilities:
@@ -127,8 +127,8 @@ spec:
           startupProbe:
             grpc:
               port: 30001
-              # vLLM 0.28.0: overall health mirrors Control and Inference.
-              # Reverify this behavior when upgrading vLLM.
+              # Overall gRPC health mirrors Control and Inference (verified on vLLM
+              # v0.28.0); reverify when upgrading vLLM.
               service: ""
             periodSeconds: 10
             timeoutSeconds: 5
