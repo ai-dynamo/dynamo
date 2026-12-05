@@ -16,7 +16,10 @@ pub use crate::prefill_load::PrefillLoadEstimator;
 pub use crate::protocols::{
     PotentialLoad, RouterEventSink, RoutingConstraints, WorkerConfigLike, WorkerSelectionResult,
 };
-pub use crate::queue::{ClassQueueStats, RuntimePolicyControl, classify_inputs, dispatch_head_of};
+pub use crate::queue::{
+    ClassQueueStats, RouterQueueWaitObserver, RuntimePolicyControl, classify_inputs,
+    dispatch_head_of,
+};
 pub use crate::replication::{
     AffinityBindingEvent, HostReplicaChannels, HostReplicaSyncFactory, ReplicaIngressObserver,
     ReplicaSyncConfig, SchedulerLoadSink,
