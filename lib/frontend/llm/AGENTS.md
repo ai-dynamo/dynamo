@@ -47,18 +47,18 @@ with an older frontend, anywhere within the supported window.
   semantics cannot be represented safely by the other version. Prefer a
   targeted unsupported-feature error over a generic deserialization failure.
 
-Experimental APIs are outside this window. A type under
-`dynamo_frontend_protocols::experimental`, and what a worker of an experimental
-model type (`ModelType::Actions`) serves, can change in any release, so a
-frontend and a worker must run the same version to use one. A peer older than
-the API rejects a model card or a message that carries it. A deployment that
-does not use the API must not be affected.
-
 This expectation applies to cross-process worker/frontend wiring, including the
 frontend's aggregation of mixed-version worker metadata. It does not establish
 a compatibility window for direct worker-to-worker protocols or a general
 stability promise for in-process Rust APIs; those are internal unless explicitly
 documented otherwise.
+
+Experimental APIs are outside the N-2 window. A type under
+`dynamo_frontend_protocols::experimental`, and what a worker of an experimental
+model type (`ModelType::Actions`) serves, can change in any release, so a
+frontend and a worker must run the same version to use one. A peer older than
+the API rejects a model card or a message that carries it. A deployment that
+does not use the API must not be affected.
 
 ## Compatibility Shims
 
