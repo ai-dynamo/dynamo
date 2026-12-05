@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import itertools
+from types import SimpleNamespace
 
 import uvloop
 from vllm_omni.engine.duplex.events import (
@@ -45,10 +47,11 @@ class _MockSession:
     acknowledged with ``ack_playback``, so a later commit finds an empty buffer.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, response_numbers: itertools.count) -> None:
         self.closed = False
         self._audio = bytearray()
-        self._turns = 0
+        # Shared by every session of the engine, so ids stay unique per connection.
+        self._response_numbers = response_numbers
         self._unacked = False
         self._events: asyncio.Queue = asyncio.Queue()
 
@@ -72,8 +75,8 @@ class _MockSession:
         audio = base64.b64encode(bytes(self._audio)).decode()
         self._audio.clear()
         self._unacked = True
-        self._turns += 1
-        rid, item = f"resp_mock_{self._turns}", f"item_mock_{self._turns}"
+        number = next(self._response_numbers)
+        rid, item = f"resp_mock_{number}", f"item_mock_{number}"
         for event in (
             ResponseCreated(response_id=rid, response={"id": rid}),
             TranscriptDelta(response_id=rid, item_id=item, delta=MOCK_TRANSCRIPT),
@@ -110,8 +113,12 @@ class _MockSession:
 class _MockDuplexOmni:
     """Fake DuplexOmni: a new echoing session per call."""
 
+    def __init__(self) -> None:
+        self.duplex_session_config = SimpleNamespace(max_sessions=8)
+        self._response_numbers = itertools.count(1)
+
     async def open_session(self, config) -> _MockSession:
-        return _MockSession()
+        return _MockSession(self._response_numbers)
 
 
 async def main() -> None:

@@ -127,5 +127,7 @@ async def init_omni_realtime(
         raise
     finally:
         logger.debug("Cleaning up realtime Omni worker")
-        await base.engine_client.close_all_sessions(reason="shutdown")
-        base.cleanup()
+        try:
+            await base.engine_client.close_all_sessions(reason="shutdown")
+        finally:
+            base.cleanup()

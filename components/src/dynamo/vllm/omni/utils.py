@@ -76,25 +76,28 @@ def resolve_realtime_deploy_config(
             "duplex_plugin"
         )
     if deploy_config_path is None:
-        deploy_config_path = REALTIME_DUPLEX_DEPLOY_CONFIGS.get(
+        default_name = REALTIME_DUPLEX_DEPLOY_CONFIGS.get(
             pipeline.default_deploy_config_name
         )
-        if deploy_config_path is None:
+        if default_name is None:
             raise ValueError(
                 f"--realtime has no default duplex deploy profile for {model!r}; "
                 "set --stage-configs-path (DYN_OMNI_STAGE_CONFIGS_PATH) to a "
                 "profile with session_mode: duplex"
             )
-    path = Path(deploy_config_path)
-    if not path.exists() and path.parent == Path("."):
-        path = _DEPLOY_DIR / path
+        # The bundled profile, never a same-named file in the working directory.
+        path = _DEPLOY_DIR / default_name
+    else:
+        path = Path(deploy_config_path)
+        if not path.exists() and path.parent == Path("."):
+            path = _DEPLOY_DIR / path
     session_mode = resolve_deploy_yaml(path).get(
         "session_mode", pipeline.default_session_mode
     )
     if session_mode != "duplex":
         raise ValueError(
             f"--realtime needs a deploy profile with session_mode: duplex, but "
-            f"{deploy_config_path} has session_mode: {session_mode}; set "
+            f"{path} has session_mode: {session_mode}; set "
             "--stage-configs-path (DYN_OMNI_STAGE_CONFIGS_PATH) to a duplex "
             "profile such as qwen3_omni_duplex_mrv2.yaml"
         )

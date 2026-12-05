@@ -14,7 +14,8 @@ event until it ends, so another connection cannot take the slot between turns.
 Client events:
 
   * ``session.update``            -> stored for the connection's sessions and
-    applied to an open one, then ``session.updated`` echoing it. When the
+    applied to an open one, then ``session.updated`` echoing it. Settings
+    vLLM-Omni would refuse get an ``error`` and are not stored. When the
     client sets no output modalities, the worker's ``--output-modalities``
     apply. ``turn_detection`` is dropped: server VAD stays off.
   * ``input_audio_buffer.append`` -> base64 PCM16 chunk, validated and appended
@@ -41,6 +42,7 @@ import logging
 from typing import Any, AsyncGenerator, Sequence
 
 import numpy as np
+from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.events import (
     AudioDelta,
     AudioDone,
@@ -100,15 +102,11 @@ class RealtimeOmniHandler:
         self.emit_transcript = emit_transcript
         # Connections holding a session slot, capped at the engine's session limit.
         # A connection keeps its slot between turns, with no engine session open.
-        limits = getattr(engine_client, "duplex_session_config", None)
-        self.max_connections: int | None = getattr(limits, "max_sessions", None)
+        self.max_connections: int = engine_client.duplex_session_config.max_sessions
         self._connections = 0
 
     def reserve_slot(self) -> bool:
-        if (
-            self.max_connections is not None
-            and self._connections >= self.max_connections
-        ):
+        if self._connections >= self.max_connections:
             return False
         self._connections += 1
         return True
@@ -143,6 +141,13 @@ class RealtimeOmniHandler:
         ):
             config["output_modalities"] = list(self._default_output_modalities)
         return config
+
+    def validate_session(self, session: dict) -> None:
+        """Raise ``DuplexConfigError`` (a ``ValueError``) if vLLM-Omni would
+        refuse to open a session with these settings."""
+        DuplexSessionConfig.from_realtime(
+            self.session_config(session), model=self.model_name
+        )
 
 
 class SessionConnection:
@@ -195,8 +200,21 @@ class SessionConnection:
             await self.reserve_slot()
         if event_type == "session.update":
             session = client_event.get("session")
-            patch = without_turn_detection(session)
-            self._config.update(patch)
+            patch = with_one_output_modalities_key(without_turn_detection(session))
+            config = {**self._config, **patch}
+            try:
+                self._handler.validate_session(config)
+            except (TypeError, ValueError) as exc:
+                # Keep the last accepted settings; the next session opens with them.
+                await self.out.put(
+                    realtime_events.invalid_request_error_event(
+                        getattr(exc, "code", None) or "invalid_session",
+                        str(exc),
+                        client_event_id=client_event.get("event_id"),
+                    )
+                )
+                return
+            self._config = config
             if self._session is not None and not self._session.closed and patch:
                 await self._session.update(patch)
             await self.out.put(realtime_events.session_updated_event(session))
@@ -287,9 +305,21 @@ class SessionConnection:
         # Commands run in order and a responding commit emits ``response.created``,
         # so once this is acknowledged a commit without a response has been answered.
         await session.heartbeat()
-        while not self._turn_done.is_set() and not self._context.is_stopped():
-            await self._turn_done.wait()
+        await self.wait_turn_done()
         await self.close_session()
+
+    async def wait_turn_done(self) -> None:
+        """Wait until the turn's commit is answered or the context stops."""
+        if self._context.is_stopped():
+            return
+        done = asyncio.create_task(self._turn_done.wait())
+        stopped = asyncio.ensure_future(self._context.async_killed_or_stopped())
+        try:
+            await asyncio.wait((done, stopped), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for future in (done, stopped):
+                future.cancel()
+            await asyncio.gather(done, stopped, return_exceptions=True)
 
     async def read_events(self, session: Any) -> None:
         """Forward the session's ordered events as OpenAI-spec server events."""
@@ -321,8 +351,26 @@ class SessionConnection:
 
     async def fail_response(self, message: str) -> None:
         """End the response in progress, if any, with ``error`` and
-        ``response.done(status=failed)``, so it reaches a terminal state."""
-        if self._response_id is None or self._context.is_stopped():
+        ``response.done(status=failed)``, so it reaches a terminal state.
+
+        A commit still waiting for ``response.created`` gets ``error`` alone.
+        """
+        if self._context.is_stopped():
+            return
+        if self._response_id is None:
+            if (
+                self._commit_sent
+                and not self._response_created
+                and not self._turn_done.is_set()
+            ):
+                logger.warning(
+                    "realtime omni [%s]: commit failed before a response: %s",
+                    self._context.id(),
+                    message,
+                )
+                await self.out.put(
+                    realtime_events.server_error_event(GENERATION_ERROR_CODE, message)
+                )
             return
         logger.warning(
             "realtime omni [%s]: response %s failed: %s",
@@ -442,14 +490,27 @@ class SessionConnection:
         in_response = self._response_id is not None
         reader, session = self._reader, self._session
         self._reader = self._session = None
-        if reader is not None:
-            reader.cancel()
-            await asyncio.gather(reader, return_exceptions=True)
-        if session is None or session.closed:
-            return
         try:
-            if in_response:
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+        finally:
+            # Shielded and in a ``finally``: the session is closed before the
+            # connection gives back its slot, even if this task is cancelled.
+            if session is not None and not session.closed:
+                await asyncio.shield(self.close_engine_session(session, in_response))
+
+    async def close_engine_session(self, session: Any, in_response: bool) -> None:
+        if in_response:
+            try:
                 await session.cancel_response()
+            except Exception as exc:  # noqa: BLE001 - the close below still runs
+                logger.warning(
+                    "realtime omni [%s]: cancelling the response failed: %s",
+                    self._context.id(),
+                    exc,
+                )
+        try:
             await session.close(reason="client_close")
         except Exception as exc:  # noqa: BLE001 - teardown must not raise
             logger.warning(
@@ -483,6 +544,26 @@ def without_turn_detection(session: Any) -> dict:
             key: value for key, value in audio_input.items() if key != "turn_detection"
         }
         config["audio"] = {**audio, "input": audio_input}
+    return config
+
+
+def with_one_output_modalities_key(session: dict) -> dict:
+    """``session`` with its output modality selection under
+    ``output_modalities`` only.
+
+    vLLM-Omni reads ``modalities`` before ``output_modalities``, so storing
+    both spellings across updates would let an older selection win.
+    """
+    if "modalities" not in session and "output_modalities" not in session:
+        return session
+    modalities = parse_output_modalities(session)
+    config = {
+        key: value
+        for key, value in session.items()
+        if key not in ("modalities", "output_modalities")
+    }
+    if modalities is not None:
+        config["output_modalities"] = modalities
     return config
 
 

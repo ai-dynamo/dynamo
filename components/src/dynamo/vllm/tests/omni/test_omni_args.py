@@ -432,12 +432,14 @@ def test_realtime_keeps_an_explicit_duplex_profile(qwen3_omni_pipeline, tmp_path
     assert path == str(profile)
 
 
-def test_realtime_rejects_a_turn_mode_profile(qwen3_omni_pipeline):
+def test_realtime_rejects_a_turn_mode_profile(qwen3_omni_pipeline, tmp_path):
+    profile = tmp_path / "turn.yaml"
+    profile.write_text("session_mode: turn\n")
     with pytest.raises(ValueError, match="session_mode: duplex.*--stage-configs-path"):
         resolve_realtime_deploy_config(
             "Qwen/Qwen3-Omni-30B-A3B-Instruct",
             trust_remote_code=True,
-            deploy_config_path="qwen3_omni_moe.yaml",
+            deploy_config_path=str(profile),
         )
 
 

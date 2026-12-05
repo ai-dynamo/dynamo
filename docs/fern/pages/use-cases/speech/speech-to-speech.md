@@ -55,10 +55,11 @@ writes each `response.output_audio.delta` chunk as a WAV file in `--output-dir`.
   multi-turn conversation history; your application must manage it.
 - Utterances on one connection are answered one at a time, in commit order.
   Audio sent while a response is streaming is used for the next utterance.
-- Each connection holds one of the profile's session slots until it closes.
-  The default profile has one slot, so it serves one connection at a time.
-  While a connection is open, a second connection gets an `error` event with
-  code `resource_exhausted` and is closed.
+- A connection takes one of the profile's session slots when it sends its
+  first event, and holds the slot until it closes. The default profile has one
+  slot, so it serves one connection at a time. While all slots are held, a new
+  connection gets an `error` event with code `resource_exhausted` when it sends
+  its first event, and is closed.
 - Server VAD (`turn_detection`), `response.create`, `response.cancel`, and
   `conversation.item.*` events are ignored. Commit each utterance with
   `input_audio_buffer.commit`.
