@@ -1392,8 +1392,10 @@ impl ModelManager {
         let model = match name {
             Some(name) => catalog.models.get(name)?,
             None => {
+                // The engine test first: it is false for nearly every entry, and the
+                // alias lookup hashes the name.
                 let mut policies = catalog.models.iter().filter(|(name, model)| {
-                    !catalog.aliases.contains_key(*name) && model.has_action_engine()
+                    model.has_action_engine() && !catalog.aliases.contains_key(*name)
                 });
                 let (_, only) = policies.next()?;
                 if policies.next().is_some() {
