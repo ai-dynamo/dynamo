@@ -60,9 +60,11 @@ def is_local_media_url(url: str) -> bool:
 
 def _padding_len(body: str) -> int:
     """Count trailing ``=`` without copying a multi-megabyte ``body``."""
-    if body.endswith("==="):
-        return len(body) - len(body.rstrip("="))
-    return 2 if body.endswith("==") else 1 if body.endswith("=") else 0
+    end = len(body)
+    while body.endswith("=", 0, end):
+        block = body[max(0, end - 4096) : end]
+        end -= len(block) - len(block.rstrip("="))
+    return len(body) - end
 
 
 def decode_data_uri(url: str, max_bytes: int | None = None) -> bytes:
