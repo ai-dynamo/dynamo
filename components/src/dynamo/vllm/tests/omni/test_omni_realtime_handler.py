@@ -645,8 +645,6 @@ def test_stopped_context_ends_an_update_the_engine_never_answers():
 
 
 def test_turn_responses_forwarded_in_order():
-    # Two commits => two responses, in order and never interleaved, the second sent
-    # mid-response. Each turn gets a fresh session, so none sees another's history.
     engine = _FakeEngine()
     handler = _make_handler(engine)
     events = [
