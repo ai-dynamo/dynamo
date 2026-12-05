@@ -14,6 +14,10 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+/// Retry interval after the first failed canary, capped at the canary wait
+/// time. Each further failure doubles it, up to the canary wait time.
+const STARTUP_CANARY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Longest a canary waits for its response, however many forward passes the
 /// engine completes meanwhile. It bounds a stall after the forward pass, where
 /// passes continue but nothing is answered. Longer than any expected prefill.
@@ -105,19 +109,19 @@ impl HealthCheckManager {
             let endpoint_subject = endpoint_subject_clone;
             info!("Health check task started for: {}", endpoint_subject);
 
-            // The last canary sent. It can outlive the canary wait: behind a long
+            // The first canary is the endpoint's readiness gate, so send it at
+            // registration. A failed canary is retried with backoff up to the
+            // canary wait time; after a success the canary only probes idle endpoints.
+            let mut wait = Duration::ZERO;
+            // The canary in flight. The timer is off until it finishes, so canaries
+            // never overlap, but activity is still handled meanwhile. Behind a long
             // request it keeps waiting while the engine makes progress.
-            let mut canary: Option<JoinHandle<()>> = None;
+            let mut canary: Option<JoinHandle<bool>> = None;
 
             loop {
-                // Wait for either timeout or activity notification
+                // Wait for timeout, the canary in flight, or activity notification
                 tokio::select! {
-                    _ = tokio::time::sleep(canary_wait) => {
-                        if canary.as_ref().is_some_and(|canary| !canary.is_finished()) {
-                            // Don't queue another canary behind the one still waiting.
-                            continue;
-                        }
-
+                    _ = tokio::time::sleep(wait), if canary.is_none() => {
                         // Timeout - send health check for this specific endpoint
                         debug!("Canary timer expired for {}, sending health check", endpoint_subject);
 
@@ -126,8 +130,11 @@ impl HealthCheckManager {
 
                         if let Some(target) = target {
                             match manager.send_health_check_request(&endpoint_subject, &target.payload, progress.clone()) {
-                                Ok(sent) => canary = Some(sent),
-                                Err(e) => error!("Failed to send health check for {}: {}", endpoint_subject, e),
+                                Ok(check) => canary = Some(check),
+                                Err(e) => {
+                                    error!("Failed to send health check for {}: {}", endpoint_subject, e);
+                                    wait = next_canary_wait(wait, false, canary_wait);
+                                }
                             }
                         } else {
                             // This should never happen - targets are registered at startup and never removed
@@ -137,6 +144,15 @@ impl HealthCheckManager {
                             );
                             break;
                         }
+                    }
+
+                    result = async { canary.as_mut().unwrap().await }, if canary.is_some() => {
+                        canary = None;
+                        let healthy = result.unwrap_or_else(|e| {
+                            error!("Health check task for {} failed: {}", endpoint_subject, e);
+                            false
+                        });
+                        wait = next_canary_wait(wait, healthy, canary_wait);
                     }
 
                     _ = notifier.notified() => {
@@ -149,6 +165,7 @@ impl HealthCheckManager {
                             &endpoint_subject,
                             crate::config::HealthStatus::Ready,
                         );
+                        wait = canary_wait;
                     }
                 }
             }
@@ -219,13 +236,14 @@ impl HealthCheckManager {
     }
 
     /// Send a health check request via the local endpoint registry (in-process).
-    /// Returns the task that waits for the response and records the result.
+    /// Returns the task that waits for the response, records the result, and
+    /// yields whether the endpoint was healthy.
     fn send_health_check_request(
         &self,
         endpoint_subject: &str,
         payload: &serde_json::Value,
         progress: Arc<tokio::sync::Notify>,
-    ) -> anyhow::Result<JoinHandle<()>> {
+    ) -> anyhow::Result<JoinHandle<bool>> {
         debug!(
             "Sending health check to {} via local registry",
             endpoint_subject
@@ -249,7 +267,8 @@ impl HealthCheckManager {
         let timeout = self.config.request_timeout;
         let max_wait = CANARY_MAX_WAIT.max(timeout);
 
-        // Spawn task to send health check and wait for response
+        // Send the health check on its own task. The caller holds the handle and
+        // schedules the next canary only after this one finishes.
         let canary = tokio::spawn(async move {
             let result = timeout_unless_progress(timeout, max_wait, &progress, async {
                 let request = SingleIn::new(payload);
@@ -290,6 +309,7 @@ impl HealthCheckManager {
                                 HealthStatus::NotReady
                             },
                         );
+                        is_healthy
                     }
                     Err(e) => {
                         error!(
@@ -300,6 +320,7 @@ impl HealthCheckManager {
                             &endpoint_subject_owned,
                             HealthStatus::NotReady,
                         );
+                        false
                     }
                 }
             })
@@ -314,10 +335,22 @@ impl HealthCheckManager {
             }
 
             debug!("Health check completed for {}", endpoint_subject_owned);
+            result.unwrap_or(false)
         });
 
         Ok(canary)
     }
+}
+
+/// Wait before the next canary. A healthy canary returns to the idle wait. A
+/// failed one doubles the wait, from `STARTUP_CANARY_RETRY_INTERVAL` up to
+/// `canary_wait`, so a canary that never passes backs off to the idle rate.
+fn next_canary_wait(wait: Duration, healthy: bool, canary_wait: Duration) -> Duration {
+    if healthy {
+        return canary_wait;
+    }
+    let min = STARTUP_CANARY_RETRY_INTERVAL.min(canary_wait);
+    (wait * 2).clamp(min, canary_wait)
 }
 
 /// Wait for `check`, giving up once `timeout` passes with neither a result nor
@@ -470,6 +503,33 @@ mod tests {
         let progress = engine_progress(u32::MAX);
 
         assert_eq!(unanswered(&progress).await, MAX_WAIT);
+    }
+
+    #[test]
+    fn canary_wait_backs_off_on_failure() {
+        let secs = Duration::from_secs;
+        let idle = secs(10);
+
+        // Startup failures from the first canary (wait 0) double up to the idle wait.
+        let mut wait = Duration::ZERO;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            wait = next_canary_wait(wait, false, idle);
+            waits.push(wait);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 10, 10].map(secs));
+
+        // A healthy canary returns to the idle wait, from startup or after backoff.
+        assert_eq!(next_canary_wait(Duration::ZERO, true, idle), idle);
+        assert_eq!(next_canary_wait(secs(4), true, idle), idle);
+
+        // A failure after the endpoint was ready stays at the idle wait.
+        assert_eq!(next_canary_wait(idle, false, idle), idle);
+
+        // A canary wait below the retry interval caps every wait.
+        let short = Duration::from_millis(500);
+        assert_eq!(next_canary_wait(Duration::ZERO, false, short), short);
+        assert_eq!(next_canary_wait(short, false, short), short);
     }
 }
 
@@ -820,6 +880,133 @@ mod push_handler_notify_tests {
             endpoint,
             HealthStatus::Ready,
             "successful chunks should set Ready despite trailing error",
+        );
+    }
+
+    /// A mock engine whose first `failures` calls return an error chunk and
+    /// whose later calls succeed.
+    struct FailFirstEngine {
+        failures: usize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<TestRequest>, ManyOut<TestResponse>, anyhow::Error> for FailFirstEngine {
+        async fn generate(
+            &self,
+            input: SingleIn<TestRequest>,
+        ) -> anyhow::Result<ManyOut<TestResponse>> {
+            let (_data, ctx) = input.into_parts();
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let chunk = if call < self.failures {
+                Annotated::from_error(format!("mock error on call {call}"))
+            } else {
+                Annotated::from_data(serde_json::json!({"token": 0}))
+            };
+            Ok(ResponseStream::new(
+                Box::pin(stream::iter(vec![chunk])),
+                ctx.context(),
+            ))
+        }
+    }
+
+    // =================================================================
+    // Test 6: First canary fires at registration, not after the idle wait
+    // =================================================================
+    #[tokio::test]
+    async fn test_first_canary_fires_without_idle_wait() {
+        let drt = create_test_drt_async().await;
+        let endpoint = "test.first_canary_immediate";
+
+        let _notifier = register_endpoint(&drt, endpoint, MockStreamingEngine::success(1));
+        assert_status(&drt, endpoint, HealthStatus::NotReady, "initial");
+
+        // Idle wait far longer than the test
+        start_manager(&drt, 60_000).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert_status(
+            &drt,
+            endpoint,
+            HealthStatus::Ready,
+            "first canary should fire at registration and set Ready",
+        );
+    }
+
+    // =================================================================
+    // Test 7: Failed startup canary is retried quickly, not after the idle wait
+    // =================================================================
+    #[tokio::test]
+    async fn test_failed_startup_canary_retries_quickly() {
+        let drt = create_test_drt_async().await;
+        let endpoint = "test.startup_canary_retry";
+
+        let engine = Arc::new(FailFirstEngine {
+            failures: 1,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let _notifier = register_endpoint(&drt, endpoint, engine.clone());
+
+        // Idle wait far longer than the test; startup retry is 1s
+        start_manager(&drt, 60_000).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_status(
+            &drt,
+            endpoint,
+            HealthStatus::NotReady,
+            "first canary failed, endpoint stays NotReady",
+        );
+
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert_status(
+            &drt,
+            endpoint,
+            HealthStatus::Ready,
+            "failed startup canary should be retried within the startup interval",
+        );
+        assert_eq!(
+            engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one failed canary and one successful retry; no idle canary yet",
+        );
+    }
+
+    /// A mock engine that never responds, so its canary stays pending until the
+    /// request timeout.
+    struct HangingEngine;
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<TestRequest>, ManyOut<TestResponse>, anyhow::Error> for HangingEngine {
+        async fn generate(
+            &self,
+            _input: SingleIn<TestRequest>,
+        ) -> anyhow::Result<ManyOut<TestResponse>> {
+            std::future::pending().await
+        }
+    }
+
+    // =================================================================
+    // Test 8: Activity sets Ready while a canary is pending
+    // =================================================================
+    #[tokio::test]
+    async fn test_activity_sets_ready_while_canary_pending() {
+        let drt = create_test_drt_async().await;
+        let endpoint = "test.activity_during_canary";
+
+        let notifier = register_endpoint(&drt, endpoint, Arc::new(HangingEngine));
+
+        // The first canary fires at registration and hangs until the 1s request timeout
+        start_manager(&drt, 60_000).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_status(&drt, endpoint, HealthStatus::NotReady, "canary pending");
+
+        notifier.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_status(
+            &drt,
+            endpoint,
+            HealthStatus::Ready,
+            "activity should set Ready without waiting for the pending canary",
         );
     }
 }
