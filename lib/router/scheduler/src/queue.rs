@@ -142,6 +142,8 @@ struct QueuedRequest {
     /// The dispatch gate's last `Go` target for this head, written by the dispatch predicate
     /// and taken when the head leaves the queue. Only the actor touches it.
     gate_target: Cell<Option<WorkerWithDpRank>>,
+    /// Optional dispatch-time backend priority from the dispatch gate's last `Go` answer.
+    gate_backend_priority: Cell<Option<i32>>,
 }
 
 impl QueuedRequest {
@@ -330,6 +332,7 @@ struct AdmissionContext {
     attempt_tx: Option<oneshot::Sender<AttemptId>>,
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
     eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+    gate_backend_priority: Option<i32>,
 }
 
 /// The host's reject thresholds as its provider reports them now, when any is configured.
@@ -3223,6 +3226,7 @@ mod tests {
                 attempt_tx: None,
                 lifecycle_transfer: None,
                 eligibility_refresh: None,
+                gate_backend_priority: None,
             }
         }
     }
@@ -3324,6 +3328,7 @@ mod tests {
         fn check(&self, _head: &DispatchHead<'_>) -> DispatchDecision {
             DispatchDecision::Go {
                 target: Some(self.0),
+                backend_priority: None,
             }
         }
     }
