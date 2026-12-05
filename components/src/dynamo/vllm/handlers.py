@@ -3469,6 +3469,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         artifact_session=None,
         emit_routed_experts=True,
         nvtx_stages=_nvtx.NO_STAGES,
+        want_prompt_token_ids=False,
     ):
         try:
             # Log LoRA usage for this generation (debug level to avoid log spam)
@@ -3513,11 +3514,14 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             # the final chunk instead of reading res.prompt_logprobs there.
             prompt_logprobs_payload: Optional[list] = None
             engine_prompt_token_ids: Optional[list[int]] = None
+            prompt_ids_sent = False
             async for res in gen:
                 # res is vllm's RequestOutput
                 if nvtx_stages.first_output_pending:
                     nvtx_stages.first_output()
-                if want_engine_data and engine_prompt_token_ids is None:
+                if (
+                    want_engine_data or want_prompt_token_ids
+                ) and engine_prompt_token_ids is None:
                     engine_prompt_token_ids = res.prompt_token_ids
                 if (
                     prompt_logprobs_payload is None
@@ -3573,6 +3577,17 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         "index": output_idx,
                         "token_ids": token_ids,
                     }
+                    # Send the effective prompt before a frontend-local stop
+                    # can close the stream without a backend terminal chunk.
+                    if (
+                        want_prompt_token_ids
+                        and not prompt_ids_sent
+                        and engine_prompt_token_ids is not None
+                    ):
+                        out["engine_data"] = {
+                            "prompt_token_ids": list(engine_prompt_token_ids)
+                        }
+                        prompt_ids_sent = True
                     # Capture the raw routed_experts cheaply here; serialize it
                     # only once on the final chunk (base64-encoding a tensor on
                     # every streamed chunk would be wasted work, since only the
@@ -3623,10 +3638,10 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
 
                     if finish_reason:
                         out["finish_reason"] = normalized_finish_reason
-                        if engine_prompt_token_ids is not None:
-                            out["engine_data"] = {
-                                "prompt_token_ids": list(engine_prompt_token_ids)
-                            }
+                        if want_engine_data and engine_prompt_token_ids is not None:
+                            out.setdefault("engine_data", {})[
+                                "prompt_token_ids"
+                            ] = list(engine_prompt_token_ids)
                         # With n > 1, later samples hit the prompt blocks earlier
                         # ones just cached, and vLLM keeps the first buffered
                         # sample's count when it merges outputs, so no sample's
@@ -4280,6 +4295,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         # decode attempt's count would not be local reuse.
                         report_kv_cache_hit=kv_params is None,
                         want_engine_data=want_engine_data or return_token_ids,
+                        want_prompt_token_ids=_nvext_extra_field_requested(
+                            request, "prompt_token_ids"
+                        ),
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
                         nvtx_stages=nvtx_stages,
