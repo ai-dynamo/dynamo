@@ -59,3 +59,47 @@ Shared runtime control-plane types (`RoutingPolicy`, `Predicate`,
 (`lib/global/common`) and are re-exported by `gp-schema` so GDS, Global Router,
 Global Frontend, and Global Planner share a single source of truth with no
 circular dependencies.
+
+## CLI Quickstart
+
+### `gp-run` (Planner Harness & Rolling-Window Evaluator)
+
+```bash
+# Run an offline planning session with the built-in heuristic agent
+cargo run --locked -p gp-harness --bin gp-run -- run \
+  --harness heuristic \
+  --trajectory /tmp/gp-run.trajectory.jsonl
+
+# Run a 2-fold rolling-window train/test out-of-sample evaluation (zero test leakage)
+cargo run --locked -p gp-harness --bin gp-run -- eval \
+  --num-folds 2 \
+  --synthetic-requests 300 \
+  --synthetic-duration-secs 120 \
+  --trajectory-dir /tmp/gp-eval \
+  --out /tmp/gp-eval/report.json
+
+# Generate a deterministic multi-regime drifting synthetic trace (JSONL or Parquet)
+cargo run --locked -p gp-harness --bin gp-run -- generate-synthetic \
+  --out /tmp/traffic.parquet \
+  --seed 42 --num-requests 500 --duration-secs 300
+
+# Export JSON Schemas for FleetInventory, SlaSpec, FleetPlan, RoutingPolicyDocument,
+# SimulationResult, RollingEvalReport, and all 9 planner tools
+cargo run --locked -p gp-harness --bin gp-run -- dump-schemas
+```
+
+Additional `gp-run run --harness` modes: `openai` (with `--openai-base-url` / `--model` / `--api-key`), `claude-strict-mcp` (restricting Claude Code exclusively to `mcp__gp__*`), and `claude-open`.
+
+### `gp-mcp` (Stdio MCP Server)
+
+```bash
+# Start the stdio JSON-RPC 2.0 MCP server over the 9 deterministic gp-tools
+cargo run --locked -p gp-mcp --bin gp-mcp -- \
+  --synthetic-seed 42 \
+  --synthetic-requests 300 \
+  --synthetic-duration-secs 60 \
+  --trajectory /tmp/gp-mcp.trajectory.jsonl
+```
+
+Pass `--inventory <path.json>`, `--sla <path.json>`, `--traffic <path.{parquet,jsonl}>`, and optional `--window-start-ms` / `--window-end-ms` to serve an existing trace with strict train-window clamping.
+
