@@ -10,7 +10,9 @@ use url::Url;
 use crate::watch::WatchEvent;
 
 /// In JSON, a plain string.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(transparent)]
 pub struct RouterReplicaId(pub String);
 
 /// A Global Router replica and the address workload clusters reach it at.
