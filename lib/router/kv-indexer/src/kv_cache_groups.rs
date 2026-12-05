@@ -3728,8 +3728,9 @@ mod tests {
         assert_eq!(bits.len(), 3);
 
         // Only the rank that is not listed is registered, and its summary
-        // joins the ones that are there.
-        table.declare_layouts(&owners);
+        // joins the ones that are there. It is named first, so the listed
+        // ranks are found under the registry lock.
+        table.declare_layouts(&[owners[3], owners[0], owners[1], owners[2]]);
         let four = snapshot();
         assert_eq!(four.workers.len(), 4);
         assert!(Arc::ptr_eq(&replaced(), &three));
