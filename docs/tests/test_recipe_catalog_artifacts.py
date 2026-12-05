@@ -43,7 +43,6 @@ catalog_validate = load_catalog_validator("recipe_catalog_validate")
             (
                 "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0-kimi-k3-post.1",
                 "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.1-kimi-k3-post.1",
-                "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.0-kimi-k3-dev.1",
                 "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.5.0-kimi-k3-dev.1",
             ),
         ),
@@ -148,13 +147,6 @@ def test_recipe_specific_images_are_catalog_owned(
                     "source_revision": "22031aba1fb33524370a26150e9fd7a7751d9fef",
                     "source_kind": "github-release",
                     "release_tag": "v1.5.1-kimi-k3-post.1",
-                    "release_state": "prerelease",
-                },
-                {
-                    "image": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.0-kimi-k3-dev.1",
-                    "source_revision": "f7f0c719e57aebffa3d386ff14b387c94fdaedad",
-                    "source_kind": "github-release",
-                    "release_tag": "v1.5.0-kimi-k3-dev.1",
                     "release_state": "prerelease",
                 },
                 {
