@@ -52,7 +52,9 @@ For more details, see the [Request Cancellation Architecture](../../../concepts/
 
 ## Multiple Choices (`n`)
 
-Dynamo forwards OpenAI-compatible multiple-choice requests to TensorRT-LLM using `n`. For an `n > 1` request on TensorRT-LLM's default deterministic decoding path, set `TLLM_ALLOW_N_GREEDY_DECODING=1` in the TensorRT-LLM worker environment. Without it, TensorRT-LLM rejects the request before generation.
+Dynamo forwards OpenAI-compatible multiple-choice requests to TensorRT-LLM using `n` in aggregated serving. For an `n > 1` request on TensorRT-LLM's default deterministic decoding path, set `TLLM_ALLOW_N_GREEDY_DECODING=1` in the TensorRT-LLM worker environment. Without it, TensorRT-LLM rejects the request before generation.
+
+Requests using separate prefill and decode workers support only `n=1`. Requests with `n > 1` receive HTTP 400 before prefill or decode starts. Use aggregated serving or send separate `n=1` requests for multiple completions. Conditional-disaggregation requests that bypass remote prefill run as aggregated requests and can use `n > 1`.
 
 If a test or deployment intentionally validates `n > 1` for that path, set:
 

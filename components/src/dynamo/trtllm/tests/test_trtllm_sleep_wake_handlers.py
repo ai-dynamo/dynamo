@@ -29,6 +29,7 @@ pytest.importorskip(
 )
 pytest.importorskip("tensorrt_llm")
 
+from dynamo.trtllm.constants import DisaggregationMode
 from dynamo.trtllm.request_handlers.handler_base import (  # noqa: E402
     HandlerBase,
     TRTLLMEnginePauseController,
@@ -55,6 +56,7 @@ class _ConcreteHandler(HandlerBase):
 def _make_handler() -> _ConcreteHandler:
     """Create a HandlerBase subclass with mocked pause controller and endpoint."""
     handler = _ConcreteHandler.__new__(_ConcreteHandler)
+    handler.disaggregation_mode = DisaggregationMode.AGGREGATED
     handler.generate_endpoint = SimpleNamespace(
         unregister_endpoint_instance=AsyncMock(),
         register_endpoint_instance=AsyncMock(),
