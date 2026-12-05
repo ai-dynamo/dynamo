@@ -619,10 +619,8 @@ class BaseConfigModifier:
                 return component.name
         return None
 
-    # The convert_config topology helpers below resolve names with
-    # get_component_name_by_type directly rather than _resolve_component_name:
-    # its canonical-name fallback decides which component a disagg template
-    # keeps and which name a missing-component error reports.
+    # Use get_component_name_by_type here, not _resolve_component_name: its "any
+    # worker" fallback would change the kept component and the missing-name error.
 
     @classmethod
     def _remove_planner_components(cls, cfg: Config) -> None:
