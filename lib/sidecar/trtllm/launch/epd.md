@@ -7,7 +7,6 @@ SPDX-License-Identifier: Apache-2.0
 
 > [!NOTE]
 > Image EPD is available from TensorRT-LLM nightly `1.4.0rc6.dev202612040007`.
-> Use the [common TensorRT-LLM image](../README.md) for every native engine role.
 
 These experimental examples require matching TensorRT-LLM OpenEngine and
 Dynamo sidecar builds implementing unary Encode, encoded-media references and

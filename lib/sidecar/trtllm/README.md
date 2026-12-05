@@ -30,8 +30,7 @@ supported, even when `--context-length` is supplied.
 > [NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/-).
 > The standalone launch and deployment examples use
 > `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`, which includes
-> image/video URL passthrough, audio input, native KVCM2 event streaming, OpenEngine routing load support,
-> and aggregated image-aware KV routing ([NVIDIA/TensorRT-LLM#21125](https://github.com/NVIDIA/TensorRT-LLM/pull/21125)).
+> [disaggregated image encoder support](https://github.com/NVIDIA/TensorRT-LLM/pull/21639).
 > For image encoder disaggregation (E+PD and E+P+D), see the
 > [EPD launch guide](launch/epd.md).
 
