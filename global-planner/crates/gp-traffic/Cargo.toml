@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gp-traffic"
+description = "Unified traffic sources, guarded DataFusion SQL, traffic profiling, and synthetic trace generation for the Agentic Global Planner"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gp-schema = { workspace = true }
+
+async-trait = { workspace = true }
+datafusion = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+rand_chacha = "0.9"
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
