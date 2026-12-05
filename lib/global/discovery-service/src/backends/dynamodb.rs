@@ -523,6 +523,15 @@ impl DynamoDbPoolStore {
         )
     }
 
+    /// A routing-policy store sharing this pool store's checked table and client.
+    pub fn routing_policy_store(&self) -> super::routing_policy::DynamoDbRoutingPolicyStore {
+        super::routing_policy::DynamoDbRoutingPolicyStore::with_clock(
+            self.shared.client.clone(),
+            self.shared.table.clone(),
+            self.shared.clock.clone(),
+        )
+    }
+
     /// Every trait method runs in a Tokio runtime, so the spawn is safe.
     fn ensure_polling(&self) {
         self.polling.get_or_init(|| {

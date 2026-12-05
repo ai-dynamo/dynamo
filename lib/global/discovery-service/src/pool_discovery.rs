@@ -35,11 +35,13 @@
 mod pools;
 mod registrar;
 mod replicas;
+mod routing_policy;
 mod watch;
 
 pub use pools::{Capacity, PoolDirectory, PoolEvent, PoolListing};
 pub use registrar::{Lease, PoolRegistrar, PoolRegistration, RouterRegistrar};
 pub use replicas::{ReplicaDirectory, RouterReplica, RouterReplicaEvent, RouterReplicaId};
+pub use routing_policy::{RoutingPolicyStore, RoutingPolicyStoreError};
 pub use watch::{Completeness, Directory, Snapshot, WatchEvent, WatchStream};
 
 use thiserror::Error;

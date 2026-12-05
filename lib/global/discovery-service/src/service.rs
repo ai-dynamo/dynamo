@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::pool_discovery::{
     Completeness, DiscoveryError, PoolDirectory, PoolRegistrar, PoolRegistration, ReplicaDirectory,
-    RouterRegistrar,
+    RouterRegistrar, RoutingPolicyStore, RoutingPolicyStoreError,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, State};
@@ -47,7 +47,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use dynamo_global_common::{PoolsResponse, RouterRegistration, RoutersResponse};
+use dynamo_global_common::{
+    PoolsResponse, PutRoutingPolicyRequest, RouterRegistration, RoutersResponse,
+};
 use dynamo_http_server::lifecycle::ServiceObserver;
 use dynamo_http_server::server::{HttpServer, HttpServerConfig};
 use tokio::net::TcpListener;
@@ -63,12 +65,16 @@ pub struct PoolDiscoveryBackend {
     pub registrar: Option<Arc<dyn PoolRegistrar>>,
     /// Enabled explicitly for trusted-network router self-registration.
     pub router_registrar: Option<Arc<dyn RouterRegistrar>>,
+    /// Active runtime routing-policy store (`GET/PUT /routing-policy`). `None`
+    /// answers `501`.
+    pub routing_policy: Option<Arc<dyn RoutingPolicyStore>>,
 }
 
 impl fmt::Debug for PoolDiscoveryBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PoolDiscoveryBackend")
             .field("takes_registrations", &self.registrar.is_some())
+            .field("has_routing_policy", &self.routing_policy.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -80,9 +86,11 @@ pub struct Tls {
     pub key: PathBuf,
 }
 
-/// The largest request body. A registration is a few hundred bytes, and the
-/// backend keeps each one for its lease. axum's default is 2 MiB.
+/// The largest request body for pool and router registrations. A registration
+/// is a few hundred bytes, and the backend keeps each one for its lease.
 const MAX_BODY_BYTES: usize = 64 * 1024;
+/// The largest request body for `PUT /routing-policy`.
+const MAX_POLICY_BODY_BYTES: usize = 256 * 1024;
 
 /// What the handlers share.
 struct Shared {
@@ -96,6 +104,12 @@ pub fn routes(backend: PoolDiscoveryBackend) -> Router {
     Router::new()
         .route("/pools", get(list_pools).post(register_pool))
         .route("/routers", get(list_routers).post(register_router))
+        .route(
+            "/routing-policy",
+            get(get_routing_policy)
+                .put(put_routing_policy)
+                .layer(DefaultBodyLimit::max(MAX_POLICY_BODY_BYTES)),
+        )
         .route("/healthz", get(healthz))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(Arc::new(Shared {
@@ -193,6 +207,69 @@ async fn register_router(
     }
 }
 
+async fn get_routing_policy(State(shared): State<Arc<Shared>>) -> Response {
+    let Some(store) = &shared.backend.routing_policy else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "routing policy storage is not configured",
+        )
+            .into_response();
+    };
+    match store.get_routing_policy().await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => policy_error_response(error),
+    }
+}
+
+async fn put_routing_policy(
+    State(shared): State<Arc<Shared>>,
+    request: Result<Json<PutRoutingPolicyRequest>, JsonRejection>,
+) -> Response {
+    let Some(store) = &shared.backend.routing_policy else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "routing policy storage is not configured",
+        )
+            .into_response();
+    };
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(rejection @ (JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_))) => {
+            return (StatusCode::BAD_REQUEST, rejection.body_text()).into_response();
+        }
+        Err(rejection) => return rejection.into_response(),
+    };
+    match store.put_routing_policy(request).await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => policy_error_response(error),
+    }
+}
+
+fn policy_error_response(error: RoutingPolicyStoreError) -> Response {
+    match error {
+        RoutingPolicyStoreError::Invalid(err) => {
+            tracing::warn!(%err, "routing policy rejected");
+            (StatusCode::BAD_REQUEST, err.to_string()).into_response()
+        }
+        RoutingPolicyStoreError::Conflict(conflict) => {
+            tracing::debug!(
+                expected = conflict.expected_version.as_u64(),
+                current = conflict.current_version.as_u64(),
+                "routing policy CAS conflict"
+            );
+            (StatusCode::CONFLICT, Json(conflict)).into_response()
+        }
+        RoutingPolicyStoreError::Unavailable(err) => {
+            tracing::warn!(?err, "routing policy store is unavailable");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "routing policy store is unavailable",
+            )
+                .into_response()
+        }
+    }
+}
+
 /// Until both directories have answered once, lists what `GET /pools` and
 /// `GET /routers` would serve, which also starts the MCS watches. After that
 /// it answers OK without calling the backend: a backend that fails later
@@ -274,6 +351,9 @@ mod tests {
             routers: Arc::new(StaticReplicaDirectory::new(vec![router_replica()])),
             registrar: Some(pools),
             router_registrar: None,
+            routing_policy: Some(Arc::new(
+                crate::backends::routing_policy::MemoryRoutingPolicyStore::new(),
+            )),
         }
     }
 
@@ -520,6 +600,7 @@ mod tests {
             routers: Arc::new(Down),
             registrar: None,
             router_registrar: None,
+            routing_policy: None,
         })
         .await;
         for path in ["/pools", "/routers", "/healthz"] {
@@ -595,5 +676,149 @@ mod tests {
         shutdown.cancel();
         server.await.unwrap().unwrap();
         assert!(reqwest::get(&healthz).await.is_err());
+    }
+
+    fn policy_payload(expected_version: u64, dgd_name: &str) -> Value {
+        json!({
+            "expected_version": expected_version,
+            "updated_by": "test-suite",
+            "document": {
+                "policy": {
+                    "rules": [],
+                    "fallback_virtual_pool": "fast-interactive",
+                    "default_cost_function": {
+                        "load_weight": 0.4,
+                        "kv_utilization_weight": 0.25,
+                        "prefill_queue_weight": 0.15,
+                        "region_rtt_weight": 0.2,
+                        "session_affinity_bonus": 0.15,
+                        "headroom_factor": 2.0,
+                        "spillover_threshold": 0.9
+                    }
+                },
+                "virtual_pool_bindings": [{
+                    "virtual_pool_id": "fast-interactive",
+                    "physical_pool": {
+                        "cluster_id": "us-east",
+                        "namespace": "dynamo",
+                        "dgd_name": dgd_name
+                    },
+                    "phase": "active",
+                    "weight": 1.0,
+                    "preserve_sticky_sessions": true
+                }]
+            }
+        })
+    }
+
+    async fn put_policy(base: &str, body: &Value) -> (reqwest::StatusCode, Value) {
+        let response = reqwest::Client::new()
+            .put(format!("{base}/routing-policy"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.bytes().await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn routing_policy_get_put_cas_and_validation() {
+        let (base, shutdown) = start(registrations_backend()).await;
+
+        // Empty initial state: version 0, no document.
+        let (status, empty) = get_json(&base, "/routing-policy").await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(empty["version"], json!(0));
+        assert!(empty["document"].is_null());
+
+        // Valid PUT from version 0 -> 1.
+        let (status, v1) = put_policy(&base, &policy_payload(0, "dgd-v1")).await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(v1["version"], json!(1));
+        assert_eq!(v1["updated_by"], json!("test-suite"));
+        assert!(!v1["digest"].as_str().unwrap().is_empty());
+
+        // GET returns version 1.
+        let (status, fetched) = get_json(&base, "/routing-policy").await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(fetched, v1);
+
+        // Stale CAS at version 0 returns 409 Conflict with PolicyCasConflict JSON.
+        let (status, conflict) = put_policy(&base, &policy_payload(0, "dgd-v2")).await;
+        assert_eq!(status, reqwest::StatusCode::CONFLICT);
+        assert_eq!(
+            conflict,
+            json!({"expected_version": 0, "current_version": 1})
+        );
+
+        // Invalid document (unbound virtual pool / bad weights) returns 400 Bad Request.
+        let mut invalid = policy_payload(1, "dgd-v2");
+        invalid["document"]["virtual_pool_bindings"][0]["weight"] = json!(0.5);
+        let (status, _) = put_policy(&base, &invalid).await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+
+        // Valid PUT from version 1 -> 2.
+        let (status, v2) = put_policy(&base, &policy_payload(1, "dgd-v2")).await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(v2["version"], json!(2));
+        assert_ne!(v2["digest"], v1["digest"]);
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn routing_policy_returns_501_when_unconfigured() {
+        let mut backend = registrations_backend();
+        backend.routing_policy = None;
+        let (base, shutdown) = start(backend).await;
+
+        let (status, _) = get_json(&base, "/routing-policy").await;
+        assert_eq!(status, reqwest::StatusCode::NOT_IMPLEMENTED);
+
+        let (status, _) = put_policy(&base, &policy_payload(0, "dgd-v1")).await;
+        assert_eq!(status, reqwest::StatusCode::NOT_IMPLEMENTED);
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn discovery_client_round_trips_routing_policy_and_cas_conflict() {
+        use dynamo_global_common::{PolicyVersion, PutRoutingPolicyRequest};
+        use dynamo_global_discovery_client::{DiscoveryClientError, RoutingPolicyCache};
+
+        let (base, shutdown) = start(registrations_backend()).await;
+        let client =
+            GlobalDiscoveryClient::new(Url::parse(&base).unwrap(), Duration::from_secs(5)).unwrap();
+
+        let empty = client.routing_policy().await.unwrap();
+        assert_eq!(empty.version, PolicyVersion::INITIAL);
+        assert!(empty.document.is_none());
+
+        let req1: PutRoutingPolicyRequest =
+            serde_json::from_value(policy_payload(0, "dgd-v1")).unwrap();
+        let committed = client.put_routing_policy(&req1).await.unwrap();
+        assert_eq!(committed.version, PolicyVersion(1));
+
+        let err = client.put_routing_policy(&req1).await.unwrap_err();
+        match err {
+            DiscoveryClientError::PolicyConflict { conflict, .. } => {
+                assert_eq!(conflict.expected_version, PolicyVersion(0));
+                assert_eq!(conflict.current_version, PolicyVersion(1));
+            }
+            other => panic!("expected PolicyConflict, got {other}"),
+        }
+
+        let cache = RoutingPolicyCache::spawn(
+            client.clone(),
+            Duration::from_secs(30),
+            shutdown.child_token(),
+        );
+        let loaded = cache.refresh_now().await.unwrap();
+        assert_eq!(loaded, committed);
+
+        shutdown.cancel();
     }
 }

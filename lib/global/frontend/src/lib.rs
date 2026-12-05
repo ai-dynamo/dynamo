@@ -14,6 +14,7 @@
 mod catalog;
 mod discovery;
 mod metrics;
+mod policy;
 mod proxy;
 mod relay;
 mod relay_receiver;
@@ -24,7 +25,8 @@ mod round_trip;
 pub use catalog::PoolSnapshot;
 pub use discovery::discover_pools;
 pub use metrics::{Metrics, affinity_store_ms};
-pub use proxy::{app, app_with_selection_core, serve};
+pub use policy::PolicyController;
+pub use proxy::{app, app_with_policy, app_with_selection_core, serve};
 pub use relay::follow_relays;
 pub use relay_receiver::serve_relay_views;
 pub(crate) use relay_state::RelayPoolState;

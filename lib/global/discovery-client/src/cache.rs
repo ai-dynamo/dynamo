@@ -7,11 +7,16 @@
 //! outage does not drop what a caller already knows.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_global_common::{PoolKey, PoolListing, PoolsResponse, RouterReplica, RoutersResponse};
-use tokio::sync::watch;
+use dynamo_global_common::{
+    PoolKey, PoolListing, PoolsResponse, RouterReplica, RoutersResponse, RoutingPolicyResponse,
+};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::{Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -361,6 +366,177 @@ fn mark_current(freshness: &watch::Sender<Freshness>) -> bool {
         true
     });
     recovered
+}
+
+/// The active routing policy from `GET /routing-policy`, refreshed on an
+/// interval and on demand via [`RoutingPolicyCache::refresh_now`]. A failed
+/// refresh keeps the last known policy and marks freshness stale.
+#[must_use = "dropping the cache stops its refresh task"]
+pub struct RoutingPolicyCache {
+    source: Arc<dyn RoutingPolicySource>,
+    policy_tx: Arc<watch::Sender<RoutingPolicyResponse>>,
+    policy: watch::Receiver<RoutingPolicyResponse>,
+    freshness_tx: Arc<watch::Sender<Freshness>>,
+    freshness: watch::Receiver<Freshness>,
+    refresh_lock: Arc<AsyncMutex<()>>,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl fmt::Debug for RoutingPolicyCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoutingPolicyCache")
+            .field("version", &self.policy.borrow().version)
+            .field("freshness", &*self.freshness.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RoutingPolicyCache {
+    /// Reads `GET /routing-policy` immediately, then every `interval`, until
+    /// `cancel` fires or the cache is dropped.
+    ///
+    /// # Panics
+    ///
+    /// If `interval` is zero.
+    pub fn spawn(
+        client: GlobalDiscoveryClient,
+        interval: Duration,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self::spawn_from(Arc::new(client), interval, cancel)
+    }
+
+    fn spawn_from(
+        source: Arc<dyn RoutingPolicySource>,
+        interval: Duration,
+        cancel: CancellationToken,
+    ) -> Self {
+        let mut ticks = ticks(interval);
+        let (policy_tx, policy_rx) = watch::channel(RoutingPolicyResponse::empty());
+        let (freshness_tx, freshness_rx) = watch::channel(Freshness::Unread);
+        let policy_tx = Arc::new(policy_tx);
+        let freshness_tx = Arc::new(freshness_tx);
+        let refresh_lock = Arc::new(AsyncMutex::new(()));
+
+        let task_source = Arc::clone(&source);
+        let task_policy_tx = Arc::clone(&policy_tx);
+        let task_freshness_tx = Arc::clone(&freshness_tx);
+        let task_lock = Arc::clone(&refresh_lock);
+        let task = tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(async {
+                    loop {
+                        ticks.tick().await;
+                        let _ = refresh_routing_policy(
+                            task_source.as_ref(),
+                            &task_policy_tx,
+                            &task_freshness_tx,
+                            &task_lock,
+                        )
+                        .await;
+                    }
+                })
+                .await;
+        });
+
+        Self {
+            source,
+            policy_tx,
+            policy: policy_rx,
+            freshness_tx,
+            freshness: freshness_rx,
+            refresh_lock,
+            _task: AbortOnDropHandle::new(task),
+        }
+    }
+
+    /// Subscribes to updates to the active [`RoutingPolicyResponse`].
+    pub fn subscribe(&self) -> watch::Receiver<RoutingPolicyResponse> {
+        self.policy.clone()
+    }
+
+    /// Returns the currently cached [`RoutingPolicyResponse`].
+    pub fn current(&self) -> RoutingPolicyResponse {
+        self.policy.borrow().clone()
+    }
+
+    /// Whether the last refresh succeeded.
+    pub fn freshness(&self) -> Freshness {
+        self.freshness.borrow().clone()
+    }
+
+    /// Immediately fetches `GET /routing-policy` from GDS and updates the
+    /// cached snapshot, serialized against background polling.
+    pub async fn refresh_now(&self) -> Result<RoutingPolicyResponse, String> {
+        refresh_routing_policy(
+            self.source.as_ref(),
+            &self.policy_tx,
+            &self.freshness_tx,
+            &self.refresh_lock,
+        )
+        .await
+    }
+}
+
+trait RoutingPolicySource: Send + Sync {
+    fn routing_policy(
+        &self,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<RoutingPolicyResponse, DiscoveryClientError>> + Send + '_>,
+    >;
+}
+
+impl RoutingPolicySource for GlobalDiscoveryClient {
+    fn routing_policy(
+        &self,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<RoutingPolicyResponse, DiscoveryClientError>> + Send + '_>,
+    > {
+        Box::pin(GlobalDiscoveryClient::routing_policy(self))
+    }
+}
+
+async fn refresh_routing_policy(
+    source: &dyn RoutingPolicySource,
+    policy: &watch::Sender<RoutingPolicyResponse>,
+    freshness: &watch::Sender<Freshness>,
+    lock: &AsyncMutex<()>,
+) -> Result<RoutingPolicyResponse, String> {
+    let _guard = lock.lock().await;
+    match source.routing_policy().await {
+        Ok(response) => {
+            let changed = policy.send_if_modified(|current| {
+                if *current == response {
+                    return false;
+                }
+                *current = response.clone();
+                true
+            });
+            if mark_current(freshness) {
+                tracing::info!("reading routing policy again");
+            }
+            if changed {
+                tracing::info!(
+                    version = response.version.as_u64(),
+                    digest = ?response.digest,
+                    "routing policy updated"
+                );
+            }
+            Ok(response)
+        }
+        Err(error) => {
+            let reason = error_chain(&error);
+            if mark_stale(freshness, &reason) {
+                let version = policy.borrow().version.as_u64();
+                tracing::warn!(
+                    error = %reason,
+                    version,
+                    "cannot read routing policy; keeping the last known policy"
+                );
+            }
+            Err(reason)
+        }
+    }
 }
 
 /// Each router as `<id>=<url>`, sorted, so a URL change under the same ID
@@ -721,5 +897,91 @@ mod tests {
         let closed = tokio::time::timeout(Duration::from_secs(5), pools.changed()).await;
         assert!(closed.expect("the channel did not close").is_err());
         assert_eq!(Arc::strong_count(&source.0), 1);
+    }
+
+    #[derive(Clone, Default)]
+    struct FakePolicy(Arc<Mutex<Option<RoutingPolicyResponse>>>);
+
+    impl FakePolicy {
+        fn answer(&self, response: RoutingPolicyResponse) {
+            *self.0.lock().unwrap() = Some(response);
+        }
+
+        fn fail(&self) {
+            *self.0.lock().unwrap() = None;
+        }
+    }
+
+    impl RoutingPolicySource for FakePolicy {
+        fn routing_policy(
+            &self,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<RoutingPolicyResponse, DiscoveryClientError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            let reply = self.0.lock().unwrap().clone();
+            Box::pin(async move {
+                reply.ok_or_else(|| DiscoveryClientError::Status {
+                    url: "http://gds/routing-policy".parse().unwrap(),
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    body: "down".into(),
+                })
+            })
+        }
+    }
+
+    fn policy_response(version: u64, digest: &str) -> RoutingPolicyResponse {
+        RoutingPolicyResponse {
+            version: dynamo_global_common::PolicyVersion(version),
+            document: None,
+            digest: Some(digest.to_owned()),
+            updated_at_ms: Some(version * 1000),
+            updated_by: Some("tester".to_owned()),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routing_policy_cache_polls_refreshes_and_keeps_last_on_outage() {
+        let source = Arc::new(FakePolicy::default());
+        source.answer(policy_response(1, "digest-v1"));
+        let cancel = CancellationToken::new();
+        let cache =
+            RoutingPolicyCache::spawn_from(source.clone(), Duration::from_secs(10), cancel.clone());
+        let mut rx = cache.subscribe();
+
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cache.current().version.as_u64(), 1);
+        assert_eq!(cache.freshness(), Freshness::Current);
+
+        // On-demand refresh_now picks up version 2 without waiting for the 10 s tick.
+        source.answer(policy_response(2, "digest-v2"));
+        let refreshed = cache.refresh_now().await.unwrap();
+        assert_eq!(refreshed.version.as_u64(), 2);
+        assert_eq!(cache.current().digest.as_deref(), Some("digest-v2"));
+        assert_eq!(rx.borrow_and_update().version.as_u64(), 2);
+
+        // Failure keeps version 2 and marks freshness Stale.
+        source.fail();
+        assert!(cache.refresh_now().await.is_err());
+        assert_eq!(cache.current().version.as_u64(), 2);
+        assert!(matches!(cache.freshness(), Freshness::Stale(_)));
+
+        // Recovery updates to version 3 on next tick.
+        source.answer(policy_response(3, "digest-v3"));
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cache.current().version.as_u64(), 3);
+        assert_eq!(cache.freshness(), Freshness::Current);
+
+        cancel.cancel();
     }
 }

@@ -36,6 +36,7 @@ async fn start(store: Arc<RouterStore>) -> (GlobalDiscoveryClient, String, Cance
             routers: store.clone(),
             registrar: Some(pools),
             router_registrar: Some(store),
+            routing_policy: None,
         },
         None,
         cancel.clone(),

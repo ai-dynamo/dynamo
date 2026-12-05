@@ -18,8 +18,8 @@ use dynamo_global_router::{InFlightTracker, Pool};
 use dynamo_metrics::request::generate_log_buckets;
 use dynamo_runtime::metrics::prometheus_names::clamp_u64_to_i64;
 use prometheus::{
-    Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, Opts, Registry,
-    TextEncoder,
+    Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Registry, TextEncoder,
 };
 
 use crate::PoolSnapshot;
@@ -45,6 +45,7 @@ pub struct Metrics {
     time_to_first_byte: HistogramVec,
     duration: HistogramVec,
     in_flight: IntGaugeVec,
+    policy_version: IntGauge,
     /// Present only with `--router-policy affinity`.
     affinity: Option<AffinityCounters>,
     selection: Histogram,
@@ -256,6 +257,13 @@ impl Metrics {
                 &POOL_LABELS,
             ),
         );
+        let policy_version = register(
+            &registry,
+            IntGauge::with_opts(Opts::new(
+                name("policy_version"),
+                "Version of the active dynamic routing policy applied by this replica",
+            )),
+        );
         // Mirrors the local router's `dynamo_router_overhead_*_ms`. Unlabelled:
         // compare selection paths across runs.
         let selection = register(
@@ -278,10 +286,21 @@ impl Metrics {
             time_to_first_byte,
             duration,
             in_flight,
+            policy_version,
             affinity: None,
             selection,
             scrape: Mutex::new(()),
         }
+    }
+
+    /// Returns a cloneable handle to the Prometheus `policy_version` gauge.
+    pub fn policy_version_gauge(&self) -> IntGauge {
+        self.policy_version.clone()
+    }
+
+    /// Sets the active dynamic routing `policy_version` gauge.
+    pub fn set_policy_version(&self, version: u64) {
+        self.policy_version.set(clamp_u64_to_i64(version));
     }
 
     /// Exports the affinity path's metrics, including the degraded path:
