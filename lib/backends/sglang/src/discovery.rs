@@ -5,6 +5,7 @@
 //! Rust-server listener.
 
 use dynamo_backend_common::{DisaggregationMode, DynamoError};
+use pep440_rs::Version;
 
 use crate::client::{self, LocalKvEventSource, NodeMetadata};
 use crate::node::NodeTable;
@@ -128,6 +129,8 @@ pub(crate) struct EngineInfo {
     pub num_reserved_tokens: Option<u32>,
     /// Whether SGLang truncates over-long requests instead of rejecting them.
     pub allow_auto_truncate: bool,
+    /// Whether SGLang applies per-request video sampling (`MediaRef` frame hints).
+    pub applies_video_sampling: bool,
     /// Host-cache tokens published as native offloading capacity.
     pub native_offloading_capacity: Option<u64>,
     /// The engine's KV-event publishers, authoritative even when empty.
@@ -278,6 +281,7 @@ pub(crate) fn engine_info(discovery: Discovery) -> Result<EngineInfo, DynamoErro
             deployment.speculative_algorithm.as_deref(),
         ),
         allow_auto_truncate: server_info.allow_auto_truncate,
+        applies_video_sampling: applies_video_sampling(&server_info.version),
         native_offloading_capacity: hicache_native_offloading_capacity(
             &server_info,
             &deployment,
@@ -285,6 +289,14 @@ pub(crate) fn engine_info(discovery: Discovery) -> Result<EngineInfo, DynamoErro
         ),
         kv_events: kv_events(&deployment),
     })
+}
+
+/// SGLang 1.0.0 is the first release that reads `MediaRef` frame hints; v0.5.23
+/// drops them without an error.
+fn applies_video_sampling(version: &str) -> bool {
+    version
+        .parse::<Version>()
+        .is_ok_and(|version| version >= Version::new([1, 0, 0]))
 }
 
 /// The reported draft-token reserve. Zero is proto3's unset value too, and
@@ -404,6 +416,21 @@ mod tests {
         let mut server = server_info();
         update(&mut server);
         engine_info(parse_discovery(model_info(), server, Vec::new())?)
+    }
+
+    #[test]
+    fn video_sampling_needs_sglang_1_0_0_or_later() {
+        for (version, applies) in [
+            ("1.0.0", true),
+            ("1.0.1+cu130", true),
+            ("1.0.0rc1", false),
+            ("0.5.23", false),
+            ("0.0.0.dev1+gdaba845f5", false),
+            ("", false),
+        ] {
+            let info = info(|server| server.version = version.into()).unwrap();
+            assert_eq!(info.applies_video_sampling, applies, "{version}");
+        }
     }
 
     fn assert_invalid_argument(error: DynamoError, message: &str) {

@@ -32,6 +32,7 @@ fn target<'a>(host: Option<&'a str>, port: Option<u16>) -> Target<'a> {
         bootstrap_port: port,
         prefill_rank: None,
         global_dp_size: 1,
+        applies_video_sampling: true,
     }
 }
 
@@ -468,9 +469,16 @@ fn url(source: &str) -> MultimodalData {
 
 /// One request's media sources, in api.v1's flat list form.
 fn many(sources: &[&str]) -> Option<pb::MediaInput> {
+    items(sources, pb::media_item::Value::Source)
+}
+
+fn items(
+    sources: &[&str],
+    item: impl Fn(String) -> pb::media_item::Value,
+) -> Option<pb::MediaInput> {
     let items = sources.iter().map(|source| pb::OptionalMediaItem {
         item: Some(pb::MediaItem {
-            value: Some(pb::media_item::Value::Source(source.to_string())),
+            value: Some(item(source.to_string())),
         }),
     });
     Some(pb::MediaInput {
@@ -552,22 +560,201 @@ fn unsupported_media_is_refused() {
     }
 }
 
-#[test]
-fn media_io_kwargs_are_refused_only_with_media() {
-    let mut text = request();
-    text.media_io_kwargs = Some(json!({"video": {"fps": 1}}));
-    assert!(build(&text, DisaggregationMode::Aggregated).is_ok());
+const IMAGE: &str = "https://example.com/a.png";
+const VIDEOS: [&str; 2] = ["https://example.com/v1.mp4", "https://example.com/v2.mp4"];
 
-    let mut video = text;
-    video.multi_modal_data = Some(HashMap::from([(
-        "video_url".to_string(),
-        vec![url("https://example.com/v.mp4")],
-    )]));
-    let error = build(&video, DisaggregationMode::Aggregated).unwrap_err();
+fn media_request(kwargs: Value) -> PreprocessedRequest {
+    let mut request = request();
+    request.multi_modal_data = Some(HashMap::from([
+        ("image_url".to_string(), vec![url(IMAGE)]),
+        ("video_url".to_string(), VIDEOS.map(url).to_vec()),
+    ]));
+    request.media_io_kwargs = Some(kwargs);
+    request
+}
+
+#[test]
+fn video_sampling_becomes_hints_on_each_video() {
+    for (kwargs, hints) in [
+        (
+            json!({"video": {"fps": 0.5}}),
+            pb::MediaRef {
+                fps: Some(0.5),
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"video": {"num_frames": 8}}),
+            pb::MediaRef {
+                num_frames: Some(8),
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"video": {"min_frames": 4}}),
+            pb::MediaRef {
+                min_frames: Some(4),
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"video": {"max_frames": 16}}),
+            pb::MediaRef {
+                max_frames: Some(16),
+                ..Default::default()
+            },
+        ),
+        (
+            json!({"video": {"max_tokens_per_frame": 64}}),
+            pb::MediaRef {
+                max_tokens_per_frame: Some(64),
+                ..Default::default()
+            },
+        ),
+        // SGLang refuses these values; the sidecar passes them unchanged.
+        (
+            json!({"video": {"fps": -1, "num_frames": 0, "max_tokens_per_frame": 0}}),
+            pb::MediaRef {
+                fps: Some(-1.0),
+                num_frames: Some(0),
+                max_tokens_per_frame: Some(0),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mapped = build(
+            &media_request(kwargs.clone()),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap();
+        let refs = items(&VIDEOS, |url| {
+            pb::media_item::Value::Ref(pb::MediaRef {
+                url,
+                ..hints.clone()
+            })
+        });
+        assert_eq!(mapped.video_data, refs, "{kwargs}");
+        assert_eq!(mapped.image_data, many(&[IMAGE]), "{kwargs}");
+    }
+}
+
+#[test]
+fn media_io_kwargs_without_video_sampling_keep_bare_sources() {
+    for kwargs in [
+        json!({"video": {}}),
+        json!({"image": {}, "audio": {}}),
+        json!({"video": {"fps": null}}),
+        json!({"image": null, "video": null}),
+    ] {
+        let mapped = build(
+            &media_request(kwargs.clone()),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap();
+        assert_eq!(mapped.video_data, many(&VIDEOS), "{kwargs}");
+        assert_eq!(mapped.image_data, many(&[IMAGE]), "{kwargs}");
+    }
+}
+
+#[test]
+fn video_sampling_leaves_text_and_image_requests_unchanged() {
+    let plain = build(&request(), DisaggregationMode::Aggregated).unwrap();
+    let mut text = request();
+    text.media_io_kwargs = Some(json!({"video": {"fps": "1"}, "vision": {}}));
+    assert_eq!(build(&text, DisaggregationMode::Aggregated).unwrap(), plain);
+
+    let mut image = request();
+    image.multi_modal_data = Some(HashMap::from([("image_url".to_string(), vec![url(IMAGE)])]));
+    image.media_io_kwargs = Some(json!({"video": {"fps": 1}}));
+    let mapped = build(&image, DisaggregationMode::Aggregated).unwrap();
+    assert_eq!(mapped.image_data, many(&[IMAGE]));
+    assert_eq!(mapped.video_data, None);
+}
+
+#[test]
+fn video_sampling_is_refused_by_sglang_that_ignores_it() {
+    let old = |request: &PreprocessedRequest| {
+        let target = Target {
+            applies_video_sampling: false,
+            ..target(None, None)
+        };
+        build_generate_request(request, "rid", DisaggregationMode::Aggregated, target)
+            .map(|(generate, _)| generate)
+    };
+    let error = old(&media_request(json!({"video": {"num_frames": 8}}))).unwrap_err();
     assert_eq!(
         error.public_message(),
-        Some("media_io_kwargs are not supported by SGLang's native Generate RPC")
+        Some("media_io_kwargs video sampling needs SGLang 1.0.0 or later; older SGLang ignores it")
     );
+    assert_invalid(error, "SGLang 1.0.0 or later");
+
+    let mapped = old(&media_request(json!({"video": {}, "image": {}}))).unwrap();
+    assert_eq!(mapped.video_data, many(&VIDEOS));
+    let mut image = request();
+    image.multi_modal_data = Some(HashMap::from([("image_url".to_string(), vec![url(IMAGE)])]));
+    image.media_io_kwargs = Some(json!({"video": {"fps": 1}}));
+    assert_eq!(old(&image).unwrap().image_data, many(&[IMAGE]));
+}
+
+#[test]
+fn invalid_media_io_kwargs_are_refused_with_the_accepted_format() {
+    for (kwargs, diagnostic) in [
+        (
+            json!({"video": {"strict": true}}),
+            "unknown field `strict`, expected one of `fps`, `num_frames`, `min_frames`, `max_frames`, `max_tokens_per_frame`",
+        ),
+        (
+            json!({"video": {"num_frames": "8"}}),
+            "invalid type: string \"8\", expected i64",
+        ),
+        (
+            json!({"video": {"num_frames": 1.5}}),
+            "invalid type: floating point `1.5`, expected i64",
+        ),
+        (
+            json!({"video": {"max_tokens_per_frame": "64"}}),
+            "invalid type: string \"64\", expected i64",
+        ),
+        (
+            json!([]),
+            "expected an object of per-modality objects or nulls",
+        ),
+        (
+            json!({"video": [2, 8, 4, 16]}),
+            "expected an object of per-modality objects or nulls",
+        ),
+        (
+            json!({"image": {"limits": 1}}),
+            "unknown field `limits`, there are no fields",
+        ),
+        (
+            json!({"audio": {"sample_rate": 16000}}),
+            "unknown field `sample_rate`, there are no fields",
+        ),
+        (
+            json!({"vision": {}}),
+            "unknown field `vision`, expected one of `image`, `video`, `audio`",
+        ),
+    ] {
+        let error = build(
+            &media_request(kwargs.clone()),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.public_message(),
+            Some(MEDIA_IO_KWARGS_FORMAT),
+            "{kwargs}"
+        );
+        assert_eq!(
+            error.message(),
+            format!("invalid media_io_kwargs: {diagnostic}")
+        );
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+    }
 }
 
 #[test]
@@ -924,6 +1111,7 @@ fn ranked(rank: Option<u32>, port: u16, size: u32) -> Target<'static> {
         bootstrap_port: Some(port),
         prefill_rank: rank,
         global_dp_size: size,
+        applies_video_sampling: true,
     }
 }
 
