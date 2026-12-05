@@ -13,7 +13,7 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -1842,6 +1842,8 @@ impl QuicResponseClientPool {
         match self.connect(&key).await {
             Ok(connection) => {
                 entry.current.store(Some(connection.clone()));
+                let retirement = ClientBundleRetirement::new(&entry, &connection);
+                tokio::spawn(retirement.wait_for_close());
                 Ok(connection)
             }
             Err(error) => {
@@ -1971,6 +1973,39 @@ impl QuicResponseClientPool {
             endpoints.push(quinn::Endpoint::client(bind)?);
         }
         Ok(endpoints)
+    }
+}
+
+/// Retires this publication when its connection closes or its owning runtime
+/// drops the task. Construct it before spawning so cancellation before the
+/// first poll also releases the cached endpoints.
+struct ClientBundleRetirement {
+    entry: Weak<ClientPoolEntry>,
+    bundle: Weak<ClientConnectionBundle>,
+    connection: quinn::Connection,
+}
+
+impl ClientBundleRetirement {
+    fn new(entry: &Arc<ClientPoolEntry>, bundle: &Arc<ClientConnectionBundle>) -> Self {
+        Self {
+            entry: Arc::downgrade(entry),
+            bundle: Arc::downgrade(bundle),
+            // A lane failure closes all the physical connections.
+            connection: bundle.connections[0].clone(),
+        }
+    }
+
+    async fn wait_for_close(self) {
+        self.connection.closed().await;
+    }
+}
+
+impl Drop for ClientBundleRetirement {
+    fn drop(&mut self) {
+        if let (Some(entry), Some(bundle)) = (self.entry.upgrade(), self.bundle.upgrade()) {
+            // A reconnect may already have published its replacement.
+            entry.current.compare_and_swap(&Some(bundle), None);
+        }
     }
 }
 
@@ -3076,6 +3111,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_frontend_releases_cached_client_endpoints_without_reconnect() {
+        let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
+        let pool = test_pool();
+        let context = PipelineContext::new(());
+        let registered = server.register_response(context.context());
+        let (info, provider) = registered.into_parts();
+        let mut sender = pool.sender(context.context(), info).await.unwrap();
+        sender.send_prologue(None).await.unwrap();
+        let _receiver = provider.await.unwrap().unwrap();
+
+        let bundle = only_bundle(&pool);
+        assert_eq!(
+            bundle._endpoints.len(),
+            BULK_CONNECTIONS + PRIORITY_CONNECTIONS
+        );
+        let retired_bundle = Arc::downgrade(&bundle);
+        let retired_endpoints = Arc::downgrade(&bundle._endpoints);
+        drop(bundle);
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), context.context().killed())
+            .await
+            .expect("frontend shutdown should fail the client bundle");
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while retired_bundle.upgrade().is_some() || retired_endpoints.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a failed frontend must release its cached bundle without another request");
+    }
+
+    #[tokio::test]
+    async fn closed_bundle_is_retired_when_published_after_connection_failure() {
+        let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
+        let pool = test_pool();
+        let key = ConnectionKey {
+            address: server.advertised_address.to_string(),
+            frontend_id: server.frontend_id.clone(),
+            certificate_sha256: server.certificate_sha256.clone(),
+            runtime: tokio::runtime::Handle::current().id(),
+        };
+        let bundle = pool.connect(&key).await.unwrap();
+        bundle.connections[0].close(CLOSE_CODE_INVARIANT, b"failure before publication");
+        bundle.connections[0].closed().await;
+
+        let entry = Arc::new(ClientPoolEntry::new());
+        entry.current.store(Some(bundle.clone()));
+        ClientBundleRetirement::new(&entry, &bundle)
+            .wait_for_close()
+            .await;
+        assert!(entry.current.load().is_none());
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn delayed_bundle_retirement_preserves_replacement_and_healthy_reuse() {
+        let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
+        let pool = test_pool();
+        let key = ConnectionKey {
+            address: server.advertised_address.to_string(),
+            frontend_id: server.frontend_id.clone(),
+            certificate_sha256: server.certificate_sha256.clone(),
+            runtime: tokio::runtime::Handle::current().id(),
+        };
+        let old = pool.connection(key.clone()).await.unwrap();
+        let entry = pool.connections.get(&key).unwrap().clone();
+        let delayed_retirement = ClientBundleRetirement::new(&entry, &old);
+        old.connections[0].close(CLOSE_CODE_INVARIANT, b"old generation failed");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while old.is_healthy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("lane failure should mark the old bundle unhealthy");
+
+        let replacement = pool.connection(key.clone()).await.unwrap();
+        assert!(!Arc::ptr_eq(&old, &replacement));
+        delayed_retirement.wait_for_close().await;
+        let cached = entry.current.load_full().unwrap();
+        assert!(Arc::ptr_eq(&cached, &replacement));
+        let reused = pool.connection(key).await.unwrap();
+        assert!(Arc::ptr_eq(&reused, &replacement));
+        assert!(replacement.is_healthy());
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
     async fn physical_connection_failure_kills_all_and_reconnects_once() {
         let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
         let pool = Arc::new(test_pool());
@@ -3209,8 +3334,14 @@ mod tests {
             .find(|bundle| !Arc::ptr_eq(bundle, &first_bundle))
             .unwrap();
 
+        let first_endpoints = Arc::downgrade(&first_bundle._endpoints);
+        drop(first_bundle);
         drop((first, second));
         first_runtime.shutdown_timeout(Duration::from_secs(5));
+        assert!(
+            first_endpoints.upgrade().is_none(),
+            "an idle pool retained stopped runtime endpoints"
+        );
         assert!(second_bundle.is_healthy());
 
         pool.next_prune_ms.store(0, Ordering::Relaxed);
