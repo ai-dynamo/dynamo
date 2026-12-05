@@ -1721,6 +1721,8 @@ mod tests {
 
         state.up.store(false, Ordering::SeqCst);
         state.lost.notify_one();
+        // The host withdraws the card first and cleans the engine up last, with
+        // the dispatch entry removed in between, so wait for the cleanup too.
         tokio::time::timeout(Duration::from_secs(10), async {
             while !drt
                 .discovery()
@@ -1728,12 +1730,13 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+                || state.cleanups.load(Ordering::SeqCst) == 0
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("a lost policy must leave discovery");
+        .expect("a lost policy must leave discovery and be cleaned up");
         assert_eq!(state.cleanups.load(Ordering::SeqCst), 1);
         let Err(rejected) = action_session(&dispatch, frames).await else {
             panic!("a lost policy must not serve");
