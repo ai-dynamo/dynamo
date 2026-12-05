@@ -16,7 +16,6 @@ from dynamo.sglang.request_handlers.llm.decode_handler import (
     _validate_stop_token_ids,
 )
 from dynamo.sglang.request_handlers.llm.mm_disagg_utils import reject_unconsumed_media
-from dynamo.sglang.request_handlers.nvtx_stages import observe_first_output
 from dynamo.sglang.thinking_budget import thinking_budget_requested
 
 
@@ -106,14 +105,17 @@ class DiffusionWorkerHandler(DecodeWorkerHandler):
                 external_trace_header=trace_header,
                 rid=trace_id,
             )
-            async_gen = observe_first_output(async_gen, nvtx_stages)
 
             # Process stream output (token-based or text-based)
             if not self.use_sglang_tokenizer:
-                async for out in self._process_token_stream(async_gen, context):
+                async for out in self._process_token_stream(
+                    async_gen, context, nvtx_stages=nvtx_stages
+                ):
                     yield out
             else:
-                async for out in self._process_text_stream(async_gen, context):
+                async for out in self._process_text_stream(
+                    async_gen, context, nvtx_stages=nvtx_stages
+                ):
                     yield out
         finally:
             nvtx_stages.close()

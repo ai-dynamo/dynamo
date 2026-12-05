@@ -103,11 +103,34 @@ class _Engine:
         return stream()
 
 
+def _chunk(output_ids: list[int], finish_reason: Any = None) -> dict[str, Any]:
+    """One SGLang stream_output chunk."""
+    return {
+        "output_ids": output_ids,
+        "meta_info": {"id": _ENGINE_RID, "finish_reason": finish_reason},
+    }
+
+
+_STOP = {"type": "length", "length": 1}
+
+
+@asynccontextmanager
+async def _no_cancellation_monitor(*args, **kwargs):
+    task = asyncio.create_task(asyncio.Event().wait())
+    try:
+        yield task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def _stub_common(handler: Any) -> None:
     handler._get_input_param = lambda request: {"input_ids": [1, 2, 3]}
     handler._resolve_lora = lambda request: None
     handler._priority_kwargs = lambda priority: {}
     handler.enable_trace = False
+    handler.shutdown_event = None
+    handler._cancellation_monitor = _no_cancellation_monitor
 
 
 def _decode_handler(engine: Any, mode: DisaggregationMode, monkeypatch):
@@ -127,12 +150,6 @@ def _decode_handler(engine: Any, mode: DisaggregationMode, monkeypatch):
     handler._build_sampling_params = lambda request: {"max_new_tokens": 1}
     handler._build_logprob_kwargs = lambda request: {}
     handler._metadata_uploader_from_request = lambda request: None
-
-    async def passthrough(stream, context, *args, **kwargs):
-        async for chunk in stream:
-            yield chunk
-
-    handler._process_token_stream = passthrough
     return handler
 
 
@@ -156,7 +173,7 @@ _DISAGG_REQUEST = {
 async def test_decode_handler_ranges_wrap_engine_call(
     nvtx_log, monkeypatch, mode, role, request_body
 ):
-    engine = _Engine(nvtx_log, [{"token_ids": [1]}, {"token_ids": [2]}])
+    engine = _Engine(nvtx_log, [_chunk([1]), _chunk([2], _STOP)])
     handler = _decode_handler(engine, mode, monkeypatch)
     prepare = f"worker.handler.prepare:{role}"
     first = f"worker.engine.first_output:{role}"
@@ -249,51 +266,43 @@ async def test_prefill_handler_ranges_end_on_early_close(nvtx_log, monkeypatch):
         (DisaggregationMode.DECODE, "decode", _DISAGG_REQUEST),
     ],
 )
-async def test_decode_first_output_ends_before_response_processing(
+async def test_decode_first_output_ends_before_metadata_upload(
     nvtx_log, monkeypatch, mode, role, request_body
 ):
-    # An empty first chunk is dropped by the processor and the next one is held
-    # back, as a metadata upload would, so neither may delay first_output.
-    engine = _Engine(nvtx_log, [{"token_ids": []}, {"token_ids": [1]}])
+    # The empty chunk is skipped and the terminal one waits on a metadata upload;
+    # neither may count as engine latency.
+    engine = _Engine(nvtx_log, [_chunk([]), _chunk([1], _STOP)])
     handler = _decode_handler(engine, mode, monkeypatch)
     first = f"worker.engine.first_output:{role}"
-    log_at_first_raw_chunk: list[tuple] = []
+    log_at_upload: list[tuple] = []
 
-    async def slow_processor(stream, context, *args, **kwargs):
-        async for chunk in stream:
-            if not log_at_first_raw_chunk:
-                log_at_first_raw_chunk.extend(nvtx_log)
-            if chunk["token_ids"]:
-                await asyncio.sleep(0)
-                yield chunk
+    async def upload_choice(index, meta_info):
+        log_at_upload.extend(nvtx_log)
 
-    handler._process_token_stream = slow_processor
+    handler._metadata_uploader_from_request = lambda request: SimpleNamespace(
+        upload_choice=upload_choice
+    )
 
     outputs = [out async for out in handler.generate(dict(request_body), _context())]
 
-    assert outputs == [{"token_ids": [1]}]
-    assert log_at_first_raw_chunk[-1] == ("end", first, "request-id")
+    assert [out["token_ids"] for out in outputs] == [[1]]
+    assert log_at_upload[-1] == ("end", first, "request-id")
     assert nvtx_log.count(("end", first, "request-id")) == 1
 
 
 @pytest.mark.asyncio
 async def test_diffusion_handler_ranges_wrap_engine_call(nvtx_log):
-    engine = _Engine(nvtx_log, [{"token_ids": [1]}])
+    engine = _Engine(nvtx_log, [_chunk([1], _STOP)])
     handler = DiffusionWorkerHandler.__new__(DiffusionWorkerHandler)
     handler.engine = engine
+    handler.serving_mode = DisaggregationMode.AGGREGATED
     handler.use_sglang_tokenizer = False
     _stub_common(handler)
     handler._build_sampling_params = lambda request: {"max_new_tokens": 1}
 
-    async def passthrough(stream, context, *args, **kwargs):
-        async for chunk in stream:
-            yield chunk
-
-    handler._process_token_stream = passthrough
-
     outputs = [out async for out in handler.generate({}, _context())]
 
-    assert outputs == [{"token_ids": [1]}]
+    assert [out["token_ids"] for out in outputs] == [[1]]
     prepare = "worker.handler.prepare:aggregated"
     first = "worker.engine.first_output:aggregated"
     assert engine.log_at_call == [

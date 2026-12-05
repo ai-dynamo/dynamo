@@ -56,7 +56,6 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
-from dynamo.sglang.request_handlers.nvtx_stages import observe_first_output
 from dynamo.sglang.request_utils import request_cache_salt
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
@@ -860,7 +859,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 # engine on first iteration, so a rejected request opens no
                 # engine range.
                 nvtx_stages.engine_start(sglang_request_id)
-                stream = observe_first_output(stream, nvtx_stages)
                 if self.serving_mode == DisaggregationMode.DECODE:
                     request.pop("token_ids", None)
                     input_param.clear()
@@ -873,6 +871,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     report_kv_cache_hit=not _has_parallel_prefix_warmup(
                         native_sampling_params
                     ),
+                    nvtx_stages=nvtx_stages,
                 ):
                     yield output
                 return
@@ -967,7 +966,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     **agent_session_kwargs(self.engine, request),
                     **kv_hint_kwargs(self.engine, request),
                 )
-                decode = observe_first_output(decode, nvtx_stages)
                 request.pop("token_ids", None)
                 input_param.clear()
                 if not self.use_sglang_tokenizer:
@@ -983,6 +981,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         report_kv_cache_hit=not _has_parallel_prefix_warmup(
                             sampling_params
                         ),
+                        nvtx_stages=nvtx_stages,
                     ):
                         yield out
                 else:
@@ -993,6 +992,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         user_stop_token_ids=user_stop_token_ids,
                         metadata_uploader=metadata_uploader,
                         submitted_request_id=submitted_request_id,
+                        nvtx_stages=nvtx_stages,
                     ):
                         yield out
             else:
@@ -1074,7 +1074,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     **agent_session_kwargs(self.engine, request),
                     **kv_hint_kwargs(self.engine, request),
                 )
-                agg = observe_first_output(agg, nvtx_stages)
                 if not self.use_sglang_tokenizer:
                     async for out in self._process_token_stream(
                         agg,
@@ -1088,6 +1087,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         report_kv_cache_hit=not _has_parallel_prefix_warmup(
                             sampling_params
                         ),
+                        nvtx_stages=nvtx_stages,
                     ):
                         yield out
                 else:
@@ -1098,6 +1098,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         user_stop_token_ids=user_stop_token_ids,
                         metadata_uploader=metadata_uploader,
                         submitted_request_id=submitted_request_id,
+                        nvtx_stages=nvtx_stages,
                     ):
                         yield out
         finally:
@@ -1111,6 +1112,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         internal_request_id: str | None = None,
         response_request_id: str | list[str] | None = None,
         report_kv_cache_hit: bool = True,
+        nvtx_stages: Any = _nvtx.NO_STAGES,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Forward opaque SGLang chunks while retaining engine cancellation."""
         request_id_future: asyncio.Future[str] = asyncio.Future()
@@ -1144,6 +1146,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     native_response.get("output_ids") or native_response.get("text")
                 ):
                     first_output_seen = True
+                    nvtx_stages.first_output()
                     context.notify_first_token()
                 if response_request_id is not None and isinstance(meta_info, dict):
                     engine_response_id = meta_info.get("id")
@@ -1201,6 +1204,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         report_kv_cache_hit: bool = True,
         prompt_logprobs_count: int | None = None,
         completion_logprobs_count: int | None = None,
+        nvtx_stages: Any = _nvtx.NO_STAGES,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Process token-based stream output.
 
@@ -1278,6 +1282,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
                 if output_ids and not first_output_seen:
                     first_output_seen = True
+                    nvtx_stages.first_output()
                     context.notify_first_token()
 
                 # Pass through disjoint token segments directly
@@ -1358,6 +1363,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         user_stop_token_ids: set[int] | None = None,
         metadata_uploader: MetadataUploader | None = None,
         submitted_request_id: str | None = None,
+        nvtx_stages: Any = _nvtx.NO_STAGES,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Process text-based stream output in OpenAI format.
 
@@ -1428,6 +1434,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     finish_reason_type = None
                 if res.get("output_ids") and not first_output_seen:
                     first_output_seen = True
+                    nvtx_stages.first_output()
                     context.notify_first_token()
 
                 choice_data = {

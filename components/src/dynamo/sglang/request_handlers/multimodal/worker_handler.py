@@ -24,7 +24,6 @@ from dynamo.sglang.protocol import (
     SglangMultimodalRequest,
 )
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
-from dynamo.sglang.request_handlers.nvtx_stages import observe_first_output
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
     thinking_budget_requested,
@@ -231,7 +230,9 @@ class StreamProcessor:
     """Unified stream processing for SGLang responses"""
 
     @staticmethod
-    async def process_sglang_stream(stream_source) -> AsyncIterator[str]:
+    async def process_sglang_stream(
+        stream_source, nvtx_stages: Any = _nvtx.NO_STAGES
+    ) -> AsyncIterator[str]:
         """Process SGLang stream output.
 
         With stream_output=True (enforced by Dynamo), SGLang sends disjoint segments
@@ -240,7 +241,9 @@ class StreamProcessor:
         received_output = False
         try:
             async for res in stream_source:
-                received_output = True
+                if not received_output:
+                    received_output = True
+                    nvtx_stages.first_output()
                 try:
                     # With stream_output=True, output_ids contains only new tokens (disjoint)
                     output_ids = res.get("output_ids", [])
@@ -651,14 +654,15 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             external_trace_header=trace_header,
             rid=engine_rid,
         )
-        decode_stream = observe_first_output(decode_stream, nvtx_stages)
         del input_ids, request_data
         request.request.token_ids = []
 
         rng_first = _nvtx.start_range("mm:dec:first_token", color="purple")
         first_token = True
         try:
-            async for output in StreamProcessor.process_sglang_stream(decode_stream):
+            async for output in StreamProcessor.process_sglang_stream(
+                decode_stream, nvtx_stages
+            ):
                 if first_token:
                     end_ttft()
                     _nvtx.end_range(rng_first)
@@ -728,12 +732,13 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
 
             nvtx_stages.engine_start(gen_params["rid"])
             agg_stream = await self.engine.async_generate(**gen_params)
-            agg_stream = observe_first_output(agg_stream, nvtx_stages)
 
             rng_first = _nvtx.start_range("mm:dec:first_token", color="purple")
             first_token = True
             try:
-                async for output in StreamProcessor.process_sglang_stream(agg_stream):
+                async for output in StreamProcessor.process_sglang_stream(
+                    agg_stream, nvtx_stages
+                ):
                     if first_token:
                         if tensor_id is not None:
                             self.embeddings_processor.release_embeddings(tensor_id)
@@ -878,7 +883,6 @@ class MultimodalPrefillWorkerHandler(
             # on its first read.
             nvtx_stages.end_prepare(rid)
             nvtx_stages.start_first_output()
-            results = observe_first_output(results, nvtx_stages)
             consumer_owns_tensor = asyncio.Event()
             request_started = asyncio.Event()
             task: asyncio.Task[Any] | None = None
@@ -891,6 +895,7 @@ class MultimodalPrefillWorkerHandler(
                         context,
                         consumer_owns_tensor,
                         request_started,
+                        nvtx_stages=nvtx_stages,
                     )
                 )
                 self._consume_tasks.add(task)
@@ -1135,6 +1140,7 @@ class MultimodalPrefillWorkerHandler(
         context: Context,
         owns_tensor: asyncio.Event,
         request_started: asyncio.Event,
+        nvtx_stages: Any = _nvtx.NO_STAGES,
     ) -> None:
         """Consume prefill output while honoring request cancellation."""
         released = False
@@ -1143,6 +1149,11 @@ class MultimodalPrefillWorkerHandler(
         next_result_task: asyncio.Task[Any] | None = None
         registration_task: asyncio.Task[None] | None = None
         pre_registration_cancellation: asyncio.Future[Any] | None = None
+
+        async def read_first_result() -> Any:
+            result = await anext(results)
+            nvtx_stages.first_output()
+            return result
 
         def process_result(result: dict[str, Any]) -> None:
             nonlocal released
@@ -1155,7 +1166,7 @@ class MultimodalPrefillWorkerHandler(
             registration_task = asyncio.create_task(
                 self._wait_for_request_registration(rid)
             )
-            first_result_task = asyncio.create_task(anext(results))
+            first_result_task = asyncio.create_task(read_first_result())
             pre_registration_cancellation = context.async_killed_or_stopped()
 
             first_result: Any = None
