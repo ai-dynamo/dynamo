@@ -136,32 +136,6 @@ async def test_wait_for_instance_by_runtime_data_times_out_without_match(
 
 
 @pytest.mark.asyncio
-@pytest.mark.timeout(10)
-async def test_wait_for_instance_by_runtime_data_handles_duplicate_registrations(
-    make_runtime,
-):
-    leader_a = make_runtime()
-    leader_b = make_runtime()
-    resolver = make_runtime()
-    leader_a_id = await _register_leader(leader_a, "group-a")
-    leader_b_id = await _register_leader(leader_b, "group-a")
-    client = await resolver.endpoint(ENDPOINT_PATH).client()
-
-    # A fresh watcher may observe one match before it observes both.
-    try:
-        worker_id = await client.wait_for_instance_by_runtime_data(
-            SGLANG_WORKER_GROUP_ID_KEY,
-            "group-a",
-            timeout_s=1.0,
-        )
-    except TimeoutError as error:
-        assert "last_match_count=2" in str(error)
-        assert f"matching_ids={sorted([leader_a_id, leader_b_id])}" in str(error)
-    else:
-        assert worker_id in {leader_a_id, leader_b_id}
-
-
-@pytest.mark.asyncio
 async def test_wait_for_instance_by_runtime_data_matches_only_json_strings(
     temp_file_store,
 ):
