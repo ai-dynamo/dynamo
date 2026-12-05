@@ -104,6 +104,12 @@ frontend process to trade one CPU core for each NIXL agent for that latency.
 
 ## Requirements and Limitations
 
+- Each HTTP(S) media download is limited to 64 MiB of encoded data. The frontend
+  rejects an oversized `Content-Length` before buffering the body and enforces
+  the same limit while reading chunked responses. Decoded image and video
+  allocation limits apply separately.
+- Media downloads connect directly to the origin. The download client ignores
+  `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` environment variables.
 - The published `nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.4.0` image installs
   NIXL wheels but does not expose the native NIXL and UCX libraries and plugins
   required by the Rust frontend. It cannot run frontend media decoding as
