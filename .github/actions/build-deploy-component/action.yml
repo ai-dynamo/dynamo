@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: 'Build Deploy Component'
-description: 'Build and push a deploy component container (operator or power-agent)'
+description: 'Build and push a deploy component container (operator, power-agent or global-discovery-mcs)'
 
 inputs:
   component:
-    description: 'Component to build: operator or power-agent'
+    description: 'Component to build: operator, power-agent or global-discovery-mcs'
     required: true
   image_tag:
     description: 'Image tag to apply to built images'
@@ -110,14 +110,18 @@ runs:
     - name: Determine build settings
       id: settings
       shell: bash
+      env:
+        COMPONENT: ${{ inputs.component }}
+        TARGET: ${{ inputs.target }}
       run: |
-        if [[ "${{ inputs.component }}" == "operator" ]]; then
-          echo "build_platforms=linux/amd64,linux/arm64" >> $GITHUB_OUTPUT
-        else
-          echo "build_platforms=linux/amd64" >> $GITHUB_OUTPUT
-        fi
+        case "${COMPONENT}" in
+          operator|global-discovery-mcs)
+            echo "build_platforms=linux/amd64,linux/arm64" >> $GITHUB_OUTPUT ;;
+          *)
+            echo "build_platforms=linux/amd64" >> $GITHUB_OUTPUT ;;
+        esac
         # Compliance /legal + /sboms are captured on a single platform: the
-        # operator's Go-only build is arch-invariant.
+        # Go-only builds of operator and global-discovery-mcs are arch-invariant.
         echo "compliance_platform=linux/amd64" >> $GITHUB_OUTPUT
         # Per-component inline-compliance baseline *stem* + whether to run the
         # inline license/SBOM stages. The licenses stage appends
@@ -127,10 +131,12 @@ runs:
         # shipped, /legal-bearing stage. power-agent has no baseline.
         BASELINE_STEM=""
         RUN_COMPLIANCE=""
-        case "${{ inputs.component }}" in
-          operator)
+        # Both run on nvcr.io/nvidia/distroless/go:v4.2.1, so they share its
+        # baseline.
+        case "${COMPONENT}" in
+          operator|global-discovery-mcs)
             BASELINE_STEM="go@f68eec2e"
-            [[ -z "${{ inputs.target }}" ]] && RUN_COMPLIANCE="true" ;;
+            [[ -z "${TARGET}" ]] && RUN_COMPLIANCE="true" ;;
         esac
         echo "baseline_stem=${BASELINE_STEM}" >> $GITHUB_OUTPUT
         echo "run_compliance=${RUN_COMPLIANCE}" >> $GITHUB_OUTPUT
@@ -186,7 +192,7 @@ runs:
         fi
 
         BUILD_ARGS=("--build-arg" "DOCKER_PROXY=${ECR_REGISTRY}/dockerhub/")
-        # Inline-compliance build args (operator). BASELINE_SBOM_FILE
+        # Inline-compliance build args (operator, global-discovery-mcs). BASELINE_SBOM_FILE
         # is the per-arch baseline *stem*; the licenses stage appends
         # -${TARGETARCH}.cdx.json to subtract each arch's own floor (mirrors
         # container/context.yaml). Empty stem (power-agent) → no compliance.
@@ -201,7 +207,7 @@ runs:
           fi
         done <<< "${{ inputs.extra_build_args }}"
 
-        # operator consumes the `compliance` context for its inline
+        # operator and global-discovery-mcs consume the `compliance` context for their inline
         # license/SBOM stage (COPY --from=compliance). power-agent has no
         # baseline, so run_compliance is false there and this stays empty.
         BUILD_CONTEXT_FLAG=""
