@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"slices"
 
 	deploymentcapnpv1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/deployment/v1"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
@@ -35,7 +34,7 @@ func projectModels(intent ModelProjectionInput) ([]*ModelProjection, error) {
 		return nil, fmt.Errorf("%w: LPU-only workloads require exactly one lpuUnits entry per model; this bundle has %d",
 			ErrUnsupportedRuntime, build.lpuUnits.Len())
 	}
-	units, localPartitionIDs, err := selectRemoteUnits(intent.LocalPartitions, intent.Pipeline, build.lpuUnits)
+	units, localPartitionIDs, cyborgPartitions, err := selectRemoteUnits(intent.LocalPartitions, intent.Pipeline, build.lpuUnits)
 	if err != nil {
 		return nil, err
 	}
@@ -76,11 +75,6 @@ func projectModels(intent ModelProjectionInput) ([]*ModelProjection, error) {
 				Requirement:     requirement,
 			})
 		}
-	}
-
-	cyborgPartitions, err := projectCyborgPartitions(build.lpuUnits, localPartitionIDs)
-	if err != nil {
-		return nil, err
 	}
 
 	// Bound the request and the local selection before runtime expansion. Only a local selection may leave no remote partition.
@@ -129,33 +123,6 @@ func projectModels(intent ModelProjectionInput) ([]*ModelProjection, error) {
 		})
 	}
 	return projections, nil
-}
-
-// projectCyborgPartitions returns, for each unit of the build in its order, the
-// number of scheduler partitions that the request has for it. A unit is one
-// Cyborg partition. A unit whose root is in localPartitionIDs runs on the Cyborg
-// GPU and has no scheduler partition; each other unit has one for each reservation.
-func projectCyborgPartitions(units deploymentcapnpv1.LpuUnit_List, localPartitionIDs []int) ([]int, error) {
-	partitions := make([]int, 0, units.Len())
-	for i := range units.Len() {
-		reservations, err := units.At(i).Reservations()
-		if err != nil {
-			return nil, fmt.Errorf("reading unit reservations: %w", err)
-		}
-		// selectRemoteUnits has checked the root of each unit of a build with a local selection.
-		if len(localPartitionIDs) > 0 {
-			ids, err := reservations.At(0).PartitionIds()
-			if err != nil {
-				return nil, fmt.Errorf("reading unit members: %w", err)
-			}
-			if slices.Contains(localPartitionIDs, int(ids.At(0))) {
-				partitions = append(partitions, 0)
-				continue
-			}
-		}
-		partitions = append(partitions, reservations.Len())
-	}
-	return partitions, nil
 }
 
 // partitionID names the scheduler partition at index within one model's request.
