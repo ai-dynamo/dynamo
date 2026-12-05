@@ -427,6 +427,8 @@ trtllm_configs = {
         model="Qwen/Qwen3-VL-2B-Instruct",
         frontend_port=DefaultPort.FRONTEND.value,
         timeout=1500,
+        health_check_workers=True,
+        health_check_worker_count=3,
         request_payloads=[
             multimodal_payload_default(
                 text="Describe what you see in this image.",
@@ -741,6 +743,20 @@ trtllm_configs = {
     ),
 }
 
+# Exercise the eight-GPU launcher's worker wiring with CI's one-GPU model.
+trtllm_configs["epd_disagg_multimodal"] = dataclasses.replace(
+    trtllm_configs["epd_multimodal"],
+    name="epd_disagg_multimodal",
+    script_name="epd_disagg.sh",
+    env={
+        **trtllm_configs["epd_multimodal"].env,
+        "PREFILL_ENGINE_ARGS": os.path.join(qwen3_vl_engine_config_dir, "prefill.yaml"),
+        "DECODE_ENGINE_ARGS": os.path.join(qwen3_vl_engine_config_dir, "decode.yaml"),
+        "ENCODE_ENGINE_ARGS": os.path.join(qwen3_vl_engine_config_dir, "encode.yaml"),
+        "TRTLLM_WORKER_STARTUP_TIMEOUT": "300",
+    },
+)
+
 
 @pytest.fixture(params=params_with_model_mark(trtllm_configs))
 def trtllm_config_test(request):
@@ -750,7 +766,7 @@ def trtllm_config_test(request):
 
 @pytest.mark.trtllm
 @pytest.mark.e2e
-@pytest.mark.parametrize("num_system_ports", [2], indirect=True)
+@pytest.mark.parametrize("num_system_ports", [3], indirect=True)
 def test_deployment(
     trtllm_config_test,
     request,
