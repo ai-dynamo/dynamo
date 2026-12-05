@@ -14,6 +14,7 @@ use crate::grpc::service::dispatch_error_status;
 // Re-exported so the old per-module path keeps resolving for outside users.
 pub use crate::grpc::service::grpc_monitor_for_disconnects;
 use crate::http::service::metadata::extract_metadata_from_grpc;
+use dynamo_discovery::engine_kind;
 use dynamo_discovery::types::Annotated;
 
 use super::kserve;
@@ -91,7 +92,7 @@ pub async fn tensor_response_stream(
     // todo - error handling should be more robust
     let engine = state
         .manager()
-        .get_engine::<dynamo_discovery::engine_kind::Tensor>(model)
+        .get_engine(engine_kind::Tensor, model)
         .map_err(|e| match e {
             dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                 Status::unavailable("model temporarily unavailable")

@@ -124,7 +124,8 @@ async fn wire_labels(
     let card = ModelDeploymentCard::with_name_only(MODEL);
     service
         .model_manager()
-        .add_model::<dynamo_discovery::engine_kind::Chat>(
+        .add_model(
+            dynamo_discovery::engine_kind::Chat,
             MODEL,
             card.mdcsum(),
             Arc::new(ScriptedChatEngine::new([Ok(script

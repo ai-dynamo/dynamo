@@ -3,7 +3,7 @@
 
 use anyhow::Error;
 use async_stream::stream;
-use dynamo_discovery::UNKNOWN_METRIC_MODEL;
+use dynamo_discovery::{UNKNOWN_METRIC_MODEL, engine_kind};
 use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
 use dynamo_frontend_protocols::{
     Annotated,
@@ -439,11 +439,7 @@ async fn test_metrics_with_mock_model() {
         let card = ModelDeploymentCard::with_name_only("mockmodel");
         let mock_engine = Arc::new(MockModelEngine {});
         manager
-            .add_model::<dynamo_discovery::engine_kind::Chat>(
-                "mockmodel",
-                card.mdcsum(),
-                mock_engine,
-            )
+            .add_model(engine_kind::Chat, "mockmodel", card.mdcsum(), mock_engine)
             .unwrap();
 
         // Wait for service to be ready
@@ -548,7 +544,7 @@ async fn test_multimodal_count_metrics_exposed() {
         let card = ModelDeploymentCard::with_name_only("mmmodel");
         let mock_engine = Arc::new(MockMultimodalEngine {});
         manager
-            .add_model::<dynamo_discovery::engine_kind::Chat>("mmmodel", card.mdcsum(), mock_engine)
+            .add_model(engine_kind::Chat, "mmmodel", card.mdcsum(), mock_engine)
             .unwrap();
 
         wait_for_metrics_ready(port).await;
@@ -655,7 +651,7 @@ async fn test_unknown_model_uses_sentinel_label() {
         let card = ModelDeploymentCard::with_name_only("mockmodel");
         let mock_engine = Arc::new(MockModelEngine {});
         manager
-            .add_model::<dynamo_discovery::engine_kind::Chat>("mockmodel", card.mdcsum(), mock_engine)
+            .add_model(engine_kind::Chat, "mockmodel", card.mdcsum(), mock_engine)
             .unwrap();
 
         wait_for_metrics_ready(port).await;
@@ -780,10 +776,11 @@ async fn assert_non_streaming_observes_metrics_before_preflight(
             gate: Arc::clone(&gate),
         });
         manager
-            .add_model::<dynamo_discovery::engine_kind::Chat>("gatedmodel", card.mdcsum(), engine)
+            .add_model(engine_kind::Chat, "gatedmodel", card.mdcsum(), engine)
             .unwrap();
         manager
-            .add_model::<dynamo_discovery::engine_kind::Completions>(
+            .add_model(
+                engine_kind::Completions,
                 "gatedmodel",
                 card.mdcsum(),
                 Arc::new(MockGatedCompletionsEngine {
@@ -1064,7 +1061,8 @@ async fn test_frontend_metrics_reach_the_otlp_export_path() {
         let card = ModelDeploymentCard::with_name_only("otlpmodel");
         state
             .manager()
-            .add_model::<dynamo_discovery::engine_kind::Chat>(
+            .add_model(
+                engine_kind::Chat,
                 "otlpmodel",
                 card.mdcsum(),
                 Arc::new(MockModelEngine {}),
@@ -1276,7 +1274,8 @@ mod integration_tests {
         ));
         let manager = service.model_manager();
         manager
-            .add_model::<dynamo_discovery::engine_kind::Chat>(
+            .add_model(
+                engine_kind::Chat,
                 model.service_name(),
                 card.mdcsum(),
                 engine.clone(),

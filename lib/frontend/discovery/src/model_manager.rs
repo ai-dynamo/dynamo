@@ -19,9 +19,12 @@ use dynamo_scheduler::host::{PrefillLoadEstimator, RoutingConstraints};
 use tokio_util::sync::CancellationToken;
 
 use super::controller::EncoderPolicy;
+#[cfg(test)]
+use super::engine_kind;
+use super::worker_set::EngineKindId;
 use super::{
     ChatEngineSelection, EngineKind, GenerateEngineSelection, Model, SystemOneExecutionSelection,
-    SystemOneSelectionError, WorkerSet, engine_kind,
+    SystemOneSelectionError, WorkerSet,
 };
 use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_state_sync::{
@@ -978,23 +981,27 @@ impl ModelManager {
             .collect()
     }
 
-    pub fn list_models<K: EngineKind>(&self) -> Vec<String> {
+    pub fn list_models<K: EngineKind>(&self, kind: K) -> Vec<String> {
         self.catalog
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_engine::<K>())
+            .filter(|(_, model)| model.has_engine(kind))
             .map(|(name, _)| name.clone())
             .collect()
     }
 
     /// List models of kind `K` with an engine that advertises `capability`.
-    pub fn list_models_for_capability<K: EngineKind>(&self, capability: &str) -> Vec<String> {
+    pub fn list_models_for_capability<K: EngineKind>(
+        &self,
+        kind: K,
+        capability: &str,
+    ) -> Vec<String> {
         self.catalog
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_engine_for_capability::<K>(capability))
+            .filter(|(_, model)| model.has_engine_for_capability(kind, capability))
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1005,34 +1012,14 @@ impl ModelManager {
     /// with no backing model list is never occupied; [`ModelType::Prefill`] is such a
     /// unit, being a cross-version marker rather than a served surface.
     ///
-    /// This is the only place that maps a [`ModelType`] onto the models behind it, and it
-    /// must stay aligned with endpoint retraction: a unit answered wrongly here either
-    /// disables an endpoint that still has models or leaves one enabled with none.
+    /// This is driven from `EngineKindId::model_type`, so adding a new engine kind
+    /// forces an explicit mapping here to keep endpoint retraction aligned.
     pub fn has_models_of_type(&self, model_type: ModelType) -> bool {
         self.catalog.load().models.values().any(|model| {
-            (model_type.contains(ModelType::Chat) && model.has_engine::<engine_kind::Chat>())
-                || (model_type.contains(ModelType::Completions)
-                    && model.has_engine::<engine_kind::Completions>())
-                || (model_type.contains(ModelType::Embedding)
-                    && model.has_engine::<engine_kind::Embeddings>())
-                || (model_type.contains(ModelType::Images)
-                    && model.has_engine::<engine_kind::Images>())
-                || (model_type.contains(ModelType::Audios)
-                    && model.has_engine::<engine_kind::Audios>())
-                || (model_type.contains(ModelType::Transcriptions)
-                    && model.has_engine::<engine_kind::Transcriptions>())
-                || (model_type.contains(ModelType::Videos)
-                    && model.has_engine::<engine_kind::Videos>())
-                || (model_type.contains(ModelType::TensorBased)
-                    && model.has_engine::<engine_kind::Tensor>())
-                || (model_type.contains(ModelType::Realtime)
-                    && model.has_engine::<engine_kind::Realtime>())
-                || (model_type.contains(ModelType::Classify)
-                    && model.has_engine::<engine_kind::Classify>())
-                || (model_type.contains(ModelType::Pooling)
-                    && model.has_engine::<engine_kind::Pooling>())
-                || (model_type.contains(ModelType::Rerank)
-                    && model.has_engine::<engine_kind::Rerank>())
+            EngineKindId::ALL.iter().any(|&kind| {
+                kind.model_type()
+                    .is_some_and(|flag| model_type.contains(flag) && model.has_engine_id(kind))
+            })
         })
     }
 
@@ -1050,16 +1037,21 @@ impl ModelManager {
         f(entry)
     }
 
-    pub fn get_engine<K: EngineKind>(&self, model: &str) -> Result<K::Engine, ModelManagerError> {
-        self.with_committed_model(model, Model::get_engine::<K>)
+    pub fn get_engine<K: EngineKind>(
+        &self,
+        kind: K,
+        model: &str,
+    ) -> Result<K::Engine, ModelManagerError> {
+        self.with_committed_model(model, |entry| entry.get_engine(kind))
     }
 
     pub fn get_engine_with_parsing<K: EngineKind>(
         &self,
+        kind: K,
         model: &str,
     ) -> Result<(K::Engine, dynamo_frontend_protocols::openai::ParsingOptions), ModelManagerError>
     {
-        self.with_committed_model(model, Model::get_engine_with_parsing::<K>)
+        self.with_committed_model(model, |entry| entry.get_engine_with_parsing(kind))
     }
 
     /// Resolve the model before applying its WorkerSet-level edit admission policy.
@@ -1162,13 +1154,14 @@ impl ModelManager {
 
     pub fn add_model<K: EngineKind>(
         &self,
+        kind: K,
         model: &str,
         card_checksum: &str,
         engine: K::Engine,
     ) -> Result<(), ModelManagerError> {
         let mut card = Self::aggregated_local_card();
-        K::prepare_local_card(&mut card);
-        self.add_model_with_card::<K>(model, card_checksum, card, engine)
+        WorkerSet::prepare_local_card(kind, &mut card);
+        self.add_model_with_card(kind, model, card_checksum, card, engine)
     }
 
     /// Like [`Self::add_model`], but the worker set carries `card`, so the parsing
@@ -1179,6 +1172,7 @@ impl ModelManager {
     /// In-process inputs register the default card; Mistral v11+ needs discovered workers.
     pub fn add_model_with_card<K: EngineKind>(
         &self,
+        kind: K,
         model: &str,
         card_checksum: &str,
         mut card: ModelDeploymentCard,
@@ -1186,14 +1180,13 @@ impl ModelManager {
     ) -> Result<(), ModelManagerError> {
         card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
         card.needs = Vec::new();
-        let namespace = format!("__local_{}_{}", K::LOCAL_PREFIX, model);
+        let namespace = WorkerSet::local_namespace(kind, model);
         let mut ws = WorkerSet::new(namespace.clone(), card_checksum.to_string(), card);
-        K::after_local_worker_set(&mut ws);
-        K::set(&mut ws, engine);
+        ws.install_local_engine(kind, engine);
         let _reservation = self.reservation_lock.lock();
         self.ensure_name_not_alias(model)?;
         let model_entry = self.get_or_create_model(model);
-        if model_entry.has_engine::<K>() {
+        if model_entry.has_engine(kind) {
             return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
         }
         model_entry.add_worker_set(namespace, Arc::new(ws));
@@ -1204,8 +1197,12 @@ impl ModelManager {
     // -- Model removal --
 
     /// Remove the synthetic in-process WorkerSet created by [`Self::add_model`] for kind `K`.
-    pub fn remove_model<K: EngineKind>(&self, model: &str) -> Result<(), ModelManagerError> {
-        let namespace = format!("__local_{}_{}", K::LOCAL_PREFIX, model);
+    pub fn remove_model<K: EngineKind>(
+        &self,
+        kind: K,
+        model: &str,
+    ) -> Result<(), ModelManagerError> {
+        let namespace = WorkerSet::local_namespace(kind, model);
         self.remove_worker_set(model, &namespace)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
@@ -3045,15 +3042,15 @@ mod tests {
         let mm = ModelManager::new();
         let engine = std::sync::Arc::new(crate::engines::EchoBidirectionalEngine);
 
-        mm.add_model::<engine_kind::Realtime>("rt-echo", "0", engine.clone())
+        mm.add_model(engine_kind::Realtime, "rt-echo", "0", engine.clone())
             .unwrap();
         assert!(mm.has_registered_model("rt-echo"));
-        assert!(mm.get_engine::<engine_kind::Realtime>("rt-echo").is_ok());
+        assert!(mm.get_engine(engine_kind::Realtime, "rt-echo").is_ok());
 
-        mm.remove_model::<engine_kind::Realtime>("rt-echo").unwrap();
+        mm.remove_model(engine_kind::Realtime, "rt-echo").unwrap();
         assert!(!mm.has_registered_model("rt-echo"));
         assert!(matches!(
-            mm.get_engine::<engine_kind::Realtime>("rt-echo"),
+            mm.get_engine(engine_kind::Realtime, "rt-echo"),
             Err(ModelManagerError::ModelNotFound(_))
         ));
     }
@@ -3062,10 +3059,10 @@ mod tests {
     fn test_add_realtime_model_duplicate() {
         let mm = ModelManager::new();
         let engine = std::sync::Arc::new(crate::engines::EchoBidirectionalEngine);
-        mm.add_model::<engine_kind::Realtime>("rt-echo", "0", engine.clone())
+        mm.add_model(engine_kind::Realtime, "rt-echo", "0", engine.clone())
             .unwrap();
         assert!(matches!(
-            mm.add_model::<engine_kind::Realtime>("rt-echo", "0", engine),
+            mm.add_model(engine_kind::Realtime, "rt-echo", "0", engine),
             Err(ModelManagerError::ModelAlreadyExists(_))
         ));
     }
@@ -3074,7 +3071,7 @@ mod tests {
     fn test_get_realtime_engine_missing() {
         let mm = ModelManager::new();
         assert!(matches!(
-            mm.get_engine::<engine_kind::Realtime>("does-not-exist"),
+            mm.get_engine(engine_kind::Realtime, "does-not-exist"),
             Err(ModelManagerError::ModelNotFound(_))
         ));
     }
@@ -3939,7 +3936,7 @@ mod tests {
     #[test]
     fn test_is_model_ready_to_serve_true_after_chat_engine_added() {
         let mm = ModelManager::new();
-        mm.add_model::<engine_kind::Chat>("llama", "abc", make_chat_engine())
+        mm.add_model(engine_kind::Chat, "llama", "abc", make_chat_engine())
             .unwrap();
 
         assert!(mm.is_model_ready_to_serve("llama"));
@@ -3957,7 +3954,7 @@ mod tests {
 
         assert!(!mm.has_any_ready_model());
 
-        mm.add_model::<engine_kind::Chat>("ready-llama", "abc", make_chat_engine())
+        mm.add_model(engine_kind::Chat, "ready-llama", "abc", make_chat_engine())
             .unwrap();
 
         assert!(mm.has_any_ready_model());
@@ -3996,7 +3993,7 @@ mod tests {
         let mm = ModelManager::new();
 
         // Complete, serving-ready model (aggregated, live).
-        mm.add_model::<engine_kind::Chat>("ready", "mdc-r", make_chat_engine())
+        mm.add_model(engine_kind::Chat, "ready", "mdc-r", make_chat_engine())
             .unwrap();
 
         // Incomplete model: decode-only, needs a prefill peer that never joins.
@@ -4043,7 +4040,7 @@ mod tests {
         // the engine exists but the namespace is incomplete.
         assert!(
             matches!(
-                mm.get_engine::<engine_kind::Chat>("broken"),
+                mm.get_engine(engine_kind::Chat, "broken"),
                 Err(ModelManagerError::ModelUnavailable(_))
             ),
             "incomplete-but-engine-present model must be ModelUnavailable (503), not 404"
@@ -4075,22 +4072,26 @@ mod tests {
     #[test]
     fn test_add_get_remove_transcriptions_model_round_trip() {
         let mm = ModelManager::new();
-        mm.add_model::<engine_kind::Transcriptions>("stt", "0", Arc::new(UncalledEngine))
-            .unwrap();
+        mm.add_model(
+            engine_kind::Transcriptions,
+            "stt",
+            "0",
+            Arc::new(UncalledEngine),
+        )
+        .unwrap();
         assert!(
-            mm.list_models::<engine_kind::Transcriptions>()
+            mm.list_models(engine_kind::Transcriptions)
                 .contains(&"stt".to_string())
         );
-        assert!(mm.get_engine::<engine_kind::Transcriptions>("stt").is_ok());
+        assert!(mm.get_engine(engine_kind::Transcriptions, "stt").is_ok());
 
-        mm.remove_model::<engine_kind::Transcriptions>("stt")
-            .unwrap();
+        mm.remove_model(engine_kind::Transcriptions, "stt").unwrap();
         assert!(
-            !mm.list_models::<engine_kind::Transcriptions>()
+            !mm.list_models(engine_kind::Transcriptions)
                 .contains(&"stt".to_string())
         );
         assert!(matches!(
-            mm.remove_model::<engine_kind::Transcriptions>("stt"),
+            mm.remove_model(engine_kind::Transcriptions, "stt"),
             Err(ModelManagerError::ModelNotFound(_))
         ));
     }
@@ -4100,33 +4101,49 @@ mod tests {
     fn register_model_occupying(manager: &ModelManager, model_type: ModelType) -> bool {
         let name = "occupancy-probe";
         let outcome = if model_type == ModelType::Chat {
-            manager.add_model::<engine_kind::Chat>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(engine_kind::Chat, name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Completions {
-            manager.add_model::<engine_kind::Completions>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(
+                engine_kind::Completions,
+                name,
+                "ck",
+                Arc::new(UncalledEngine),
+            )
         } else if model_type == ModelType::Embedding {
-            manager.add_model::<engine_kind::Embeddings>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(
+                engine_kind::Embeddings,
+                name,
+                "ck",
+                Arc::new(UncalledEngine),
+            )
         } else if model_type == ModelType::Images {
-            manager.add_model::<engine_kind::Images>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(engine_kind::Images, name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Audios {
-            manager.add_model::<engine_kind::Audios>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(engine_kind::Audios, name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Transcriptions {
-            manager.add_model::<engine_kind::Transcriptions>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(
+                engine_kind::Transcriptions,
+                name,
+                "ck",
+                Arc::new(UncalledEngine),
+            )
         } else if model_type == ModelType::Videos {
-            manager.add_model::<engine_kind::Videos>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(engine_kind::Videos, name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::TensorBased {
-            manager.add_model::<engine_kind::Tensor>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(engine_kind::Tensor, name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Realtime {
-            manager.add_model::<engine_kind::Realtime>(
+            manager.add_model(
+                engine_kind::Realtime,
                 name,
                 "ck",
                 Arc::new(crate::engines::EchoBidirectionalEngine),
             )
         } else if model_type == ModelType::Classify {
-            manager.add_model::<engine_kind::Classify>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(engine_kind::Classify, name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Pooling {
-            manager.add_model::<engine_kind::Pooling>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(engine_kind::Pooling, name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Rerank {
-            manager.add_model::<engine_kind::Rerank>(name, "ck", Arc::new(UncalledEngine))
+            manager.add_model(engine_kind::Rerank, name, "ck", Arc::new(UncalledEngine))
         } else {
             return false;
         };

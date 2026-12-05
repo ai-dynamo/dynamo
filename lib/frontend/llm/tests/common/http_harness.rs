@@ -98,7 +98,8 @@ impl HarnessService {
         let checksum = card.mdcsum().to_string();
         service
             .model_manager()
-            .add_model_with_card::<dynamo_discovery::engine_kind::Chat>(
+            .add_model_with_card(
+                dynamo_discovery::engine_kind::Chat,
                 MODEL,
                 &checksum,
                 card,

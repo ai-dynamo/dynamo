@@ -14,7 +14,7 @@ use rand::Rng;
 use serde::Serialize;
 
 use super::ModelManagerError;
-use super::worker_set::{EngineKind, WorkerSet, engine_kind};
+use super::worker_set::{EngineKind, EngineKindId, WorkerSet, engine_kind};
 use crate::chat_input::ChatInputPolicy;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_model_card::local_model::runtime_config::{
@@ -275,17 +275,28 @@ impl Model {
     }
 
     /// Check if any WorkerSet has an engine of kind `K`.
-    pub fn has_engine<K: EngineKind>(&self) -> bool {
+    pub fn has_engine<K: EngineKind>(&self, kind: K) -> bool {
         self.worker_sets
             .load()
             .values()
-            .any(|worker_set| worker_set.has_engine::<K>())
+            .any(|worker_set| worker_set.has_engine(kind))
+    }
+
+    pub(crate) fn has_engine_id(&self, kind: EngineKindId) -> bool {
+        self.worker_sets
+            .load()
+            .values()
+            .any(|worker_set| kind.is_present(worker_set))
     }
 
     /// Check whether a worker with an engine of kind `K` also advertises `capability`.
-    pub(crate) fn has_engine_for_capability<K: EngineKind>(&self, capability: &str) -> bool {
+    pub(crate) fn has_engine_for_capability<K: EngineKind>(
+        &self,
+        kind: K,
+        capability: &str,
+    ) -> bool {
         self.worker_sets.load().values().any(|worker_set| {
-            worker_set.has_engine::<K>() && worker_set.supports_runtime_capability(capability)
+            worker_set.has_engine(kind) && worker_set.supports_runtime_capability(capability)
         })
     }
 
@@ -555,9 +566,12 @@ impl Model {
 
     // -- Engine accessors: select a WorkerSet, return its engine --
 
-    pub(crate) fn get_engine<K: EngineKind>(&self) -> Result<K::Engine, ModelManagerError> {
-        self.select_worker_set_with(|ws| K::get(ws).cloned())
-            .ok_or_else(|| self.engine_error(self.has_engine::<K>()))
+    pub(crate) fn get_engine<K: EngineKind>(
+        &self,
+        kind: K,
+    ) -> Result<K::Engine, ModelManagerError> {
+        self.select_worker_set_with(|ws| ws.engine(kind).cloned())
+            .ok_or_else(|| self.engine_error(self.has_engine(kind)))
     }
 
     /// Choose a ready WorkerSet whose admitted members all accept the reference count.
@@ -584,7 +598,7 @@ impl Model {
         });
         if selection.is_none() {
             // Distinguish an unsupported count from an unavailable model.
-            self.get_engine::<engine_kind::Images>()?;
+            self.get_engine(engine_kind::Images)?;
         }
         Ok(selection)
     }
@@ -620,7 +634,7 @@ impl Model {
                 })
         })
         .ok_or_else(|| {
-            self.engine_error(self.has_engine_for_capability::<engine_kind::Generate>(capability))
+            self.engine_error(self.has_engine_for_capability(engine_kind::Generate, capability))
         })
     }
 
@@ -692,9 +706,9 @@ impl Model {
         capability: Option<&str>,
     ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
         if let Some(capability) = capability
-            && !self.has_engine_for_capability::<engine_kind::Chat>(capability)
+            && !self.has_engine_for_capability(engine_kind::Chat, capability)
         {
-            return if self.has_engine::<engine_kind::Chat>() {
+            return if self.has_engine(engine_kind::Chat) {
                 Ok(None)
             } else {
                 Err(self.engine_error(false))
@@ -721,19 +735,20 @@ impl Model {
         .map(Some)
         // A capable WorkerSet existed when the filter passed.
         .ok_or_else(|| {
-            self.engine_error(capability.is_some() || self.has_engine::<engine_kind::Chat>())
+            self.engine_error(capability.is_some() || self.has_engine(engine_kind::Chat))
         })
     }
 
     pub(crate) fn get_engine_with_parsing<K: EngineKind>(
         &self,
+        kind: K,
     ) -> Result<(K::Engine, ParsingOptions), ModelManagerError> {
         self.select_worker_set_with(|ws| {
-            K::get(ws)
+            ws.engine(kind)
                 .cloned()
                 .map(|engine| (engine, ws.parsing_options()))
         })
-        .ok_or_else(|| self.engine_error(self.has_engine::<K>()))
+        .ok_or_else(|| self.engine_error(self.has_engine(kind)))
     }
 
     // -- Worker monitoring (aggregated across WorkerSets) --
@@ -1150,16 +1165,16 @@ mod tests {
         let model = Model::new("llama".to_string());
         model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
 
-        assert!(model.get_engine::<engine_kind::Chat>().is_err());
+        assert!(model.get_engine(engine_kind::Chat).is_err());
         assert!(
             model
-                .get_engine_with_parsing::<engine_kind::Completions>()
+                .get_engine_with_parsing(engine_kind::Completions)
                 .is_err()
         );
-        assert!(model.get_engine::<engine_kind::Embeddings>().is_err());
-        assert!(model.get_engine::<engine_kind::Images>().is_err());
-        assert!(model.get_engine::<engine_kind::Tensor>().is_err());
-        assert!(model.get_engine::<engine_kind::Realtime>().is_err());
+        assert!(model.get_engine(engine_kind::Embeddings).is_err());
+        assert!(model.get_engine(engine_kind::Images).is_err());
+        assert!(model.get_engine(engine_kind::Tensor).is_err());
+        assert!(model.get_engine(engine_kind::Realtime).is_err());
     }
 
     struct StubChatEngine;
@@ -1676,8 +1691,8 @@ mod tests {
     fn test_realtime_engine_round_trip() {
         let model = Model::new("realtime-mock".to_string());
         model.add_worker_set("ns1".to_string(), make_realtime_worker_set("ns1"));
-        assert!(model.has_engine::<engine_kind::Realtime>());
-        assert!(model.get_engine::<engine_kind::Realtime>().is_ok());
+        assert!(model.has_engine(engine_kind::Realtime));
+        assert!(model.get_engine(engine_kind::Realtime).is_ok());
     }
 
     #[test]
@@ -1696,15 +1711,15 @@ mod tests {
         let model = Model::new("llama".to_string());
 
         // Empty model
-        assert!(model.get_engine::<engine_kind::Chat>().is_err());
+        assert!(model.get_engine(engine_kind::Chat).is_err());
 
         // Single set (fast path)
         model.add_worker_set("ns1".to_string(), make_worker_set("ns1", "abc"));
-        assert!(model.get_engine::<engine_kind::Chat>().is_err()); // No engine → filtered out
+        assert!(model.get_engine(engine_kind::Chat).is_err()); // No engine → filtered out
 
         // Multiple sets (weighted path)
         model.add_worker_set("ns2".to_string(), make_worker_set("ns2", "abc"));
-        assert!(model.get_engine::<engine_kind::Chat>().is_err()); // Still no engines → all filtered out
+        assert!(model.get_engine(engine_kind::Chat).is_err()); // Still no engines → all filtered out
     }
 
     #[test]
@@ -1761,10 +1776,10 @@ mod tests {
         model.add_worker_set("ns1".to_string(), ws);
 
         // WorkerSet exists but has 0 workers → selection filtered out → Err
-        assert!(model.get_engine::<engine_kind::Chat>().is_err());
+        assert!(model.get_engine(engine_kind::Chat).is_err());
         assert!(
             model
-                .get_engine_with_parsing::<engine_kind::Completions>()
+                .get_engine_with_parsing(engine_kind::Completions)
                 .is_err()
         );
     }
@@ -1780,7 +1795,7 @@ mod tests {
         model.add_worker_set("ns2".to_string(), ws2);
 
         // Both have 0 workers → all filtered → Err
-        assert!(model.get_engine::<engine_kind::Chat>().is_err());
+        assert!(model.get_engine(engine_kind::Chat).is_err());
     }
 
     // -- Disaggregated prefill death tests --
@@ -2526,7 +2541,7 @@ mod tests {
 
         assert!(!model.is_workers_ready("bad"));
         assert!(
-            model.get_engine::<engine_kind::Chat>().is_err(),
+            model.get_engine(engine_kind::Chat).is_err(),
             "decode-only namespace (missing prefill) must not be selectable"
         );
         // KServe readiness must agree with routability: an incomplete namespace
@@ -2581,7 +2596,7 @@ mod tests {
 
         // The ready namespace keeps the model servable.
         assert!(
-            model.get_engine::<engine_kind::Chat>().is_ok(),
+            model.get_engine(engine_kind::Chat).is_ok(),
             "a ready namespace must keep the model servable"
         );
         assert!(
@@ -2594,7 +2609,7 @@ mod tests {
         model.remove_worker_set("good:prefill");
         model.remove_worker_set("good");
         assert!(
-            model.get_engine::<engine_kind::Chat>().is_err(),
+            model.get_engine(engine_kind::Chat).is_err(),
             "unready namespace must never be selected for serving"
         );
         assert!(

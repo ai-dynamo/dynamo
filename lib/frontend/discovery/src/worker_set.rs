@@ -42,132 +42,154 @@ use dynamo_state_sync::{
     runtime_configs::RuntimeConfigWatch,
 };
 
-/// Maps a serving engine kind marker to its concrete engine type and `WorkerSet` slot.
-pub trait EngineKind: 'static {
-    type Engine: Clone;
+mod sealed {
+    use super::{EngineKind, WorkerSet};
+    use dynamo_model_card::model_card::ModelDeploymentCard;
 
-    /// Suffix used in synthetic `__local_<prefix>_<model>` namespaces for in-process models.
-    const LOCAL_PREFIX: &'static str;
+    pub trait EngineKindSlot: 'static {
+        /// Suffix used in synthetic `__local_<prefix>_<model>` namespaces for in-process models.
+        const LOCAL_PREFIX: &'static str;
 
-    fn get(ws: &WorkerSet) -> Option<&Self::Engine>;
-    fn set(ws: &mut WorkerSet, engine: Self::Engine);
+        fn get(ws: &WorkerSet) -> Option<&Self::Engine>
+        where
+            Self: EngineKind;
+        fn set(ws: &mut WorkerSet, engine: Self::Engine)
+        where
+            Self: EngineKind;
 
-    fn prepare_local_card(_card: &mut ModelDeploymentCard) {}
-    fn after_local_worker_set(_ws: &mut WorkerSet) {}
+        fn prepare_local_card(_card: &mut ModelDeploymentCard) {}
+        fn after_local_worker_set(_ws: &mut WorkerSet) {}
+    }
 }
 
-/// Zero-sized marker types implementing [`EngineKind`] for each serving engine slot on [`WorkerSet`].
-pub mod engine_kind {
-    use super::{EngineKind, WorkerSet};
-    use crate::chat_input::ChatInputPolicy;
-    use crate::types::{
-        RealtimeBidirectionalEngine,
-        generic::tensor::TensorStreamingEngine,
-        openai::{
-            audios::OpenAIAudiosStreamingEngine,
-            chat_completions::OpenAIChatCompletionsStreamingEngine,
-            classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
-            embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
-            images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
-            rerank::OpenAIRerankStreamingEngine,
-            transcriptions::OpenAITranscriptionsStreamingEngine,
-            videos::OpenAIVideosStreamingEngine,
-        },
-    };
-    use dynamo_model_card::{
-        local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
-        model_card::ModelDeploymentCard,
-    };
+/// Sealed marker trait mapping an engine kind (such as [`engine_kind::Chat`]) to its
+/// concrete streaming engine type and [`WorkerSet`] slot.
+pub trait EngineKind: sealed::EngineKindSlot + Copy {
+    type Engine: Clone;
+}
 
-    macro_rules! define_engine_kind {
-        ($name:ident, $engine:ty, $field:ident, $prefix:literal $(, { $($extra:item)* })?) => {
-            pub struct $name;
+macro_rules! define_engine_kinds {
+    ($(
+        $name:ident => ($engine:ty, $field:ident, $prefix:literal $(, { $($extra:item)* })?),
+    )+) => {
+        /// Zero-sized marker types implementing [`EngineKind`] for each serving engine slot on
+        /// [`WorkerSet`].
+        pub mod engine_kind {
+            use super::{EngineKind, WorkerSet, sealed::EngineKindSlot};
+            use crate::chat_input::ChatInputPolicy;
+            use crate::types::{
+                RealtimeBidirectionalEngine,
+                generic::tensor::TensorStreamingEngine,
+                openai::{
+                    audios::OpenAIAudiosStreamingEngine,
+                    chat_completions::OpenAIChatCompletionsStreamingEngine,
+                    classify::OpenAIClassifyStreamingEngine,
+                    completions::OpenAICompletionsStreamingEngine,
+                    embeddings::OpenAIEmbeddingsStreamingEngine,
+                    generate::GenerateStreamingEngine, images::OpenAIImagesStreamingEngine,
+                    pooling::OpenAIPoolingStreamingEngine, rerank::OpenAIRerankStreamingEngine,
+                    transcriptions::OpenAITranscriptionsStreamingEngine,
+                    videos::OpenAIVideosStreamingEngine,
+                },
+            };
+            use dynamo_model_card::{
+                local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
+                model_card::ModelDeploymentCard,
+            };
 
-            impl EngineKind for $name {
-                type Engine = $engine;
-                const LOCAL_PREFIX: &'static str = $prefix;
+            $(
+                #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                pub struct $name;
 
-                #[inline]
-                fn get(ws: &WorkerSet) -> Option<&Self::Engine> {
-                    ws.$field.as_ref()
+                impl EngineKindSlot for $name {
+                    const LOCAL_PREFIX: &'static str = $prefix;
+
+                    #[inline]
+                    fn get(ws: &WorkerSet) -> Option<&$engine> {
+                        ws.$field.as_ref()
+                    }
+
+                    #[inline]
+                    fn set(ws: &mut WorkerSet, engine: $engine) {
+                        ws.$field = Some(engine);
+                    }
+
+                    $($($extra)*)?
                 }
 
-                #[inline]
-                fn set(ws: &mut WorkerSet, engine: Self::Engine) {
-                    ws.$field = Some(engine);
+                impl EngineKind for $name {
+                    type Engine = $engine;
                 }
+            )+
+        }
 
-                $($($extra)*)?
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum EngineKindId {
+            $($name,)+
+        }
+
+        impl EngineKindId {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$name,)+];
+
+            #[inline]
+            pub(crate) fn is_present(self, ws: &WorkerSet) -> bool {
+                match self {
+                    $(Self::$name => ws.$field.is_some(),)+
+                }
             }
-        };
+        }
+    };
+}
+
+define_engine_kinds! {
+    Chat => (OpenAIChatCompletionsStreamingEngine, chat_engine, "chat", {
+        fn after_local_worker_set(ws: &mut WorkerSet) {
+            ws.set_input_policy(ChatInputPolicy::from_card(ws.card()));
+        }
+    }),
+    Completions => (OpenAICompletionsStreamingEngine, completions_engine, "completions"),
+    Embeddings => (OpenAIEmbeddingsStreamingEngine, embeddings_engine, "embeddings"),
+    Classify => (OpenAIClassifyStreamingEngine, classify_engine, "classify"),
+    Pooling => (OpenAIPoolingStreamingEngine, pooling_engine, "pooling"),
+    Rerank => (OpenAIRerankStreamingEngine, rerank_engine, "rerank"),
+    Images => (OpenAIImagesStreamingEngine, images_engine, "images"),
+    Videos => (OpenAIVideosStreamingEngine, videos_engine, "videos"),
+    Audios => (OpenAIAudiosStreamingEngine, audios_engine, "audios"),
+    Transcriptions => (OpenAITranscriptionsStreamingEngine, transcriptions_engine, "transcriptions"),
+    Tensor => (TensorStreamingEngine, tensor_engine, "tensor"),
+    Realtime => (RealtimeBidirectionalEngine, realtime_engine, "realtime"),
+    Generate => (GenerateStreamingEngine, generate_engine, "generate", {
+        fn prepare_local_card(card: &mut ModelDeploymentCard) {
+            card.runtime_config.runtime_data.insert(
+                VLLM_INFERENCE_V1_GENERATE_CAPABILITY.to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
+    }),
+}
+
+impl EngineKindId {
+    /// Map an engine slot onto the [`ModelType`] flag that controls its endpoint lifecycle.
+    /// `None` means the slot is not tracked by `ModelType` endpoint retraction.
+    #[inline]
+    pub(crate) const fn model_type(self) -> Option<dynamo_model_card::model_type::ModelType> {
+        use dynamo_model_card::model_type::ModelType;
+        match self {
+            Self::Chat => Some(ModelType::Chat),
+            Self::Completions => Some(ModelType::Completions),
+            Self::Embeddings => Some(ModelType::Embedding),
+            Self::Classify => Some(ModelType::Classify),
+            Self::Pooling => Some(ModelType::Pooling),
+            Self::Rerank => Some(ModelType::Rerank),
+            Self::Images => Some(ModelType::Images),
+            Self::Videos => Some(ModelType::Videos),
+            Self::Audios => Some(ModelType::Audios),
+            Self::Transcriptions => Some(ModelType::Transcriptions),
+            Self::Tensor => Some(ModelType::TensorBased),
+            Self::Realtime => Some(ModelType::Realtime),
+            Self::Generate => None,
+        }
     }
-
-    define_engine_kind!(
-        Chat,
-        OpenAIChatCompletionsStreamingEngine,
-        chat_engine,
-        "chat",
-        {
-            fn after_local_worker_set(ws: &mut WorkerSet) {
-                ws.set_input_policy(ChatInputPolicy::from_card(ws.card()));
-            }
-        }
-    );
-    define_engine_kind!(
-        Completions,
-        OpenAICompletionsStreamingEngine,
-        completions_engine,
-        "completions"
-    );
-    define_engine_kind!(
-        Embeddings,
-        OpenAIEmbeddingsStreamingEngine,
-        embeddings_engine,
-        "embeddings"
-    );
-    define_engine_kind!(
-        Classify,
-        OpenAIClassifyStreamingEngine,
-        classify_engine,
-        "classify"
-    );
-    define_engine_kind!(
-        Pooling,
-        OpenAIPoolingStreamingEngine,
-        pooling_engine,
-        "pooling"
-    );
-    define_engine_kind!(Rerank, OpenAIRerankStreamingEngine, rerank_engine, "rerank");
-    define_engine_kind!(Images, OpenAIImagesStreamingEngine, images_engine, "images");
-    define_engine_kind!(Videos, OpenAIVideosStreamingEngine, videos_engine, "videos");
-    define_engine_kind!(Audios, OpenAIAudiosStreamingEngine, audios_engine, "audios");
-    define_engine_kind!(
-        Transcriptions,
-        OpenAITranscriptionsStreamingEngine,
-        transcriptions_engine,
-        "transcriptions"
-    );
-    define_engine_kind!(Tensor, TensorStreamingEngine, tensor_engine, "tensor");
-    define_engine_kind!(
-        Realtime,
-        RealtimeBidirectionalEngine,
-        realtime_engine,
-        "realtime"
-    );
-    define_engine_kind!(
-        Generate,
-        GenerateStreamingEngine,
-        generate_engine,
-        "generate",
-        {
-            fn prepare_local_card(card: &mut ModelDeploymentCard) {
-                card.runtime_config.runtime_data.insert(
-                    VLLM_INFERENCE_V1_GENERATE_CAPABILITY.to_string(),
-                    serde_json::Value::Bool(true),
-                );
-            }
-        }
-    );
 }
 
 type StreamingEngine<Req, Resp> = Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error>>;
@@ -477,8 +499,26 @@ impl WorkerSet {
     }
 
     #[inline]
-    pub fn has_engine<K: EngineKind>(&self) -> bool {
+    pub fn has_engine<K: EngineKind>(&self, _kind: K) -> bool {
         K::get(self).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn engine<K: EngineKind>(&self, _kind: K) -> Option<&K::Engine> {
+        K::get(self)
+    }
+
+    pub(crate) fn local_namespace<K: EngineKind>(_kind: K, model: &str) -> String {
+        format!("__local_{}_{}", K::LOCAL_PREFIX, model)
+    }
+
+    pub(crate) fn prepare_local_card<K: EngineKind>(_kind: K, card: &mut ModelDeploymentCard) {
+        K::prepare_local_card(card);
+    }
+
+    pub(crate) fn install_local_engine<K: EngineKind>(&mut self, _kind: K, engine: K::Engine) {
+        K::after_local_worker_set(self);
+        K::set(self, engine);
     }
 
     /// Check whether this worker set advertises `capability` in its runtime configuration.
@@ -490,7 +530,7 @@ impl WorkerSet {
 
     /// Whether this set has any decode engine (chat or completions)
     pub(crate) fn has_decode_engine(&self) -> bool {
-        self.has_engine::<engine_kind::Chat>() || self.has_engine::<engine_kind::Completions>()
+        self.has_engine(engine_kind::Chat) || self.has_engine(engine_kind::Completions)
     }
 
     /// Largest log-probability count every admitted worker of this set
@@ -511,22 +551,10 @@ impl WorkerSet {
 
     /// Whether this set has any engine capable of producing output for an
     /// inference request. Single source of truth for the "is something attached
-    /// that can serve a request?" question — keep the engine-kind list here so
-    /// new modalities don't need to be added in multiple readiness predicates.
+    /// that can serve a request?" question — driven from the `define_engine_kinds!`
+    /// table so new modalities cannot be omitted.
     pub(crate) fn has_any_serving_engine(&self) -> bool {
-        self.has_engine::<engine_kind::Chat>()
-            || self.has_engine::<engine_kind::Completions>()
-            || self.has_engine::<engine_kind::Embeddings>()
-            || self.has_engine::<engine_kind::Classify>()
-            || self.has_engine::<engine_kind::Pooling>()
-            || self.has_engine::<engine_kind::Rerank>()
-            || self.has_engine::<engine_kind::Images>()
-            || self.has_engine::<engine_kind::Tensor>()
-            || self.has_engine::<engine_kind::Videos>()
-            || self.has_engine::<engine_kind::Audios>()
-            || self.has_engine::<engine_kind::Transcriptions>()
-            || self.has_engine::<engine_kind::Realtime>()
-            || self.has_engine::<engine_kind::Generate>()
+        EngineKindId::ALL.iter().any(|kind| kind.is_present(self))
     }
 
     /// Whether this set tracks an Encode worker. Encode WorkerSets carry
@@ -536,13 +564,12 @@ impl WorkerSet {
     /// PrefillRouter that doesn't exist for Encode. Keep the two
     /// mutually exclusive.
     ///
-    /// **Role-based, not engine-field-based.** Unlike `has_chat_engine()`
-    /// / `has_completions_engine()` / etc. (which inspect typed engine
-    /// slots on the WorkerSet), `is_encode_set` reads `card.worker_type`
-    /// directly. The Encode role intentionally has no `encode_engine`
-    /// field -- Encode workers don't expose a public OpenAI-shaped
-    /// endpoint, so there is nothing to slot. The role itself is the
-    /// contract.
+    /// **Role-based, not engine-field-based.** Unlike `has_engine(kind)`
+    /// (which inspects typed engine slots on the WorkerSet),
+    /// `is_encode_set` reads `card.worker_type` directly. The Encode
+    /// role intentionally has no `encode_engine` field -- Encode
+    /// workers don't expose a public OpenAI-shaped endpoint, so there
+    /// is nothing to slot. The role itself is the contract.
     fn is_encode_set(&self) -> bool {
         matches!(
             self.card.worker_type,
@@ -1094,8 +1121,8 @@ mod tests {
 
         let adapter = base.adapter_view(adapter_card);
 
-        assert!(base.has_engine::<engine_kind::Realtime>());
-        assert!(!adapter.has_engine::<engine_kind::Realtime>());
+        assert!(base.has_engine(engine_kind::Realtime));
+        assert!(!adapter.has_engine(engine_kind::Realtime));
     }
 
     /// `is_prefill_set` must exclude every serving-engine field on `WorkerSet`. If a new
@@ -1106,10 +1133,10 @@ mod tests {
     #[test]
     fn test_any_serving_engine_excludes_prefill() {
         macro_rules! check {
-            ($field:ident, $kind:ty, $engine:expr, $label:literal) => {{
+            ($field:ident, $kind:expr, $engine:expr, $label:literal) => {{
                 let mut ws = make_worker_set("ns1", "abc123");
                 ws.$field = Some($engine);
-                assert!(ws.has_engine::<$kind>());
+                assert!(ws.has_engine($kind));
                 assert!(
                     !ws.is_prefill_set(),
                     concat!($label, "-only WorkerSet must not be classified as prefill")

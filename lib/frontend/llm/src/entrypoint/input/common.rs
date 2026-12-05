@@ -101,7 +101,7 @@ pub async fn prepare_engine(
             let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
             let engine = loop {
                 match model_manager
-                    .get_engine::<dynamo_discovery::engine_kind::Chat>(&model_service_name)
+                    .get_engine(dynamo_discovery::engine_kind::Chat, &model_service_name)
                 {
                     Ok(engine) => break engine,
                     Err(dynamo_discovery::ModelManagerError::ModelUnavailable(_))

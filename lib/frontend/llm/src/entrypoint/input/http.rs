@@ -288,12 +288,14 @@ async fn run_with_router_plugins(
             let engine = Arc::new(StreamingEngineAdapter::new(engine));
             let manager = http_service.model_manager();
             let checksum = model.card().mdcsum();
-            manager.add_model::<dynamo_discovery::engine_kind::Completions>(
+            manager.add_model(
+                dynamo_discovery::engine_kind::Completions,
                 model.display_name(),
                 checksum,
                 engine.clone(),
             )?;
-            manager.add_model::<dynamo_discovery::engine_kind::Chat>(
+            manager.add_model(
+                dynamo_discovery::engine_kind::Chat,
                 model.display_name(),
                 checksum,
                 engine,
@@ -317,7 +319,8 @@ async fn run_with_router_plugins(
                 NvCreateChatCompletionStreamResponse,
             >(model.card(), inner_engine.clone(), tokenizer.clone())
             .await?;
-            manager.add_model::<dynamo_discovery::engine_kind::Chat>(
+            manager.add_model(
+                dynamo_discovery::engine_kind::Chat,
                 model.display_name(),
                 checksum,
                 chat_pipeline,
@@ -325,7 +328,8 @@ async fn run_with_router_plugins(
 
             let cmpl_pipeline =
                 common::build_completions_pipeline(model.card(), inner_engine, tokenizer)?;
-            manager.add_model::<dynamo_discovery::engine_kind::Completions>(
+            manager.add_model(
+                dynamo_discovery::engine_kind::Completions,
                 model.display_name(),
                 checksum,
                 cmpl_pipeline,
@@ -634,14 +638,16 @@ mod tests {
         let service = Arc::new(HttpService::builder().build().unwrap());
         let manager = service.model_manager();
         manager
-            .add_model::<dynamo_discovery::engine_kind::Chat>(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 "base-model",
                 "ck-base",
                 chat_engine(),
             )
             .unwrap();
         manager
-            .add_model::<dynamo_discovery::engine_kind::Chat>(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 "base-model-adapter",
                 "ck-adapter",
                 chat_engine(),
@@ -664,7 +670,7 @@ mod tests {
         // The watcher drops the model from the manager before it emits the removal,
         // so the frontend observes the post-removal catalog.
         manager
-            .remove_model::<dynamo_discovery::engine_kind::Chat>("base-model-adapter")
+            .remove_model(dynamo_discovery::engine_kind::Chat, "base-model-adapter")
             .unwrap();
         update_http_endpoints(service.clone(), ModelUpdate::Removed(adapter_card)).unwrap();
         assert!(
@@ -681,7 +687,7 @@ mod tests {
         );
 
         manager
-            .remove_model::<dynamo_discovery::engine_kind::Chat>("base-model")
+            .remove_model(dynamo_discovery::engine_kind::Chat, "base-model")
             .unwrap();
         update_http_endpoints(service.clone(), ModelUpdate::Removed(base_card)).unwrap();
         assert!(

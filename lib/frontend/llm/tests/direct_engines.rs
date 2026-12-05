@@ -273,7 +273,7 @@ impl Frontend {
             .await
             .expect("the hosted engines' model must be served");
         let chat = manager
-            .get_engine::<dynamo_discovery::engine_kind::Chat>(&model)
+            .get_engine(dynamo_discovery::engine_kind::Chat, &model)
             .unwrap();
         Self {
             drt,

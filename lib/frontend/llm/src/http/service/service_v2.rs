@@ -622,7 +622,7 @@ impl State {
     /// registered for this model must have its corresponding route enabled.
     pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
         use dynamo_discovery::engine_kind;
-        let has_chat = model.has_engine::<engine_kind::Chat>();
+        let has_chat = model.has_engine(engine_kind::Chat);
         let routes = [
             (has_chat, EndpointType::Chat),
             (
@@ -634,47 +634,35 @@ impl State {
                 EndpointType::AnthropicMessages,
             ),
             (
-                model.has_engine::<engine_kind::Completions>(),
+                model.has_engine(engine_kind::Completions),
                 EndpointType::Completion,
             ),
             (
-                model.has_engine::<engine_kind::Embeddings>(),
+                model.has_engine(engine_kind::Embeddings),
                 EndpointType::Embedding,
             ),
             (
-                model.has_engine::<engine_kind::Classify>(),
+                model.has_engine(engine_kind::Classify),
                 EndpointType::Classify,
             ),
             (
-                model.has_engine::<engine_kind::Pooling>(),
+                model.has_engine(engine_kind::Pooling),
                 EndpointType::Pooling,
             ),
+            (model.has_engine(engine_kind::Rerank), EndpointType::Rerank),
+            (model.has_engine(engine_kind::Images), EndpointType::Images),
+            (model.has_engine(engine_kind::Videos), EndpointType::Videos),
+            (model.has_engine(engine_kind::Audios), EndpointType::Audios),
             (
-                model.has_engine::<engine_kind::Rerank>(),
-                EndpointType::Rerank,
-            ),
-            (
-                model.has_engine::<engine_kind::Images>(),
-                EndpointType::Images,
-            ),
-            (
-                model.has_engine::<engine_kind::Videos>(),
-                EndpointType::Videos,
-            ),
-            (
-                model.has_engine::<engine_kind::Audios>(),
-                EndpointType::Audios,
-            ),
-            (
-                model.has_engine::<engine_kind::Transcriptions>(),
+                model.has_engine(engine_kind::Transcriptions),
                 EndpointType::Transcriptions,
             ),
             (
-                model.has_engine::<engine_kind::Realtime>(),
+                model.has_engine(engine_kind::Realtime),
                 EndpointType::Realtime,
             ),
             (
-                model.has_engine::<engine_kind::Generate>()
+                model.has_engine(engine_kind::Generate)
                     && (self.generate_api_enabled || !self.systemone_enabled()),
                 EndpointType::Generate,
             ),
@@ -2533,7 +2521,8 @@ mod tests {
 
         state
             .manager()
-            .add_model::<dynamo_discovery::engine_kind::Chat>(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 model_name,
                 "worker",
                 Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
@@ -2590,7 +2579,7 @@ mod tests {
         state.manager().remove_worker_set(model_name, "test-ns");
         state
             .manager()
-            .remove_model::<dynamo_discovery::engine_kind::Chat>(model_name)
+            .remove_model(dynamo_discovery::engine_kind::Chat, model_name)
             .unwrap();
         assert_eq!(
             client.get(&ready_url).send().await.unwrap().status(),
@@ -2608,7 +2597,8 @@ mod tests {
         let control = service.clone();
         state
             .manager()
-            .add_model::<dynamo_discovery::engine_kind::Tensor>(
+            .add_model(
+                dynamo_discovery::engine_kind::Tensor,
                 "tensor-only",
                 "worker",
                 Arc::new(ReadinessOnlyEngine),
@@ -2616,7 +2606,8 @@ mod tests {
             .unwrap();
         state
             .manager()
-            .add_model::<dynamo_discovery::engine_kind::Chat>(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 "http-model",
                 "worker",
                 Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
@@ -2710,7 +2701,8 @@ mod tests {
         let control = service.clone();
         state
             .manager()
-            .add_model::<dynamo_discovery::engine_kind::Generate>(
+            .add_model(
+                dynamo_discovery::engine_kind::Generate,
                 "generate-only",
                 "worker",
                 Arc::new(ReadinessOnlyEngine),
@@ -2759,7 +2751,8 @@ mod tests {
         let control = service.clone();
         state
             .manager()
-            .add_model::<dynamo_discovery::engine_kind::Transcriptions>(
+            .add_model(
+                dynamo_discovery::engine_kind::Transcriptions,
                 "whisper",
                 "worker",
                 Arc::new(ReadinessOnlyEngine),
@@ -2805,7 +2798,8 @@ mod tests {
             .unwrap();
         service
             .model_manager()
-            .add_model::<dynamo_discovery::engine_kind::Chat>(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 "derived-chat",
                 "worker",
                 Arc::new(ReadinessOnlyEngine),
@@ -2880,7 +2874,8 @@ mod tests {
         let (service, port, handle) = spawn_derived_route_readiness_service(true, true).await;
         service
             .model_manager()
-            .add_model::<dynamo_discovery::engine_kind::Chat>(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 "derived-chat/ready",
                 "worker",
                 Arc::new(ReadinessOnlyEngine),
@@ -2901,7 +2896,7 @@ mod tests {
         assert!(body.get("ready").is_none());
         service
             .model_manager()
-            .remove_model::<dynamo_discovery::engine_kind::Chat>("derived-chat/ready")
+            .remove_model(dynamo_discovery::engine_kind::Chat, "derived-chat/ready")
             .unwrap();
         let response = client.get(&url).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -3987,7 +3982,8 @@ mod tests {
 
         service
             .model_manager()
-            .add_model::<dynamo_discovery::engine_kind::Chat>(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 "ready-llama",
                 "abc",
                 make_chat_engine(),
@@ -4313,7 +4309,8 @@ mod tests {
                 let state = service.state_clone();
                 state
                     .manager()
-                    .add_model::<dynamo_discovery::engine_kind::Chat>(
+                    .add_model(
+                        dynamo_discovery::engine_kind::Chat,
                         "decision-model",
                         "chat-worker",
                         Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
@@ -4323,15 +4320,16 @@ mod tests {
                     .unwrap();
                 state
                     .manager()
-                    .add_model::<dynamo_discovery::engine_kind::Generate>(
+                    .add_model(
+                        dynamo_discovery::engine_kind::Generate,
                         "decision-model",
                         "scoring-worker",
                         Arc::new(ReadinessOnlyEngine),
                     )
                     .unwrap();
                 let model = state.manager().get_model("decision-model").unwrap();
-                assert!(model.has_engine::<dynamo_discovery::engine_kind::Chat>());
-                assert!(model.has_engine::<dynamo_discovery::engine_kind::Generate>());
+                assert!(model.has_engine(dynamo_discovery::engine_kind::Chat));
+                assert!(model.has_engine(dynamo_discovery::engine_kind::Generate));
                 assert!(state.model_http_routes_ready(&model));
                 assert!(
                     service
@@ -4528,7 +4526,8 @@ mod tests {
         let state = service.state_clone();
         state
             .manager()
-            .add_model::<dynamo_discovery::engine_kind::Generate>(
+            .add_model(
+                dynamo_discovery::engine_kind::Generate,
                 "generate-model",
                 "worker",
                 Arc::new(ReadinessOnlyEngine),

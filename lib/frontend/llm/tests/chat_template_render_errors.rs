@@ -168,7 +168,8 @@ impl TestService {
             mdc.set_name(model);
             service
                 .model_manager()
-                .add_model::<dynamo_discovery::engine_kind::Chat>(
+                .add_model(
+                    dynamo_discovery::engine_kind::Chat,
                     model,
                     mdc.mdcsum(),
                     Arc::new(PreprocessingChatEngine::new(mdc.clone())),

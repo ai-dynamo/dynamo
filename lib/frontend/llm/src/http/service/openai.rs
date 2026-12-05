@@ -58,7 +58,7 @@ use super::{
     service_v2::{self, BackendErrorCheck},
 };
 use dynamo_discovery::types::Annotated;
-use dynamo_discovery::{CommittedCatalog, WorkerSet, lora::catalog};
+use dynamo_discovery::{CommittedCatalog, WorkerSet, engine_kind, lora::catalog};
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
     agent_context_header_values_for_session,
@@ -1569,7 +1569,7 @@ async fn handler_completions(
                 catalog,
                 state.runtime_lora_config(),
                 &request.inner.model,
-                WorkerSet::has_engine::<dynamo_discovery::engine_kind::Completions>,
+                |ws| ws.has_engine(engine_kind::Completions),
             )
         })
         .transpose()?
@@ -1763,7 +1763,7 @@ async fn completions_single(
     } else {
         state
             .manager()
-            .get_engine_with_parsing::<dynamo_discovery::engine_kind::Completions>(&model)
+            .get_engine_with_parsing(engine_kind::Completions, &model)
     }
     .map_err(|e| {
         let err_response = model_engine_error_response(&e, runtime_lora.is_some());
@@ -2089,7 +2089,7 @@ async fn completions_batch(
     } else {
         state
             .manager()
-            .get_engine_with_parsing::<dynamo_discovery::engine_kind::Completions>(&model)
+            .get_engine_with_parsing(engine_kind::Completions, &model)
     }
     .map_err(|e| {
         let err_response = model_engine_error_response(&e, runtime_lora.is_some());
@@ -2386,7 +2386,7 @@ async fn embeddings(
     // todo - error handling should be more robust
     let engine = state
         .manager()
-        .get_engine::<dynamo_discovery::engine_kind::Embeddings>(model)
+        .get_engine(engine_kind::Embeddings, model)
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
             inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -2533,7 +2533,7 @@ async fn classify(
 
     let engine = state
         .manager()
-        .get_engine::<dynamo_discovery::engine_kind::Classify>(model)
+        .get_engine(engine_kind::Classify, model)
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
             inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -2625,7 +2625,7 @@ async fn rerank(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
     let engine = state
         .manager()
-        .get_engine::<dynamo_discovery::engine_kind::Rerank>(model)
+        .get_engine(engine_kind::Rerank, model)
         .map_err(|error| {
             let response = ErrorMessage::from_model_error(&error);
             inflight.mark_error(extract_error_type_from_response(&response));
@@ -2905,7 +2905,7 @@ async fn pooling(
 
     let engine = state
         .manager()
-        .get_engine::<dynamo_discovery::engine_kind::Pooling>(model)
+        .get_engine(engine_kind::Pooling, model)
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
             inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -6619,7 +6619,7 @@ async fn images_with_request(
     let engine = if input_count == 0 {
         state
             .manager()
-            .get_engine::<dynamo_discovery::engine_kind::Images>(&model)
+            .get_engine(engine_kind::Images, &model)
             .map_err(|e| ErrorMessage::from_model_error(&e))?
     } else {
         let selection = state.manager().select_image_edit_engine(&model, input_count)
@@ -6781,7 +6781,7 @@ async fn videos(
     // Get the video generation engine
     let engine = state
         .manager()
-        .get_engine::<dynamo_discovery::engine_kind::Videos>(&model)
+        .get_engine(engine_kind::Videos, &model)
         .map_err(|e| ErrorMessage::from_model_error(&e))?;
 
     // this will increment the inflight gauge for the model
@@ -6911,7 +6911,7 @@ async fn video_stream(
 
     let engine = state
         .manager()
-        .get_engine::<dynamo_discovery::engine_kind::Videos>(&model)
+        .get_engine(engine_kind::Videos, &model)
         .map_err(|e| ErrorMessage::from_model_error(&e))?;
 
     let mut inflight = state.metrics_clone().create_inflight_guard(
@@ -7204,7 +7204,7 @@ async fn audio_speech(
 
     let engine = state
         .manager()
-        .get_engine::<dynamo_discovery::engine_kind::Audios>(&model)
+        .get_engine(engine_kind::Audios, &model)
         .map_err(|e| ErrorMessage::from_model_error(&e))?;
 
     let mut inflight = state.metrics_clone().create_inflight_guard(
@@ -12829,12 +12829,8 @@ mod tests {
                     .is_none()
             );
             assert!(
-                runtime_lora_selection(
-                    &catalog,
-                    &config,
-                    "base|custom:///adapter",
-                    WorkerSet::has_engine::<dynamo_discovery::engine_kind::Completions>,
-                )
+                runtime_lora_selection(&catalog, &config, "base|custom:///adapter", |ws| ws
+                    .has_engine(engine_kind::Completions),)
                 .unwrap()
                 .is_some()
             );
@@ -12906,9 +12902,8 @@ mod tests {
                 std::collections::HashMap::new()
             });
             for surface in [
-                WorkerSet::has_engine::<dynamo_discovery::engine_kind::Chat>
-                    as fn(&WorkerSet) -> bool,
-                WorkerSet::has_engine::<dynamo_discovery::engine_kind::Completions>,
+                (|ws: &WorkerSet| ws.has_engine(engine_kind::Chat)) as fn(&WorkerSet) -> bool,
+                |ws| ws.has_engine(engine_kind::Completions),
             ] {
                 assert!(
                     runtime_lora_selection(&catalog, &config, "base", surface)
@@ -12943,12 +12938,9 @@ mod tests {
             }
         }
         for requested in requests {
-            let response = runtime_lora_selection(
-                &catalog,
-                &config,
-                requested,
-                WorkerSet::has_engine::<dynamo_discovery::engine_kind::Embeddings>,
-            )
+            let response = runtime_lora_selection(&catalog, &config, requested, |ws| {
+                ws.has_engine(engine_kind::Embeddings)
+            })
             .unwrap_err();
             assert_eq!(response.0, StatusCode::BAD_REQUEST);
             assert_eq!(response.1.0.message, "runtime_lora_unsupported");

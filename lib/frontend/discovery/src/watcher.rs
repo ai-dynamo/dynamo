@@ -396,11 +396,7 @@ impl ModelWatcher {
     pub async fn wait_for_chat_model(&self) -> String {
         // Loop in case it gets added and immediately deleted
         loop {
-            if let Some(model_name) = self
-                .manager
-                .list_models::<crate::engine_kind::Chat>()
-                .first()
-            {
+            if let Some(model_name) = self.manager.list_models(crate::engine_kind::Chat).first() {
                 return model_name.to_owned();
             }
             self.notify_on_model.notified().await
@@ -2646,7 +2642,7 @@ mod tests {
             .unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 let mut response = manager
-                    .get_engine::<crate::engine_kind::Classify>(alias)
+                    .get_engine(crate::engine_kind::Classify, alias)
                     .unwrap()
                     .generate(SingleIn::new(request))
                     .await
@@ -2755,7 +2751,7 @@ mod tests {
         );
         assert!(
             manager
-                .get_engine::<crate::engine_kind::Classify>("alias-a")
+                .get_engine(crate::engine_kind::Classify, "alias-a")
                 .is_err()
         );
         check_response(&manager, "alias-b").await;
@@ -3426,9 +3422,9 @@ request_classifier:
             .unwrap();
 
         let model = manager.get_model("mixed-text-model").unwrap();
-        assert!(model.has_engine::<crate::engine_kind::Chat>());
-        assert!(model.has_engine::<crate::engine_kind::Classify>());
-        assert!(model.has_engine::<crate::engine_kind::Pooling>());
+        assert!(model.has_engine(crate::engine_kind::Chat));
+        assert!(model.has_engine(crate::engine_kind::Classify));
+        assert!(model.has_engine(crate::engine_kind::Pooling));
         assert_eq!(
             model
                 .load_threshold_config(None)
@@ -3520,7 +3516,7 @@ request_classifier:
                 manager
                     .get_model(&model_name)
                     .unwrap()
-                    .has_engine::<crate::engine_kind::Transcriptions>(),
+                    .has_engine(crate::engine_kind::Transcriptions),
                 "{router_mode:?}: transcription engine not registered"
             );
         }
@@ -3832,7 +3828,7 @@ request_classifier:
             prepared
                 .worker_set
                 .as_ref()
-                .is_some_and(WorkerSet::has_engine::<crate::engine_kind::Generate>)
+                .is_some_and(|ws| ws.has_engine(crate::engine_kind::Generate))
         );
         let source = RouterLoadSource::from_worker_type(effective_worker_type(
             spec.representative.card.worker_type,
@@ -3856,8 +3852,8 @@ request_classifier:
             .await
             .unwrap();
         let workers = prepared.worker_set.as_ref().unwrap();
-        assert!(workers.has_engine::<crate::engine_kind::Chat>());
-        assert!(!workers.has_engine::<crate::engine_kind::Generate>());
+        assert!(workers.has_engine(crate::engine_kind::Chat));
+        assert!(!workers.has_engine(crate::engine_kind::Generate));
         runtime.shutdown();
     }
 
@@ -4215,7 +4211,7 @@ request_classifier:
     fn test_is_model_type_list_empty_realtime_after_register() {
         let mm = ModelManager::new();
         let engine = std::sync::Arc::new(crate::engines::EchoBidirectionalEngine);
-        mm.add_model::<crate::engine_kind::Realtime>("rt-echo", "0", engine)
+        mm.add_model(crate::engine_kind::Realtime, "rt-echo", "0", engine)
             .unwrap();
         assert!(!is_model_type_list_empty(&mm, ModelType::Realtime));
     }
@@ -4278,25 +4274,29 @@ request_classifier:
     #[test]
     fn removing_one_model_keeps_the_endpoint_for_surviving_models() {
         let mm = ModelManager::new();
-        mm.add_model::<crate::engine_kind::Pooling>(
+        mm.add_model(
+            crate::engine_kind::Pooling,
             "model-a",
             "ck-a",
             std::sync::Arc::new(UncalledEngine),
         )
         .unwrap();
-        mm.add_model::<crate::engine_kind::Pooling>(
+        mm.add_model(
+            crate::engine_kind::Pooling,
             "model-b",
             "ck-b",
             std::sync::Arc::new(UncalledEngine),
         )
         .unwrap();
-        mm.add_model::<crate::engine_kind::Classify>(
+        mm.add_model(
+            crate::engine_kind::Classify,
             "model-a",
             "ck-a",
             std::sync::Arc::new(UncalledEngine),
         )
         .unwrap();
-        mm.add_model::<crate::engine_kind::Classify>(
+        mm.add_model(
+            crate::engine_kind::Classify,
             "model-b",
             "ck-b",
             std::sync::Arc::new(UncalledEngine),
@@ -4308,9 +4308,9 @@ request_classifier:
 
         // Mirrors `handle_delete`, which drops the model from the manager
         // before computing the removal cards.
-        mm.remove_model::<crate::engine_kind::Pooling>("model-a")
+        mm.remove_model(crate::engine_kind::Pooling, "model-a")
             .unwrap();
-        mm.remove_model::<crate::engine_kind::Classify>("model-a")
+        mm.remove_model(crate::engine_kind::Classify, "model-a")
             .unwrap();
         assert!(
             removed_model_cards(&mm, &card).is_empty(),
@@ -4318,9 +4318,9 @@ request_classifier:
         );
 
         // The last model of each type going away must still retract both.
-        mm.remove_model::<crate::engine_kind::Pooling>("model-b")
+        mm.remove_model(crate::engine_kind::Pooling, "model-b")
             .unwrap();
-        mm.remove_model::<crate::engine_kind::Classify>("model-b")
+        mm.remove_model(crate::engine_kind::Classify, "model-b")
             .unwrap();
         let removed = removed_model_cards(&mm, &card);
         assert_eq!(removed.len(), 2);
@@ -4688,8 +4688,8 @@ request_classifier:
                 }
                 if is_prefill {
                     assert!(worker_set.is_prefill_set());
-                    assert!(!worker_set.has_engine::<crate::engine_kind::Chat>());
-                    assert!(!worker_set.has_engine::<crate::engine_kind::Completions>());
+                    assert!(!worker_set.has_engine(crate::engine_kind::Chat));
+                    assert!(!worker_set.has_engine(crate::engine_kind::Completions));
                     assert_eq!(calls.load(Ordering::SeqCst), 0);
                     assert!(manager.get_model(card.name()).is_none());
                     continue;
@@ -4698,9 +4698,9 @@ request_classifier:
                     .commit_group(&spec, prepared, &[desired], &[])
                     .unwrap();
                 let model = manager.get_model(card.name()).unwrap();
-                assert!(model.has_engine::<crate::engine_kind::Chat>());
+                assert!(model.has_engine(crate::engine_kind::Chat));
                 assert_eq!(
-                    model.has_engine::<crate::engine_kind::Completions>(),
+                    model.has_engine(crate::engine_kind::Completions),
                     completions
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 1);

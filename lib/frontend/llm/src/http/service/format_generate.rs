@@ -298,11 +298,10 @@ async fn handler(
         None => {
             let mut models = canonical_generate_models(
                 state.manager(),
-                state
-                    .manager()
-                    .list_models_for_capability::<dynamo_discovery::engine_kind::Generate>(
-                        capability,
-                    ),
+                state.manager().list_models_for_capability(
+                    dynamo_discovery::engine_kind::Generate,
+                    capability,
+                ),
             );
             match models.len() {
                 1 => Ok(models.remove(0)),

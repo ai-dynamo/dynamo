@@ -221,7 +221,7 @@ async fn audio_transcription(
         Some(model) => model,
         None => state
             .manager()
-            .list_models::<dynamo_discovery::engine_kind::Transcriptions>()
+            .list_models(dynamo_discovery::engine_kind::Transcriptions)
             .into_iter()
             .find(|model| state.manager().is_model_ready_to_serve(model))
             .unwrap_or_default(),
@@ -286,7 +286,7 @@ async fn dispatch_audio_transcription(
     let request_context = request.context();
     let engine = state
         .manager()
-        .get_engine::<dynamo_discovery::engine_kind::Transcriptions>(&model)
+        .get_engine(dynamo_discovery::engine_kind::Transcriptions, &model)
         .map_err(|error| {
             let response = ErrorMessage::from_model_error(&error);
             inflight.mark_error(extract_error_type_from_response(&response));
