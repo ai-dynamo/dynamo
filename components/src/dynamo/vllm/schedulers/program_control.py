@@ -13,12 +13,9 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable
 
-from dynamo.common.program_control import (
-    ProgramControlMessage,
-    decode_program_control,
-)
+from dynamo.common.program_control import ProgramControlMessage, decode_program_control
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +52,9 @@ class ProgramControlReceiver:
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
 
-        resolved_endpoint = endpoint or os.environ.get(ENV_PROGRAM_CONTROL_ENDPOINT, "").strip()
+        resolved_endpoint = (
+            endpoint or os.environ.get(ENV_PROGRAM_CONTROL_ENDPOINT, "").strip()
+        )
         if resolved_endpoint:
             self._start_subscriber(resolved_endpoint)
 

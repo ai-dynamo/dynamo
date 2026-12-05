@@ -52,7 +52,9 @@ def test_work_step_telemetry_captures_prefill_decode_and_preempted():
     scheduler.waiting = [SimpleNamespace(request_id="req-preempted")]
     runner_out = SimpleNamespace(rejected_req_ids=())
 
-    batch = collector.emit_completed(scheduler, sched_out, runner_out, wall_time_s=0.012)
+    batch = collector.emit_completed(
+        scheduler, sched_out, runner_out, wall_time_s=0.012
+    )
     assert batch is not None
     assert len(emitted) == 1
     assert batch.worker_id == "worker-1"
