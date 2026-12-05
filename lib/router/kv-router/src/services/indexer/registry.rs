@@ -416,10 +416,35 @@ const WORKER_LOCK_SLOTS: usize = 256;
 /// Held by every registration and removal of one worker, until a removal is queued.
 type WorkerLockGuard = tokio::sync::OwnedMutexGuard<()>;
 
-/// Joins the listeners, then enqueues the removal behind everything they sent.
+/// A partition whose indexer is dropped once no registered worker names it (unless the
+/// index retains empty indexers); the check runs under the index lifecycle lock.
+struct ReleaseIfUnused {
+    index: Arc<IndexRegistry>,
+    workers: Arc<DashMap<WorkerId, WorkerEntry>>,
+    key: RoutingPartitionId,
+}
+
+impl ReleaseIfUnused {
+    async fn run(self) {
+        let Self {
+            index,
+            workers,
+            key,
+        } = self;
+        index
+            .release_if_unused(&key, || {
+                workers.iter().any(|entry| entry.value().key == key)
+            })
+            .await;
+    }
+}
+
+/// Joins the listeners, then enqueues the removal behind everything they sent, then
+/// releases the partition's indexer if `release` is given and nothing uses it any more.
 ///
-/// Both run in a task of their own: the worker has already left the registry, so a
-/// caller dropped in between (a client gone from `/unregister`) must not leave it indexed.
+/// All of it runs in a task of their own: the worker has already left the registry, so a
+/// caller dropped in between (a client gone from `/unregister`) must not leave it indexed,
+/// nor leave its partition's empty indexer behind.
 /// The task also keeps `worker_lock` until the removal is queued, so a new registration
 /// of this worker cannot index blocks the removal would then delete.
 async fn join_then_remove(
@@ -428,20 +453,23 @@ async fn join_then_remove(
     tasks: Vec<ListenerTask>,
     indexer: Option<Indexer>,
     removal: Removal,
+    release: Option<ReleaseIfUnused>,
 ) {
     let task = tokio::spawn(async move {
-        let _worker_lock = worker_lock;
         for (dp_rank, task) in tasks {
             if let Err(error) = task.await {
                 tracing::error!(worker_id, dp_rank, %error, "ZMQ listener task ended abnormally");
             }
         }
-        let Some(indexer) = indexer else {
-            return;
-        };
-        match removal {
-            Removal::Worker => indexer.remove_worker(worker_id).await,
-            Removal::DpRank(dp_rank) => indexer.remove_worker_dp_rank(worker_id, dp_rank).await,
+        if let Some(indexer) = indexer {
+            match removal {
+                Removal::Worker => indexer.remove_worker(worker_id).await,
+                Removal::DpRank(dp_rank) => indexer.remove_worker_dp_rank(worker_id, dp_rank).await,
+            }
+        }
+        drop(worker_lock);
+        if let Some(release) = release {
+            release.run().await;
         }
     });
     if let Err(error) = task.await {
@@ -450,7 +478,7 @@ async fn join_then_remove(
 }
 
 pub struct WorkerRegistry {
-    workers: DashMap<WorkerId, WorkerEntry>,
+    workers: Arc<DashMap<WorkerId, WorkerEntry>>,
     watermarks: DashMap<(WorkerId, u32), Arc<AtomicU64>>,
     peers: DashMap<String, ()>,
     root_cancel_token: CancellationToken,
@@ -495,7 +523,7 @@ impl WorkerRegistry {
     /// Listeners over an index registry someone else owns too (the selection core's).
     pub fn with_index(index: Arc<IndexRegistry>, root_cancel_token: CancellationToken) -> Self {
         Self {
-            workers: DashMap::new(),
+            workers: Arc::new(DashMap::new()),
             watermarks: DashMap::new(),
             peers: DashMap::new(),
             root_cancel_token,
@@ -669,8 +697,16 @@ impl WorkerRegistry {
             .into_iter()
             .filter_map(|(dp_rank, record)| record.retire().map(|task| (dp_rank, task)))
             .collect();
-        join_then_remove(worker_lock, instance_id, tasks, indexer, Removal::Worker).await;
-        self.release_indexer_if_unused(&key).await;
+        let release = self.release_if_unused(key);
+        join_then_remove(
+            worker_lock,
+            instance_id,
+            tasks,
+            indexer,
+            Removal::Worker,
+            Some(release),
+        )
+        .await;
     }
 
     pub async fn deregister_dp_rank(
@@ -722,17 +758,16 @@ impl WorkerRegistry {
         } else {
             Removal::DpRank(dp_rank)
         };
+        let release = remove_whole_worker.then(|| self.release_if_unused(key.clone()));
         join_then_remove(
             worker_lock,
             instance_id,
             tasks,
             Some(record.indexer()),
             removal,
+            release,
         )
         .await;
-        if remove_whole_worker {
-            self.release_indexer_if_unused(&key).await;
-        }
 
         Ok(())
     }
@@ -960,14 +995,12 @@ impl WorkerRegistry {
         })
     }
 
-    /// Drop the partition's indexer once no registered worker names it (unless the
-    /// index retains empty indexers); the check runs under the index lifecycle lock.
-    async fn release_indexer_if_unused(&self, key: &RoutingPartitionId) {
-        self.index
-            .release_if_unused(key, || {
-                self.workers.iter().any(|entry| entry.value().key == *key)
-            })
-            .await;
+    fn release_if_unused(&self, key: RoutingPartitionId) -> ReleaseIfUnused {
+        ReleaseIfUnused {
+            index: self.index.clone(),
+            workers: self.workers.clone(),
+            key,
+        }
     }
 }
 
@@ -1926,6 +1959,80 @@ mod tests {
             .expect("worker removal did not finish")
             .unwrap();
         assert!(!registry.has_worker(1));
+        registry.root_cancel_token.cancel();
+    }
+
+    async fn remove_worker_1(registry: &WorkerRegistry, removal: &str) -> Result<()> {
+        match removal {
+            "worker" => registry.deregister(1, "test-model", "default").await,
+            "all_groups" => {
+                registry
+                    .deregister_all_routing_groups(1, "test-model")
+                    .await
+            }
+            "last_rank" => {
+                registry
+                    .deregister_dp_rank(1, 0, "test-model", "default")
+                    .await
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn register_worker(
+        registry: &WorkerRegistry,
+        worker_id: WorkerId,
+        port: u16,
+    ) -> Result<()> {
+        registry
+            .register(
+                worker_id,
+                format!("tcp://127.0.0.1:{port}"),
+                0,
+                "test-model".into(),
+                "default".into(),
+                1,
+                None,
+                false,
+                false,
+            )
+            .await
+    }
+
+    #[rstest::rstest]
+    #[case("worker")]
+    #[case("all_groups")]
+    #[case("last_rank")]
+    #[tokio::test]
+    async fn dropped_removal_of_the_last_worker_releases_the_indexer(#[case] removal: &str) {
+        let registry = test_registry();
+        let key = RoutingPartitionId::new("test-model", "default");
+        register_worker(&registry, 1, 15557).await.unwrap();
+        let Indexer::Single { primary, .. } = registry.index().indexer(&key).unwrap() else {
+            unreachable!();
+        };
+        let permits = primary.saturate_mutation_queue_for_test().await;
+
+        {
+            let dropped = remove_worker_1(&registry, removal);
+            tokio::pin!(dropped);
+            assert!(matches!(
+                dropped
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Pending
+            ));
+        }
+        assert!(registry.index().contains(&key));
+        drop(permits);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.index().contains(&key) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a dropped removal of the last worker must still release its indexer");
         registry.root_cancel_token.cancel();
     }
 }
