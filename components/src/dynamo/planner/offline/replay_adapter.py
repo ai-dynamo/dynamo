@@ -548,7 +548,17 @@ class ReplayPlannerAdapter:
         self, lifecycle_operations: list[dict[str, Any]] | None = None
     ) -> PlannerReplayDetails:
         """Finalize planner-owned replay details after successful execution."""
-        html_report_path = self._recorder.finalize() if self._capture_details else None
+        html_report_path: Optional[str] = None
+        if self._capture_details:
+            try:
+                html_report_path = self._recorder.finalize()
+            except ModuleNotFoundError as exc:
+                if exc.name != "plotly":
+                    raise
+                logger.warning(
+                    "Skipping planner HTML diagnostics report: optional dependency "
+                    "'plotly' is not installed"
+                )
         return PlannerReplayDetails(
             metadata=self._planner_metadata(self._start_config_dump),
             ticks=self._ticks if self._capture_details else [],
