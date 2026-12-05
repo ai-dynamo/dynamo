@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Response, Version, header};
+use axum::http::{Response, StatusCode, Version, header};
 use axum::response::IntoResponse;
 
 use super::RouteDoc;
@@ -45,11 +45,12 @@ use dynamo_runtime::metrics::{
     tokio_perf::{ensure_tokio_perf_metrics_registered_prometheus, tokio_metrics_and_canary_loop},
     transport_metrics::ensure_transport_metrics_registered_prometheus,
 };
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use std::net::SocketAddr;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tower_http::trace::TraceLayer;
+use tower_http::{decompression::RequestDecompressionLayer, trace::TraceLayer};
 
 use dynamo_frontend_protocols::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
 use dynamo_model_card::frontend_config::{
@@ -180,6 +181,59 @@ async fn track_inflight_inference(
 
     let response = next.run(request).await;
     track_inflight_response(response, permit)
+}
+
+/// Bound the encoded stream before the decompressor strips Content-Length.
+async fn limit_zstd_request_body(
+    axum::extract::State(limit): axum::extract::State<usize>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let Some(encoding) = request.headers().get(header::CONTENT_ENCODING) else {
+        return next.run(request).await;
+    };
+    if !encoding.as_bytes().eq_ignore_ascii_case(b"zstd") {
+        return next.run(request).await;
+    }
+
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|length| length > limit as u64)
+    {
+        return super::openai::payload_too_large_error().into_response();
+    }
+
+    // tower-http expects a lowercase token.
+    request.headers_mut().insert(
+        header::CONTENT_ENCODING,
+        header::HeaderValue::from_static("zstd"),
+    );
+    let wire_limit_exceeded = Arc::new(AtomicBool::new(false));
+    let exceeded = wire_limit_exceeded.clone();
+    let request = request.map(|body| {
+        Body::new(Limited::new(body, limit).map_err(move |error| {
+            if error.is::<LengthLimitError>() {
+                exceeded.store(true, Ordering::Relaxed);
+            }
+            error
+        }))
+    });
+    let response = next.run(request).await;
+    if !wire_limit_exceeded.load(Ordering::Relaxed) {
+        return response;
+    }
+    // Preserve a protocol error already rendered and recorded by the route.
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value == "application/json")
+    {
+        return response;
+    }
+    super::openai::payload_too_large_error().into_response()
 }
 
 /// HTTP service shared state
@@ -1518,6 +1572,12 @@ impl HttpServiceConfigBuilder {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             inference_router = inference_router.merge(route);
         }
+        inference_router = inference_router
+            .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true))
+            .layer(axum::middleware::from_fn_with_state(
+                dynamo_http_server::request::get_body_limit(),
+                limit_zstd_request_body,
+            ));
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
                 .make_span_with(make_inference_request_span)
@@ -1988,6 +2048,76 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn zstd_wire_limit_checks_declared_and_streamed_bytes() {
+        use tower::ServiceExt;
+
+        let json = b"{}";
+        let encoded = bytes::Bytes::from(zstd::stream::encode_all(json.as_slice(), 0).unwrap());
+        let limit = encoded.len() - 1;
+        let router = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::post(|headers: axum::http::HeaderMap, body: Body| async move {
+                    super::super::openai::read_json_request_body(&headers, body).await
+                }),
+            )
+            .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true))
+            .layer(axum::middleware::from_fn_with_state(
+                limit,
+                limit_zstd_request_body,
+            ));
+
+        for known_length in [true, false] {
+            let request = axum::extract::Request::post("/")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_ENCODING, "Zstd");
+            let request = if known_length {
+                request.header(header::CONTENT_LENGTH, encoded.len())
+            } else {
+                request
+            };
+            let chunks = futures::stream::iter([
+                Ok::<_, std::convert::Infallible>(encoded.slice(..limit)),
+                Ok(encoded.slice(limit..)),
+            ]);
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::from_stream(chunks)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "known length: {known_length}"
+            );
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["code"], 413);
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(env_llm::DYN_HTTP_BODY_LIMIT_MB),
+                "{error}"
+            );
+        }
+
+        let plain = vec![b' '; encoded.len()];
+        let request = axum::extract::Request::post("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, plain.len())
+            .body(Body::from(plain))
+            .unwrap();
+        assert_eq!(
+            router.oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
     }
 
     #[rstest::rstest]

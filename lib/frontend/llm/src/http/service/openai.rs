@@ -3386,10 +3386,9 @@ pub(super) async fn read_json_request_body(
     axum::body::to_bytes(body, get_body_limit())
         .await
         .map_err(|error| {
-            // `to_bytes` wraps an oversized-body failure in its error source
-            // rather than returning `LengthLimitError` directly.
-            if std::error::Error::source(&error)
-                .is_some_and(|source| source.is::<LengthLimitError>())
+            // Decompression can add another wrapper to the body-limit error.
+            if std::iter::successors(std::error::Error::source(&error), |cause| cause.source())
+                .any(|cause| cause.is::<LengthLimitError>())
             {
                 payload_too_large_error()
             } else {
