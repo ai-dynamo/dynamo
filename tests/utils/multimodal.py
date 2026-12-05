@@ -856,16 +856,31 @@ def make_multimodal_configs(
     return configs
 
 
-def make_sidecar_image_identity_payload(server) -> ImageCacheIdentityPayload:
-    """Keep the URL identity stable while replacing the pixels on the last request."""
-    payload = make_sidecar_image_routing_payload()
-    encoded = base64.b64decode(payload.media_source(0).split(",", 1)[1])
+def sidecar_image_routing_uris() -> tuple[str, str, str]:
+    """Return the base image URI, its mirror, and a same-pixel URI alias."""
+    base_uri = _sidecar_image_source(0)
+    encoded = base64.b64decode(base_uri.split(",", 1)[1])
     image = Image.open(BytesIO(encoded)).convert("RGB")
     alias, changed = BytesIO(), BytesIO()
     metadata = PngImagePlugin.PngInfo()
     metadata.add_text("cache-alias", "same pixels, different URI")
     image.save(alias, format="PNG", pnginfo=metadata)
     ImageOps.mirror(image).save(changed, format="PNG")
+    changed_uri, alias_uri = (
+        "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+        for buffer in (changed, alias)
+    )
+    return base_uri, changed_uri, alias_uri
+
+
+def make_sidecar_image_identity_payload(server) -> ImageCacheIdentityPayload:
+    """Keep the URL identity stable while replacing the pixels on the last request."""
+    payload = make_sidecar_image_routing_payload()
+    base_uri, changed_uri, alias_uri = sidecar_image_routing_uris()
+    encoded, changed, alias = (
+        base64.b64decode(uri.split(",", 1)[1])
+        for uri in (base_uri, changed_uri, alias_uri)
+    )
     state = {"pixels": encoded}
     server.expect_request("/identity.png").respond_with_handler(
         lambda req: send_file(
@@ -878,7 +893,7 @@ def make_sidecar_image_identity_payload(server) -> ImageCacheIdentityPayload:
     )
     server.expect_request("/alias.png").respond_with_handler(
         lambda req: send_file(
-            BytesIO(alias.getvalue()),
+            BytesIO(alias),
             req.environ,
             mimetype="image/png",
             conditional=True,
@@ -888,7 +903,7 @@ def make_sidecar_image_identity_payload(server) -> ImageCacheIdentityPayload:
 
     def source(iteration):
         if iteration == 3:
-            state["pixels"] = changed.getvalue()
+            state["pixels"] = changed
         return server.url_for("/alias.png" if iteration == 2 else "/identity.png")
 
     payload.media_source = source
