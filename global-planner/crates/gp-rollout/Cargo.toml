@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gp-rollout"
+description = "Live GDS CAS routing-policy rollout, multi-replica convergence verification, and rolling DGD replacement orchestrator"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dynamo-global-common = { workspace = true, features = ["schemars"] }
+dynamo-global-discovery-client = { workspace = true }
+gp-schema = { workspace = true }
+
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+dynamo-global-discovery-service = { path = "../../../lib/global/discovery-service" }
+dynamo-global-frontend = { path = "../../../lib/global/frontend" }
+dynamo-global-router = { workspace = true }
+
+axum = { workspace = true }
+prometheus = { workspace = true }
+tokio-util = { workspace = true }
