@@ -66,8 +66,14 @@ impl ActionFrame {
     }
 }
 
-/// A frame the engine sends back. Its close code can also report a policy failure,
-/// so telemetry and routing see the failure without the frontend decoding `data`.
+/// A frame the engine sends back. A close that carries a WebSocket error code also reports
+/// a typed error, so telemetry sees a policy failure without the frontend decoding `data`.
+///
+/// One code changes routing as well. `1012` (service restart) says the policy server is
+/// going away, not only this session: it maps to `WorkerUnavailable`, on which the router
+/// stops sending new sessions to that engine for its inhibition period, as for any worker
+/// it finds down. Every other code, `1013` (try again later) included, describes its own
+/// session and leaves the engine routable.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ActionResponse(pub Annotated<ActionFrame>);
