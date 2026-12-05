@@ -50,6 +50,7 @@ use dynamo_slot_tracker::host::{
     WorkerLoadProjection,
 };
 use dynamo_tokens::SequenceHash;
+use dynamo_worker_selection::host::CallerHints;
 use futures::executor::block_on;
 use futures::future::try_join_all;
 use rustc_hash::FxHashMap;
@@ -579,7 +580,6 @@ impl PendingRequest {
         worker_loads: FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
     ) -> SchedulingRequest {
         SchedulingRequest {
-            accounting_attribution: Default::default(),
             mode: ScheduleMode::Tracked {
                 request_id: self.request_id(),
             },
@@ -591,15 +591,16 @@ impl PendingRequest {
             worker_loads,
             track_prefill_tokens: self.track_prefill_tokens,
             router_config_override: None,
-            lora_name: None,
-            priority_jump: self.priority_jump,
-            strict_priority: self.strict_priority,
+            caller_hints: CallerHints {
+                expected_output_tokens: self.expected_output_tokens,
+                priority_jump: self.priority_jump,
+                strict_priority: self.strict_priority,
+            },
             policy_class: self.policy_class.clone(),
             session_context: self
                 .session_id
                 .clone()
                 .map(|session_id| SessionContext::new(session_id, None, None, None)),
-            expected_output_tokens: self.expected_output_tokens,
             affinity_target: self.affinity_hold.as_ref().and_then(Hold::target),
             pinned_worker: self
                 .affinity_hold
@@ -1700,7 +1701,6 @@ impl OfflineReplayRouter {
                     expected_output_tokens: request.expected_output_tokens,
                     prefill_load_hint,
                     worker: selection.worker,
-                    lora_name: None,
                 },
                 decay_now,
             )

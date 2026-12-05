@@ -8,6 +8,57 @@ use super::*;
 // ============================================================================
 
 #[test]
+fn test_placement_trace_is_canonical_and_ignores_timestamps() {
+    let routing_table = LoraRoutingTable::new();
+    let mut metrics = ChurnMetrics::new("trace");
+    let now = Instant::now();
+    let workers = vec![
+        WorkerWithDpRank::new(2, 0),
+        WorkerWithDpRank::new(1, 1),
+        WorkerWithDpRank::new(1, 0),
+    ];
+    for (name, replica_factor, is_active, replica_set) in
+        [("zeta", 3, true, workers), ("alpha", 1, false, Vec::new())]
+    {
+        routing_table.update_allocation(
+            name.to_string(),
+            LoraReplicaConfig {
+                lora_name: name.to_string(),
+                replica_factor,
+                replica_set,
+                updated_at: now,
+                is_active,
+            },
+        );
+    }
+    record_routing_metrics(&mut metrics, &routing_table, 0.0, 0);
+
+    for (name, mut config) in routing_table.snapshot_configs() {
+        config.replica_set.reverse();
+        config.updated_at += Duration::from_secs(1);
+        routing_table.update_allocation(name, config);
+    }
+    record_routing_metrics(&mut metrics, &routing_table, 0.0, 0);
+
+    assert_eq!(
+        metrics.per_tick_placements[0],
+        metrics.per_tick_placements[1]
+    );
+    assert_eq!(metrics.per_tick_placements[0][0].lora_name, "alpha");
+    assert_eq!(metrics.per_tick_placements[0][0].replica_factor, 1);
+    assert!(!metrics.per_tick_placements[0][0].is_active);
+    assert!(metrics.per_tick_placements[0][0].workers.is_empty());
+    assert_eq!(
+        metrics.per_tick_placements[0][1].workers,
+        vec![
+            WorkerWithDpRank::new(1, 0),
+            WorkerWithDpRank::new(1, 1),
+            WorkerWithDpRank::new(2, 0),
+        ],
+    );
+}
+
+#[test]
 fn test_sample_poisson_high_lambda_has_poisson_variance() {
     let mut rng = StdRng::seed_from_u64(1234);
     let samples: Vec<f64> = (0..10_000)

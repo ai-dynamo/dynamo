@@ -40,9 +40,8 @@ Agentic harnesses are still evolving quickly. Claude Code, Codex, and OpenClaw e
 
 Our experiments used the newly released `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4` model, though the same issues apply across models, reasoning parsers, and tool-call parsers.
 
-To reproduce our results, configure the frontend with the Anthropic-compatible API and the flags that preserve prompt, reasoning, and tool state:
+The frontend serves the Anthropic Messages API by default. To reproduce our results, configure the flags that preserve prompt, reasoning, and tool state:
 
-- `--enable-anthropic-api` exposes the Anthropic Messages API to harnesses. Many harnesses can fall back to the default Messages API, but the experience is degraded.
 - `--strip-anthropic-preamble` removes the Anthropic billing header that can destabilize KV reuse.
 - `--enable-streaming-tool-dispatch` lets complete tool calls start executing as soon as they are decoded, rather than waiting for the end of the turn.
 
@@ -50,7 +49,6 @@ Putting all of this together:
 ```bash
 python -m dynamo.frontend \
   --http-port 8000 \
-  --enable-anthropic-api \
   --strip-anthropic-preamble \
   --enable-streaming-tool-dispatch
 ```
@@ -102,7 +100,7 @@ If the assistant turn is reconstructed as one generic reasoning block followed b
 
 In addition to the reordering bug, we also found that reasoning was often being dropped too aggressively before the next turn. For some models, dropping prior thinking on turns without tool calls is an established behavior and part of the model's fine-tuning (DeepSeek-R1 is the clearest example). But that same behavior is wrong for interleaved agentic turns where the prior reasoning explains the tool sequence. This issue was difficult to spot because users could see reasoning being decoded correctly in the outgoing response while it was still being *silently malformed* or dropped before the next turn.
 
-We validated this against a Dynamo + TRT-LLM deployment: Nemotron-3-Super-120B-A12B-NVFP4 on 4x B200 with TP=4, with `--enable-anthropic-api`, `--strip-anthropic-preamble`, `--enable-streaming-tool-dispatch`, the `nemotron_deci` reasoning parser, and the `qwen3_coder` tool call parser.
+We validated this against a Dynamo + TRT-LLM deployment: Nemotron-3-Super-120B-A12B-NVFP4 on 4x B200 with TP=4, using the Anthropic Messages API, `--strip-anthropic-preamble`, `--enable-streaming-tool-dispatch`, the `nemotron_deci` reasoning parser, and the `qwen3_coder` tool call parser.
 
 ### Combined Reasoning and Tool Calls
 
