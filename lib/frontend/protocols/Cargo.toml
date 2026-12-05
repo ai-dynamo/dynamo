@@ -58,6 +58,7 @@ validator = { workspace = true }
 xxhash-rust = { workspace = true }
 
 base64 = { version = "0.22" }
+base64-simd = "0.8"
 half = { version = "2", features = ["serde", "num-traits"] }
 # "preserve_order" keeps JSON object keys in client order through template rendering;
 # see the note on the same dependency in dynamo-llm.
