@@ -2924,14 +2924,14 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     and env_bool("DYN_LORA_HOTSWAP_ENABLED")
                     and not self._lora_state.is_runtime_managed(lora_name)
                 ):
-                    cancelled, response, error = await run_lora_mutation(
+                    cancelled, swap_response, swap_error = await run_lora_mutation(
                         self._swap_lora_in_place(lora_name, lora_uri, old_info)
                     )
                     if cancelled:
                         raise asyncio.CancelledError
-                    if error is not None:
-                        raise error
-                    yield response
+                    if swap_error is not None:
+                        raise swap_error
+                    yield swap_response
                     return
                 result = await AdminLoRALoadTransaction(self, lora_name, lora_uri).run()
 
