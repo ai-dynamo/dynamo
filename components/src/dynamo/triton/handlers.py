@@ -113,6 +113,16 @@ class RequestHandler:
                     # an object array of bytes via the Triton Tensor API.
                     response_arr = output_tensor.to_bytes_array()
                 else:
+                    if triton_dtype == "BF16":
+                        # NumPy has no bfloat16 dtype, so np.from_dlpack cannot
+                        # import a BF16 tensor. Read the same bytes as UINT16,
+                        # which also keeps to_host()'s DLPack copy off bfloat16;
+                        # numpy_to_dynamo_values sends BFloat16 as u16 bits.
+                        output_tensor = TritonTensor(
+                            TritonDataType.UINT16,
+                            list(output_tensor.shape),
+                            output_tensor.memory_buffer,
+                        )
                     # Handle GPU memory tensors by moving them to host memory
                     # before sending them to the worker protocol as a response.
                     if (
