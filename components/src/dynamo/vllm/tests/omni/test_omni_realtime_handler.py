@@ -483,25 +483,44 @@ def test_partial_audio_updates_preserve_settings_between_turns(
     "open_session", [False, True], ids=["before_open", "while_open"]
 )
 @pytest.mark.parametrize(
-    "first_key, second_key",
-    list(
-        itertools.permutations(("output_audio_format", "response_format", "nested"), 2)
-    ),
+    "field, first_key, second_key, first_value, second_value",
+    [
+        (field, first_key, second_key, first_value, second_value)
+        for field, keys, first_value, second_value in (
+            (
+                "response_format",
+                ("output_audio_format", "response_format", "nested"),
+                "pcm16",
+                "g711_ulaw",
+            ),
+            (
+                "max_tokens",
+                ("max_response_output_tokens", "max_output_tokens", "max_tokens"),
+                16,
+                128,
+            ),
+            ("voice", ("voice", "nested"), "Ethan", "Chelsie"),
+            ("speed", ("speed", "nested"), 1.0, 1.25),
+        )
+        for first_key, second_key in itertools.permutations(keys, 2)
+    ],
 )
-def test_output_audio_format_spellings_replace_each_other(
-    open_session, first_key, second_key
+def test_session_setting_spellings_replace_each_other(
+    open_session, field, first_key, second_key, first_value, second_value
 ):
+    nested_key = "format" if field == "response_format" else field
+
     def settings(key, value):
         return (
-            {"audio": {"output": {"format": value}}}
+            {"audio": {"output": {nested_key: value}}}
             if key == "nested"
             else {key: value}
         )
 
     engine = _FakeEngine()
     handler = _make_handler(engine)
-    initial = settings(first_key, "pcm16")
-    patch = settings(second_key, "g711_ulaw")
+    initial = settings(first_key, first_value)
+    patch = settings(second_key, second_value)
     append = {"type": "input_audio_buffer.append", "audio": _audio_b64()}
     events = [
         {"type": "session.update", "session": initial},
@@ -520,15 +539,14 @@ def test_output_audio_format_spellings_replace_each_other(
     assert [e["type"] for e in out].count("response.done") == 2
     expected = DuplexSessionConfig.from_realtime(initial)
     expected.apply_realtime_update(patch)
-    assert (
-        DuplexSessionConfig.from_realtime(engine.opened[1]).response_format
-        == expected.response_format
-    )
+    assert getattr(
+        DuplexSessionConfig.from_realtime(engine.opened[1]), field
+    ) == getattr(expected, field)
     if first_key == "nested":
-        assert "format" not in engine.opened[1]["audio"]["output"]
+        assert nested_key not in engine.opened[1]["audio"]["output"]
     else:
         assert first_key not in engine.opened[1]
-    assert initial == settings(first_key, "pcm16")
+    assert initial == settings(first_key, first_value)
     if open_session:
         assert ("update", patch) in engine.sessions[0].commands
 
@@ -780,8 +798,6 @@ def test_session_closed_before_response_reports_an_error():
 
 
 def test_stopped_context_ends_a_turn_the_engine_never_answers():
-    # The engine stays silent; stopping the context still ends the turn, closes
-    # the session and frees the connection's slot.
     engine = _FakeEngine(hang=True, max_sessions=1)
     handler = _make_handler(engine)
     context = _FakeContext()
@@ -873,8 +889,6 @@ def test_session_capacity_rejection_ends_the_connection():
 
 
 def test_connection_keeps_its_slot_between_turns():
-    # With one session slot, a second connection is refused while the first is
-    # between turns, and the slot frees once the first connection ends.
     engine = _FakeEngine(max_sessions=1)
     handler = _make_handler(engine)
     turn = [

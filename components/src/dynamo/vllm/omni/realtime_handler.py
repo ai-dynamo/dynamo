@@ -611,21 +611,49 @@ def merge_session_settings(session: dict, patch: dict) -> dict:
         output_patch.get("format") if isinstance(output_patch, dict) else None
     )
     flat_format = patch.get("output_audio_format") or patch.get("response_format")
-    if flat_format is not None or nested_format is not None:
-        for key in ("output_audio_format", "response_format"):
+    output_fields = (
+        (
+            ("output_audio_format", "response_format"),
+            "format",
+            flat_format is not None or nested_format is not None,
+        ),
+        (
+            ("voice",),
+            "voice",
+            "voice" in patch
+            or isinstance(output_patch, dict)
+            and "voice" in output_patch,
+        ),
+        (
+            ("speed",),
+            "speed",
+            isinstance(patch.get("speed"), (int, float))
+            or isinstance(output_patch, dict)
+            and isinstance(output_patch.get("speed"), (int, float)),
+        ),
+    )
+    for flat_keys, nested_key, requested in output_fields:
+        if not requested:
+            continue
+        for key in flat_keys:
             if key not in patch:
                 config.pop(key, None)
-        if not isinstance(output_patch, dict) or "format" not in output_patch:
+        if not isinstance(output_patch, dict) or nested_key not in output_patch:
             audio = config.get("audio")
             output = audio.get("output") if isinstance(audio, dict) else None
             if (
                 isinstance(audio, dict)
                 and isinstance(output, dict)
-                and "format" in output
+                and nested_key in output
             ):
                 output = dict(output)
-                output.pop("format")
+                output.pop(nested_key)
                 config["audio"] = {**audio, "output": output}
+    token_keys = ("max_response_output_tokens", "max_output_tokens", "max_tokens")
+    if any(key in patch for key in token_keys):
+        for key in token_keys:
+            if key not in patch:
+                config.pop(key, None)
     return config
 
 
