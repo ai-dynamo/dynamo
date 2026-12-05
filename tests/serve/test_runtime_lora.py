@@ -258,12 +258,15 @@ def test_runtime_lora_plugin_serving_and_recovery(runtime_lora_server, request):
         (ERROR_SOURCE_PREFIX + "missing", 404),
         (ERROR_SOURCE_PREFIX + "unavailable", 503),
         (ERROR_SOURCE_PREFIX + "timeout", 504),
-        (ERROR_SOURCE_PREFIX + "malformed", 422),
+        # The worker emits 422; the frontend renders typed InvalidRequest as 400.
+        (ERROR_SOURCE_PREFIX + "malformed", 400),
         (ERROR_SOURCE_PREFIX + "invalid-result", 500),
     ):
         for streaming in (False, True):
             with _request(base_url, model, stream=streaming) as response:
                 _assert_error(response, status, model)
+                if model == ERROR_SOURCE_PREFIX + "malformed":
+                    assert response.json()["message"] == "invalid_lora_adapter"
         _assert_chat(base_url, source_a)
 
     with _request(
