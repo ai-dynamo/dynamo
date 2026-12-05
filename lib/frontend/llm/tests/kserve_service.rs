@@ -883,7 +883,6 @@ pub mod kserve_test {
     async fn test_stream_infer_rejects_a_message_sent_after_the_drain_starts(
         text_input: inference::model_infer_request::InferInputTensor,
     ) {
-        // A free port, not a fixed one another process on the runner may hold.
         let port = get_random_port().await;
         let service = service_with_engines(port).0;
         let lifecycle = service.http_service().state().service_observer();
