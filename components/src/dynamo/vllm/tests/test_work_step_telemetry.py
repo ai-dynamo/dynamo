@@ -7,7 +7,17 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from dynamo.vllm.schedulers.work_step_telemetry import WorkStepTelemetryCollector
+
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.vllm,
+    pytest.mark.core,
+    pytest.mark.gpu_0,
+    pytest.mark.pre_merge,
+]
 
 
 def _req(request_id: str, num_prompt_tokens: int, num_computed_tokens: int):
