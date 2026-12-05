@@ -763,8 +763,6 @@ pub struct HttpService {
     tls_key_path: Option<PathBuf>,
     tls_client_ca_cert_path: Option<PathBuf>,
     route_docs: Vec<RouteDoc>,
-    #[cfg(test)]
-    generate_engine_capabilities: Vec<&'static str>,
     /// RL worker discovery router, served on a dedicated port when enabled.
     rl_router: Option<axum::Router>,
     rl_port: u16,
@@ -998,11 +996,6 @@ impl HttpService {
     #[cfg(test)]
     pub(crate) fn sync_model_endpoints(&self, served: &mut ModelType) -> Result<()> {
         sync_model_endpoints_for_state(&self.state, served)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn generate_engine_capabilities(&self) -> Vec<&'static str> {
-        self.generate_engine_capabilities.clone()
     }
 
     pub async fn spawn(&self, cancel_token: CancellationToken) -> JoinHandle<Result<()>> {
@@ -1307,8 +1300,6 @@ struct BuiltHttpTransport {
     router: axum::Router,
     all_docs: Vec<RouteDoc>,
     seen_route_docs: HashSet<(axum::http::Method, String)>,
-    #[cfg(test)]
-    generate_engine_capabilities: Vec<&'static str>,
 }
 
 impl HttpServiceConfigBuilder {
@@ -1421,8 +1412,6 @@ impl HttpServiceConfigBuilder {
             tls_key_path: config.tls_key_path,
             tls_client_ca_cert_path: config.tls_client_ca_cert_path,
             route_docs: built.all_docs,
-            #[cfg(test)]
-            generate_engine_capabilities: built.generate_engine_capabilities,
             rl_router,
             rl_port: config.rl_port,
             admin,
@@ -1450,11 +1439,6 @@ impl HttpServiceConfigBuilder {
         let anthropic_endpoints_enabled = config.enable_anthropic_endpoints;
         let systemone_enabled = frontend_api_config.systemone_enabled();
         let generate_routes = configured_generate_routes(config.enable_engine_apis)?;
-        #[cfg(test)]
-        let generate_engine_capabilities = generate_routes
-            .iter()
-            .map(|(_, format)| format.capability())
-            .collect::<Vec<_>>();
         // nvext is on by default; an env-truthy DISABLE var turns it off. The
         // builder flag can also force it off (e.g. tests), and wins.
         let nvext_enabled =
@@ -1618,8 +1602,6 @@ impl HttpServiceConfigBuilder {
             router,
             all_docs,
             seen_route_docs,
-            #[cfg(test)]
-            generate_engine_capabilities,
         })
     }
 
@@ -4164,15 +4146,9 @@ mod tests {
                 (SGLANG_ENABLE_GENERATE_ENV, None),
             ],
             || {
-                let disabled = HttpService::builder().build().unwrap();
-                assert!(disabled.generate_engine_capabilities().is_empty());
-
-                let enabled = HttpService::builder()
-                    .enable_engine_apis(true)
-                    .build()
-                    .unwrap();
+                assert!(generate_engine_capabilities(false).unwrap().is_empty());
                 assert_eq!(
-                    enabled.generate_engine_capabilities(),
+                    generate_engine_capabilities(true).unwrap(),
                     vec![
                         VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
                         SGLANG_GENERATE_CAPABILITY
@@ -4187,8 +4163,10 @@ mod tests {
                     (SGLANG_ENABLE_GENERATE_ENV, SGLANG_GENERATE_CAPABILITY),
                 ] {
                     temp_env::with_var(variable, Some("1"), || {
-                        let enabled = HttpService::builder().build().unwrap();
-                        assert_eq!(enabled.generate_engine_capabilities(), vec![capability]);
+                        assert_eq!(
+                            generate_engine_capabilities(false).unwrap(),
+                            vec![capability]
+                        );
                     });
                 }
             },
@@ -4213,7 +4191,7 @@ mod tests {
                     .build()
                     .unwrap();
 
-                assert!(service.generate_engine_capabilities().is_empty());
+                assert!(generate_engine_capabilities(false).unwrap().is_empty());
                 assert!(service.model_endpoint_enabled(EndpointType::SystemOne));
                 assert!(!service.model_endpoint_enabled(EndpointType::Generate));
                 let routes = service
