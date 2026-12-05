@@ -850,10 +850,8 @@ jobs:
   # deploy-test-* -> deploy-cleanup above. Two properties of that shape matter and
   # neither survives collapsing it into one job:
   #
-  #   * Setup carries no timeout-minutes. setup-dynamo-operator's own waits
-  #     (vCluster 900s, CRD 1800s, operator readiness 1800s) can exceed any
-  #     reasonable job ceiling, so a ceiling spanning setup + test can expire
-  #     before the test even starts.
+  #   * Setup can run for hours as it waits for the vCluster and operator.
+  #     Giving setup and tests separate jobs preserves the full test timeout.
   #   * Cleanup is a separate job with job-level `if: always()` over `needs:`, so
   #     it fires however the upstream ended -- including job timeout, cancellation
   #     and a dead runner, none of which a step-level `if: always()` survives.
@@ -864,9 +862,12 @@ jobs:
     name: EFA Deploy Operator
     needs: [compute-release-mode, operator-build, resolve-source-sha]
     if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
-    runs-on: prod-deploy-tester-v1
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'dynamo-cpu-4gi-amd64' || 'prod-deploy-tester-v1' }}
+    # Give setup time for its retries and stop before the host credentials expire.
+    timeout-minutes: ${{ github.ref == 'refs/heads/main' && 235 || 360 }}
     permissions:
       contents: read
+      id-token: write
     env:
       KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-aws-dev-02
     outputs:
@@ -878,7 +879,15 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
 
+      - name: Log in to aws-dev-02
+        if: github.ref == 'refs/heads/main'
+        uses: ai-dynamo/.github/.github/actions/deploy-cluster-login@bf92d33c773960ea55381541f17d4f3acc42fc4f  # v0.1.0
+        with:
+          cluster: dynamo-aws-dev-02
+          certificate-ttl: 4h
+
       - name: Set kubectl context to aws-dev-02
+        if: github.ref != 'refs/heads/main'
         uses: ./.github/actions/set-kube-context
 
       # An empty vcluster_namespace makes the action resolve the shared
@@ -900,7 +909,7 @@ jobs:
     name: vLLM EFA Deploy Test
     needs: [compute-release-mode, operator-build, resolve-source-sha, vllm-efa-build, efa-deploy-operator]
     if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
-    runs-on: prod-deploy-tester-v1
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'dynamo-cpu-4gi-amd64' || 'prod-deploy-tester-v1' }}
     # Setup is already done in efa-deploy-operator, so this bounds the test alone.
     # The test carries @pytest.mark.timeout(1200) and its readiness wait is capped
     # at 900s below that, so pytest fails with a report first; this is the backstop
@@ -909,6 +918,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      id-token: write
     env:
       KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-aws-dev-02
     steps:
@@ -917,7 +927,14 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
 
+      - name: Log in to aws-dev-02
+        if: github.ref == 'refs/heads/main'
+        uses: ai-dynamo/.github/.github/actions/deploy-cluster-login@bf92d33c773960ea55381541f17d4f3acc42fc4f  # v0.1.0
+        with:
+          cluster: dynamo-aws-dev-02
+
       - name: Set kubectl context to aws-dev-02
+        if: github.ref != 'refs/heads/main'
         uses: ./.github/actions/set-kube-context
 
       - name: Connect to vCluster
@@ -959,7 +976,7 @@ jobs:
     # needs this job genuinely cannot run without -- the vCluster and the image --
     # have to be spelled out again. Only efa-deploy-test-vllm is allowed to fail.
     if: ${{ !cancelled() && needs.compute-release-mode.outputs.run_tests == 'true' && needs.efa-deploy-operator.result == 'success' && needs.sglang-efa-build.result == 'success' }}
-    runs-on: prod-deploy-tester-v1
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'dynamo-cpu-4gi-amd64' || 'prod-deploy-tester-v1' }}
     # Same reasoning as the vLLM job. Bring-up is dominated by the cold image
     # pull rather than by engine startup (measured on aws-dev-02: ~10 min to all
     # pods ready cold, ~1.5 min once the image is on the nodes), which the test's
@@ -967,6 +984,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      id-token: write
     env:
       KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-aws-dev-02
     steps:
@@ -975,7 +993,14 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.resolve-source-sha.outputs.source_sha }}
 
+      - name: Log in to aws-dev-02
+        if: github.ref == 'refs/heads/main'
+        uses: ai-dynamo/.github/.github/actions/deploy-cluster-login@bf92d33c773960ea55381541f17d4f3acc42fc4f  # v0.1.0
+        with:
+          cluster: dynamo-aws-dev-02
+
       - name: Set kubectl context to aws-dev-02
+        if: github.ref != 'refs/heads/main'
         uses: ./.github/actions/set-kube-context
 
       - name: Connect to vCluster
@@ -1039,9 +1064,11 @@ jobs:
     name: EFA Deploy Cleanup
     if: always()
     needs: [efa-deploy-operator, efa-deploy-test-vllm, efa-deploy-test-sglang]
-    runs-on: prod-deploy-tester-v1
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'dynamo-cpu-4gi-amd64' || 'prod-deploy-tester-v1' }}
+    timeout-minutes: ${{ github.ref == 'refs/heads/main' && 55 || 360 }}
     permissions:
       contents: read
+      id-token: write
     env:
       KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-aws-dev-02
     steps:
@@ -1055,7 +1082,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Log in to aws-dev-02
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          needs.efa-deploy-operator.outputs.vcluster_name != '' &&
+          needs.efa-deploy-operator.outputs.namespace != ''
+        uses: ai-dynamo/.github/.github/actions/deploy-cluster-login@bf92d33c773960ea55381541f17d4f3acc42fc4f  # v0.1.0
+        with:
+          cluster: dynamo-aws-dev-02
+
       - name: Set kubectl context to aws-dev-02
+        if: github.ref != 'refs/heads/main'
         uses: ./.github/actions/set-kube-context
 
       - name: Teardown vCluster
