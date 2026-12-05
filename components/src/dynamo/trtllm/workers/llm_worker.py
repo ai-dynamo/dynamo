@@ -399,6 +399,14 @@ def _register_memory_routes(runtime, handler) -> None:
     )
 
 
+def _register_profile_routes(runtime, handler) -> None:
+    runtime.register_engine_route("control/start_profile", handler.start_profile)
+    runtime.register_engine_route("control/stop_profile", handler.stop_profile)
+    logging.info(
+        "Registered engine routes: /engine/control/start_profile, /engine/control/stop_profile"
+    )
+
+
 async def init_llm_worker(
     runtime: DistributedRuntime,
     config: Config,
@@ -1109,6 +1117,7 @@ async def init_llm_worker(
             ) as publisher:
                 handler_config.publisher = publisher
                 handler = RequestHandlerFactory().get_request_handler(handler_config)
+                _register_profile_routes(runtime, handler)
                 if config.load_format == "gms":
                     _register_memory_routes(runtime, handler)
 
@@ -1128,6 +1137,7 @@ async def init_llm_worker(
 
         else:
             handler = RequestHandlerFactory().get_request_handler(handler_config)
+            _register_profile_routes(runtime, handler)
             if config.load_format == "gms":
                 _register_memory_routes(runtime, handler)
             await endpoint.serve_endpoint(
