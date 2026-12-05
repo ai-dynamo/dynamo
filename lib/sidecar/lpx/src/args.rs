@@ -3,6 +3,8 @@
 
 //! Command-line arguments for the LPX sidecar.
 
+use std::path::PathBuf;
+
 use dynamo_backend_common::WorkerConfig;
 use dynamo_lpx::LpxEngineOptions;
 use dynamo_sidecar_common::SidecarArgs;
@@ -37,11 +39,26 @@ pub struct Args {
     // which would give the engine a second serving rank 0.
     #[arg(long = "node-rank", env = "DYNAMO_RANK", default_value_t = 0)]
     pub node_rank: u32,
+
+    /// File that holds the rank of this Pod, for a rank that is not known
+    /// when the sidecar starts, such as a Kubernetes downward API volume file
+    /// for a Pod annotation. The sidecar waits until the file exists and holds
+    /// a value, ignoring surrounding white space, and then uses that value as
+    /// `--node-rank`. While it waits it answers the system live probe, and its
+    /// system health probe fails. The sidecar reads the rank once: a later
+    /// change to the file has no effect. Cannot be used with `--node-rank`.
+    #[arg(
+        long = "node-rank-file",
+        env = "DYNAMO_RANK_FILE",
+        value_name = "PATH",
+        conflicts_with = "node_rank"
+    )]
+    pub node_rank_file: Option<PathBuf>,
 }
 
 impl Args {
-    /// The engine options these arguments describe. `--node-rank` is the
-    /// sidecar's, not the engine's.
+    /// The engine options these arguments describe. `--node-rank` and
+    /// `--node-rank-file` are the sidecar's, not the engine's.
     pub fn engine_options(self) -> LpxEngineOptions {
         let common = self.sidecar.common;
         // Structural tags are off unless the flag turns them on, which the
@@ -144,6 +161,41 @@ mod tests {
         assert!(!worker.exclude_tools_when_tool_choice_none);
         assert!(worker.disaggregation_mode.is_decode());
         assert!(worker.enable_rl);
+    }
+
+    #[test]
+    fn node_rank_and_node_rank_file_conflict() {
+        let error = Args::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            "worker.example:50051",
+            "--model-path",
+            "model-source",
+            "--node-rank",
+            "1",
+            "--node-rank-file",
+            "/etc/podinfo/rank",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn node_rank_file_alone_leaves_the_default_node_rank() {
+        let args = Args::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            "worker.example:50051",
+            "--model-path",
+            "model-source",
+            "--node-rank-file",
+            "/etc/podinfo/rank",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.node_rank_file.as_deref(),
+            Some(Path::new("/etc/podinfo/rank"))
+        );
     }
 
     #[test]
