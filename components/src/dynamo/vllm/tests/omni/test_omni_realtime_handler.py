@@ -88,7 +88,8 @@ class _FakeSession:
     response end with ``status: failed`` after an engine error; ``drop`` makes
     the engine close the session mid-response, as on engine death;
     ``drop_before_response`` closes it before ``response.created``; ``hang``
-    leaves it in progress.
+    leaves it in progress. ``refuse_updates`` answers ``update`` with an
+    error, and ``close_gate`` holds ``close`` until it is set.
 
     Like the engine, the session counts audio it sent as still playing until
     ``ack_playback`` covers it, and drops input while it plays. A commit then
@@ -102,8 +103,12 @@ class _FakeSession:
         drop: bool = False,
         drop_before_response: bool = False,
         hang: bool = False,
+        refuse_updates: bool = False,
+        close_gate: asyncio.Event | None = None,
     ) -> None:
         self.text = text
+        self.refuse_updates = refuse_updates
+        self.close_gate = close_gate
         self.fail = fail
         self.drop = drop
         self.drop_before_response = drop_before_response
@@ -117,6 +122,13 @@ class _FakeSession:
 
     async def update(self, session):
         self.commands.append(("update", session))
+        if self.refuse_updates:
+            self._events.put_nowait(
+                ErrorEvent(
+                    code="voice_update_after_audio_unsupported",
+                    message="session.update cannot change voice",
+                )
+            )
 
     async def append_audio(self, audio, *, format, sample_rate_hz):
         self.commands.append(("append", format, sample_rate_hz))
@@ -188,6 +200,8 @@ class _FakeSession:
 
     async def close(self, *, reason="client_close"):
         self.commands.append(("close", reason))
+        if self.close_gate is not None:
+            await self.close_gate.wait()
         self.closed = True
         self._events.put_nowait(SessionClosed(reason=reason))
 
@@ -407,6 +421,33 @@ def test_refused_session_settings_are_not_stored():
     assert "tool_result_timeout_s" not in engine.opened[0]
 
 
+def test_update_refused_by_the_open_session_is_not_stored():
+    # The open session refuses the voice change: the client gets its error and
+    # no session.updated, and the next turn's session opens without the voice.
+    engine = _FakeEngine(refuse_updates=True)
+    handler = _make_handler(engine)
+    turn = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+    events = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "session.update", "session": {"voice": "Ethan"}},
+        {"type": "input_audio_buffer.commit"},
+        *turn,
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    types = [e["type"] for e in out]
+    assert "session.updated" not in types, types
+    assert types[0] == "error"
+    assert out[0]["error"]["code"] == "voice_update_after_audio_unsupported"
+    assert types.count("response.done") == 2
+    assert ("update", {"voice": "Ethan"}) in engine.sessions[0].commands
+    assert "voice" not in engine.opened[1]
+
+
 def test_turn_responses_forwarded_in_order():
     # Two commits => two responses, in order and never interleaved, the second sent
     # mid-response. Each turn gets a fresh session, so none sees another's history.
@@ -551,6 +592,37 @@ def test_teardown_closes_the_session():
     session = engine.sessions[0]
     assert session.closed
     assert ("cancel_response",) in session.commands
+
+
+def test_slot_is_held_until_the_session_close_completes():
+    # The client leaves while the answered turn's session is still closing.
+    # The connection keeps its slot until the engine session has closed.
+    gate = asyncio.Event()
+    engine = _FakeEngine(max_sessions=1, close_gate=gate)
+    handler = _make_handler(engine)
+    events = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+
+    async def scenario():
+        gen = handler.generate(_iter(events), _FakeContext())
+        async for event in gen:
+            if event["type"] == "response.done":
+                break
+        # Let the turn reach the blocked close before the client leaves.
+        while ("close", "client_close") not in engine.sessions[0].commands:
+            await asyncio.sleep(0.01)
+        leaving = asyncio.create_task(gen.aclose())
+        await asyncio.sleep(0.05)
+        held = not handler.reserve_slot()
+        gate.set()
+        await leaving
+        return held
+
+    assert asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+    assert engine.sessions[0].closed
+    assert handler.reserve_slot()
 
 
 def test_session_capacity_rejection_ends_the_connection():

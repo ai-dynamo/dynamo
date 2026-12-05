@@ -15,7 +15,8 @@ Client events:
 
   * ``session.update``            -> stored for the connection's sessions and
     applied to an open one, then ``session.updated`` echoing it. Settings
-    vLLM-Omni would refuse get an ``error`` and are not stored. When the
+    vLLM-Omni or the open session refuses get an ``error`` and are not
+    stored. When the
     client sets no output modalities, the worker's ``--output-modalities``
     apply. ``turn_detection`` is dropped: server VAD stays off.
   * ``input_audio_buffer.append`` -> base64 PCM16 chunk, validated and appended
@@ -50,6 +51,7 @@ from vllm_omni.engine.duplex.events import (
     ResponseCreated,
     ResponseDone,
     SessionHeartbeatAck,
+    SessionUpdated,
     TextDelta,
     TranscriptDelta,
 )
@@ -166,6 +168,10 @@ class SessionConnection:
         # The current turn's session and the task forwarding its events.
         self._session: Any = None
         self._reader: asyncio.Task[None] | None = None
+        # Engine session closes still running; the slot waits for them.
+        self._closing: set[asyncio.Task[None]] = set()
+        # Whether the open session adopted the update being applied.
+        self._update_adopted: asyncio.Future[bool] | None = None
         # Set once the turn's commit is answered (or its session ends).
         self._turn_done = asyncio.Event()
         self._commit_sent = False
@@ -214,9 +220,11 @@ class SessionConnection:
                     )
                 )
                 return
-            self._config = config
             if self._session is not None and not self._session.closed and patch:
-                await self._session.update(patch)
+                if not await self.update_session(self._session, patch):
+                    # The session's own ``error`` has been forwarded.
+                    return
+            self._config = config
             await self.out.put(realtime_events.session_updated_event(session))
         elif event_type == "input_audio_buffer.append":
             audio_b64 = client_event.get("audio", "")
@@ -251,6 +259,20 @@ class SessionConnection:
         else:
             # Events not used by this bridge remain non-fatal.
             logger.debug("realtime omni: ignoring client event %s", event_type)
+
+    async def update_session(self, session: Any, patch: dict) -> bool:
+        """Apply ``patch`` to the open session; ``False`` if it refused it.
+
+        The session answers an update with ``session.updated`` or ``error``
+        before it acknowledges the heartbeat sent after it.
+        """
+        self._update_adopted = asyncio.get_running_loop().create_future()
+        try:
+            await session.update(patch)
+            await session.heartbeat()
+            return await self._update_adopted
+        finally:
+            self._update_adopted = None
 
     async def reserve_slot(self) -> None:
         if not self._handler.reserve_slot():
@@ -327,6 +349,7 @@ class SessionConnection:
             async for event in session.events():
                 if self._context.is_stopped():
                     return
+                self.settle_update(event)
                 for server_event in self.translate(event):
                     await self.out.put(server_event)
                 # After the puts, so the turn's events are queued before the
@@ -348,6 +371,17 @@ class SessionConnection:
         finally:
             self._response_id = None
             self._turn_done.set()
+            # The session is gone; the next one opens with the stored settings.
+            if self._update_adopted is not None and not self._update_adopted.done():
+                self._update_adopted.set_result(True)
+
+    def settle_update(self, event: Any) -> None:
+        if self._update_adopted is None or self._update_adopted.done():
+            return
+        if isinstance(event, ErrorEvent):
+            self._update_adopted.set_result(False)
+        elif isinstance(event, (SessionUpdated, SessionHeartbeatAck)):
+            self._update_adopted.set_result(True)
 
     async def fail_response(self, message: str) -> None:
         """End the response in progress, if any, with ``error`` and
@@ -495,10 +529,15 @@ class SessionConnection:
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)
         finally:
-            # Shielded and in a ``finally``: the session is closed before the
-            # connection gives back its slot, even if this task is cancelled.
+            # Shielded and in a ``finally``; ``close`` waits for it, so the
+            # session is closed before the slot is given back, even on cancel.
             if session is not None and not session.closed:
-                await asyncio.shield(self.close_engine_session(session, in_response))
+                closing = asyncio.create_task(
+                    self.close_engine_session(session, in_response)
+                )
+                self._closing.add(closing)
+                closing.add_done_callback(self._closing.discard)
+                await asyncio.shield(closing)
 
     async def close_engine_session(self, session: Any, in_response: bool) -> None:
         if in_response:
@@ -522,6 +561,7 @@ class SessionConnection:
     async def close(self) -> None:
         """Close any open session and give back the slot; never raises."""
         await self.close_session()
+        await asyncio.gather(*self._closing, return_exceptions=True)
         if self._has_slot:
             self._has_slot = False
             self._handler.release_slot()
