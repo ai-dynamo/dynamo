@@ -115,7 +115,6 @@ pub(super) trait SliceIndex: Default + Send + Sync + 'static {
 
     fn snapshot(&self) -> Snapshot<Self::Item>;
 
-    /// Lists no item.
     fn is_empty(&self) -> bool;
 }
 
