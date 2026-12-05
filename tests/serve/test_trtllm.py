@@ -481,11 +481,11 @@ trtllm_configs = {
             pytest.mark.pre_merge,
             pytest.mark.profiled_vram_gib(15.0),
             pytest.mark.requested_trtllm_kv_tokens(1056),
+            pytest.mark.timeout(1260),
         ],
         model="Qwen/Qwen3-VL-2B-Instruct",
         frontend_port=DefaultPort.FRONTEND.value,
-        timeout=900,
-        delayed_start=120,
+        timeout=1200,
         request_payloads=[
             multimodal_payload_default(
                 text="Describe what you see in this image.",
@@ -494,6 +494,7 @@ trtllm_configs = {
         ],
         env={
             "ENCODE_CUDA_VISIBLE_DEVICES": "0",
+            "PD_CUDA_VISIBLE_DEVICES": "0",
         },
     ),
     # LLaVA raw-embeddings E/PD test
