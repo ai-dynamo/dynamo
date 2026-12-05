@@ -554,3 +554,17 @@ async fn single_tool_call_forwards_a_custom_tool_call() {
     .await;
     assert_eq!(calls, ["0:call_1:run_python:print(1)"]);
 }
+
+/// Arguments that arrive before the id and name are released with them as one
+/// entry: a client that adopts its first `tool_calls` array as-is (e.g. the
+/// OpenAI Python SDK) must not see two calls.
+#[tokio::test]
+async fn single_tool_call_merges_fragments_buffered_before_identity() {
+    let calls = single_tool_wire_calls(vec![
+        tool_call(0, None, None, Some(r#"{"city":"#)),
+        tool_call(0, Some("call_1"), Some("get_weather"), Some(r#""SF"}"#)),
+        finish(FinishReason::ToolCalls),
+    ])
+    .await;
+    assert_eq!(calls, [r#"0:call_1:get_weather:{"city":"SF"}"#]);
+}

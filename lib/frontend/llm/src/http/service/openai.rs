@@ -4465,6 +4465,21 @@ fn finalize_choice_assemblies(
     }
 }
 
+/// One entry at index 0 for the selected call's fragments: a client that adopts
+/// a delta's `tool_calls` array without merging its entries sees one call.
+fn merge_selected_fragments(
+    fragments: Vec<ChatCompletionMessageToolCallChunk>,
+) -> Option<ChatCompletionMessageToolCallChunk> {
+    let mut fragments = fragments.into_iter();
+    let mut call = fragments.next()?;
+    for fragment in fragments {
+        // The candidate's identity was settled before selection; first-wins is enough here.
+        let _ = merge_tool_call_chunk(&mut call, fragment);
+    }
+    call.index = 0;
+    Some(call)
+}
+
 /// Streaming form of the `parallel_tool_calls: false` cap.
 ///
 /// The lowest-index call keeps the single slot while its id or name can still
@@ -4554,10 +4569,7 @@ impl SingleToolCallFilter {
                 state.candidates.clear();
             }
 
-            for tool_call in &mut forwarded {
-                tool_call.index = 0;
-            }
-            choice.delta.tool_calls = (!forwarded.is_empty()).then_some(forwarded);
+            choice.delta.tool_calls = merge_selected_fragments(forwarded).map(|call| vec![call]);
         }
 
         if self.template.is_none()
@@ -4582,12 +4594,10 @@ impl SingleToolCallFilter {
             .filter_map(|choice_index| {
                 let state = self.choices.get_mut(&choice_index)?;
                 let selected = state.selected.is_none().then(|| state.select(true))??;
-                let mut fragments = state.candidates.remove(&selected)?.fragments;
+                let fragments = state.candidates.remove(&selected)?.fragments;
                 state.selected = Some(selected);
                 state.candidates.clear();
-                for tool_call in &mut fragments {
-                    tool_call.index = 0;
-                }
+                let call = merge_selected_fragments(fragments)?;
                 let mut response = template.clone();
                 #[allow(deprecated)]
                 let choice = ChatChoiceStream {
@@ -4595,7 +4605,7 @@ impl SingleToolCallFilter {
                     delta: ChatCompletionStreamResponseDelta {
                         role: None,
                         content: None,
-                        tool_calls: Some(fragments),
+                        tool_calls: Some(vec![call]),
                         function_call: None,
                         refusal: None,
                         reasoning_content: None,
