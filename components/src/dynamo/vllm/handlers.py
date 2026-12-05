@@ -108,6 +108,7 @@ from dynamo.runtime import Client
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.kv_connector_protocols import (
     KvConnectorProtocol,
+    bootstrap_handoff_supported,
     make_kv_connector_protocol,
 )
 from dynamo.vllm.kv_hints import publish_kv_hint_capabilities
@@ -3736,6 +3737,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         encode_worker_client: Client | None = None,
         first_token_source: Any | None = None,
     ):
+        self._supports_bootstrap_handoff = (
+            config.disaggregation_mode == DisaggregationMode.DECODE
+            and bootstrap_handoff_supported(engine.vllm_config)
+        )
         super().__init__(
             runtime,
             config,
@@ -3953,11 +3958,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         logger.debug("Request %s: prepared external encoder prompt", request_id)
         return prompt
 
-    async def _generate_token_mode(
-        self, request, context, request_id, nvtx_stages=_nvtx.NO_STAGES
-    ):
-        """Generate tokens using internal protocol format (token-in-token-out)."""
-        # Firstly extract disaggregated params from prefill result if available
+    def _decode_handoff(
+        self, request: dict[str, Any]
+    ) -> tuple[DisaggregationMode, dict[str, Any] | None]:
         prefill_result = request.get("prefill_result")
         if prefill_result and isinstance(prefill_result, dict):
             # `disaggregated_params` may be explicitly None (prefill error path,
@@ -3978,6 +3981,24 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 "running request as AGG (prefill+decode on this worker)."
             )
             mode = DisaggregationMode.AGGREGATED
+        if (
+            mode == DisaggregationMode.DECODE
+            and prefill_result is None
+            and (bootstrap := request.get("bootstrap_info")) is not None
+        ):
+            if not self._supports_bootstrap_handoff:
+                raise RuntimeError(
+                    "Configured KV connector does not support bootstrap_info"
+                )
+            kv_params = {"bootstrap_info": bootstrap}
+        return mode, kv_params
+
+    async def _generate_token_mode(
+        self, request, context, request_id, nvtx_stages=_nvtx.NO_STAGES
+    ):
+        """Generate tokens using internal protocol format (token-in-token-out)."""
+        prefill_result = request.get("prefill_result")
+        mode, kv_params = self._decode_handoff(request)
         has_external_encoder_result = request.get("encoder_result") is not None
         if has_external_encoder_result and mode != DisaggregationMode.AGGREGATED:
             yield {
@@ -4102,8 +4123,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
             logger.debug(
-                f"Using disaggregated params from prefill for request {request_id}"
+                "Using disaggregated KV transfer params for request %s", request_id
             )
+        # vLLM counts transferred KV as cached. Only completed prefill can
+        # supply the original prompt cache usage, which is unknown at bootstrap.
+        use_prefill_usage = prefill_result is not None or kv_params is not None
         prefill_prompt_tokens_details = (
             prefill_result.get("prompt_tokens_details") if prefill_result else None
         )
@@ -4301,7 +4325,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                                     **tok,
                                     "top_logprobs": [[] for _ in tok["token_ids"]],
                                 }
-                        if prefill_result is not None and "completion_usage" in tok:
+                        if use_prefill_usage and "completion_usage" in tok:
                             tok["completion_usage"][
                                 "prompt_tokens_details"
                             ] = prefill_prompt_tokens_details
@@ -4332,6 +4356,13 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self, request, context, request_id, nvtx_stages=_nvtx.NO_STAGES
     ):
         """Generate text using OpenAI-compatible format (text-in-text-out)."""
+        kv_params = None
+        # Text requests without bootstrap use the OpenAI sampling defaults.
+        if request.get("bootstrap_info") is not None:
+            mode, transfer_params = self._decode_handoff(request)
+            if mode == DisaggregationMode.DECODE:
+                kv_params = transfer_params
+
         # Get text input using InputParamManager
         input_data = self.input_param_manager.get_input_param(
             request, use_tokenizer=True
@@ -4351,6 +4382,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         )
         self._cap_sampling_params(sampling_params)
 
+        if kv_params is not None:
+            _update_kv_transfer_params(sampling_params, kv_params)
+
         routing = request.get("routing") or {}
         dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
         priority = -int(routing.get("priority", 0))
@@ -4361,7 +4395,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
         trace_headers = context.trace_headers()
         session_id = session_id_from_request(request)
-        kv_hints = _build_vllm_kv_hints(request)
+        kv_hints = _build_vllm_kv_hints(request) if kv_params is None else None
 
         async with self._abort_monitor(context, request_id):
             try:
@@ -4430,6 +4464,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             chunk["usage"] = BaseWorkerHandler._build_completion_usage(
                                 request_output=res,
                             )
+
+                            if kv_params is not None:
+                                prefill_result = request.get("prefill_result") or {}
+                                chunk["usage"][
+                                    "prompt_tokens_details"
+                                ] = prefill_result.get("prompt_tokens_details")
 
                         yield chunk
                         previous_text_per_choice[output_idx] = output.text
