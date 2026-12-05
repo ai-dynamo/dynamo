@@ -8,8 +8,18 @@ from __future__ import annotations
 from collections import deque
 from types import SimpleNamespace
 
+import pytest
+
 from dynamo.common.program_control import ProgramControlMessage
 from dynamo.vllm.schedulers.program_control import ProgramControlReceiver
+
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.vllm,
+    pytest.mark.core,
+    pytest.mark.gpu_0,
+    pytest.mark.pre_merge,
+]
 
 
 def _waiting_req(request_id: str, priority: int = 0, tokens: int = 100):
