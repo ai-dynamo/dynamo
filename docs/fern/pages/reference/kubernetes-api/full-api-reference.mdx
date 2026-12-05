@@ -1418,8 +1418,8 @@ See [DynamoPoolRelayStatus](#dynamopoolrelaystatus).
 </Accordion>
 
 <Accordion id="dynamopoolrelayglobaldiscovery" title="DynamoPoolRelayGlobalDiscovery">
-DynamoPoolRelayGlobalDiscovery says where the pool registers and where Global
-Routers send its requests.
+DynamoPoolRelayGlobalDiscovery says which Global Discovery Service the pool
+connects to, and where Global Routers send its requests.
 
 
 **Kind:** `type`
@@ -1430,9 +1430,9 @@ URL is the root of the Global Discovery Service, an absolute HTTP(S) URL with a 
 **Validation:** Required: \&#123;\&#125;
 </ParamField>
 
-<ParamField path="region" type="string" required={true}>
-Region is the region that the pool registers in, with no surrounding white space. The Global Discovery Service lists the pool in this region.
-**Validation:** MinLength: 1  Required: \&#123;\&#125;
+<ParamField path="region" type="string">
+Region is the region that the pool registers in, with no surrounding white space. Only a Global Discovery Service run with --pool-discovery registrations needs it, and without it the pool is not registered. One that finds pools through MCS takes their regions from MCS instead.
+**Validation:** MinLength: 1  Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="frontends" type="string array">
@@ -1465,7 +1465,7 @@ Replicas sets the number of active Relay Pods. Each watches the DGD.
 </ParamField>
 
 <ParamField path="globalDiscovery" type="DynamoPoolRelayGlobalDiscovery">
-GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with a Global Discovery Service, so that Global Routers send it requests. Unset, the operator sets no registration env. Set, it reserves the env names that the "Deploy the Pool Relay" guide lists.
+GlobalDiscovery connects the pool, as `<clusterId>/<namespace>/<name>`, to a Global Discovery Service and its Global Routers, so that the routers send it requests. Unset, the operator sets no registration env. Set, it reserves the env names that the "Deploy the Pool Relay" guide lists.
 See [DynamoPoolRelayGlobalDiscovery](#dynamopoolrelayglobaldiscovery).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>

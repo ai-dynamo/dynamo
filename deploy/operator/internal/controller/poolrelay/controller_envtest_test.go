@@ -314,26 +314,25 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 	if err := apiClient.Create(ctx, invalidRelay); !apierrors.IsInvalid(err) {
 		t.Fatalf("expected invalid cluster ID to be rejected, got %v", err)
 	}
-	t.Log("The API server applies the globalDiscovery rules, and a block needs a region")
+	t.Log("The API server applies the globalDiscovery rules, and the region is optional")
 	for _, tc := range []struct {
 		globalDiscovery v1alpha1.DynamoPoolRelayGlobalDiscovery
 		valid           bool
 	}{
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, true},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https://discovery.example.com", Region: "us-east-1"}, true},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "discovery:8080", Region: "us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https:///", Region: "us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "grpc://discovery:8080", Region: "us-east-1"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "discovery:8080"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https:///"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "grpc://discovery:8080"}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: " us-east-1"}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1\x1f"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"HTTPS://Green.Example.com/v1", "http://[fd00::1]:8000/"}}, true},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"grpc://green:8000"}}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http:///green"}}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http://green:8000/a,b"}}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http://green:8000/v1 "}}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http://green:8000", "http://green:8000"}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"HTTPS://Green.Example.com/v1", "http://[fd00::1]:8000/"}}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"grpc://green:8000"}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http:///green"}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000/a,b"}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000/v1 "}}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: []string{"http://green:8000", "http://green:8000"}}, false},
 	} {
 		candidate := relay.DeepCopy()
 		candidate.Name = "global-discovery"
@@ -342,18 +341,6 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 			t.Fatalf("globalDiscovery %+v: want valid = %v, got %v", tc.globalDiscovery, tc.valid, err)
 		}
 	}
-	t.Log("A manifest can leave out the region key, which the typed client always sends, and the API server rejects it")
-	withoutRegion := relay.DeepCopy()
-	withoutRegion.Name = "global-discovery"
-	withoutRegion.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}
-	fields, err := runtime.DefaultUnstructuredConverter.ToUnstructured(withoutRegion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	unstructured.RemoveNestedField(fields, "spec", "globalDiscovery", "region")
-	if err := apiClient.Create(ctx, &unstructured.Unstructured{Object: fields}, client.DryRunAll); !apierrors.IsInvalid(err) {
-		t.Fatalf("expected globalDiscovery without a region key to be rejected, got %v", err)
-	}
 	t.Log("With globalDiscovery, the API server keeps slashes and control characters out of the cluster ID")
 	for _, tc := range []struct {
 		clusterID       string
@@ -361,8 +348,8 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 		valid           bool
 	}{
 		{"aws/east", nil, true},
-		{"aws/east", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}, false},
-		{"ea\u0085st", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}, false},
+		{"aws/east", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, false},
+		{"ea\u0085st", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, false},
 	} {
 		candidate := relay.DeepCopy()
 		candidate.Name = "cluster-id"

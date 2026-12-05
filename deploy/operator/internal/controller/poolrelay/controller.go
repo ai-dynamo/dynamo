@@ -675,16 +675,18 @@ var registrationEnvNames = []string{
 	"DYN_RELAY_ROUTING_POOL_REGION", "DYN_RELAY_ROUTING_POOL_FRONTENDS",
 }
 
-// registrationEnv returns the settings that register the relay's pool as
+// registrationEnv returns the settings that publish the relay's pool as
 // <clusterId>/<namespace>/<name>. relay.Spec.GlobalDiscovery must be set, and
 // the schema then keeps slashes and control characters out of the cluster ID.
 func registrationEnv(relay *v1alpha1.DynamoPoolRelay) []corev1.EnvVar {
-	// The pool registers at the URL, in the region that the schema requires.
+	// The Relay always connects to the URL, and registers the pool only with a region.
 	globalDiscovery := relay.Spec.GlobalDiscovery
 	env := []corev1.EnvVar{
 		{Name: "DYN_RELAY_GLOBAL_DISCOVERY_URL", Value: literal(globalDiscovery.URL)},
 		{Name: "DYN_RELAY_ROUTING_POOL", Value: literal(relay.Spec.ClusterID + "/" + relay.Namespace + "/" + relay.Name)},
-		{Name: "DYN_RELAY_ROUTING_POOL_REGION", Value: literal(globalDiscovery.Region)},
+	}
+	if globalDiscovery.Region != "" {
+		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_REGION", Value: literal(globalDiscovery.Region)})
 	}
 
 	// The schema keeps commas, surrounding white space and repeats out of the

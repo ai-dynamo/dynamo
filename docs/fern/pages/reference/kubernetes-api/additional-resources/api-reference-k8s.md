@@ -784,8 +784,8 @@ uses only lowercase letters, digits, and hyphens, and is at most 52 characters.
 
 
 
-DynamoPoolRelayGlobalDiscovery says where the pool registers and where Global
-Routers send its requests.
+DynamoPoolRelayGlobalDiscovery says which Global Discovery Service the pool
+connects to, and where Global Routers send its requests.
 
 
 
@@ -795,7 +795,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `url` _string_ | URL is the root of the Global Discovery Service, an absolute HTTP(S) URL with<br />a host. |  | Required: \{\} <br /> |
-| `region` _string_ | Region is the region that the pool registers in, with no surrounding white<br />space. The Global Discovery Service lists the pool in this region. |  | MinLength: 1 <br />Required: \{\} <br /> |
+| `region` _string_ | Region is the region that the pool registers in, with no surrounding white<br />space. Only a Global Discovery Service run with --pool-discovery registrations<br />needs it, and without it the pool is not registered. One that finds pools<br />through MCS takes their regions from MCS instead. |  | MinLength: 1 <br />Optional: \{\} <br /> |
 | `frontends` _string array_ | Frontends are the HTTP(S) URLs that Global Routers send the pool's<br />requests to, each absolute, with a host, and with no comma or surrounding<br />white space. Only a Global Discovery Service that takes pools from<br />registrations, rather than from MCS, needs them. |  | MaxItems: 16 <br />items:MaxLength: 512 <br />Optional: \{\} <br /> |
 
 
@@ -815,7 +815,7 @@ _Appears in:_
 | `clusterId` _string_ | ClusterID is the Relay's stable logical cluster ID across restarts. With<br />globalDiscovery, it names the pool, so it cannot contain a slash or a control<br />character. |  | MaxLength: 128 <br />MinLength: 1 <br />Pattern: `^[^[:space:]\p\{Z\}\x85\x1c-\x1f](.*[^[:space:]\p\{Z\}\x85\x1c-\x1f])?$` <br />Required: \{\} <br /> |
 | `podTemplate` _[PodTemplateSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podtemplatespec-v1-core)_ | PodTemplate configures Relay Pods. Its main container needs an image with<br />dynamo.pool_relay and --sources-file support from the operator's revision. The<br />controller sets the main command, listener probes, source volume, service account,<br />and Relay env, with registration env only under globalDiscovery. The main container<br />cannot use envFrom or set those names; the "Deploy the Pool Relay" guide lists them. |  | Required: \{\} <br /> |
 | `replicas` _integer_ | Replicas sets the number of active Relay Pods. Each watches the DGD. | 2 | Minimum: 1 <br />Optional: \{\} <br /> |
-| `globalDiscovery` _[DynamoPoolRelayGlobalDiscovery](#dynamopoolrelayglobaldiscovery)_ | GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with a<br />Global Discovery Service, so that Global Routers send it requests. Unset, the<br />operator sets no registration env. Set, it reserves the env names that the<br />"Deploy the Pool Relay" guide lists. |  | Optional: \{\} <br /> |
+| `globalDiscovery` _[DynamoPoolRelayGlobalDiscovery](#dynamopoolrelayglobaldiscovery)_ | GlobalDiscovery connects the pool, as `<clusterId>/<namespace>/<name>`, to a<br />Global Discovery Service and its Global Routers, so that the routers send it<br />requests. Unset, the operator sets no registration env. Set, it reserves the env<br />names that the "Deploy the Pool Relay" guide lists. |  | Optional: \{\} <br /> |
 
 
 #### DynamoPoolRelayStatus
