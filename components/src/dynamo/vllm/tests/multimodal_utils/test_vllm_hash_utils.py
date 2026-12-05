@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from dynamo.vllm.multimodal_utils import hash_utils
 from dynamo.vllm.multimodal_utils.hash_utils import compute_mm_uuids_from_images
 
 pytestmark = [
@@ -101,3 +102,26 @@ def test_known_digest_stability():
 
     [uuid] = compute_mm_uuids_from_images([arr])
     assert uuid == "1a53ddd0d1539154841e71befde56e9d90661e41b2256223f9ab9ed3fc7c02d5"
+
+
+@pytest.mark.parametrize(
+    "pixel_count",
+    [
+        pytest.param(
+            hash_utils._BLAKE3_MULTITHREAD_MIN_BYTES // 3, id="below_threshold"
+        ),
+        pytest.param(
+            hash_utils._BLAKE3_MULTITHREAD_MIN_BYTES // 3 + 1, id="above_threshold"
+        ),
+        pytest.param(1024 * 1024, id="large"),
+    ],
+)
+def test_digest_does_not_depend_on_thread_count(monkeypatch, pixel_count):
+    pixels = np.random.default_rng(0).integers(
+        0, 256, size=(1, pixel_count, 3), dtype=np.uint8
+    )
+
+    multi_threaded = compute_mm_uuids_from_images([pixels])
+    monkeypatch.setattr(hash_utils, "_BLAKE3_MAX_THREADS", 1)
+
+    assert compute_mm_uuids_from_images([pixels]) == multi_threaded
