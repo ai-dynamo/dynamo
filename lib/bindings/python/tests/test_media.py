@@ -11,8 +11,8 @@ a burst of inline images.
 import base64
 import hashlib
 import random
+import sys
 import threading
-import time
 from typing import Callable
 
 import pytest
@@ -101,35 +101,47 @@ def test_lone_surrogate_fails_as_str_encode_does(
         helper("\ud800")
 
 
-def _main_thread_ran_during(call: Callable[[], object]) -> bool:
-    """Run ``call`` on a worker thread and report whether this thread got the
-    GIL back with at least a quarter of the call still to run.
+def _released_the_gil(call: Callable[[], object], calls: int = 50) -> bool:
+    """Report whether ``call`` lets another thread run while it works.
 
-    The worker holds the GIL from ``entered.set()`` into the call, so this
-    thread resumes that early only if the call released it.
+    A worker thread makes the call again and again, and stops once this thread
+    has run. This thread needs the GIL for that. The switch interval is raised,
+    so the worker is never asked to hand the GIL over: this thread gets it only
+    if the call itself releases it. No timing is involved. A call that holds
+    the GIL keeps this thread out until the worker has made every call.
     """
     entered = threading.Event()
-    span: list[float] = []
+    resumed = threading.Event()
+    released: list[bool] = []
 
     def work() -> None:
-        span.append(time.perf_counter())
         entered.set()
-        call()
-        span.append(time.perf_counter())
+        for _ in range(calls):
+            call()
+            if resumed.is_set():
+                released.append(True)
+                return
 
     worker = threading.Thread(target=work)
-    worker.start()
-    entered.wait()
-    resumed = time.perf_counter()
-    worker.join()
-    start, end = span
-    return end - resumed > (end - start) / 4
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(60)
+    try:
+        worker.start()
+        entered.wait()
+        resumed.set()
+        worker.join()
+    finally:
+        sys.setswitchinterval(interval)
+    return bool(released)
 
 
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("helper", [b64decode, sha256_hex])
 def test_large_input_releases_the_gil(helper: Callable[[str], object]) -> None:
     text = "QUJD" * (12 * 1024 * 1024)
-    # A busy machine can delay this thread, so one early run in three is enough.
-    # A helper that holds the GIL keeps this thread out until the call is over.
-    assert any(_main_thread_ran_during(lambda: helper(text)) for _ in range(3))
+    assert _released_the_gil(lambda: helper(text))
+
+
+@pytest.mark.timeout(30)
+def test_the_probe_rejects_a_call_that_holds_the_gil() -> None:
+    assert not _released_the_gil(lambda: sum(range(100_000)))
