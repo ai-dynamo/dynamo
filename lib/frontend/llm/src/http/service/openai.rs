@@ -58,7 +58,7 @@ use super::{
     service_v2::{self, BackendErrorCheck},
 };
 use dynamo_discovery::types::Annotated;
-use dynamo_discovery::{CommittedCatalog, WorkerSet, lora::catalog};
+use dynamo_discovery::{CommittedCatalog, WorkerSet, engine_kind, lora::catalog};
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
     agent_context_header_values_for_session,
@@ -1569,7 +1569,7 @@ async fn handler_completions(
                 catalog,
                 state.runtime_lora_config(),
                 &request.inner.model,
-                WorkerSet::has_completions_engine,
+                |ws| ws.has_engine(engine_kind::Completions),
             )
         })
         .transpose()?
@@ -1761,7 +1761,9 @@ async fn completions_single(
     {
         catalog::completions_selection(catalog, &model)
     } else {
-        state.manager().get_completions_engine_with_parsing(&model)
+        state
+            .manager()
+            .get_engine_with_parsing(engine_kind::Completions, &model)
     }
     .map_err(|e| {
         let err_response = model_engine_error_response(&e, runtime_lora.is_some());
@@ -2085,7 +2087,9 @@ async fn completions_batch(
     {
         catalog::completions_selection(catalog, &model)
     } else {
-        state.manager().get_completions_engine_with_parsing(&model)
+        state
+            .manager()
+            .get_engine_with_parsing(engine_kind::Completions, &model)
     }
     .map_err(|e| {
         let err_response = model_engine_error_response(&e, runtime_lora.is_some());
@@ -2380,11 +2384,14 @@ async fn embeddings(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     // todo - error handling should be more robust
-    let engine = state.manager().get_embeddings_engine(model).map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
-        inflight.mark_error(extract_error_type_from_response(&err_response));
-        err_response
-    })?;
+    let engine = state
+        .manager()
+        .get_engine(engine_kind::Embeddings, model)
+        .map_err(|e| {
+            let err_response = ErrorMessage::from_model_error(&e);
+            inflight.mark_error(extract_error_type_from_response(&err_response));
+            err_response
+        })?;
 
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
@@ -2524,11 +2531,14 @@ async fn classify(
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
-    let engine = state.manager().get_classify_engine(model).map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
-        inflight.mark_error(extract_error_type_from_response(&err_response));
-        err_response
-    })?;
+    let engine = state
+        .manager()
+        .get_engine(engine_kind::Classify, model)
+        .map_err(|e| {
+            let err_response = ErrorMessage::from_model_error(&e);
+            inflight.mark_error(extract_error_type_from_response(&err_response));
+            err_response
+        })?;
 
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
@@ -2613,11 +2623,14 @@ async fn rerank(
     }
 
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
-    let engine = state.manager().get_rerank_engine(model).map_err(|error| {
-        let response = ErrorMessage::from_model_error(&error);
-        inflight.mark_error(extract_error_type_from_response(&response));
-        response
-    })?;
+    let engine = state
+        .manager()
+        .get_engine(engine_kind::Rerank, model)
+        .map_err(|error| {
+            let response = ErrorMessage::from_model_error(&error);
+            inflight.mark_error(extract_error_type_from_response(&response));
+            response
+        })?;
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
     let stream = engine.generate(request).await.map_err(|error| {
@@ -2890,11 +2903,14 @@ async fn pooling(
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
-    let engine = state.manager().get_pooling_engine(model).map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
-        inflight.mark_error(extract_error_type_from_response(&err_response));
-        err_response
-    })?;
+    let engine = state
+        .manager()
+        .get_engine(engine_kind::Pooling, model)
+        .map_err(|e| {
+            let err_response = ErrorMessage::from_model_error(&e);
+            inflight.mark_error(extract_error_type_from_response(&err_response));
+            err_response
+        })?;
 
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
@@ -6603,7 +6619,7 @@ async fn images_with_request(
     let engine = if input_count == 0 {
         state
             .manager()
-            .get_images_engine(&model)
+            .get_engine(engine_kind::Images, &model)
             .map_err(|e| ErrorMessage::from_model_error(&e))?
     } else {
         let selection = state.manager().select_image_edit_engine(&model, input_count)
@@ -6765,7 +6781,7 @@ async fn videos(
     // Get the video generation engine
     let engine = state
         .manager()
-        .get_videos_engine(&model)
+        .get_engine(engine_kind::Videos, &model)
         .map_err(|e| ErrorMessage::from_model_error(&e))?;
 
     // this will increment the inflight gauge for the model
@@ -6895,7 +6911,7 @@ async fn video_stream(
 
     let engine = state
         .manager()
-        .get_videos_engine(&model)
+        .get_engine(engine_kind::Videos, &model)
         .map_err(|e| ErrorMessage::from_model_error(&e))?;
 
     let mut inflight = state.metrics_clone().create_inflight_guard(
@@ -7188,7 +7204,7 @@ async fn audio_speech(
 
     let engine = state
         .manager()
-        .get_audios_engine(&model)
+        .get_engine(engine_kind::Audios, &model)
         .map_err(|e| ErrorMessage::from_model_error(&e))?;
 
     let mut inflight = state.metrics_clone().create_inflight_guard(
@@ -12813,12 +12829,8 @@ mod tests {
                     .is_none()
             );
             assert!(
-                runtime_lora_selection(
-                    &catalog,
-                    &config,
-                    "base|custom:///adapter",
-                    WorkerSet::has_completions_engine,
-                )
+                runtime_lora_selection(&catalog, &config, "base|custom:///adapter", |ws| ws
+                    .has_engine(engine_kind::Completions),)
                 .unwrap()
                 .is_some()
             );
@@ -12890,8 +12902,8 @@ mod tests {
                 std::collections::HashMap::new()
             });
             for surface in [
-                WorkerSet::has_chat_engine as fn(&WorkerSet) -> bool,
-                WorkerSet::has_completions_engine,
+                (|ws: &WorkerSet| ws.has_engine(engine_kind::Chat)) as fn(&WorkerSet) -> bool,
+                |ws| ws.has_engine(engine_kind::Completions),
             ] {
                 assert!(
                     runtime_lora_selection(&catalog, &config, "base", surface)
@@ -12926,12 +12938,9 @@ mod tests {
             }
         }
         for requested in requests {
-            let response = runtime_lora_selection(
-                &catalog,
-                &config,
-                requested,
-                WorkerSet::has_embeddings_engine,
-            )
+            let response = runtime_lora_selection(&catalog, &config, requested, |ws| {
+                ws.has_engine(engine_kind::Embeddings)
+            })
             .unwrap_err();
             assert_eq!(response.0, StatusCode::BAD_REQUEST);
             assert_eq!(response.1.0.message, "runtime_lora_unsupported");

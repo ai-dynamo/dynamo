@@ -960,7 +960,8 @@ mod tests {
         assert_eq!(children(UNKNOWN_METRIC_MODEL), expected);
         assert!(children("registered-model").is_empty());
         manager
-            .add_chat_completions_model(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 "registered-model",
                 "checksum",
                 Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(

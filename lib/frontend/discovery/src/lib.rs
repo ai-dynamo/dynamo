@@ -26,7 +26,7 @@ pub mod worker_inventory;
 mod allocator;
 
 mod worker_set;
-pub use worker_set::WorkerSet;
+pub use worker_set::{EngineKind, WorkerSet, engine_kind};
 
 mod endpoint_card;
 pub use endpoint_card::wait_for_endpoint_model_card;

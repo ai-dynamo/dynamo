@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use dynamo_discovery::engine_kind;
 use dynamo_model_card::model_card::ModelDeploymentCard as RsModelDeploymentCard;
 use dynamo_model_card::model_type::{ModelInput, ModelType};
 use pyo3::prelude::*;
@@ -52,7 +53,7 @@ impl KserveGrpcService {
         let engine = Arc::new(engine);
         self.inner
             .model_manager()
-            .add_completions_model(&model, &checksum, engine)
+            .add_model(engine_kind::Completions, &model, &checksum, engine)
             .map_err(to_pyerr)
     }
 
@@ -65,7 +66,7 @@ impl KserveGrpcService {
         let engine = Arc::new(engine);
         self.inner
             .model_manager()
-            .add_chat_completions_model(&model, &checksum, engine)
+            .add_model(engine_kind::Chat, &model, &checksum, engine)
             .map_err(to_pyerr)
     }
 
@@ -98,21 +99,21 @@ impl KserveGrpcService {
         let engine = Arc::new(engine);
         self.inner
             .model_manager()
-            .add_tensor_model(&model, &checksum, engine)
+            .add_model(engine_kind::Tensor, &model, &checksum, engine)
             .map_err(to_pyerr)
     }
 
     pub fn remove_completions_model(&self, model: String) -> PyResult<()> {
         self.inner
             .model_manager()
-            .remove_completions_model(&model)
+            .remove_model(engine_kind::Completions, &model)
             .map_err(to_pyerr)
     }
 
     pub fn remove_chat_completions_model(&self, model: String) -> PyResult<()> {
         self.inner
             .model_manager()
-            .remove_chat_completions_model(&model)
+            .remove_model(engine_kind::Chat, &model)
             .map_err(to_pyerr)
     }
 
@@ -120,7 +121,7 @@ impl KserveGrpcService {
         // Remove the engine
         self.inner
             .model_manager()
-            .remove_tensor_model(&model)
+            .remove_model(engine_kind::Tensor, &model)
             .map_err(to_pyerr)?;
 
         // Also remove the model card if it exists
@@ -131,15 +132,18 @@ impl KserveGrpcService {
     }
 
     pub fn list_chat_completions_models(&self) -> PyResult<Vec<String>> {
-        Ok(self.inner.model_manager().list_chat_completions_models())
+        Ok(self.inner.model_manager().list_models(engine_kind::Chat))
     }
 
     pub fn list_completions_models(&self) -> PyResult<Vec<String>> {
-        Ok(self.inner.model_manager().list_completions_models())
+        Ok(self
+            .inner
+            .model_manager()
+            .list_models(engine_kind::Completions))
     }
 
     pub fn list_tensor_models(&self) -> PyResult<Vec<String>> {
-        Ok(self.inner.model_manager().list_tensor_models())
+        Ok(self.inner.model_manager().list_models(engine_kind::Tensor))
     }
 
     fn run<'p>(&self, py: Python<'p>, runtime: &DistributedRuntime) -> PyResult<Bound<'p, PyAny>> {

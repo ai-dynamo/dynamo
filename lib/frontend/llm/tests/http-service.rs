@@ -4,6 +4,7 @@
 use anyhow::Error;
 use async_stream::stream;
 use base64::Engine as _;
+use dynamo_discovery::engine_kind;
 use dynamo_discovery::types::openai::audios::OpenAIAudiosStreamingEngine;
 use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_error::http::HttpError;
@@ -238,7 +239,7 @@ async fn start_audio_service(
     service
         .state_clone()
         .manager()
-        .add_audios_model("audio-model", card.mdcsum(), engine)
+        .add_model(engine_kind::Audios, "audio-model", card.mdcsum(), engine)
         .unwrap();
 
     let token = CancellationToken::new();
@@ -700,19 +701,20 @@ async fn test_http_service() {
     // TODO: Shouldn't this test know the card before it registers a model?
     let card = ModelDeploymentCard::with_name_only("foo");
     let counter = Arc::new(CounterEngine {});
-    let result = manager.add_chat_completions_model("foo", card.mdcsum(), counter);
+    let result = manager.add_model(engine_kind::Chat, "foo", card.mdcsum(), counter);
     assert!(result.is_ok());
 
     let failure = Arc::new(AlwaysFailEngine {});
     let card = ModelDeploymentCard::with_name_only("bar");
-    let result = manager.add_chat_completions_model("bar", card.mdcsum(), failure.clone());
+    let result = manager.add_model(engine_kind::Chat, "bar", card.mdcsum(), failure.clone());
     assert!(result.is_ok());
 
-    let result = manager.add_completions_model("bar", card.mdcsum(), failure);
+    let result = manager.add_model(engine_kind::Completions, "bar", card.mdcsum(), failure);
     assert!(result.is_ok());
 
     let card = ModelDeploymentCard::with_name_only("invalid-argument");
-    let result = manager.add_chat_completions_model(
+    let result = manager.add_model(
+        engine_kind::Chat,
         "invalid-argument",
         card.mdcsum(),
         Arc::new(AdmissionInvalidArgumentEngine {}),
@@ -1046,7 +1048,8 @@ async fn test_draining_http1_rejection_closes_keepalive_without_cutting_admitted
         let card = ModelDeploymentCard::with_name_only("drain-model");
         state
             .manager()
-            .add_chat_completions_model(
+            .add_model(
+                engine_kind::Chat,
                 "drain-model",
                 card.mdcsum(),
                 Arc::new(FirstTokenGateEngine {
@@ -1147,7 +1150,8 @@ async fn test_sse_keep_alive_emits_comments_during_idle_stream() {
     let card = ModelDeploymentCard::with_name_only("idle-stream-model");
     state
         .manager()
-        .add_chat_completions_model(
+        .add_model(
+            engine_kind::Chat,
             "idle-stream-model",
             card.mdcsum(),
             Arc::new(FirstTokenGateEngine {
@@ -1396,7 +1400,12 @@ async fn test_client_disconnect_cancellation_unary() {
     let card = ModelDeploymentCard::with_name_only("slow-model");
     let long_running_engine = Arc::new(LongRunningEngine::new(10_000));
     manager
-        .add_chat_completions_model("slow-model", card.mdcsum(), long_running_engine.clone())
+        .add_model(
+            engine_kind::Chat,
+            "slow-model",
+            card.mdcsum(),
+            long_running_engine.clone(),
+        )
         .unwrap();
 
     let client = reqwest::Client::new();
@@ -1461,7 +1470,8 @@ async fn test_client_disconnect_cancellation_streaming() {
     let card = ModelDeploymentCard::with_name_only("slow-stream-model");
     let long_running_engine = Arc::new(LongRunningEngine::new(10_000));
     manager
-        .add_chat_completions_model(
+        .add_model(
+            engine_kind::Chat,
             "slow-stream-model",
             card.mdcsum(),
             long_running_engine.clone(),
@@ -1531,7 +1541,12 @@ async fn test_request_id_annotation() {
     let card = ModelDeploymentCard::with_name_only("test-model");
     let counter_engine = Arc::new(CounterEngine {});
     manager
-        .add_chat_completions_model("test-model", card.mdcsum(), counter_engine)
+        .add_model(
+            engine_kind::Chat,
+            "test-model",
+            card.mdcsum(),
+            counter_engine,
+        )
         .unwrap();
 
     // Create reqwest client directly
@@ -1715,7 +1730,7 @@ async fn test_concurrent_requests_with_shared_client_request_id() {
     let card = ModelDeploymentCard::with_name_only(MODEL);
     state
         .manager()
-        .add_chat_completions_model(MODEL, card.mdcsum(), pipeline)
+        .add_model(engine_kind::Chat, MODEL, card.mdcsum(), pipeline)
         .unwrap();
 
     let client_id = uuid::Uuid::new_v4().to_string();
@@ -1817,14 +1832,20 @@ async fn test_model_ready_endpoint() {
     // A normal, ready in-process model.
     let card = ModelDeploymentCard::with_name_only("foo");
     manager
-        .add_chat_completions_model("foo", card.mdcsum(), Arc::new(CounterEngine {}))
+        .add_model(
+            engine_kind::Chat,
+            "foo",
+            card.mdcsum(),
+            Arc::new(CounterEngine {}),
+        )
         .unwrap();
 
     // A model whose *name* ends in `/ready` — must never be shadowed by the
     // readiness sub-resource (exact-match precedence in `get_model_openai`).
     let shadow_card = ModelDeploymentCard::with_name_only("shadow/ready");
     manager
-        .add_chat_completions_model(
+        .add_model(
+            engine_kind::Chat,
             "shadow/ready",
             shadow_card.mdcsum(),
             Arc::new(CounterEngine {}),
@@ -1926,7 +1947,12 @@ async fn test_model_ready_endpoint_non_displayable_shadow() {
     // Base model `foo`: a normal, ready in-process model.
     let foo = ModelDeploymentCard::with_name_only("foo");
     manager
-        .add_chat_completions_model("foo", foo.mdcsum(), Arc::new(CounterEngine {}))
+        .add_model(
+            engine_kind::Chat,
+            "foo",
+            foo.mdcsum(),
+            Arc::new(CounterEngine {}),
+        )
         .unwrap();
 
     // `foo/ready`: registered but NOT displayable (no serving engine) and NOT
@@ -1989,7 +2015,12 @@ async fn test_nvext_disabled_strips_request_and_response() {
     let card = ModelDeploymentCard::with_name_only("test-model");
     let engine = Arc::new(NvExtCaptureEngine::default());
     manager
-        .add_chat_completions_model("test-model", card.mdcsum(), engine.clone())
+        .add_model(
+            engine_kind::Chat,
+            "test-model",
+            card.mdcsum(),
+            engine.clone(),
+        )
         .unwrap();
 
     let response = reqwest::Client::new()
@@ -2059,7 +2090,8 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
 
     let card = ModelDeploymentCard::with_name_only("invalid-arg-model");
     manager
-        .add_chat_completions_model(
+        .add_model(
+            engine_kind::Chat,
             "invalid-arg-model",
             card.mdcsum(),
             Arc::new(InvalidArgumentEngine {
@@ -2142,11 +2174,21 @@ async fn post_streaming_with_check(
     });
     state
         .manager()
-        .add_chat_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+        .add_model(
+            engine_kind::Chat,
+            DELAYED_ERROR_MODEL,
+            card.mdcsum(),
+            engine.clone(),
+        )
         .unwrap();
     state
         .manager()
-        .add_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
+        .add_model(
+            engine_kind::Completions,
+            DELAYED_ERROR_MODEL,
+            card.mdcsum(),
+            engine,
+        )
         .unwrap();
 
     // Bound the headers too, not just the body: under `UntilFirstEvent` the
@@ -2204,7 +2246,8 @@ async fn test_streaming_chat_until_first_event_holds_status_for_first_item() {
     let card = ModelDeploymentCard::with_name_only("gated-model");
     state
         .manager()
-        .add_chat_completions_model(
+        .add_model(
+            engine_kind::Chat,
             "gated-model",
             card.mdcsum(),
             Arc::new(FirstTokenGateEngine {
@@ -2396,7 +2439,12 @@ async fn start_anthropic_first_event_service(
     let card = ModelDeploymentCard::with_name_only(DELAYED_ERROR_MODEL);
     state
         .manager()
-        .add_chat_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
+        .add_model(
+            engine_kind::Chat,
+            DELAYED_ERROR_MODEL,
+            card.mdcsum(),
+            engine,
+        )
         .unwrap();
 
     (port, metrics, cancel_token, task)
@@ -2663,7 +2711,7 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
     let engine = Arc::new(SilentEngine::new(on_kill));
     state
         .manager()
-        .add_chat_completions_model(MODEL, card.mdcsum(), engine.clone())
+        .add_model(engine_kind::Chat, MODEL, card.mdcsum(), engine.clone())
         .unwrap();
 
     let request_task = tokio::spawn(async move {
@@ -2852,7 +2900,12 @@ async fn test_batch_preflight_error_kills_sibling_prompts() {
     let engine = Arc::new(BatchSiblingEngine::new());
     state
         .manager()
-        .add_completions_model(MODEL, card.mdcsum(), engine.clone())
+        .add_model(
+            engine_kind::Completions,
+            MODEL,
+            card.mdcsum(),
+            engine.clone(),
+        )
         .unwrap();
 
     let request_task = tokio::spawn(async move {
@@ -3002,7 +3055,7 @@ async fn test_audio_speech_alias_meters_under_primary_model() {
     let card = ModelDeploymentCard::with_name_only(PRIMARY);
     state
         .manager()
-        .add_audios_model(PRIMARY, card.mdcsum(), engine.clone())
+        .add_model(engine_kind::Audios, PRIMARY, card.mdcsum(), engine.clone())
         .unwrap();
     // Audio requests resolve an alias through its primary model registration.
     assert!(state.manager().register_alias(ALIAS, PRIMARY));
@@ -3127,7 +3180,8 @@ async fn test_audio_speech_speed_out_of_range_returns_400() {
 
     let card = ModelDeploymentCard::with_name_only("tts-model");
     manager
-        .add_audios_model(
+        .add_model(
+            engine_kind::Audios,
             "tts-model",
             card.mdcsum(),
             Arc::new(UncalledAudiosEngine {}),
@@ -3232,7 +3286,8 @@ async fn test_audio_speech_backend_invalid_argument_returns_4xx() {
     let registry = Registry::new();
     let card = ModelDeploymentCard::with_name_only("tts-model");
     manager
-        .add_audios_model(
+        .add_model(
+            engine_kind::Audios,
             "tts-model",
             card.mdcsum(),
             Arc::new(InvalidArgumentAudiosEngine {}),
@@ -3340,7 +3395,8 @@ async fn test_audio_speech_failed_status_meters_as_client_error() {
     let registry = Registry::new();
     let card = ModelDeploymentCard::with_name_only("tts-model");
     manager
-        .add_audios_model(
+        .add_model(
+            engine_kind::Audios,
             "tts-model",
             card.mdcsum(),
             Arc::new(FailedStatusAudiosEngine {}),
@@ -3473,7 +3529,12 @@ async fn test_completion_stop_token_overflow_is_metered() {
     let card = ModelDeploymentCard::with_name_only("foo");
     state
         .manager()
-        .add_completions_model("foo", card.mdcsum(), Arc::new(AlwaysFailEngine {}))
+        .add_model(
+            engine_kind::Completions,
+            "foo",
+            card.mdcsum(),
+            Arc::new(AlwaysFailEngine {}),
+        )
         .unwrap();
     let metrics = state.metrics_clone();
     let registry = Registry::new();
@@ -3573,13 +3634,13 @@ async fn test_pooling_family_validation_errors_are_metered() {
     let card = ModelDeploymentCard::with_name_only("foo");
     let engine = Arc::new(UncalledPoolingFamilyEngine {});
     manager
-        .add_classify_model("foo", card.mdcsum(), engine.clone())
+        .add_model(engine_kind::Classify, "foo", card.mdcsum(), engine.clone())
         .unwrap();
     manager
-        .add_pooling_model("foo", card.mdcsum(), engine.clone())
+        .add_model(engine_kind::Pooling, "foo", card.mdcsum(), engine.clone())
         .unwrap();
     manager
-        .add_rerank_model("foo", card.mdcsum(), engine)
+        .add_model(engine_kind::Rerank, "foo", card.mdcsum(), engine)
         .unwrap();
 
     let metrics = state.metrics_clone();
@@ -3745,7 +3806,7 @@ async fn start_images_service(
     service
         .state_clone()
         .manager()
-        .add_images_model("image-model", card.mdcsum(), engine)
+        .add_model(engine_kind::Images, "image-model", card.mdcsum(), engine)
         .unwrap();
 
     let token = CancellationToken::new();
@@ -3857,7 +3918,8 @@ async fn test_videos_non_positive_counts_return_400() {
     service
         .state_clone()
         .manager()
-        .add_videos_model(
+        .add_model(
+            engine_kind::Videos,
             "video-model",
             card.mdcsum(),
             Arc::new(UncalledVideosEngine {}),
@@ -4148,7 +4210,13 @@ async fn check_reject_media_openai(status: StatusCode) {
     let engine = Arc::new(NvExtCaptureEngine::default());
     state
         .manager()
-        .add_chat_completions_model_with_card("text-only", &checksum, card, engine.clone())
+        .add_model_with_card(
+            engine_kind::Chat,
+            "text-only",
+            &checksum,
+            card,
+            engine.clone(),
+        )
         .unwrap();
 
     let url = format!("http://localhost:{port}/v1/chat/completions");
@@ -4415,7 +4483,13 @@ async fn check_reject_media_anthropic(status: StatusCode) {
     let engine = Arc::new(NvExtCaptureEngine::default());
     state
         .manager()
-        .add_chat_completions_model_with_card("text-only", &checksum, card, engine.clone())
+        .add_model_with_card(
+            engine_kind::Chat,
+            "text-only",
+            &checksum,
+            card,
+            engine.clone(),
+        )
         .unwrap();
     let metric_model = state.manager().metric_model_for("text-only").to_string();
     let client = reqwest::Client::builder()
@@ -4639,7 +4713,7 @@ impl ImageOmissionService {
             let checksum = card.mdcsum().to_string();
             state
                 .manager()
-                .add_chat_completions_model_with_card(name, &checksum, card, engine.clone())
+                .add_model_with_card(engine_kind::Chat, name, &checksum, card, engine.clone())
                 .unwrap();
         }
         let cancel = CancellationToken::new();
@@ -4657,34 +4731,6 @@ impl ImageOmissionService {
             join,
         }
     }
-}
-
-#[test]
-fn test_chat_engine_tuple_apis_stay_public() {
-    let manager = dynamo_discovery::ModelManager::new();
-    let card = ModelDeploymentCard::with_name_only("model");
-    let checksum = card.mdcsum().to_string();
-    manager
-        .add_chat_completions_model_with_card(
-            "model",
-            &checksum,
-            card,
-            Arc::new(NvExtCaptureEngine::default()),
-        )
-        .unwrap();
-    let (_, _): (
-        OpenAIChatCompletionsStreamingEngine,
-        dynamo_frontend_protocols::openai::ParsingOptions,
-    ) = manager
-        .get_chat_completions_engine_with_parsing("model")
-        .unwrap();
-    let unsupported: Option<(
-        OpenAIChatCompletionsStreamingEngine,
-        dynamo_frontend_protocols::openai::ParsingOptions,
-    )> = manager
-        .get_chat_completions_engine_with_parsing_for_capability("model", "unsupported")
-        .unwrap();
-    assert!(unsupported.is_none());
 }
 
 #[tokio::test]

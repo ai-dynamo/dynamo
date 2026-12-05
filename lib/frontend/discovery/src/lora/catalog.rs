@@ -13,6 +13,7 @@ use dynamo_runtime::component::Endpoint;
 
 use crate::{
     ChatEngineSelection, CommittedCatalog, Model, ModelManager, ModelManagerError, WorkerSet,
+    engine_kind,
 };
 
 fn is_base_card(card: &ModelDeploymentCard) -> bool {
@@ -46,7 +47,7 @@ pub(crate) async fn attach_runtime_configs(
 
 /// Runtime LoRA requires Rust preprocessing, not a Python-owned chat pipeline.
 pub fn has_chat_surface(worker_set: &WorkerSet) -> bool {
-    worker_set.has_chat_engine() && !worker_set.chat_engine_parses_output
+    worker_set.has_engine(engine_kind::Chat) && !worker_set.chat_engine_parses_output
 }
 
 fn has_base_surface(model: &Model, supports_surface: fn(&WorkerSet) -> bool) -> bool {
@@ -96,8 +97,8 @@ fn infer_base_model(
                 card.lora.is_none()
                     && (card.model_type.supports_chat()
                         || card.model_type.supports_completions()
-                        || worker_set.has_chat_engine()
-                        || worker_set.has_completions_engine())
+                        || worker_set.has_engine(engine_kind::Chat)
+                        || worker_set.has_engine(engine_kind::Completions))
             })
     });
     let (name, model) = bases.next().ok_or(RuntimeLoraError::BaseModelRequired)?;
@@ -169,7 +170,7 @@ pub fn chat_selection(
             && capability.is_none_or(|key| set.supports_runtime_capability(key))
     };
     if capability.is_some() && !model.worker_sets().iter().any(|set| matches_request(set)) {
-        return if model.has_chat_engine() {
+        return if model.has_engine(engine_kind::Chat) {
             Ok(None)
         } else {
             Err(model.engine_error(false))
@@ -192,7 +193,9 @@ pub fn chat_selection(
             },
         )
         .map(|selection| Some((canonical.to_string(), selection)))
-        .ok_or_else(|| model.engine_error(capability.is_some() || model.has_chat_engine()))
+        .ok_or_else(|| {
+            model.engine_error(capability.is_some() || model.has_engine(engine_kind::Chat))
+        })
 }
 
 pub fn completions_selection(
@@ -213,7 +216,7 @@ pub fn completions_selection(
             capable_workers,
             |selection, _| selection,
         )
-        .ok_or_else(|| model.engine_error(model.has_completions_engine()))
+        .ok_or_else(|| model.engine_error(model.has_engine(engine_kind::Completions)))
 }
 
 #[cfg(test)]
@@ -376,7 +379,7 @@ mod tests {
             Ok("base".into())
         );
         assert_eq!(
-            infer_base_model(&original, WorkerSet::has_completions_engine),
+            infer_base_model(&original, |ws| ws.has_engine(engine_kind::Completions)),
             Err(RuntimeLoraError::BaseModelUnsupported("base".into()))
         );
         base.configs.send_replace(HashMap::new());
@@ -511,7 +514,7 @@ mod tests {
         );
         assert!(
             catalog.models["base"]
-                .get_chat_engine_with_image_policy()
+                .get_chat_engine_with_image_policy_for_capability(None)
                 .is_ok()
         );
     }

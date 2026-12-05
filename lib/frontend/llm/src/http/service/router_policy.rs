@@ -257,9 +257,7 @@ mod tests {
             let mut workers =
                 WorkerSet::new(namespace.into(), "checksum".into(), Default::default());
             workers.set_load_thresholds(thresholds.clone());
-            manager
-                .get_or_create_model(model)
-                .add_worker_set(namespace.into(), Arc::new(workers));
+            manager.add_worker_set(model, namespace, workers);
             if model == "first" {
                 first_handles.push(thresholds);
             }
@@ -365,9 +363,7 @@ mod tests {
             let mut workers =
                 WorkerSet::new(namespace.into(), "checksum".into(), Default::default());
             workers.set_load_thresholds(thresholds.clone());
-            manager
-                .get_or_create_model(model)
-                .add_worker_set(namespace.into(), Arc::new(workers));
+            manager.add_worker_set(model, namespace, workers);
             thresholds
         };
         let direct = add("direct", "direct", LoadThresholdHandle::disabled());

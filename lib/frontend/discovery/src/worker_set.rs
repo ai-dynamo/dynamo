@@ -13,7 +13,6 @@ use std::sync::{
 use async_trait::async_trait;
 use dynamo_runtime::engine::{AsyncEngine, AsyncEngineContextProvider, Data};
 use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
-use dynamo_runtime::protocols::EndpointId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -42,6 +41,156 @@ use dynamo_state_sync::{
     load::{LoadThresholdHandle, RoutingLoadContext},
     runtime_configs::RuntimeConfigWatch,
 };
+
+mod sealed {
+    use super::{EngineKind, WorkerSet};
+    use dynamo_model_card::model_card::ModelDeploymentCard;
+
+    pub trait EngineKindSlot: 'static {
+        /// Suffix used in synthetic `__local_<prefix>_<model>` namespaces for in-process models.
+        const LOCAL_PREFIX: &'static str;
+
+        fn get(ws: &WorkerSet) -> Option<&Self::Engine>
+        where
+            Self: EngineKind;
+        fn set(ws: &mut WorkerSet, engine: Self::Engine)
+        where
+            Self: EngineKind;
+
+        fn prepare_local_card(_card: &mut ModelDeploymentCard) {}
+        fn after_local_worker_set(_ws: &mut WorkerSet) {}
+    }
+}
+
+/// Sealed marker trait mapping an engine kind (such as [`engine_kind::Chat`]) to its
+/// concrete streaming engine type and [`WorkerSet`] slot.
+pub trait EngineKind: sealed::EngineKindSlot + Copy {
+    type Engine: Clone;
+}
+
+macro_rules! define_engine_kinds {
+    ($(
+        $name:ident => ($engine:ty, $field:ident, $prefix:literal $(, { $($extra:item)* })?),
+    )+) => {
+        /// Zero-sized marker types implementing [`EngineKind`] for each serving engine slot on
+        /// [`WorkerSet`].
+        pub mod engine_kind {
+            use super::{EngineKind, WorkerSet, sealed::EngineKindSlot};
+            use crate::chat_input::ChatInputPolicy;
+            use crate::types::{
+                RealtimeBidirectionalEngine,
+                generic::tensor::TensorStreamingEngine,
+                openai::{
+                    audios::OpenAIAudiosStreamingEngine,
+                    chat_completions::OpenAIChatCompletionsStreamingEngine,
+                    classify::OpenAIClassifyStreamingEngine,
+                    completions::OpenAICompletionsStreamingEngine,
+                    embeddings::OpenAIEmbeddingsStreamingEngine,
+                    generate::GenerateStreamingEngine, images::OpenAIImagesStreamingEngine,
+                    pooling::OpenAIPoolingStreamingEngine, rerank::OpenAIRerankStreamingEngine,
+                    transcriptions::OpenAITranscriptionsStreamingEngine,
+                    videos::OpenAIVideosStreamingEngine,
+                },
+            };
+            use dynamo_model_card::{
+                local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
+                model_card::ModelDeploymentCard,
+            };
+
+            $(
+                #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                pub struct $name;
+
+                impl EngineKindSlot for $name {
+                    const LOCAL_PREFIX: &'static str = $prefix;
+
+                    #[inline]
+                    fn get(ws: &WorkerSet) -> Option<&$engine> {
+                        ws.$field.as_ref()
+                    }
+
+                    #[inline]
+                    fn set(ws: &mut WorkerSet, engine: $engine) {
+                        ws.$field = Some(engine);
+                    }
+
+                    $($($extra)*)?
+                }
+
+                impl EngineKind for $name {
+                    type Engine = $engine;
+                }
+            )+
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum EngineKindId {
+            $($name,)+
+        }
+
+        impl EngineKindId {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$name,)+];
+
+            #[inline]
+            pub(crate) fn is_present(self, ws: &WorkerSet) -> bool {
+                match self {
+                    $(Self::$name => ws.$field.is_some(),)+
+                }
+            }
+        }
+    };
+}
+
+define_engine_kinds! {
+    Chat => (OpenAIChatCompletionsStreamingEngine, chat_engine, "chat", {
+        fn after_local_worker_set(ws: &mut WorkerSet) {
+            ws.set_input_policy(ChatInputPolicy::from_card(ws.card()));
+        }
+    }),
+    Completions => (OpenAICompletionsStreamingEngine, completions_engine, "completions"),
+    Embeddings => (OpenAIEmbeddingsStreamingEngine, embeddings_engine, "embeddings"),
+    Classify => (OpenAIClassifyStreamingEngine, classify_engine, "classify"),
+    Pooling => (OpenAIPoolingStreamingEngine, pooling_engine, "pooling"),
+    Rerank => (OpenAIRerankStreamingEngine, rerank_engine, "rerank"),
+    Images => (OpenAIImagesStreamingEngine, images_engine, "images"),
+    Videos => (OpenAIVideosStreamingEngine, videos_engine, "videos"),
+    Audios => (OpenAIAudiosStreamingEngine, audios_engine, "audios"),
+    Transcriptions => (OpenAITranscriptionsStreamingEngine, transcriptions_engine, "transcriptions"),
+    Tensor => (TensorStreamingEngine, tensor_engine, "tensor"),
+    Realtime => (RealtimeBidirectionalEngine, realtime_engine, "realtime"),
+    Generate => (GenerateStreamingEngine, generate_engine, "generate", {
+        fn prepare_local_card(card: &mut ModelDeploymentCard) {
+            card.runtime_config.runtime_data.insert(
+                VLLM_INFERENCE_V1_GENERATE_CAPABILITY.to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
+    }),
+}
+
+impl EngineKindId {
+    /// Map an engine slot onto the [`ModelType`] flag that controls its endpoint lifecycle.
+    /// `None` means the slot is not tracked by `ModelType` endpoint retraction.
+    #[inline]
+    pub(crate) const fn model_type(self) -> Option<dynamo_model_card::model_type::ModelType> {
+        use dynamo_model_card::model_type::ModelType;
+        match self {
+            Self::Chat => Some(ModelType::Chat),
+            Self::Completions => Some(ModelType::Completions),
+            Self::Embeddings => Some(ModelType::Embedding),
+            Self::Classify => Some(ModelType::Classify),
+            Self::Pooling => Some(ModelType::Pooling),
+            Self::Rerank => Some(ModelType::Rerank),
+            Self::Images => Some(ModelType::Images),
+            Self::Videos => Some(ModelType::Videos),
+            Self::Audios => Some(ModelType::Audios),
+            Self::Transcriptions => Some(ModelType::Transcriptions),
+            Self::Tensor => Some(ModelType::TensorBased),
+            Self::Realtime => Some(ModelType::Realtime),
+            Self::Generate => None,
+        }
+    }
+}
 
 type StreamingEngine<Req, Resp> = Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error>>;
 
@@ -189,14 +338,11 @@ pub struct WorkerSet {
     /// Full namespace (e.g., "ns-abc12345")
     namespace: String,
 
-    /// Exact serving pool identity. Discovery-backed WorkerSets always set
-    /// this; in-process models have no distributed endpoint.
-    endpoint_id: Option<EndpointId>,
-
     /// Admission and configuration exported through committed topology reconciliation.
     topology_target: Option<CommittedWorkerSetTarget>,
 
     /// MDC checksum for this set's configuration
+    #[cfg_attr(not(test), allow(dead_code))]
     mdcsum: String,
 
     /// The model deployment card used to build this set's pipeline
@@ -269,7 +415,6 @@ impl WorkerSet {
         let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
         Self {
             namespace,
-            endpoint_id: None,
             topology_target: None,
             mdcsum,
             card,
@@ -315,12 +460,7 @@ impl WorkerSet {
         &self.namespace
     }
 
-    pub fn endpoint_id(&self) -> Option<&EndpointId> {
-        self.endpoint_id.as_ref()
-    }
-
     pub(crate) fn set_topology_target(&mut self, target: CommittedWorkerSetTarget) {
-        self.endpoint_id = Some(target.endpoint.id());
         self.topology_target = Some(target);
     }
 
@@ -349,7 +489,8 @@ impl WorkerSet {
                 .is_none_or(|router| router.inspect_target(&target_allows_image_omission))
     }
 
-    pub fn mdcsum(&self) -> &str {
+    #[cfg(test)]
+    pub(crate) fn mdcsum(&self) -> &str {
         &self.mdcsum
     }
 
@@ -357,56 +498,27 @@ impl WorkerSet {
         &self.card
     }
 
-    pub fn has_chat_engine(&self) -> bool {
-        self.chat_engine.is_some()
+    #[inline]
+    pub fn has_engine<K: EngineKind>(&self, _kind: K) -> bool {
+        K::get(self).is_some()
     }
 
-    pub fn has_completions_engine(&self) -> bool {
-        self.completions_engine.is_some()
+    #[inline]
+    pub(crate) fn engine<K: EngineKind>(&self, _kind: K) -> Option<&K::Engine> {
+        K::get(self)
     }
 
-    pub fn has_embeddings_engine(&self) -> bool {
-        self.embeddings_engine.is_some()
+    pub(crate) fn local_namespace<K: EngineKind>(_kind: K, model: &str) -> String {
+        format!("__local_{}_{}", K::LOCAL_PREFIX, model)
     }
 
-    pub fn has_classify_engine(&self) -> bool {
-        self.classify_engine.is_some()
+    pub(crate) fn prepare_local_card<K: EngineKind>(_kind: K, card: &mut ModelDeploymentCard) {
+        K::prepare_local_card(card);
     }
 
-    pub fn has_pooling_engine(&self) -> bool {
-        self.pooling_engine.is_some()
-    }
-
-    pub fn has_rerank_engine(&self) -> bool {
-        self.rerank_engine.is_some()
-    }
-
-    pub fn has_images_engine(&self) -> bool {
-        self.images_engine.is_some()
-    }
-
-    pub fn has_videos_engine(&self) -> bool {
-        self.videos_engine.is_some()
-    }
-
-    pub fn has_audios_engine(&self) -> bool {
-        self.audios_engine.is_some()
-    }
-
-    pub fn has_transcriptions_engine(&self) -> bool {
-        self.transcriptions_engine.is_some()
-    }
-
-    pub fn has_tensor_engine(&self) -> bool {
-        self.tensor_engine.is_some()
-    }
-
-    pub fn has_realtime_engine(&self) -> bool {
-        self.realtime_engine.is_some()
-    }
-
-    pub fn has_generate_engine(&self) -> bool {
-        self.generate_engine.is_some()
+    pub(crate) fn install_local_engine<K: EngineKind>(&mut self, _kind: K, engine: K::Engine) {
+        K::after_local_worker_set(self);
+        K::set(self, engine);
     }
 
     /// Check whether this worker set advertises `capability` in its runtime configuration.
@@ -417,8 +529,8 @@ impl WorkerSet {
     }
 
     /// Whether this set has any decode engine (chat or completions)
-    pub fn has_decode_engine(&self) -> bool {
-        self.has_chat_engine() || self.has_completions_engine()
+    pub(crate) fn has_decode_engine(&self) -> bool {
+        self.has_engine(engine_kind::Chat) || self.has_engine(engine_kind::Completions)
     }
 
     /// Largest log-probability count every admitted worker of this set
@@ -439,22 +551,10 @@ impl WorkerSet {
 
     /// Whether this set has any engine capable of producing output for an
     /// inference request. Single source of truth for the "is something attached
-    /// that can serve a request?" question — keep the engine-kind list here so
-    /// new modalities don't need to be added in multiple readiness predicates.
-    pub fn has_any_serving_engine(&self) -> bool {
-        self.has_chat_engine()
-            || self.has_completions_engine()
-            || self.has_embeddings_engine()
-            || self.has_classify_engine()
-            || self.has_pooling_engine()
-            || self.has_rerank_engine()
-            || self.has_images_engine()
-            || self.has_tensor_engine()
-            || self.has_videos_engine()
-            || self.has_audios_engine()
-            || self.has_transcriptions_engine()
-            || self.has_realtime_engine()
-            || self.has_generate_engine()
+    /// that can serve a request?" question — driven from the `define_engine_kinds!`
+    /// table so new modalities cannot be omitted.
+    pub(crate) fn has_any_serving_engine(&self) -> bool {
+        EngineKindId::ALL.iter().any(|kind| kind.is_present(self))
     }
 
     /// Whether this set tracks an Encode worker. Encode WorkerSets carry
@@ -464,14 +564,13 @@ impl WorkerSet {
     /// PrefillRouter that doesn't exist for Encode. Keep the two
     /// mutually exclusive.
     ///
-    /// **Role-based, not engine-field-based.** Unlike `has_chat_engine()`
-    /// / `has_completions_engine()` / etc. (which inspect typed engine
-    /// slots on the WorkerSet), `is_encode_set` reads `card.worker_type`
-    /// directly. The Encode role intentionally has no `encode_engine`
-    /// field -- Encode workers don't expose a public OpenAI-shaped
-    /// endpoint, so there is nothing to slot. The role itself is the
-    /// contract.
-    pub fn is_encode_set(&self) -> bool {
+    /// **Role-based, not engine-field-based.** Unlike `has_engine(kind)`
+    /// (which inspects typed engine slots on the WorkerSet),
+    /// `is_encode_set` reads `card.worker_type` directly. The Encode
+    /// role intentionally has no `encode_engine` field -- Encode
+    /// workers don't expose a public OpenAI-shaped endpoint, so there
+    /// is nothing to slot. The role itself is the contract.
+    fn is_encode_set(&self) -> bool {
         matches!(
             self.card.worker_type,
             Some(dynamo_router_protocol::worker_type::WorkerType::Encode),
@@ -481,7 +580,7 @@ impl WorkerSet {
     /// Whether this set tracks a prefill model (no engine, just
     /// lifecycle). Excludes Encode sets, which also lack engines but
     /// are not gated through PrefillRouter.
-    pub fn is_prefill_set(&self) -> bool {
+    pub(crate) fn is_prefill_set(&self) -> bool {
         !self.is_encode_set() && !self.has_any_serving_engine()
     }
 
@@ -697,7 +796,6 @@ impl WorkerSet {
         });
         let mut view = Self {
             namespace: self.namespace.clone(),
-            endpoint_id: self.endpoint_id.clone(),
             topology_target: self.topology_target.clone(),
             mdcsum: self.mdcsum.clone(),
             card,
@@ -1023,8 +1121,8 @@ mod tests {
 
         let adapter = base.adapter_view(adapter_card);
 
-        assert!(base.has_realtime_engine());
-        assert!(!adapter.has_realtime_engine());
+        assert!(base.has_engine(engine_kind::Realtime));
+        assert!(!adapter.has_engine(engine_kind::Realtime));
     }
 
     /// `is_prefill_set` must exclude every serving-engine field on `WorkerSet`. If a new
@@ -1035,10 +1133,10 @@ mod tests {
     #[test]
     fn test_any_serving_engine_excludes_prefill() {
         macro_rules! check {
-            ($field:ident, $has:ident, $engine:expr, $label:literal) => {{
+            ($field:ident, $kind:expr, $engine:expr, $label:literal) => {{
                 let mut ws = make_worker_set("ns1", "abc123");
                 ws.$field = Some($engine);
-                assert!(ws.$has());
+                assert!(ws.has_engine($kind));
                 assert!(
                     !ws.is_prefill_set(),
                     concat!($label, "-only WorkerSet must not be classified as prefill")
@@ -1048,80 +1146,80 @@ mod tests {
 
         check!(
             chat_engine,
-            has_chat_engine,
+            engine_kind::Chat,
             StubEngine::<NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse>::new(
             ),
             "chat"
         );
         check!(
             completions_engine,
-            has_completions_engine,
+            engine_kind::Completions,
             StubEngine::<NvCreateCompletionRequest, NvCreateCompletionResponse>::new(),
             "completions"
         );
         check!(
             embeddings_engine,
-            has_embeddings_engine,
+            engine_kind::Embeddings,
             StubEngine::<NvCreateEmbeddingRequest, NvCreateEmbeddingResponse>::new(),
             "embeddings"
         );
         check!(
             classify_engine,
-            has_classify_engine,
+            engine_kind::Classify,
             StubEngine::<NvCreateClassifyRequest, NvCreateClassifyResponse>::new(),
             "classify"
         );
         check!(
             pooling_engine,
-            has_pooling_engine,
+            engine_kind::Pooling,
             StubEngine::<NvCreatePoolingRequest, NvCreatePoolingResponse>::new(),
             "pooling"
         );
         check!(
             rerank_engine,
-            has_rerank_engine,
+            engine_kind::Rerank,
             StubEngine::<NvCreateRerankRequest, NvCreateRerankResponse>::new(),
             "rerank"
         );
         check!(
             images_engine,
-            has_images_engine,
+            engine_kind::Images,
             StubEngine::<NvCreateImageRequest, NvImagesResponse>::new(),
             "images"
         );
         check!(
             videos_engine,
-            has_videos_engine,
+            engine_kind::Videos,
             StubEngine::<NvCreateVideoRequest, NvVideosResponse>::new(),
             "videos"
         );
         check!(
             audios_engine,
-            has_audios_engine,
+            engine_kind::Audios,
             StubEngine::<NvCreateAudioSpeechRequest, NvAudioSpeechResponse>::new(),
             "audios"
         );
         check!(
             transcriptions_engine,
-            has_transcriptions_engine,
+            engine_kind::Transcriptions,
             StubEngine::<NvCreateAudioTranscriptionRequest, NvAudioTranscriptionResponse>::new(),
             "transcriptions"
         );
         check!(
             tensor_engine,
-            has_tensor_engine,
+            engine_kind::Tensor,
             StubEngine::<NvCreateTensorRequest, NvCreateTensorResponse>::new(),
             "tensor"
         );
         check!(
             realtime_engine,
-            has_realtime_engine,
+            engine_kind::Realtime,
             Arc::new(crate::engines::EchoBidirectionalEngine),
             "realtime"
         );
         check!(
             generate_engine,
-            has_generate_engine,
+            engine_kind::Generate,
             StubEngine::<PreprocessedRequest, LLMEngineOutput>::new(),
             "generate"
         );

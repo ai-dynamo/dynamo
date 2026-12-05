@@ -129,11 +129,15 @@ impl State {
     }
 
     fn is_tensor_model(&self, model: &String) -> bool {
-        self.manager.list_tensor_models().contains(model)
+        self.manager
+            .list_models(dynamo_discovery::engine_kind::Tensor)
+            .contains(model)
     }
 
     fn is_completions_model(&self, model: &String) -> bool {
-        self.manager.list_completions_models().contains(model)
+        self.manager
+            .list_models(dynamo_discovery::engine_kind::Completions)
+            .contains(model)
     }
 }
 
@@ -1115,7 +1119,12 @@ mod infer_dispatch_tests {
         ));
         state
             .manager()
-            .add_completions_model(model, "mdc-test", engine)
+            .add_model(
+                dynamo_discovery::engine_kind::Completions,
+                model,
+                "mdc-test",
+                engine,
+            )
             .expect("register completions model");
     }
 

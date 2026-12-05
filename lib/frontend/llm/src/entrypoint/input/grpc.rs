@@ -86,8 +86,18 @@ pub async fn run(
             let engine = Arc::new(StreamingEngineAdapter::new(engine));
             let manager = grpc_service.model_manager();
             let checksum = model.card().mdcsum();
-            manager.add_completions_model(model.service_name(), checksum, engine.clone())?;
-            manager.add_chat_completions_model(model.service_name(), checksum, engine)?;
+            manager.add_model(
+                dynamo_discovery::engine_kind::Completions,
+                model.service_name(),
+                checksum,
+                engine.clone(),
+            )?;
+            manager.add_model(
+                dynamo_discovery::engine_kind::Chat,
+                model.service_name(),
+                checksum,
+                engine,
+            )?;
             grpc_service
         }
         EngineConfig::InProcessTokens {
@@ -105,11 +115,21 @@ pub async fn run(
                 NvCreateChatCompletionStreamResponse,
             >(model.card(), inner_engine.clone(), tokenizer.clone())
             .await?;
-            manager.add_chat_completions_model(model.service_name(), checksum, chat_pipeline)?;
+            manager.add_model(
+                dynamo_discovery::engine_kind::Chat,
+                model.service_name(),
+                checksum,
+                chat_pipeline,
+            )?;
 
             let cmpl_pipeline =
                 common::build_completions_pipeline(model.card(), inner_engine, tokenizer)?;
-            manager.add_completions_model(model.service_name(), checksum, cmpl_pipeline)?;
+            manager.add_model(
+                dynamo_discovery::engine_kind::Completions,
+                model.service_name(),
+                checksum,
+                cmpl_pipeline,
+            )?;
             grpc_service
         }
     };

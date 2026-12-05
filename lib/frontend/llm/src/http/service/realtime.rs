@@ -74,8 +74,8 @@ const REQUEST_CHANNEL_CAPACITY: usize = 64;
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 use super::{RouteDoc, service_v2};
-use dynamo_discovery::ModelManagerError;
 use dynamo_discovery::types::RealtimeBidirectionalEngine;
+use dynamo_discovery::{ModelManagerError, engine_kind};
 use dynamo_error::http::SanitizedError;
 use dynamo_protocols::types::realtime::{
     DynamoRealtimeClientEvent, EventType, RealtimeAPIError, RealtimeClientEvent,
@@ -551,7 +551,10 @@ where
             .await;
             continue;
         };
-        match state.manager().get_realtime_engine(model_name) {
+        match state
+            .manager()
+            .get_engine(engine_kind::Realtime, model_name)
+        {
             Ok(engine) => return Some((engine, session_update)),
             Err(ModelManagerError::ModelNotFound(_)) => {
                 send_error_event(

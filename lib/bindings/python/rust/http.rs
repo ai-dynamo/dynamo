@@ -4,6 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Error, Result, anyhow as error};
+use dynamo_discovery::engine_kind;
 use pyo3::prelude::*;
 
 use crate::{CancellationToken, DistributedRuntime, engine::*, to_pyerr};
@@ -61,7 +62,7 @@ impl HttpService {
         let engine = Arc::new(engine);
         self.inner
             .model_manager()
-            .add_completions_model(&model, &checksum, engine)
+            .add_model(engine_kind::Completions, &model, &checksum, engine)
             .map_err(to_pyerr)
     }
 
@@ -74,30 +75,33 @@ impl HttpService {
         let engine = Arc::new(engine);
         self.inner
             .model_manager()
-            .add_chat_completions_model(&model, &checksum, engine)
+            .add_model(engine_kind::Chat, &model, &checksum, engine)
             .map_err(to_pyerr)
     }
 
     pub fn remove_completions_model(&self, model: String) -> PyResult<()> {
         self.inner
             .model_manager()
-            .remove_completions_model(&model)
+            .remove_model(engine_kind::Completions, &model)
             .map_err(to_pyerr)
     }
 
     pub fn remove_chat_completions_model(&self, model: String) -> PyResult<()> {
         self.inner
             .model_manager()
-            .remove_chat_completions_model(&model)
+            .remove_model(engine_kind::Chat, &model)
             .map_err(to_pyerr)
     }
 
     pub fn list_chat_completions_models(&self) -> PyResult<Vec<String>> {
-        Ok(self.inner.model_manager().list_chat_completions_models())
+        Ok(self.inner.model_manager().list_models(engine_kind::Chat))
     }
 
     pub fn list_completions_models(&self) -> PyResult<Vec<String>> {
-        Ok(self.inner.model_manager().list_completions_models())
+        Ok(self
+            .inner
+            .model_manager()
+            .list_models(engine_kind::Completions))
     }
 
     fn run<'p>(&self, py: Python<'p>, runtime: &DistributedRuntime) -> PyResult<Bound<'p, PyAny>> {

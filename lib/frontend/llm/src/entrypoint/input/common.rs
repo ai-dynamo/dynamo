@@ -100,7 +100,9 @@ pub async fn prepare_engine(
             // window, but also doesn't hang indefinitely on misconfiguration.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
             let engine = loop {
-                match model_manager.get_chat_completions_engine(&model_service_name) {
+                match model_manager
+                    .get_engine(dynamo_discovery::engine_kind::Chat, &model_service_name)
+                {
                     Ok(engine) => break engine,
                     Err(dynamo_discovery::ModelManagerError::ModelUnavailable(_))
                         if tokio::time::Instant::now() < deadline =>

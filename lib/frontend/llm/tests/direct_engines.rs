@@ -272,7 +272,9 @@ impl Frontend {
         let model = tokio::time::timeout(Duration::from_secs(30), watcher.wait_for_chat_model())
             .await
             .expect("the hosted engines' model must be served");
-        let chat = manager.get_chat_completions_engine(&model).unwrap();
+        let chat = manager
+            .get_engine(dynamo_discovery::engine_kind::Chat, &model)
+            .unwrap();
         Self {
             drt,
             namespace: namespace.to_string(),

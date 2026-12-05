@@ -288,8 +288,18 @@ async fn run_with_router_plugins(
             let engine = Arc::new(StreamingEngineAdapter::new(engine));
             let manager = http_service.model_manager();
             let checksum = model.card().mdcsum();
-            manager.add_completions_model(model.display_name(), checksum, engine.clone())?;
-            manager.add_chat_completions_model(model.display_name(), checksum, engine)?;
+            manager.add_model(
+                dynamo_discovery::engine_kind::Completions,
+                model.display_name(),
+                checksum,
+                engine.clone(),
+            )?;
+            manager.add_model(
+                dynamo_discovery::engine_kind::Chat,
+                model.display_name(),
+                checksum,
+                engine,
+            )?;
 
             enable_in_process_model_endpoints(&http_service)?;
             http_service
@@ -309,11 +319,21 @@ async fn run_with_router_plugins(
                 NvCreateChatCompletionStreamResponse,
             >(model.card(), inner_engine.clone(), tokenizer.clone())
             .await?;
-            manager.add_chat_completions_model(model.display_name(), checksum, chat_pipeline)?;
+            manager.add_model(
+                dynamo_discovery::engine_kind::Chat,
+                model.display_name(),
+                checksum,
+                chat_pipeline,
+            )?;
 
             let cmpl_pipeline =
                 common::build_completions_pipeline(model.card(), inner_engine, tokenizer)?;
-            manager.add_completions_model(model.display_name(), checksum, cmpl_pipeline)?;
+            manager.add_model(
+                dynamo_discovery::engine_kind::Completions,
+                model.display_name(),
+                checksum,
+                cmpl_pipeline,
+            )?;
             enable_in_process_model_endpoints(&http_service)?;
             http_service
         }
@@ -618,10 +638,20 @@ mod tests {
         let service = Arc::new(HttpService::builder().build().unwrap());
         let manager = service.model_manager();
         manager
-            .add_chat_completions_model("base-model", "ck-base", chat_engine())
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
+                "base-model",
+                "ck-base",
+                chat_engine(),
+            )
             .unwrap();
         manager
-            .add_chat_completions_model("base-model-adapter", "ck-adapter", chat_engine())
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
+                "base-model-adapter",
+                "ck-adapter",
+                chat_engine(),
+            )
             .unwrap();
 
         let base_card = chat_card("base-model");
@@ -639,7 +669,9 @@ mod tests {
 
         // The watcher drops the model from the manager before it emits the removal,
         // so the frontend observes the post-removal catalog.
-        manager.remove_model("base-model-adapter");
+        manager
+            .remove_model(dynamo_discovery::engine_kind::Chat, "base-model-adapter")
+            .unwrap();
         update_http_endpoints(service.clone(), ModelUpdate::Removed(adapter_card)).unwrap();
         assert!(
             service.model_endpoint_enabled(EndpointType::Chat),
@@ -654,7 +686,9 @@ mod tests {
             "unloading one adapter must leave /v1/messages serving the base model"
         );
 
-        manager.remove_model("base-model");
+        manager
+            .remove_model(dynamo_discovery::engine_kind::Chat, "base-model")
+            .unwrap();
         update_http_endpoints(service.clone(), ModelUpdate::Removed(base_card)).unwrap();
         assert!(
             !service.model_endpoint_enabled(EndpointType::Chat),

@@ -621,31 +621,48 @@ impl State {
     /// Tensor-only models have no HTTP inference route. Every HTTP engine
     /// registered for this model must have its corresponding route enabled.
     pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
+        use dynamo_discovery::engine_kind;
+        let has_chat = model.has_engine(engine_kind::Chat);
         let routes = [
-            (model.has_chat_engine(), EndpointType::Chat),
+            (has_chat, EndpointType::Chat),
             (
-                model.has_chat_engine() && self.responses_api_enabled,
+                has_chat && self.responses_api_enabled,
                 EndpointType::Responses,
             ),
             (
-                model.has_chat_engine() && self.anthropic_api_enabled,
+                has_chat && self.anthropic_api_enabled,
                 EndpointType::AnthropicMessages,
             ),
-            (model.has_completions_engine(), EndpointType::Completion),
-            (model.has_embeddings_engine(), EndpointType::Embedding),
-            (model.has_classify_engine(), EndpointType::Classify),
-            (model.has_pooling_engine(), EndpointType::Pooling),
-            (model.has_rerank_engine(), EndpointType::Rerank),
-            (model.has_images_engine(), EndpointType::Images),
-            (model.has_videos_engine(), EndpointType::Videos),
-            (model.has_audios_engine(), EndpointType::Audios),
             (
-                model.has_transcriptions_engine(),
+                model.has_engine(engine_kind::Completions),
+                EndpointType::Completion,
+            ),
+            (
+                model.has_engine(engine_kind::Embeddings),
+                EndpointType::Embedding,
+            ),
+            (
+                model.has_engine(engine_kind::Classify),
+                EndpointType::Classify,
+            ),
+            (
+                model.has_engine(engine_kind::Pooling),
+                EndpointType::Pooling,
+            ),
+            (model.has_engine(engine_kind::Rerank), EndpointType::Rerank),
+            (model.has_engine(engine_kind::Images), EndpointType::Images),
+            (model.has_engine(engine_kind::Videos), EndpointType::Videos),
+            (model.has_engine(engine_kind::Audios), EndpointType::Audios),
+            (
+                model.has_engine(engine_kind::Transcriptions),
                 EndpointType::Transcriptions,
             ),
-            (model.has_realtime_engine(), EndpointType::Realtime),
             (
-                model.has_generate_engine()
+                model.has_engine(engine_kind::Realtime),
+                EndpointType::Realtime,
+            ),
+            (
+                model.has_engine(engine_kind::Generate)
                     && (self.generate_api_enabled || !self.systemone_enabled()),
                 EndpointType::Generate,
             ),
@@ -2504,7 +2521,8 @@ mod tests {
 
         state
             .manager()
-            .add_chat_completions_model(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 model_name,
                 "worker",
                 Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
@@ -2558,7 +2576,11 @@ mod tests {
             client.get(&ready_url).send().await.unwrap().status(),
             reqwest::StatusCode::SERVICE_UNAVAILABLE
         );
-        state.manager().remove_model(model_name);
+        state.manager().remove_worker_set(model_name, "test-ns");
+        state
+            .manager()
+            .remove_model(dynamo_discovery::engine_kind::Chat, model_name)
+            .unwrap();
         assert_eq!(
             client.get(&ready_url).send().await.unwrap().status(),
             reqwest::StatusCode::NOT_FOUND
@@ -2575,11 +2597,17 @@ mod tests {
         let control = service.clone();
         state
             .manager()
-            .add_tensor_model("tensor-only", "worker", Arc::new(ReadinessOnlyEngine))
+            .add_model(
+                dynamo_discovery::engine_kind::Tensor,
+                "tensor-only",
+                "worker",
+                Arc::new(ReadinessOnlyEngine),
+            )
             .unwrap();
         state
             .manager()
-            .add_chat_completions_model(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 "http-model",
                 "worker",
                 Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
@@ -2673,7 +2701,12 @@ mod tests {
         let control = service.clone();
         state
             .manager()
-            .add_generate_model("generate-only", "worker", Arc::new(ReadinessOnlyEngine))
+            .add_model(
+                dynamo_discovery::engine_kind::Generate,
+                "generate-only",
+                "worker",
+                Arc::new(ReadinessOnlyEngine),
+            )
             .unwrap();
         control
             .enable_model_endpoint(EndpointType::Generate, false)
@@ -2718,7 +2751,12 @@ mod tests {
         let control = service.clone();
         state
             .manager()
-            .add_transcriptions_model("whisper", "worker", Arc::new(ReadinessOnlyEngine))
+            .add_model(
+                dynamo_discovery::engine_kind::Transcriptions,
+                "whisper",
+                "worker",
+                Arc::new(ReadinessOnlyEngine),
+            )
             .unwrap();
         control
             .enable_model_endpoint(EndpointType::Transcriptions, false)
@@ -2760,7 +2798,12 @@ mod tests {
             .unwrap();
         service
             .model_manager()
-            .add_chat_completions_model("derived-chat", "worker", Arc::new(ReadinessOnlyEngine))
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
+                "derived-chat",
+                "worker",
+                Arc::new(ReadinessOnlyEngine),
+            )
             .unwrap();
         let running = service.clone();
         let handle = tokio::spawn(async move {
@@ -2831,7 +2874,8 @@ mod tests {
         let (service, port, handle) = spawn_derived_route_readiness_service(true, true).await;
         service
             .model_manager()
-            .add_chat_completions_model(
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
                 "derived-chat/ready",
                 "worker",
                 Arc::new(ReadinessOnlyEngine),
@@ -2852,7 +2896,7 @@ mod tests {
         assert!(body.get("ready").is_none());
         service
             .model_manager()
-            .remove_chat_completions_model("derived-chat/ready")
+            .remove_model(dynamo_discovery::engine_kind::Chat, "derived-chat/ready")
             .unwrap();
         let response = client.get(&url).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -3938,7 +3982,12 @@ mod tests {
 
         service
             .model_manager()
-            .add_chat_completions_model("ready-llama", "abc", make_chat_engine())
+            .add_model(
+                dynamo_discovery::engine_kind::Chat,
+                "ready-llama",
+                "abc",
+                make_chat_engine(),
+            )
             .unwrap();
         assert_eq!(
             get_status(port, "/test/frontend-route").await,
@@ -4260,7 +4309,8 @@ mod tests {
                 let state = service.state_clone();
                 state
                     .manager()
-                    .add_chat_completions_model(
+                    .add_model(
+                        dynamo_discovery::engine_kind::Chat,
                         "decision-model",
                         "chat-worker",
                         Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
@@ -4270,15 +4320,16 @@ mod tests {
                     .unwrap();
                 state
                     .manager()
-                    .add_generate_model(
+                    .add_model(
+                        dynamo_discovery::engine_kind::Generate,
                         "decision-model",
                         "scoring-worker",
                         Arc::new(ReadinessOnlyEngine),
                     )
                     .unwrap();
                 let model = state.manager().get_model("decision-model").unwrap();
-                assert!(model.has_chat_engine());
-                assert!(model.has_generate_engine());
+                assert!(model.has_engine(dynamo_discovery::engine_kind::Chat));
+                assert!(model.has_engine(dynamo_discovery::engine_kind::Generate));
                 assert!(state.model_http_routes_ready(&model));
                 assert!(
                     service
@@ -4475,7 +4526,12 @@ mod tests {
         let state = service.state_clone();
         state
             .manager()
-            .add_generate_model("generate-model", "worker", Arc::new(ReadinessOnlyEngine))
+            .add_model(
+                dynamo_discovery::engine_kind::Generate,
+                "generate-model",
+                "worker",
+                Arc::new(ReadinessOnlyEngine),
+            )
             .unwrap();
         let model = state.manager().get_model("generate-model").unwrap();
         assert!(state.model_http_routes_ready(&model));
