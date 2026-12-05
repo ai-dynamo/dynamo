@@ -1530,6 +1530,14 @@ impl ModelManager {
         model: &str,
         capability: &str,
     ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
+        self.get_chat_completions_selection_for_capabilities(model, &[capability])
+    }
+
+    pub fn get_chat_completions_selection_for_capabilities(
+        &self,
+        model: &str,
+        capabilities: &[&str],
+    ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
         let catalog = self.catalog.load();
         let canonical = catalog
             .aliases
@@ -1540,8 +1548,27 @@ impl ModelManager {
             .models
             .get(canonical)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_image_policy_for_capability(Some(capability))?;
+            .get_chat_engine_with_image_policy_for_capabilities(capabilities)?;
         Ok(selection.map(|selection| (canonical.to_owned(), selection)))
+    }
+
+    pub fn get_completions_engine_for_capability(
+        &self,
+        model: &str,
+        capability: &str,
+    ) -> Result<
+        Option<(
+            OpenAICompletionsStreamingEngine,
+            dynamo_frontend_protocols::openai::ParsingOptions,
+        )>,
+        ModelManagerError,
+    > {
+        self.catalog
+            .load()
+            .models
+            .get(model)
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
+            .get_completions_engine_for_capability(capability)
     }
 
     pub fn get_completions_engine_with_parsing(

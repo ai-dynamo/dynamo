@@ -38,6 +38,7 @@ pub mod tools;
 pub mod transcriptions;
 pub mod validate;
 pub mod videos;
+pub mod weight_versions;
 
 use validate::{
     BEST_OF_RANGE, FREQUENCY_PENALTY_RANGE, MAX_STOP_SEQUENCES, MIN_P_RANGE, N_RANGE,

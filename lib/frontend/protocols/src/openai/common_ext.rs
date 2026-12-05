@@ -11,6 +11,11 @@ use crate::worker::GuidedDecodingOptions;
 /// but are commonly needed across different request types.
 #[derive(ToSchema, Serialize, Deserialize, Builder, Validate, Debug, Clone, Default)]
 pub struct CommonExt {
+    /// Return the weight version spans for each generated choice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub return_weight_versions: bool,
+
     /// If true, the model will ignore the end of string token and generate to max_tokens.
     /// This field can also be specified in nvext, but the root-level value takes precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +163,11 @@ pub trait CommonExtProvider {
     /// Get a reference to the CommonExt struct if available
     fn common_ext(&self) -> Option<&CommonExt>;
 
+    fn return_weight_versions(&self) -> bool {
+        self.common_ext()
+            .is_some_and(|common| common.return_weight_versions)
+    }
+
     /// Guided Decoding Options
     fn get_guided_json(&self) -> Option<serde_json::Value>;
     fn get_guided_regex(&self) -> Option<String>;
@@ -198,6 +208,7 @@ mod tests {
     fn test_validation_min_tokens() {
         // Test that min_tokens with 0 is valid
         let common_ext = CommonExt {
+            return_weight_versions: false,
             ignore_eos: None,
             min_tokens: Some(0), // Should be valid (min = 0)
             top_k: None,

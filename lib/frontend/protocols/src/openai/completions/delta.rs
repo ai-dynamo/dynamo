@@ -34,13 +34,16 @@ impl NvCreateCompletionRequest {
             self.inner.logprobs.is_some(),
             self.nvext(),
         );
-        DeltaGenerator::new(self.inner.model.clone(), options, request_id)
+        let mut generator = DeltaGenerator::new(self.inner.model.clone(), options, request_id);
+        generator.return_weight_versions = self.common.return_weight_versions;
+        generator
     }
 }
 
 pub struct DeltaGenerator {
     state: DeltaGeneratorState,
     echo: Option<EchoState>,
+    return_weight_versions: bool,
 }
 
 /// What `echo: true` needs to rebuild the prompt side of a choice: the prompt the
@@ -168,6 +171,7 @@ impl DeltaGenerator {
                 options,
             ),
             echo: None,
+            return_weight_versions: false,
         }
     }
 
@@ -306,6 +310,7 @@ impl DeltaGenerator {
         };
 
         NvCreateCompletionResponse {
+            weight_versions: Default::default(),
             inner,
             nvext: None,
             echo: None,
@@ -331,6 +336,7 @@ impl DeltaGenerator {
         };
 
         NvCreateCompletionResponse {
+            weight_versions: Default::default(),
             inner,
             nvext: None,
             echo: None,
@@ -400,6 +406,12 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
         // create choice
         let index = delta.index.unwrap_or(0);
         let mut response = self.create_choice(index, delta.text.clone(), finish_reason, logprobs);
+        if self.return_weight_versions
+            && finish_reason.is_some()
+            && let Some(spans) = delta.weight_versions
+        {
+            response.weight_versions.insert(index, spans);
+        }
 
         // Record finish for timing/ITL accounting even when timing is not returned to the client.
         // Kept at call site because it's a side effect on the tracker — not a gating decision.
@@ -590,6 +602,7 @@ mod tests {
 
     fn final_backend_output() -> BackendOutput {
         BackendOutput {
+            weight_versions: None,
             token_ids: vec![1],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
@@ -689,6 +702,7 @@ mod tests {
 
     fn make_backend_output_with_engine_data() -> BackendOutput {
         BackendOutput {
+            weight_versions: None,
             token_ids: vec![42],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
@@ -1105,6 +1119,7 @@ mod tests {
         let mut generator = request.response_generator("req-engine-4".to_string());
 
         let backend_output = BackendOutput {
+            weight_versions: None,
             token_ids: vec![42],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),

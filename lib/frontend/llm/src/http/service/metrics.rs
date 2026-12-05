@@ -481,8 +481,14 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
 
     // Route reasoning at the SSE boundary. Internal representation stays
     // `reasoning_content`.
-    let annotated =
-        annotated.map_data(|response| Ok(RoutedReasoning::new(response, reasoning_field)));
+    let annotated = annotated.map_data(|response| {
+        use dynamo_frontend_protocols::openai::weight_versions::WithChoiceWeightVersions;
+
+        Ok(RoutedReasoning::new(
+            WithChoiceWeightVersions(response),
+            reasoning_field,
+        ))
+    });
     annotated_to_sse_event(annotated)
 }
 
@@ -746,6 +752,7 @@ mod tests {
                 logprobs: None,
             };
             let data = NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test".to_string(),
@@ -794,6 +801,7 @@ mod tests {
             logprobs: None,
         };
         let stream_data = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test-stream".to_string(),
@@ -856,6 +864,7 @@ mod tests {
             logprobs: None,
         };
         let data = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
@@ -1572,6 +1581,7 @@ mod tests {
             id: Some("test-id".to_string()),
             data: Some(
                 dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
+                    weight_versions: Default::default(),
                     message_boundary: None,
                     inner: CreateChatCompletionStreamResponse {
                         id: "test-id".to_string(),
@@ -1762,6 +1772,7 @@ mod tests {
             finish_reason: Option<FinishReason>,
         ) -> BackendOutput {
             BackendOutput {
+                weight_versions: None,
                 token_ids,
                 tokens: vec![],
                 text: Some(text.to_string()),
@@ -1891,6 +1902,7 @@ mod tests {
                 logprobs: None,
             };
             let response = NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                     id: REQUEST_ID.to_string(),

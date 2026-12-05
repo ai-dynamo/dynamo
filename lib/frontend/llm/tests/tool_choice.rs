@@ -41,6 +41,7 @@ fn drive_moved_jail(
     jail.apply_with_finish_reason(input)
         .filter_map(|a| async move {
             a.data.map(|inner| NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner,
                 nvext: None,
@@ -134,6 +135,7 @@ async fn apply_jail_transformation_streaming(
 
 fn build_backend_output(text: &str) -> BackendOutput {
     BackendOutput {
+        weight_versions: None,
         token_ids: vec![],
         tokens: vec![],
         text: Some(text.to_string()),
@@ -304,6 +306,7 @@ async fn test_streaming_named_tool_buffers_until_finish() {
     let mut raw_responses = Vec::new();
     for (i, chunk) in chunks.iter().enumerate() {
         let backend_output = BackendOutput {
+            weight_versions: None,
             token_ids: vec![],
             tokens: vec![],
             text: Some(chunk.to_string()),
@@ -376,6 +379,7 @@ async fn test_streaming_required_tool_parallel() {
     let mut raw_responses = Vec::new();
     for (i, chunk) in chunks.iter().enumerate() {
         let backend_output = BackendOutput {
+            weight_versions: None,
             token_ids: vec![],
             tokens: vec![],
             text: Some(chunk.to_string()),
@@ -454,6 +458,7 @@ fn test_no_tool_choice_outputs_normal_text() {
     let mut generator = request.response_generator("req-stream-4".to_string());
 
     let backend_output = BackendOutput {
+        weight_versions: None,
         token_ids: vec![],
         tokens: vec![],
         text: Some("Hello world".to_string()),
@@ -501,6 +506,7 @@ fn make_text_chunk(
     };
     #[allow(deprecated)]
     dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
+        weight_versions: Default::default(),
         message_boundary: None,
         inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
             id: "test-named-parser".to_string(),
@@ -676,6 +682,7 @@ async fn apply_structural_tag_jail_with_parser_and_choice(
     )
     .filter_map(|a| async move {
         a.data.map(|inner| NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner,
             nvext: None,
