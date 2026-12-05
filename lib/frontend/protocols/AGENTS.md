@@ -9,7 +9,7 @@ Two rules apply, and a type can be under both.
 - **Anything a worker or router sends or receives follows N-2** in both directions (see `lib/frontend/llm/AGENTS.md`). That is everything under `worker`, and also the client request types: a text-input worker and the Triton sidecar deserialize `openai` and `tensor` requests as they are, with `nvext` inside them.
 - **Anything a client sends or receives follows the public API**: additive only. Read the [protocol field handling contract](../../../docs/fern/pages/developer-guide/knowledge-base/modular-components/frontend/protocol-field-handling.md) before changing a field.
 
-**`experimental` is exempt from both rules.** A type there has no compatibility guarantee: Dynamo can change or remove it in any release, including its wire format between a frontend and a worker, so a frontend and a worker must run the same version to use it. This is the explicitly documented exception the N-2 rules allow. Each experimental API has its own submodule, and `types::experimental` re-exports it, so that code depending on it names it.
+**`experimental` is exempt from both rules.** A type there has no compatibility guarantee: Dynamo can change or remove it in any release, including its wire format between a frontend and a worker, so a frontend and a worker must run the same version to use it. The N-2 rules in `lib/frontend/llm/AGENTS.md` name this exception. Each experimental API has its own submodule, and `types::experimental` re-exports it, so that code depending on it names it.
 
 | Module | Holds | Other party |
 |--------|-------|-------------|
