@@ -132,6 +132,12 @@ mod payload {
             STANDARD.decode(text).map(Bytes::from).map_err(E::custom)
         }
 
+        /// An explicit null is an empty payload, as a missing `data` is: a worker can
+        /// write `None` for it, as it can for `code` and `reason`.
+        fn visit_unit<E: Error>(self) -> Result<Bytes, E> {
+            Ok(Bytes::new())
+        }
+
         fn visit_bytes<E: Error>(self, bytes: &[u8]) -> Result<Bytes, E> {
             Ok(Bytes::copy_from_slice(bytes))
         }
@@ -292,6 +298,23 @@ mod tests {
         ] {
             assert_eq!(rmp_serde::from_slice::<ActionFrame>(&wire).unwrap(), frame);
         }
+    }
+
+    /// A worker that builds a close frame with every field present writes `data` as null.
+    #[test]
+    fn a_null_payload_is_empty_on_both_codecs() {
+        let from_worker = serde_json::json!({"kind": "close", "data": null, "code": 1000});
+        let frame = ActionFrame::close(Some(1000), None);
+
+        assert_eq!(
+            serde_json::from_value::<ActionFrame>(from_worker.clone()).unwrap(),
+            frame
+        );
+        let msgpack = rmp_serde::to_vec_named(&from_worker).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<ActionFrame>(&msgpack).unwrap(),
+            frame
+        );
     }
 
     #[test]
