@@ -40,7 +40,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-from typing import Any, AsyncGenerator, Sequence
+from typing import Any, AsyncGenerator, Awaitable, Sequence
 
 import numpy as np
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
@@ -51,7 +51,6 @@ from vllm_omni.engine.duplex.events import (
     ResponseCreated,
     ResponseDone,
     SessionHeartbeatAck,
-    SessionUpdated,
     TextDelta,
     TranscriptDelta,
 )
@@ -170,8 +169,8 @@ class SessionConnection:
         self._reader: asyncio.Task[None] | None = None
         # Engine session closes still running; the slot waits for them.
         self._closing: set[asyncio.Task[None]] = set()
-        # Whether the open session adopted the update being applied.
         self._update_adopted: asyncio.Future[bool] | None = None
+        self._update_refused = False
         # Set once the turn's commit is answered (or its session ends).
         self._turn_done = asyncio.Event()
         self._commit_sent = False
@@ -264,13 +263,17 @@ class SessionConnection:
         """Apply ``patch`` to the open session; ``False`` if it refused it.
 
         The session answers an update with ``session.updated`` or ``error``
-        before it acknowledges the heartbeat sent after it.
+        before it acknowledges the heartbeat sent after it. Each update waits
+        for its own heartbeat, so a later update cannot see an earlier answer.
         """
-        self._update_adopted = asyncio.get_running_loop().create_future()
+        self._update_refused = False
+        adopted = self._update_adopted = asyncio.get_running_loop().create_future()
         try:
             await session.update(patch)
             await session.heartbeat()
-            return await self._update_adopted
+            if not await self.wait_unless_stopped(adopted):
+                raise SessionUnavailable
+            return adopted.result()
         finally:
             self._update_adopted = None
 
@@ -332,16 +335,28 @@ class SessionConnection:
 
     async def wait_turn_done(self) -> None:
         """Wait until the turn's commit is answered or the context stops."""
+        await self.wait_unless_stopped(self._turn_done.wait())
+
+    async def wait_unless_stopped(self, waiter: Awaitable[Any]) -> bool:
+        """Await ``waiter``; ``False`` if the context stops first.
+
+        A silent engine must not hold the connection's slot after a stop.
+        """
         if self._context.is_stopped():
-            return
-        done = asyncio.create_task(self._turn_done.wait())
+            waiter = asyncio.ensure_future(waiter)
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+            return False
+        task = asyncio.ensure_future(waiter)
         stopped = asyncio.ensure_future(self._context.async_killed_or_stopped())
         try:
-            await asyncio.wait((done, stopped), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait((task, stopped), return_when=asyncio.FIRST_COMPLETED)
+            return task.done()
         finally:
-            for future in (done, stopped):
-                future.cancel()
-            await asyncio.gather(done, stopped, return_exceptions=True)
+            for future in (task, stopped):
+                if not future.done():
+                    future.cancel()
+            await asyncio.gather(task, stopped, return_exceptions=True)
 
     async def read_events(self, session: Any) -> None:
         """Forward the session's ordered events as OpenAI-spec server events."""
@@ -379,9 +394,9 @@ class SessionConnection:
         if self._update_adopted is None or self._update_adopted.done():
             return
         if isinstance(event, ErrorEvent):
-            self._update_adopted.set_result(False)
-        elif isinstance(event, (SessionUpdated, SessionHeartbeatAck)):
-            self._update_adopted.set_result(True)
+            self._update_refused = True
+        elif isinstance(event, SessionHeartbeatAck):
+            self._update_adopted.set_result(not self._update_refused)
 
     async def fail_response(self, message: str) -> None:
         """End the response in progress, if any, with ``error`` and
@@ -578,7 +593,9 @@ def without_turn_detection(session: Any) -> dict:
         return {}
     config = {key: value for key, value in session.items() if key != "turn_detection"}
     audio = config.get("audio")
-    audio_input = audio.get("input") if isinstance(audio, dict) else None
+    if not isinstance(audio, dict):
+        return config
+    audio_input = audio.get("input")
     if isinstance(audio_input, dict) and "turn_detection" in audio_input:
         audio_input = {
             key: value for key, value in audio_input.items() if key != "turn_detection"

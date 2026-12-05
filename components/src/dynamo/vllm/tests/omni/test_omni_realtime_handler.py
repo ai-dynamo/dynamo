@@ -28,6 +28,7 @@ try:
         ResponseDone,
         SessionClosed,
         SessionHeartbeatAck,
+        SessionUpdated,
         TranscriptDelta,
     )
     from vllm_omni.engine.duplex.messages import DuplexSessionError
@@ -88,8 +89,10 @@ class _FakeSession:
     response end with ``status: failed`` after an engine error; ``drop`` makes
     the engine close the session mid-response, as on engine death;
     ``drop_before_response`` closes it before ``response.created``; ``hang``
-    leaves it in progress. ``refuse_updates`` answers ``update`` with an
-    error, and ``close_gate`` holds ``close`` until it is set.
+    leaves it in progress. ``refuse_updates`` answers an ``update`` that sets
+    ``voice`` with an error and any other with ``session.updated``.
+    ``reply_delay`` delivers those answers and heartbeat acknowledgements late,
+    in command order, and ``close_gate`` holds ``close`` until it is set.
 
     Like the engine, the session counts audio it sent as still playing until
     ``ack_playback`` covers it, and drops input while it plays. A commit then
@@ -104,11 +107,15 @@ class _FakeSession:
         drop_before_response: bool = False,
         hang: bool = False,
         refuse_updates: bool = False,
+        reply_delay: float = 0.0,
         close_gate: asyncio.Event | None = None,
     ) -> None:
         self.text = text
         self.refuse_updates = refuse_updates
+        self.reply_delay = reply_delay
         self.close_gate = close_gate
+        self._replies: asyncio.Queue = asyncio.Queue()
+        self._delivery: asyncio.Task | None = None
         self.fail = fail
         self.drop = drop
         self.drop_before_response = drop_before_response
@@ -120,15 +127,33 @@ class _FakeSession:
         self._unacked_ms = 0
         self._events: asyncio.Queue = asyncio.Queue()
 
+    def _reply(self, event):
+        if not self.reply_delay:
+            self._events.put_nowait(event)
+            return
+        if self._delivery is None:
+            self._delivery = asyncio.create_task(self._deliver_replies())
+        self._replies.put_nowait(event)
+
+    async def _deliver_replies(self):
+        while True:
+            event = await self._replies.get()
+            await asyncio.sleep(self.reply_delay)
+            self._events.put_nowait(event)
+
     async def update(self, session):
         self.commands.append(("update", session))
-        if self.refuse_updates:
-            self._events.put_nowait(
+        if not self.refuse_updates:
+            return
+        if "voice" in session:
+            self._reply(
                 ErrorEvent(
                     code="voice_update_after_audio_unsupported",
                     message="session.update cannot change voice",
                 )
             )
+        else:
+            self._reply(SessionUpdated(session=dict(session)))
 
     async def append_audio(self, audio, *, format, sample_rate_hz):
         self.commands.append(("append", format, sample_rate_hz))
@@ -189,7 +214,7 @@ class _FakeSession:
 
     async def heartbeat(self):
         self.commands.append(("heartbeat",))
-        self._events.put_nowait(SessionHeartbeatAck())
+        self._reply(SessionHeartbeatAck())
 
     async def clear_input(self):
         self.commands.append(("clear",))
@@ -202,6 +227,8 @@ class _FakeSession:
         self.commands.append(("close", reason))
         if self.close_gate is not None:
             await self.close_gate.wait()
+        if self._delivery is not None:
+            self._delivery.cancel()
         self.closed = True
         self._events.put_nowait(SessionClosed(reason=reason))
 
@@ -448,6 +475,53 @@ def test_update_refused_by_the_open_session_is_not_stored():
     assert "voice" not in engine.opened[1]
 
 
+def test_each_update_waits_for_its_own_answer():
+    # The session answers late. The first update's acknowledgement must not
+    # count as the answer to the refused second update.
+    engine = _FakeEngine(refuse_updates=True, reply_delay=0.01)
+    handler = _make_handler(engine)
+    events = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "session.update", "session": {"instructions": "Be brief."}},
+        {"type": "session.update", "session": {"voice": "Ethan"}},
+        {"type": "input_audio_buffer.commit"},
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    types = [e["type"] for e in out]
+    assert types[:2] == ["session.updated", "error"], types
+    assert types.count("session.updated") == 1
+    assert engine.opened[1]["instructions"] == "Be brief."
+    assert "voice" not in engine.opened[1]
+
+
+def test_stopped_context_ends_an_update_the_engine_never_answers():
+    # The open session never answers the update; stopping the context still
+    # ends the connection, closes the session and frees the slot.
+    engine = _FakeEngine(refuse_updates=True, reply_delay=60, max_sessions=1)
+    handler = _make_handler(engine)
+    context = _FakeContext()
+    events = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "session.update", "session": {"instructions": "Be brief."}},
+        {"type": "input_audio_buffer.commit"},
+    ]
+
+    async def scenario():
+        asyncio.get_running_loop().call_later(0.05, context.stop)
+        return await _drive(handler, events, context)
+
+    out = asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+    assert out == []
+    session = engine.sessions[0]
+    assert session.closed
+    assert ("commit", True) not in session.commands
+    assert handler.reserve_slot()
+
+
 def test_turn_responses_forwarded_in_order():
     # Two commits => two responses, in order and never interleaved, the second sent
     # mid-response. Each turn gets a fresh session, so none sees another's history.
@@ -581,7 +655,6 @@ def test_teardown_closes_the_session():
     ]
 
     async def disconnect_mid_response():
-        # The client goes away while the response is in progress.
         gen = handler.generate(_iter(events), _FakeContext())
         async for event in gen:
             if event["type"] == "response.created":
