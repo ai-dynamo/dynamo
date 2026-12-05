@@ -12,9 +12,8 @@ runs the stock engine image unchanged, with the CPU-only Dynamo sidecar beside
 it. The frontend, router, and discovery work the same way.
 
 Before you switch, check the
-[sidecar support matrix](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md#backend-support-matrix):
-the SLA planner, GMS, checkpoint/restore, and embeddings are not available
-through the sidecar.
+[sidecar support matrix](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md#backend-support-matrix)
+for the features your deployment uses.
 
 ## Requirements
 
