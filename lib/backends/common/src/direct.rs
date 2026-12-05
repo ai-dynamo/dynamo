@@ -492,8 +492,17 @@ impl DirectEngineHost {
                 tracing::warn!(url = %self.spec.url, %unregister_error, "engine unregistration failed");
             }
         }
-        self.dispatch.adapters.write().remove(&self.instance_id);
-        self.dispatch.actions.write().remove(&self.instance_id);
+        // Only the map `start` put this engine in: every LLM request reads
+        // `adapters`, and every session open reads `actions`.
+        match &hosted.engine {
+            EngineKind::Llm(_) => {
+                self.dispatch.adapters.write().remove(&self.instance_id);
+            }
+            EngineKind::Action(_) => {
+                self.dispatch.actions.write().remove(&self.instance_id);
+            }
+            EngineKind::Raw(_) => {}
+        }
         hosted.engine_cleanup.cancel();
         self.cleanup(&hosted.engine).await;
     }
