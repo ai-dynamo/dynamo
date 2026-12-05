@@ -38,11 +38,15 @@ def registration(monkeypatch, tmp_path):
     monkeypatch.setenv("DYN_LORA_RUNTIME_LOAD_ENABLED", "true")
     for name in (
         "publish_vllm_structural_tag_reasoning_policy",
+        "publish_vllm_structural_tag_backend",
+        "publish_vllm_llguidance_lark_grammar",
         "publish_vllm_qwen_video_processor_contract",
         "publish_vllm_nemotron_video_processor_contract",
+        "publish_vllm_decision_capability",
         "apply_data_parallel_runtime_config",
         "publish_kv_hint_capabilities",
         "publish_vllm_token_budget",
+        "publish_vllm_max_logprobs",
         "apply_topology_config",
         "build_router_config",
     ):
@@ -63,6 +67,7 @@ def registration(monkeypatch, tmp_path):
             "num_gpu_blocks": 16,
             "max_num_seqs": 2,
             "max_num_batched_tokens": 512,
+            "block_size": 16,
             "kv_event_block_size": 16,
         },
     )
@@ -72,6 +77,7 @@ def registration(monkeypatch, tmp_path):
     )
     for name, value in {
         "use_vllm_tokenizer": False,
+        "enable_multimodal": False,
         "enable_local_indexer": False,
         "use_kv_events": False,
         "kv_state_endpoint": None,
@@ -151,6 +157,7 @@ async def test_runtime_capability_registers_supported_token_worker(
     manager.assert_called_once_with(configure_runtime=True)
     runtime = register.await_args.kwargs["runtime_config"]
     assert "dynamo.runtime-lora/v2" in runtime.taints
+    assert runtime.runtime_data["lora_requires_registration"] == "true"
     assert runtime.runtime_data["supports_runtime_lora_resolution"] == "true"
     assert runtime.runtime_data["runtime_lora_protocol_versions"] == "[2]"
     assert runtime.runtime_data["runtime_lora_schemes"] == '["wandb-artifact"]'
