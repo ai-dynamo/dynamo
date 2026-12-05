@@ -341,6 +341,7 @@ fn drain_pending_mutations(
 /// The KV Indexer, managing the KV store and handling events and match requests.
 #[derive(Clone)]
 pub struct KvIndexer {
+    pub(crate) native_block_ids: Arc<crate::native_block_ids::NativeBlockIds>,
     /// A `CancellationToken` for managing shutdown.
     cancel: CancellationToken,
     /// The FIFO sender shared by KV events and worker/rank removals.
@@ -470,6 +471,8 @@ impl KvIndexer {
         });
 
         let cancel_clone = token.clone();
+        let native_block_ids = Arc::new(crate::native_block_ids::NativeBlockIds::default());
+        let lane_native_block_ids = Arc::clone(&native_block_ids);
 
         std::thread::spawn(move || {
             let _exited = thread_exited.drop_guard();
@@ -490,6 +493,7 @@ impl KvIndexer {
                     let mut dump_rx = dump_rx;
                     let mut flush_rx = flush_rx;
                     let mut trie = RadixTree::new();
+                    trie.native_block_ids = lane_native_block_ids;
                     let mut approximate_lru_lane = ApproximateLruLane::default();
                     let approximate_lru_rx = approximate_lru_rx;
 
@@ -671,6 +675,7 @@ impl KvIndexer {
 
         Self {
             cancel: token,
+            native_block_ids,
             mutation_tx,
             match_tx,
             match_details_tx,

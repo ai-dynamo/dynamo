@@ -2413,6 +2413,7 @@ dependencies = [
 name = "dynamo-kv-events"
 version = "1.9.0"
 dependencies = [
+ "base64 0.22.1",
  "dynamo-kv-hashing",
  "dynamo-router-protocol",
  "rmp-serde",
@@ -2908,6 +2909,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "base64 0.22.1",
+ "blake3",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",

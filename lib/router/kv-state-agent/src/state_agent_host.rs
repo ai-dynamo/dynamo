@@ -756,6 +756,7 @@ async fn reconcile_owner(
                 image_token_id: intent.image_token_id,
                 video_token_id: intent.video_token_id,
                 engine_owned_mm_identity: intent.engine_owned_mm_identity,
+                mm_request_cache_scope: intent.mm_request_cache_scope,
                 ingress_protocol: intent.ingress_protocol,
             },
         })
@@ -1128,6 +1129,7 @@ mod tests {
             image_token_id: None,
             video_token_id: None,
             engine_owned_mm_identity: false,
+            mm_request_cache_scope: false,
             process_local_inventory: false,
             router_hint_source: None,
         }

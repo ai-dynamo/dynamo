@@ -19,12 +19,10 @@ use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
-use crate::concurrent_radix_tree_compressed::ConcurrentRadixTreeCompressed;
-use crate::overlap::OverlapScores;
 use crate::positional::PositionalIndexer;
-use crate::{KvIndexerInterface, LowerTierIndexer, RadixTree, ThreadPoolIndexer};
+use crate::{LowerTierIndexer, ThreadPoolIndexer};
 
-const BLOCK: usize = 16;
+use crate::mm_test_utils::{BLOCK, Indexes, router_event, worker};
 const A: u64 = 1;
 const LABEL_U: u64 = 0x9e37_79b9_7f4a_7c15;
 const IMAGE_X: [u64; 4] = [1 << 40, 2 << 40, 3 << 40, 4 << 40];
@@ -82,11 +80,9 @@ fn decode_one(wire: Value) -> RawKvEvent {
 }
 
 fn engine_owned_normalizer() -> ZmqEventNormalizer {
-    ZmqEventNormalizer::new(BLOCK as u32).with_engine_owned_mm_identity(true)
-}
-
-fn worker(id: u64) -> WorkerWithDpRank {
-    WorkerWithDpRank::new(id, 0)
+    ZmqEventNormalizer::new(BLOCK as u32)
+        .with_engine_owned_mm_identity(true)
+        .with_mm_request_cache_scope(true)
 }
 
 fn run(
@@ -155,87 +151,55 @@ fn request(label: u64) -> Vec<LocalBlockHash> {
     request_hashes(&[text(100), routing_pad(label, BLOCK), text(300)])
 }
 
-fn router_event(worker_id: u64, event: &PlacementEvent) -> RouterEvent {
-    RouterEvent::new(worker_id, event.event.clone())
-}
-
-fn score(scores: &OverlapScores, worker_id: u64) -> u32 {
-    scores.scores.get(&worker(worker_id)).copied().unwrap_or(0)
-}
-
-/// Both the router default (CRTC behind a thread pool) and the single-threaded
-/// radix tree, driven with the same events.
-struct Indexes {
-    radix: RadixTree,
-    crtc: ThreadPoolIndexer<ConcurrentRadixTreeCompressed>,
-}
-
-impl Indexes {
-    fn new() -> Self {
-        Self {
-            radix: RadixTree::new(),
-            crtc: ThreadPoolIndexer::new(ConcurrentRadixTreeCompressed::new(), 4, BLOCK as u32),
-        }
-    }
-
-    async fn apply(&mut self, worker_id: u64, event: &PlacementEvent) {
-        let event = router_event(worker_id, event);
-        self.radix
-            .apply_event(event.clone())
-            .expect("radix tree accepts event");
-        self.crtc
-            .apply_event_and_wait(event)
-            .await
-            .expect("CRTC accepts event");
-    }
-
-    /// Scores per worker as (radix tree, CRTC); the two must agree.
-    async fn scores(&self, query: &[LocalBlockHash], workers: &[u64]) -> Vec<u32> {
-        let radix = self.radix.find_matches(query.to_vec(), false);
-        let crtc = KvIndexerInterface::find_matches(&self.crtc, query.to_vec())
-            .await
-            .expect("CRTC query");
-        workers
-            .iter()
-            .map(|&worker_id| {
-                let (radix_score, crtc_score) = (score(&radix, worker_id), score(&crtc, worker_id));
-                assert_eq!(
-                    radix_score, crtc_score,
-                    "indexers disagree for worker {worker_id}"
-                );
-                radix_score
-            })
-            .collect()
-    }
-}
-
 #[tokio::test]
 async fn image_is_excluded_with_its_descendants() {
-    for (engine_owned, pads) in [
-        (true, IMAGE_X),
-        (false, IMAGE_X),
-        (true, [1_000_000, 1_000_001, 1_000_002, 1_000_003]),
+    for (engine_owned, scoped, pads, with_labels) in [
+        (true, true, IMAGE_X, false),
+        (false, false, IMAGE_X, false),
+        (false, false, IMAGE_X, true),
+        (
+            true,
+            true,
+            [1_000_000, 1_000_001, 1_000_002, 1_000_003],
+            false,
+        ),
+        (true, false, IMAGE_X, false),
+        (
+            true,
+            false,
+            [1_000_000, 1_000_001, 1_000_002, 1_000_003],
+            true,
+        ),
     ] {
-        let mut normalizer =
-            ZmqEventNormalizer::new(BLOCK as u32).with_engine_owned_mm_identity(engine_owned);
+        let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32)
+            .with_engine_owned_mm_identity(engine_owned)
+            .with_mm_request_cache_scope(scoped);
+        if !scoped {
+            normalizer = normalizer.with_engine_mm_id_capacity(0);
+        }
         let mut indexes = Indexes::new();
 
-        let event = run(
-            &mut normalizer,
-            A,
-            1,
-            stored(
-                None,
-                &[
-                    block(E_T, text(100)),
-                    block(E_IX, image(pads, BLOCK)),
-                    block(E_KX, text(300)),
-                ],
-            ),
+        let mut wire = stored(
+            None,
+            &[
+                block(E_T, text(100)),
+                block(E_IX, image(pads, BLOCK)),
+                block(E_KX, text(300)),
+            ],
         );
+        if with_labels {
+            wire["mm_routing_spans"] = json!([[], [[0, BLOCK, format!("{LABEL_U:016x}")]], []]);
+        }
+        let event = run(&mut normalizer, A, 1, wire);
         let store = store_data(&event).expect("text prefix still published");
         assert_eq!(store.blocks.len(), 1);
-        assert_eq!(store.blocks[0].block_hash.0, E_T);
+        let text_id = store.blocks[0].block_hash.0;
+        assert_eq!(event.block_id_mapping.is_some(), scoped);
+        if scoped {
+            assert_ne!(text_id, E_T);
+        } else {
+            assert_eq!(text_id, E_T);
+        }
         indexes.apply(A, &event).await;
 
         // A later store chained under the excluded block is dropped too.
@@ -249,7 +213,7 @@ async fn image_is_excluded_with_its_descendants() {
 
         // Removals of excluded blocks never reach the index.
         let evict = run(&mut normalizer, A, 3, removed(&[E_IX, E_KX, 0xc0de, E_T]));
-        assert_eq!(removed_ids(&evict), vec![E_T]);
+        assert_eq!(removed_ids(&evict), vec![text_id]);
         assert_eq!(indexes.scores(&request(LABEL_U), &[A]).await, vec![1]);
         indexes.apply(A, &evict).await;
 
@@ -301,81 +265,108 @@ async fn fully_excluded_store_is_a_noop_for_an_unseen_worker() {
 async fn exclusion_overflow_preserves_the_relay_source_and_text_evictions() {
     use crate::cuckoo::{CkfConfig, DcCkfState};
 
-    let mut normalizer = engine_owned_normalizer().with_engine_mm_excluded_capacity(1);
-    let mut indexes = Indexes::new();
-    let mut relay = DcCkfState::new(CkfConfig::new(64)).unwrap();
-    let continuation = || stored(Some(E_T), &[block(E_KX, text(300))]);
-    let wires = [
-        stored(None, &[block(E_T, text(100))]),
-        continuation(),
-        stored(
-            None,
-            &[block(E_IX, image(IMAGE_X, BLOCK)), block(4, text(500))],
-        ),
-        stored(Some(4), &[block(5, text(600))]),
-        continuation(),
-        stored(None, &[block(6, text(700))]),
-    ];
-    for (i, wire) in wires.into_iter().enumerate() {
-        let event = run(&mut normalizer, A, i as u64 + 1, wire);
-        assert_eq!(is_noop(&event), (2..=4).contains(&i));
-        indexes.apply(A, &event).await;
-        assert_eq!(
-            relay.apply_event(router_event(A, &event)).first_error(),
-            None
-        );
-    }
-    let query = request_hashes(&[text(100), text(300)]);
-    assert_eq!(indexes.scores(&query, &[A]).await, vec![2]);
-    assert_eq!(
-        indexes.scores(&request_hashes(&[text(700)]), &[A]).await,
-        vec![1]
-    );
-
-    // Unknown image removals must not hide evictions of text indexed before
-    // overflow, including the continuation whose replay was suppressed.
-    let evict = run(&mut normalizer, A, 7, removed(&[E_IX, 4, 5, E_KX, E_T, 6]));
-    assert_eq!(removed_ids(&evict), vec![4, 5, E_KX, E_T, 6]);
-    let event = router_event(A, &evict);
-    assert_eq!(relay.apply_event(event.clone()).first_error(), None);
-    assert_eq!(
-        indexes.radix.apply_event(event.clone()),
-        Err(KvCacheEventError::BlockNotFound)
-    );
-    indexes.crtc.apply_event_and_wait(event).await.unwrap();
-    assert_eq!(indexes.scores(&query, &[A]).await, vec![0]);
-    assert_eq!(
-        indexes.scores(&request_hashes(&[text(700)]), &[A]).await,
-        vec![0]
-    );
-
-    let scopes = [worker(A), WorkerWithDpRank::new(A, 1), worker(A + 1)];
-    for &scope in &scopes[1..] {
-        run_on(
-            &mut normalizer,
-            scope,
-            1,
+    for capacity in [0, 1] {
+        let mut normalizer = engine_owned_normalizer().with_engine_mm_excluded_capacity(capacity);
+        let mut indexes = Indexes::new();
+        let mut relay = DcCkfState::new(CkfConfig::new(64)).unwrap();
+        let continuation = || stored(Some(E_T), &[block(E_KX, text(300))]);
+        let wires = [
+            stored(None, &[block(E_T, text(100))]),
+            continuation(),
             stored(
                 None,
-                &[block(E_IX, image(IMAGE_X, BLOCK)), block(4, text(500))],
+                &[
+                    block(7, text(800)),
+                    block(E_IX, image(IMAGE_X, BLOCK)),
+                    block(4, text(500)),
+                ],
             ),
+            stored(Some(4), &[block(5, text(600))]),
+            continuation(),
+            stored(None, &[block(6, text(700))]),
+        ];
+        let mut text_ids = Vec::new();
+        for (i, wire) in wires.into_iter().enumerate() {
+            let event = run(&mut normalizer, A, i as u64 + 1, wire);
+            assert_eq!(is_noop(&event), (3..=4).contains(&i));
+            if let Some(store) = store_data(&event) {
+                text_ids.extend(store.blocks.iter().map(|block| block.block_hash.0));
+            }
+            indexes.apply(A, &event).await;
+            assert_eq!(
+                relay.apply_event(router_event(A, &event)).first_error(),
+                None
+            );
+        }
+        let query = request_hashes(&[text(100), text(300)]);
+        assert_eq!(indexes.scores(&query, &[A]).await, vec![2]);
+        assert_eq!(
+            indexes.scores(&request_hashes(&[text(700)]), &[A]).await,
+            vec![1]
         );
-    }
-    let clear = run(&mut normalizer, A, 8, cleared());
-    indexes.apply(A, &clear).await;
-    assert_eq!(
-        relay.apply_event(router_event(A, &clear)).first_error(),
-        None
-    );
-    for scope in scopes {
-        run_on(
+        assert_eq!(
+            indexes.scores(&request_hashes(&[text(800)]), &[A]).await,
+            vec![1]
+        );
+
+        // Unknown image removals must not hide evictions of text indexed before
+        // overflow, including the continuation whose replay was suppressed.
+        let evict = run(
             &mut normalizer,
-            scope,
-            9,
-            stored(None, &[block(E_T, text(100))]),
+            A,
+            7,
+            removed(&[E_IX, 4, 5, E_KX, E_T, 7, 6]),
         );
-        let event = run_on(&mut normalizer, scope, 10, continuation());
-        assert_eq!(store_data(&event).is_some(), scope == worker(A));
+        let mut expected = vec![4, 5, text_ids[1], text_ids[0], text_ids[2], text_ids[3]];
+        if capacity == 0 {
+            expected.insert(0, E_IX);
+        }
+        assert_eq!(removed_ids(&evict), expected);
+        let event = router_event(A, &evict);
+        assert_eq!(relay.apply_event(event.clone()).first_error(), None);
+        assert_eq!(
+            indexes.radix.apply_event(event.clone()),
+            Err(KvCacheEventError::BlockNotFound)
+        );
+        indexes.crtc.apply_event_and_wait(event).await.unwrap();
+        assert_eq!(indexes.scores(&query, &[A]).await, vec![0]);
+        assert_eq!(
+            indexes.scores(&request_hashes(&[text(700)]), &[A]).await,
+            vec![0]
+        );
+        assert_eq!(
+            indexes.scores(&request_hashes(&[text(800)]), &[A]).await,
+            vec![0]
+        );
+
+        let scopes = [worker(A), WorkerWithDpRank::new(A, 1), worker(A + 1)];
+        for &scope in &scopes[1..] {
+            run_on(
+                &mut normalizer,
+                scope,
+                1,
+                stored(
+                    None,
+                    &[block(E_IX, image(IMAGE_X, BLOCK)), block(4, text(500))],
+                ),
+            );
+        }
+        let clear = run(&mut normalizer, A, 8, cleared());
+        indexes.apply(A, &clear).await;
+        assert_eq!(
+            relay.apply_event(router_event(A, &clear)).first_error(),
+            None
+        );
+        for scope in scopes {
+            run_on(
+                &mut normalizer,
+                scope,
+                9,
+                stored(None, &[block(E_T, text(100))]),
+            );
+            let event = run_on(&mut normalizer, scope, 10, continuation());
+            assert_eq!(store_data(&event).is_some(), scope == worker(A));
+        }
     }
 }
 
@@ -390,6 +381,7 @@ async fn malformed_multimodal_stores_do_not_suppress_text_eviction() {
             1,
             stored(None, &[block(E_T, text(100))]),
         );
+        let text_id = store_data(&text_store).unwrap().blocks[0].block_hash.0;
         indexes.apply(A, &text_store).await;
         let malformed = if excluded_parent {
             run(
@@ -421,7 +413,7 @@ async fn malformed_multimodal_stores_do_not_suppress_text_eviction() {
         indexes.apply(A, &rejected).await;
         assert_eq!(indexes.scores(&request(LABEL_U), &[A]).await, vec![1]);
         let evict = run(&mut normalizer, A, 4, removed(&[E_T]));
-        assert_eq!(removed_ids(&evict), vec![E_T]);
+        assert_eq!(removed_ids(&evict), vec![text_id]);
         indexes.apply(A, &evict).await;
         assert_eq!(indexes.scores(&request(LABEL_U), &[A]).await, vec![0]);
     }
@@ -455,9 +447,12 @@ fn unflagged_source_keeps_legacy_pads() {
 /// surviving block needs.
 #[test]
 fn eagle_overlap_token_is_classified_with_the_preceding_block() {
-    for engine_owned in [false, true] {
-        let normalizer =
-            || ZmqEventNormalizer::new(BLOCK as u32).with_engine_owned_mm_identity(engine_owned);
+    for (engine_owned, scoped) in [(false, false), (true, false), (true, true)] {
+        let normalizer = || {
+            ZmqEventNormalizer::new(BLOCK as u32)
+                .with_engine_owned_mm_identity(engine_owned)
+                .with_mm_request_cache_scope(scoped)
+        };
 
         // The image starts at the overlap token of block 0.
         let mut at_overlap: Vec<u64> = (100..100 + BLOCK as u64).collect();
@@ -481,7 +476,11 @@ fn eagle_overlap_token_is_classified_with_the_preceding_block() {
         );
         let store = store_data(&event).expect("text block published");
         assert_eq!(store.blocks.len(), 1, "engine_owned={engine_owned}");
-        assert_eq!(store.blocks[0].block_hash.0, E_T);
+        if scoped {
+            assert_ne!(store.blocks[0].block_hash.0, E_T);
+        } else {
+            assert_eq!(store.blocks[0].block_hash.0, E_T);
+        }
         assert_eq!(
             store.blocks[0].tokens_hash,
             hashes(&after_overlap[..=BLOCK], true)[0],

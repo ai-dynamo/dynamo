@@ -2055,21 +2055,87 @@ fn reserve_tcp_port() -> u16 {
 
 #[tokio::test]
 async fn dump_exposes_compatible_indexer_snapshot() {
-    let app = app();
-    assert_eq!(
-        register_worker(app.clone(), None).await.status(),
-        StatusCode::CREATED
-    );
+    let mut config = test_config();
+    config.use_kv_events = true;
+    let service = Arc::new(SelectionService::new_local_for_test(config, 1));
+    let app = create_router(Arc::new(AppState { service }));
 
+    let zmq_ctx = zmq::Context::new();
+    let publisher = zmq_ctx.socket(zmq::PUB).unwrap();
+    publisher.set_linger(0).unwrap();
+    publisher.bind("tcp://127.0.0.1:*").unwrap();
+    let zmq_endpoint = publisher.get_last_endpoint().unwrap().unwrap();
+
+    let register = post(
+        app.clone(),
+        "/workers",
+        &serde_json::json!({
+            "worker_id": 7,
+            "model_name": "model",
+            "endpoint": "http://worker-7:8000",
+            "block_size": 4,
+            "kv_events_endpoints": { "0": zmq_endpoint },
+            "engine_owned_mm_identity": true,
+            "mm_request_cache_scope": true,
+            "idempotent_stores": false,
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(register.status(), StatusCode::CREATED);
+
+    // Plain `/dump` and `?snapshot_encoding=bytes` emit `[u8]` integer arrays.
+    for array_uri in ["/dump", "/dump?snapshot_encoding=bytes"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(array_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["model:default"]["block_size"], 4);
+        assert!(body["model:default"]["events"].is_array());
+        let snap = &body["model:default"]["normalization_state"][0];
+        assert_eq!(snap["worker_id"], 7);
+        assert_eq!(snap["normalizer"]["version"], 2);
+        assert!(snap["normalizer"]["state"].is_array());
+        assert!(snap["dedup"].is_array());
+    }
+
+    // Opt-in `?snapshot_encoding=base64` emits compact base64 strings for both buffers.
     let response = app
-        .oneshot(Request::builder().uri("/dump").body(Body::empty()).unwrap())
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dump?snapshot_encoding=base64")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
-
     assert_eq!(response.status(), StatusCode::OK);
     let body = response_json(response).await;
-    assert_eq!(body["model:default"]["block_size"], 4);
-    assert!(body["model:default"]["events"].is_array());
+    let snap = &body["model:default"]["normalization_state"][0];
+    assert_eq!(snap["worker_id"], 7);
+    assert_eq!(snap["normalizer"]["version"], 2);
+    assert!(snap["normalizer"]["state"].is_string());
+    assert!(snap["dedup"].is_string());
+
+    let invalid = app
+        .oneshot(
+            Request::builder()
+                .uri("/dump?snapshot_encoding=invalid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

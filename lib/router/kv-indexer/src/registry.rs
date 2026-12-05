@@ -7,9 +7,8 @@
 //! Two creation paths exist because two callers have different contracts. A worker
 //! registration *claims* an indexer under the lifecycle lock, so a concurrent removal of
 //! an empty indexer cannot race the claim, and a block-size mismatch is the caller's
-//! error. A recovery dump or an embedding host *gets or creates* one lock-free, and a
-//! mismatch is only logged, because the dump already describes an indexer that exists
-//! elsewhere.
+//! error. Peer recovery also claims indexers after validating all partition sizes.
+//! An embedding host can *get or create* one lock-free, where a mismatch is only logged.
 
 use std::sync::Arc;
 
@@ -184,7 +183,7 @@ impl IndexRegistry {
         self.indexers.get(key).map(|entry| entry.block_size)
     }
 
-    /// The lock-free creation path: a recovery dump or an embedding host asks for the
+    /// The lock-free creation path: an embedding host asks for the
     /// partition's indexer and gets one created with the registry's policy if none
     /// exists. A block-size mismatch is logged, not rejected.
     pub fn get_or_create_indexer(&self, key: RoutingPartitionId, block_size: u32) -> Indexer {

@@ -46,6 +46,7 @@ from dynamo.sglang._compat import (
     sglang_request_token_limit,
     sglang_uses_mla_backend,
     supports_disagg_prefill_cancel_anytime,
+    supports_mm_request_cache_scope,
 )
 from dynamo.sglang._disagg import SGLANG_WORKER_GROUP_ID_KEY, get_sglang_worker_group_id
 from dynamo.sglang.args import DynamoConfig, use_modelexpress_remote_instance
@@ -340,12 +341,30 @@ async def _register_model_with_runtime_config(
         getattr(dynamo_args, "router_advertisement", None)
     )
     try:
+        model_path = dynamo_args.model_source_uri or _register_model_source_path(
+            engine, server_args
+        )
+        indexer_identity = None
+        if (
+            engine is not None
+            and dynamo_args.use_kv_events
+            and supports_mm_request_cache_scope(engine, server_args.kv_events_config)
+        ):
+            # Keep the model identity when replacing the default semantics.
+            # Metadata downloads can give identical models different temp paths.
+            indexer_identity = {
+                "semantics": {
+                    "model_source": dynamo_args.model_source_uri
+                    or server_args.model_path,
+                    "kv_event_block_id_scheme": "dynamo-canonical-v1",
+                    "kv_event_request_scope": "sglang-routing-labels-v1",
+                }
+            }
         await register_model(
             input_type,
             output_type,
             endpoint,
-            dynamo_args.model_source_uri
-            or _register_model_source_path(engine, server_args),
+            model_path,
             server_args.served_model_name,
             kv_cache_block_size=kv_cache_block_size,
             runtime_config=runtime_config,
@@ -362,6 +381,7 @@ async def _register_model_with_runtime_config(
             ignore_weights=use_modelexpress_remote_instance(server_args),
             max_gpu_lora_count=max_gpu_lora_count,
             model_aliases=aliases or None,
+            indexer_identity=indexer_identity,
         )
         logging.info("Successfully registered LLM with runtime config")
         return True

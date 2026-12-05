@@ -66,6 +66,8 @@ struct QueryCorpus {
     specs: Box<[QuerySpec]>,
 }
 
+// Match the inline dispatch representation so preparation only moves events.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum MooncakeOperationPayload {
     Query,
@@ -126,6 +128,8 @@ impl PreparedMooncakeCorpus {
     }
 }
 
+// Keep per-event box deallocation out of the timed issuer.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum DispatchPayload {
     Query { lane: usize },

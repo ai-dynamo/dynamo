@@ -259,8 +259,21 @@ async fn overlap_scores(
     }
 }
 
-async fn dump_events(State(state): State<Arc<AppState>>) -> Response {
-    Json(state.service.indexer_snapshot().await).into_response()
+async fn dump_events(
+    State(state): State<Arc<AppState>>,
+    query: Result<
+        Query<crate::services::indexer::snapshot::DumpQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Response {
+    let encoding = match query {
+        Ok(Query(query)) => match query.snapshot_encoding() {
+            Ok(encoding) => encoding,
+            Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
+        },
+        Err(rejection) => return json_error(StatusCode::BAD_REQUEST, rejection.body_text()),
+    };
+    Json(state.service.indexer_snapshot_with_encoding(encoding).await).into_response()
 }
 
 /// axum's `Json` for prompt-carrying bodies, without `serde_path_to_error`: `Json`

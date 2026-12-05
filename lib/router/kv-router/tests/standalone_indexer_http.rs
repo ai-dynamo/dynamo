@@ -567,6 +567,7 @@ fn raw_block_stored(
         medium: Some(medium.to_string()),
         lora_name: None,
         cache_namespace: None,
+        request_cache_salt: None,
         block_mm_infos: None,
         is_eagle: None,
         group_idx: None,
@@ -760,4 +761,189 @@ async fn zmq_published_tiered_events_appear_in_http_query() {
     server_cancel.cancel();
     server_task.await.expect("server task join");
     drop(pub_socket);
+}
+
+/// Real ZMQ PUB -> standalone indexer HTTP `GET /dump` snapshot encoding negotiation check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_dump_negotiates_snapshot_encoding_and_recovers_events() {
+    const BLOCK_SIZE: u32 = 4;
+    const MODEL: &str = "test-model";
+    const ROUTING_GROUP: &str = "default";
+    const INSTANCE_ID: u64 = 9;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let registry = Arc::new(WorkerRegistry::new(1));
+        registry.signal_ready();
+        let (base_url, server_cancel, server_task) =
+            spawn_indexer_http(make_app_state(registry)).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build reqwest client");
+
+        // Bind directly to an OS-assigned port to avoid TCP probe TOCTOU port races.
+        let zmq_ctx = zmq::Context::new();
+        let pub_socket = zmq_ctx.socket(zmq::PUB).expect("create PUB socket");
+        pub_socket.set_linger(0).expect("set_linger");
+        pub_socket
+            .bind("tcp://127.0.0.1:*")
+            .expect("bind PUB socket");
+        let zmq_endpoint = pub_socket
+            .get_last_endpoint()
+            .expect("get_last_endpoint")
+            .expect("utf8 endpoint");
+
+        let resp = client
+            .post(format!("{base_url}/register"))
+            .json(&json!({
+                "instance_id": INSTANCE_ID,
+                "endpoint": zmq_endpoint,
+                "model_name": MODEL,
+                "routing_group": ROUTING_GROUP,
+                "block_size": BLOCK_SIZE,
+                "dp_rank": 0,
+                "engine_owned_mm_identity": true,
+                "mm_request_cache_scope": true,
+                "idempotent_stores": false,
+            }))
+            .send()
+            .await
+            .expect("POST /register");
+        assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+
+        let salted = |medium: &str| {
+            let mut ev = raw_block_stored(100, None, vec![10, 11, 12, 13], 4, medium);
+            if let RawKvEvent::BlockStored {
+                cache_namespace, ..
+            } = &mut ev
+            {
+                *cache_namespace = Some("tenant-http-dump".to_string());
+            }
+            encode_batch(ev, 0)
+        };
+        let gpu_batch = salted("GPU");
+        let cpu_batch = salted("CPU");
+        let dump_url = format!("{base_url}/dump");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        let poll_dump = |retry_gpu: bool, pred: fn(&serde_json::Value) -> bool| {
+            let (client, dump_url, pub_socket, gpu_batch) =
+                (&client, &dump_url, &pub_socket, &gpu_batch);
+            async move {
+                loop {
+                    if retry_gpu {
+                        send_live_message(pub_socket, 0, gpu_batch);
+                    }
+                    let body: serde_json::Value = client
+                        .get(dump_url)
+                        .send()
+                        .await
+                        .expect("GET /dump")
+                        .json()
+                        .await
+                        .expect("parse /dump JSON");
+                    if pred(&body) {
+                        return body;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for /dump state: {body}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        };
+
+        poll_dump(true, |b| {
+            b["test-model:default"]["events"]
+                .as_array()
+                .is_some_and(|e| !e.is_empty())
+        })
+        .await;
+        send_live_message(&pub_socket, 1, &cpu_batch);
+        let dump = poll_dump(false, |b| {
+            b["test-model:default"]["events"]
+                .as_array()
+                .is_some_and(|e| e.iter().any(|ev| ev["storage_tier"] == "host_pinned"))
+        })
+        .await;
+
+        // Plain GET /dump and ?snapshot_encoding=bytes keep legacy `[u8]` integer arrays
+        // for older readers; ?snapshot_encoding=base64 emits compact base64 strings;
+        // unknown encoding values return 400 Bad Request.
+        let plain_snap = &dump["test-model:default"]["normalization_state"][0];
+        assert_eq!(plain_snap["worker_id"], INSTANCE_ID);
+        assert_eq!(plain_snap["normalizer"]["version"], 2);
+        assert!(plain_snap["normalizer"]["state"].is_array());
+        assert!(plain_snap["dedup"].is_array());
+
+        let bytes_dump: serde_json::Value = client
+            .get(format!("{base_url}/dump?snapshot_encoding=bytes"))
+            .send()
+            .await
+            .expect("GET /dump?snapshot_encoding=bytes")
+            .json()
+            .await
+            .expect("parse bytes /dump JSON");
+        let bytes_snap = &bytes_dump["test-model:default"]["normalization_state"][0];
+        assert!(bytes_snap["normalizer"]["state"].is_array());
+        assert!(bytes_snap["dedup"].is_array());
+
+        let base64_dump: serde_json::Value = client
+            .get(format!("{base_url}/dump?snapshot_encoding=base64"))
+            .send()
+            .await
+            .expect("GET /dump?snapshot_encoding=base64")
+            .json()
+            .await
+            .expect("parse base64 /dump JSON");
+        let snap = &base64_dump["test-model:default"]["normalization_state"][0];
+        assert_eq!(snap["worker_id"], INSTANCE_ID);
+        assert_eq!(snap["normalizer"]["version"], 2);
+        assert!(snap["normalizer"]["state"].is_string());
+        assert!(snap["dedup"].is_string());
+
+        let bad_resp = client
+            .get(format!("{base_url}/dump?snapshot_encoding=invalid"))
+            .send()
+            .await
+            .expect("GET /dump?snapshot_encoding=invalid");
+        assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let norm_snap: dynamo_kv_events::zmq_wire::ZmqNormalizerSnapshot =
+            serde_json::from_value(snap["normalizer"].clone()).expect("deserialize snapshot");
+        dynamo_kv_events::zmq_wire::ZmqEventNormalizer::restore_snapshot(
+            &norm_snap, BLOCK_SIZE, true, true,
+        )
+        .expect("restore ZmqEventNormalizer from HTTP /dump");
+
+        #[cfg(feature = "peer-recovery")]
+        {
+            let peer_registry = WorkerRegistry::new(1);
+            let recovered = dynamo_kv_router::services::indexer::recovery::recover_from_peers(
+                std::slice::from_ref(&base_url),
+                peer_registry.index(),
+            )
+            .await
+            .expect("recover_from_peers against compact base64 /dump");
+            assert!(recovered);
+
+            let entry = peer_registry
+                .get_indexer(&RoutingPartitionId::new(MODEL, ROUTING_GROUP))
+                .expect("peer indexer created during recovery");
+            let events = entry.indexer.dump_events().await.expect("flush peer");
+            assert!(events.iter().any(|e| e.storage_tier == StorageTier::Device));
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.storage_tier == StorageTier::HostPinned)
+            );
+        }
+
+        server_cancel.cancel();
+        server_task.await.expect("server task join");
+        drop(pub_socket);
+    })
+    .await
+    .expect("http_dump compact base64 test completes within timeout");
 }
