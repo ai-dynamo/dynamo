@@ -231,6 +231,56 @@ async def test_hot_swap_rejects_paused_adapter_with_active_request(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_load_inplace_cancellation_during_download_does_not_mutate(monkeypatch):
+    handler = _make_prefill_handler()
+    old_info = LoRAInfo(id=123, path="/cache/old")
+    handler._lora_state.loaded_loras = {"adapterA": old_info}
+    handler._engine_loaded_loras = {"adapterA"}
+    handler._lora_state.begin_request("adapterA")
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def download(_uri):
+        started.set()
+        await finish.wait()
+        return {"status": "success", "local_path": "/cache/new"}
+
+    monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
+    monkeypatch.setattr(
+        handlers_mod,
+        "get_lora_manager",
+        lambda: SimpleNamespace(download_lora=download),
+    )
+
+    async def load():
+        return [
+            result
+            async for result in handler.load_lora(
+                {
+                    "lora_name": "adapterA",
+                    "source": {"uri": "file:///adapter"},
+                    "load_inplace": True,
+                }
+            )
+        ]
+
+    task = asyncio.create_task(load())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=0.5)
+        assert task in done
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        handler.engine_client.add_lora.assert_not_awaited()
+        assert handler._lora_state.loaded_loras["adapterA"] == old_info
+        assert not handler._lora_state.has_stale_path_requests()
+    finally:
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
+        handler._lora_state.end_request("adapterA")
+
+
+@pytest.mark.asyncio
 async def test_load_inplace_cancellation_waits_for_engine_mutation(monkeypatch):
     handler = _make_prefill_handler()
     handler._lora_state.loaded_loras = {"adapterA": LoRAInfo(id=123, path="/cache/old")}

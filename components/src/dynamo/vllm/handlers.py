@@ -2480,8 +2480,35 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         Keeps the prefix cache: vLLM keys it by checkpoint path, and callers
         salt the KV router's cache per version.
         """
-        # vLLM reloads an evicted adapter from the running request's path,
-        # which is still the old one: swap only if nothing can be evicted.
+        # Reject an impossible swap before downloading, then recheck when applying it.
+        async with self._lora_capacity_guard:
+            max_cpu_loras = self._max_cpu_loras()
+            if len(self._lora_state.loaded_loras) > max_cpu_loras:
+                return {
+                    "status": "error",
+                    "message": (
+                        "load_inplace requires every LoRA adapter to fit "
+                        f"in vLLM's CPU LoRA cache (--max-cpu-loras {max_cpu_loras})"
+                    ),
+                    "lora_name": lora_name,
+                }
+        logger.info(f"Downloading LoRA adapter: {lora_name} from {lora_uri}")
+        path_ok, lora_path_or_error = await self._resolve_lora_source_path(lora_uri)
+        if not path_ok:
+            return {"status": "error", "message": lora_path_or_error}
+        cancelled, response, error = await run_lora_mutation(
+            self._apply_lora_in_place(lora_name, lora_path_or_error, old_info)
+        )
+        if cancelled:
+            raise asyncio.CancelledError
+        if error is not None:
+            raise error
+        return cast(dict[str, Any], response)
+
+    async def _apply_lora_in_place(
+        self, lora_name: str, lora_path: str, old_info: LoRAInfo
+    ) -> dict[str, Any]:
+        # Recheck after download because other adapters may have been admitted.
         async with self._lora_capacity_guard:
             max_cpu_loras = self._max_cpu_loras()
             if len(self._lora_state.loaded_loras) > max_cpu_loras:
@@ -2495,11 +2522,6 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 }
             self._lora_state.mark_stale_path_requests(lora_name)
 
-        logger.info(f"Downloading LoRA adapter: {lora_name} from {lora_uri}")
-        path_ok, lora_path_or_error = await self._resolve_lora_source_path(lora_uri)
-        if not path_ok:
-            return {"status": "error", "message": lora_path_or_error}
-        lora_path = lora_path_or_error
         lora_id = old_info.id
 
         # A metadata-only prefill registration has no engine weights to replace.
@@ -2924,14 +2946,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     and env_bool("DYN_LORA_HOTSWAP_ENABLED")
                     and not self._lora_state.is_runtime_managed(lora_name)
                 ):
-                    cancelled, swap_response, swap_error = await run_lora_mutation(
-                        self._swap_lora_in_place(lora_name, lora_uri, old_info)
-                    )
-                    if cancelled:
-                        raise asyncio.CancelledError
-                    if swap_error is not None:
-                        raise swap_error
-                    yield swap_response
+                    yield await self._swap_lora_in_place(lora_name, lora_uri, old_info)
                     return
                 result = await AdminLoRALoadTransaction(self, lora_name, lora_uri).run()
 
