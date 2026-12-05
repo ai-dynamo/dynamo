@@ -552,8 +552,6 @@ def test_session_setting_spellings_replace_each_other(
 
 
 def test_refused_session_settings_are_not_stored():
-    # vLLM-Omni refuses a negative tool result timeout. The update gets an error,
-    # not session.updated, and the turn's session opens without it.
     engine = _FakeEngine()
     handler = _make_handler(engine)
     events = [
@@ -841,8 +839,6 @@ def test_teardown_closes_the_session():
 
 
 def test_slot_is_held_until_the_session_close_completes():
-    # The client leaves while the answered turn's session is still closing.
-    # The connection keeps its slot until the engine session has closed.
     gate = asyncio.Event()
     engine = _FakeEngine(max_sessions=1, close_gate=gate)
     handler = _make_handler(engine)

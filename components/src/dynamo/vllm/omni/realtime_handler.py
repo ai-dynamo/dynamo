@@ -639,16 +639,18 @@ def merge_session_settings(session: dict, patch: dict) -> dict:
             if key not in patch:
                 config.pop(key, None)
         if not isinstance(output_patch, dict) or nested_key not in output_patch:
-            audio = config.get("audio")
-            output = audio.get("output") if isinstance(audio, dict) else None
+            stored_audio = config.get("audio")
+            output = (
+                stored_audio.get("output") if isinstance(stored_audio, dict) else None
+            )
             if (
-                isinstance(audio, dict)
+                isinstance(stored_audio, dict)
                 and isinstance(output, dict)
                 and nested_key in output
             ):
                 output = dict(output)
                 output.pop(nested_key)
-                config["audio"] = {**audio, "output": output}
+                config["audio"] = {**stored_audio, "output": output}
     token_keys = ("max_response_output_tokens", "max_output_tokens", "max_tokens")
     if any(key in patch for key in token_keys):
         for key in token_keys:
