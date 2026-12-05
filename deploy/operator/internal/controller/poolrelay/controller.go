@@ -38,7 +38,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/util/csaupgrade"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -96,7 +98,7 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 // +kubebuilder:rbac:groups=nvidia.com,resources=dynamopoolrelays/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nvidia.com,resources=dynamographdeployments,verbs=get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=dynamoworkermetadatas,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps;serviceaccounts,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update
@@ -178,20 +180,12 @@ func (r *reconciler) publish(
 ) (ctrl.Result, error) {
 	for _, resource := range resources {
 		if err := r.apply(ctx, relay, resource); err != nil {
-			if errors.Is(err, errOwnershipConflict) {
-				_, withdrawErr := r.withdraw(ctx, relay, "ResourceOwnershipConflict", err.Error())
-				return ctrl.Result{}, errors.Join(err, withdrawErr)
-			}
-			return ctrl.Result{}, errors.Join(err, r.reportApplyFailure(ctx, relay, err))
+			return r.reportWriteFailure(ctx, relay, err)
 		}
 	}
 	deployment, err := r.applyDeployment(ctx, relay, desiredDeployment)
 	if err != nil {
-		if errors.Is(err, errOwnershipConflict) {
-			_, withdrawErr := r.withdraw(ctx, relay, "ResourceOwnershipConflict", err.Error())
-			return ctrl.Result{}, errors.Join(err, withdrawErr)
-		}
-		return ctrl.Result{}, errors.Join(err, r.reportApplyFailure(ctx, relay, err))
+		return r.reportWriteFailure(ctx, relay, err)
 	}
 
 	// Deployment status is listener availability, never model or KV readiness.
@@ -405,6 +399,15 @@ func (r *reconciler) applyDeployment(ctx context.Context, relay *v1alpha1.Dynamo
 	if !current.DeletionTimestamp.IsZero() {
 		return nil, fmt.Errorf("Deployment %s is being deleted", key)
 	}
+	// Create records an Update entry that Apply cannot shrink; move it into the
+	// Apply entry so a later Apply removes what it no longer sets.
+	if patch, err := csaupgrade.UpgradeManagedFieldsPatch(&current, sets.New(fieldManager), fieldManager); err != nil {
+		return nil, fmt.Errorf("move Relay Deployment %s fields to the apply manager: %w", key, err)
+	} else if patch != nil {
+		if err := r.Patch(ctx, &current, client.RawPatch(types.JSONPatchType, patch)); err != nil {
+			return nil, fmt.Errorf("move Relay Deployment %s fields to the apply manager: %w", key, err)
+		}
+	}
 
 	intent := desired.DeepCopy()
 	if err := controllerutil.SetControllerReference(relay, intent, r.scheme); err != nil {
@@ -434,6 +437,20 @@ func (r *reconciler) applyDeployment(ctx context.Context, relay *v1alpha1.Dynamo
 		return nil, fmt.Errorf("decode applied Relay Deployment %s: %w", key, err)
 	}
 	return observed, nil
+}
+
+// reportWriteFailure handles a failed write of one of the Relay's resources. An
+// ownership conflict withdraws the Relay, a write that raced a newer object
+// retries without failing it, and any other error reports it unready.
+func (r *reconciler) reportWriteFailure(ctx context.Context, relay *v1alpha1.DynamoPoolRelay, err error) (ctrl.Result, error) {
+	if errors.Is(err, errOwnershipConflict) {
+		_, withdrawErr := r.withdraw(ctx, relay, "ResourceOwnershipConflict", err.Error())
+		return ctrl.Result{}, errors.Join(err, withdrawErr)
+	}
+	if apierrors.IsConflict(err) {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, errors.Join(err, r.reportApplyFailure(ctx, relay, err))
 }
 
 // An apply error makes the current Relay condition unready without claiming
@@ -560,9 +577,22 @@ func render(relay *v1alpha1.DynamoPoolRelay, namespaces []string) ([]client.Obje
 	} {
 		reserved[name] = true
 	}
+
+	// Registration names are reserved only with a globalDiscovery block, so a
+	// relay that sets them by hand keeps working.
+	if relay.Spec.GlobalDiscovery != nil {
+		for _, name := range registrationEnvNames {
+			reserved[name] = true
+		}
+	}
 	mainIndex, userEnv, err := validateRelayPodTemplate(podTemplate, reserved)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// A relay with a globalDiscovery block registers its pool.
+	if relay.Spec.GlobalDiscovery != nil {
+		env = append(env, registrationEnv(relay)...)
 	}
 	env = append(env, userEnv...)
 	main := &podTemplate.Spec.Containers[mainIndex]
@@ -636,6 +666,36 @@ func render(relay *v1alpha1.DynamoPoolRelay, namespaces []string) ([]client.Obje
 		Template: *podTemplate,
 	}}
 	return []client.Object{serviceAccount, role, binding, configMap, service}, deployment, nil
+}
+
+// registrationEnvNames are the Relay's settings for registering its pool with a
+// Global Discovery Service.
+var registrationEnvNames = []string{
+	"DYN_RELAY_GLOBAL_DISCOVERY_URL", "DYN_RELAY_ROUTING_POOL",
+	"DYN_RELAY_ROUTING_POOL_REGION", "DYN_RELAY_ROUTING_POOL_FRONTENDS",
+}
+
+// registrationEnv returns the settings that register the relay's pool as
+// <clusterId>/<namespace>/<name>. relay.Spec.GlobalDiscovery must be set, and
+// the schema then keeps slashes and control characters out of the cluster ID.
+func registrationEnv(relay *v1alpha1.DynamoPoolRelay) []corev1.EnvVar {
+	// The pool always registers at the URL, and in a region only when one is set.
+	globalDiscovery := relay.Spec.GlobalDiscovery
+	env := []corev1.EnvVar{
+		{Name: "DYN_RELAY_GLOBAL_DISCOVERY_URL", Value: globalDiscovery.URL},
+		{Name: "DYN_RELAY_ROUTING_POOL", Value: relay.Spec.ClusterID + "/" + relay.Namespace + "/" + relay.Name},
+	}
+	if globalDiscovery.Region != "" {
+		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_REGION", Value: globalDiscovery.Region})
+	}
+
+	// The schema keeps commas, surrounding white space and repeats out of the
+	// frontends, a set whose order must not roll the Relay.
+	if frontends := globalDiscovery.Frontends; len(frontends) > 0 {
+		sorted := slices.Sorted(slices.Values(frontends))
+		env = append(env, corev1.EnvVar{Name: "DYN_RELAY_ROUTING_POOL_FRONTENDS", Value: strings.Join(sorted, ",")})
+	}
+	return env
 }
 
 func validateRelayPodTemplate(podTemplate *corev1.PodTemplateSpec, reserved map[string]bool) (int, []corev1.EnvVar, error) {
