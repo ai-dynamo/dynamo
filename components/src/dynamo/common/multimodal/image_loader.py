@@ -8,6 +8,8 @@ import logging
 import os
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from io import BytesIO
 from typing import Any, Coroutine, Dict, Final, List, Literal, TypeVar, overload
 from urllib.parse import urlsplit
@@ -181,13 +183,21 @@ def inkling2_rgb(image: Image.Image) -> Image.Image:
 # hops to a worker thread and back cost. A longer one would stall the event loop.
 _INLINE_DATA_URL_CHARS: Final = 64 * 1024
 
+# Its own small pool, so that a burst of inline images cannot fill asyncio's
+# default executor, which the Pillow decodes and other to_thread callers share.
+# Two threads suffice: hashing and decoding an image takes a small fraction of
+# the time of the Pillow decode that follows.
+_DATA_URL_EXECUTOR: Final = ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="mm-data-url"
+)
+
 
 async def _off_loop_if_large(func: Callable[..., _T], url: str, **kwargs: Any) -> _T:
-    """Call ``func(url)`` in a worker thread, unless ``url`` is short enough
-    to handle on the event loop."""
     if len(url) <= _INLINE_DATA_URL_CHARS:
         return func(url, **kwargs)
-    return await asyncio.to_thread(func, url, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(
+        _DATA_URL_EXECUTOR, partial(func, url, **kwargs)
+    )
 
 
 class ImageLoader:
