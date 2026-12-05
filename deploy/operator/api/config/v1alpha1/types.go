@@ -82,10 +82,6 @@ type OperatorConfiguration struct {
 	// +required
 	GPU GPUConfiguration `json:"gpu"`
 
-	// Logging configuration
-	// +required
-	Logging LoggingConfiguration `json:"logging"`
-
 	// HTTP/2 and TLS settings
 	// +required
 	Security SecurityConfiguration `json:"security"`
@@ -543,18 +539,6 @@ type GPUConfiguration struct {
 	// +kubebuilder:default=true
 	// +optional
 	DiscoveryEnabled *bool `json:"discoveryEnabled,omitempty"`
-}
-
-// LoggingConfiguration holds logging settings.
-type LoggingConfiguration struct {
-	// Level is the log level (e.g., "info", "debug")
-	// +kubebuilder:default="info"
-	// +optional
-	Level string `json:"level"`
-	// Format is the log format (e.g., "json", "text")
-	// +kubebuilder:default="json"
-	// +optional
-	Format string `json:"format"`
 }
 
 // SecurityConfiguration holds HTTP/2 and TLS settings.

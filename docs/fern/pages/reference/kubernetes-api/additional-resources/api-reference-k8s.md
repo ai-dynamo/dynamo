@@ -4477,23 +4477,6 @@ _Appears in:_
 | `namespace` _string_ | Namespace is the namespace for the leader election resource |  | Required: \{\} <br /> |
 
 
-#### LoggingConfiguration
-
-
-
-LoggingConfiguration holds logging settings.
-
-
-
-_Appears in:_
-- [OperatorConfiguration](#operatorconfiguration)
-
-| Field | Description | Default | Validation |
-| --- | --- | --- | --- |
-| `level` _string_ | Level is the log level (e.g., "info", "debug") | info | Optional: \{\} <br /> |
-| `format` _string_ | Format is the log format (e.g., "json", "text") | json | Optional: \{\} <br /> |
-
-
 #### MCSImplementation
 
 _Underlying type:_ _string_
@@ -4628,7 +4611,6 @@ OperatorConfiguration is the Schema for the operator configuration.
 | `discovery` _[DiscoveryConfiguration](#discoveryconfiguration)_ | Discovery backend configuration |  | Required: \{\} <br /> |
 | `multiCluster` _[MultiClusterConfiguration](#multiclusterconfiguration)_ | MultiCluster configures exporting Global Router pools to other clusters. |  | Optional: \{\} <br /> |
 | `gpu` _[GPUConfiguration](#gpuconfiguration)_ | GPU discovery configuration |  | Required: \{\} <br /> |
-| `logging` _[LoggingConfiguration](#loggingconfiguration)_ | Logging configuration |  | Required: \{\} <br /> |
 | `security` _[SecurityConfiguration](#securityconfiguration)_ | HTTP/2 and TLS settings |  | Required: \{\} <br /> |
 | `lpx` _[LPXConfiguration](#lpxconfiguration)_ | LPX scheduler integration and model-registry configuration. |  | Required: \{\} <br /> |
 
