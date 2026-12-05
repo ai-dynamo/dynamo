@@ -777,7 +777,7 @@ func TestLPXCyborgPipelineStages(t *testing.T) {
 		{name: "three fabric pods are three stages", layout: "0,1,1,1,0,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("b", "c", "a")}, want: "b=0 c=1 a=2 2,1,3"},
 		{name: "a Cyborg partition with two plan partitions is one entry of its stage", layout: "2,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "x", "y")}, want: "x=0 y=1 1,1"},
 		{name: "a Cyborg partition in two fabric pods has no stage", layout: "2,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y", "y")}, wantErr: `Cyborg partition 0 is in fabric pods "x" and "y"`},
-		{name: "a plan partition with rows in two fabric pods has no stage", layout: "1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "x+y")}, wantErr: `partition 1 of the plan is in fabric pods "x" and "y"`},
+		{name: "a plan partition with rows in two fabric pods has no stage", layout: "1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "x+y")}, wantErr: `Cyborg partition 1 is in fabric pods "x" and "y"`},
 		{name: "the partition IDs of the plan are their positions", layout: "1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{renumbered}, wantErr: "partition 0 of the plan has model partition ID 1"},
 		{name: "a layout with fewer plan partitions than the plan is refused", layout: "1,0", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: "does not agree with a plan of 2 partitions"},
 		{name: "a layout with more plan partitions than the plan is refused", layout: "1,1,1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x", "y")}, wantErr: "does not agree with a plan of 2 partitions"},
@@ -785,12 +785,7 @@ func TestLPXCyborgPipelineStages(t *testing.T) {
 		{name: "a workload replica with two plans has no stages: the stages are those of one plan", layout: "1", plans: [][]lpxv1alpha1.NodeLocalPartitionSelection{plan("x"), plan("x")}, wantErr: "2 committed plans"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			plans := make(map[string][]lpxv1alpha1.NodeLocalPartitionSelection)
-			for index, plan := range tc.plans {
-				plans[strconv.Itoa(index)] = plan
-			}
-
-			pipeline, err := pipelineStages(tc.layout, plans)
+			pipeline, err := pipelineStages(tc.layout, tc.plans)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				require.Nil(t, pipeline)

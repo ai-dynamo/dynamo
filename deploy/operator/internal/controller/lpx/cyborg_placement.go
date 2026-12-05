@@ -145,8 +145,7 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 					continue
 				}
 
-				plans, settled := committedPlans(requests, pcsg.Name, replica)
-				fabricPods := planFabricPods(plans)
+				fabricPods, plans, settled := committedFabricPods(requests, pcsg.Name, replica)
 				if !settled {
 					var err error
 					if fabricPods, err = eligibleFabricPods(nodes.Items, clique); err != nil {
@@ -173,20 +172,21 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 	return errors.Join(errs...)
 }
 
-// committedPlans returns the partitions of the committed plan of each request of
-// one workload replica, by request name and in the order of the plan. The rows
-// of a partition name its fabric pod, so the plans keep how many partitions each
-// fabric pod holds and in which order, which a set of fabric pods does not.
-// settled is false until every request of that replica is Bound or Degraded on a
-// committed NodeLocal plan for its current generation, with no release in
-// progress and a fabric pod in each selected row.
-func committedPlans(
+// committedFabricPods returns the sorted fabric pods that hold the LPUs of one
+// workload replica, and the partitions of the committed plan of each of its
+// requests in the order of the plan. The order of fabricPods by value gives a
+// stable list and has no meaning for the pipeline: the plans keep how many
+// partitions each fabric pod holds and in which order. settled is false until
+// every request of that replica is Bound or Degraded on a committed NodeLocal
+// plan for its current generation, with no release in progress and a fabric pod
+// in each selected row.
+func committedFabricPods(
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 	scalingGroup string,
 	replica int32,
-) (plans map[string][]lpxv1alpha1.NodeLocalPartitionSelection, settled bool) {
-	plans = make(map[string][]lpxv1alpha1.NodeLocalPartitionSelection)
-	for name, request := range requests {
+) (fabricPods []string, plans [][]lpxv1alpha1.NodeLocalPartitionSelection, settled bool) {
+	selected := make(map[string]struct{})
+	for _, request := range requests {
 		target := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
 		if target == nil || target.Name != scalingGroup || target.ReplicaIndex != int64(replica) {
 			continue
@@ -199,33 +199,20 @@ func committedPlans(
 			status.Committed.Execution.Release != nil ||
 			(status.Phase != lpxv1alpha1.RequestPhaseBound && status.Phase != lpxv1alpha1.RequestPhaseDegraded) ||
 			!isPipelineRequestDeadlineExempt(request) {
-			return nil, false
+			return nil, nil, false
 		}
 		for _, partition := range status.Committed.Plan.Placement.NodeLocal.PartitionSelections {
 			for _, row := range partition.SelectedRows {
 				// A row without a fabric pod names no position for a Pod.
 				if row.Endpoint.FabricID == "" {
-					return nil, false
+					return nil, nil, false
 				}
-			}
-		}
-		plans[name] = status.Committed.Plan.Placement.NodeLocal.PartitionSelections
-	}
-	return plans, len(planFabricPods(plans)) > 0
-}
-
-// planFabricPods returns the sorted fabric pods of the rows of plans. The order
-// by value gives a stable list and has no meaning for the pipeline.
-func planFabricPods(plans map[string][]lpxv1alpha1.NodeLocalPartitionSelection) []string {
-	selected := make(map[string]struct{})
-	for _, plan := range plans {
-		for _, partition := range plan {
-			for _, row := range partition.SelectedRows {
 				selected[row.Endpoint.FabricID] = struct{}{}
 			}
 		}
+		plans = append(plans, status.Committed.Plan.Placement.NodeLocal.PartitionSelections)
 	}
-	return slices.Sorted(maps.Keys(selected))
+	return slices.Sorted(maps.Keys(selected)), plans, len(selected) > 0
 }
 
 // pipelineStages returns the pipeline annotations of a Cyborg Pod in each fabric
@@ -238,32 +225,13 @@ func planFabricPods(plans map[string][]lpxv1alpha1.NodeLocalPartitionSelection) 
 // stages. A local partition is in the stage of the LPU partition before it, and
 // the local partitions before the first LPU partition are in the first stage. The
 // partition after a border between two stages is thus an LPU partition.
-func pipelineStages(layout string, plans map[string][]lpxv1alpha1.NodeLocalPartitionSelection) (map[string]map[string]string, error) {
+func pipelineStages(layout string, plans [][]lpxv1alpha1.NodeLocalPartitionSelection) (map[string]map[string]string, error) {
 	// The stages are those of one plan. A hybrid workload has one model and one request.
 	if len(plans) != 1 {
 		return nil, fmt.Errorf("the workload replica has %d committed plans, and a pipeline has one", len(plans))
 	}
-	var plan []lpxv1alpha1.NodeLocalPartitionSelection
-	for _, plan = range plans {
-	}
-
-	// The request names its partitions by their position, which is the order of the
-	// LPU partitions in the build. The solver puts each partition in one fabric pod.
-	fabricPods := make([]string, len(plan))
-	for position, partition := range plan {
-		if partition.ModelPartitionID != int64(position) {
-			return nil, fmt.Errorf("partition %d of the plan has model partition ID %d", position, partition.ModelPartitionID)
-		}
-		for _, row := range partition.SelectedRows {
-			if fabricPods[position] != "" && row.Endpoint.FabricID != fabricPods[position] {
-				return nil, fmt.Errorf("partition %d of the plan is in fabric pods %q and %q", position, fabricPods[position], row.Endpoint.FabricID)
-			}
-			fabricPods[position] = row.Endpoint.FabricID
-		}
-		if fabricPods[position] == "" {
-			return nil, fmt.Errorf("partition %d of the plan has no fabric pod", position)
-		}
-	}
+	plan := plans[0]
+	mismatch := fmt.Errorf("annotation %s value %q does not agree with a plan of %d partitions", cyborgPartitionsAnnotation, layout, len(plan))
 
 	var (
 		order []string
@@ -274,16 +242,29 @@ func pipelineStages(layout string, plans map[string][]lpxv1alpha1.NodeLocalParti
 	for position, entry := range strings.Split(layout, ",") {
 		partitions, err := strconv.Atoi(entry)
 		if err != nil || partitions < 0 || next+partitions > len(plan) {
-			return nil, fmt.Errorf("annotation %s value %q does not agree with a plan of %d partitions", cyborgPartitionsAnnotation, layout, len(plan))
+			return nil, mismatch
 		}
 		if partitions > 0 {
-			fabricPod := fabricPods[next]
-			// One Cyborg partition is in one stage.
-			if other := slices.IndexFunc(fabricPods[next:next+partitions], func(candidate string) bool { return candidate != fabricPod }); other >= 0 {
-				return nil, fmt.Errorf("Cyborg partition %d is in fabric pods %q and %q", position, fabricPod, fabricPods[next+other])
+			// One Cyborg partition is in one stage, so each row of its plan partitions
+			// is in one fabric pod. The request names its partitions by their position,
+			// which is the order of the LPU partitions in the build.
+			var fabricPod string
+			for ; partitions > 0; partitions, next = partitions-1, next+1 {
+				if plan[next].ModelPartitionID != int64(next) {
+					return nil, fmt.Errorf("partition %d of the plan has model partition ID %d", next, plan[next].ModelPartitionID)
+				}
+				for _, row := range plan[next].SelectedRows {
+					if fabricPod == "" {
+						fabricPod = row.Endpoint.FabricID
+					}
+					if row.Endpoint.FabricID != fabricPod {
+						return nil, fmt.Errorf("Cyborg partition %d is in fabric pods %q and %q", position, fabricPod, row.Endpoint.FabricID)
+					}
+				}
 			}
-			next += partitions
 			switch {
+			case fabricPod == "":
+				return nil, fmt.Errorf("Cyborg partition %d has no fabric pod in the plan", position)
 			case len(order) == 0:
 				order = append(order, fabricPod)
 			case order[len(order)-1] != fabricPod:
@@ -296,7 +277,7 @@ func pipelineStages(layout string, plans map[string][]lpxv1alpha1.NodeLocalParti
 		count++
 	}
 	if next != len(plan) {
-		return nil, fmt.Errorf("annotation %s value %q does not agree with a plan of %d partitions", cyborgPartitionsAnnotation, layout, len(plan))
+		return nil, mismatch
 	}
 	split = append(split, strconv.Itoa(count))
 
@@ -581,7 +562,7 @@ func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fab
 	if pinned.Labels == nil {
 		pinned.Labels = make(map[string]string)
 	}
-	if pinned.Annotations == nil && pipeline != nil {
+	if pinned.Annotations == nil {
 		pinned.Annotations = make(map[string]string)
 	}
 	maps.Copy(pinned.Annotations, pipeline)
