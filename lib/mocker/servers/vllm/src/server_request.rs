@@ -139,7 +139,7 @@ impl PreparedRequest {
             request
                 .kv
                 .as_ref()
-                .and_then(|kv| kv.kv_transfer_params.as_ref()),
+                .and_then(|kv| kv.kv_transfer_params_encoding.as_ref()),
         )?;
         match (config.mode, transfer_role) {
             (ServerMode::Aggregated, KvTransferRole::Prefill | KvTransferRole::Decode) => {
@@ -290,6 +290,7 @@ impl PreparedRequest {
             logprobs,
             ranks,
             candidate_tokens,
+            ..Default::default()
         }
     }
 
@@ -351,6 +352,7 @@ impl PreparedRequest {
                 kv_transfer_params: (self.mode == ServerMode::Prefill).then(|| self.handoff()),
                 ec_transfer_params: None,
                 num_cached_tokens: None,
+                ..Default::default()
             }),
             ..Default::default()
         }
@@ -450,9 +452,20 @@ fn validate_media(media: &[pb::MediaItem]) -> BoxedStatusResult<()> {
 }
 
 impl KvTransferRole {
-    fn classify(params: Option<&Struct>) -> BoxedStatusResult<Self> {
+    fn classify(
+        params: Option<&pb::kv_cache_parameters::KvTransferParamsEncoding>,
+    ) -> BoxedStatusResult<Self> {
         let Some(params) = params else {
             return Ok(Self::Aggregated);
+        };
+        let params = match params {
+            pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(s) => s,
+            pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(_) => {
+                return Err(Status::unimplemented(
+                    "kv_transfer_params_json is not supported by the Mocker server",
+                )
+                .into());
+            }
         };
         let remote_decode = optional_bool(params, "do_remote_decode")?;
         let remote_prefill = optional_bool(params, "do_remote_prefill")?;
