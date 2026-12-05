@@ -1935,6 +1935,13 @@ class ModelType:
     A worker reads and writes a frame's `data` as `bytes` on the default msgpack
     request-plane codec, where a `str` is rejected, and as a base64 `str` with
     `DYN_REQUEST_PLANE_CODEC=json`. That holds for text frames too.
+
+    A frontend from before Actions rejects a whole model card that has it, so
+    `ModelType.Chat | ModelType.Actions` hides the chat model from that frontend
+    too. Register Actions on its own endpoint, with its own `register_model`
+    call, or combine it with another type only once every frontend runs a
+    release that has Actions. An endpoint holds one model card: a second
+    `register_model` on the endpoint that serves the chat model fails.
     """
     # No OpenAI surface — used by prefill / encode workers whose role is
     # carried by WorkerType. Symmetric with the other ModelType.Foo members.
