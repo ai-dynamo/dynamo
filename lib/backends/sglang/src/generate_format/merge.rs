@@ -25,6 +25,19 @@
 //! - `python/sglang/srt/managers/scheduler_components/batch_result_processor.py`
 //!   (`_maybe_collect_routed_experts`) and `disaggregation/prefill.py`: which
 //!   server reports which `routed_experts` rows (`sequence_final`).
+//! - `python/sglang/srt/sampling/sampling_params.py` and `GenerateReqInput`:
+//!   fields whose engine state a retry cannot rebuild (`block_unless_default`).
+//! - `batch_result_processor._maybe_update_reasoning_tokens`: after a
+//!   migration inside a reasoning span, `reasoning_tokens` is a lower bound,
+//!   because a retry's think-start tag is in its prompt.
+//! - `tokenizer_manager._validate_one_request` and
+//!   `rust/sglang-server/src/tokenizer_manager/to_scheduler_validation.rs`
+//!   (`check_total_tokens`):
+//!   an input that fills the context window, or a stated budget that
+//!   overruns it, is rejected. A preferred budget is clamped. See `migrate.rs`.
+//! - `rust/sglang-server/src/api_server/core/frame.rs`: `weight_versions`
+//!   spans count from the attempt's first output token. After a migration
+//!   they describe only the last attempt.
 //! - `rust/sglang-server/src/api_server/core/frame.rs`: `CoreOutput::meta_info`
 //!   (which frames carry input logprobs) and `append_delta` (the Rust server's
 //!   own unary join keeps the last non-empty input logprobs).
@@ -39,12 +52,15 @@ use dynamo_runtime::error::DynamoError;
 use serde_json::{Map, Value, json};
 
 use super::generate::SglangGenerateRequest;
+use super::migrate::{Continuation, RequestRules};
 use super::{CAPABILITY, PAYLOAD_KEY, RESPONSE_KEY};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
 use crate::generate_format::response_merge::{Assembler, RuleSet};
-use dynamo_frontend_protocols::response_merge::prefill_annotations;
+use dynamo_frontend_protocols::response_merge::{
+    PREFILL_OUTPUT_ANNOTATION, PREFILL_OUTPUT_FIRST_ANNOTATION, prefill_annotations,
+};
 use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
 use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
@@ -59,6 +75,9 @@ const X_DATA_PARALLEL_RANK_HEADER: &str = "x-data-parallel-rank";
 
 static RULES: LazyLock<Arc<RuleSet>> =
     LazyLock::new(|| Arc::new(RuleSet::from_json(RULES_JSON).expect("valid merge_rules.json")));
+pub(super) static REQUEST_RULES: LazyLock<RequestRules> =
+    LazyLock::new(|| RequestRules::from_json(RULES_JSON).expect("valid merge_rules.json"));
+
 /// The response join table.
 pub fn rules() -> Arc<RuleSet> {
     RULES.clone()
@@ -66,15 +85,20 @@ pub fn rules() -> Arc<RuleSet> {
 
 /// The client-facing half of the format; the default is SGLang's own body
 /// and response. Formats that only reshape what clients send and receive
-/// implement this and keep SGLang's joining and P/D.
+/// implement this and keep SGLang's joining, P/D, and migration. A codec
+/// that adds a `return_*` request flag classifies it in its [`RuleSet`]
+/// (`extend` or `with_request_flags`), or requests that set it do not migrate.
 pub trait ClientCodec: Send + Sync + 'static {
     /// Response field semantics; extend the native rules to add engine fields.
     fn rules(&self) -> Arc<RuleSet> {
         rules()
     }
 
-    /// Join a sequence value at the P/D seam. Aggregated values pass through.
-    /// Return false to omit an unusable field rather than expose stale rows.
+    /// Join a sequence value at the P/D seam: `prefix` is prefill's value and
+    /// `target` decode's. The result keeps `target`'s length, even when
+    /// `prefix` is longer, as on a zero-budget retry. Aggregated values pass
+    /// through. Return false to omit an unusable field rather than expose
+    /// stale rows.
     fn overlay_sequence(&self, _path: &str, prefix: &Value, target: &mut Value) -> bool {
         match (prefix, target) {
             (Value::String(prefix), Value::String(target)) => {
@@ -213,10 +237,22 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
             input_tokens,
             validation,
             bind: Box::new(move |worker| {
+                let mut limits = limits?;
+                let continuation = Continuation::new(
+                    &REQUEST_RULES,
+                    &rules,
+                    &body,
+                    input_tokens,
+                    worker.engine_info,
+                );
+                if let Ok(continuation) = &continuation {
+                    // The canonical replay rebases these on a retry.
+                    (limits.max_tokens, limits.min_tokens) = continuation.budgets();
+                }
                 let request = PreprocessedRequest::builder()
                     .model(worker.model.to_string())
                     .token_ids(input_ids)
-                    .stop_conditions(limits?)
+                    .stop_conditions(limits)
                     .sampling_options(SamplingOptions {
                         n: Some(1),
                         ..Default::default()
@@ -236,14 +272,26 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
                         PAYLOAD_KEY.to_owned(),
                         Value::Object(body),
                     )]))))
-                    .annotations(prefill_annotations(prefill_need, stream))
+                    // Hold decode output for prefill's even when unary if the request
+                    // can migrate: a retry after a decode failure would lose a late
+                    // prefill output.
+                    .annotations(prefill_annotations(
+                        prefill_need,
+                        stream || continuation.is_ok(),
+                    ))
                     .build()
                     .map_err(|error| ClientError::new(error.to_string()))?;
                 Ok(Bound {
                     request,
                     exchange: Box::new(Exchange {
-                        assembler: Assembler::with_codec(rules, codec.clone()),
+                        assembler: Assembler::with_codec(
+                            rules,
+                            continuation.is_ok(),
+                            codec.clone(),
+                        ),
+                        continuation,
                         codec,
+                        delivered: 0,
                         request_id,
                         stream,
                     }),
@@ -280,6 +328,9 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
 struct Exchange<C: ClientCodec> {
     codec: Arc<C>,
     assembler: Assembler<C>,
+    continuation: Result<Continuation, String>,
+    /// Generated tokens seen across attempts.
+    delivered: usize,
     request_id: String,
     stream: bool,
 }
@@ -309,6 +360,12 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
             self.assembler.set_prefill(response);
             return Ok(());
         }
+        if self.continuation.is_ok() {
+            self.delivered += response
+                .get("output_ids")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+        }
         // Workers submit a private SGLang request ID; the client sees its own.
         if let Some(meta) = response.get_mut("meta_info").and_then(Value::as_object_mut)
             && meta.contains_key("id")
@@ -328,6 +385,44 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
             }
             Ok(())
         })
+    }
+
+    fn migration(&self) -> Result<(), String> {
+        self.continuation.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
+    fn migrate(
+        &mut self,
+        delivered_tokens: usize,
+        request: &mut PreprocessedRequest,
+    ) -> Result<(), String> {
+        let continuation = self.continuation.as_ref().map_err(Clone::clone)?;
+        if delivered_tokens != self.delivered {
+            return Err(format!(
+                "Dynamo delivered {delivered_tokens} tokens but SGLang reported {}",
+                self.delivered
+            ));
+        }
+        let body = request
+            .extra_args
+            .as_mut()
+            .and_then(|args| args.get_mut(PAYLOAD_KEY))
+            .and_then(Value::as_object_mut)
+            .ok_or("the request has no SGLang body")?;
+        continuation.retry(
+            &REQUEST_RULES,
+            &request.stop_conditions,
+            self.assembler.has_delivered_prompt(),
+            body,
+        )?;
+        // A retry that asks for fewer prompt outputs waits less for prefill.
+        let need = self.assembler.prefill_need(body);
+        request
+            .annotations
+            .retain(|a| a != PREFILL_OUTPUT_ANNOTATION && a != PREFILL_OUTPUT_FIRST_ANNOTATION);
+        request.annotations.extend(prefill_annotations(need, true));
+        self.assembler.migrate(delivered_tokens as u64);
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<Option<Value>, DynamoError> {
@@ -486,7 +581,9 @@ mod tests {
             assert_eq!(simulated.len(), recorded.as_array().unwrap().len());
             for (sim, real) in simulated.iter().zip(recorded.as_array().unwrap()) {
                 for (path, class) in RULES.fields() {
-                    if matches!(class, FieldClass::Attempt) || path.contains("cached_tokens") {
+                    if matches!(class, FieldClass::Attempt | FieldClass::Cumulative)
+                        || path.contains("cached_tokens")
+                    {
                         continue;
                     }
                     let (sim, real) = (sim.pointer(path), real.pointer(path));

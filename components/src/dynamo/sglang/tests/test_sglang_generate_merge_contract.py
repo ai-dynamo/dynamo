@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Contract between Dynamo's SGLang ``/generate`` join rules and installed SGLang.
+"""Contract between Dynamo's SGLang ``/generate`` rules and installed SGLang.
 
 The frontend joins SGLang's streamed chunks into one unary response, and joins
 prefill's prompt-side outputs into decode's response, using the rules in
-``lib/backends/sglang/src/generate_format/merge_rules.json``. Those rules copy SGLang code
-listed in the header of ``lib/backends/sglang/src/generate_format/merge.rs``.
+``lib/backends/sglang/src/generate_format/merge_rules.json``. The same file lists the
+request fields that keep a request on one worker (``migration``). Those rules
+copy SGLang code listed in the header of
+``lib/backends/sglang/src/generate_format/merge.rs``.
 
 These tests fail when an SGLang upgrade adds, renames, or changes a field the
 rules must know about. To fix a failure, read the upstream code named in
@@ -73,6 +75,25 @@ def tokenizer_manager_tree() -> ast.Module:
 @pytest.fixture(scope="module")
 def io_struct_tree() -> ast.Module:
     return _sglang_tree("srt/managers/io_struct.py")
+
+
+@pytest.fixture(scope="module")
+def sampling_params_tree() -> ast.Module:
+    return _sglang_tree("srt/sampling/sampling_params.py")
+
+
+def _generate_req_input_fields(io_struct_tree: ast.Module) -> set[str]:
+    classes = [
+        node
+        for node in io_struct_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "GenerateReqInput"
+    ]
+    assert classes, f"io_struct.py no longer defines GenerateReqInput. {FIX}"
+    return {
+        stmt.target.id
+        for stmt in classes[0].body
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+    }
 
 
 def _meta_keys(paths: list[str]) -> set[str]:
@@ -224,17 +245,7 @@ def test_every_sglang_response_field_is_classified(rules, tokenizer_manager_tree
 
 
 def test_request_flags_are_known(rules, io_struct_tree):
-    classes = [
-        node
-        for node in io_struct_tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "GenerateReqInput"
-    ]
-    assert classes, f"io_struct.py no longer defines GenerateReqInput. {FIX}"
-    fields = {
-        stmt.target.id
-        for stmt in classes[0].body
-        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
-    }
+    fields = _generate_req_input_fields(io_struct_tree)
     groups = rules["prefill_request_flags"]
     gating = {flag for group in groups["before_first"] for flag in group}
     gating |= {flag for group in groups["before_last"] for flag in group}
@@ -250,4 +261,39 @@ def test_request_flags_are_known(rules, io_struct_tree):
         f"GenerateReqInput has new output flags {sorted(new)}. If one adds a "
         f"prompt-side output, add it to `prefill_request_flags`; otherwise add "
         f"it to `other_request_flags`. {FIX}"
+    )
+
+
+def test_migration_block_list_names_real_fields(
+    rules, io_struct_tree, sampling_params_tree
+):
+    """Each field that keeps a request on one worker must exist in SGLang, or
+    a renamed field would migrate silently."""
+    classes = [
+        node
+        for node in sampling_params_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "SamplingParams"
+    ]
+    assert classes, f"sampling_params.py no longer defines SamplingParams. {FIX}"
+    # A msgspec struct declares its fields; older releases take them in __init__.
+    sampling = {
+        stmt.target.id
+        for stmt in classes[0].body
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+    }
+    for node in classes[0].body:
+        if isinstance(node, ast.FunctionDef) and node.name == "__init__":
+            sampling |= {arg.arg for arg in node.args.args + node.args.kwonlyargs}
+    assert sampling, f"SamplingParams declares no fields. {FIX}"
+    request = _generate_req_input_fields(io_struct_tree)
+    unknown = []
+    for pointer in rules["migration"]["block_unless_default"]:
+        name = pointer.removeprefix("/sampling_params/")
+        known = sampling if name != pointer else request
+        if name.lstrip("/").split("/")[0] not in known:
+            unknown.append(pointer)
+    assert not unknown, (
+        f"Dynamo blocks migration on fields SGLang no longer has: {unknown}. "
+        f"Find each field's new name in sampling_params.py or io_struct.py and "
+        f"update `migration.block_unless_default`. {FIX}"
     )
