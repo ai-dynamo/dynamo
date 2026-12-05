@@ -1044,6 +1044,50 @@ async fn reasoning_gate_reaches_only_servers_reporting_proto_0_6() {
     }
 }
 
+// vLLM downloads URL media itself, so disabled remote sources must fail
+// before dispatch while inline data still reaches the engine.
+#[tokio::test]
+async fn remote_media_urls_are_rejected_before_dispatch_when_disabled() {
+    let image = |source: &str| {
+        epd_request(vec![(
+            "image_url",
+            vec![MultimodalData::RawUrl(source.to_string())],
+        )])
+    };
+    for allow_remote in [true, false] {
+        let fake = FakeServer::start(FakeVllm::default()).await;
+        *fake.service.model_info_override.lock().await = Some(multimodal_model_info());
+        let mut options = options(&fake.endpoint);
+        if !allow_remote {
+            options.allow_remote_media_urls = false;
+        }
+        let (engine, _) = VllmEngine::connect(options).await.expect("connect");
+        engine.start(0).await.expect("start");
+
+        let remote = collect_result(&engine, image("https://example.com/image.png")).await;
+        if allow_remote {
+            remote.expect("remote media with the default policy");
+        } else {
+            let error = remote.unwrap_err();
+            assert!(
+                error.to_string().contains("DYN_MM_ALLOW_REMOTE_URLS=0"),
+                "{error}"
+            );
+        }
+        let remote_requests = usize::from(allow_remote);
+        assert_eq!(fake.service.requests.lock().await.len(), remote_requests);
+
+        collect_result(&engine, image("data:image/png;base64,iVBORw0KGgo="))
+            .await
+            .expect("inline media with either policy");
+        assert_eq!(
+            fake.service.requests.lock().await.len(),
+            remote_requests + 1
+        );
+        engine.cleanup().await.expect("cleanup");
+    }
+}
+
 // Regression: vLLM enforces thinking budgets only with a reasoning parser,
 // and its native gRPC path ignores them silently otherwise.
 #[tokio::test]
