@@ -21,9 +21,8 @@ For the best and latest support, use the upstream TensorRT-LLM nightly image,
 which carries the latest gRPC server updates. Nightly builds are the
 `nvcr.io/nvidia/tensorrt-llm/release:<version>.dev<date>` tags on
 [NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/-).
-KV routing is available in
-`nvcr.io/nvidia/tensorrt-llm/release:1.4.0a0.dev202610180820`, which includes
-native KVCM2 event streaming and OpenEngine routing load support.
+The standalone sidecar examples use
+`nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007` for the native engine.
 </Tip>
 
 ## Launch Locally
@@ -43,6 +42,9 @@ curl -s localhost:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
 ```
+
+For image encoder disaggregation (E+PD and E+P+D), see the
+[EPD launch guide](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/trtllm/launch/epd.md).
 
 ## Deploy on Kubernetes
 
