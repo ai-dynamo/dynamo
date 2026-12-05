@@ -72,10 +72,11 @@ logs that once, and takes every region from `--cluster-region`.
 The service sees only what MCS imports into the cluster it reads. With `karmada`, reading a member
 cluster, each pool's Pool Relay and frontend Services and the router Service need a `ServiceImport`
 that Karmada propagates to that cluster, for pools in that same cluster too; the Karmada control plane
-holds every exported Service's slices, so reading it needs none. Karmada also watches a member's
-`ServiceExport`s only while it has propagated at least one `ServiceExport` there. With `mcs`, check
-where the implementation imports: some import only into namespaces that exist in the cluster, or that
-they are set to watch.
+holds every exported Service's slices, so reading it needs none. To read the control plane, mount its
+kubeconfig from a Secret, point `KUBECONFIG` at that file, and grant the read access above there.
+Karmada also watches a member's `ServiceExport`s only while it has propagated at least one
+`ServiceExport` there. With `mcs`, check where the implementation imports: some import only into
+namespaces that exist in the cluster, or that they are set to watch.
 
 An MCS implementation can drop a healthy cluster's imports for a while, as when its registry restarts or
 the cluster's lease lapses, and an empty list looks like one whose imports all went. So a list is
