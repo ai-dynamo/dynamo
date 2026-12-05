@@ -1926,8 +1926,12 @@ class ModelType:
     """OpenAI-style surfaces supported by a model.
 
     Values are Chat, Completions, Embedding, Classify, Pooling, Rerank,
-    TensorBased, Images, Audios, Transcriptions, Videos, Realtime, Actions, and Empty
+    TensorBased, Images, Audios, Transcriptions, Videos, Realtime, and Empty
     (no OpenAI surface).
+
+    Actions is experimental and is not an OpenAI surface: a robot action policy,
+    served on one bidirectional stream of opaque frames per client session. What
+    an Actions worker serves, and its frame format, can change in any release.
     """
     # No OpenAI surface — used by prefill / encode workers whose role is
     # carried by WorkerType. Symmetric with the other ModelType.Foo members.
@@ -1945,6 +1949,7 @@ class ModelType:
     Transcriptions: ModelType
     Videos: ModelType
     Realtime: ModelType
+    # Experimental robot action policies; requires ModelInput.Text.
     Actions: ModelType
     # Sequence-classification / cross-encoder pooling models served on /v1/classify.
     Classify: ModelType
@@ -2317,7 +2322,7 @@ async def register_model(
         - `lora_name`: The served model name for the LoRA model
         - `base_model_path`: Path to the base model that the LoRA extends
 
-    For TensorBased, Images, Videos, and Realtime models, Hugging Face
+    For TensorBased, Images, Videos, Realtime, and Actions models, Hugging Face
     downloads are skipped and a minimal model card is registered directly. Their
     model_path may be an external service identifier. Pass tensor protocol metadata
     through `tensor_model_config` for TensorBased models.
@@ -2325,7 +2330,8 @@ async def register_model(
     External adapters that do not need model assets can pass `skip_model_assets=True`
     to register a minimal card without fetching or loading weights, configuration,
     or tokenizer files. Audio models retain their metadata by default; external
-    audio adapters must explicitly opt in. Audio aliases are preserved in both paths.
+    audio adapters must explicitly opt in. Audio aliases are preserved in both paths,
+    and so are the aliases of an Actions model.
 
     Model serving readiness:
         `worker_type` and `needs` describe the worker's processing stage and
