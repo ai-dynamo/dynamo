@@ -17,6 +17,8 @@ import (
 	"math/big"
 	"path"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
@@ -129,9 +131,23 @@ func (r *graphReconciler) renderPodCliqueSet(
 			clique.Spec.PodSpec.SchedulingGates = slices.DeleteFunc(slices.Clone(clique.Spec.PodSpec.SchedulingGates), func(gate corev1.PodSchedulingGate) bool {
 				return gate.Name == cyborgPlacementGate
 			})
+			// The same holds for the pipeline shape: an authored stage would start the
+			// sidecar and Cyborg of each Pod with that stage, before a plan exists.
+			for _, annotation := range []string{cyborgPartitionsAnnotation, cyborgPipelineStageAnnotation, cyborgPipelineStageCountAnnotation, cyborgPipelineStagesAnnotation} {
+				delete(clique.Annotations, annotation)
+			}
 			if placed && clique.Name == workload.ConductorTemplate() {
 				clique.Labels[cyborgPlacementLabel] = cyborgPlacementPerFabricPod
 				clique.Spec.PodSpec.SchedulingGates = append(clique.Spec.PodSpec.SchedulingGates, corev1.PodSchedulingGate{Name: cyborgPlacementGate})
+				// The stages of a pipeline are those of one plan. A workload with more than
+				// one model has one plan for each, and its Cyborg Pods get no stages.
+				if projections := workload.ModelProjections(); len(projections) == 1 {
+					layout := make([]string, 0, len(projections[0].CyborgPartitions()))
+					for _, partitions := range projections[0].CyborgPartitions() {
+						layout = append(layout, strconv.Itoa(partitions))
+					}
+					clique.Annotations[cyborgPartitionsAnnotation] = strings.Join(layout, ",")
+				}
 			}
 			delete(clique.Labels, dynamo.LPXServingLabel)
 			if serves && clique.Name == serving {

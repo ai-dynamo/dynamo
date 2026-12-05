@@ -49,12 +49,14 @@ func TestLPXCyborgPlacementGateOnAPIServer(t *testing.T) {
 	require.NoError(t, r.Patch(ctx, held, client.MergeFrom(observed)))
 
 	t.Log("The pin sets the node selector, records the rank and the replica index, and removes the last gate in one write")
-	require.NoError(t, r.pinCyborgPod(ctx, held, "a", 1, 3))
+	pipeline := map[string]string{cyborgPipelineStageAnnotation: "1", cyborgPipelineStageCountAnnotation: "2", cyborgPipelineStagesAnnotation: "2,16"}
+	require.NoError(t, r.pinCyborgPod(ctx, held, "a", 1, 3, pipeline))
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(held), held))
 	require.Equal(t, selector, held.Spec.NodeSelector)
 	require.Equal(t, "a", held.Labels[cyborgFabricPodLabel])
 	require.Equal(t, []string{"1/3"}, testCyborgRanks([]*corev1.Pod{held}), "the containers of the Pod read these labels when they start")
 	require.Empty(t, held.Spec.SchedulingGates)
+	require.Subset(t, held.Annotations, pipeline, "the containers of a replacement Pod start immediately after its pin, so the pin has the pipeline shape")
 
 	t.Log("A pin from an old observation of the Pod is refused and changes nothing")
 	stale := newTestAPIServerCyborgPod(clique, 2)
@@ -62,7 +64,7 @@ func TestLPXCyborgPlacementGateOnAPIServer(t *testing.T) {
 	current := stale.DeepCopy()
 	current.Annotations = map[string]string{"changed": "after-the-observation"}
 	require.NoError(t, r.Patch(ctx, current, client.MergeFrom(stale)))
-	require.True(t, apierrors.IsConflict(r.pinCyborgPod(ctx, stale, "a", 0, 0)), "the caller selects the conflict: the next Pod version starts a new pass")
+	require.True(t, apierrors.IsConflict(r.pinCyborgPod(ctx, stale, "a", 0, 0, nil)), "the caller selects the conflict: the next Pod version starts a new pass")
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(current), current))
 	require.Empty(t, current.Spec.NodeSelector)
 	require.Equal(t, []string{"/"}, testCyborgRanks([]*corev1.Pod{current}))
@@ -75,7 +77,7 @@ func TestLPXCyborgPlacementGateOnAPIServer(t *testing.T) {
 	observed = floating.DeepCopy()
 	floating.Spec.SchedulingGates = nil
 	require.NoError(t, r.Patch(ctx, floating, client.MergeFrom(observed)))
-	err := r.pinCyborgPod(ctx, floating, "a", 0, 0)
+	err := r.pinCyborgPod(ctx, floating, "a", 0, 0, nil)
 	require.True(t, apierrors.IsInvalid(err), "%v", err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(floating), floating))
 	require.Empty(t, floating.Spec.NodeSelector)
