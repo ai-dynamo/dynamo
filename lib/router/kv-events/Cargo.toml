@@ -14,6 +14,7 @@ keywords.workspace = true
 readme = "README.md"
 
 [dependencies]
+base64 = "0.22"
 dynamo-kv-hashing = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 rmp-serde = { workspace = true }

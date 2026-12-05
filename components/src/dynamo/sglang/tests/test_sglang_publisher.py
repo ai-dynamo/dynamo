@@ -725,9 +725,11 @@ def test_init_kv_event_publish_uses_worker_id_override(monkeypatch):
     assert {call["kv_block_size"] for call in calls} == {32}
 
 
-@pytest.mark.parametrize("engine_owned", [False, True])
+@pytest.mark.parametrize(
+    "engine_owned, request_scope", [(False, False), (True, False), (True, True)]
+)
 def test_init_kv_event_publish_passes_engine_owned_mm_identity(
-    monkeypatch, engine_owned
+    monkeypatch, engine_owned, request_scope
 ):
     calls = []
 
@@ -738,6 +740,11 @@ def test_init_kv_event_publish_passes_engine_owned_mm_identity(
     monkeypatch.setattr(publisher_mod, "KvEventPublisher", FakeKvEventPublisher)
     monkeypatch.setattr(
         publisher_mod, "sglang_has_wide_mm_pad_values", lambda: engine_owned
+    )
+    monkeypatch.setattr(
+        publisher_mod,
+        "supports_mm_request_cache_scope",
+        lambda engine, config: request_scope,
     )
     monkeypatch.setattr(publisher_mod, "get_local_ip_auto", lambda: "127.0.0.1")
     monkeypatch.setattr(
@@ -783,6 +790,7 @@ def test_init_kv_event_publish_passes_engine_owned_mm_identity(
 
     assert len(calls) == 2
     assert [call["engine_owned_mm_identity"] for call in calls] == [engine_owned] * 2
+    assert [call["mm_request_cache_scope"] for call in calls] == [request_scope] * 2
     assert [call["idempotent_stores"] for call in calls] == [True] * 2
 
 

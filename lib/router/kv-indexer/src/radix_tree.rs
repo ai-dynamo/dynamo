@@ -85,6 +85,7 @@ impl RadixBlock {
 }
 
 pub struct RadixTree {
+    pub(crate) native_block_ids: std::sync::Arc<crate::native_block_ids::NativeBlockIds>,
     root: SharedRadixBlock,
     lookup: FxHashMap<WorkerWithDpRank, WorkerLookup>,
     /// Live per-rank block counts, once a policy reads them.
@@ -122,6 +123,7 @@ impl RadixTree {
     pub fn new() -> Self {
         Self {
             root: Rc::new(RefCell::new(RadixBlock::root())),
+            native_block_ids: std::sync::Arc::default(),
             lookup: FxHashMap::default(),
             resident_blocks: None,
         }
@@ -286,6 +288,7 @@ impl RadixTree {
         event: RouterEvent,
         counters: Option<&PreBoundEventCounters>,
     ) -> Result<(), KvCacheEventError> {
+        self.native_block_ids.observe(&event);
         let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
         let event_id = event.event.event_id;
         self.lookup.entry(worker).or_default();
@@ -741,6 +744,7 @@ impl RadixTree {
     }
 
     pub fn remove_worker(&mut self, worker_id: WorkerId) {
+        self.native_block_ids.remove_worker(worker_id);
         self.remove_or_clear_worker_blocks(worker_id, false);
         if let Some(tracker) = &mut self.resident_blocks {
             tracker.remove(|worker| worker.worker_id == worker_id);
@@ -749,6 +753,7 @@ impl RadixTree {
 
     pub fn remove_worker_dp_rank(&mut self, worker_id: WorkerId, dp_rank: DpRank) {
         let rank = WorkerWithDpRank { worker_id, dp_rank };
+        self.native_block_ids.remove_rank(rank);
         self.drop_rank(rank);
         if let Some(tracker) = &mut self.resident_blocks {
             tracker.remove(|worker| worker == rank);
@@ -873,6 +878,7 @@ impl RadixTree {
             }
         }
 
+        self.native_block_ids.attach_to_dump(&mut events);
         events
     }
 

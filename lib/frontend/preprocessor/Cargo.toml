@@ -22,7 +22,7 @@ media-ffmpeg = [
 ]
 # Per-image token counts for multimodal-aware KV routing. dynamo-llm forwards its own
 # mm-routing feature here.
-mm-routing = ["dep:dynamo-multimodal"]
+mm-routing = ["dep:blake3", "dep:dynamo-multimodal"]
 # Exports the `test_fixtures` module that dynamo-llm's HTTP tests reuse.
 testing = []
 # Compiles the media tests that need a NIXL installation.
@@ -68,6 +68,7 @@ dynamo-tokenizers = { workspace = true }
 anyhow = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
+blake3 = { workspace = true, optional = true }
 either = { workspace = true }
 futures = { workspace = true }
 ipnet = { workspace = true }

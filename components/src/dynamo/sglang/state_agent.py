@@ -21,6 +21,7 @@ from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
     resolved_server_args,
     sglang_has_wide_mm_pad_values,
+    supports_mm_request_cache_scope,
 )
 from dynamo.sglang.capacity import kv_event_block_size, model_card_dp_rank_bounds
 from dynamo.sglang.kv_hints import (
@@ -119,6 +120,9 @@ def state_agent_descriptors(engine, config) -> list[dict]:
     if set(raw_sources) != set(sources):
         raise ValueError("KVCR inventory requires a reported raw event source per rank")
     engine_owned_mm_identity = sglang_has_wide_mm_pad_values()
+    mm_request_cache_scope = supports_mm_request_cache_scope(
+        engine, getattr(server_args, "kv_events_config", None)
+    )
     descriptors = []
     owners = set()
     for rank, source in sorted(sources.items()):
@@ -178,6 +182,7 @@ def state_agent_descriptors(engine, config) -> list[dict]:
                 "image_token_id": None,
                 "video_token_id": None,
                 "engine_owned_mm_identity": engine_owned_mm_identity,
+                "mm_request_cache_scope": mm_request_cache_scope,
                 "router_hint_source": {
                     "source_control_endpoint": endpoints[str(rank)],
                     "worker_type": role,

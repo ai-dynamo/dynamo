@@ -111,6 +111,7 @@ pub struct KvStateAgentVllmSource {
     pub image_token_id: Option<u32>,
     pub video_token_id: Option<u32>,
     pub engine_owned_mm_identity: bool,
+    pub mm_request_cache_scope: bool,
     pub ingress_protocol: KvStateIngressProtocol,
 }
 
@@ -120,6 +121,7 @@ impl KvStateAgentVllmSource {
             .with_image_token_id(self.image_token_id)
             .with_video_token_id(self.video_token_id)
             .with_engine_owned_mm_identity(self.engine_owned_mm_identity)
+            .with_mm_request_cache_scope(self.mm_request_cache_scope)
     }
 }
 
@@ -667,11 +669,15 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         for placement_event in coalesced {
             let domain = placement_event.placement.residency_domain;
             let dedup_policy = match domain {
-                ResidencyDomain::Worker => worker_dedup_policy,
+                ResidencyDomain::Worker if placement_event.block_id_mapping.is_none() => {
+                    worker_dedup_policy
+                }
+                ResidencyDomain::Worker => EventDedupPolicy::SetLike,
                 // This state agent creates CacheOwner events only from KVCR ownership.
                 ResidencyDomain::CacheOwner => EventDedupPolicy::SetLike,
             };
             let session_id = placement_event.session_id;
+            let block_id_mapping = placement_event.block_id_mapping;
             let mut event = placement_event.event;
             if event.dp_rank != self.slot_dp_rank {
                 self.fail_source(
@@ -690,13 +696,17 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             let tier = placement_event.placement.tier;
             event.data = match event.data {
                 KvCacheEventData::Removed(data) => {
-                    let Some(filtered) = self.dedup.filter_remove_in_domain(
-                        event.dp_rank,
-                        tier,
-                        domain,
-                        dedup_policy,
-                        data,
-                    ) else {
+                    let Some(filtered) = self
+                        .dedup
+                        .filter_remove_in_domain(event.dp_rank, tier, domain, dedup_policy, data)
+                        .or_else(|| {
+                            block_id_mapping.as_ref().map(|_| {
+                                dynamo_kv_events::event::KvCacheRemoveData {
+                                    block_hashes: Vec::new(),
+                                }
+                            })
+                        })
+                    else {
                         continue;
                     };
                     KvCacheEventData::Removed(filtered)
@@ -746,6 +756,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 ),
             };
             router_event.session_id = session_id;
+            router_event.block_id_mapping = block_id_mapping;
             // NOTE: Stored/Removed intentionally use the legacy lossy contract: queue
             // admission and one best-effort publish, with no completion acknowledgement.
             // Cleared is stronger and completes every affected tier before publication.
@@ -1596,10 +1607,18 @@ async fn unregister_required(
 fn event_block_count(events: &[PlacementEvent]) -> usize {
     events
         .iter()
-        .map(|event| match &event.event.data {
-            KvCacheEventData::Stored(data) => data.blocks.len(),
-            KvCacheEventData::Removed(data) => data.block_hashes.len(),
-            KvCacheEventData::Cleared => 0,
+        .map(|event| {
+            let blocks = match &event.event.data {
+                KvCacheEventData::Stored(data) => data.blocks.len(),
+                KvCacheEventData::Removed(data) => data.block_hashes.len(),
+                KvCacheEventData::Cleared => 0,
+            };
+            blocks.saturating_add(
+                event
+                    .block_id_mapping
+                    .as_ref()
+                    .map_or(0, |mapping| mapping.stored.len() + mapping.removed.len()),
+            )
         })
         .sum()
 }
@@ -2124,6 +2143,7 @@ mod tests {
             medium: medium.map(str::to_owned),
             lora_name: None,
             cache_namespace: None,
+            request_cache_salt: None,
             block_mm_infos: None,
             is_eagle: Some(false),
             group_idx: None,
@@ -2138,13 +2158,16 @@ mod tests {
     #[test]
     fn sglang_source_applies_mm_exclusion_to_framework_and_cache_owner() {
         let worker = WorkerWithDpRank::new(17, 0);
-        for engine_owned_mm_identity in [false, true] {
+        for (engine_owned_mm_identity, mm_request_cache_scope) in
+            [(false, false), (true, false), (true, true)]
+        {
             let source = KvStateAgentVllmSource {
                 endpoint: String::new(),
                 topic: String::new(),
                 image_token_id: None,
                 video_token_id: None,
                 engine_owned_mm_identity,
+                mm_request_cache_scope,
                 ingress_protocol: KvStateIngressProtocol::SglangHiCacheV1,
             };
             let mut events = vec![

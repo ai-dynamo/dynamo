@@ -92,6 +92,24 @@ pub struct KvCacheRemoveData {
 // Router Event Types
 // ------
 
+/// A native engine block and the canonical ID used by the routing index.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockIdMapping {
+    pub native: ExternalSequenceBlockHash,
+    pub routing: ExternalSequenceBlockHash,
+}
+
+/// Native alias changes for the event's owner and storage tier.
+///
+/// Presence identifies a translated source even when neither list changes.
+/// Aliases must travel with no-op routing events: another native block can keep
+/// a canonical block resident after this alias is removed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockIdMappingUpdate {
+    pub stored: Vec<BlockIdMapping>,
+    pub removed: Vec<ExternalSequenceBlockHash>,
+}
+
 /// Errors that can occur during KV Cache Event processing.
 ///
 /// Indexer backends may introduce additional failure modes.
@@ -155,6 +173,9 @@ pub struct RouterEvent {
     /// Session that triggered this store or reuse report, if provided by the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Native transfer identities, independent of the routing index's IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id_mapping: Option<BlockIdMappingUpdate>,
 }
 
 impl RouterEvent {
@@ -192,6 +213,7 @@ impl RouterEvent {
             worker_id,
             state_source: None,
             session_id: None,
+            block_id_mapping: None,
             storage_tier,
             residency_domain: WireResidencyDomain::explicit(residency_domain),
             event,

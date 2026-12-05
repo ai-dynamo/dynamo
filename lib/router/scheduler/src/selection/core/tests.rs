@@ -189,6 +189,7 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         router_hint_source_control_endpoints: HashMap::new(),
         kv_event_source_mode: None,
         engine_owned_mm_identity: None,
+        mm_request_cache_scope: None,
         idempotent_stores: None,
     }
 }
@@ -634,6 +635,147 @@ async fn booked_selection_attaches_router_hint_from_a_better_source() {
     request.pinned_worker = Some(WorkerWithDpRank::new(2, 0));
     let response = core.select(request).await.expect("select");
     assert!(response.kv_hint.is_none());
+}
+
+#[tokio::test]
+async fn booked_hint_uses_live_native_ids_after_normalization() {
+    use dynamo_kv_events::zmq_wire::{ZmqEventNormalizer, decode_event_batch};
+
+    for threads in [1, 2] {
+        let core = local_core_with(test_config(true), threads, CancellationToken::new());
+        for worker_id in [1, 2] {
+            let mut request = worker_with_kv_events(worker_id);
+            hint_capable(&mut request);
+            request.engine_owned_mm_identity = Some(true);
+            request.mm_request_cache_scope = Some(true);
+            core.upsert_worker(request).await.expect("worker upsert");
+        }
+        let entry = core.entry(&default_key()).expect("entry");
+        // Seed only canonical events: the shared hint fixture seeds legacy IDs,
+        // and a CRTC worker reset deliberately retains those structural edges.
+        let tokens: Vec<u32> = (1..=8).collect();
+        let mut normalizer = ZmqEventNormalizer::new(4)
+            .with_engine_owned_mm_identity(true)
+            .with_mm_request_cache_scope(true);
+        let mut normalize = |wire: serde_json::Value| {
+            let bytes = rmp_serde::to_vec_named(&(0.0, vec![wire], None::<i32>)).unwrap();
+            let raw = decode_event_batch(&bytes).unwrap().events.remove(0);
+            normalizer
+                .normalize(raw, 1, WorkerWithDpRank::new(1, 0))
+                .unwrap()
+                .into_router_event()
+                .unwrap()
+        };
+        let original = [(1u64 << 63) + 11, (1u64 << 63) + 12];
+        let alias = [21u64, 22];
+        for ids in [&original, &alias] {
+            let event = normalize(serde_json::json!({
+                "type": "BlockStored", "block_hashes": ids,
+                "parent_block_hash": null, "token_ids": tokens,
+                "block_size": 4, "lora_id": null,
+            }));
+            entry.indexer.try_apply_event(event).await.unwrap();
+        }
+        entry.indexer.dump_events().await.unwrap();
+        for (id, expected) in [("native-first", original), ("native-alias", alias)] {
+            let response = reserve_pinned(&core, id, &tokens, 2).await;
+            let hint = response
+                .kv_hint
+                .unwrap_or_else(|| panic!("native fetch hint: threads={threads}, selection={id}"));
+            let payload: KvSourceLocationsPayload =
+                serde_json::from_value(serde_json::to_value(&hint.actions[0].payload).unwrap())
+                    .unwrap();
+            assert_eq!(payload.source_control_endpoint, "tcp://worker-1:9000");
+            assert_eq!(
+                payload
+                    .block_hashes
+                    .iter()
+                    .map(|id| id.0)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            if expected == original {
+                let event = normalize(serde_json::json!({
+                    "type": "BlockRemoved", "block_hashes": original,
+                }));
+                entry.indexer.try_apply_event(event).await.unwrap();
+                entry.indexer.dump_events().await.unwrap();
+            }
+        }
+        core.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn booked_hint_keeps_fetchable_suffix_after_source_prefix_eviction() {
+    use dynamo_kv_events::zmq_wire::{ZmqEventNormalizer, decode_event_batch};
+    use dynamo_kv_hashing::ExternalSequenceBlockHash;
+
+    for threads in [1, 2] {
+        let core = local_core_with(test_config(true), threads, CancellationToken::new());
+        for worker_id in [1, 2] {
+            let mut request = worker_with_kv_events(worker_id);
+            hint_capable(&mut request);
+            request.engine_owned_mm_identity = Some(true);
+            request.mm_request_cache_scope = Some(true);
+            core.upsert_worker(request).await.unwrap();
+        }
+        let entry = core.entry(&default_key()).unwrap();
+        let tokens: Vec<u32> = (1..=8).collect();
+        let mut normalizer = ZmqEventNormalizer::new(4)
+            .with_engine_owned_mm_identity(true)
+            .with_mm_request_cache_scope(true);
+        for (worker, wire) in [
+            (
+                1,
+                serde_json::json!({
+                    "type": "BlockStored", "block_hashes": [101, 102],
+                    "parent_block_hash": null, "token_ids": tokens,
+                    "block_size": 4, "medium": "CPU",
+                }),
+            ),
+            (
+                2,
+                serde_json::json!({
+                    "type": "BlockStored", "block_hashes": [201],
+                    "parent_block_hash": null, "token_ids": tokens[..4],
+                    "block_size": 4,
+                }),
+            ),
+            (
+                1,
+                serde_json::json!({
+                    "type": "BlockRemoved", "block_hashes": [101], "medium": "CPU",
+                }),
+            ),
+        ] {
+            let bytes = rmp_serde::to_vec_named(&(0.0, vec![wire], None::<i32>)).unwrap();
+            let raw = decode_event_batch(&bytes).unwrap().events.remove(0);
+            let event = normalizer
+                .normalize(raw, 1, WorkerWithDpRank::new(worker, 0))
+                .unwrap()
+                .into_router_event()
+                .unwrap();
+            entry.indexer.try_apply_event(event).await.unwrap();
+        }
+        entry.indexer.dump_events().await.unwrap();
+        let response = reserve_pinned(&core, "fetch-suffix", &tokens, 2).await;
+        let hint = response
+            .kv_hint
+            .expect("target prefix permits source continuation");
+        let payload: KvSourceLocationsPayload =
+            serde_json::from_value(serde_json::to_value(&hint.actions[0].payload).unwrap())
+                .unwrap();
+        assert_eq!(payload.source_control_endpoint, "tcp://worker-1:9000");
+        assert_eq!(
+            payload.block_hashes,
+            [
+                ExternalSequenceBlockHash(201),
+                ExternalSequenceBlockHash(102)
+            ]
+        );
+        core.shutdown();
+    }
 }
 
 /// Worker 1 holds the whole prompt but is busy; idle worker 2 could copy it.

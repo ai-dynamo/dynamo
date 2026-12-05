@@ -136,7 +136,7 @@ Content-Type: application/json
 `data_parallel_size` is 1; a multi-rank worker that sets it stays `incomplete`
 because the replay protocol carries no rank.
 
-For raw sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set the boolean `engine_owned_mm_identity` to `true` in the worker record on each selector replica. It applies to all of that worker's DP ranks and defaults to `false`. To update an already registered SGLang worker:
+For raw sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set the boolean `engine_owned_mm_identity` to `true` in the worker record on each selector replica. It applies to all of that worker's DP ranks and defaults to `false`. It enables exclusion of media blocks. For sources meeting the complete [routing-label and request-scope contract](../backends/sglang/multimodal.md#routing-labels), also set `mm_request_cache_scope: true`. This independent boolean defaults to `false` and enables canonical routing IDs and span translation; wide-pad exclusion alone preserves native text IDs. To update an already registered SGLang worker:
 
 ```http
 PATCH /workers/1
@@ -145,7 +145,7 @@ Content-Type: application/json
 {"engine_owned_mm_identity": true}
 ```
 
-Omitting the field in a patch leaves its value unchanged; pass `false` to disable it. Changing its effective value resets the worker's listeners and indexed cache state, as described under [Worker Restarts](#worker-restarts).
+Omitting either field in a patch leaves its value unchanged; pass `false` to disable it. Changing an effective value resets the worker's listeners and indexed cache state, as described under [Worker Restarts](#worker-restarts).
 
 Custom discovery sources must include the setting in their worker records. The Kubernetes EPP adapter does not detect the SGLang build and currently leaves this setting unset, which uses `false`.
 
@@ -191,10 +191,10 @@ sequence watermark or invalidate old cache ownership.
 
 With KV events enabled, `POST /workers` or `PATCH /workers/{worker_id}` for an
 existing schedulable worker reconciles its indexer registration rank by rank: a rank
-whose event endpoint, replay endpoint, and effective `engine_owned_mm_identity`
-and `idempotent_stores` values are unchanged keeps its listener, its
+whose event endpoint, replay endpoint, and effective `engine_owned_mm_identity`,
+`mm_request_cache_scope`, and `idempotent_stores` values are unchanged keeps its listener, its
 sequence watermark, and its indexed blocks, so capacity or topology updates do not
-drain the cache view. For either setting, omitting it and explicit `false` are equivalent.
+drain the cache view. For these settings, omitting a value and explicit `false` are equivalent.
 A changed endpoint or effective setting clears that rank's indexed blocks
 and creates a listener with a fresh watermark. Because an unchanged update keeps
 the old watermark, it does not recover a
@@ -596,7 +596,9 @@ Example:
 
 Configure the reverse peer direction on selector B for bidirectional lifecycle
 synchronization. `GET /dump` exposes the selector's current indexer snapshot in
-the same recovery format as the standalone indexer.
+the same recovery format as the standalone indexer, including normalization
+state and raw-event cursors for translated SGLang ZMQ sources. See
+[peer recovery consistency](standalone-indexer.md#consistency).
 
 Replica-sync peers may also be changed without restarting the selector:
 

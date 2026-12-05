@@ -47,6 +47,8 @@ from dynamo.sglang._compat import (
     sglang_uses_engine_owned_mm_identity,
     sglang_uses_mla_backend,
     supports_external_mm_hashes,
+    supports_mm_request_cache_scope,
+    supports_mm_routing_labels,
 )
 from dynamo.sglang.args import (
     CUDA_COREDUMP_WAIT_ENV,
@@ -1467,16 +1469,88 @@ def test_external_mm_hashes_are_disabled_for_engine_owned_mm_identity(monkeypatc
     assert not supports_external_mm_hashes(MmHashEngine())
 
 
+def test_routing_labels_follow_the_async_generate_signature():
+    class LabelEngine:
+        async def async_generate(self, mm_hashes=None, mm_routing_labels=None):
+            return None
+
+    class MmHashEngine:
+        async def async_generate(self, mm_hashes=None):
+            return None
+
+    assert supports_mm_routing_labels(LabelEngine())
+    assert not supports_mm_routing_labels(MmHashEngine())
+
+
+@pytest.mark.parametrize(
+    "event_format, request_salt, labels, expected",
+    [
+        ("dynamo", True, True, True),
+        ("dynamo", False, True, False),
+        ("dynamo", True, False, False),
+        ("default", True, True, False),
+        (None, True, True, False),
+    ],
+)
+@pytest.mark.parametrize("skip_hash", [None, "0", "false", "1", "true"])
+def test_request_media_scope_requires_complete_wire_contract(
+    monkeypatch, event_format, request_salt, labels, expected, skip_hash
+):
+    if skip_hash is None:
+        monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_MM_SKIP_COMPUTE_HASH", skip_hash)
+
+    class LabelEngine:
+        async def async_generate(self, mm_routing_labels=None):
+            return None
+
+    class LegacyEngine:
+        async def async_generate(self):
+            return None
+
+    fields = ("cache_salt", "request_cache_salt") if request_salt else ("cache_salt",)
+    monkeypatch.setattr(
+        sglang_compat,
+        "BlockStored",
+        type("BlockStored", (), {"__struct_fields__": fields}),
+    )
+    config = json.dumps({"format": event_format}) if event_format else None
+    engine = LabelEngine() if labels else LegacyEngine()
+    assert supports_mm_request_cache_scope(engine, config) is (
+        expected and skip_hash not in ("1", "true")
+    )
+
+
+@pytest.mark.parametrize("layout", ["current", "legacy"])
+def test_qwen_video_preprocessor_import_layout(monkeypatch, layout):
+    current_path = "sglang.srt.multimodal.qwen_vl_media_processing"
+    legacy_path = "sglang.srt.multimodal.processors.qwen_vl"
+    module_path = current_path if layout == "current" else legacy_path
+    preprocessor = ModuleType(module_path)
+    preprocessor.VIDEO_MIN_PIXELS = 100352
+    monkeypatch.setitem(sys.modules, current_path, None)
+    # Newer builds keep the old module but move its video constants.
+    monkeypatch.setitem(sys.modules, legacy_path, ModuleType(legacy_path))
+    monkeypatch.setitem(sys.modules, module_path, preprocessor)
+
+    assert sglang_compat.get_qwen_video_preprocessor() is preprocessor
+
+
 @pytest.mark.parametrize("wide_schema", [False, True])
-def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema):
+@pytest.mark.parametrize("module_name", ["req_types", "schedule_batch"])
+def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema, module_name):
     fields = ("hash", "pad_value", "modality")
     if wide_schema:
         fields += ("pad_values",)
-    mod = ModuleType("sglang.srt.managers.schedule_batch")
+    module_path = f"sglang.srt.managers.{module_name}"
+    mod = ModuleType(module_path)
     mod.MultimodalDataItem = type(
         "MultimodalDataItem", (), {"__struct_fields__": fields}
     )
-    monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", mod)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", None)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", None)
+    monkeypatch.setitem(sys.modules, module_path, mod)
 
     class KimiProcessor:
         uses_wide_image_identity = True
@@ -2471,6 +2545,7 @@ async def test_systemone_serial_capability_published_only_when_isolated(
 
     async def fake_register_model(*args, **kwargs):
         assert kwargs["runtime_config"] is runtime_config
+        assert kwargs["indexer_identity"] is None
 
     monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
@@ -2485,7 +2560,10 @@ async def test_systemone_serial_capability_published_only_when_isolated(
         speculative_algorithm=None,
     )
     dynamo_args = SimpleNamespace(
-        use_sglang_tokenizer=False, custom_jinja_template=None, model_source_uri=None
+        use_sglang_tokenizer=False,
+        custom_jinja_template=None,
+        model_source_uri=None,
+        use_kv_events=False,
     )
     with caplog.at_level(logging.INFO):
         assert await sglang_register._register_model_with_runtime_config(
@@ -2599,8 +2677,9 @@ def test_should_fetch_model_keeps_default_non_local_fetch():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_source", ["hf", "local", "ngc"])
 @pytest.mark.parametrize("worker_name", ["Aggregated", "Encode"])
+@pytest.mark.parametrize("request_scope", [False, True])
 async def test_register_model_preserves_source_with_sglang_modelexpress(
-    monkeypatch, tmp_path, model_source, worker_name
+    monkeypatch, tmp_path, model_source, worker_name, request_scope
 ):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
@@ -2616,6 +2695,11 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
 
     monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
+    monkeypatch.setattr(
+        sglang_register,
+        "supports_mm_request_cache_scope",
+        lambda engine, config: request_scope,
+    )
 
     model_path = "Qwen/Qwen3-0.6B" if model_source == "hf" else str(tmp_path)
     model_uri = (
@@ -2629,12 +2713,14 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
         dcp_size=8,
         load_format="remote_instance",
         remote_instance_weight_loader_backend="modelexpress",
+        kv_events_config=None,
     )
     dynamo_args = SimpleNamespace(
         model_source_uri=model_uri,
         use_sglang_tokenizer=False,
         frontend_decoding=False,
         custom_jinja_template=None,
+        use_kv_events=True,
     )
 
     result = await sglang_register._register_model_with_runtime_config(
@@ -2651,11 +2737,27 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
     assert server_args.model_path == model_path
     assert captured["kwargs"]["ignore_weights"] is True
     assert captured["kwargs"]["kv_cache_block_size"] == 512
+    expected_identity = (
+        {
+            "semantics": {
+                "model_source": model_uri or model_path,
+                "kv_event_block_id_scheme": "dynamo-canonical-v1",
+            }
+        }
+        if request_scope and worker_name == "Aggregated"
+        else None
+    )
+    if expected_identity is not None and request_scope:
+        expected_identity["semantics"][
+            "kv_event_request_scope"
+        ] = "sglang-routing-labels-v1"
+    assert captured["kwargs"]["indexer_identity"] == expected_identity
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_dir", ["worker-a", "worker-b"])
 async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
-    monkeypatch,
+    monkeypatch, tmp_path, metadata_dir
 ):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
@@ -2677,6 +2779,7 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
     server_args = SimpleNamespace(
         model_path="s3://bucket/model",
         served_model_name="bucket-model",
+        kv_events_config=None,
         context_length=4096,
         page_size=1,
         load_format="runai_streamer",
@@ -2687,12 +2790,13 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
         use_sglang_tokenizer=False,
         frontend_decoding=False,
         custom_jinja_template=None,
+        use_kv_events=True,
     )
     engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(
             model_config=SimpleNamespace(
                 model_weights="s3://bucket/model",
-                model_path="/tmp/runai-model-metadata",
+                model_path=str(tmp_path / metadata_dir),
             )
         )
     )
@@ -2706,7 +2810,8 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
     )
 
     assert result is True
-    assert captured["args"][3] == "/tmp/runai-model-metadata"
+    assert captured["args"][3] == str(tmp_path / metadata_dir)
+    assert captured["kwargs"]["indexer_identity"] is None
     assert "skip_model_path_fetch" not in captured["kwargs"]
     assert captured["kwargs"]["ignore_weights"] is False
 
