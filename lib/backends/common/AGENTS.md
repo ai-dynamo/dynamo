@@ -253,8 +253,8 @@ aggregates it when present. `usage(prompt, completion)` computes
   **Why the two traits repeat the lifecycle signatures (no shared
   `LifecycleEngine` supertrait):** Python expresses "shared lifecycle,
   divergent `generate`" via inheritance (`BaseEngine`); Rust uses two sibling
-  traits + a closed `EngineKind` enum — idiomatic for a fixed variant set. A
-  supertrait would dedupe the six lifecycle signatures but split every engine
+  traits + the `EngineKind` enum — idiomatic for a small variant set. A
+  supertrait would dedupe the seven lifecycle signatures but split every engine
   `impl` (PyO3 bridge, mocker, conformance kit, test mocks) in two, and the
   lifecycle set is closed/stable so that edit cost is paid ~never. The
   asymmetry (Python inheritance ↔ Rust enum) is intentional. Mapping: Python
@@ -591,6 +591,7 @@ Also available: `testing::mock_context()` and
 | `snapshot_publisher.rs` | `SnapshotPublisher` — single push surface. `publish(dp_rank, ComponentSnapshot)` fans out inline to `ComponentGauges` and per-rank `WorkerMetricsPublisher`. |
 | `publisher.rs` | `setup_publishers` — constructs `KvEventPublisher`s + `SnapshotPublisher` from engine bindings; owned by `Worker` until shutdown. |
 | `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` and the public `EngineKind` live here. |
+| `direct.rs` | The direct-mode host, for a frontend that dials engines it does not run: `serve_direct_engines`, `DirectEngineFactory` (returns an `EngineKind`), `DirectEngineSpec`, `DirectEngineOptions`, `DirectDispatch`. Probes each engine until it serves, registers it under its own instance id, dispatches its requests in-process, and withdraws it on `engine_lost`. The only host of `ActionEngine`. |
 | `experimental.rs`, `experimental/` | Experimental APIs with no compatibility guarantee. `experimental.rs` only declares the submodules, one file per API. `experimental/action_engine.rs` holds the `ActionEngine` trait and re-exports its frame types. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
 | `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
