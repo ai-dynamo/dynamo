@@ -1000,10 +1000,12 @@ mod tests {
 
     #[tokio::test]
     async fn publisher_applies_explicit_send_hwm() {
-        let pid = std::process::id();
+        // Inproc names live on the process-wide shared context, so a rerun in the
+        // same process must not reuse a name a previous run's socket may still hold.
+        let id = uuid::Uuid::new_v4();
         let topic = "explicit-send-hwm";
 
-        let endpoint = format!("inproc://dynamo-zmq-send-hwm-{pid}");
+        let endpoint = format!("inproc://dynamo-zmq-send-hwm-{id}");
         let (bounded, _) = ZmqPubTransport::bind_with_sndhwm(&endpoint, topic, 41)
             .await
             .unwrap();
@@ -1018,7 +1020,7 @@ mod tests {
             41
         );
 
-        let endpoint = format!("inproc://dynamo-zmq-send-hwm-default-{pid}");
+        let endpoint = format!("inproc://dynamo-zmq-send-hwm-default-{id}");
         let (default, _) = ZmqPubTransport::bind(&endpoint, topic).await.unwrap();
         assert_eq!(
             default
@@ -1050,7 +1052,7 @@ mod tests {
         );
 
         // Zero means "no limit" to ZMQ.
-        let unbounded = format!("inproc://dynamo-zmq-send-hwm-zero-{pid}");
+        let unbounded = format!("inproc://dynamo-zmq-send-hwm-zero-{id}");
         assert!(
             ZmqPubTransport::bind_with_sndhwm(&unbounded, topic, 0)
                 .await
