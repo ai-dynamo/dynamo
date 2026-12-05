@@ -2230,6 +2230,7 @@ dependencies = [
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-scheduler",
+ "dynamo-shadow",
  "dynamo-state-sync",
  "dynamo-tokenizers",
  "dynamo-worker-selection",
@@ -2574,6 +2575,7 @@ dependencies = [
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-scheduler",
+ "dynamo-shadow",
  "dynamo-state-sync",
  "dynamo-telemetry",
  "dynamo-tokenizers",
@@ -3321,6 +3323,23 @@ dependencies = [
  "clap",
  "dynamo-sglang",
  "dynamo-sidecar-common",
+]
+
+[[package]]
+name = "dynamo-shadow"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "bitflags 2.13.0",
+ "dynamo-frontend-protocols",
+ "dynamo-runtime",
+ "futures",
+ "prometheus",
+ "serde",
+ "serde_yaml",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

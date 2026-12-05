@@ -249,6 +249,7 @@ areas:
   - lib/frontend/llm/benches/
   - lib/frontend/llm/src/bin/
   - lib/frontend/discovery/
+  - lib/frontend/shadow/
   - lib/model-card/src/local_model/
   - lib/lora/src/huggingface.rs
   - lib/lora/src/routing/

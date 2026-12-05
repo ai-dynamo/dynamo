@@ -225,6 +225,7 @@
 /tests/serve/trtllm/                                                                                    @ai-dynamo/dynamo-runtime-codeowners
 /lib/backends/common/                                                                                   @ai-dynamo/dynamo-runtime-codeowners
 /lib/bindings/python/                                                                                   @ai-dynamo/dynamo-runtime-codeowners
+/lib/frontend/shadow/                                                                                   @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/benches/                                                                                   @ai-dynamo/dynamo-runtime-codeowners
 /lib/sidecar/testkit/                                                                                   @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/examples/                                                                                  @ai-dynamo/dynamo-runtime-codeowners
