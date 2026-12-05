@@ -25,7 +25,7 @@ use dynamo_backend_common::{
 use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
-use dynamo_discovery::{ModelManager, ModelWatcher};
+use dynamo_discovery::{ModelManager, ModelManagerError, ModelWatcher};
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::router_config::RouterConfig;
 use dynamo_runtime::discovery::DiscoveryQuery;
@@ -678,34 +678,26 @@ async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
     // separately, so wait for both.
     let session = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let opened = match manager.select_action_engine(None) {
+            match manager.select_action_engine(None) {
                 Ok(policy) => {
                     let input = Context::new(RequestStream::new(Box::pin(futures::stream::iter(
                         frames.clone(),
                     ))));
-                    policy
-                        .generate(input)
-                        .await
-                        .map_err(|error| error.to_string())
+                    match policy.generate(input).await {
+                        Ok(session) => break session,
+                        // The router's own error for "not yet" has no type to match.
+                        Err(error) => assert!(
+                            error.to_string().contains("no instances available"),
+                            "{error}"
+                        ),
+                    }
                 }
-                Err(error) => Err(error.to_string()),
-            };
-            match opened {
-                Ok(session) => break session,
-                Err(error) => {
-                    assert!(
-                        [
-                            "no action policy is registered",
-                            "Model unavailable",
-                            "no instances available",
-                        ]
-                        .iter()
-                        .any(|not_yet| error.contains(not_yet)),
-                        "{error}"
-                    );
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+                Err(
+                    ModelManagerError::NoModelRegistered | ModelManagerError::ModelUnavailable(_),
+                ) => {}
+                Err(error) => panic!("{error}"),
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await

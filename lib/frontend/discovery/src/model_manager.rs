@@ -81,6 +81,10 @@ pub enum ModelManagerError {
     #[error("Model already exists: {0}")]
     ModelAlreadyExists(String),
 
+    /// The request names no model, and none is registered that could serve it.
+    #[error("No model is registered that can serve the request")]
+    NoModelRegistered,
+
     /// The request names no model, and more than one could serve it.
     #[error("Model name required: several models can serve the request")]
     ModelNameRequired,
@@ -1393,8 +1397,8 @@ impl ModelManager {
     /// Select the action policy a session is for: the one `name` names, as a model or as
     /// an alias, or with no name the only policy registered.
     ///
-    /// - `ModelNotFound`: `name` is unknown or is not an action policy, or no name was
-    ///   given and no policy is registered.
+    /// - `ModelNotFound`: `name` is unknown or is not an action policy.
+    /// - `NoModelRegistered`: no name was given and no policy is registered.
     /// - `ModelNameRequired`: no name was given and several policies are registered.
     /// - `ModelUnavailable`: the policy has no worker set that can serve now.
     ///
@@ -1416,9 +1420,9 @@ impl ModelManager {
                 let mut policies = catalog.models.iter().filter(|(name, model)| {
                     model.has_action_engine() && !catalog.aliases.contains_key(*name)
                 });
-                let (_, only) = policies.next().ok_or_else(|| {
-                    ModelManagerError::ModelNotFound("no action policy is registered".to_string())
-                })?;
+                let (_, only) = policies
+                    .next()
+                    .ok_or(ModelManagerError::NoModelRegistered)?;
                 if policies.next().is_some() {
                     return Err(ModelManagerError::ModelNameRequired);
                 }
@@ -5278,9 +5282,9 @@ mod tests {
 
     #[test]
     fn action_policy_selection_counts_primary_models_and_accepts_explicit_aliases() {
-        fn not_found(manager: &ModelManager, name: Option<&str>) -> bool {
+        fn not_found(manager: &ModelManager, name: &str) -> bool {
             matches!(
-                manager.select_action_engine(name),
+                manager.select_action_engine(Some(name)),
                 Err(ModelManagerError::ModelNotFound(_))
             )
         }
@@ -5289,8 +5293,11 @@ mod tests {
         manager
             .add_completions_model("text", "ck", Arc::new(UncalledEngine))
             .unwrap();
-        assert!(not_found(&manager, None));
-        assert!(not_found(&manager, Some("text")));
+        assert!(matches!(
+            manager.select_action_engine(None),
+            Err(ModelManagerError::NoModelRegistered)
+        ));
+        assert!(not_found(&manager, "text"));
 
         commit_action_policy(&manager, "first", &["first-alias", "another-alias"]);
         let first = manager.select_action_engine(Some("first")).unwrap();
@@ -5300,7 +5307,7 @@ mod tests {
                 &manager.select_action_engine(name).unwrap()
             ));
         }
-        assert!(not_found(&manager, Some("missing")));
+        assert!(not_found(&manager, "missing"));
 
         commit_action_policy(&manager, "second", &[]);
         let second = manager.select_action_engine(Some("second")).unwrap();
@@ -5315,7 +5322,7 @@ mod tests {
         ));
 
         manager.remove_discovery_group("first").unwrap();
-        assert!(not_found(&manager, Some("first-alias")));
+        assert!(not_found(&manager, "first-alias"));
         assert!(Arc::ptr_eq(
             &second,
             &manager.select_action_engine(None).unwrap()
