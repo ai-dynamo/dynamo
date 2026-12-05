@@ -183,6 +183,7 @@ impl PrefillRouter {
             session_affinity_ttl: session_affinity_ttl_secs.map(std::time::Duration::from_secs),
             session_affinity_mode,
             conditional_disagg_policy: make_conditional_disagg_policy(None),
+            conditional_disagg_media_requires_prefill: false,
             conditional_disagg_prefill_busy_threshold: None,
             conditional_disagg_decode_busy_threshold: None,
             prefill_load_estimator: None,
@@ -243,6 +244,9 @@ impl PrefillRouter {
             session_affinity_ttl: session_affinity_ttl_secs.map(std::time::Duration::from_secs),
             session_affinity_mode,
             conditional_disagg_policy,
+            conditional_disagg_media_requires_prefill: kv_router_config
+                .as_ref()
+                .is_some_and(|config| config.conditional_disagg_media_requires_prefill),
             conditional_disagg_prefill_busy_threshold,
             conditional_disagg_decode_busy_threshold,
             prefill_load_estimator,
