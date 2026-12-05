@@ -418,7 +418,9 @@ impl TrtllmClient {
                 Ok(Err(status)) => last = format!("{}: {}", status.code(), status.message()),
                 Err(_) => break,
             }
-            let next_attempt = Instant::now() + retry_interval;
+            let now = Instant::now();
+            // A retry the clock cannot represent is past any deadline.
+            let next_attempt = now.checked_add(retry_interval).unwrap_or(deadline);
             if next_attempt >= deadline {
                 break;
             }
