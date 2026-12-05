@@ -69,6 +69,7 @@
 # === frontend  (@ai-dynamo/dynamo-frontend-codeowners) ===
 /lib/lora/                                                                                              @ai-dynamo/dynamo-frontend-codeowners
 /lib/http-server/                                                                                       @ai-dynamo/dynamo-frontend-codeowners
+/lib/model-card-types/                                                                                  @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/protocols/                                                                                @ai-dynamo/dynamo-frontend-codeowners
 /examples/chat_templates/                                                                               @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/protocols/src/                                                                            @ai-dynamo/dynamo-frontend-codeowners
@@ -207,7 +208,6 @@
 /tests/parity/                                                                                          @ai-dynamo/dynamo-runtime-codeowners
 /lib/env-names/                                                                                         @ai-dynamo/dynamo-runtime-codeowners
 /lib/telemetry/                                                                                         @ai-dynamo/dynamo-runtime-codeowners
-/lib/bindings/c/                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /lib/model-card/                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /tests/CLAUDE.md                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /tests/README.md                                                                                        @ai-dynamo/dynamo-runtime-codeowners
@@ -334,6 +334,7 @@
 /SECURITY.md                                                                                            @ai-dynamo/dynamo-process-codeowners
 /CONTRIBUTING.md                                                                                        @ai-dynamo/dynamo-process-codeowners
 /CONTRIBUTORS.md                                                                                        @ai-dynamo/dynamo-process-codeowners
+/contributors.yaml                                                                                      @ai-dynamo/dynamo-process-codeowners
 /CODE_OF_CONDUCT.md                                                                                     @ai-dynamo/dynamo-process-codeowners
 
 # === operator  (@ai-dynamo/dynamo-operator-codeowners) ===
@@ -531,11 +532,9 @@ requirements.txt                                                                
 /lib/frontend/llm/src/grpc/service/                                                                     @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/llm/src/http/service/                                                                     @ai-dynamo/dynamo-frontend-codeowners
 /lib/model-card/src/media_config.rs                                                                     @ai-dynamo/dynamo-multimodal-codeowners
-/lib/model-card/src/tensor_model.rs                                                                     @ai-dynamo/dynamo-frontend-codeowners
 /lib/router/state-sync/src/indexer/                                                                     @ai-dynamo/dynamo-router-codeowners
 /lib/router/state-sync/src/metrics/                                                                     @ai-dynamo/dynamo-router-codeowners
 /lib/bindings/python/rust/parsers.rs                                                                    @ai-dynamo/dynamo-frontend-codeowners
-/lib/model-card/src/parser_family.rs                                                                    @ai-dynamo/dynamo-frontend-codeowners
 /lib/router/host/src/lora_routing.rs                                                                    @ai-dynamo/dynamo-frontend-codeowners
 /lib/router/state-sync/src/sequence/                                                                    @ai-dynamo/dynamo-router-codeowners
 /tests/fault_tolerance/cancellation/                                                                    @ai-dynamo/dynamo-fault-tolerance-codeowners

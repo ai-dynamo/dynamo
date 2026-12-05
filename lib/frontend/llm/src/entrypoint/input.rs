@@ -110,6 +110,8 @@ pub async fn run_input_with_frontend_route_extensions(
     engine_config: super::EngineConfig,
     frontend_route_extensions: Vec<FrontendRouteExtension>,
 ) -> anyhow::Result<()> {
+    // A bad or conflicting parser setting stops startup here, not a request later.
+    dynamo_frontend_protocols::parser_version::validate_parser_environment()?;
     // Frontend route extensions only apply to the HTTP frontend; reject them
     // once here rather than repeating the guard in every non-HTTP arm.
     if !matches!(&in_opt, Input::Http) && !frontend_route_extensions.is_empty() {
