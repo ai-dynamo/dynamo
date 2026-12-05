@@ -1512,7 +1512,6 @@ mod tests {
     #[async_trait]
     impl ActionEngine for FakeActionEngine {
         async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-            self.state.starts.fetch_add(1, Ordering::SeqCst);
             if !self.state.up.load(Ordering::SeqCst) {
                 return Err(error(
                     ErrorType::Backend(BackendError::CannotConnect),
