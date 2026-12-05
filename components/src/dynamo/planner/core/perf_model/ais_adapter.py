@@ -20,6 +20,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
+import msgspec
 from aisim_core.datasets import prepare_execution_profile
 from aisim_core.sdk import ForwardPassPerfModelConfig
 
@@ -158,7 +159,23 @@ class PlannerEnginePerfModel:
     # ------------------------------------------------------------------
 
     def update_capabilities(self, capabilities: Optional[EngineCapabilities]) -> None:
+        unprofiled_decode = (
+            self._worker_type == "decode" and self._config.ais_perf_model is None
+        )
+        if unprofiled_decode:
+            previous_geometry = (
+                self._attention_dp_size() or 1,
+                self._effective_speculative_nextn(),
+            )
         self._capabilities = capabilities
+        if unprofiled_decode and previous_geometry != (
+            self._attention_dp_size() or 1,
+            self._effective_speculative_nextn(),
+        ):
+            # Retained FPMs don't identify the previous speculation depth or
+            # support replay under a different attention-DP rank count.
+            self._retained_iterations.clear()
+            self._pending_iterations.clear()
         if self._engine_model is None:
             self._init_engine_model()
             return
@@ -255,7 +272,7 @@ class PlannerEnginePerfModel:
         max_kv_tokens = caps.max_kv_tokens or DEFAULT_MAX_KV_TOKENS
         return (max_num_batched_tokens, max_num_seqs, max_kv_tokens)
 
-    def _build_limits(self) -> Optional[Any]:
+    def _build_limits(self) -> Optional[EnginePerfLimits]:
         values = self._limit_values()
         if values is None:
             return None
@@ -264,7 +281,25 @@ class PlannerEnginePerfModel:
             max_num_batched_tokens=max_num_batched_tokens,
             max_num_seqs=max_num_seqs,
             max_kv_tokens=max_kv_tokens,
+            decode_uses_batched_token_budget=self._decode_uses_batched_token_budget(),
         )
+
+    def _decode_uses_batched_token_budget(self) -> bool:
+        caps = self._capabilities
+        # Only an advertised vLLM budget bounds ordinary decode on this path.
+        if (
+            self._worker_type != "decode"
+            or self._config.backend != "vllm"
+            or caps is None
+            or caps.max_num_batched_tokens is None
+            or self._attention_dp_size() is None
+            or self._effective_speculative_nextn() > 0
+        ):
+            return False
+        role = (
+            self._configured_role() if self._config.ais_perf_model is not None else {}
+        )
+        return not (role.get("speculation") or role.get("nextn"))
 
     def _build_options(self) -> dict[str, int]:
         values = self._limit_values()
@@ -333,6 +368,7 @@ class PlannerEnginePerfModel:
                     if self._config.backend == "mocker"
                     else self._config.backend,
                     worker_type=self._worker_type,
+                    attention_dp=self._attention_dp_size() or 1,
                     estimation_mode="fpm_regression",
                 )
             )
@@ -379,12 +415,12 @@ class PlannerEnginePerfModel:
         return config
 
     def _model_key(self) -> Optional[tuple[Any, ...]]:
-        values = self._limit_values()
-        if values is None:
+        limits = self._build_limits()
+        if limits is None:
             return None
         return (
             self._worker_type,
-            values,
+            limits,
             json.dumps(self._build_ais_config(), sort_keys=True, separators=(",", ":")),
         )
 
@@ -395,10 +431,12 @@ class PlannerEnginePerfModel:
         return max(0, int(self._config.speculative_nextn or 0))
 
     def _attention_dp_size(self) -> Optional[int]:
-        spec = self._config.ais_perf_model
-        if spec is None:
-            return None
-        return self._configured_role()["attention_dp"]
+        if self._config.ais_perf_model is not None:
+            return self._configured_role()["attention_dp"]
+        caps = self._capabilities
+        if self._worker_type == "decode" and caps is not None:
+            return caps.data_parallel_size
+        return None
 
     # ------------------------------------------------------------------
     # Observation and bootstrap
@@ -527,7 +565,7 @@ class PlannerEnginePerfModel:
                 for (worker_id, _dp_rank), fpm in fpm_stats.items():
                     by_worker.setdefault(worker_id, []).append(fpm)
                 return [
-                    sorted(group, key=lambda item: item.dp_rank)
+                    self._local_rank_group(group, dp_size)
                     for group in by_worker.values()
                 ]
         return [
@@ -536,6 +574,25 @@ class PlannerEnginePerfModel:
                 fpm_stats.items(), key=lambda item: item[0]
             )
         ]
+
+    @staticmethod
+    def _local_rank_group(
+        group: list[ForwardPassMetrics], dp_size: int
+    ) -> list[ForwardPassMetrics]:
+        ordered = sorted(group, key=lambda item: item.dp_rank)
+        start = ordered[0].dp_rank
+        # Hybrid workers report global ranks but AIS expects local indices.
+        # An incomplete or malformed group stays subject to AIS validation.
+        if (
+            start > 0
+            and len(ordered) == dp_size
+            and all(fpm.dp_rank == start + index for index, fpm in enumerate(ordered))
+        ):
+            return [
+                msgspec.structs.replace(fpm, dp_rank=index)
+                for index, fpm in enumerate(ordered)
+            ]
+        return ordered
 
     def _iteration_groups_from_list(
         self, fpms: list[ForwardPassMetrics]
