@@ -119,6 +119,12 @@ mod tests {
     }
 
     #[test]
+    fn actions_is_registered() {
+        assert_eq!(EndpointType::Actions.as_str(), "actions");
+        assert!(EndpointType::all().contains(&EndpointType::Actions));
+    }
+
+    #[test]
     fn batch_as_str() {
         assert_eq!(EndpointType::Batch.as_str(), "batch");
     }
