@@ -57,12 +57,11 @@ type DynamoPoolRelayGlobalDiscovery struct {
 	URL string `json:"url"`
 
 	// Region is the region that the pool registers in, with no surrounding white
-	// space. A Global Discovery Service that finds pools through MCS takes their
-	// regions from MCS instead.
-	// +optional
+	// space. The Global Discovery Service lists the pool in this region.
+	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:XValidation:rule=`self == self.trim() && !self.matches(r'^[\x1c-\x1f]|[\x1c-\x1f]$')`,message="region must not have surrounding whitespace"
-	Region string `json:"region,omitempty"`
+	Region string `json:"region"`
 
 	// Frontends are the HTTP(S) URLs that Global Routers send the pool's
 	// requests to, each absolute, with a host, and with no comma or surrounding

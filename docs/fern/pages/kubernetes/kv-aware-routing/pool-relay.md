@@ -116,10 +116,9 @@ spec:
 - `url` is the root of the Global Discovery Service, and is required. The API server accepts only
   an absolute `http` or `https` URL with a host. The Relay parses the URL again when it starts, and
   does not start with one that it cannot parse, such as a URL with a port above 65535.
-- `region` is the region that the pool registers in, and is optional. Only a Global Discovery
-  Service run with `--pool-discovery registrations` reads it; with MCS, it finds each pool's region
-  through MCS. When set, it cannot be empty or start or end with white space. This version of the
-  Relay still needs a region to register, and does not start without one.
+- `region` is the region that the pool registers in, and is required. The Global Discovery Service
+  lists the pool in this region in every pool discovery mode. It cannot be empty or start or end
+  with white space.
 - `frontends` are the HTTP(S) URLs that Global Routers send the pool's requests to. Only a Global
   Discovery Service run with `--pool-discovery registrations` needs them; with MCS, it finds the
   frontends through the imported frontend Services. The API server accepts only absolute `http` and

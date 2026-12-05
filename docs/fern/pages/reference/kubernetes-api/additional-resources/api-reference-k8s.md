@@ -795,7 +795,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `url` _string_ | URL is the root of the Global Discovery Service, an absolute HTTP(S) URL with<br />a host. |  | Required: \{\} <br /> |
-| `region` _string_ | Region is the region that the pool registers in, with no surrounding white<br />space. A Global Discovery Service that finds pools through MCS takes their<br />regions from MCS instead. |  | MinLength: 1 <br />Optional: \{\} <br /> |
+| `region` _string_ | Region is the region that the pool registers in, with no surrounding white<br />space. The Global Discovery Service lists the pool in this region. |  | MinLength: 1 <br />Required: \{\} <br /> |
 | `frontends` _string array_ | Frontends are the HTTP(S) URLs that Global Routers send the pool's<br />requests to, each absolute, with a host, and with no comma or surrounding<br />white space. Only a Global Discovery Service that takes pools from<br />registrations, rather than from MCS, needs them. |  | MaxItems: 16 <br />items:MaxLength: 512 <br />Optional: \{\} <br /> |
 
 
