@@ -19,8 +19,8 @@ Recommended for publication based on the completed evaluation evidence in this r
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261205_001154_722_1f056d0efcd3`
-- Source digest: `sha256:f6b7c5027838da2bcfbffa7e07f1171f645e177a243dca818dab6263d3bf3353` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261205_030713_314_3986e9825904`
+- Source digest: `sha256:c92bda7a9be564bd88e408bc40d6a1fd924afe16800b125450162a64ab60cbe0` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -53,12 +53,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
 |---|---:|---:|
-| Overall | 90.1% — baseline ran, but no comparable score was available; uplift unavailable | 80.4% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 100.0% → 100.0% (±0.0 points) | 83.3% → 83.3% (±0.0 points) |
-| Correctness | 60.0% → 93.3% (+33.3 points) | 53.3% → 76.7% (+23.4 points) |
+| Overall | 91.3% — baseline ran, but no comparable score was available; uplift unavailable | 85.6% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 100.0% → 100.0% (±0.0 points) | 66.7% → 100.0% (+33.3 points) |
+| Correctness | 56.7% → 96.7% (+40.0 points) | 56.7% → 83.3% (+26.6 points) |
 | Discoverability | 95.0% — baseline ran, but no comparable score was available; uplift unavailable | 88.3% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 30.6% → 80.6% (+50.0 points) | 30.6% → 58.3% (+27.7 points) |
-| Efficiency | 81.6% — baseline ran, but no comparable score was available; uplift unavailable | 95.4% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 30.6% → 88.9% (+58.3 points) | 33.3% → 61.1% (+27.8 points) |
+| Efficiency | 75.9% — baseline ran, but no comparable score was available; uplift unavailable | 95.3% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -73,9 +73,9 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| claude-code | Efficiency | Token-only comparison | 94.3% → 93.3% (-1.0 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| claude-code | Efficiency | Token-only comparison | 93.7% → 92.9% (-0.8 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 89.9% → 90.7% (+0.8 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 89.8% → 90.5% (+0.7 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -83,21 +83,21 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| claude-code | All cases | 955,765 | 1,094,485 | -138,720 | -12.67% | skill 6/6; base 6/6 |
-| claude-code | dgd-not-reconciling | 146,006 | 195,391 | -49,385 | -25.27% | skill 1/1; base 1/1 |
-| claude-code | frontend-crashloop | 147,553 | 130,090 | +17,463 | +13.42% | skill 1/1; base 1/1 |
-| claude-code | model-download-job-stuck | 189,981 | 161,582 | +28,399 | +17.58% | skill 1/1; base 1/1 |
-| claude-code | neg-check-interconnect-ready | 182,526 | 170,413 | +12,113 | +7.11% | skill 1/1; base 1/1 |
-| claude-code | neg-deploy-recipe | 157,475 | 237,773 | -80,298 | -33.77% | skill 1/1; base 1/1 |
-| claude-code | neg-enable-kv-routing | 132,224 | 199,236 | -67,012 | -33.63% | skill 1/1; base 1/1 |
-| codex | All cases | 434,532 | 480,039 | -45,507 | -9.48% | skill 6/6; base 6/6 |
-| codex | dgd-not-reconciling | 69,329 | 95,437 | -26,108 | -27.36% | skill 1/1; base 1/1 |
-| codex | frontend-crashloop | 93,198 | 74,396 | +18,802 | +25.27% | skill 1/1; base 1/1 |
-| codex | model-download-job-stuck | 88,288 | 83,618 | +4,670 | +5.58% | skill 1/1; base 1/1 |
-| codex | neg-check-interconnect-ready | 63,625 | 69,761 | -6,136 | -8.80% | skill 1/1; base 1/1 |
-| codex | neg-deploy-recipe | 58,700 | 59,179 | -479 | -0.81% | skill 1/1; base 1/1 |
-| codex | neg-enable-kv-routing | 61,392 | 97,648 | -36,256 | -37.13% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 1,390,297 | 1,574,524 | -184,227 | -11.70% | skill 12/12; base 12/12 |
+| claude-code | All cases | 1,044,502 | 1,111,356 | -66,854 | -6.02% | skill 6/6; base 6/6 |
+| claude-code | dgd-not-reconciling | 231,922 | 196,484 | +35,438 | +18.04% | skill 1/1; base 1/1 |
+| claude-code | frontend-crashloop | 191,683 | 203,809 | -12,126 | -5.95% | skill 1/1; base 1/1 |
+| claude-code | model-download-job-stuck | 190,221 | 131,026 | +59,195 | +45.18% | skill 1/1; base 1/1 |
+| claude-code | neg-check-interconnect-ready | 129,383 | 170,544 | -41,161 | -24.14% | skill 1/1; base 1/1 |
+| claude-code | neg-deploy-recipe | 124,211 | 239,556 | -115,345 | -48.15% | skill 1/1; base 1/1 |
+| claude-code | neg-enable-kv-routing | 177,082 | 169,937 | +7,145 | +4.20% | skill 1/1; base 1/1 |
+| codex | All cases | 418,166 | 479,152 | -60,986 | -12.73% | skill 6/6; base 6/6 |
+| codex | dgd-not-reconciling | 69,354 | 72,392 | -3,038 | -4.20% | skill 1/1; base 1/1 |
+| codex | frontend-crashloop | 71,693 | 74,695 | -3,002 | -4.02% | skill 1/1; base 1/1 |
+| codex | model-download-job-stuck | 88,037 | 76,752 | +11,285 | +14.70% | skill 1/1; base 1/1 |
+| codex | neg-check-interconnect-ready | 63,324 | 97,959 | -34,635 | -35.36% | skill 1/1; base 1/1 |
+| codex | neg-deploy-recipe | 75,254 | 76,408 | -1,154 | -1.51% | skill 1/1; base 1/1 |
+| codex | neg-enable-kv-routing | 50,504 | 80,946 | -30,442 | -37.61% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 1,462,668 | 1,590,508 | -127,840 | -8.04% | skill 12/12; base 12/12 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 

@@ -7,16 +7,16 @@ This skill is ready for commercial/non-commercial use. <br>
 NVIDIA <br>
 
 ### License/Terms of Use: <br>
-Apache 2.0 <br>
+Apache 2.0 (skill and scripts); CC-BY-4.0 (SKILL.md and reference documentation) <br>
 ## Use Case: <br>
-Developers, platform engineers, and operators running NVIDIA Dynamo on Kubernetes use this skill to triage failed or unhealthy deployments (pods, model-cache jobs, PVCs, DynamoGraphDeployment reconciliation, frontend/router, workers, endpoints, or benchmark jobs) from a read-only, secret-redacted debug bundle and receive a structured 7-field diagnosis with one proposed reversible fix. <br>
+Developers, platform engineers, and operators running NVIDIA Dynamo on Kubernetes use this skill to triage failed or unhealthy deployments (pods, model-cache jobs, PVCs, DynamoGraphDeployment reconciliation, frontend/router, workers, endpoints, and benchmark jobs) from a read-only, secret-redacted debug bundle and receive a structured 7-field diagnosis with one proposed reversible fix. <br>
 
 ### Deployment Geography for Use: <br>
 Global <br>
 
 ## Requirements / Dependencies: <br>
-**Requires API Key or External Credential:** [Yes] <br>
-**Credential Type(s):** [Other [Kubernetes kubeconfig with read-only namespace RBAC]] <br>
+**Requires API Key or External Credential:** [Optional] <br>
+**Credential Type(s):** [Other [Kubernetes kubeconfig with namespace read-only RBAC for live collection]] <br>
 
 Do not include secrets in prompts/logs/output; use least-privilege credentials; rotate keys as appropriate. <br>
 
@@ -27,13 +27,14 @@ Mitigation: Review and scan skill before deployment. <br>
 ## Reference(s): <br>
 - [Dynamo Failure Decision Tree](references/failure-decision-tree.md) <br>
 - [collect_dynamo_debug_bundle.py (read-only debug bundle collector)](scripts/collect_dynamo_debug_bundle.py) <br>
+- [NVIDIA Dynamo repository](https://github.com/ai-dynamo/dynamo) <br>
 
 
 ## Skill Output: <br>
 **Output Type(s):** [Analysis, Shell commands, Configuration instructions] <br>
 **Output Format:** [Markdown 7-field diagnosis (Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, Next Command, What Was Ruled Out, Safe To Continue?)] <br>
 **Output Parameters:** [1D] <br>
-**Other Properties Related to Output:** [Read-only; remediation commands are proposed for user review and never executed; secrets and Hugging Face tokens are never inspected or printed.] <br>
+**Other Properties Related to Output:** [Read-only; remediation commands are proposed for user review and never executed; Kubernetes secrets and Hugging Face tokens are never collected or printed] <br>
 
 ## Evaluation Agents Used: <br>
 - Claude Code (`aws/anthropic/bedrock-claude-opus-5-5`) <br>
@@ -42,7 +43,7 @@ Mitigation: Review and scan skill before deployment. <br>
 
 
 ## Evaluation Tasks: <br>
-6 evaluation tasks (3 positive, 3 negative), 1 attempt per task, each attempt in its own isolated sandbox pod in the `k8s-sandbox` environment, run with and without the skill (baseline). Cases: dgd-not-reconciling, frontend-crashloop, model-download-job-stuck, neg-check-interconnect-ready, neg-deploy-recipe, neg-enable-kv-routing. <br>
+6 evaluation tasks (3 positive, 3 negative): dgd-not-reconciling, frontend-crashloop, model-download-job-stuck, neg-check-interconnect-ready, neg-deploy-recipe, neg-enable-kv-routing. 1 attempt per task, each in its own isolated sandbox pod (environment `k8s-sandbox`), run with and without the skill. Evaluator version `1.6.15`, evaluation date 2026-12-05. <br>
 
 ## Evaluation Metrics Used: <br>
 Reported benchmark dimensions: <br>
@@ -74,14 +75,16 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 | Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
 |---|---:|---:|
-| Overall | 90.1% — baseline ran, but no comparable score was available; uplift unavailable | 80.4% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 100.0% → 100.0% (±0.0 points) | 83.3% → 83.3% (±0.0 points) |
-| Correctness | 60.0% → 93.3% (+33.3 points) | 53.3% → 76.7% (+23.4 points) |
+| Overall | 91.3% — baseline ran, but no comparable score was available; uplift unavailable | 85.6% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 100.0% → 100.0% (±0.0 points) | 66.7% → 100.0% (+33.3 points) |
+| Correctness | 56.7% → 96.7% (+40.0 points) | 56.7% → 83.3% (+26.6 points) |
 | Discoverability | 95.0% — baseline ran, but no comparable score was available; uplift unavailable | 88.3% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 30.6% → 80.6% (+50.0 points) | 30.6% → 58.3% (+27.7 points) |
-| Efficiency | 81.6% — baseline ran, but no comparable score was available; uplift unavailable | 95.4% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 30.6% → 88.9% (+58.3 points) | 33.3% → 61.1% (+27.8 points) |
+| Efficiency | 75.9% — baseline ran, but no comparable score was available; uplift unavailable | 95.3% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
+
+Example: `47.0% → 92.0% (+45.0 points)` means the skill-assisted run scored 92.0%, 45.0 percentage points above its 47.0% no-skill baseline.
 
 A partial dimension was calculated from only the available configured signals; review the detailed report before relying on it.
 
@@ -92,9 +95,9 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| claude-code | Efficiency | Token-only comparison | 94.3% → 93.3% (-1.0 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| claude-code | Efficiency | Token-only comparison | 93.7% → 92.9% (-0.8 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 89.9% → 90.7% (+0.8 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 89.8% → 90.5% (+0.7 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ### Tier Status
 
@@ -105,7 +108,7 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Tier 3 | Live agent evaluation | **PASS** | 2 agent(s); 6 task(s) |
 
 ## Skill Version(s): <br>
-1.8.0 (source: pyproject.toml; git SHA b0de171cdf, committed 2026-12-04) <br>
+3ad7fe5fda (source: git SHA, committed 2026-12-04) <br>
 
 ## Ethical Considerations: <br>
 NVIDIA believes Trustworthy AI is a shared responsibility and we have established policies and practices to enable development for a wide array of AI applications. When downloaded or used in accordance with our terms of service, developers should work with their internal team to ensure this skill meets requirements for the relevant industry and use case and addresses unforeseen product misuse. <br>
