@@ -605,6 +605,57 @@ def test_engine_failure_emits_error_and_failed_response_done(
     assert types.index("error") < types.index("response.done")
 
 
+@pytest.mark.parametrize(
+    "command, response_started",
+    [("commit", False), ("heartbeat", False), ("heartbeat", True)],
+    ids=["commit_rejected", "heartbeat_rejected", "heartbeat_rejected_after_response"],
+)
+def test_command_submission_failure_ends_the_response(
+    monkeypatch, command, response_started
+):
+    engine = _FakeEngine(hang=True, max_sessions=1)
+    handler = _make_handler(engine)
+    response_seen = asyncio.Event()
+
+    async def reject_command(session, **kwargs):
+        if response_started:
+            await response_seen.wait()
+        raise DuplexSessionError("command queue is full", code="engine_backpressure")
+
+    monkeypatch.setattr(_FakeSession, command, reject_command)
+    events = [
+        {"type": "input_audio_buffer.append", "audio": _audio_b64()},
+        {"type": "input_audio_buffer.commit"},
+    ]
+
+    async def scenario():
+        out = []
+        async for event in handler.generate(_iter(events), _FakeContext()):
+            out.append(event)
+            if event["type"] == "response.created":
+                response_seen.set()
+        return out
+
+    out = asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+    if response_started:
+        assert [e["type"] for e in out] == [
+            "response.created",
+            "error",
+            "response.done",
+        ]
+        assert out[-1]["response"]["id"] == out[0]["response"]["id"]
+        assert out[-1]["response"]["status"] == "failed"
+        error = out[1]
+        assert ("cancel_response",) in engine.sessions[0].commands
+    else:
+        assert [e["type"] for e in out] == ["error"]
+        error = out[0]
+    assert error["error"]["code"] == "omni_generation_error"
+    assert "command queue is full" in error["error"]["message"]
+    assert engine.sessions[0].closed
+    assert handler.reserve_slot()
+
+
 def test_session_closed_before_response_reports_an_error():
     # The commit gets an error even though no response was created; there is
     # no response.done because the client never saw response.created.

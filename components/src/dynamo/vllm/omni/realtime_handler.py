@@ -54,6 +54,7 @@ from vllm_omni.engine.duplex.events import (
     TextDelta,
     TranscriptDelta,
 )
+from vllm_omni.engine.duplex.messages import DuplexSessionError
 
 from dynamo._core import Context
 
@@ -325,13 +326,18 @@ class SessionConnection:
     async def run_turn(self, session: Any) -> None:
         """Commit the turn, forward its answer, then close its session."""
         self._commit_sent = True
-        # Without server VAD the session answers a commit only when asked.
-        await session.commit(create_response=True)
-        # Commands run in order and a responding commit emits ``response.created``,
-        # so once this is acknowledged a commit without a response has been answered.
-        await session.heartbeat()
-        await self.wait_turn_done()
-        await self.close_session()
+        try:
+            # Without server VAD the session answers a commit only when asked.
+            await session.commit(create_response=True)
+            # Commands run in order and a responding commit emits ``response.created``,
+            # so once this is acknowledged a commit without a response has been answered.
+            await session.heartbeat()
+            await self.wait_turn_done()
+        except DuplexSessionError as exc:
+            await self.fail_response(str(exc))
+            raise SessionUnavailable from exc
+        finally:
+            await self.close_session()
 
     async def wait_turn_done(self) -> None:
         """Wait until the turn's commit is answered or the context stops."""
