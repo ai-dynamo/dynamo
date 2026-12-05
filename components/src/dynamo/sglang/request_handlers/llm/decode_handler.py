@@ -689,10 +689,15 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 ),
             }
         else:
-            # OpenAI request format
+            # OpenAI request format. ``max_completion_tokens`` replaces the
+            # deprecated ``max_tokens`` for chat and wins when both are set, as
+            # in the frontend and SGLang's own OpenAI server.
+            max_new_tokens = request.get("max_completion_tokens")
+            if max_new_tokens is None:
+                max_new_tokens = request.get("max_tokens")
             param_mapping = {
                 "n": request.get("n"),
-                "max_new_tokens": request.get("max_tokens"),
+                "max_new_tokens": max_new_tokens,
                 "min_new_tokens": request.get("min_tokens"),
                 **_sampling_option_params(request),
                 **_openai_stop_sampling_params(request),
