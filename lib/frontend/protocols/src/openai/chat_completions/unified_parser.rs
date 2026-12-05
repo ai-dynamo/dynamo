@@ -1027,7 +1027,7 @@ fn detect_prefill_with(
 ) -> anyhow::Result<UnifiedParserStartingState> {
     match family {
         "qwen3" | "deepseek_v4" | "deepseek_v41" | "glm47" | "kimi_k2" | "minimax_m3"
-        | "nemotron_v3" | "hermes" => {
+        | "nemotron_v3" | "hermes" | "hy_v4" => {
             let (opener_marker, closer_marker) = reasoning_marker_pair(family)
                 .expect("think-marker families have a configured reasoning pair");
             let marker_position = |marker: &str| {
@@ -1149,6 +1149,7 @@ fn reasoning_marker_pair(family: &str) -> Option<(&'static str, &'static str)> {
         "qwen3" | "deepseek_v4" | "deepseek_v41" | "glm47" | "kimi_k2" | "nemotron_v3"
         | "hermes" => Some(("<think>", "</think>")),
         "gemma4" => Some(("<|channel>", "<channel|>")),
+        "hy_v4" => Some(("<think:opensource>", "</think:opensource>")),
         _ => None,
     }
 }
@@ -6967,6 +6968,26 @@ pub(crate) mod tests {
             "a leading closer with no prior opener means the prompt pre-opened reasoning, \
              regardless of a later model-opened thought"
         );
+    }
+
+    #[test]
+    fn hy_v4_batch_reparse_reads_prompt_state_from_the_output() {
+        for (content, expected) in [
+            (
+                "plan</think:opensource>answer",
+                UnifiedParserStartingState::Reasoning,
+            ),
+            (
+                "an answer the stream already split",
+                UnifiedParserStartingState::Response,
+            ),
+        ] {
+            assert_eq!(
+                detect_prefill("hy_v4", content).unwrap(),
+                expected,
+                "{content}"
+            );
+        }
     }
 
     #[test]
