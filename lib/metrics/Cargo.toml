@@ -13,7 +13,7 @@ repository.workspace = true
 
 [dependencies]
 dynamo-env-names = { workspace = true }
-dynamo-error = { workspace = true }
+dynamo-error = { workspace = true, features = ["http"] }
 
 anyhow = { workspace = true }
 once_cell = { version = "1" }
