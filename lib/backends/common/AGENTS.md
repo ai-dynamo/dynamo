@@ -15,6 +15,14 @@ drives one of two engine traits, selected by request modality:
   contract is modality-neutral: a new media modality is a new
   `RawEngine`, not a new framework path.
 
+A third trait is experimental and has no compatibility guarantee:
+
+- `ActionEngine` (`experimental::action_engine`) — robot action policies.
+  `generate` takes one bidirectional stream of opaque `ActionFrame`s per
+  client session and yields `ActionResponse`s; the engine owns the session
+  protocol. Only the direct-mode host (`direct.rs`) serves it: it dispatches
+  sessions in-process, with no adapter. A `Worker` rejects one.
+
 `Worker` registration honours `WorkerConfig.model_input`: `LLMEngine`
 requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.
 `endpoint_types` parses `images`/`videos`/`audios` (→ `ModelType`) for
@@ -220,6 +228,24 @@ aggregates it when present. `usage(prompt, completion)` computes
   or mixins between an engine trait and a concrete backend. A new media
   modality is a new `RawEngine`, not a new trait or a new `EngineKind`
   variant.
+
+  `EngineKind` is public and `#[non_exhaustive]`: a `DirectEngineFactory`
+  returns one, so it is how an engine of any kind reaches the direct-mode
+  host. The two hosts share the enum and each serves a subset: `Worker`
+  serves `Llm` and `Raw` (it is built with `new` or `new_raw`, so it never
+  holds another kind), and the direct-mode host serves `Llm` and `Action`.
+  A host rejects a kind it does not serve as a configuration error
+  (`validate_model_input`, `validate_direct_engine`), and the forwarders
+  carry an arm for every kind. That is deliberate: one enum is the one
+  place a kind is added, and a host starts serving another kind without a
+  second type.
+
+  An experimental engine kind is the exception to "not a new trait or
+  variant": its trait is a submodule of `experimental.rs`, imported by
+  name, with no compatibility guarantee, and it has its own `EngineKind`
+  variant until it is ready to join `engine.rs`. This follows the router's
+  `plugins::experimental` convention
+  ([`lib/router/kv-router/AGENTS.md`](../../router/kv-router/AGENTS.md)).
 
   **Why the two traits repeat the lifecycle signatures (no shared
   `LifecycleEngine` supertrait):** Python expresses "shared lifecycle,
@@ -561,7 +587,8 @@ Also available: `testing::mock_context()` and
 | `metrics.rs` | `EngineMetrics` (capability handle passed to `setup_metrics` — `add_expfmt_callback` for foreign registries + precomputed `auto_labels` for FFI). `LifecycleGauges` (framework-owned `cleanup_time` / `drain_time` / `model_load_time`). `ComponentGauges` (per-rank `total_blocks` / `gpu_cache_usage_percent` / `kv_cache_hit_rate`; seeded at construction). |
 | `snapshot_publisher.rs` | `SnapshotPublisher` — single push surface. `publish(dp_rank, ComponentSnapshot)` fans out inline to `ComponentGauges` and per-rank `WorkerMetricsPublisher`. |
 | `publisher.rs` | `setup_publishers` — constructs `KvEventPublisher`s + `SnapshotPublisher` from engine bindings; owned by `Worker` until shutdown. |
-| `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` lives here. |
+| `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` and the public `EngineKind` live here. |
+| `experimental.rs` | Experimental APIs with no compatibility guarantee, one submodule each. `action_engine` holds the `ActionEngine` trait and re-exports its frame types. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
 | `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
 | `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value), its parser, and `resolve_structural_tag`. |
