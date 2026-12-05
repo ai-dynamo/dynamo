@@ -186,7 +186,7 @@ func SyncResource[T client.Object](ctx context.Context, r Reconciler, parentReso
 	err = r.Get(ctx, types.NamespacedName{Name: resourceName, Namespace: resourceNamespace}, oldResource)
 	oldResourceIsNotFound := errors.IsNotFound(err)
 	if err != nil && !oldResourceIsNotFound {
-		r.GetRecorder().Eventf(resource, nil, corev1.EventTypeWarning, fmt.Sprintf("Get%s", resourceType), "Get", "Failed to get %s %s: %s", resourceType, resourceNamespace, err)
+		recordResourceEvent(r, resource, corev1.EventTypeWarning, fmt.Sprintf("Get%s", resourceType), "Get", "Failed to get %s %s: %s", resourceType, resourceNamespace, err)
 		logs.Error(err, "Failed to get resource.")
 		return
 	}
@@ -217,11 +217,11 @@ func SyncResource[T client.Object](ctx context.Context, r Reconciler, parentReso
 		err = r.Delete(ctx, oldResource, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion})
 		if err != nil {
 			logs.Error(err, fmt.Sprintf("Failed to delete %s.", resourceType))
-			r.GetRecorder().Eventf(oldResource, nil, corev1.EventTypeWarning, fmt.Sprintf("Delete%s", resourceType), "Delete", "Failed to delete %s %s: %s", resourceType, resourceNamespace, err)
+			recordResourceEvent(r, oldResource, corev1.EventTypeWarning, fmt.Sprintf("Delete%s", resourceType), "Delete", "Failed to delete %s %s: %s", resourceType, resourceNamespace, err)
 			return
 		}
 		logs.Info(fmt.Sprintf("%s deleted.", resourceType))
-		r.GetRecorder().Eventf(oldResource, nil, corev1.EventTypeNormal, fmt.Sprintf("Delete%s", resourceType), "Delete", "Deleted %s %s", resourceType, resourceNamespace)
+		recordResourceEvent(r, oldResource, corev1.EventTypeNormal, fmt.Sprintf("Delete%s", resourceType), "Delete", "Deleted %s %s", resourceType, resourceNamespace)
 		modified = true
 		return
 	}
@@ -364,7 +364,8 @@ func recordResourceEvent(
 	args ...any,
 ) {
 	if recorder := r.GetRecorder(); recorder != nil {
-		recorder.Eventf(object, nil, eventType, reason, action, messageFmt, args...)
+		// Cap the formatted note: errors in args can make it longer than the API server accepts.
+		recorder.Eventf(object, nil, eventType, reason, action, "%s", EventNote(fmt.Sprintf(messageFmt, args...)))
 	}
 }
 

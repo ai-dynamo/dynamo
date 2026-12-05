@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	dgdv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
@@ -4516,6 +4517,63 @@ var _ = Describe("DGDR Profiling Failure Attribution", func() {
 
 			// profilingPhase should remain unchanged
 			Expect(dgdr.Status.ProfilingPhase).Should(Equal(nvidiacomv1beta1.ProfilingPhaseInitializing))
+		})
+	})
+
+	Context("Profiler failure reported in the output ConfigMap", func() {
+		It("Should cap the Event note and keep the full message in the conditions", func() {
+			ctx := context.Background()
+			dgdr := &nvidiacomv1beta1.DynamoGraphDeploymentRequest{
+				Name: "test-dgdr-long-profiler-error", Namespace: envtestNamespace,
+				Spec: nvidiacomv1beta1.DynamoGraphDeploymentRequestSpec{
+					Model: "test-model", Backend: "vllm", AutoApply: new(false),
+				},
+			}
+			Expect(k8sClient.Create(ctx, dgdr)).Should(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, dgdr) }()
+			dgdr.Status.Phase = nvidiacomv1beta1.DGDRPhaseProfiling
+			Expect(k8sClient.Status().Update(ctx, dgdr)).Should(Succeed())
+
+			job := &batchv1.Job{
+				Name: getProfilingJobName(dgdr), Namespace: envtestNamespace,
+				Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "test", Image: "test"}}, RestartPolicy: corev1.RestartPolicyNever,
+				}}},
+			}
+			Expect(k8sClient.Create(ctx, job)).Should(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, job) }()
+			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+			Expect(k8sClient.Status().Update(ctx, job)).Should(Succeed())
+
+			// "profiling failed: " is 18 bytes, so the 1,024-byte cut falls inside a "€".
+			profilerError := strings.Repeat("€", 700)
+			outputCM := &corev1.ConfigMap{
+				Name: getOutputConfigMapName(dgdr), Namespace: envtestNamespace,
+				Data: map[string]string{"profiler_status": "failed", "profiler_error": profilerError},
+			}
+			Expect(k8sClient.Create(ctx, outputCM)).Should(Succeed())
+			defer func() { _ = k8sClient.Delete(ctx, outputCM) }()
+
+			_, err := reconciler.handleProfilingPhase(ctx, dgdr)
+			Expect(err).NotTo(HaveOccurred())
+
+			fullMessage := "profiling failed: " + profilerError
+			var updated nvidiacomv1beta1.DynamoGraphDeploymentRequest
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: dgdr.Name, Namespace: dgdr.Namespace}, &updated)).Should(Succeed())
+			Expect(updated.Status.Phase).Should(Equal(nvidiacomv1beta1.DGDRPhaseFailed))
+			for _, conditionType := range []string{nvidiacomv1beta1.ConditionTypeSucceeded, nvidiacomv1beta1.ConditionTypeProfiling} {
+				condition := meta.FindStatusCondition(updated.Status.Conditions, conditionType)
+				Expect(condition).NotTo(BeNil())
+				Expect(condition.Message).Should(Equal(fullMessage))
+			}
+
+			Expect(recorder.Events).Should(HaveLen(1))
+			note, found := strings.CutPrefix(<-recorder.Events, corev1.EventTypeWarning+" "+MessageProfilingCheckFailed+" ")
+			Expect(found).Should(BeTrue())
+			Expect(len(note)).Should(BeNumerically("<=", commonController.MaxEventNoteBytes))
+			Expect(utf8.ValidString(note)).Should(BeTrue())
+			Expect(strings.HasPrefix(fullMessage, note)).Should(BeTrue())
+			Expect(note).Should(HaveLen(1023))
 		})
 	})
 })
