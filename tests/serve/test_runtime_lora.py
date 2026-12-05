@@ -181,21 +181,11 @@ def _assert_chat(base_url, model, **kwargs):
         assert body["choices"][0]["message"]["content"]
 
 
-def _assert_error(response, status, model, *, streaming=False, frontend=False):
+def _assert_error(response, status, model):
     body = response.text
-    if streaming and not frontend:
-        assert response.status_code == 200, body
-        events = [line[6:] for line in body.splitlines() if line.startswith("data: ")]
-        assert events[-1] == "[DONE]"
-        errors = [
-            item["error"]
-            for event in events[:-1]
-            if "error" in (item := json.loads(event))
-        ]
-        assert len(errors) == 1
-        assert errors[0]["code"] == status
-    else:
-        assert response.status_code == status, body
+    # Adapter resolution errors precede HTTP 200, even for a streaming request.
+    assert response.status_code == status, body
+    assert response.json()["code"] == status
     assert model not in body
     assert "test provider private reference" not in body
 
@@ -273,13 +263,7 @@ def test_runtime_lora_plugin_serving_and_recovery(runtime_lora_server, request):
     ):
         for streaming in (False, True):
             with _request(base_url, model, stream=streaming) as response:
-                _assert_error(
-                    response,
-                    status,
-                    model,
-                    streaming=streaming,
-                    frontend=model.startswith("unknown/base|"),
-                )
+                _assert_error(response, status, model)
         _assert_chat(base_url, source_a)
 
     with _request(
@@ -289,7 +273,7 @@ def test_runtime_lora_plugin_serving_and_recovery(runtime_lora_server, request):
         stream=True,
         nvext={"annotations": ["request_id"] * 17},
     ) as response:
-        _assert_error(response, 404, ERROR_SOURCE_PREFIX + "missing", streaming=True)
+        _assert_error(response, 404, ERROR_SOURCE_PREFIX + "missing")
 
     _assert_chat(base_url, CHANGED_SOURCE)
     _assert_chat(base_url, source_b)
