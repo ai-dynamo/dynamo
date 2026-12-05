@@ -98,9 +98,8 @@ class RealtimeOmniHandler:
             else None
         )
         self.emit_transcript = emit_transcript
-        # Connections holding a session slot, capped at the engine's session
-        # limit. A connection keeps its slot between turns, when it has no
-        # engine session open.
+        # Connections holding a session slot, capped at the engine's session limit.
+        # A connection keeps its slot between turns, with no engine session open.
         limits = getattr(engine_client, "duplex_session_config", None)
         self.max_connections: int | None = getattr(limits, "max_sessions", None)
         self._connections = 0
@@ -206,9 +205,8 @@ class SessionConnection:
             pcm16 = decode_pcm16(audio_b64)
             if pcm16 is None:
                 if audio_b64:
-                    # A non-empty payload that decoded to nothing was rejected.
-                    # Say so: a silently dropped chunk leaves the client with a
-                    # session that completes and produces no audio.
+                    # A non-empty payload that decoded to nothing was rejected: say so,
+                    # or the session completes with no audio and no error.
                     await self.out.put(
                         realtime_events.invalid_request_error_event(
                             "invalid_audio",
@@ -286,10 +284,8 @@ class SessionConnection:
         self._commit_sent = True
         # Without server VAD the session answers a commit only when asked.
         await session.commit(create_response=True)
-        # The session handles commands in order, and a commit that starts a
-        # response emits ``response.created`` while it is handled. So when this
-        # heartbeat is acknowledged, a commit without a response has had its
-        # only answer (an error, or none).
+        # Commands run in order and a responding commit emits ``response.created``,
+        # so once this is acknowledged a commit without a response has been answered.
         await session.heartbeat()
         while not self._turn_done.is_set() and not self._context.is_stopped():
             await self._turn_done.wait()
@@ -307,9 +303,8 @@ class SessionConnection:
                 # session closes.
                 if self.answers_commit(event):
                     self._turn_done.set()
-            # The engine ended the session before the response finished: on
-            # engine death, or when a runtime failure closes it inside the
-            # engine. Both end the stream without an error event.
+            # The engine closed the session mid-response (engine death or a runtime
+            # failure); the stream ends without an error event.
             reason = getattr(session, "close_reason", None) or "closed"
             message = f"duplex session ended during the response: {reason}"
             await self.fail_response(message)
@@ -404,9 +399,8 @@ class SessionConnection:
                 ]
             message = f"response {response_id} ended with status {event.status}"
             logger.warning("realtime omni [%s]: %s", self._context.id(), message)
-            # The top-level ``error`` carries the message but no response id;
-            # ``response.done(status=failed)`` carries the id, so the client can
-            # correlate the failure and the response reaches a terminal state.
+            # The ``error`` lacks a response id; the failed ``response.done`` carries it
+            # so the client can correlate the failure and the response ends.
             failed = [self.response_failed_event(response_id)]
             if reported_error:
                 return failed

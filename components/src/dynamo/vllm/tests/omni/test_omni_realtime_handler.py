@@ -354,10 +354,8 @@ def test_session_output_modalities_forwarded_to_engine(session, default, expecte
 
 
 def test_turn_responses_forwarded_in_order():
-    # Two commits => two responses, in commit order and never interleaved. The
-    # second turn is already sent while the first response runs. Each turn
-    # gets a fresh session, so no turn sees another's history, and the fake's
-    # unacknowledged-playback refusal never applies.
+    # Two commits => two responses, in order and never interleaved, the second sent
+    # mid-response. Each turn gets a fresh session, so none sees another's history.
     engine = _FakeEngine()
     handler = _make_handler(engine)
     events = [
@@ -407,9 +405,8 @@ def test_turn_responses_forwarded_in_order():
 def test_engine_failure_emits_error_and_failed_response_done(
     session_kwargs, code, message
 ):
-    # A failed response surfaces a top-level `error` event (human readable, but
-    # no response_id) AND a terminal response.done(status=failed) so the
-    # in-progress response closes and is correlatable by response id.
+    # A failure sends a top-level `error` (no response_id) and a terminal
+    # response.done(status=failed) that closes the response by its id.
     handler = _make_handler(_FakeEngine(**session_kwargs))
     events = [
         {"type": "session.update", "session": {"model": MODEL_NAME}},
@@ -481,9 +478,8 @@ def test_session_capacity_rejection_ends_the_connection():
 
 
 def test_connection_keeps_its_slot_between_turns():
-    # With one engine session slot, a second connection is refused even while
-    # the first is between turns (it has no engine session open then), and the
-    # slot is free again once the first connection ends.
+    # With one session slot, a second connection is refused while the first is
+    # between turns, and the slot frees once the first connection ends.
     engine = _FakeEngine(max_sessions=1)
     handler = _make_handler(engine)
     turn = [
