@@ -271,14 +271,26 @@ async def test_wait_for_instances_by_runtime_data_returns_all_sorted_matches(
     await _register_leader(leader_other, "group-b")
     client = await resolver.endpoint(ENDPOINT_PATH).client()
 
-    for min_count in (2, 1):
-        worker_ids = await client.wait_for_instances_by_runtime_data(
-            SGLANG_WORKER_GROUP_ID_KEY,
-            "group-a",
-            min_count,
-            timeout_s=5.0,
-        )
-        assert worker_ids == sorted([leader_a_id, leader_b_id])
+    expected_ids = sorted([leader_a_id, leader_b_id])
+    worker_ids = await client.wait_for_instances_by_runtime_data(
+        SGLANG_WORKER_GROUP_ID_KEY,
+        "group-a",
+        2,
+        timeout_s=5.0,
+    )
+    assert worker_ids == expected_ids
+
+    # Each lookup starts a new watcher that sees the registered records one at
+    # a time, so min_count=1 may return before the second match arrives.
+    worker_ids = await client.wait_for_instances_by_runtime_data(
+        SGLANG_WORKER_GROUP_ID_KEY,
+        "group-a",
+        1,
+        timeout_s=5.0,
+    )
+    assert worker_ids
+    assert worker_ids == sorted(worker_ids)
+    assert set(worker_ids) <= set(expected_ids)
 
 
 @pytest.mark.asyncio
@@ -299,7 +311,7 @@ async def test_wait_for_instances_by_runtime_data_times_out_below_min_count(
             SGLANG_WORKER_GROUP_ID_KEY,
             "group-a",
             2,
-            timeout_s=0.1,
+            timeout_s=1.0,
         )
 
     with pytest.raises(ValueError, match="min_count must be positive"):
