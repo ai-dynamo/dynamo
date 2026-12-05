@@ -150,6 +150,19 @@ class QueuedRequestMetrics(
     var_decode_kv_tokens: float = 0.0
 
 
+class PrefillRequestTotals(
+    msgspec.Struct,
+    frozen=True,  # type: ignore[call-arg]
+    gc=False,
+):
+    """Per-rank cumulative totals for distinct requests that started prefill."""
+
+    # Monotonic time in nanoseconds identifying the scheduler lifetime on the host.
+    generation: int
+    requests: int
+    prompt_tokens: int
+
+
 class ForwardPassMetrics(
     msgspec.Struct,
     frozen=True,  # type: ignore[call-arg]
@@ -201,6 +214,11 @@ class ForwardPassMetrics(
     # step on their own, even if each rank counts its steps: equal ids are
     # read as one iteration.
     iteration_id: int | None = None
+
+    # Optional live totals. Prompt lengths include cached tokens and all
+    # chunks. Cumulative snapshots let readers skip frames without losing
+    # requests, while old publishers continue to send per-step metrics only.
+    prefill_request_totals: PrefillRequestTotals | None = None
 
     def is_idle(self) -> bool:
         """Whether both scheduled and queued work are empty."""

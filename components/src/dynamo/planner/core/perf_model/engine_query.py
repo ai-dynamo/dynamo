@@ -809,6 +809,8 @@ def _fpm_to_ais_dict(metrics: ForwardPassMetrics) -> dict[str, Any]:
         )
     if metrics.version == 0:
         payload["version"] = FPM_VERSION
+    # The request totals are consumed by Planner, not by the per-pass model.
+    payload.pop("prefill_request_totals", None)
     return payload
 
 
