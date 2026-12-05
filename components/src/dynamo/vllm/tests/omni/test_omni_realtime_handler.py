@@ -20,6 +20,7 @@ import pytest
 
 try:
     # Importing the omni package pulls omni_handler -> vllm_omni.
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
     from vllm_omni.engine.duplex.events import (
         AudioDelta,
         AudioDone,
@@ -478,6 +479,60 @@ def test_partial_audio_updates_preserve_settings_between_turns(
         assert ("update", patch) in engine.sessions[0].commands
 
 
+@pytest.mark.parametrize(
+    "open_session", [False, True], ids=["before_open", "while_open"]
+)
+@pytest.mark.parametrize(
+    "first_key, second_key",
+    list(
+        itertools.permutations(("output_audio_format", "response_format", "nested"), 2)
+    ),
+)
+def test_output_audio_format_spellings_replace_each_other(
+    open_session, first_key, second_key
+):
+    def settings(key, value):
+        return (
+            {"audio": {"output": {"format": value}}}
+            if key == "nested"
+            else {key: value}
+        )
+
+    engine = _FakeEngine()
+    handler = _make_handler(engine)
+    initial = settings(first_key, "pcm16")
+    patch = settings(second_key, "g711_ulaw")
+    append = {"type": "input_audio_buffer.append", "audio": _audio_b64()}
+    events = [
+        {"type": "session.update", "session": initial},
+        *([append] if open_session else []),
+        {"type": "session.update", "session": patch},
+        *([] if open_session else [append]),
+        {"type": "input_audio_buffer.commit"},
+        append,
+        {"type": "input_audio_buffer.commit"},
+    ]
+    out = asyncio.run(
+        asyncio.wait_for(_drive(handler, events, _FakeContext()), timeout=5)
+    )
+    assert not [e for e in out if e["type"] == "error"], out
+    assert [e["type"] for e in out].count("session.updated") == 2
+    assert [e["type"] for e in out].count("response.done") == 2
+    expected = DuplexSessionConfig.from_realtime(initial)
+    expected.apply_realtime_update(patch)
+    assert (
+        DuplexSessionConfig.from_realtime(engine.opened[1]).response_format
+        == expected.response_format
+    )
+    if first_key == "nested":
+        assert "format" not in engine.opened[1]["audio"]["output"]
+    else:
+        assert first_key not in engine.opened[1]
+    assert initial == settings(first_key, "pcm16")
+    if open_session:
+        assert ("update", patch) in engine.sessions[0].commands
+
+
 def test_refused_session_settings_are_not_stored():
     # vLLM-Omni refuses a negative tool result timeout. The update gets an error,
     # not session.updated, and the turn's session opens without it.
@@ -552,8 +607,6 @@ def test_each_update_waits_for_its_own_answer():
 
 
 def test_stopped_context_ends_an_update_the_engine_never_answers():
-    # The open session never answers the update; stopping the context still
-    # ends the connection, closes the session and frees the slot.
     engine = _FakeEngine(refuse_updates=True, reply_delay=60, max_sessions=1)
     handler = _make_handler(engine)
     context = _FakeContext()

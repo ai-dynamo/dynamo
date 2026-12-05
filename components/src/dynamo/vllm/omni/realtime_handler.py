@@ -606,6 +606,26 @@ def merge_session_settings(session: dict, patch: dict) -> dict:
     previous_extra, extra_patch = session.get("extra_body"), patch.get("extra_body")
     if isinstance(previous_extra, dict) and isinstance(extra_patch, dict):
         config["extra_body"] = {**previous_extra, **extra_patch}
+    output_patch = audio_patch.get("output") if isinstance(audio_patch, dict) else None
+    nested_format = (
+        output_patch.get("format") if isinstance(output_patch, dict) else None
+    )
+    flat_format = patch.get("output_audio_format") or patch.get("response_format")
+    if flat_format is not None or nested_format is not None:
+        for key in ("output_audio_format", "response_format"):
+            if key not in patch:
+                config.pop(key, None)
+        if not isinstance(output_patch, dict) or "format" not in output_patch:
+            audio = config.get("audio")
+            output = audio.get("output") if isinstance(audio, dict) else None
+            if (
+                isinstance(audio, dict)
+                and isinstance(output, dict)
+                and "format" in output
+            ):
+                output = dict(output)
+                output.pop("format")
+                config["audio"] = {**audio, "output": output}
     return config
 
 
