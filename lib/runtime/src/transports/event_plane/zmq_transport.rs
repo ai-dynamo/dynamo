@@ -1000,10 +1000,12 @@ mod tests {
 
     #[tokio::test]
     async fn publisher_applies_explicit_send_hwm() {
-        let pid = std::process::id();
+        // Inproc names live on the process-wide shared context, so a rerun in the
+        // same process must not reuse a name a previous run's socket may still hold.
+        let id = uuid::Uuid::new_v4();
         let topic = "explicit-send-hwm";
 
-        let endpoint = format!("inproc://dynamo-zmq-send-hwm-{pid}");
+        let endpoint = format!("inproc://dynamo-zmq-send-hwm-{id}");
         let (bounded, _) = ZmqPubTransport::bind_with_sndhwm(&endpoint, topic, 41)
             .await
             .unwrap();
@@ -1018,7 +1020,7 @@ mod tests {
             41
         );
 
-        let endpoint = format!("inproc://dynamo-zmq-send-hwm-default-{pid}");
+        let endpoint = format!("inproc://dynamo-zmq-send-hwm-default-{id}");
         let (default, _) = ZmqPubTransport::bind(&endpoint, topic).await.unwrap();
         assert_eq!(
             default
@@ -1050,7 +1052,7 @@ mod tests {
         );
 
         // Zero means "no limit" to ZMQ.
-        let unbounded = format!("inproc://dynamo-zmq-send-hwm-zero-{pid}");
+        let unbounded = format!("inproc://dynamo-zmq-send-hwm-zero-{id}");
         assert!(
             ZmqPubTransport::bind_with_sndhwm(&unbounded, topic, 0)
                 .await
@@ -1069,7 +1071,7 @@ mod tests {
 
     #[tokio::test]
     async fn single_consumer_applies_explicit_receive_hwm() {
-        let endpoint = format!("inproc://dynamo-zmq-explicit-hwm-{}", std::process::id());
+        let endpoint = format!("inproc://dynamo-zmq-explicit-hwm-{}", uuid::Uuid::new_v4());
         let topic = "explicit-hwm";
         let (_publisher, _) = ZmqPubTransport::bind(&endpoint, topic).await.unwrap();
 
@@ -1147,7 +1149,10 @@ mod tests {
 
     #[tokio::test]
     async fn single_consumer_preserves_wire_identity_and_exact_topic() {
-        let endpoint = format!("inproc://dynamo-zmq-single-consumer-{}", std::process::id());
+        let endpoint = format!(
+            "inproc://dynamo-zmq-single-consumer-{}",
+            uuid::Uuid::new_v4()
+        );
         let topic = "single-consumer";
         let (publisher, _) = ZmqPubTransport::bind(&endpoint, topic).await.unwrap();
         let mut stream = ZmqSubTransport::connect_single_consumer(&endpoint, topic)
@@ -1297,11 +1302,11 @@ mod tests {
             eprintln!("Skipping mixed IPv4/IPv6 subscriber test: {error}");
             return;
         }
-        let process = std::process::id();
+        let id = uuid::Uuid::new_v4();
         let (endpoint_a, endpoint_b) = if endpoint_a == "inproc" {
             (
-                format!("inproc://dynamo-zmq-dynamic-a-{process}"),
-                format!("inproc://dynamo-zmq-dynamic-b-{process}"),
+                format!("inproc://dynamo-zmq-dynamic-a-{id}"),
+                format!("inproc://dynamo-zmq-dynamic-b-{id}"),
             )
         } else {
             (endpoint_a.to_string(), endpoint_b.to_string())
@@ -1363,7 +1368,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_zmq_socket_pump_stops_with_last_owner() {
-        let endpoint = format!("inproc://dynamo-zmq-pump-lifetime-{}", std::process::id());
+        let endpoint = format!("inproc://dynamo-zmq-pump-lifetime-{}", uuid::Uuid::new_v4());
         let topic = "pump-lifetime";
 
         let (_publisher, _) = ZmqPubTransport::bind(&endpoint, topic).await.unwrap();
@@ -1429,7 +1434,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_zmq_socket_pump_continues_after_malformed_messages() {
-        let endpoint = format!("inproc://dynamo-zmq-malformed-{}", std::process::id());
+        let endpoint = format!("inproc://dynamo-zmq-malformed-{}", uuid::Uuid::new_v4());
         let topic = "malformed-test";
 
         let (publisher, _) = ZmqPubTransport::bind(&endpoint, topic).await.unwrap();
