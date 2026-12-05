@@ -114,10 +114,8 @@ class RequestHandler:
                     response_arr = output_tensor.to_bytes_array()
                 else:
                     if triton_dtype == "BF16":
-                        # NumPy has no bfloat16 dtype, so np.from_dlpack cannot
-                        # import a BF16 tensor. Read the same bytes as UINT16,
-                        # which also keeps to_host()'s DLPack copy off bfloat16;
-                        # numpy_to_dynamo_values sends BFloat16 as u16 bits.
+                        # NumPy has no bfloat16, so np.from_dlpack cannot import BF16.
+                        # Read the same bytes as UINT16; BFloat16 is sent as u16 bits.
                         output_tensor = TritonTensor(
                             TritonDataType.UINT16,
                             list(output_tensor.shape),
