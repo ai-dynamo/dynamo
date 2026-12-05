@@ -51,6 +51,7 @@ from tests.utils.payloads import (
     EmbeddingPayload,
     HttpErrorPayload,
     ToolCallingChatPayload,
+    VLLMEmbeddingMetricsPayload,
 )
 from tests.utils.structured_output import structured_output_validation_payloads
 
@@ -894,6 +895,14 @@ vllm_configs = {
                 repeat_count=1,
                 expected_log=[],
                 expected_response=["Generated 2 embeddings with dimension"],
+            ),
+            # Engine vllm:* metrics on the worker's system port (issue #18325).
+            VLLMEmbeddingMetricsPayload(
+                body={},
+                repeat_count=1,
+                expected_log=[],
+                expected_response=[],
+                min_num_requests=6,
             ),
         ],
     ),
