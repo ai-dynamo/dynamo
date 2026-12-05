@@ -268,7 +268,7 @@ impl Collector for WorkerMetricsCollector {
     }
 }
 
-pub(super) fn register_worker_metrics(
+pub(crate) fn register_worker_metrics(
     registry: &Registry,
     manager: Arc<ModelManager>,
 ) -> Result<(), prometheus::Error> {
