@@ -3031,6 +3031,7 @@ dependencies = [
  "dynamo-tokens",
  "fastrand",
  "flume",
+ "futures",
  "parking_lot",
  "prometheus",
  "rmp-serde",
