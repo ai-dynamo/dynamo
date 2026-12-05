@@ -21,7 +21,7 @@ import logging
 import os
 import re
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional, Protocol, Union
@@ -215,8 +215,8 @@ class TRTLLMEnginePauseController:
 
 
 class _Abortable(Protocol):
-    """Structural type for objects that support abort(). Satisfied by both
-    GenerationResult and _DeferredAbort."""
+    """Structural type for objects that support abort(). Satisfied by
+    GenerationResult, _DeferredAbort and _AbortableTask."""
 
     @property
     def finished(self) -> bool:
@@ -281,6 +281,20 @@ class _DeferredAbort:
             return
         self._generation_result.abort()
         logging.debug("Deferred abort: deferred path, engine abort fired")
+
+
+class _AbortableTask:
+    """An asyncio task that abort() cancels."""
+
+    def __init__(self, task: asyncio.Task) -> None:
+        self._task = task
+
+    @property
+    def finished(self) -> bool:
+        return self._task.done()
+
+    def abort(self) -> None:
+        self._task.cancel()
 
 
 @dataclass
@@ -1053,14 +1067,16 @@ class HandlerBase(BaseGenerativeHandler):
                 nvtx_stages = _nvtx.handler_stages(
                     self.disaggregation_mode.name.lower(), context.id()
                 )
-            async for chunk in self._generate_locally_impl(
-                request,
-                context,
-                embeddings,
-                ep_disaggregated_params,
-                nvtx_stages=nvtx_stages,
-            ):
-                yield chunk
+            async with AsyncExitStack() as slot:
+                async for chunk in self._generate_locally_impl(
+                    request,
+                    context,
+                    embeddings,
+                    ep_disaggregated_params,
+                    nvtx_stages=nvtx_stages,
+                    preprocess_slot=slot,
+                ):
+                    yield chunk
         finally:
             nvtx_stages.close()
             await self._mark_request_finished()
@@ -1072,6 +1088,7 @@ class HandlerBase(BaseGenerativeHandler):
         embeddings: Optional[Union[torch.Tensor, dict]] = None,
         ep_disaggregated_params: Optional[DisaggregatedParams] = None,
         nvtx_stages: Any = _nvtx.NO_STAGES,
+        preprocess_slot: Optional[AsyncExitStack] = None,
     ) -> AsyncGenerator[dict, None]:
         """
         Generate responses based on the disaggregation mode in the request.
@@ -1081,6 +1098,8 @@ class HandlerBase(BaseGenerativeHandler):
             context: Context object for cancellation handling
             embeddings: Optional tensor or dict containing embeddings for multimodal processing
             ep_disaggregated_params: Optional DisaggregatedParams from encode worker (full EPD flow)
+            preprocess_slot: Holds the request's preprocessing slot until the
+                request is submitted; the caller closes it when the request ends
         """
         global _decode_token_cap_warned
 
@@ -1155,6 +1174,15 @@ class HandlerBase(BaseGenerativeHandler):
             ep_disaggregated_params,
             epd_metadata,
         ) = self._setup_disaggregated_params_for_mode(request, ep_disaggregated_params)
+
+        if (
+            preprocess_slot is not None
+            and self.multimodal_processor is not None
+            and self._request_has_multimodal(request)
+        ):
+            # Decoded media is held until it is preprocessed, so take a
+            # preprocessing slot before decoding it.
+            await preprocess_slot.enter_async_context(self.engine.preprocess_slots)
 
         # Prepare input for generation (handles multimodal/text flows)
         processed_input = await self._prepare_input_for_generation(
@@ -1401,6 +1429,22 @@ class HandlerBase(BaseGenerativeHandler):
             generate_async = self.engine.llm.generate_async
             nvtx_stages.end_prepare()
             try:
+                if self._request_has_images(processed_input):
+                    # Preprocessing images, video or audio in generate_async blocks
+                    # the event loop, so preprocess them on a thread first. A stop
+                    # or shutdown meanwhile cancels the preprocessing.
+                    preprocessing = asyncio.create_task(
+                        self.engine.preprocess(
+                            processed_input, sampling_params, disaggregated_params
+                        )
+                    )
+                    async with self._cancellation_monitor(
+                        _AbortableTask(preprocessing), context
+                    ):
+                        generate_kwargs["inputs"] = await preprocessing
+                # The slot is given back once the inputs are preprocessed.
+                if preprocess_slot is not None:
+                    await preprocess_slot.aclose()
                 generation_result = generate_async(**generate_kwargs)
             except RequestError as e:
                 # The engine owns request validation, including its token budget.
