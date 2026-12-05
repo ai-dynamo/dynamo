@@ -163,3 +163,70 @@ async fn an_ended_stream_is_reopened_at_once_unless_it_delivered_nothing() {
     cancel.cancel();
     drt.shutdown();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_snapshot_failure_still_recovers_on_a_later_gap() {
+    let drt = DistributedRuntime::new(
+        Runtime::from_current().unwrap(),
+        DistributedConfig::process_local(),
+    )
+    .await
+    .unwrap();
+    let endpoint = drt.namespace("kv-transient-snapshot").unwrap();
+    let endpoint = endpoint.component("worker").unwrap().endpoint("generate");
+    let publisher = Arc::new(
+        KvEventPublisher::new_with_local_indexer(endpoint, 4, None, false, 0, None).unwrap(),
+    );
+
+    let clear_batch = |sequence| -> KvBatch {
+        Ok((
+            sequence,
+            KvEventBatch {
+                ts: 0.0,
+                events: vec![RawKvEvent::AllBlocksCleared { ownership: None }],
+                data_parallel_rank: Some(0),
+            },
+        ))
+    };
+    let initial = stream::iter([clear_batch(0), clear_batch(2)])
+        .chain(stream::pending())
+        .boxed();
+    let mut streams = [initial, stream::pending().boxed()].into_iter();
+    let (reloaded, mut reloaded_rx) = mpsc::unbounded_channel();
+    let snapshot_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts = snapshot_attempts.clone();
+    let calls = KvEventCalls {
+        subscribe: Box::new(move || Box::pin(future::ready(Ok(streams.next().unwrap())))),
+        snapshot: Box::new(move || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                Box::pin(future::ready(Err(tonic::Status::unavailable("transient"))))
+            } else {
+                reloaded.send(()).unwrap();
+                Box::pin(future::ready(Ok(KvSnapshot {
+                    stores: Vec::new(),
+                    next_sequence: 3,
+                    is_complete: true,
+                })))
+            }
+        }),
+    };
+
+    let cancel = CancellationToken::new();
+    let mut sources = grpc_kv_event_sources([(0, calls)], None, cancel.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let KvEventSource::Push { on_ready, .. } = sources.remove(0) else {
+        unreachable!("gRPC sources are push sources");
+    };
+    on_ready(publisher.clone()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(60), reloaded_rx.recv())
+        .await
+        .expect("a sequence gap after a transient snapshot failure must trigger reload")
+        .unwrap();
+    assert_eq!(snapshot_attempts.load(Ordering::SeqCst), 2);
+    cancel.cancel();
+    drt.shutdown();
+}

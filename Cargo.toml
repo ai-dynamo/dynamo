@@ -278,7 +278,7 @@ prost-types-v14 = { package = "prost-types", version = "0.14.3" }
 tonic-v14 = { package = "tonic", version = "0.14.6" }
 tonic-health-v14 = { package = "tonic-health", version = "0.14.6" }
 # TODO: switch back to a released `vllm-proto` once `GetKvSnapshot` is merged and published.
-vllm-proto = { git = "https://github.com/JulienDarve/vllm", rev = "06cb7c94fb42209524a15c92d96b152f4dc6f809" }
+vllm-proto = { git = "https://github.com/JulienDarve/vllm", rev = "4fef687fdcd64d6058e747c707a7a363419b11ab" }
 sglang-api-types = { version = "=0.1.1" }
 openengine = { version = "=0.2.2" }
 kube = { version = "2.0.1", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs", "runtime"] }

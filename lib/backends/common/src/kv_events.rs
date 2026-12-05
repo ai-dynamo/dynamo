@@ -89,15 +89,18 @@ pub async fn grpc_kv_event_sources(
     }
     let sources = opened
         .into_iter()
-        .map(|(dp_rank, mut snapshot, stream, calls)| {
+        .map(|(dp_rank, snapshot, stream, calls)| {
             let cancel = cancel.child_token();
+            let mut snapshot = Some(snapshot);
             KvEventSource::Push {
                 dp_rank,
                 on_ready: Box::new(move |publisher| {
                     let mut translator =
                         Translator::new(publisher.clone(), dp_rank, image_token_id);
                     // Before the worker registers: a router's first query must find these blocks.
-                    translator.load(snapshot.take(), false);
+                    if let Some(snapshot) = snapshot.take() {
+                        translator.load(snapshot, false);
+                    }
                     let feed = tokio::spawn(
                         cancel.run_until_cancelled_owned(translator.run(stream, calls)),
                     );
@@ -115,24 +118,30 @@ pub async fn grpc_kv_event_sources(
     Ok(Some(sources))
 }
 
+enum SnapshotOutcome {
+    Loaded(KvSnapshot),
+    Unavailable,
+    Failed,
+}
+
 /// Opens the rank's stream, then takes a snapshot of its cache: an engine's
 /// snapshot holds every batch it sent a subscriber before the call, so the
 /// stream has every later one.
 async fn open(
     calls: &mut KvEventCalls,
     dp_rank: u32,
-) -> Result<(Option<KvSnapshot>, KvBatchStream), tonic::Status> {
+) -> Result<(SnapshotOutcome, KvBatchStream), tonic::Status> {
     let batches = (calls.subscribe)().await?;
     let snapshot = match (calls.snapshot)().await {
         Ok(snapshot) => {
             if !snapshot.is_complete {
                 tracing::warn!(dp_rank, "The engine's KV snapshot is incomplete");
             }
-            Some(snapshot)
+            SnapshotOutcome::Loaded(snapshot)
         }
         Err(status) if status.code() == tonic::Code::Unimplemented => {
             tracing::info!(dp_rank, %status, "The engine serves no KV snapshot");
-            None
+            SnapshotOutcome::Unavailable
         }
         Err(status) if status.code() == tonic::Code::FailedPrecondition => {
             tracing::warn!(
@@ -141,15 +150,15 @@ async fn open(
                 "The engine keeps no KV snapshot, so a restarted sidecar cannot reload its KV \
                  blocks; set \"grpc_snapshot\": true in the engine's --kv-events-config"
             );
-            None
+            SnapshotOutcome::Unavailable
         }
         Err(status) => {
             tracing::warn!(dp_rank, %status, "KV snapshot failed; continuing without it");
-            None
+            SnapshotOutcome::Failed
         }
     };
     let batches = match &snapshot {
-        Some(snapshot) => {
+        SnapshotOutcome::Loaded(snapshot) => {
             let next = snapshot.next_sequence;
             // The batches the stream delivered while the snapshot was taken are in the snapshot.
             let is_in_snapshot =
@@ -158,7 +167,7 @@ async fn open(
                 .filter(move |batch| future::ready(!is_in_snapshot(batch)))
                 .boxed()
         }
-        None => batches,
+        SnapshotOutcome::Unavailable | SnapshotOutcome::Failed => batches,
     };
     Ok((snapshot, batches))
 }
@@ -225,8 +234,8 @@ struct Translator {
     worker: WorkerWithDpRank,
     /// The sequence number the next batch must have, once known.
     next_sequence: Option<u64>,
-    /// The engine served a snapshot for the stream being read, so it can serve another.
-    has_snapshot: bool,
+    /// Whether the engine can serve snapshots (false only on UNIMPLEMENTED / FAILED_PRECONDITION).
+    has_snapshot_support: bool,
 }
 
 impl Translator {
@@ -236,7 +245,7 @@ impl Translator {
                 .with_image_token_id(image_token_id),
             worker: WorkerWithDpRank::new(publisher.worker_id(), dp_rank),
             next_sequence: None,
-            has_snapshot: false,
+            has_snapshot_support: false,
             publisher,
         }
     }
@@ -271,8 +280,8 @@ impl Translator {
                         return;
                     }
                     delivered = true;
-                    // After a snapshot, a stream that skips a batch is lost, like one that ends.
-                    !is_next && self.has_snapshot
+                    // When snapshots are supported, a stream that skips a batch is lost, like one that ends.
+                    !is_next && self.has_snapshot_support
                 }
                 Some(Err(error)) => {
                     tracing::warn!(dp_rank, %error, "Failed to decode KV event batch");
@@ -287,7 +296,7 @@ impl Translator {
             }
             tracing::warn!(dp_rank, "KV event stream lost; reopening it");
             // At once only after a delivered batch and with no snapshot to reload: reloads are spaced.
-            let needs_wait = !delivered || self.has_snapshot;
+            let needs_wait = !delivered || self.has_snapshot_support;
             let Some(reopened) = self.reopen(&mut calls, needs_wait).await else {
                 return;
             };
@@ -330,11 +339,23 @@ impl Translator {
 
     /// Publishes a newly opened stream's snapshot, if it has one, after a clear of
     /// the worker's blocks when `needs_clear`. False once the publisher has stopped.
-    fn load(&mut self, snapshot: Option<KvSnapshot>, needs_clear: bool) -> bool {
-        self.next_sequence = snapshot.as_ref().map(|snapshot| snapshot.next_sequence);
-        self.has_snapshot = snapshot.is_some();
-        let Some(snapshot) = snapshot else {
-            return true;
+    fn load(&mut self, snapshot: SnapshotOutcome, needs_clear: bool) -> bool {
+        let snapshot = match snapshot {
+            SnapshotOutcome::Loaded(snapshot) => {
+                self.next_sequence = Some(snapshot.next_sequence);
+                self.has_snapshot_support = true;
+                snapshot
+            }
+            SnapshotOutcome::Unavailable => {
+                self.next_sequence = None;
+                self.has_snapshot_support = false;
+                return true;
+            }
+            SnapshotOutcome::Failed => {
+                self.next_sequence = None;
+                self.has_snapshot_support = true;
+                return true;
+            }
         };
         let blocks = snapshot.stores.iter().map(|store| match store {
             RawKvEvent::BlockStored { block_hashes, .. } => block_hashes.len(),
