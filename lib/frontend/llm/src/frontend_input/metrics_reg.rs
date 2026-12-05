@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Frontend Prometheus metric registration and scrape route, independent of the
-//! HTTP inference handlers.
+//! Frontend Prometheus metric registration, the scrape route, and the NVTX
+//! first-token hook on the request metrics, independent of the HTTP inference
+//! handlers.
 
 use std::{
     sync::{Arc, LazyLock},
