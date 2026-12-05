@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::mpsc;
 use std::time::Duration;
-use tokio_stream::StreamExt;
 
 use super::local_model::RoutingConstraints;
 use super::*;
@@ -2378,7 +2377,6 @@ fn inject_timing_from_tracker(
         .timing = Some(tracker.get_timing_info());
 }
 
-// TODO: can this reuse the stream conversion method in Client bindings?
 impl KvRouter {
     /// Helper method to process a request and create a Python async generator
     fn process_request_to_stream<'p>(
@@ -2398,38 +2396,24 @@ impl KvRouter {
             let (tx, rx) =
                 tokio::sync::mpsc::channel::<RsAnnotated<crate::PendingPy>>(response_buffer_size);
 
-            tokio::spawn(async move {
-                let mut stream = stream;
-                let mut first_item = true;
-
-                while let Some(mut response) = stream.next().await {
-                    if first_item {
-                        first_item = false;
-                        if let (Some(tracker), Some(data)) = (&tracker, &mut response.data) {
-                            inject_worker_id_from_tracker(data, tracker);
-                        }
-                    }
-
-                    // On the terminal chunk, finalize timing and attach it for the frontend.
-                    if let (Some(tracker), Some(data)) = (&tracker, &mut response.data)
-                        && data.finish_reason.is_some()
-                    {
-                        tracker.record_finish();
-                        inject_timing_from_tracker(data, tracker);
-                    }
-
-                    let response =
-                        response.map_data(|data| Ok(crate::PendingPy::EngineOutput(data)));
-                    let is_error = response.is_error();
-
-                    if tx.send(response).await.is_err() {
-                        break;
-                    }
-                    if is_error {
-                        break;
+            let mut first_item = true;
+            // The receiver going away is normal for a KV router stream, so it is not logged.
+            tokio::spawn(crate::pump_responses(stream, tx, move |response| {
+                if first_item {
+                    first_item = false;
+                    if let (Some(tracker), Some(data)) = (&tracker, &mut response.data) {
+                        inject_worker_id_from_tracker(data, tracker);
                     }
                 }
-            });
+
+                // On the terminal chunk, finalize timing and attach it for the frontend.
+                if let (Some(tracker), Some(data)) = (&tracker, &mut response.data)
+                    && data.finish_reason.is_some()
+                {
+                    tracker.record_finish();
+                    inject_timing_from_tracker(data, tracker);
+                }
+            }));
 
             Ok(crate::AsyncResponseStream::new(rx, false))
         })
