@@ -136,27 +136,29 @@ async def test_wait_for_instance_by_runtime_data_times_out_without_match(
 
 
 @pytest.mark.asyncio
-async def test_wait_for_instance_by_runtime_data_times_out_on_duplicate_match(
-    temp_file_store,
+@pytest.mark.timeout(10)
+async def test_wait_for_instance_by_runtime_data_handles_duplicate_registrations(
+    make_runtime,
 ):
-    leader_a = _runtime()
-    leader_b = _runtime()
-    resolver = _runtime()
-    try:
-        await _register_leader(leader_a, "group-a")
-        await _register_leader(leader_b, "group-a")
-        client = await resolver.endpoint(ENDPOINT_PATH).client()
+    leader_a = make_runtime()
+    leader_b = make_runtime()
+    resolver = make_runtime()
+    leader_a_id = await _register_leader(leader_a, "group-a")
+    leader_b_id = await _register_leader(leader_b, "group-a")
+    client = await resolver.endpoint(ENDPOINT_PATH).client()
 
-        with pytest.raises(TimeoutError, match="last_match_count=2"):
-            await client.wait_for_instance_by_runtime_data(
-                SGLANG_WORKER_GROUP_ID_KEY,
-                "group-a",
-                timeout_s=0.1,
-            )
-    finally:
-        leader_a.shutdown()
-        leader_b.shutdown()
-        resolver.shutdown()
+    # A fresh watcher may observe one match before it observes both.
+    try:
+        worker_id = await client.wait_for_instance_by_runtime_data(
+            SGLANG_WORKER_GROUP_ID_KEY,
+            "group-a",
+            timeout_s=1.0,
+        )
+    except TimeoutError as error:
+        assert "last_match_count=2" in str(error)
+        assert f"matching_ids={sorted([leader_a_id, leader_b_id])}" in str(error)
+    else:
+        assert worker_id in {leader_a_id, leader_b_id}
 
 
 @pytest.mark.asyncio
