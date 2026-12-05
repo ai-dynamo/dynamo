@@ -1,16 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Timing notes:
-# - Nightly run 33193163913 (H100 GPU-parallel stage, 2 slots, workers started
-#   together): kv_router_basic 137s, indexers_sync 129s,
+# Timing notes (nightly run 33193163913, H100, 2 slots, workers started together):
+# - kv_router_basic 137s, indexers_sync 129s,
 #   router_decisions_multiple_workers 120s, including process teardown.
-# - Workers now start one at a time (`wait_for_ready_before_next_launch`).
-#   router_decisions_multiple_workers on A100: 129-132s alone, 154-155s with two
-#   copies sharing GPU 0. The slowest worker was ready 68s after launch.
-# - Each worker gets a 180s health budget, so two workers need at most 360s,
-#   plus about 25s for fixtures, requests and teardown: inside the 420s markers.
-#   The disagg test starts three workers: at most 540s, inside its 600s marker.
+# - Workers start one at a time with a 180s budget each, so two workers need
+#   at most 360s plus about 25s of test run: inside the 420s markers.
 # These tests load a real model and can be slow/flaky when GPU resources are contended,
 # so we set explicit pytest timeouts to fail fast on hangs (see per-test markers below).
 import logging

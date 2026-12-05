@@ -57,9 +57,8 @@ class ManagedEngineProcessMixin:
     init_delay_seconds = 5
     init_delay_reason = "initialize before starting next worker"
     cleanup_delay_seconds = 2
-    # Launch each worker only after the previous one passes its health checks,
-    # so workers never initialize at the same time. Each worker then gets its
-    # full `process.timeout`; setup takes the sum of the workers' start times.
+    # Launch each worker only after the previous one passes its health checks;
+    # each then gets its full `process.timeout`, so setup times add up.
     wait_for_ready_before_next_launch = False
 
     def __enter__(self):
