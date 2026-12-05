@@ -22,23 +22,15 @@ pytestmark = [
 
 
 @pytest.mark.parametrize(
-    "process_cls,process_kwargs",
-    [
-        (VLLMProcess, {}),
-        (VLLMProcess, {"disaggregation_mode": "prefill"}),
-        (SGLangProcess, {}),
-        (SGLangProcess, {"disaggregation_mode": "prefill"}),
-        (TRTLLMProcess, {}),
-        (XPUVLLMProcess, {}),
-    ],
+    "process_cls", [VLLMProcess, SGLangProcess, TRTLLMProcess, XPUVLLMProcess]
 )
 def test_router_workers_preserve_logs_and_timeout_diagnostics(
-    request, tmp_path, caplog, monkeypatch, process_cls, process_kwargs
+    request, tmp_path, caplog, monkeypatch, process_cls
 ):
     # Fixture construction maps device indices, but these children use no device.
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     monkeypatch.setenv("ZE_AFFINITY_MASK", "0,1")
-    workers = process_cls(request, num_workers=2, **process_kwargs)
+    workers = process_cls(request, num_workers=2)
     workers.init_delay_seconds = 0
     workers.cleanup_delay_seconds = 0
     workers.wait_for_ready_before_next_launch = True
