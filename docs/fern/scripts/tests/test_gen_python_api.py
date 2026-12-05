@@ -718,6 +718,20 @@ def test_check_mode_flags_landing_page_drift(
     assert gen_python_api.main(["--fern-root", str(fern), "--check"]) == 1
 
 
+def test_check_mode_flags_crlf_page_and_write_restores_lf(
+    workspace: Path,
+    cached_discovery: list[api_discovery.Module],
+) -> None:
+    fern = workspace / "docs" / "fern"
+    assert gen_python_api.main(["--fern-root", str(fern)]) == 0
+    page = fern / "pages" / "reference" / "api" / "python" / "runtime.mdx"
+    lf = page.read_bytes()
+    page.write_bytes(lf.replace(b"\n", b"\r\n"))
+    assert gen_python_api.main(["--fern-root", str(fern), "--check"]) == 1
+    assert gen_python_api.main(["--fern-root", str(fern)]) == 0
+    assert page.read_bytes() == lf
+
+
 # ---------------------------------------------------------------------------
 # Cross-checks against the shipped tree
 # ---------------------------------------------------------------------------

@@ -85,7 +85,7 @@ repos:
       name: Check CustomFooter SITE_CSS mirrors main.css
       entry: python3 docs/fern/scripts/sync_site_css.py --check
       language: system
-      files: ^docs/fern/(main\.css|components/CustomFooter\.tsx|scripts/sync_site_css\.py)$
+      files: ^(docs/fern/(main\.css|components/CustomFooter\.tsx|scripts/sync_site_css\.py)|scripts/generated_output\.py)$
       pass_filenames: false
     - id: check-asset-paths
       name: Check docs asset paths are ones Fern rewrites
@@ -142,7 +142,7 @@ repos:
       name: Test the generated docs tables (gen_llms_tables.py, gen_nightly_selector.py)
       entry: pytest -c docs/fern/scripts/pytest.ini -p no:cacheprovider docs/fern/scripts/test_gen_llms_tables.py docs/fern/scripts/test_gen_nightly_selector.py
       language: python
-      files: ^docs/fern/(scripts/(gen_llms_tables|test_gen_llms_tables|gen_nightly_selector|test_gen_nightly_selector)\.py|scripts/pytest\.ini|components/releases\.data\.ts)$
+      files: ^(docs/fern/(scripts/(gen_llms_tables|test_gen_llms_tables|gen_nightly_selector|test_gen_nightly_selector)\.py|scripts/pytest\.ini|components/releases\.data\.ts)|scripts/generated_output\.py)$
       pass_filenames: false
       additional_dependencies:
         - pytest
@@ -155,7 +155,7 @@ repos:
       # The hook above proves the generator works; this one proves it was
       # run. Without it, editing releases.data.ts and forgetting to
       # regenerate leaves every committed generated span stale.
-      files: ^docs/fern/(scripts/gen_llms_tables\.py|components/releases\.data\.ts|pages/reference/general/.*\.mdx)$
+      files: ^(docs/fern/(scripts/gen_llms_tables\.py|components/releases\.data\.ts|pages/reference/general/.*\.mdx)|scripts/generated_output\.py)$
       pass_filenames: false
     - id: gen-llms-tables-determinism
       name: Check the generated docs tables are reproducible
@@ -163,7 +163,7 @@ repos:
       language: system
       # Triggers on the script itself as well as the generator and its inputs:
       # the reproducibility claim is only as good as the harness asserting it.
-      files: ^docs/fern/(scripts/(gen_llms_tables|check_llms_tables_determinism)\.(py|sh)|components/releases\.data\.ts|pages/reference/general/.*\.mdx)$
+      files: ^(docs/fern/(scripts/(gen_llms_tables|check_llms_tables_determinism)\.(py|sh)|components/releases\.data\.ts|pages/reference/general/.*\.mdx)|scripts/generated_output\.py)$
       pass_filenames: false
     - id: gen-recipe-nav
       name: Regenerate the Recipes sidebar, provider filter, and card order from the catalog
@@ -175,7 +175,7 @@ repos:
       # so two recipe PRs that merge cleanly cannot leave main stale.
       entry: python docs/fern/scripts/gen_recipe_nav.py
       language: python
-      files: ^docs/fern/(index\.yml|components/RecipeStyles\.tsx|pages/recipes/(_catalog/.*|model-recipes/overview\.mdx)|scripts/gen_recipe_nav\.py)$
+      files: ^(docs/fern/(index\.yml|components/RecipeStyles\.tsx|pages/recipes/(_catalog/.*|model-recipes/overview\.mdx)|scripts/gen_recipe_nav\.py)|scripts/generated_output\.py)$
       pass_filenames: false
       additional_dependencies:
         - pyyaml
@@ -183,7 +183,7 @@ repos:
       name: Test the Recipes sidebar generator (gen_recipe_nav.py)
       entry: pytest -c docs/fern/scripts/pytest.ini -p no:cacheprovider docs/fern/scripts/test_gen_recipe_nav.py
       language: python
-      files: ^docs/fern/(scripts/(gen_recipe_nav|test_gen_recipe_nav)\.py|scripts/pytest\.ini)$
+      files: ^(docs/fern/(scripts/(gen_recipe_nav|test_gen_recipe_nav)\.py|scripts/pytest\.ini)|scripts/generated_output\.py)$
       pass_filenames: false
       additional_dependencies:
         - pytest
@@ -294,7 +294,7 @@ repos:
       # The generated models are excluded at the top of this file, so a hand
       # edit of one alone does not trigger this hook. CI runs every hook on
       # every file, which regenerates the models and fails on the diff.
-      files: ^(lib/frontend/protocols/src/openai/media_schemas/.*\.json|scripts/generate_media_protocols\.py)$
+      files: ^(lib/frontend/protocols/src/openai/media_schemas/.*\.json|scripts/(generate_media_protocols|generated_output)\.py)$
       pass_filenames: false
       additional_dependencies:
         - datamodel-code-generator==0.83.0

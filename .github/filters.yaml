@@ -69,6 +69,7 @@ api_docs:
   - '.github/workflows/pre-merge.yml'
   - 'pyproject.toml'
   - 'docs/fern/scripts/**'
+  - 'scripts/generated_output.py'
   - 'docs/fern/components/**'
   - 'docs/fern/pages/reference/api/**'
   - 'docs/fern/index.yml'
@@ -92,9 +93,11 @@ examples:
   - 'deploy/observability/**'
   - 'deploy/pre-deployment/**'
   - 'scripts/generate_kustomize_openapi.py'
+  - 'scripts/generated_output.py'
   - 'scripts/kustomize-matrix.py'
   - 'scripts/validate-recipe-kustomization.py'
   - 'tests/test_generate_kustomize_openapi.py'
+  - 'tests/test_generated_output.py'
   - 'tests/test_kustomize_matrix.py'
   - 'docs/tests/**'
   # Recipe and benchmark catalogs: docs/tests runs validate.py over them.
@@ -235,6 +238,7 @@ core:
   - '!components/src/dynamo/artifacts/vllm/**'
   - '!tests/test_generate_kustomize_openapi.py'
   - '!tests/test_kustomize_matrix.py'
+  - '!tests/test_generated_output.py'
   - '!**/*.md'
   - '!**/*.rst'
   - '!**/*.txt'
@@ -266,6 +270,8 @@ operator:
   - 'components/src/dynamo/profiler/utils/dgdr_*'
   # The operator check also owns the Go/Python snapshot environment contract test.
   - 'components/src/dynamo/common/snapshot/**'
+  # hack/generate_aisimulate_schema.py (run by `make check`) writes through this helper.
+  - 'scripts/generated_output.py'
 
 snapshot:
   - 'deploy/checkpoint-placeholder/**'
