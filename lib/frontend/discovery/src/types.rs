@@ -241,3 +241,23 @@ pub mod generic {
 }
 
 pub use generic::realtime::RealtimeBidirectionalEngine;
+
+/// Experimental APIs' engine types. Items here have no compatibility guarantee; see
+/// `dynamo_frontend_protocols::types::experimental`.
+pub mod experimental {
+    /// Robot action-policy sessions.
+    pub mod actions {
+        use dynamo_runtime::pipeline::BidirectionalStreamingEngine;
+
+        pub use dynamo_frontend_protocols::types::experimental::actions::{
+            ActionFrame, ActionFrameKind, ActionResponse,
+        };
+
+        /// A [`BidirectionalStreamingEngine`] for robot action policies: one stream per
+        /// client connection. The frontend forwards each client message as an
+        /// [`ActionFrame`] and writes each frame the engine yields back to the client.
+        /// The engine owns the protocol, so the frontend never decodes `data`.
+        pub type ActionBidirectionalEngine =
+            BidirectionalStreamingEngine<ActionFrame, ActionResponse>;
+    }
+}

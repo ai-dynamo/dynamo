@@ -15,8 +15,9 @@ use dynamo_backend_common::direct::{
     serve_direct_engines_with_shutdown_drain,
 };
 use dynamo_backend_common::{
-    BackendError, DynamoError, EngineConfig, ErrorType, GenerateContext, KvEventSource, LLMEngine,
-    LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig, chunk,
+    BackendError, DynamoError, EngineConfig, EngineKind, ErrorType, GenerateContext, KvEventSource,
+    LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest,
+    WorkerConfig, chunk,
 };
 use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
@@ -239,7 +240,7 @@ impl Frontend {
                 hold_next: factory_hold_next.clone(),
                 held: factory_held.clone(),
             });
-            futures::future::ready(Ok((engine, config.clone()))).boxed()
+            futures::future::ready(Ok((EngineKind::Llm(engine), config.clone()))).boxed()
         });
         let specs = [A, B]
             .map(|url| DirectEngineSpec {

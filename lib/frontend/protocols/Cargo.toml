@@ -41,7 +41,7 @@ dynamo-tokenizers = { workspace = true }
 anyhow = { workspace = true }
 async-stream = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }
-bytes = { workspace = true }
+bytes = { workspace = true, features = ["serde"] }
 chrono = { workspace = true }
 derive_builder = { workspace = true }
 futures = { workspace = true }

@@ -17,6 +17,7 @@ use dynamo_runtime::protocols::EndpointId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::types::experimental::actions::ActionBidirectionalEngine;
 use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -220,6 +221,7 @@ pub struct WorkerSet {
     pub(crate) transcriptions_engine: Option<OpenAITranscriptionsStreamingEngine>,
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
+    pub(crate) action_engine: Option<ActionBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
@@ -288,6 +290,7 @@ impl WorkerSet {
             transcriptions_engine: None,
             tensor_engine: None,
             realtime_engine: None,
+            action_engine: None,
             generate_engine: None,
             systemone_preprocessor: None,
             load_context: None,
@@ -405,6 +408,10 @@ impl WorkerSet {
         self.realtime_engine.is_some()
     }
 
+    pub fn has_action_engine(&self) -> bool {
+        self.action_engine.is_some()
+    }
+
     pub fn has_generate_engine(&self) -> bool {
         self.generate_engine.is_some()
     }
@@ -454,6 +461,7 @@ impl WorkerSet {
             || self.has_audios_engine()
             || self.has_transcriptions_engine()
             || self.has_realtime_engine()
+            || self.has_action_engine()
             || self.has_generate_engine()
     }
 
@@ -675,6 +683,7 @@ impl WorkerSet {
         retain_for_requests!(transcriptions_engine);
         retain_for_requests!(tensor_engine);
         retain_for_requests!(realtime_engine);
+        retain_for_requests!(action_engine);
         retain_for_requests!(generate_engine);
         self.allocator_trim_wrapped = true;
     }
@@ -718,6 +727,8 @@ impl WorkerSet {
             // Realtime is bidirectional, so the server-streaming LoRA context wrapper cannot
             // inject the adapter identity. Fail closed instead of serving the base weights.
             realtime_engine: None,
+            // Bidirectional like Realtime: no LoRA context wrapper, so fail closed.
+            action_engine: None,
             generate_engine,
             systemone_preprocessor: None,
             load_context: self.load_context.clone(),

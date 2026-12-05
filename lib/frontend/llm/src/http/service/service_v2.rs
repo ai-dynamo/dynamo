@@ -409,6 +409,7 @@ struct StateFlags {
     audios_endpoints_enabled: AtomicBool,
     transcriptions_endpoints_enabled: AtomicBool,
     realtime_endpoints_enabled: AtomicBool,
+    actions_endpoints_enabled: AtomicBool,
     responses_endpoints_enabled: AtomicBool,
     anthropic_endpoints_enabled: AtomicBool,
     generate_endpoints_enabled: AtomicBool,
@@ -432,6 +433,7 @@ impl StateFlags {
                 .transcriptions_endpoints_enabled
                 .load(Ordering::Relaxed),
             EndpointType::Realtime => self.realtime_endpoints_enabled.load(Ordering::Relaxed),
+            EndpointType::Actions => self.actions_endpoints_enabled.load(Ordering::Relaxed),
             EndpointType::Responses => self.responses_endpoints_enabled.load(Ordering::Relaxed),
             EndpointType::AnthropicMessages => {
                 self.anthropic_endpoints_enabled.load(Ordering::Relaxed)
@@ -476,6 +478,9 @@ impl StateFlags {
                 .store(enabled, Ordering::Relaxed),
             EndpointType::Realtime => self
                 .realtime_endpoints_enabled
+                .store(enabled, Ordering::Relaxed),
+            EndpointType::Actions => self
+                .actions_endpoints_enabled
                 .store(enabled, Ordering::Relaxed),
             EndpointType::Responses => self
                 .responses_endpoints_enabled
@@ -527,6 +532,7 @@ impl State {
                 audios_endpoints_enabled: AtomicBool::new(false),
                 transcriptions_endpoints_enabled: AtomicBool::new(false),
                 realtime_endpoints_enabled: AtomicBool::new(false),
+                actions_endpoints_enabled: AtomicBool::new(false),
                 responses_endpoints_enabled: AtomicBool::new(false),
                 anthropic_endpoints_enabled: AtomicBool::new(false),
                 generate_endpoints_enabled: AtomicBool::new(false),
@@ -644,6 +650,7 @@ impl State {
                 EndpointType::Transcriptions,
             ),
             (model.has_realtime_engine(), EndpointType::Realtime),
+            (model.has_action_engine(), EndpointType::Actions),
             (
                 model.has_generate_engine()
                     && (self.generate_api_enabled || !self.systemone_enabled()),

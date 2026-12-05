@@ -37,6 +37,7 @@ use crate::engine::{
     EngineConfig, KvEventSource, LLMEngine, MetricsBindings, MetricsCtx, RawEngine,
 };
 use crate::error::{BackendError, DynamoError, ErrorType};
+use crate::experimental::action_engine::ActionEngine;
 use crate::first_token::FirstTokenSource;
 use crate::publisher::{PublisherHandles, setup_publishers};
 
@@ -297,29 +298,37 @@ enum EngineRouteLifecycle {
     ShuttingDown,
 }
 
-/// The engine a [`Worker`] drives, tagged by request modality. Both variants
-/// share the lifecycle (driven via the forwarders below); they differ only in
-/// the serve-loop adapter: `Llm` → token pipeline ([`EngineAdapter`]), `Raw` →
-/// JSON passthrough ([`RawEngineAdapter`]) for media. A new media modality is
-/// a new `Raw` engine, not a new variant.
+/// An engine a host drives, tagged by request modality: the sidecar [`Worker`]
+/// or the direct-mode host in [`crate::direct`]. The variants share the
+/// lifecycle (driven via the forwarders below); they differ in the adapter
+/// that serves their requests: `Llm` → token pipeline ([`EngineAdapter`]),
+/// `Raw` → JSON passthrough ([`RawEngineAdapter`]) for media, `Action` →
+/// opaque bidirectional frames. A new media modality is a new `Raw` engine,
+/// not a new variant.
 #[derive(Clone)]
-pub(crate) enum EngineKind {
+#[non_exhaustive]
+pub enum EngineKind {
     Llm(Arc<dyn LLMEngine>),
     Raw(Arc<dyn RawEngine>),
+    /// Experimental; served in direct mode only. See
+    /// [`crate::experimental::action_engine`].
+    Action(Arc<dyn ActionEngine>),
 }
 
 impl EngineKind {
-    async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError> {
+    pub(crate) async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.start(worker_id).await,
             EngineKind::Raw(e) => e.start(worker_id).await,
+            EngineKind::Action(e) => e.start(worker_id).await,
         }
     }
 
-    async fn cleanup(&self) -> Result<(), DynamoError> {
+    pub(crate) async fn cleanup(&self) -> Result<(), DynamoError> {
         match self {
             EngineKind::Llm(e) => e.cleanup().await,
             EngineKind::Raw(e) => e.cleanup().await,
+            EngineKind::Action(e) => e.cleanup().await,
         }
     }
 
@@ -328,6 +337,7 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.is_quiescent().await,
             EngineKind::Raw(e) => e.is_quiescent().await,
+            EngineKind::Action(_) => Ok(None),
         }
     }
 
@@ -335,22 +345,24 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.setup_metrics(ctx).await,
             EngineKind::Raw(e) => e.setup_metrics(ctx).await,
+            EngineKind::Action(_) => Ok(MetricsBindings::default()),
         }
     }
 
     /// See [`LLMEngine::engine_lost`].
-    async fn engine_lost(&self) -> DynamoError {
+    pub(crate) async fn engine_lost(&self) -> DynamoError {
         match self {
             EngineKind::Llm(e) => e.engine_lost().await,
-            EngineKind::Raw(_) => std::future::pending().await,
+            EngineKind::Raw(e) => e.engine_lost().await,
+            EngineKind::Action(e) => e.engine_lost().await,
         }
     }
 
-    async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
+    pub(crate) async fn kv_event_sources(&self) -> Result<Vec<KvEventSource>, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.kv_event_sources().await,
-            // Raw media engines have no block-structured KV cache to route on.
-            EngineKind::Raw(_) => Ok(Vec::new()),
+            // Raw media and action engines have no block-structured KV cache to route on.
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(Vec::new()),
         }
     }
 
@@ -358,12 +370,13 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.health_check_payload().await,
             EngineKind::Raw(e) => e.health_check_payload().await,
+            EngineKind::Action(_) => Ok(None),
         }
     }
 
     fn tensor_model_config(&self) -> Option<dynamo_model_card::tensor_model::TensorModelConfig> {
         match self {
-            EngineKind::Llm(_) => None,
+            EngineKind::Llm(_) | EngineKind::Action(_) => None,
             EngineKind::Raw(engine) => engine.tensor_model_config(),
         }
     }
@@ -371,8 +384,8 @@ impl EngineKind {
     async fn supported_controls(&self) -> Result<Vec<String>, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.supported_controls().await,
-            // Raw media engines advertise no semantic engine controls.
-            EngineKind::Raw(_) => Ok(Vec::new()),
+            // Raw media and action engines advertise no semantic engine controls.
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(Vec::new()),
         }
     }
 
@@ -383,7 +396,7 @@ impl EngineKind {
     ) -> Result<serde_json::Value, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.engine_control(control, body).await,
-            EngineKind::Raw(_) => Ok(serde_json::json!({
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(serde_json::json!({
                 "status": "error",
                 "message": format!("unsupported engine control: {control}"),
             })),
@@ -397,15 +410,15 @@ impl EngineKind {
     ) -> Result<(), DynamoError> {
         match self {
             EngineKind::Llm(e) => e.validate_engine_control(control, body),
-            EngineKind::Raw(_) => Ok(()),
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(()),
         }
     }
 
     async fn supported_updates(&self) -> Result<Vec<String>, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.supported_updates().await,
-            // Raw media engines advertise no semantic engine updates.
-            EngineKind::Raw(_) => Ok(Vec::new()),
+            // Raw media and action engines advertise no semantic engine updates.
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(Vec::new()),
         }
     }
 
@@ -416,7 +429,7 @@ impl EngineKind {
     ) -> Result<serde_json::Value, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.engine_update(update, body).await,
-            EngineKind::Raw(_) => Ok(serde_json::json!({
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(serde_json::json!({
                 "status": "error",
                 "message": format!("unsupported engine update: {update}"),
             })),
@@ -429,8 +442,8 @@ impl EngineKind {
     ) -> Result<(), DynamoError> {
         match self {
             EngineKind::Llm(e) => e.on_endpoint_ready(endpoint).await,
-            // Raw media engines publish no discovery records of their own.
-            EngineKind::Raw(_) => Ok(()),
+            // Raw media and action engines publish no discovery records of their own.
+            EngineKind::Raw(_) | EngineKind::Action(_) => Ok(()),
         }
     }
 
@@ -1196,6 +1209,7 @@ impl Worker {
                 })?;
                 (ingress, raw_adapter)
             }
+            EngineKind::Action(_) => return Err(action_engine_in_worker()),
         };
 
         let metrics_labels = if self.config.metrics_labels.is_empty() {
@@ -2227,7 +2241,17 @@ fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<
                 Ok(())
             }
         }
+        EngineKind::Action(_) => Err(action_engine_in_worker()),
     }
+}
+
+/// A `Worker` cannot be built with an [`ActionEngine`]; only direct mode
+/// serves one.
+fn action_engine_in_worker() -> DynamoError {
+    err(
+        ErrorType::Backend(BackendError::InvalidArgument),
+        "an ActionEngine is served in direct mode only, not by a Worker".to_string(),
+    )
 }
 
 pub(crate) async fn build_local_model(
