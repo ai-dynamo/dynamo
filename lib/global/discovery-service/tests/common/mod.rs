@@ -17,8 +17,7 @@ use std::time::Duration;
 
 use dynamo_global_common::{PoolKey, PoolLocation};
 use dynamo_global_discovery_service::pool_discovery::{
-    Capacity, Lease, PoolDirectory, PoolEvent, PoolListing, PoolRegistration, WatchEvent,
-    WatchStream,
+    Lease, PoolDirectory, PoolEvent, PoolListing, PoolRegistration, WatchEvent, WatchStream,
 };
 use url::Url;
 
@@ -32,48 +31,36 @@ pub fn key(cluster: &str, namespace: &str, dgd: &str) -> PoolKey {
     PoolKey::new(cluster, namespace, dgd).unwrap()
 }
 
-/// A registration with the capabilities and capacity the memory store's own
-/// tests use, deliberately not in sorted order.
+/// A registration in `region`, whose frontends are deliberately not in
+/// sorted order. Cases tell a pool's versions apart by region.
 pub fn registration(
     cluster: &str,
     namespace: &str,
     dgd: &str,
-    model: &str,
+    region: &str,
     frontends: &[&str],
 ) -> PoolRegistration {
     PoolRegistration {
         key: key(cluster, namespace, dgd),
         location: PoolLocation {
-            region: "us-west-2".to_owned(),
+            region: region.to_owned(),
             availability_zone: None,
             datacenter: None,
         },
-        model: model.to_owned(),
-        capabilities: vec!["prefill".to_owned(), "decode".to_owned()],
         frontends: frontends
             .iter()
             .map(|frontend| Url::parse(frontend).unwrap())
             .collect(),
-        capacity: vec![
-            Capacity {
-                sku: "H100".to_owned(),
-                workers: 8,
-            },
-            Capacity {
-                sku: "B200".to_owned(),
-                workers: 4,
-            },
-        ],
     }
 }
 
 /// The registration most cases use: pool `dgd` of cluster `west`.
-pub fn mocker(dgd: &str, model: &str) -> PoolRegistration {
+pub fn mocker(dgd: &str, region: &str) -> PoolRegistration {
     registration(
         "west",
         "dynamo",
         dgd,
-        model,
+        region,
         &["http://10.43.1.3:8000/", "http://10.43.1.2:8000/"],
     )
 }
@@ -156,39 +143,24 @@ pub mod conformance {
         );
     }
 
-    /// A pool lists with its lists sorted and deduplicated, and no relay.
+    /// A pool lists with its frontends sorted and deduplicated, and no relay.
     pub async fn a_registered_pool_is_listed_normalised(
         registrar: Arc<dyn PoolRegistrar>,
         pools: Arc<PoolDirectory>,
         _clock: ClockHandle,
     ) {
         let mut sent = mocker("mocker", "m1");
-        sent.capabilities.push("decode".to_owned());
         sent.frontends
             .push(Url::parse("http://10.43.1.2:8000/").unwrap());
         let _ = registrar.register(sent).await.unwrap();
 
         let listing = find(&*pools, "mocker").await.expect("listed");
-        assert_eq!(listing.model.as_deref(), Some("m1"));
-        assert_eq!(listing.capabilities, ["decode", "prefill"]);
+        assert_eq!(listing.location.region, "m1");
         assert_eq!(
             listing.frontends,
             [
                 Url::parse("http://10.43.1.2:8000/").unwrap(),
                 Url::parse("http://10.43.1.3:8000/").unwrap()
-            ]
-        );
-        assert_eq!(
-            listing.capacity,
-            [
-                Capacity {
-                    sku: "B200".to_owned(),
-                    workers: 4
-                },
-                Capacity {
-                    sku: "H100".to_owned(),
-                    workers: 8
-                }
             ]
         );
         assert!(listing.relay_identities.is_empty());
@@ -204,7 +176,7 @@ pub mod conformance {
         let _ = registrar.register(mocker("mocker", "m2")).await.unwrap();
         let snapshot = pools.list().await.unwrap();
         assert_eq!(snapshot.items.len(), 1);
-        assert_eq!(snapshot.items[0].model.as_deref(), Some("m2"));
+        assert_eq!(snapshot.items[0].location.region, "m2");
     }
 
     /// Pools are told apart by their whole key, including keys whose parts
@@ -228,9 +200,9 @@ pub mod conformance {
             ("a\\#", "b", "c"),
         ];
         for (index, (cluster, namespace, dgd)) in keys.iter().enumerate() {
-            let model = format!("model-{index}");
+            let region = format!("region-{index}");
             let _ = registrar
-                .register(registration(cluster, namespace, dgd, &model, &[]))
+                .register(registration(cluster, namespace, dgd, &region, &[]))
                 .await
                 .unwrap();
         }
@@ -240,7 +212,7 @@ pub mod conformance {
             let listing = find_key(&*pools, &key(cluster, namespace, dgd))
                 .await
                 .unwrap_or_else(|| panic!("{cluster}/{namespace}/{dgd} is not listed"));
-            assert_eq!(listing.model, Some(format!("model-{index}")));
+            assert_eq!(listing.location.region, format!("region-{index}"));
         }
     }
 
@@ -259,7 +231,13 @@ pub mod conformance {
         let Some(Ok(WatchEvent::Upserted(first))) = watch.next().await else {
             panic!("expected the pool");
         };
-        assert_eq!(first.capabilities, ["decode", "prefill"]);
+        assert_eq!(
+            first.frontends,
+            [
+                Url::parse("http://10.43.1.2:8000/").unwrap(),
+                Url::parse("http://10.43.1.3:8000/").unwrap()
+            ]
+        );
         assert!(matches!(
             watch.next().await,
             Some(Ok(WatchEvent::Resync(_)))
@@ -270,12 +248,8 @@ pub mod conformance {
         for _ in 0..3 {
             clock.advance(Duration::from_secs(10)).await;
             let mut heartbeat = mocker("mocker", "m1");
-            heartbeat.capabilities.reverse();
             heartbeat.frontends.reverse();
-            heartbeat.capacity.push(Capacity {
-                sku: "H100".to_owned(),
-                workers: 8,
-            });
+            heartbeat.frontends.push(heartbeat.frontends[0].clone());
             let _ = registrar.register(heartbeat).await.unwrap();
         }
         assert_eq!(find(&*pools, "mocker").await, Some(first));
@@ -286,7 +260,7 @@ pub mod conformance {
         let PoolEvent::Upserted(changed) = next_change(&mut watch).await else {
             panic!("expected the change");
         };
-        assert_eq!(changed.model.as_deref(), Some("m2"));
+        assert_eq!(changed.location.region, "m2");
     }
 
     /// `a_missed_lease_hides_then_removes_the_pool`.

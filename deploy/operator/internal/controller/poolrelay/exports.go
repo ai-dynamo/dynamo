@@ -539,8 +539,8 @@ func (r *reconciler) exportProblems(
 	}
 
 	// A standard implementation labels the pool's imports with the cluster's ID in
-	// its ClusterSet, and the Global Discovery Service joins the pool's
-	// registration to them only under the same cluster ID.
+	// its ClusterSet, and the Global Discovery Service lists the pool under it.
+	// Global Routers match the Relay's state stream to that pool by clusterId.
 	if !r.exports.clusterPropertyWatched {
 		return problems, nil
 	}
@@ -551,7 +551,8 @@ func (r *reconciler) exportProblems(
 	if clusterID := multicluster.ClusterPropertyValue(property); clusterID != "" && clusterID != relay.Spec.ClusterID {
 		problems = append(problems, exportProblem{reason: reasonClusterIDMismatch, related: property, message: fmt.Sprintf(
 			"clusterId %q differs from the ID %q that ClusterProperty %s gives this cluster in its ClusterSet; "+
-				"the Global Discovery Service lists the pool only when they match",
+				"Global Routers match the Relay's state stream to the pool only when the two are the same, "+
+				"so the pool gets no requests",
 			relay.Spec.ClusterID, clusterID, multicluster.ClusterIDProperty)})
 	}
 	return problems, nil

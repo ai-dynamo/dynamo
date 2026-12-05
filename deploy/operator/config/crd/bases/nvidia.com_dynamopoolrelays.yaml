@@ -69,10 +69,10 @@ spec:
                   type: string
                 globalDiscovery:
                   description: |-
-                    GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with a
-                    Global Discovery Service, so that Global Routers send it requests. Unset, the
-                    operator sets no registration env. Set, it reserves the env names that the
-                    "Deploy the Pool Relay" guide lists.
+                    GlobalDiscovery connects the pool, as `<clusterId>/<namespace>/<name>`, to a
+                    Global Discovery Service and its Global Routers, so that the routers send it
+                    requests. Unset, the operator sets no registration env. Set, it reserves the env
+                    names that the "Deploy the Pool Relay" guide lists.
                   properties:
                     frontends:
                       description: |-
@@ -89,8 +89,9 @@ spec:
                     region:
                       description: |-
                         Region is the region that the pool registers in, with no surrounding white
-                        space. A Global Discovery Service that finds pools through MCS takes their
-                        regions from MCS instead.
+                        space. Only a Global Discovery Service run with --pool-discovery registrations
+                        needs it, and without it the pool is not registered. One that finds pools
+                        through MCS takes their regions from MCS instead.
                       minLength: 1
                       type: string
                       x-kubernetes-validations:

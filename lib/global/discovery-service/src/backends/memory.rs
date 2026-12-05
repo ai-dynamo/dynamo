@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The memory backend: one process keeps every registration. It needs no
-//! Kubernetes, so it suits tests and a first deployment. The MCS backend keeps
-//! its registrations here too. A restarted process starts empty and fills as
-//! PoolRelays register again, so its lists are `Estimated` until one lease has
-//! passed: by then every live pool has registered again. Router replicas come
-//! from configuration until routers register too. Run one replica: each keeps
-//! only the registrations it receives.
+//! The memory backend: each process keeps only the registrations it receives,
+//! so run one replica. It needs no Kubernetes, so it suits tests and a first
+//! deployment. A restarted process starts empty, and its lists are `Estimated`
+//! until one lease has passed, when every live pool has registered again.
+//! [`StaticReplicaDirectory`] lists router replicas from configuration.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -27,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::stream::{EVENT_BUFFER, wake_at, watch_stream};
 
-/// The longest an expired registration waits for the sweep. Watchers, such
-/// as the MCS backend's join, drop a pool only when the sweep removes it.
+/// The longest an expired registration waits for the sweep. Watchers drop a
+/// pool only when the sweep removes it.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 /// Pool registrations in memory. A pool expires the lease duration after its
@@ -170,16 +168,12 @@ async fn sweep(
     }
 }
 
-/// Sorts a registration's lists and drops repeats, so the same lists in
-/// another order are not a change. The DynamoDB backend stores registrations
-/// this way too.
+/// Sorts a registration's frontends and drops repeats, so the same frontends
+/// in another order are not a change. The DynamoDB backend stores
+/// registrations this way too.
 pub(super) fn sorted(mut registration: PoolRegistration) -> PoolRegistration {
-    registration.capabilities.sort_unstable();
-    registration.capabilities.dedup();
     registration.frontends.sort_unstable();
     registration.frontends.dedup();
-    registration.capacity.sort_unstable();
-    registration.capacity.dedup();
     registration
 }
 
@@ -189,10 +183,7 @@ pub(super) fn listing(registration: &PoolRegistration) -> PoolListing {
     PoolListing {
         key: registration.key.clone(),
         location: registration.location.clone(),
-        model: Some(registration.model.clone()),
-        capabilities: registration.capabilities.clone(),
         frontends: registration.frontends.clone(),
-        capacity: registration.capacity.clone(),
         relay_identities: Vec::new(),
     }
 }
@@ -318,7 +309,6 @@ impl Directory<RouterReplica, RouterReplicaId> for StaticReplicaDirectory {
 
 #[cfg(test)]
 mod tests {
-    use crate::pool_discovery::Capacity;
     use dynamo_global_common::PoolLocation;
     use futures::StreamExt;
     use url::Url;
@@ -333,28 +323,19 @@ mod tests {
         PoolKey::new("west", "dynamo", dgd).unwrap()
     }
 
-    fn capacity(sku: &str, workers: u32) -> Capacity {
-        Capacity {
-            sku: sku.to_owned(),
-            workers,
-        }
-    }
-
-    fn registration(dgd: &str, model: &str) -> PoolRegistration {
+    /// A registration whose region, `m<version>`, tells its versions apart.
+    fn registration(dgd: &str, version: &str) -> PoolRegistration {
         PoolRegistration {
             key: key(dgd),
             location: PoolLocation {
-                region: "us-west-2".to_owned(),
+                region: version.to_owned(),
                 availability_zone: None,
                 datacenter: None,
             },
-            model: model.to_owned(),
-            capabilities: vec!["prefill".to_owned(), "decode".to_owned()],
             frontends: vec![
                 Url::parse("http://10.43.1.3:8000/").unwrap(),
                 Url::parse("http://10.43.1.2:8000/").unwrap(),
             ],
-            capacity: vec![capacity("H100", 8), capacity("B200", 4)],
         }
     }
 
@@ -377,7 +358,13 @@ mod tests {
         let Some(Ok(WatchEvent::Upserted(first))) = watch.next().await else {
             panic!("expected the pool");
         };
-        assert_eq!(first.capabilities, ["decode", "prefill"]);
+        assert_eq!(
+            first.frontends,
+            [
+                Url::parse("http://10.43.1.2:8000/").unwrap(),
+                Url::parse("http://10.43.1.3:8000/").unwrap()
+            ]
+        );
         assert!(matches!(
             watch.next().await,
             Some(Ok(WatchEvent::Resync(_)))
@@ -388,9 +375,8 @@ mod tests {
         for _ in 0..3 {
             tokio::time::advance(Duration::from_secs(10)).await;
             let mut heartbeat = registration("mocker", "m1");
-            heartbeat.capabilities.reverse();
             heartbeat.frontends.reverse();
-            heartbeat.capacity.push(capacity("H100", 8));
+            heartbeat.frontends.push(heartbeat.frontends[0].clone());
             let _ = store.register(heartbeat).await.unwrap();
         }
         assert_eq!(find(&store, "mocker").await, Some(first));
@@ -405,7 +391,7 @@ mod tests {
         let Some(Ok(WatchEvent::Upserted(changed))) = watch.next().await else {
             panic!("expected the change");
         };
-        assert_eq!(changed.model.as_deref(), Some("m2"));
+        assert_eq!(changed.location.region, "m2");
     }
 
     #[tokio::test(start_paused = true)]

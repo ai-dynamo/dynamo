@@ -166,6 +166,16 @@ whose Deployments match their spec do not restart.
 **Action:** None. To see beforehand which relays restart, compare each relay's `podTemplate` with
 its `<name>-pool-relay` Deployment.
 
+##### PoolRelay cluster IDs reach the Relay as written
+
+**Change:** The operator passes a `DynamoPoolRelay`'s `clusterId` to the Relay with each `$`
+escaped, so Kubernetes no longer replaces a `$(NAME)` in it with the value of a container variable.
+
+**Affected:** A relay whose `clusterId` contains `$`. Its Pods restart once after the upgrade, and
+a relay whose `clusterId` holds a `$(NAME)` then runs under its `clusterId` as written.
+
+**Action:** None.
+
 ##### LPX units-only deployment contract
 
 **Change:** LPX reconciliation reads `deployment.v1.capnp.bin` with explicit `lpuUnits`.

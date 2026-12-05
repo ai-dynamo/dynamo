@@ -36,16 +36,16 @@ type DynamoPoolRelaySpec struct {
 	// +kubebuilder:validation:Minimum=1
 	Replicas *int32 `json:"replicas,omitempty"`
 
-	// GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with a
-	// Global Discovery Service, so that Global Routers send it requests. Unset, the
-	// operator sets no registration env. Set, it reserves the env names that the
-	// "Deploy the Pool Relay" guide lists.
+	// GlobalDiscovery connects the pool, as `<clusterId>/<namespace>/<name>`, to a
+	// Global Discovery Service and its Global Routers, so that the routers send it
+	// requests. Unset, the operator sets no registration env. Set, it reserves the env
+	// names that the "Deploy the Pool Relay" guide lists.
 	// +optional
 	GlobalDiscovery *DynamoPoolRelayGlobalDiscovery `json:"globalDiscovery,omitempty"`
 }
 
-// DynamoPoolRelayGlobalDiscovery says where the pool registers and where Global
-// Routers send its requests.
+// DynamoPoolRelayGlobalDiscovery says which Global Discovery Service the pool
+// connects to, and where Global Routers send its requests.
 // +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, isURL(f) && url(f).getScheme() in ['http', 'https'] && size(url(f).getHostname()) > 0)",message="each frontend must be an absolute HTTP(S) URL with a hostname",fieldPath=".frontends"
 // +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, !f.contains(','))",message="frontends must not contain a comma, which separates them in the Relay's settings",fieldPath=".frontends"
 // +kubebuilder:validation:XValidation:rule="!has(self.frontends) || self.frontends.all(f, f == f.trim())",message="frontends must not have surrounding whitespace, which the Relay strips",fieldPath=".frontends"
@@ -57,8 +57,9 @@ type DynamoPoolRelayGlobalDiscovery struct {
 	URL string `json:"url"`
 
 	// Region is the region that the pool registers in, with no surrounding white
-	// space. A Global Discovery Service that finds pools through MCS takes their
-	// regions from MCS instead.
+	// space. Only a Global Discovery Service run with --pool-discovery registrations
+	// needs it, and without it the pool is not registered. One that finds pools
+	// through MCS takes their regions from MCS instead.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:XValidation:rule=`self == self.trim() && !self.matches(r'^[\x1c-\x1f]|[\x1c-\x1f]$')`,message="region must not have surrounding whitespace"
