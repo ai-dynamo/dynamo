@@ -175,14 +175,20 @@ class PlannerEnvironmentImpl(PlannerEnvironment):
         await self._refresh_deployment_state()
 
     async def refresh(self) -> DeploymentState:
-        namespace_changed = False
+        worker_generation_changed = False
         if self.runtime_namespace_source is not None:
-            namespace_changed = (
+            worker_generation_changed = (
                 await self.runtime_namespace_source.refresh_runtime_namespace()
             )
 
+        if worker_generation_changed:
+            # A new serving generation may advertise different or fewer limits.
+            # Drop the entire old card so missing fields cannot survive cutover.
+            self._state.prefill.info = None
+            self._state.decode.info = None
+
         await self._refresh_deployment_state()
-        if namespace_changed:
+        if worker_generation_changed:
             await self.fpm_provider.async_init(self._runtime_namespace_or_none())
             await self._refresh_deployment_state()
         await self.fpm_provider.refresh(self._state)

@@ -354,6 +354,35 @@ def test_get_worker_runtime_namespace_uses_status_runtime_namespace(
     mock_kube_api.get_graph_deployment.assert_called_with("test-graph")
 
 
+@pytest.mark.asyncio
+async def test_worker_hash_cutover_in_unchanged_runtime_namespace(
+    kubernetes_connector, mock_kube_api
+):
+    from dynamo.planner.environment.runtime import RuntimeNamespaceBinding
+
+    binding = RuntimeNamespaceBinding(
+        namespace="base-ns",
+        resolver=kubernetes_connector,
+        resolve_identity=kubernetes_connector.get_worker_runtime_identity,
+    )
+    for worker_hash, changed in [
+        ("first", True),
+        ("first", False),
+        ("next", True),
+        ("next", False),
+    ]:
+        mock_kube_api.get_graph_deployment.return_value = (
+            _deployment_with_worker_status(
+                "PodClique",
+                runtime_namespace="base-ns",
+                annotations={"nvidia.com/current-worker-hash": worker_hash},
+            )
+        )
+        assert await binding.refresh_runtime_namespace() is changed
+        assert binding.runtime_namespace() == "base-ns"
+    assert mock_kube_api.get_graph_deployment.call_count == 4
+
+
 def test_get_worker_runtime_namespace_falls_back_to_deployment_hash(
     kubernetes_connector, mock_kube_api
 ):
