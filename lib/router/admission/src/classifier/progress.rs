@@ -4,10 +4,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
+const REPLY_UNKNOWN: u8 = 0;
+const REPLY_OTHER: u8 = 1;
+const REPLY_SINGLE_CHOICE_STOP: u8 = 2;
+const REPLY_TOOL_CALL: u8 = 3;
+
 #[derive(Debug)]
 struct Observed {
     context_tokens: AtomicUsize,
-    /// 0 until a choice of the reply finishes, then 1, or 2 once one finished with a tool call.
     reply_end: AtomicU8,
 }
 
@@ -31,7 +35,7 @@ impl RequestProgress {
     pub(crate) fn new(initial_context_tokens: usize) -> (Self, RequestProgressUpdater) {
         let observed = Arc::new(Observed {
             context_tokens: AtomicUsize::new(initial_context_tokens),
-            reply_end: AtomicU8::new(0),
+            reply_end: AtomicU8::new(REPLY_UNKNOWN),
         });
         (
             Self {
@@ -61,8 +65,19 @@ impl RequestProgress {
     #[inline]
     pub fn reply_tool_call(&self) -> Option<bool> {
         match self.observed.reply_end.load(Ordering::Relaxed) {
-            0 => None,
-            reply_end => Some(reply_end == 2),
+            REPLY_UNKNOWN => None,
+            reply_end => Some(reply_end == REPLY_TOOL_CALL),
+        }
+    }
+
+    /// Whether the native chat frontend observed `stop` on a single-choice reply.
+    /// Returns `None` until a finish reason is available. Like [Self::reply_tool_call],
+    /// this describes the reply stream and may arrive after the terminal classifier event.
+    #[inline]
+    pub fn reply_single_choice_stop(&self) -> Option<bool> {
+        match self.observed.reply_end.load(Ordering::Relaxed) {
+            REPLY_UNKNOWN => None,
+            reply_end => Some(reply_end == REPLY_SINGLE_CHOICE_STOP),
         }
     }
 }
@@ -78,8 +93,21 @@ impl RequestProgressUpdater {
     /// Record how one choice of the reply ended. A tool call on any choice wins.
     #[inline]
     pub fn record_reply_end(&self, tool_call: bool) {
+        let reply_end = if tool_call {
+            REPLY_TOOL_CALL
+        } else {
+            REPLY_OTHER
+        };
         self.observed
             .reply_end
-            .fetch_max(1 + u8::from(tool_call), Ordering::Relaxed);
+            .fetch_max(reply_end, Ordering::Relaxed);
+    }
+
+    /// Record `stop` after tool-call parsing for a request with exactly one choice.
+    #[inline]
+    pub fn record_single_choice_stop(&self) {
+        self.observed
+            .reply_end
+            .fetch_max(REPLY_SINGLE_CHOICE_STOP, Ordering::Relaxed);
     }
 }
