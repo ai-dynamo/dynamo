@@ -118,6 +118,7 @@ impl TryFrom<RouterRegistrationFields> for RouterRegistration {
 
 /// The workers of one hardware SKU.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Capacity {
     pub sku: String,
     pub workers: u32,

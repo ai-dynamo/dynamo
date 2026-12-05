@@ -14,12 +14,18 @@
 //!   | `GET /pools` | | [`PoolsResponse`] |
 //!   | `GET /routers` | | [`RoutersResponse`] |
 //!   | `POST /routers` | [`RouterRegistration`] | [`Lease`] |
+//!   | `GET /routing-policy` | | [`RoutingPolicyResponse`] |
+//!   | `PUT /routing-policy` | [`PutRoutingPolicyRequest`] | [`RoutingPolicyResponse`] |
 //!
 //!   A router matches a connecting PoolRelay against a listing's
 //!   `relay_identities` with [`address_identity`].
-//! - Global Router replicas ([`RouterReplica`]), and list-and-watch events
-//!   and snapshots ([`WatchEvent`], [`Snapshot`]), which the service's watch
-//!   contract and its clients share.
+//! - Global Router replicas ([`RouterReplica`]), per-replica policy status
+//!   ([`ReplicaPolicyStatus`]), and list-and-watch events and snapshots
+//!   ([`WatchEvent`], [`Snapshot`]), which the service's watch contract and
+//!   its clients share.
+//! - Arrival-time-only routing policies ([`RoutingPolicy`], [`Predicate`],
+//!   [`ArrivalContext`], [`CostFunctionConfig`]) and logical-to-physical
+//!   virtual pool bindings ([`VirtualPoolBinding`], [`RolloutPhase`]).
 
 mod discovery;
 /// Relay-to-router receiving transport. Identity fields name routing state;
@@ -31,14 +37,58 @@ pub mod grpc {
     /// Four subscription payloads of up to 4 MiB each, plus protobuf framing.
     pub const MAX_POOL_VIEW_FRAME_BYTES: usize = 4 * 4 * 1024 * 1024 + 64;
 }
+mod policy_api;
 mod pool;
 mod replicas;
+mod routing_policy;
+mod virtual_pool;
 mod watch;
 
 pub use discovery::{
     Capacity, Lease, LeaseError, PoolListing, PoolRegistration, PoolsResponse, RouterRegistration,
     RouterRegistrationError, RoutersResponse, address_identity,
 };
+pub use policy_api::{
+    PolicyCasConflict, PolicyVersion, PutRoutingPolicyRequest, ReplicaPolicyStatus,
+    RoutingPolicyDocument, RoutingPolicyDocumentError, RoutingPolicyResponse,
+};
 pub use pool::{PoolId, PoolIdDeriver, PoolKey, PoolKeyError, PoolLocation, V1PoolIdDeriver};
 pub use replicas::{RouterReplica, RouterReplicaEvent, RouterReplicaId};
+pub use routing_policy::{
+    ArrivalContext, CostFunctionConfig, MAX_PREDICATE_DEPTH, NumericOp, ParamValue, Predicate,
+    RoutingDecision, RoutingMatch, RoutingPolicy, RoutingPolicyError, RoutingRule,
+};
+pub use virtual_pool::{
+    MAX_IDENTIFIER_LEN, RolloutId, RolloutPhase, VirtualPoolBinding, VirtualPoolBindingError,
+    VirtualPoolId, WEIGHT_SUM_EPSILON, validate_virtual_pool_bindings,
+};
 pub use watch::{Completeness, Snapshot, WatchEvent};
+
+#[cfg(all(test, feature = "schemars"))]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn shared_control_plane_types_generate_json_schemas() {
+        for schema in [
+            schemars::schema_for!(PoolId),
+            schemars::schema_for!(PoolKey),
+            schemars::schema_for!(PoolLocation),
+            schemars::schema_for!(Capacity),
+            schemars::schema_for!(RouterReplicaId),
+            schemars::schema_for!(ArrivalContext),
+            schemars::schema_for!(Predicate),
+            schemars::schema_for!(CostFunctionConfig),
+            schemars::schema_for!(RoutingPolicy),
+            schemars::schema_for!(VirtualPoolBinding),
+            schemars::schema_for!(RoutingPolicyDocument),
+            schemars::schema_for!(PutRoutingPolicyRequest),
+            schemars::schema_for!(RoutingPolicyResponse),
+            schemars::schema_for!(PolicyCasConflict),
+            schemars::schema_for!(ReplicaPolicyStatus),
+        ] {
+            let value = serde_json::to_value(&schema).unwrap();
+            assert!(value.is_object());
+        }
+    }
+}
