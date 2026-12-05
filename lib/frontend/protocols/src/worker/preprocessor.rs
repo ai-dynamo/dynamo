@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -761,6 +762,20 @@ impl std::fmt::Debug for PreprocessedRequest {
 }
 
 impl PreprocessedRequest {
+    /// Collect storage handles that keep frontend-decoded media registered during dispatch.
+    pub fn decoded_media_source_guards(&self) -> Vec<Arc<dyn Any + Send + Sync>> {
+        self.multi_modal_data
+            .as_ref()
+            .into_iter()
+            .flat_map(|media| media.values())
+            .flatten()
+            .filter_map(|item| match item {
+                MultimodalData::Decoded(descriptor) => descriptor.source_storage.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn phase(&self) -> RequestPhase {
         self.tracker
             .as_ref()
