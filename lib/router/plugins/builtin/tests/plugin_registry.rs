@@ -99,6 +99,40 @@ fn programmatic_factory_is_an_explicit_custom_selection() {
 }
 
 #[test]
+fn duru_registers_classifier_and_worker_selector_and_rejects_unknown_keys() {
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+
+    let (_file, valid) = config(
+        r#"
+request_classifier:
+  type: duru
+  parameters:
+    alpha: 2.0
+    prefill_budget: 256
+    thunderagent:
+      buffer_per_program: 64
+worker_selection:
+  aggregated: duru
+"#,
+    );
+    let plugins = registry.resolve_plugins(&valid).unwrap();
+    assert!(plugins.request_classifier().is_some());
+    assert!(plugins.worker_selection().is_some());
+    assert!(plugins.has_custom_plugins());
+
+    let (_bad_file, invalid) = config(
+        r#"
+request_classifier:
+  type: duru
+  parameters:
+    not_a_real_key: true
+"#,
+    );
+    assert!(registry.resolve_plugins(&invalid).is_err());
+}
+
+#[test]
 fn registering_named_policies_does_not_replace_the_hosts_default() {
     let fallback = dynamo_router_policies::default_factory();
     let mut registry = dynamo_kv_router::plugins::RouterPluginRegistry::default()

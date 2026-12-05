@@ -39,7 +39,7 @@ Every replica in a worker set must have the same model deployment card checksum.
 
 ### Worker-Selection Policies
 
-In KV mode, a worker-selection policy picks the worker for each role. The frontend ships `default`, `round-robin`, `random`, `least-loaded`, `dynamo-default-cost-fn`, `kvcr`, `thunderagent`, `dynamo-two-tier-cost-fn` and `dynamo-sticky-min-load`; what each does is in [Built-In Policies](../../../../reference/components/frontend-configuration.mdx#built-in-policies).
+In KV mode, a worker-selection policy picks the worker for each role. The frontend ships `default`, `round-robin`, `random`, `least-loaded`, `dynamo-default-cost-fn`, `kvcr`, `thunderagent`, `duru`, `dynamo-two-tier-cost-fn` and `dynamo-sticky-min-load`; what each does is in [Built-In Policies](../../../../reference/components/frontend-configuration.mdx#built-in-policies).
 
 ```yaml
 worker_selection:
