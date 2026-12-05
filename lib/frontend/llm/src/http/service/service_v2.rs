@@ -1174,11 +1174,15 @@ impl HttpService {
         }
 
         self.state.flags.set(&endpoint_type, enable);
-        tracing::info!(
-            "{} endpoints {}",
-            endpoint_type.as_str(),
-            if enable { "enabled" } else { "disabled" }
-        );
+        // No route serves action policies yet (see `model_http_routes_ready`), so
+        // nothing reads their flag and there is no endpoint to report.
+        if endpoint_type != EndpointType::Actions {
+            tracing::info!(
+                "{} endpoints {}",
+                endpoint_type.as_str(),
+                if enable { "enabled" } else { "disabled" }
+            );
+        }
         Ok(())
     }
 
