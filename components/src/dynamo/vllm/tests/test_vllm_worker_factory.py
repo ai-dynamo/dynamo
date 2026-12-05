@@ -1426,7 +1426,6 @@ async def test_prefill_initializes_metrics_and_serves_lora_lifecycle(
         shutdown_timeout=5.0,
         additional_config={},
         cache_config=SimpleNamespace(num_gpu_blocks=96),
-        shutdown_timeout=5.0,
     )
     engine_tuple: EngineSetupResult = (
         engine_client,
