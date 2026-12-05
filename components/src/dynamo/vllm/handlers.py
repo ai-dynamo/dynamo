@@ -13,11 +13,12 @@ import sqlite3
 import struct
 import tempfile
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, nullcontext
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, closing
 from dataclasses import replace
 from typing import (
     Any,
@@ -150,6 +151,7 @@ from .multimodal_utils.request_processor import (
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
 )
+from .runtime_lora import RuntimeLoRACoordinator
 from .state_agent import state_agent_settings
 
 configure_dynamo_logging()
@@ -1069,7 +1071,7 @@ def _translate_vllm_client_errors(
     generator: AsyncIterator[ResponseT],
     request: dict[str, Any] | None = None,
     request_id: str = "",
-) -> AsyncIterator[ResponseT]:
+) -> AsyncGenerator[ResponseT, None]:
     # Keep exception imports lazy for optional-SDK module discovery.
     from .errors import _translate_vllm_client_errors as translate
 
@@ -1095,6 +1097,14 @@ def _as_exact_int(value: object) -> Optional[int]:
         except ValueError:
             return None
     return None
+
+
+class _LoRAAdmissionStack(AsyncExitStack):
+    """Own one invocation's pending admission independently of client IDs."""
+
+    def __init__(self):
+        super().__init__()
+        self.admission_id = uuid.uuid4().hex
 
 
 class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
@@ -1185,7 +1195,13 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             config.artifact_router_profile
         )
         self._lora_state = LoRAState()
-        self._lora_capacity: int | None = None
+        self._runtime_lora_coordinator = RuntimeLoRACoordinator(self)
+        runtime_lora_settings = self._runtime_lora_coordinator.settings
+        self._lora_capacity = (
+            runtime_lora_settings.max_registered_loras
+            if runtime_lora_settings is not None
+            else None
+        )
         # Adapters known to have been handed to vLLM. Prefill registration is
         # metadata-only, but vLLM activates a prefill adapter lazily when an
         # inference request supplies its LoRARequest.
@@ -2425,6 +2441,107 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             lora_enabled=self._lora_enabled,
         )
 
+    async def _resolve_or_ensure_lora_request(
+        self,
+        request: Mapping[str, Any],
+        request_id: str,
+        *,
+        admission_id: str | None = None,
+    ) -> tuple[LoRARequest | None, bool]:
+        """Resolve explicit adapters or load a request-time adapter fail-closed."""
+        coordinator = getattr(self, "_runtime_lora_coordinator", None)
+        if coordinator is not None:
+            runtime_request = await coordinator.ensure_from_request(
+                request, request_id, admission_id=admission_id
+            )
+            if runtime_request is not None:
+                return runtime_request, True
+
+        routing = request.get("routing")
+        routed_lora_name = (
+            routing.get("lora_name") if isinstance(routing, Mapping) else None
+        )
+        return (
+            self._resolve_lora_request(routed_lora_name or request.get("model")),
+            False,
+        )
+
+    async def _prepare_lora_admission(
+        self,
+        request: Mapping[str, Any],
+        request_id: str,
+        context: Context | None = None,
+    ) -> tuple[_LoRAAdmissionStack, LoRARequest | None, bool]:
+        """Resolve a LoRA while already owning pending-admission cleanup."""
+        admission_stack = _LoRAAdmissionStack()
+        coordinator = getattr(self, "_runtime_lora_coordinator", None)
+        if coordinator is None or not coordinator.enabled:
+            lora_request, runtime_lora = await self._resolve_or_ensure_lora_request(
+                request, request_id
+            )
+            return admission_stack, lora_request, runtime_lora
+
+        await admission_stack.enter_async_context(
+            coordinator.pending_admission_guard(admission_stack.admission_id)
+        )
+        try:
+            if context is None:
+                lora_request, runtime_lora = await self._resolve_or_ensure_lora_request(
+                    request, request_id, admission_id=admission_stack.admission_id
+                )
+            else:
+                lora_request, runtime_lora = await self._resolve_lora_until_stopped(
+                    request, request_id, admission_stack.admission_id, context
+                )
+        except BaseException:
+            await admission_stack.aclose()
+            raise
+        return admission_stack, lora_request, runtime_lora
+
+    async def _resolve_lora_until_stopped(
+        self,
+        request: Mapping[str, Any],
+        request_id: str,
+        admission_id: str,
+        context: Context,
+    ) -> tuple[LoRARequest | None, bool]:
+        resolution = asyncio.create_task(
+            self._resolve_or_ensure_lora_request(
+                request, request_id, admission_id=admission_id
+            )
+        )
+        killed = asyncio.ensure_future(context.async_killed_or_stopped())
+        shutdown = (
+            asyncio.create_task(self.shutdown_event.wait())
+            if self.shutdown_event is not None
+            else None
+        )
+        tasks: set[asyncio.Future[Any]] = {resolution, killed}
+        if shutdown is not None:
+            tasks.add(shutdown)
+        try:
+            done, _pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_COMPLETED
+            )
+            if shutdown is not None and shutdown in done:
+                raise EngineShutdown("Engine was shut down during LoRA resolution.")
+            if killed in done:
+                raise asyncio.CancelledError
+            return await resolution
+        finally:
+
+            async def finish_waiters():
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+            cancelled, _result, error = await run_lora_mutation(finish_waiters())
+            if error is not None:
+                raise error
+            if cancelled:
+                raise asyncio.CancelledError
+
     def _track_lora_request_activation(self, lora_request: LoRARequest | None) -> None:
         """Record adapters handed to vLLM for request-time lazy activation."""
         if lora_request is not None:
@@ -2656,6 +2773,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self, lora_name: str, lora_capacity: int | None
     ) -> int | None:
         """Reserve a bounded engine ID and placeholder for a new admin adapter."""
+        coordinator = getattr(self, "_runtime_lora_coordinator", None)
+        if coordinator is not None and coordinator.enabled:
+            return await coordinator.reserve_admin_slot(lora_name, lora_capacity)
         async with self._lora_capacity_guard:
             if lora_capacity is None and self._lora_state.has_stale_path_requests():
                 lora_capacity = self._max_cpu_loras()
@@ -2819,13 +2939,19 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self,
         lora_request: LoRARequest | None,
         create_generator: Callable[[LoRARequest | None], AsyncIterator[Any]],
-    ) -> AsyncIterator[Any]:
+        *,
+        request_id: str | None = None,
+        admission_id: str | None = None,
+        runtime_lora: bool = False,
+    ) -> AsyncGenerator[Any, None]:
         """Yield results after atomically admitting a LoRA request.
 
-        vLLM admits an ``AsyncLLM.generate`` request on its first iteration.
-        Holding the adapter lifecycle lock through that iteration prevents an
-        unload from removing lazy or preloaded adapter state before admission.
+        Admission is synchronized with pause and adapter mutations. Request
+        tracking and runtime leases protect the adapter until its engine
+        generator has closed.
         """
+        if runtime_lora and lora_request is None:
+            raise RuntimeError("runtime LoRA admission requires a LoRA request")
         if lora_request is None:
             async for result in create_generator(lora_request):
                 yield result
@@ -2838,9 +2964,20 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     f"Cannot admit LoRA request '{lora_request.lora_name}' while "
                     "generation is paused"
                 )
-            # The adapter may have been unloaded or reloaded at a different path
-            # while this request waited. Look it up again while holding the lock.
-            admitted_lora_request = self._resolve_lora_request(lora_request.lora_name)
+            if runtime_lora:
+                owner_id = admission_id if admission_id is not None else request_id
+                if owner_id is None:
+                    raise RuntimeError("runtime LoRA admission requires a request ID")
+                admitted_lora_request = (
+                    await self._runtime_lora_coordinator.activate_pending_admission(
+                        owner_id, lora_request
+                    )
+                )
+            else:
+                # Reload the adapter metadata after waiting for lifecycle changes.
+                admitted_lora_request = self._resolve_lora_request(
+                    lora_request.lora_name
+                )
             if admitted_lora_request is None:
                 logger.warning(
                     "LoRA adapter %s was unloaded before vLLM admission; "
@@ -2874,7 +3011,13 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     if close is not None:
                         await close()
                 finally:
-                    self._lora_state.end_request(admitted_lora_request.lora_name)
+                    try:
+                        self._lora_state.end_request(admitted_lora_request.lora_name)
+                    finally:
+                        if runtime_lora:
+                            await self._runtime_lora_coordinator.release_active_admission(
+                                admitted_lora_request.lora_name
+                            )
 
             release_cancelled, _released, release_error = await run_lora_mutation(
                 finish_admission()
@@ -3186,6 +3329,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             logger.error(f"Failed to list LoRA adapters: {e}")
             yield {"status": "error", "message": str(e)}
 
+    async def aclose(self) -> None:
+        """Drain asynchronous resources owned by this handler."""
+        coordinator = getattr(self, "_runtime_lora_coordinator", None)
+        if coordinator is not None:
+            await coordinator.close()
+
     def cleanup(self):
         """Clean up resources including temporary directories."""
         if self._ep_capacity_executor is not None:
@@ -3479,8 +3628,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         kv_hints=None,
         artifact_session=None,
         emit_routed_experts=True,
+        *,
+        runtime_lora=False,
+        admission_id=None,
         nvtx_stages=_nvtx.NO_STAGES,
     ):
+        gen = None
         try:
             # Log LoRA usage for this generation (debug level to avoid log spam)
             self._log_with_lora_context(
@@ -3510,7 +3663,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 )
 
             gen = self._generate_with_lora_admission_lock(
-                lora_request, create_engine_generator
+                lora_request,
+                create_engine_generator,
+                request_id=request_id,
+                admission_id=admission_id,
+                runtime_lora=runtime_lora,
             )
 
             total_output_tokens_by_index: dict[int, int] = {}
@@ -3728,6 +3885,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             logger.warning("Initiating Dynamo Runtime shutdown.")
             self.runtime.shutdown()
             os._exit(1)
+        finally:
+            if gen is not None:
+                await gen.aclose()
 
 
 class DecodeWorkerHandler(BaseWorkerHandler):
@@ -3816,18 +3976,22 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         request, context, request_id, nvtx_stages=nvtx_stages
                     )
 
-                async for chunk in _translate_vllm_client_errors(
-                    generator, request, request_id
+                async with (
+                    aclosing(generator),
+                    aclosing(
+                        _translate_vllm_client_errors(generator, request, request_id)
+                    ) as translated,
                 ):
-                    if first_token:
-                        decode_timer.stop_interval()
-                        first_token = False
-                    if not self.use_vllm_tokenizer and not first_token_output_seen:
-                        token_ids = chunk.get("token_ids") or []
-                        if token_ids:
-                            first_token_output_seen = True
-                            context.notify_first_token()
-                    yield chunk
+                    async for chunk in translated:
+                        if first_token:
+                            decode_timer.stop_interval()
+                            first_token = False
+                        if not self.use_vllm_tokenizer and not first_token_output_seen:
+                            token_ids = chunk.get("token_ids") or []
+                            if token_ids:
+                                first_token_output_seen = True
+                                context.notify_first_token()
+                        yield chunk
         finally:
             nvtx_stages.close()
 
@@ -4121,17 +4285,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             prefill_result.get("prompt_tokens_details") if prefill_result else None
         )
 
-        # Extract LoRA request if present
-        model_name = request.get("model")
-        lora_request = self._resolve_lora_request(model_name)
-        if lora_request:
-            logger.info(
-                f"Decode request {request_id} will use LoRA adapter: {model_name} (ID: {lora_request.lora_int_id})"
-            )
-        else:
-            logger.debug(
-                f"Decode request {request_id} has no LoRA specified (model: {model_name})"
-            )
         routing = request.get("routing") or {}
         dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
         priority = (
@@ -4149,6 +4302,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         client_logprob_width = sampling_params.logprobs
         artifact_forced_logprobs = False
         artifact_session = None
+        artifact_session_factory: Callable[[], Any] | None = None
         artifact_settings = _backend_metadata_upload_settings(request)
         if artifact_settings is not None and "kind" in artifact_settings:
             from dynamo.artifacts.vllm.capture import (
@@ -4201,61 +4355,79 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     raise InvalidArgument(
                         "artifact delivery authority is not configured"
                     )
-            try:
-                artifact_session = VllmArtifactSession.from_request(
-                    request,
-                    prompt_token_count=len(prompt_ids),
-                    max_tokens=sampling_params.max_tokens,
-                    choice_count=sampling_params.n,
-                    route_capture_enabled=bool(
-                        getattr(self.engine_args, "enable_return_routed_experts", False)
-                    ),
-                    router_profile=self.artifact_router_profile,
-                    token_start=(
-                        getattr(sampling_params, "routed_experts_prompt_start", 0)
-                        if "moe_routes" in requested_contents
-                        and getattr(
-                            sampling_params, "routed_experts_prompt_start", None
-                        )
-                        is not None
-                        else 0
-                    ),
-                    logprob_width=(
-                        max(1, sampling_params.logprobs or 0) if needs_logprobs else 1
-                    ),
-                    runtime=artifact_runtime,
-                )
-            except CaptureCapacityError as exc:
-                raise WorkerOverloaded(str(exc)) from None
-            except ValueError as exc:
-                if artifact_runtime is not None and isinstance(
-                    exc, ArtifactAuthorityClosed
-                ):
+
+            def create_artifact_session():
+                try:
+                    return VllmArtifactSession.from_request(
+                        request,
+                        prompt_token_count=len(prompt_ids),
+                        max_tokens=sampling_params.max_tokens,
+                        choice_count=sampling_params.n,
+                        route_capture_enabled=bool(
+                            getattr(
+                                self.engine_args, "enable_return_routed_experts", False
+                            )
+                        ),
+                        router_profile=self.artifact_router_profile,
+                        token_start=(
+                            getattr(sampling_params, "routed_experts_prompt_start", 0)
+                            if "moe_routes" in requested_contents
+                            and getattr(
+                                sampling_params, "routed_experts_prompt_start", None
+                            )
+                            is not None
+                            else 0
+                        ),
+                        logprob_width=(
+                            max(1, sampling_params.logprobs or 0)
+                            if needs_logprobs
+                            else 1
+                        ),
+                        runtime=artifact_runtime,
+                    )
+                except CaptureCapacityError as exc:
                     raise WorkerOverloaded(str(exc)) from None
-                raise InvalidArgument(str(exc)) from None
-            except RuntimeError as exc:
-                # Storage policy rejects the requested destination before
-                # inference with a credential-safe message. A provider without
-                # conditional creation is a server fault and stays one.
-                if (
-                    artifact_runtime is not None
-                    and isinstance(exc, ArtifactStorageError)
-                    and exc.code in ("invalid_target", "destination_denied", "expired")
-                ):
+                except ValueError as exc:
+                    if artifact_runtime is not None and isinstance(
+                        exc, ArtifactAuthorityClosed
+                    ):
+                        raise WorkerOverloaded(str(exc)) from None
                     raise InvalidArgument(str(exc)) from None
-                raise
+                except RuntimeError as exc:
+                    # Storage policy rejects the requested destination before
+                    # inference with a credential-safe message.
+                    if (
+                        artifact_runtime is not None
+                        and isinstance(exc, ArtifactStorageError)
+                        and exc.code
+                        in ("invalid_target", "destination_denied", "expired")
+                    ):
+                        raise InvalidArgument(str(exc)) from None
+                    raise
 
-        return_token_ids = (
-            engine_generate_input is not None and engine_generate_input.return_token_ids
-        )
-        if return_token_ids and prompt.get("multi_modal_data"):
-            # Expand the images to return their token positions in the prompt.
-            # This caches the images, so only do it once all checks passed.
-            (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+            artifact_session_factory = create_artifact_session
 
-        with (
-            closing(artifact_session) if artifact_session is not None else nullcontext()
-        ):
+        (
+            admission_stack,
+            lora_request,
+            runtime_lora,
+        ) = await self._prepare_lora_admission(request, request_id, context)
+        async with admission_stack:
+            if artifact_session_factory is not None:
+                artifact_session = admission_stack.enter_context(
+                    closing(artifact_session_factory())
+                )
+
+            return_token_ids = (
+                engine_generate_input is not None
+                and engine_generate_input.return_token_ids
+            )
+            if return_token_ids and prompt.get("multi_modal_data"):
+                # Expand images to return their positions in the prompt.
+                (prompt,) = await self.engine_client.renderer.render_cmpl_async(
+                    [prompt]
+                )
+
             async with self._abort_monitor(context, request_id):
                 # nvext.engine_data opt-in: if the client requested
                 # `nvext.extra_fields=["engine_data"]`, we accumulate
@@ -4278,12 +4450,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
-                    async for tok in self.generate_tokens(
+                    token_generator = self.generate_tokens(
                         prompt,
                         sampling_params,
                         request_id,
                         data_parallel_rank=dp_rank,
                         lora_request=lora_request,
+                        runtime_lora=runtime_lora,
+                        admission_id=admission_stack.admission_id,
                         trace_headers=trace_headers,
                         priority=priority,
                         reasoning_ended=reasoning_ended,
@@ -4301,7 +4475,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or want_engine_data
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
-                    ):
+                    )
+                    await admission_stack.enter_async_context(aclosing(token_generator))
+                    async for tok in token_generator:
                         if artifact_forced_logprobs:
                             if client_logprob_width is None:
                                 tok = {
@@ -4337,9 +4513,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     logger.warning("Initiating Dynamo Runtime shutdown.")
                     self.runtime.shutdown()
                     os._exit(1)
-                finally:
-                    if artifact_session is not None:
-                        artifact_session.close()
 
     async def _generate_text_mode(
         self, request, context, request_id, nvtx_stages=_nvtx.NO_STAGES
@@ -4506,10 +4679,14 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 generator = self._generate_token_mode(
                     request, context, request_id, nvtx_stages=nvtx_stages
                 )
-                async for chunk in _translate_vllm_client_errors(
-                    generator, request, request_id
+                async with (
+                    aclosing(generator),
+                    aclosing(
+                        _translate_vllm_client_errors(generator, request, request_id)
+                    ) as translated,
                 ):
-                    yield chunk
+                    async for chunk in translated:
+                        yield chunk
         finally:
             nvtx_stages.close()
 
@@ -4606,19 +4783,6 @@ class PrefillWorkerHandler(BaseWorkerHandler):
 
         kv_protocol = self._prefill_kv_protocol(is_local_probe, sampling_params)
 
-        # Extract LoRA request if present
-        model_name = request.get("model")
-        lora_request = self._resolve_lora_request(model_name)
-        if lora_request:
-            logger.info(
-                f"Prefill request {request_id} will use LoRA adapter: {model_name} "
-                f"(ID: {lora_request.lora_int_id}), path: {lora_request.lora_path}"
-            )
-        else:
-            logger.debug(
-                f"Prefill request {request_id} has no LoRA specified (model: {model_name})"
-            )
-
         routing = request.get("routing") or {}
         dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
         priority = -int(routing.get("priority", 0))
@@ -4628,7 +4792,29 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         session_id = session_id_from_request(request)
         kv_hints = _build_vllm_kv_hints(request)
 
-        async with self._abort_monitor(context, request_id, is_prefill=True):
+        # Establish cleanup ownership before resolution can record a pending lease.
+        model_name = request.get("model")
+        (
+            admission_stack,
+            lora_request,
+            runtime_lora,
+        ) = await self._prepare_lora_admission(request, request_id, context)
+
+        async with (
+            admission_stack,
+            self._abort_monitor(context, request_id, is_prefill=True),
+        ):
+            if lora_request:
+                logger.info(
+                    "Prefill request %s will use LoRA adapter %s (ID: %s)",
+                    request_id,
+                    lora_request.lora_name,
+                    lora_request.lora_int_id,
+                )
+            else:
+                logger.debug(
+                    f"Prefill request {request_id} has no LoRA specified (model: {model_name})"
+                )
             try:
 
                 def create_engine_generator(admitted_lora_request):
@@ -4652,7 +4838,11 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                     )
 
                 gen = self._generate_with_lora_admission_lock(
-                    lora_request, create_engine_generator
+                    lora_request,
+                    create_engine_generator,
+                    request_id=request_id,
+                    admission_id=admission_stack.admission_id,
+                    runtime_lora=runtime_lora,
                 )
             except EngineDeadError as e:
                 logger.error(f"vLLM EngineDeadError: {e}")
@@ -4660,6 +4850,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 self.runtime.shutdown()
                 os._exit(1)
 
+            await admission_stack.enter_async_context(aclosing(gen))
             async for res in gen:
                 if nvtx_stages.first_output_pending:
                     nvtx_stages.first_output()
