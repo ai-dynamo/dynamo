@@ -26,7 +26,7 @@ pub enum ActionFrameKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionFrame {
     pub kind: ActionFrameKind,
-    #[serde(default)]
+    #[serde(default, with = "payload")]
     pub data: Bytes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<u16>,
@@ -62,6 +62,57 @@ impl ActionFrame {
             data: Bytes::new(),
             code,
             reason,
+        }
+    }
+}
+
+/// How [`ActionFrame::data`] crosses the request plane. Its msgpack codec has a binary
+/// type, which carries the payload as it is. Its JSON codec has none: serde_json writes a
+/// byte slice as an array of numbers, about 3.6 bytes per payload byte, and reads it back
+/// element by element. There the payload is a base64 string instead. An array is still
+/// read, for a peer that writes one.
+mod payload {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use bytes::Bytes;
+    use serde::de::{Error, SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(data: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&STANDARD.encode(data))
+        } else {
+            serializer.serialize_bytes(data)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_any(TextPayload)
+        } else {
+            Bytes::deserialize(deserializer)
+        }
+    }
+
+    struct TextPayload;
+
+    impl<'de> Visitor<'de> for TextPayload {
+        type Value = Bytes;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a base64 string or an array of bytes")
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> Result<Bytes, E> {
+            STANDARD.decode(text).map(Bytes::from).map_err(E::custom)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut bytes: A) -> Result<Bytes, A::Error> {
+            let mut data = Vec::with_capacity(bytes.size_hint().unwrap_or(0));
+            while let Some(byte) = bytes.next_element::<u8>()? {
+                data.push(byte);
+            }
+            Ok(Bytes::from(data))
         }
     }
 }
@@ -147,6 +198,41 @@ mod tests {
             assert_eq!(response.err().map(|error| error.error_type()), expected);
             assert_eq!(rmp_serde::to_vec_named(&response).unwrap(), plain);
         }
+    }
+
+    /// On the JSON codec a payload is a base64 string, not serde_json's array of numbers;
+    /// an array is still read. Msgpack keeps its binary type.
+    #[test]
+    fn json_carries_the_payload_as_base64_and_msgpack_as_binary() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let payload: Vec<u8> = (0..=255).cycle().take(4096).collect();
+        let frame = ActionFrame::binary(payload.clone());
+
+        let json = serde_json::to_value(&frame).unwrap();
+        assert_eq!(json["data"], serde_json::json!(STANDARD.encode(&payload)));
+        assert_eq!(serde_json::from_value::<ActionFrame>(json).unwrap(), frame);
+        let wire = serde_json::to_vec(&frame).unwrap();
+        assert!(wire.len() < payload.len() * 3 / 2, "{} bytes", wire.len());
+        assert_eq!(serde_json::from_slice::<ActionFrame>(&wire).unwrap(), frame);
+
+        let numbers = serde_json::json!({"kind": "binary", "data": payload});
+        assert_eq!(
+            serde_json::from_value::<ActionFrame>(numbers).unwrap(),
+            frame
+        );
+
+        let msgpack = rmp_serde::to_vec_named(&frame).unwrap();
+        assert!(
+            msgpack.len() < payload.len() + 64,
+            "{} bytes",
+            msgpack.len()
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<ActionFrame>(&msgpack).unwrap(),
+            frame
+        );
     }
 
     #[test]
