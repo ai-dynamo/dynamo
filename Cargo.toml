@@ -84,6 +84,9 @@ members = [
     "global-planner/crates/gp-schema",
     "global-planner/crates/gp-traffic",
     "global-planner/crates/gp-sim",
+    "global-planner/crates/gp-tools",
+    "global-planner/crates/gp-mcp",
+    "global-planner/crates/gp-harness",
     "global-planner/crates/gp-rollout",
 ]
 resolver = "3"
@@ -144,6 +147,9 @@ dynamo-global-router-store-dynamodb = { path = "lib/global/router-store-dynamodb
 gp-schema = { path = "global-planner/crates/gp-schema", version = "1.9.0" }
 gp-traffic = { path = "global-planner/crates/gp-traffic", version = "1.9.0" }
 gp-sim = { path = "global-planner/crates/gp-sim", version = "1.9.0" }
+gp-tools = { path = "global-planner/crates/gp-tools", version = "1.9.0" }
+gp-mcp = { path = "global-planner/crates/gp-mcp", version = "1.9.0" }
+gp-harness = { path = "global-planner/crates/gp-harness", version = "1.9.0" }
 gp-rollout = { path = "global-planner/crates/gp-rollout", version = "1.9.0" }
 dynamo-http-server = { path = "lib/http-server", version = "1.9.0" }
 dynamo-memory = { path = "lib/memory", version = "1.9.0" }
@@ -195,6 +201,7 @@ chrono = { version = "0.4", default-features = false, features = [
     "now",
     "serde",
 ] }
+clap = { version = "4.6", features = ["derive"] }
 dashmap = { version = "6.1" }
 datafusion = { version = "55.3.0", default-features = false, features = [
     "parquet",
