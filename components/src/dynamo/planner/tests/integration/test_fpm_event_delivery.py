@@ -212,6 +212,7 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         assert tick_input is not None
         observations = tick_input.fpm_observations
         assert observations.decode is not None
+        assert observations.has_discovery_worker_ids
         assert (worker_id, 0) in observations.decode
         assert observations.decode[(worker_id, 0)].iteration_id is None
 
