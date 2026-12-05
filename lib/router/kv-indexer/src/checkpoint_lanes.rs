@@ -93,11 +93,7 @@ fn apply_queued(table: &KvCacheGroupResidency, queued: &flume::Receiver<Task>) {
     // Tasks taken off the queue ahead of their turn, in the order they were
     // queued.
     let mut ahead: VecDeque<Task> = VecDeque::new();
-    while let Some(task) = ahead.pop_front().or_else(|| {
-        // The lane does not keep the lookahead's buffer while it waits.
-        ahead.shrink_to_fit();
-        queued.recv().ok()
-    }) {
+    while let Some(task) = ahead.pop_front().or_else(|| queued.recv().ok()) {
         match task {
             Task::Event(event) => {
                 // An event that registers its owner publishes a registry
