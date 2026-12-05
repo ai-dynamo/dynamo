@@ -16,6 +16,8 @@ areas:
   - lib/frontend/llm/src/entrypoint/
   - lib/frontend/llm/src/entrypoint/input.rs
   - lib/frontend/llm/src/entrypoint/input/
+  - lib/frontend/llm/src/frontend_input.rs
+  - lib/frontend/llm/src/frontend_input/
   - lib/frontend/llm/src/grpc.rs
   - lib/frontend/llm/src/grpc/
   - lib/frontend/llm/src/grpc/protos/
@@ -1116,11 +1118,20 @@ shared:
   owners:
   - frontend
   - epp
+- glob: lib/frontend/llm/src/frontend_input/engine_config.rs
+  owners:
+  - frontend
+  - epp
 - glob: lib/model-card/src/router_config.rs
   owners:
   - runtime
   - frontend
 - glob: lib/frontend/llm/src/http/service/busy_threshold.rs
+  owners:
+  - frontend
+  - kv-memory
+  - epp
+- glob: lib/frontend/llm/src/frontend_input/busy_threshold.rs
   owners:
   - frontend
   - kv-memory
@@ -1134,6 +1145,10 @@ shared:
   - frontend
   - epp
 - glob: lib/frontend/llm/src/http/service/metrics.rs
+  owners:
+  - frontend
+  - observability
+- glob: lib/frontend/llm/src/frontend_input/metrics_reg.rs
   owners:
   - frontend
   - observability
