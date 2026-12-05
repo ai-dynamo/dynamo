@@ -89,32 +89,24 @@ def _nvext_extra_field_requested(request: dict[str, Any], field: str) -> bool:
 
 
 def _wrap_preprocessed_request(request: dict[str, Any]) -> dict[str, Any]:
-    # Duplicated from dynamo.router/__main__.py since neither package exports
-    # it. TODO(idhanani): file follow-up to lift this into dynamo.router as a
-    # shared helper before the field list drifts.
-    routing = request.get("routing")
-    dp_rank = request.get("dp_rank")
+    # Forward the request whole, as dynamo.router does, so fields this router
+    # does not read (multimodal data, prompt embeds, ...) reach the worker.
+    preprocessed: dict[str, Any] = {
+        "model": "unknown",
+        "stop_conditions": {},
+        "sampling_options": {},
+        "output_options": {},
+        "eos_token_ids": [],
+        "annotations": [],
+        **request,
+    }
+    # Legacy callers send a top-level dp_rank instead of routing hints.
+    routing = preprocessed.get("routing")
+    dp_rank = preprocessed.get("dp_rank")
     if routing is None and dp_rank is not None:
         routing = {"dp_rank": dp_rank}
-
-    return {
-        "model": request.get("model", "unknown"),
-        "token_ids": request["token_ids"],
-        "stop_conditions": request.get("stop_conditions", {}),
-        "sampling_options": request.get("sampling_options", {}),
-        "output_options": request.get("output_options", {}),
-        "eos_token_ids": request.get("eos_token_ids", []),
-        "annotations": request.get("annotations", []),
-        "routing": routing,
-        "router_config_override": request.get("router_config_override"),
-        "prefill_result": request.get("prefill_result"),
-        "bootstrap_info": request.get("bootstrap_info"),
-        "extra_args": request.get("extra_args"),
-        "mm_processor_kwargs": request.get("mm_processor_kwargs"),
-        "agent_context": request.get("agent_context"),
-        "request_timestamp_ms": request.get("request_timestamp_ms"),
-        "elapsed_since_arrival_ms": request.get("elapsed_since_arrival_ms"),
-    }
+    preprocessed["routing"] = routing
+    return preprocessed
 
 
 def _inject_thunderagent_route_proof(
