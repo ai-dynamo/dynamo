@@ -3,9 +3,10 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use dynamo_tokens::SequenceHash;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::cleanup::{self, CleanableNode, CleanupGuard, CleanupState};
@@ -90,6 +91,11 @@ impl PromptTrieNode {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn has_child(&self, first_hash: SequenceHash) -> bool {
+        self.children.contains_key(&first_hash)
+    }
+
     #[cfg(any(test, feature = "testing"))]
     fn live_children(&self) -> Vec<SharedNode> {
         self.children
@@ -142,11 +148,16 @@ impl OverlapPath {
 #[derive(Default)]
 pub(super) struct PromptMembershipTrie {
     root: SharedNode,
-    cleanup: CleanupState,
+    cleanup: Arc<CleanupState>,
+    sweeper: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for PromptMembershipTrie {
     fn drop(&mut self) {
+        // A running sweep holds node references, so join it before draining the trie.
+        if let Some(sweeper) = self.sweeper.get_mut().take() {
+            let _ = sweeper.join();
+        }
         let mut stack: Vec<SharedNode> = Vec::new();
         {
             let mut root = self.root.write();
@@ -163,18 +174,45 @@ impl Drop for PromptMembershipTrie {
 }
 
 impl PromptMembershipTrie {
-    /// Run the stale-child sweep if the throttle interval has elapsed.
+    /// Start the stale-child sweep on its own thread if the throttle interval has elapsed.
     ///
-    /// Safe to call from any write path; the sweep is a no-op until
-    /// [`CLEANUP_INTERVAL_MS`](crate::cleanup::CLEANUP_INTERVAL_MS) has passed
-    /// since the last completion, and only one sweep runs at a time.
+    /// Safe to call from any write path; it returns without waiting for the sweep.
+    /// The sweep walks the whole trie, and callers include the replica-sync task and paths that hold a worker slot lock.
+    /// Nothing happens until [`CLEANUP_INTERVAL_MS`](crate::cleanup::CLEANUP_INTERVAL_MS) has passed since the last completion, and only one sweep runs at a time.
     pub(super) fn maybe_cleanup(&self) {
         if !self.cleanup.try_schedule() {
             return;
         }
-        let mut guard = CleanupGuard::new(&self.cleanup);
-        cleanup::sweep_stale_children(&self.root);
-        guard.mark_completed();
+        // Held across the spawn so a later sweep's handle cannot be overwritten by this one.
+        let mut sweeper = self.sweeper.lock();
+        let root = Arc::clone(&self.root);
+        let state = Arc::clone(&self.cleanup);
+        let spawned = std::thread::Builder::new()
+            .name("prompt-trie-sweep".to_string())
+            .spawn(move || {
+                let mut guard = CleanupGuard::new(&state);
+                cleanup::sweep_stale_children(&root);
+                // Release the trie before the next sweep can be scheduled and replace this handle.
+                drop(root);
+                guard.mark_completed();
+            });
+        self.record_sweep_spawn(&mut sweeper, spawned);
+    }
+
+    /// Keep the handle of a started sweep, or release the schedule if the thread did not start.
+    fn record_sweep_spawn(
+        &self,
+        sweeper: &mut Option<JoinHandle<()>>,
+        spawned: std::io::Result<JoinHandle<()>>,
+    ) {
+        match spawned {
+            Ok(handle) => *sweeper = Some(handle),
+            Err(error) => {
+                tracing::warn!(%error, "Failed to spawn the prompt trie sweep thread");
+                // Count the attempt so the spawn is retried once per interval, not on every write.
+                CleanupGuard::new(&self.cleanup).mark_completed();
+            }
+        }
     }
 
     fn split_node(node: &mut PromptTrieNode, pos: usize) {
@@ -624,6 +662,18 @@ impl PromptMembershipTrie {
         let root = self.root.read();
         root.live_children().is_empty()
     }
+
+    #[cfg(test)]
+    pub(super) fn make_cleanup_due(&mut self) {
+        Arc::get_mut(&mut self.cleanup)
+            .expect("no sweep thread holds the cleanup state")
+            .make_due();
+    }
+
+    #[cfg(test)]
+    pub(super) fn root_child(&self, first_hash: SequenceHash) -> Option<SharedNode> {
+        self.root.read().children.get(&first_hash).cloned()
+    }
 }
 
 #[cfg(test)]
@@ -1011,5 +1061,189 @@ mod tests {
         drop(pinned);
         cleanup::sweep_stale_children(&trie.root);
         assert!(!trie.root.read().children.contains_key(&1));
+    }
+
+    const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + WATCHDOG;
+        while !done() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Builds the shared node [1, 2] with a live child [3] and a stale child [4].
+    fn trie_with_stale_child() -> (PromptMembershipTrie, SharedNode) {
+        let trie = PromptMembershipTrie::default();
+        trie.store_path(worker(1, 0), &[1, 2, 3], 0);
+        trie.store_path(worker(2, 0), &[1, 2, 4], 0);
+        trie.remove_worker(worker(2, 0));
+        let shared = trie.root_child(1).expect("shared prefix node");
+        assert!(shared.read().has_child(4));
+        (trie, shared)
+    }
+
+    /// Holds a read guard on `node` until the returned sender is used or dropped.
+    fn hold_read(node: &SharedNode) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let node = Arc::clone(node);
+        let holder = std::thread::spawn(move || {
+            let _guard = node.read();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv_timeout(WATCHDOG).expect("read guard taken");
+        (release_tx, holder)
+    }
+
+    fn sweeper_thread(trie: &PromptMembershipTrie) -> Option<std::thread::ThreadId> {
+        trie.sweeper
+            .lock()
+            .as_ref()
+            .map(|handle| handle.thread().id())
+    }
+
+    fn join_sweeper(trie: &PromptMembershipTrie) {
+        let handle = trie.sweeper.lock().take().expect("a sweep was started");
+        assert!(
+            wait_until(|| handle.is_finished()),
+            "the sweep did not finish"
+        );
+        handle.join().expect("the sweep did not panic");
+    }
+
+    /// Triggers a due sweep that blocks on the held node, failing instead of hanging if the
+    /// trigger itself runs the sweep.
+    fn start_blocked_sweep(
+        trie: &PromptMembershipTrie,
+        shared: &SharedNode,
+        release: &std::sync::mpsc::Sender<()>,
+    ) {
+        std::thread::scope(|scope| {
+            let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                trie.maybe_cleanup();
+                let _ = returned_tx.send(());
+            });
+            if returned_rx.recv_timeout(WATCHDOG).is_err() {
+                // Unblock the inline sweep so the scope can join it, then fail.
+                let _ = release.send(());
+                panic!("maybe_cleanup waited for the sweep");
+            }
+        });
+        // parking_lot reports a writer waiting for readers to leave as exclusively locked.
+        assert!(
+            wait_until(|| shared.is_locked_exclusive()),
+            "the sweep never reached the held node"
+        );
+    }
+
+    /// Drops the trie while its sweep is blocked and checks that drop returns only after the sweep.
+    fn assert_drop_waits_for_sweep(
+        trie: PromptMembershipTrie,
+        release: std::sync::mpsc::Sender<()>,
+        holder: std::thread::JoinHandle<()>,
+    ) {
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(trie);
+            dropped_tx.send(()).unwrap();
+        });
+        let early = dropped_rx.recv_timeout(std::time::Duration::from_millis(200));
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "drop returned while the sweep was still running"
+        );
+        dropped_rx
+            .recv_timeout(WATCHDOG)
+            .expect("drop finished after the sweep");
+        dropper.join().unwrap();
+    }
+
+    #[test]
+    fn background_sweep_is_single_flight_and_runs_again_after_the_interval() {
+        let (mut trie, shared) = trie_with_stale_child();
+        let (release, holder) = hold_read(&shared);
+        trie.make_cleanup_due();
+
+        start_blocked_sweep(&trie, &shared, &release);
+        let first = sweeper_thread(&trie).expect("first sweep handle");
+        for _ in 0..8 {
+            trie.maybe_cleanup();
+        }
+        assert_eq!(sweeper_thread(&trie), Some(first));
+
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        // Leave the finished handle installed so the next sweep has to replace it.
+        assert!(
+            wait_until(|| trie
+                .sweeper
+                .lock()
+                .as_ref()
+                .is_some_and(|h| h.is_finished())),
+            "the first sweep did not finish"
+        );
+        assert!(!shared.read().has_child(4));
+        // A completed sweep restarts the interval.
+        assert!(!trie.cleanup.try_schedule());
+
+        trie.store_path(worker(2, 0), &[1, 2, 5], 0);
+        trie.remove_worker(worker(2, 0));
+        let (release, holder) = hold_read(&shared);
+        trie.make_cleanup_due();
+        start_blocked_sweep(&trie, &shared, &release);
+        let second = sweeper_thread(&trie).expect("second sweep handle");
+        assert_ne!(second, first);
+
+        // Drop must wait for the replacement sweep, not the finished first one.
+        assert_drop_waits_for_sweep(trie, release, holder);
+        assert!(!shared.read().has_child(5));
+    }
+
+    #[test]
+    fn failed_sweep_spawn_releases_the_schedule_and_waits_an_interval() {
+        let (mut trie, _shared) = trie_with_stale_child();
+        trie.make_cleanup_due();
+        assert!(trie.cleanup.try_schedule());
+
+        let mut sweeper = None;
+        trie.record_sweep_spawn(&mut sweeper, Err(std::io::Error::other("no threads")));
+        assert!(sweeper.is_none());
+        // The failed attempt counts as a run, so writes do not retry the spawn immediately.
+        assert!(!trie.cleanup.try_schedule());
+
+        // Once the interval passes again, the schedule is free and the next sweep starts.
+        trie.make_cleanup_due();
+        trie.maybe_cleanup();
+        join_sweeper(&trie);
+        assert!(!trie.root_child(1).unwrap().read().has_child(4));
+    }
+
+    #[test]
+    fn drop_waits_for_a_running_sweep() {
+        let (mut trie, shared) = trie_with_stale_child();
+        let (release, holder) = hold_read(&shared);
+        trie.make_cleanup_due();
+        start_blocked_sweep(&trie, &shared, &release);
+
+        assert_drop_waits_for_sweep(trie, release, holder);
+        let shared = {
+            let weak = Arc::downgrade(&shared);
+            drop(shared);
+            weak
+        };
+        assert!(
+            shared.upgrade().is_none(),
+            "the drained trie still owns the node"
+        );
     }
 }
