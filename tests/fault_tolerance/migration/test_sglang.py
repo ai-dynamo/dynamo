@@ -25,6 +25,7 @@ from .utils import (
     DynamoFrontendProcess,
     expected_ongoing_migrations,
     managed_processes_concurrently,
+    run_exact_continuation_test,
     run_migration_test,
     wait_for_endpoint_instance_reduction,
     wait_for_endpoint_instances,
@@ -42,6 +43,8 @@ KV_TRANSFER_PROMPT_REPETITIONS = 128
 # Speculation emits several tokens per step, so leave decode room on both sides
 # of the fault.
 SPEC_DECODING_MAX_TOKENS = 256
+EXACT_MAX_TOKENS = 384
+EXACT_FAULT_AFTER_TOKENS = 160
 
 EAGLE3_DRAFT_MODEL_NAME = "GavinLucky/SGLang-EAGLE3-Qwen3-0.6B-SpecForge"
 EAGLE3_ARGS = (
@@ -875,3 +878,70 @@ def test_request_migration_sglang_spec_decoding(
                 port=replacement_worker.system_port,
                 min_num_requests=1,
             ).validate(metrics, metrics.text)
+
+
+@pytest.mark.timeout(SGLANG_MIGRATION_TEST_TIMEOUT_S)
+@pytest.mark.nightly
+@pytest.mark.h100  # validated on H100 only
+@pytest.mark.profiled_vram_gib(5.4)  # measured NVML peak 5.3 GiB with two workers
+@pytest.mark.requested_sglang_kv_tokens(1024)
+@pytest.mark.parametrize(
+    "sampling",
+    [
+        pytest.param({"temperature": 0.0}, id="greedy"),
+        pytest.param({"temperature": 1.0, "seed": 19213}, id="seeded"),
+    ],
+)
+def test_request_migration_sglang_exact_continuation(
+    request,
+    runtime_services_dynamic_ports,
+    set_ucx_tls_no_mm,
+    predownload_models,
+    sampling,
+):
+    """A migrated request reproduces the uninterrupted tokens and logprobs exactly.
+
+    With --enable-deterministic-inference, SGLang's prefill of the delivered
+    tokens reproduces its decode, and seeded sampling hashes the seed with the
+    token's position, so the replacement worker must continue token for token.
+    """
+    with DynamoFrontendProcess(
+        request,
+        migration_limit=3,
+        migration_max_seq_len=None,
+        startup_timeout_s=SGLANG_MIGRATION_FRONTEND_STARTUP_TIMEOUT_S,
+    ) as frontend:
+        worker1, worker2 = (
+            DynamoWorkerProcess(
+                request,
+                worker_id,
+                frontend.frontend_port,
+                max_model_len=AGGREGATED_MAX_MODEL_LEN,
+                # The replacement worker served the uninterrupted run; with the
+                # radix cache on, it would reuse that run's KV instead of
+                # recomputing the delivered tokens.
+                extra_args=[
+                    "--enable-deterministic-inference",
+                    "--disable-radix-cache",
+                ],
+                # Keep CUDA graphs on (the serving default). With the radix cache on and
+                # CUDA graphs off, the greedy case also passed without deterministic
+                # inference.
+                cuda_graph=True,
+            )
+            for worker_id in ("worker1", "worker2")
+        )
+        with managed_processes_concurrently(worker1, worker2):
+            wait_for_endpoint_instances(
+                frontend.frontend_port,
+                {("backend", "generate"): 2},
+            )
+            run_exact_continuation_test(
+                frontend,
+                worker1,
+                worker2,
+                receiving_pattern="New Request ID: ",
+                sampling=sampling,
+                max_tokens=EXACT_MAX_TOKENS,
+                fault_after_tokens=EXACT_FAULT_AFTER_TOKENS,
+            )
