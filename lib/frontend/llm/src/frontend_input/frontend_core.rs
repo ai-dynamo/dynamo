@@ -360,36 +360,6 @@ impl FrontendHandle {
         &self.cancel_token
     }
 
-    pub(crate) fn extension_context(&self) -> FrontendExtensionContext {
-        FrontendExtensionContext::new(
-            self.catalog.clone(),
-            self.lifecycle.observer().clone(),
-            self.cancel_token.clone(),
-        )
-    }
-
-    pub(crate) fn metrics_route(&self) -> (Vec<RouteDoc>, Router) {
-        metrics_reg::router(
-            self.registry.clone(),
-            std::env::var(HTTP_SVC_METRICS_PATH_ENV).ok(),
-            self.runtime_metrics.clone(),
-        )
-    }
-
-    pub(crate) fn health_routes(&self) -> [(Vec<RouteDoc>, Router); 2] {
-        [
-            health::health_check_router(
-                self.lifecycle.observer().clone(),
-                self.discovery.clone(),
-                std::env::var(HTTP_SVC_HEALTH_PATH_ENV).ok(),
-            ),
-            health::live_check_router(
-                self.cancel_token.clone(),
-                std::env::var(HTTP_SVC_LIVE_PATH_ENV).ok(),
-            ),
-        ]
-    }
-
     pub(crate) fn admin_routes(&self) -> [(Vec<RouteDoc>, Router); 2] {
         [
             router_policy::router_policy_router(self.catalog.clone()),
@@ -404,11 +374,30 @@ impl FrontendHandle {
         &self,
         extensions: &[FrontendRouteExtension],
     ) -> anyhow::Result<SystemRoutes> {
-        let [health_route, live_route] = self.health_routes();
-        let mut parts = vec![self.metrics_route(), health_route, live_route];
+        let observer = self.lifecycle.observer();
+        let mut parts = vec![
+            metrics_reg::router(
+                self.registry.clone(),
+                std::env::var(HTTP_SVC_METRICS_PATH_ENV).ok(),
+                self.runtime_metrics.clone(),
+            ),
+            health::health_check_router(
+                observer.clone(),
+                self.discovery.clone(),
+                std::env::var(HTTP_SVC_HEALTH_PATH_ENV).ok(),
+            ),
+            health::live_check_router(
+                self.cancel_token.clone(),
+                std::env::var(HTTP_SVC_LIVE_PATH_ENV).ok(),
+            ),
+        ];
         for extension in extensions {
-            let route_set = extension(self.extension_context())?;
-            parts.push(route_set.into_parts());
+            let context = FrontendExtensionContext::new(
+                self.catalog.clone(),
+                observer.clone(),
+                self.cancel_token.clone(),
+            );
+            parts.push(extension(context)?.into_parts());
         }
         let mut docs = Vec::new();
         let mut seen = HashSet::new();
