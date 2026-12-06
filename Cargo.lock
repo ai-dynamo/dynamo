@@ -2956,6 +2956,7 @@ version = "1.9.0"
 dependencies = [
  "anyhow",
  "axum 0.8.4",
+ "dynamo-env-names",
  "dynamo-metrics",
  "dynamo-runtime",
  "futures",
