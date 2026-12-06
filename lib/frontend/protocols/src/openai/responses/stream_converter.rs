@@ -153,6 +153,8 @@ struct FunctionCallState {
     started: bool,
     deferred: bool,
     output_status: Option<OutputStatus>,
+    /// The backend sent a delta for this index; lower indexes can be padding.
+    seen: bool,
 }
 
 impl FunctionCallState {
@@ -662,7 +664,9 @@ impl ResponseStreamConverter {
         if boundary_can_flush && !self.deferred_tool_calls.is_empty() {
             for choice in &chunk.inner.choices {
                 for call in choice.delta.tool_calls.iter().flatten() {
-                    if self.params.parallel_tool_calls == Some(false) && call.index > 0 {
+                    if self.single_tool_call()
+                        && self.single_tool_call_index(false) != Some(call.index as usize)
+                    {
                         continue;
                     }
                     // A flushed call's public call_id counts lower-index IDs,
@@ -848,15 +852,6 @@ impl ResponseStreamConverter {
 
             // Handle tool call deltas
             if let Some(tool_calls) = &delta.tool_calls {
-                // Match the chat-completions post-parse fallback: when the
-                // caller disables parallel tool calls, retain only tool-call
-                // index 0. Filter before starting the reasoning boundary or
-                // allocating converter state so suppressed calls cannot emit
-                // any Responses API events at finish or EOF.
-                let enforce_single_tool_call = self.params.parallel_tool_calls == Some(false);
-                let tool_calls = tool_calls
-                    .iter()
-                    .filter(|tc| !enforce_single_tool_call || tc.index == 0);
                 for tc in tool_calls {
                     let tc_index = tc.index as usize;
 
@@ -877,9 +872,11 @@ impl ResponseStreamConverter {
                             started: false,
                             deferred: false,
                             output_status: None,
+                            seen: false,
                         });
                     }
 
+                    self.function_call_items[tc_index].seen = true;
                     // Update call_id and name if provided
                     if let Some(id) = &tc.id {
                         self.function_call_items[tc_index].call_id = id.clone();
@@ -912,56 +909,15 @@ impl ResponseStreamConverter {
                         }
                     }
 
-                    // Identity and arguments can arrive in either order. Custom
-                    // items have no incomplete status, so defer their publication
-                    // and preserve the order of any following parallel calls. A
-                    // call also waits for every lower-index call's ID, which its
-                    // public call_id counts.
-                    let lower_id_missing = self.function_call_items[..tc_index]
-                        .iter()
-                        .any(|call| call.call_id.is_empty());
-                    let (should_start, should_defer, disallowed_name) = {
-                        let state = &self.function_call_items[tc_index];
-                        let has_identity = state.has_identity();
-                        let is_allowed = state.is_allowed;
-                        let new_call = !state.started
-                            && !state.deferred
-                            && state.output_status.is_none()
-                            && has_identity
-                            && is_allowed;
-                        let defer = state.custom
-                            || lower_id_missing
-                            || !self.deferred_tool_calls.is_empty();
-                        (
-                            new_call && !defer,
-                            new_call && defer,
-                            (has_identity && !is_allowed).then(|| state.name.clone()),
-                        )
+                    let publishable = if self.single_tool_call() {
+                        self.single_tool_call_index(false)
+                    } else {
+                        Some(tc_index)
                     };
-                    if let Some(name) = disallowed_name {
-                        let error = ResponseError {
-                            misalignment: None,
-                            code: ResponseErrorCode::ServerError,
-                            message: format!(
-                                "Backend returned function '{name}' outside allowed_tools"
-                            ),
-                        };
-                        let terminal_event = self.append_error_events(error, events);
-                        events.push(terminal_event);
-                        self.terminal_failure_emitted = true;
+                    if publishable == Some(tc_index)
+                        && self.append_function_call_progress(tc_index, events)
+                    {
                         return true;
-                    }
-                    if should_defer {
-                        self.function_call_items[tc_index].deferred = true;
-                        self.deferred_tool_calls.push(tc_index);
-                    }
-                    if should_start || should_defer {
-                        // Starting an allowed tool call is an explicit reasoning
-                        // phase boundary, independent of the finish reason.
-                        self.append_active_reasoning_done_events(events, OutputStatus::Completed);
-                    }
-                    if should_start || self.function_call_items[tc_index].started {
-                        self.append_function_call_delta_events(tc_index, events);
                     }
                 }
             }
@@ -986,10 +942,118 @@ impl ResponseStreamConverter {
         }
 
         if should_finish_function_calls {
+            if self.append_single_tool_call_fallback(events) {
+                return true;
+            }
             let output_status = self.output_status();
             self.append_pending_function_call_done_events(events, output_status, true);
         }
 
+        false
+    }
+
+    fn single_tool_call(&self) -> bool {
+        self.params.parallel_tool_calls == Some(false)
+    }
+
+    /// With `parallel_tool_calls: false`, the lowest-index call keeps the slot
+    /// while its identity can still arrive. Once the stream is `terminal`, the
+    /// lowest-index call with a complete identity takes it.
+    fn single_tool_call_index(&self, terminal: bool) -> Option<usize> {
+        if let Some(selected) = self
+            .function_call_items
+            .iter()
+            .position(|call| call.started || call.deferred)
+        {
+            return Some(selected);
+        }
+        let mut seen = self
+            .function_call_items
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.seen);
+        let (first, call) = seen.next()?;
+        if call.has_identity() {
+            return Some(first);
+        }
+        if !terminal {
+            return None;
+        }
+        seen.find(|(_, call)| call.has_identity())
+            .map(|(index, _)| index)
+    }
+
+    /// Publish the selected call when an earlier call without an identity held
+    /// the single slot until the stream ended. Returns `true` after a terminal failure.
+    fn append_single_tool_call_fallback(
+        &mut self,
+        events: &mut Vec<Result<Event, anyhow::Error>>,
+    ) -> bool {
+        if !self.single_tool_call() {
+            return false;
+        }
+        match self.single_tool_call_index(true) {
+            Some(index) => self.append_function_call_progress(index, events),
+            None => false,
+        }
+    }
+
+    /// Start, defer or extend the call at `tc_index` once its identity is
+    /// complete. Returns `true` after appending a terminal failure.
+    fn append_function_call_progress(
+        &mut self,
+        tc_index: usize,
+        events: &mut Vec<Result<Event, anyhow::Error>>,
+    ) -> bool {
+        // Identity and arguments can arrive in either order. Custom
+        // items have no incomplete status, so defer their publication
+        // and preserve the order of any following parallel calls. A
+        // call also waits for every lower-index call's ID, which its
+        // public call_id counts.
+        // With a single call, no lower-index call is published.
+        let lower_id_missing = !self.single_tool_call()
+            && self.function_call_items[..tc_index]
+                .iter()
+                .any(|call| call.call_id.is_empty());
+        let (should_start, should_defer, disallowed_name) = {
+            let state = &self.function_call_items[tc_index];
+            let has_identity = state.has_identity();
+            let is_allowed = state.is_allowed;
+            let new_call = !state.started
+                && !state.deferred
+                && state.output_status.is_none()
+                && has_identity
+                && is_allowed;
+            let defer = state.custom || lower_id_missing || !self.deferred_tool_calls.is_empty();
+            (
+                new_call && !defer,
+                new_call && defer,
+                (has_identity && !is_allowed).then(|| state.name.clone()),
+            )
+        };
+        if let Some(name) = disallowed_name {
+            let error = ResponseError {
+                misalignment: None,
+                code: ResponseErrorCode::ServerError,
+                message: format!("Backend returned function '{name}' outside allowed_tools"),
+            };
+            let terminal_event = self.append_error_events(error, events);
+            events.push(terminal_event);
+            self.terminal_failure_emitted = true;
+            return true;
+        }
+        if should_defer {
+            self.function_call_items[tc_index].deferred = true;
+            self.deferred_tool_calls.push(tc_index);
+        }
+        if should_start || should_defer {
+            // Starting an allowed tool call is an explicit reasoning
+            // phase boundary, independent of the finish reason.
+            self.append_active_reasoning_done_events(events, OutputStatus::Completed);
+        }
+        if should_start || self.function_call_items[tc_index].started {
+            self.append_function_call_delta_events(tc_index, events);
+        }
         false
     }
 
@@ -1521,7 +1585,7 @@ impl ResponseStreamConverter {
 
     /// Append remaining output completion events and `response.completed` at stream end.
     pub fn append_end_events(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
-        if self.terminal_failure_emitted {
+        if self.terminal_failure_emitted || self.append_single_tool_call_fallback(events) {
             return;
         }
 
@@ -3917,6 +3981,120 @@ mod tests {
             .collect();
         let response = super::super::chat_completion_to_response(unary, &params, None).unwrap();
         assert_eq!(call_ids(&response.inner.output), expected);
+    }
+
+    fn single_function_call(conv: &ResponseStreamConverter) -> (String, String) {
+        let output = conv.completed_output();
+        assert_eq!(output.len(), 1, "expected one output item: {output:?}");
+        let OutputItem::FunctionCall(call) = &output[0] else {
+            panic!("expected function call, got {:?}", output[0]);
+        };
+        (call.call_id.clone(), call.arguments.clone())
+    }
+
+    fn single_call_params() -> ResponseParams {
+        ResponseParams {
+            parallel_tool_calls: Some(false),
+            ..default_params()
+        }
+    }
+
+    /// A call that never gets an ID must not take the single slot from a
+    /// complete later call (#16212).
+    #[test]
+    fn test_parallel_tool_calls_false_falls_back_to_later_complete_call() {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), single_call_params());
+        let _ = conv.emit_start_events();
+
+        let first = conv.process_chunk(&tool_call_chunk(
+            0,
+            None,
+            Some("read_file"),
+            Some("{\"path\":\"/a\"}"),
+        ));
+        assert!(event_types(&first).is_empty());
+        let second = conv.process_chunk(&tool_call_chunk(
+            1,
+            Some("call_b"),
+            Some("read_file"),
+            Some("{\"path\":\"/b\"}"),
+        ));
+        assert!(
+            event_types(&second).is_empty(),
+            "a later call must wait while call 0 can still complete"
+        );
+
+        let finish = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
+        assert_eq!(
+            event_types(&finish),
+            vec![
+                "response.output_item.added".to_string(),
+                "response.function_call_arguments.delta".to_string(),
+                "response.function_call_arguments.done".to_string(),
+                "response.output_item.done".to_string(),
+            ]
+        );
+        let (call_id, arguments) = single_function_call(&conv);
+        assert!(call_id.contains("call_b"), "{call_id}");
+        assert_eq!(arguments, "{\"path\":\"/b\"}");
+    }
+
+    #[test]
+    fn test_parallel_tool_calls_false_keeps_first_call_when_identity_arrives_late() {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), single_call_params());
+        let _ = conv.emit_start_events();
+
+        let _ = conv.process_chunk(&tool_call_chunk(0, None, None, Some("{\"path\":")));
+        let _ = conv.process_chunk(&tool_call_chunk(
+            1,
+            Some("call_b"),
+            Some("read_file"),
+            Some("{\"path\":\"/b\"}"),
+        ));
+        let identity = conv.process_chunk(&tool_call_chunk(
+            0,
+            Some("call_a"),
+            Some("read_file"),
+            Some("\"/a\"}"),
+        ));
+        assert_eq!(
+            event_types(&identity),
+            vec![
+                "response.output_item.added".to_string(),
+                "response.function_call_arguments.delta".to_string(),
+                "response.function_call_arguments.delta".to_string(),
+            ]
+        );
+        let _ = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
+
+        let (call_id, arguments) = single_function_call(&conv);
+        assert!(call_id.contains("call_a"), "{call_id}");
+        assert_eq!(arguments, "{\"path\":\"/a\"}");
+    }
+
+    #[test]
+    fn test_parallel_tool_calls_false_falls_back_at_stream_end() {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), single_call_params());
+        let _ = conv.emit_start_events();
+
+        let _ = conv.process_chunk(&tool_call_chunk(0, Some("call_a"), None, Some("{}")));
+        let _ = conv.process_chunk(&tool_call_chunk(
+            1,
+            Some("call_b"),
+            Some("get_time"),
+            Some("{}"),
+        ));
+        assert_eq!(
+            event_types(&conv.emit_end_events()),
+            vec![
+                "response.output_item.added".to_string(),
+                "response.function_call_arguments.delta".to_string(),
+                "response.function_call_arguments.done".to_string(),
+                "response.output_item.done".to_string(),
+                "response.completed".to_string(),
+            ]
+        );
+        assert!(single_function_call(&conv).0.contains("call_b"));
     }
 
     #[test]
