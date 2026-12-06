@@ -63,6 +63,9 @@ pub const MAX_SESSION_AFFINITY_TTL_SECS: u64 = 31_536_000;
 pub const MAX_SESSION_AFFINITY_ENTRIES: usize = 65_536;
 pub const MAX_SESSION_AFFINITY_ID_BYTES: usize = 256;
 
+/// How often a full table may sweep for expired bindings between reaper runs.
+const RECLAIM_INTERVAL: Duration = Duration::from_secs(1);
+
 /// The native binding key shared by the subagents of one parent session.
 ///
 /// Hosts namespace the parent id before calling this helper. The parent keeps
@@ -185,6 +188,8 @@ struct Inner {
     max_entries: usize,
     max_session_id_bytes: usize,
     entry_count: AtomicUsize,
+    /// Earliest time a full table may sweep for expired bindings again.
+    next_reclaim: std::sync::Mutex<Instant>,
     next_revision: AtomicU64,
     next_sequence: AtomicU64,
     writer_id: AtomicU64,
@@ -306,6 +311,7 @@ impl SessionAffinity {
             max_entries: config.max_entries,
             max_session_id_bytes: config.max_session_id_bytes,
             entry_count: AtomicUsize::new(0),
+            next_reclaim: std::sync::Mutex::new(manual_now.unwrap_or_else(Instant::now)),
             next_revision: AtomicU64::new(1),
             next_sequence: AtomicU64::new(
                 SystemTime::now()
@@ -340,7 +346,8 @@ impl SessionAffinity {
     /// its clock. Hosts serialize advancement with their lifecycle operations.
     /// Lookup and acquisition observe the new time immediately. Full-table idle
     /// collection uses the runtime reaper's `min(ttl, 30s)` cadence, so individual
-    /// request events do not each scan every binding. Equal timestamps are a no-op.
+    /// request events do not each scan every binding; a full table also sweeps when
+    /// it would reject a new session, at most once a second. Equal timestamps are a no-op.
     pub fn advance_clock(&self, now: Instant) -> Result<(), AffinityError> {
         let Some(clock) = &self.inner.manual_now else {
             return Err(AffinityError::InvalidArgument(
@@ -433,10 +440,30 @@ impl SessionAffinity {
         requested_target: Option<AffinityTarget>,
     ) -> Result<AcquireStep, AffinityError> {
         self.validate_session_id(session_id)?;
+        self.try_acquire_inner(session_id, requested_target, true)
+    }
+
+    /// A full table sweeps and retries only when `allow_reclaim` is set, and the
+    /// retry clears it, so one acquisition sweeps at most once.
+    fn try_acquire_inner(
+        &self,
+        session_id: &str,
+        requested_target: Option<AffinityTarget>,
+        allow_reclaim: bool,
+    ) -> Result<AcquireStep, AffinityError> {
         let now = self.inner.now();
         match self.inner.entries.entry(session_id.to_string()) {
             Entry::Vacant(entry) => {
-                self.reserve_entry()?;
+                if !self.inner.reserve_entry() {
+                    // The sweep locks every shard, including the one this entry holds.
+                    drop(entry);
+                    if allow_reclaim && self.inner.reclaim_expired_if_due(now) {
+                        return self.try_acquire_inner(session_id, requested_target, false);
+                    }
+                    return Err(AffinityError::ResourceExhausted(
+                        "session affinity entry limit reached".to_string(),
+                    ));
+                }
                 tracing::debug!(
                     session_id = %session_id,
                     "session affinity miss: new session, pinning after worker selection"
@@ -650,7 +677,8 @@ impl SessionAffinity {
         target: AffinityTarget,
         version: AffinityVersion,
     ) -> ReplicaApplyOutcome {
-        self.inner.apply_replica_update(session_id, target, version)
+        self.inner
+            .apply_replica_update(session_id, target, version, true)
     }
 
     fn validate_session_id(&self, session_id: &str) -> Result<(), AffinityError> {
@@ -661,12 +689,6 @@ impl SessionAffinity {
             )));
         }
         Ok(())
-    }
-
-    fn reserve_entry(&self) -> Result<(), AffinityError> {
-        self.inner.reserve_entry().then_some(()).ok_or_else(|| {
-            AffinityError::ResourceExhausted("session affinity entry limit reached".to_string())
-        })
     }
 }
 
@@ -738,6 +760,24 @@ impl Inner {
         self.entry_count.fetch_sub(removed, Ordering::Relaxed);
     }
 
+    /// Sweeps expired bindings unless a sweep already ran within
+    /// `RECLAIM_INTERVAL`, so rejected requests do not each scan the table.
+    /// `seen` is the caller's earlier clock reading; the sweep and the next
+    /// deadline use a fresh one. Returns whether it swept.
+    fn reclaim_expired_if_due(&self, seen: Instant) -> bool {
+        let Ok(mut next) = self.next_reclaim.try_lock() else {
+            return false;
+        };
+        if seen < *next {
+            return false;
+        }
+        let now = self.now();
+        *next = now + RECLAIM_INTERVAL;
+        drop(next);
+        self.expire_idle(now);
+        true
+    }
+
     fn reserve_entry(&self) -> bool {
         self.entry_count
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -774,6 +814,7 @@ impl Inner {
         session_id: String,
         target: AffinityTarget,
         version: AffinityVersion,
+        allow_reclaim: bool,
     ) -> ReplicaApplyOutcome {
         if session_id.len() > self.max_session_id_bytes {
             return ReplicaApplyOutcome::RejectedSessionId;
@@ -784,6 +825,11 @@ impl Inner {
         match self.entries.entry(session_id) {
             Entry::Vacant(entry) => {
                 if !self.reserve_entry() {
+                    // The sweep locks every shard, including the one this entry holds.
+                    let session_id = entry.into_key();
+                    if allow_reclaim && self.reclaim_expired_if_due(now) {
+                        return self.apply_replica_update(session_id, target, version, false);
+                    }
                     return ReplicaApplyOutcome::RejectedCapacity;
                 }
                 let revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
@@ -1226,6 +1272,105 @@ mod tests {
             .advance_clock(epoch + ttl * 2 + Duration::from_secs(1))
             .unwrap();
         assert_eq!(table.entry_count(), 0);
+    }
+
+    /// One slot, held by a binding that expired at 11 s; the reaper ran at 10 s
+    /// and next runs at 20 s.
+    fn full_table_with_expired_binding(epoch: Instant) -> SessionAffinity {
+        let config = SessionAffinityConfig {
+            max_entries: 1,
+            ..SessionAffinityConfig::new(TTL)
+        };
+        let table = SessionAffinity::with_manual_clock(config, epoch).unwrap();
+        table.advance_clock(epoch + Duration::from_secs(1)).unwrap();
+        drop(
+            initialize(&table)
+                .commit(AffinityTarget::new(7, Some(5)))
+                .unwrap(),
+        );
+        table.advance_clock(epoch + TTL).unwrap();
+        table
+            .advance_clock(epoch + Duration::from_secs(12))
+            .unwrap();
+        assert_eq!(table.query_target("s", None).unwrap(), None);
+        table
+    }
+
+    #[test]
+    fn expired_binding_frees_its_slot_before_the_next_reap() {
+        let table = full_table_with_expired_binding(Instant::now());
+        assert!(matches!(
+            table.try_acquire("t", None).unwrap(),
+            AcquireStep::Held(Hold::Initialize(_))
+        ));
+    }
+
+    #[test]
+    fn expired_binding_frees_its_slot_for_a_replica_update() {
+        let table = full_table_with_expired_binding(Instant::now());
+        let target = AffinityTarget::new(8, Some(6));
+        let version = AffinityVersion {
+            sequence: 1,
+            writer_id: 2,
+        };
+        assert_eq!(
+            table.apply_replica_update("t".into(), target, version),
+            ReplicaApplyOutcome::Inserted
+        );
+        assert_eq!(table.query_target("t", None).unwrap(), Some(target));
+    }
+
+    /// A full table sweeps at most once per interval, so a burst of new sessions
+    /// cannot make every rejected request scan the table.
+    #[test]
+    fn full_table_sweeps_at_most_once_per_interval() {
+        let epoch = Instant::now();
+        let config = SessionAffinityConfig {
+            max_entries: 1,
+            ..SessionAffinityConfig::new(TTL)
+        };
+        let table = SessionAffinity::with_manual_clock(config, epoch).unwrap();
+        table.advance_clock(epoch + Duration::from_secs(1)).unwrap();
+        drop(
+            initialize(&table)
+                .commit(AffinityTarget::new(7, Some(5)))
+                .unwrap(),
+        );
+        let expired_at = epoch + Duration::from_secs(1) + TTL;
+        // This rejection sweeps while the binding is still live.
+        let swept_at = expired_at - RECLAIM_INTERVAL / 2;
+        table.advance_clock(swept_at).unwrap();
+        assert!(matches!(
+            table.try_acquire("t", None),
+            Err(AffinityError::ResourceExhausted(_))
+        ));
+        // The binding has expired, but the next sweep is not due yet.
+        table.advance_clock(expired_at).unwrap();
+        assert!(matches!(
+            table.try_acquire("t", None),
+            Err(AffinityError::ResourceExhausted(_))
+        ));
+        table.advance_clock(swept_at + RECLAIM_INTERVAL).unwrap();
+        assert!(matches!(
+            table.try_acquire("t", None).unwrap(),
+            AcquireStep::Held(Hold::Initialize(_))
+        ));
+    }
+
+    /// A caller whose clock reading is old cannot set a sweep deadline that is
+    /// already due.
+    #[test]
+    fn stale_clock_reading_does_not_bring_the_next_sweep_forward() {
+        let epoch = Instant::now();
+        let table =
+            SessionAffinity::with_manual_clock(SessionAffinityConfig::new(TTL), epoch).unwrap();
+        table.advance_clock(epoch + Duration::from_secs(5)).unwrap();
+        assert!(table.inner.reclaim_expired_if_due(epoch));
+        assert!(
+            !table
+                .inner
+                .reclaim_expired_if_due(epoch + Duration::from_secs(5))
+        );
     }
 
     /// Aborts unblock initialization; invalidation fences old leases from a replacement binding.
