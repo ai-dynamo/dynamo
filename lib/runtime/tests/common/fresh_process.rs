@@ -31,7 +31,8 @@ pub fn in_fresh_child(test_name: &str) -> bool {
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     assert!(
         output.status.success() && stdout.contains("1 passed; 0 failed"),
-        "child process must run `{test_name}` once and pass"
+        "child process must run `{test_name}` once and pass (child {})",
+        output.status
     );
     false
 }
