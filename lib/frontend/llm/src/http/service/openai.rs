@@ -4475,9 +4475,10 @@ fn merge_selected_fragments(
     for fragment in &mut fragments {
         fragment.index = 0;
     }
-    let Some(mut call) = fragments.first().cloned() else {
+    if fragments.len() < 2 {
         return fragments;
-    };
+    }
+    let mut call = fragments[0].clone();
     for fragment in &fragments[1..] {
         if let ToolCallMergeOutcome::IdentityConflict { .. } =
             merge_tool_call_chunk(&mut call, fragment.clone())
@@ -4539,37 +4540,44 @@ impl SingleToolCallFilter {
     fn apply(&mut self, resp: &mut NvCreateChatCompletionStreamResponse) {
         for choice in &mut resp.inner.choices {
             let state = self.choices.entry(choice.index).or_default();
-            let mut forwarded = Vec::new();
-            for tool_call in choice.delta.tool_calls.take().into_iter().flatten() {
-                match state.selected {
-                    Some(selected) if selected == tool_call.index => forwarded.push(tool_call),
-                    Some(_) => {}
-                    None => {
-                        let candidate = state.candidates.entry(tool_call.index).or_default();
-                        candidate.has_id |= tool_call.id.as_ref().is_some_and(|id| !id.is_empty());
-                        candidate.has_name |= tool_call
-                            .function
-                            .as_ref()
-                            .and_then(|function| function.name.as_ref())
-                            .or_else(|| {
-                                tool_call
-                                    .custom
-                                    .as_ref()
-                                    .and_then(|custom| custom.name.as_ref())
-                            })
-                            .is_some_and(|name| !name.is_empty());
-                        candidate.fragments.push(tool_call);
+            if let Some(selected) = state.selected {
+                // Once a call is selected, filter in place like the old `retain`,
+                // reusing the incoming allocation.
+                if let Some(tool_calls) = choice.delta.tool_calls.as_mut() {
+                    tool_calls.retain(|tool_call| tool_call.index == selected);
+                    for tool_call in tool_calls.iter_mut() {
+                        tool_call.index = 0;
+                    }
+                    if tool_calls.is_empty() {
+                        choice.delta.tool_calls = None;
                     }
                 }
+                continue;
+            }
+
+            for tool_call in choice.delta.tool_calls.take().into_iter().flatten() {
+                let candidate = state.candidates.entry(tool_call.index).or_default();
+                candidate.has_id |= tool_call.id.as_ref().is_some_and(|id| !id.is_empty());
+                candidate.has_name |= tool_call
+                    .function
+                    .as_ref()
+                    .and_then(|function| function.name.as_ref())
+                    .or_else(|| {
+                        tool_call
+                            .custom
+                            .as_ref()
+                            .and_then(|custom| custom.name.as_ref())
+                    })
+                    .is_some_and(|name| !name.is_empty());
+                candidate.fragments.push(tool_call);
             }
 
             let terminal = choice.finish_reason.is_some();
-            if state.selected.is_none()
-                && let Some(selected) = state.select(terminal)
-            {
+            let mut forwarded = Vec::new();
+            if let Some(selected) = state.select(terminal) {
                 state.selected = Some(selected);
                 if let Some(candidate) = state.candidates.remove(&selected) {
-                    forwarded.extend(candidate.fragments);
+                    forwarded = merge_selected_fragments(candidate.fragments);
                 }
                 state.candidates.clear();
             }
@@ -4577,7 +4585,6 @@ impl SingleToolCallFilter {
                 state.candidates.clear();
             }
 
-            let forwarded = merge_selected_fragments(forwarded);
             choice.delta.tool_calls = (!forwarded.is_empty()).then_some(forwarded);
         }
 
