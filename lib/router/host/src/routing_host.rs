@@ -553,6 +553,28 @@ impl RoutingHost {
         Ok(())
     }
 
+    /// The worker this set has hard-bound the request's session to, without taking a hold.
+    /// `None` when affinity is off or soft, the request carries no session or pins a worker
+    /// itself, or the session has no binding yet.
+    pub(crate) fn hard_bound_target(
+        &self,
+        request: &SingleIn<PreprocessedRequest>,
+        phase: RequestPhase,
+    ) -> Option<AffinityTarget> {
+        let affinity = self
+            .affinity
+            .as_ref()
+            .filter(|affinity| matches!(affinity.mode(), SessionAffinityMode::Hard))?;
+        let session_id = affinity_id(request).ok().flatten()?;
+        if explicit_target(request.content(), phase).ok()?.is_some() {
+            return None;
+        }
+        let session_id = self
+            .group_binding_id(request, None, phase)
+            .unwrap_or(session_id);
+        affinity.query_target(&session_id, None).ok().flatten()
+    }
+
     fn affinity_target_is_valid(&self, target: AffinityTarget) -> bool {
         if !self.inner.client.is_instance_discovered(target.worker_id) {
             return false;

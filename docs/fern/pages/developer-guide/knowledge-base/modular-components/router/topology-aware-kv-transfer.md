@@ -88,7 +88,7 @@ The prefill router builds the decode constraint before dispatching prefill when 
 required_taints = {"dynamo.topology/zone=us-east-1a"}
 ```
 
-Decode workers without that taint are ineligible. With `DYN_ROUTER_MODE=kv`, and when the prefill workers are also routed by the KV router, prefill selection skips prefill workers whose domain has no available decode worker, so requests go to domains that can complete them. Other prefill routing modes, such as round-robin, generally do not skip them. If no domain has one, the selected domain loses its last decode worker before prefill is dispatched, or the request pins a prefill worker in such a domain, the request fails with HTTP 503 before prefill runs. When `--migration-limit` is above 0, request migration retries requests that do not pin a prefill worker.
+Decode workers without that taint are ineligible. With `DYN_ROUTER_MODE=kv`, and when the prefill workers are also routed by the KV router, prefill selection skips prefill workers whose domain has no available decode worker, so requests go to domains that can complete them. Other prefill routing modes, such as round-robin, do not skip them, and neither do requests that pin a prefill worker or belong to a session that hard session affinity has already bound to one. If no domain has one, the selected domain loses its last decode worker before prefill is dispatched, or the request pins a prefill worker in such a domain, the request usually fails with HTTP 503 before prefill runs. When `--migration-limit` is above 0, request migration retries requests that do not pin a prefill worker.
 
 ### Preferred
 
@@ -187,6 +187,7 @@ For KVCR, use `required`. If each host is its own RDMA island, set `labelKey: ku
 |---------|--------------|-------|
 | Worker exits during startup | `DYN_KV_TRANSFER_DOMAIN` missing, or topology file never populated. | Worker logs and contents of `DYN_TOPOLOGY_MOUNT_PATH`. |
 | Required policy fails requests with HTTP 503 | No available decode worker has the topology taint of any eligible prefill worker, or of the pinned prefill worker. | Worker `ModelRuntimeConfig` topology metadata and decode worker placement. |
+| Required policy returns no endpoint (HTTP 500) | The domain's last decode worker left after prefill was dispatched. | Decode worker placement and health in that domain. |
 | Some prefill workers get no requests | Their transfer domain has no available decode worker. | Decode worker placement and health in that domain. |
 | Preferred policy still routes cross-domain | Matching domain is overloaded or unavailable, or weight is too low relative to load. | Increase `preferredWeight`, add same-domain decode capacity, or switch to `required`. |
 | Router sees no topology metadata | Worker did not publish topology fields. | Backend startup logs and runtime config metrics/discovery data. |

@@ -5,14 +5,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
-use dynamo_runtime::pipeline::SingleIn;
+use dynamo_runtime::pipeline::{Context, SingleIn};
 use dynamo_worker_selection::host::ConditionalDisaggDecisionInput;
 
 use super::PrefillRouter;
 use crate::encoder_router::{INLINE_ENCODER_FALLBACK, InlineEncoderFallback};
 use crate::routing_host::{RoutePlan, RoutePlanSignals, is_cancelled};
 use dynamo_frontend_protocols::{
-    request_state::tracker::RequestPhase, worker::llm_backend::PreprocessedRequest,
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::tracker::RequestPhase,
+    worker::llm_backend::PreprocessedRequest,
 };
 
 /// An admitted decode route selected by `RoutingHost` together with the
@@ -204,10 +206,26 @@ impl PrefillRouter {
         let Some(binding) = self.binding() else {
             return Ok(None);
         };
+        // Probe the prefill workers that dispatch can choose.
+        let steered = self.steered_allowlist(request, &binding).map(|allowed| {
+            let mut probe = (**request).clone();
+            probe.routing_mut().allowed_worker_ids = Some(allowed);
+            let mut probe = Context::with_id_and_metadata(
+                probe,
+                request.id().to_string(),
+                request.metadata().clone(),
+            );
+            if let Ok(Some(session)) =
+                request.get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+            {
+                probe.insert(SESSION_AFFINITY_CONTEXT_KEY, session.as_ref().clone());
+            }
+            probe
+        });
         Ok(Some(
             binding
                 .router
-                .prefill_worker_busy(request, threshold)
+                .prefill_worker_busy(steered.as_ref().unwrap_or(request), threshold)
                 .await?,
         ))
     }

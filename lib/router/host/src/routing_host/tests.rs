@@ -464,6 +464,62 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
 
 #[tokio::test]
 #[serial_test::serial]
+async fn hard_bound_target_reports_only_a_committed_hard_binding() {
+    use crate::session_affinity::SessionAffinityMode;
+
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace("hard-bound-target".to_string())
+        .unwrap()
+        .component("workers".to_string())
+        .unwrap()
+        .endpoint("generate".to_string());
+    let client = endpoint.client().await.unwrap();
+    let load_context = test_load_context(&client).await;
+    endpoint.register_endpoint_instance().await.unwrap();
+    let worker_id = client.wait_for_instances().await.unwrap()[0].id();
+    let target = AffinityTarget::new(worker_id, None);
+    let request = affinity_request("bound", None);
+
+    for (mode, bound) in [
+        (SessionAffinityMode::Hard, Some(target)),
+        (SessionAffinityMode::Soft, None),
+    ] {
+        let (host, _affinity) = builtin_host_with_affinity(
+            client.clone(),
+            RouterMode::Direct,
+            Arc::new(CompletedBuiltinDispatch::default()),
+            load_context.clone(),
+            mode,
+        )
+        .await;
+        assert_eq!(
+            host.hard_bound_target(&request, RequestPhase::Prefill),
+            None
+        );
+        bind_affinity_target(&host, &SessionAffinityId::new("bound"), target).await;
+        assert_eq!(
+            host.hard_bound_target(&request, RequestPhase::Prefill),
+            bound,
+            "{mode:?}"
+        );
+        // An explicit worker target is the request's own pin, not the session's binding.
+        assert_eq!(
+            host.hard_bound_target(
+                &affinity_request("bound", Some(worker_id)),
+                RequestPhase::Prefill
+            ),
+            None
+        );
+    }
+    runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn builtin_hard_affinity_ignores_local_inhibition() {
     let runtime = Runtime::from_current().unwrap();
     let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
