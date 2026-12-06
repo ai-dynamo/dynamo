@@ -5,6 +5,7 @@
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any, cast
 
 import torch
@@ -21,6 +22,12 @@ from dynamo.vllm.omni.request_validation import (
     json_schema_stage_index,
     output_modalities_for_request,
 )
+
+# Duplex deploy profile the realtime worker uses when none is given, keyed by
+# the model's default (turn-mode) profile.
+REALTIME_DUPLEX_DEPLOY_CONFIGS = {
+    "qwen3_omni_moe.yaml": "qwen3_omni_duplex_mrv2.yaml",
+}
 
 DEFAULT_IMAGE_SIZE = "1024x1024"
 DEFAULT_VIDEO_SIZE = "832x480"
@@ -43,6 +50,58 @@ def resolve_stage_configs(
     return resolved.config_path, [
         _dynamo_stage_config(stage) for stage in resolved.stage_configs
     ]
+
+
+def resolve_realtime_deploy_config(
+    model: str, *, trust_remote_code: bool, deploy_config_path: str | None
+) -> str:
+    """Return the duplex deploy profile the realtime worker serves.
+
+    An explicit path wins; otherwise the duplex counterpart of the model's
+    default profile. The check is vLLM-Omni's own ``_should_serve_duplex``: the
+    pipeline declares a ``duplex_plugin`` and the profile, after
+    ``base_config`` inheritance, sets ``session_mode: duplex``.
+    """
+    from vllm_omni.config.config_factory import StageConfigFactory
+    from vllm_omni.config.stage_config import _DEPLOY_DIR, resolve_deploy_yaml
+
+    pipeline = StageConfigFactory.get_pipeline_config(
+        model=model,
+        trust_remote_code=trust_remote_code,
+        deploy_config_path=deploy_config_path,
+    )
+    if pipeline is None or not getattr(pipeline, "duplex_plugin", None):
+        raise ValueError(
+            f"--realtime needs a vLLM-Omni duplex model; {model!r} declares no "
+            "duplex_plugin"
+        )
+    if deploy_config_path is None:
+        default_name = REALTIME_DUPLEX_DEPLOY_CONFIGS.get(
+            pipeline.default_deploy_config_name
+        )
+        if default_name is None:
+            raise ValueError(
+                f"--realtime has no default duplex deploy profile for {model!r}; "
+                "set --stage-configs-path (DYN_OMNI_STAGE_CONFIGS_PATH) to a "
+                "profile with session_mode: duplex"
+            )
+        # The bundled profile, never a same-named file in the working directory.
+        path = _DEPLOY_DIR / default_name
+    else:
+        path = Path(deploy_config_path)
+        if not path.exists() and path.parent == Path("."):
+            path = _DEPLOY_DIR / path
+    session_mode = resolve_deploy_yaml(path).get(
+        "session_mode", pipeline.default_session_mode
+    )
+    if session_mode != "duplex":
+        raise ValueError(
+            f"--realtime needs a deploy profile with session_mode: duplex, but "
+            f"{path} has session_mode: {session_mode}; set "
+            "--stage-configs-path (DYN_OMNI_STAGE_CONFIGS_PATH) to a duplex "
+            "profile such as qwen3_omni_duplex_mrv2.yaml"
+        )
+    return str(path)
 
 
 def _dynamo_stage_config(stage: Any) -> Any:

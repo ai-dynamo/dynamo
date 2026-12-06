@@ -4,8 +4,8 @@
 """Realtime Omni worker driven by a mock vLLM-Omni engine, for the bridge e2e.
 
 Serves the real ``RealtimeOmniHandler`` (the production translation layer) but
-backs it with a fake AsyncOmni that echoes appended audio back as
-``OmniRequestOutput``-shaped frames. This exercises the full bidirectional
+backs it with a fake ``DuplexOmni`` whose session echoes the committed audio
+back as vLLM-Omni's typed duplex events. This exercises the full bidirectional
 bridge — frontend ``/v1/realtime`` -> PushRouter -> Python engine -> handler —
 without a GPU or model download, so it runs in the same file-discovery e2e
 shape as ``realtime_echo_worker.py``.
@@ -14,11 +14,21 @@ shape as ``realtime_echo_worker.py``.
 from __future__ import annotations
 
 import asyncio
+import base64
+import itertools
 from types import SimpleNamespace
 
-import numpy as np
 import uvloop
-from vllm_omni.outputs.mm_outputs import MultimodalPayload
+from vllm_omni.engine.duplex.events import (
+    AudioDelta,
+    AudioDone,
+    ErrorEvent,
+    ResponseCreated,
+    ResponseDone,
+    SessionClosed,
+    SessionHeartbeatAck,
+    TranscriptDelta,
+)
 
 from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
 from dynamo.runtime import DistributedRuntime
@@ -30,50 +40,85 @@ from tests.frontend.test_realtime_omni_bridge import (
 )
 
 
-async def _passthrough_factory(audio_stream, input_stream):
-    """Stand-in for ``OpenAIServingRealtime.transcribe_realtime``.
+class _MockSession:
+    """Fake duplex session: answers each commit by echoing its audio back.
 
-    The real factory buffers audio into model prompts; the mock engine only
-    needs the raw float32 waveforms, so we yield each audio chunk straight
-    through. ``input_stream`` (the talker token-feedback queue) is unused here.
-    """
-    async for waveform in audio_stream:
-        yield waveform
-
-
-class _MockAsyncOmni:
-    """Fake AsyncOmni: drains the streaming audio input, then echoes it back.
-
-    Yields a stage-0 text frame (transcript) followed by the accumulated audio
-    as a single multimodal output, mirroring the shapes a real
-    ``OmniRequestOutput`` exposes (``stage_id``, ``outputs[].text``, and
-    ``multimodal_output``).
-
-    ``multimodal_output`` is a plain ``dict`` when the step attached no payload
-    and a ``MultimodalPayload`` when it did; the frames below use both so the
-    handler is exercised against either.
+    Like a vLLM-Omni 0.34 session, it drops input while audio it sent is not
+    acknowledged with ``ack_playback``, so a later commit finds an empty buffer.
     """
 
-    default_sampling_params_list: list = []
+    def __init__(self, response_numbers: itertools.count) -> None:
+        self.closed = False
+        self._audio = bytearray()
+        # Shared by every session of the engine, so ids stay unique per connection.
+        self._response_numbers = response_numbers
+        self._unacked = False
+        self._events: asyncio.Queue = asyncio.Queue()
 
-    async def generate(
-        self, *, prompt, request_id, sampling_params_list=None, output_modalities=None
-    ):
-        chunks = [chunk async for chunk in prompt]
-        full = np.concatenate(chunks) if chunks else np.zeros(1, dtype=np.float32)
-        yield SimpleNamespace(
-            stage_id=0,
-            outputs=[SimpleNamespace(text=MOCK_TRANSCRIPT, token_ids=[1])],
-            prompt_token_ids=[0],
-            multimodal_output={},
-        )
-        yield SimpleNamespace(
-            stage_id=1,
-            outputs=[],
-            multimodal_output=MultimodalPayload(
-                tensors={"audio": full}, metadata={"sr": 16000}
-            ),
-        )
+    async def update(self, session) -> None:
+        pass
+
+    async def append_audio(self, audio, *, format, sample_rate_hz) -> None:
+        if not self._unacked:
+            self._audio += audio
+
+    async def commit(self, *, create_response=None) -> None:
+        if not self._audio:
+            self._events.put_nowait(
+                ErrorEvent(
+                    code="input_audio_buffer_empty",
+                    message="input_audio_buffer.commit requires a non-empty "
+                    "input audio buffer.",
+                )
+            )
+            return
+        audio = base64.b64encode(bytes(self._audio)).decode()
+        self._audio.clear()
+        self._unacked = True
+        number = next(self._response_numbers)
+        rid, item = f"resp_mock_{number}", f"item_mock_{number}"
+        for event in (
+            ResponseCreated(response_id=rid, response={"id": rid}),
+            TranscriptDelta(response_id=rid, item_id=item, delta=MOCK_TRANSCRIPT),
+            AudioDelta(response_id=rid, item_id=item, delta=audio),
+            AudioDone(response_id=rid, item_id=item),
+            ResponseDone(response_id=rid, response={"id": rid, "status": "completed"}),
+        ):
+            self._events.put_nowait(event)
+
+    async def ack_playback(self, played_ms, *, response_id=None, item_id=None) -> None:
+        self._unacked = False
+
+    async def heartbeat(self) -> None:
+        self._events.put_nowait(SessionHeartbeatAck())
+
+    async def clear_input(self) -> None:
+        self._audio.clear()
+
+    async def cancel_response(self) -> None:
+        pass
+
+    async def close(self, *, reason="client_close") -> None:
+        self.closed = True
+        self._events.put_nowait(SessionClosed(reason=reason))
+
+    async def events(self):
+        while True:
+            event = await self._events.get()
+            yield event
+            if event.is_terminal:
+                return
+
+
+class _MockDuplexOmni:
+    """Fake DuplexOmni: a new echoing session per call."""
+
+    def __init__(self) -> None:
+        self.duplex_session_config = SimpleNamespace(max_sessions=8)
+        self._response_numbers = itertools.count(1)
+
+    async def open_session(self, config) -> _MockSession:
+        return _MockSession(self._response_numbers)
 
 
 async def main() -> None:
@@ -85,9 +130,8 @@ async def main() -> None:
     )
     endpoint = runtime.endpoint(ENDPOINT_PATH)
     handler = RealtimeOmniHandler(
-        engine_client=_MockAsyncOmni(),
+        engine_client=_MockDuplexOmni(),
         model_name=MODEL_NAME,
-        streaming_input_factory=_passthrough_factory,
     )
     await register_model(
         ModelInput.Text,
