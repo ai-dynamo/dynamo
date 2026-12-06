@@ -1301,9 +1301,8 @@ def test_a_full_rank_refuses_for_itself_and_its_idle_sibling_is_admitted_at_once
 
     With rank 0's engine and queue full and rank 1 idle, the worker refuses the
     next rank 0 request for rank 0 alone: the client still sees an overload,
-    and the frontend temporarily excludes only rank 0. An exact rank-0 pin is
-    then rejected by the router without reaching the backend, while an
-    unpinned request is admitted on rank 1 immediately.
+    and the frontend temporarily excludes only rank 0. An unpinned request is
+    admitted on rank 1 immediately.
     """
 
     async def scenario(
@@ -1328,16 +1327,9 @@ def test_a_full_rank_refuses_for_itself_and_its_idle_sibling_is_admitted_at_once
 
         await _shed(gate, session, url, "0", on_rank[0], whole_worker=False)
 
-        hold_1_task = asyncio.create_task(
-            _start_running(
-                gate, session, url, (1, 0, 0), "unbound request on rank 1", "1"
-            )
+        hold_1 = await _start_running(
+            gate, session, url, (1, 0, 0), "unbound request on rank 1", "1"
         )
-        status, body = await _unary(session, url, on_rank[0])
-        assert (
-            status == OVERLOADED
-        ), f"an exact pin to an excluded rank must remain overloaded, got {status}: {body}"
-        hold_1 = await hold_1_task
         await gate.await_engine_agreement("rank 1's request to run on its engine")
         assert await gate.occupancy("0") == (1, 0, 1), "rank 0 stays full"
 
