@@ -61,7 +61,21 @@ pub fn system_message_content(content: &AnthropicMessageContent) -> String {
 impl TryFrom<AnthropicCreateMessageRequest> for NvCreateChatCompletionRequest {
     type Error = anyhow::Error;
 
-    fn try_from(mut req: AnthropicCreateMessageRequest) -> Result<Self, Self::Error> {
+    fn try_from(req: AnthropicCreateMessageRequest) -> Result<Self, Self::Error> {
+        Self::convert_anthropic(req, false)
+    }
+}
+
+impl NvCreateChatCompletionRequest {
+    /// Build trace input with URL image sources preserved. Do not dispatch it.
+    pub fn from_anthropic_for_trace(req: AnthropicCreateMessageRequest) -> anyhow::Result<Self> {
+        Self::convert_anthropic(req, true)
+    }
+
+    fn convert_anthropic(
+        mut req: AnthropicCreateMessageRequest,
+        preserve_image_references: bool,
+    ) -> anyhow::Result<Self> {
         let mut messages = Vec::new();
 
         // Prepend system message if present
@@ -87,7 +101,7 @@ impl TryFrom<AnthropicCreateMessageRequest> for NvCreateChatCompletionRequest {
                 }
                 // User with content blocks
                 (AnthropicRole::User, AnthropicMessageContent::Blocks { content: blocks }) => {
-                    convert_user_blocks(blocks, &mut messages)?;
+                    convert_user_blocks(blocks, &mut messages, preserve_image_references)?;
                 }
                 // Assistant with plain text
                 (AnthropicRole::Assistant, AnthropicMessageContent::Text { content }) => {
@@ -240,6 +254,7 @@ impl TryFrom<AnthropicCreateMessageRequest> for NvCreateChatCompletionRequest {
 fn convert_user_blocks(
     blocks: &[AnthropicContentBlock],
     messages: &mut Vec<ChatCompletionRequestMessage>,
+    preserve_image_references: bool,
 ) -> Result<(), anyhow::Error> {
     // Accumulate content parts (text + image). When the message contains images,
     // we emit `ChatCompletionRequestUserMessageContent::Array` (multimodal format).
@@ -260,7 +275,7 @@ fn convert_user_blocks(
             AnthropicContentBlock::Image { source } => {
                 has_image = true;
                 content_parts.push(ChatCompletionRequestUserMessageContentPart::ImageUrl(
-                    convert_image(source)?,
+                    convert_image(source, preserve_image_references)?,
                 ));
             }
             AnthropicContentBlock::ToolResult {
@@ -274,7 +289,7 @@ fn convert_user_blocks(
 
                 let content = content
                     .as_ref()
-                    .map(convert_tool_result_content)
+                    .map(|content| convert_tool_result_content(content, preserve_image_references))
                     .transpose()?
                     .unwrap_or_default();
                 messages.push(ChatCompletionRequestMessage::Tool(
@@ -303,9 +318,14 @@ fn convert_user_blocks(
 
 fn convert_image(
     source: &AnthropicImageSource,
+    preserve_image_references: bool,
 ) -> Result<dynamo_protocols::types::ChatCompletionRequestMessageContentPartImage, anyhow::Error> {
-    // URL sources are accepted by the protocol type but not fetched here;
-    // only inline base64 is converted.
+    if preserve_image_references && let AnthropicImageSource::Url { url } = source {
+        return Ok(ChatCompletionRequestMessageContentPartImageArgs::default()
+            .image_url(ImageUrl::from(url.clone()))
+            .build()?);
+    }
+    // Generation does not fetch URL image sources.
     let AnthropicImageSource::Base64 { media_type, data } = source else {
         anyhow::bail!("unsupported image source type \"url\"; only base64 is supported");
     };
@@ -322,6 +342,7 @@ fn convert_image(
 
 fn convert_tool_result_content(
     content: &ToolResultContent,
+    preserve_image_references: bool,
 ) -> Result<ChatCompletionRequestToolMessageContent, anyhow::Error> {
     let blocks = match content {
         ToolResultContent::Text(text) => {
@@ -361,7 +382,7 @@ fn convert_tool_result_content(
             }
             ToolResultContentBlock::Image { source } => {
                 parts.push(ChatCompletionRequestToolMessageContentPart::ImageUrl(
-                    convert_image(source)?,
+                    convert_image(source, preserve_image_references)?,
                 ));
             }
             ToolResultContentBlock::Other(_) => unreachable!("validated above"),
@@ -2229,7 +2250,7 @@ mod tests {
             serde_json::json!({"type": "document"}),
         )]);
 
-        let error = convert_tool_result_content(&content).unwrap_err();
+        let error = convert_tool_result_content(&content, false).unwrap_err();
         assert!(
             error
                 .to_string()

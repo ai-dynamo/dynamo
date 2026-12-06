@@ -387,13 +387,20 @@ impl
 {
     async fn generate(
         &self,
-        request: SingleIn<NvCreateChatCompletionRequest>,
+        mut request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         self.nvext.lock().unwrap().replace(request.nvext.clone());
         self.messages
             .lock()
             .unwrap()
             .replace(serde_json::to_value(&request.inner.messages)?);
+        if let Ok(payload) = request
+            .take_unique::<dynamo_telemetry::request_trace::payload::RequestPayloadHandle>(
+                dynamo_telemetry::request_trace::payload::HANDLE_CONTEXT_KEY,
+            )
+        {
+            payload.emit(None, Some("test_capture".to_string()));
+        }
         CounterEngine {}.generate(request).await
     }
 }
@@ -4614,6 +4621,10 @@ struct ImageOmissionService {
 
 impl ImageOmissionService {
     async fn start() -> Self {
+        Self::start_with_nvext(true).await
+    }
+
+    async fn start_with_nvext(nvext_enabled: bool) -> Self {
         use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
         let (listener, port) = bind_random_port().await;
         let service = HttpService::builder()
@@ -4621,6 +4632,7 @@ impl ImageOmissionService {
             .host("127.0.0.1")
             .enable_chat_endpoints(true)
             .enable_responses_endpoints(true)
+            .enable_nvext(nvext_enabled)
             .build()
             .unwrap();
         let state = service.state_clone();
@@ -4689,6 +4701,39 @@ fn test_chat_engine_tuple_apis_stay_public() {
 
 #[tokio::test]
 async fn test_image_omission_replaces_images_only_for_text_only_models() {
+    // The trace policy is cached process-wide; isolate its configuration.
+    if std::env::var_os("DYNAMO_TEST_IMAGE_OMISSION_TRACE").is_none() {
+        let output = tempfile::tempdir().unwrap();
+        let status = timeout(
+            std::time::Duration::from_secs(40),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "test_image_omission_replaces_images_only_for_text_only_models",
+                    "--nocapture",
+                ])
+                .env("DYNAMO_TEST_IMAGE_OMISSION_TRACE", "1")
+                .env("DYN_REQUEST_TRACE", "1")
+                .env("DYN_REQUEST_TRACE_RECORDS", "request_payload")
+                .env("DYN_REQUEST_TRACE_SINKS", "file")
+                .env(
+                    "DYN_REQUEST_TRACE_FILE_PATH",
+                    output.path().join("trace.jsonl"),
+                )
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .expect("image omission test timed out")
+        .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let trace_shutdown = CancellationToken::new();
+    dynamo_telemetry::request_trace::init_from_env_with_shutdown(trace_shutdown.clone())
+        .await
+        .unwrap();
+    let mut traces = dynamo_telemetry::request_trace::subscribe();
     let ImageOmissionService {
         port,
         engine,
@@ -4697,24 +4742,27 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
         join,
     } = ImageOmissionService::start().await;
     for name in ["text-only", "vision", "unknown"] {
-        for (path, mut body) in [
+        let mut cases = vec![
             (
                 "/v1/chat/completions",
                 serde_json::json!({"messages":[{"role":"user","content":[
                 {"type":"text","text":"before"}, {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
                 {"type":"text","text":"after"}]}]}),
+                "AAAA",
             ),
             (
                 "/v1/responses",
                 serde_json::json!({"input":[{"role":"user","content":[
                 {"type":"input_text","text":"before"}, {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
                 {"type":"input_text","text":"after"}]}]}),
+                "AAAA",
             ),
             (
                 "/v1/messages",
                 serde_json::json!({"max_tokens":1,"messages":[{"role":"user","content":[
                 {"type":"text","text":"before"}, {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},
                 {"type":"text","text":"after"}]}]}),
+                "AAAA",
             ),
             (
                 "/v1/responses",
@@ -4726,8 +4774,44 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
                         {"type":"input_text", "text":"after"}
                     ]}
                 ]}),
+                "AAAA",
             ),
-        ] {
+        ];
+        if name == "text-only" {
+            cases.extend([
+                (
+                    "/v1/responses",
+                    serde_json::json!({"input":[{"role":"user","content":[
+                        {"type":"input_text","text":"before"},
+                        {"type":"input_image","file_id":"file_123"},
+                        {"type":"input_text","text":"after"}
+                    ]}]}),
+                    "file_123",
+                ),
+                (
+                    "/v1/responses",
+                    serde_json::json!({"input":[
+                        {"type":"function_call","call_id":"call_1","name":"inspect","arguments":"{}"},
+                        {"type":"function_call_output","call_id":"call_1","output":[
+                            {"type":"input_text","text":"before"},
+                            {"type":"input_image","file_id":"file_123"},
+                            {"type":"input_text","text":"after"}
+                        ]}
+                    ]}),
+                    "file_123",
+                ),
+                (
+                    "/v1/messages",
+                    serde_json::json!({"max_tokens":1,"messages":[{"role":"user","content":[
+                        {"type":"text","text":"before"},
+                        {"type":"image","source":{"type":"url","url":"https://example.com/image.png"}},
+                        {"type":"text","text":"after"}
+                    ]}]}),
+                    "https://example.com/image.png",
+                ),
+            ]);
+        }
+        for (path, mut body, image_reference) in cases {
             body["model"] = serde_json::json!(name);
             let input_kind = body
                 .pointer("/input/0/type")
@@ -4741,8 +4825,12 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
                 .await
                 .unwrap();
             let status = response.status();
-            let body = response.text().await.unwrap();
-            assert_eq!(status, StatusCode::OK, "{name} {path} {input_kind}: {body}");
+            let response_body = response.text().await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{name} {path} {input_kind}: {response_body}"
+            );
             let captured = engine.messages.lock().unwrap().take().unwrap();
             let captured = captured.to_string();
             assert_eq!(
@@ -4757,6 +4845,26 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
             );
             assert!(captured.contains("before") && captured.contains("after"));
             if name == "text-only" {
+                let record = timeout(std::time::Duration::from_secs(5), traces.recv())
+                    .await
+                    .expect("HTTP handler did not preserve the image payload")
+                    .unwrap();
+                let payload = record.payload.unwrap();
+                let snapshot = serde_json::to_string(&payload.request.unwrap()).unwrap();
+                assert!(snapshot.contains("image_url"), "{path}: {snapshot}");
+                assert!(snapshot.contains(image_reference), "{path}: {snapshot}");
+                assert!(!snapshot.contains("[image omitted]"), "{path}: {snapshot}");
+                if image_reference != "AAAA" {
+                    body["model"] = serde_json::json!("vision");
+                    let response = client
+                        .post(format!("http://127.0.0.1:{port}{path}"))
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert!(!response.status().is_success(), "{path}: {image_reference}");
+                    assert!(engine.messages.lock().unwrap().is_none());
+                }
                 assert!(
                     captured.find("before").unwrap() < captured.find("[image omitted]").unwrap()
                 );
@@ -4766,8 +4874,66 @@ async fn test_image_omission_replaces_images_only_for_text_only_models() {
             }
         }
     }
+    let body = serde_json::json!({
+        "model":"text-only", "max_tokens":1, "nvext":42,
+        "messages":[{"role":"user","content":[
+            {"type":"text","text":"before"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},
+            {"type":"text","text":"after"}
+        ]}]
+    });
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(engine.messages.lock().unwrap().is_none());
+
+    let disabled_nvext = ImageOmissionService::start_with_nvext(false).await;
+    let response = disabled_nvext
+        .client
+        .post(format!(
+            "http://127.0.0.1:{}/v1/messages",
+            disabled_nvext.port
+        ))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let response_body = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{response_body}");
+    let captured = disabled_nvext
+        .engine
+        .messages
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap();
+    assert!(captured.to_string().contains("[image omitted]"));
+    assert_eq!(
+        disabled_nvext.engine.take_nvext(),
+        Some(NvExt {
+            extra_fields: Some(vec!["stop_reason".to_string()]),
+            ..Default::default()
+        })
+    );
+    let record = timeout(std::time::Duration::from_secs(5), traces.recv())
+        .await
+        .expect("disabled NvExt discarded the image payload")
+        .unwrap();
+    let snapshot = record.payload.unwrap().request.unwrap();
+    assert!(snapshot.nvext.is_none());
+    let snapshot = serde_json::to_string(snapshot.as_ref()).unwrap();
+    assert!(snapshot.contains("image_url") && snapshot.contains("AAAA"));
+    assert!(!snapshot.contains("[image omitted]"));
+    disabled_nvext.cancel.cancel();
+    disabled_nvext.join.await.unwrap().unwrap();
     cancel.cancel();
     join.await.unwrap().unwrap();
+    trace_shutdown.cancel();
 }
 
 #[tokio::test]

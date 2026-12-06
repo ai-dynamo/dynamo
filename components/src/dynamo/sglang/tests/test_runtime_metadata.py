@@ -219,50 +219,71 @@ def test_token_budget_matches_sglang_policy(
     assert _get_token_budget(engine, server_args) == expected
 
 
-@pytest.mark.parametrize(
-    "disaggregation_mode, runtime_supported, worker_flags, capability_expected, reasoning_gate_expected",
-    [
-        (None, True, {}, False, True),
-        ("null", True, {}, False, True),
-        ("prefill", False, {}, False, False),
-        ("prefill", True, {}, True, True),
-        ("decode", True, {}, True, True),
-        *[
-            pytest.param(
-                mode,
-                True,
-                {"enable_multimodal": True, "frontend_decoding": True},
-                False,
-                True,
-                id=f"frontend-decoded-media-{mode}",
+def _with_engine_modalities(cases):
+    """Add is_multimodal; rows without an engine never read it, so run them once."""
+    expanded = []
+    for case in cases:
+        param = case if hasattr(case, "marks") else pytest.param(*case)
+        runtime_supported = param.values[1]
+        for is_multimodal in (False, True) if runtime_supported else (False,):
+            suffix = "multimodal" if is_multimodal else "text-only"
+            expanded.append(
+                pytest.param(
+                    *param.values,
+                    is_multimodal,
+                    marks=param.marks,
+                    id=f"{param.id}-{suffix}" if param.id else None,
+                )
             )
-            for mode in ("null", "prefill", "decode")
-        ],
-        pytest.param(
-            "prefill",
-            True,
-            {"enable_multimodal": True, "multimodal_worker": True},
-            False,
-            False,
-            id="dedicated-multimodal-prefill",
-        ),
-        pytest.param(
-            "decode",
-            True,
-            {"enable_multimodal": True, "multimodal_worker": True},
-            False,
-            False,
-            id="dedicated-multimodal-decode",
-        ),
-        pytest.param(
-            "encode",
-            False,
-            {"enable_multimodal": True, "multimodal_encode_worker": True},
-            False,
-            False,
-            id="multimodal-encoder",
-        ),
-    ],
+    return expanded
+
+
+@pytest.mark.parametrize(
+    "disaggregation_mode, runtime_supported, worker_flags, capability_expected, reasoning_gate_expected, is_multimodal",
+    _with_engine_modalities(
+        [
+            (None, True, {}, False, True),
+            ("null", True, {}, False, True),
+            ("prefill", False, {}, False, False),
+            ("prefill", True, {}, True, True),
+            ("decode", True, {}, True, True),
+            *[
+                pytest.param(
+                    mode,
+                    True,
+                    {"enable_multimodal": True, "frontend_decoding": True},
+                    False,
+                    True,
+                    id=f"frontend-decoded-media-{mode}",
+                )
+                for mode in ("null", "prefill", "decode")
+            ],
+            pytest.param(
+                "prefill",
+                True,
+                {"enable_multimodal": True, "multimodal_worker": True},
+                False,
+                False,
+                id="dedicated-multimodal-prefill",
+            ),
+            pytest.param(
+                "decode",
+                True,
+                {"enable_multimodal": True, "multimodal_worker": True},
+                False,
+                False,
+                id="dedicated-multimodal-decode",
+            ),
+            pytest.param(
+                "encode",
+                False,
+                {"enable_multimodal": True, "multimodal_encode_worker": True},
+                False,
+                False,
+                id="multimodal-encoder",
+            ),
+        ]
+    ),
 )
 def test_runtime_config_publishes_supported_disagg_capabilities(
     register,
@@ -273,6 +294,7 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
     worker_flags,
     capability_expected,
     reasoning_gate_expected,
+    is_multimodal,
 ):
     server_args = SimpleNamespace(
         allow_auto_truncate=False,
@@ -323,6 +345,7 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
                 validate_total_tokens=True,
                 num_reserved_tokens=0,
                 rid_to_state={},
+                model_config=SimpleNamespace(is_multimodal=is_multimodal),
             ),
             _scheduler_init_result=SimpleNamespace(scheduler_infos=[{}]),
         )
@@ -342,6 +365,11 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
     assert (reasoning_gate in runtime_config.runtime_data) is reasoning_gate_expected
     if reasoning_gate in runtime_config.runtime_data:
         assert json.loads(runtime_config.runtime_data[reasoning_gate]) is True
+    modalities = runtime_config.runtime_data.get("supported_input_modalities")
+    if engine is not None and not is_multimodal:
+        assert json.loads(modalities) == ["text"]
+    else:
+        assert modalities is None
     assert "Failed to get runtime config" not in caplog.text
 
 
