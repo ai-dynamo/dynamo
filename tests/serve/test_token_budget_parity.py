@@ -588,7 +588,6 @@ def test_worker_output_ceiling(
     """Prove termination at a small configured ceiling, with EOS disabled."""
     if ceiling_source == "generation-config" and spec.framework != "vllm":
         pytest.skip("Explicit generation-config ceiling is a vLLM server control")
-    # This test starts no native server, so the second port stays unused.
     _, dynamo_nccl_port = sglang_nccl_ports
     config = _dynamo_config(
         spec,
