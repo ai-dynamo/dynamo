@@ -41,11 +41,6 @@ impl CompletionSample {
     }
 }
 
-#[test]
-fn minimum_viable_request() {
-    assert_minimum_viable_request();
-}
-
 fn assert_minimum_viable_request() {
     let request = CreateCompletionRequestArgs::default()
         .prompt("What is the meaning of life?")
@@ -54,11 +49,6 @@ fn assert_minimum_viable_request() {
         .expect("error building request");
 
     insta::assert_json_snapshot!("minimum_viable_request", request);
-}
-
-#[test]
-fn valid_samples() {
-    assert_valid_samples();
 }
 
 /// Datadog Test Optimization retries a failed test inside the same test
