@@ -7,6 +7,8 @@
 
 #[path = "common/selector.rs"]
 mod selector;
+#[path = "common/shared_runtime.rs"]
+mod shared_runtime;
 
 use std::sync::Arc;
 
@@ -141,8 +143,12 @@ impl IngressResponseEncoder<NonSerdeResponse> for FailingResponseAdapter {
     }
 }
 
-#[tokio::test]
-async fn bidirectional_end_to_end_echo_with_explicit_json_codec() {
+#[test]
+fn bidirectional_end_to_end_echo_with_explicit_json_codec() {
+    shared_runtime::run_twice(json_echo_round_trip);
+}
+
+async fn json_echo_round_trip() {
     // This test binary owns the process and sets the value before the first
     // request initializes the request-plane codec cache.
     unsafe {

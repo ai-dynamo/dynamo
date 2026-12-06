@@ -8,8 +8,10 @@
 
 #[path = "common/selector.rs"]
 mod selector;
+#[path = "common/shared_runtime.rs"]
+mod shared_runtime;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Error;
@@ -232,20 +234,15 @@ async fn assert_removal_drains_established_response_stream(
         .unwrap();
 }
 
-// The process-wide request-plane listener dies with the runtime that started it,
-// so every run in this process, including in-process retries, shares this one.
-static TOKIO_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-});
-
 #[test]
 fn worker_removal_cancels_pending_handshakes_but_drains_established_streams() {
+    shared_runtime::run_twice(removal_scenarios);
+}
+
+async fn removal_scenarios() {
     // The runtime's explicit response plane must also govern worker ingress,
     // even when the process environment selects a different transport.
-    TOKIO_RUNTIME.block_on(temp_env::async_with_vars(
+    temp_env::async_with_vars(
         [
             ("DYN_RESPONSE_PLANE", Some("quic")),
             ("DYN_TCP_RESPONSE_STREAM_HOST", Some("127.0.0.1")),
@@ -269,5 +266,6 @@ fn worker_removal_cancels_pending_handshakes_but_drains_established_streams() {
 
             runtime.shutdown();
         },
-    ));
+    )
+    .await;
 }

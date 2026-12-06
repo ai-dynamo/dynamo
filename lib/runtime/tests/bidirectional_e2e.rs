@@ -10,6 +10,8 @@
 
 #[path = "common/selector.rs"]
 mod selector;
+#[path = "common/shared_runtime.rs"]
+mod shared_runtime;
 
 use std::sync::Arc;
 
@@ -74,8 +76,12 @@ impl AsyncEngine<ManyIn<u64>, ManyOut<EchoResponse>, Error> for EchoEngine {
     }
 }
 
-#[tokio::test]
-async fn bidirectional_end_to_end_echo() {
+#[test]
+fn bidirectional_end_to_end_echo() {
+    shared_runtime::run_twice(echo_round_trip);
+}
+
+async fn echo_round_trip() {
     // This integration test is a standalone process, so clear any inherited
     // override before the request-plane codec cache is initialized.
     unsafe {
