@@ -848,6 +848,25 @@ def _update_kv_transfer_params(
     sampling_params.extra_args = extra_args
 
 
+def _validate_disagg_parallel_sampling(
+    sampling_params: SamplingParams,
+    *,
+    enabled: bool,
+) -> None:
+    """Reject n > 1 on the disaggregated path.
+
+    The KV handoff to decode can only carry one child's blocks; every other
+    child's prefill KV is never pulled and silently recomputed on decode
+    (issue #14018). Fail here instead of serving those degraded choices.
+    """
+    if not enabled or sampling_params.n == 1:
+        return
+    raise InvalidArgument(
+        "vLLM disaggregated serving supports only n=1. "
+        "Use aggregated serving or send separate n=1 requests.",
+    )
+
+
 def _build_vllm_kv_hints(request: Mapping[str, Any]) -> KvHintsEnvelope | None:
     """Convert Dynamo's typed KV hint message to vLLM's envelope type."""
     raw_envelope = request.get("kv_hint")
@@ -4099,6 +4118,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         )
         self._validate_structural_tag_backend(sampling_params)
 
+        _validate_disagg_parallel_sampling(
+            sampling_params, enabled=mode == DisaggregationMode.DECODE
+        )
+
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
             logger.debug(
@@ -4590,6 +4613,8 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             max_output_tokens=self.max_output_tokens,
         )
         self._validate_structural_tag_backend(sampling_params)
+
+        _validate_disagg_parallel_sampling(sampling_params, enabled=not is_local_probe)
 
         kv_protocol = self._prefill_kv_protocol(is_local_probe, sampling_params)
 
