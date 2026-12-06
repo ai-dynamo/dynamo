@@ -2922,6 +2922,91 @@ func crashLoopTestTerminatingPod() *corev1.Pod {
 	return pod
 }
 
+func Test_reconcileDeploymentResources_MissingResourceClaimTemplate(t *testing.T) {
+	tests := []struct {
+		name     string
+		replicas int32
+		wantErr  string
+	}{
+		{name: "scaled to zero reports its replicas", replicas: 0},
+		{name: "running replicas still need the template", replicas: 1, wantErr: "failed to get ResourceClaimTemplate default/worker-gpu"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Create a worker DCD whose GPUs come from a ResourceClaimTemplate that was deleted")
+			s := scheme.Scheme
+			require.NoError(t, resourcev1.AddToScheme(s))
+			dcd := &v1beta1.DynamoComponentDeployment{
+				Name: "old-worker", Namespace: "default",
+				Spec: v1beta1.DynamoComponentDeploymentSpec{
+					BackendFramework: string(dynamo.BackendFrameworkVLLM),
+					DynamoComponentDeploymentSharedSpec: v1beta1.DynamoComponentDeploymentSharedSpec{
+						ComponentName: "worker",
+						ComponentType: v1beta1.ComponentTypeWorker,
+						Replicas:      new(tt.replicas),
+						PodTemplate: &corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								ResourceClaims: []corev1.PodResourceClaim{{Name: "gpus", ResourceClaimTemplateName: new("worker-gpu")}},
+								Containers: []corev1.Container{{
+									Name:      commonconsts.MainContainerName,
+									Image:     "vllm-test",
+									Resources: corev1.ResourceRequirements{Claims: []corev1.ResourceClaim{{Name: "gpus"}}},
+								}},
+							},
+						},
+					},
+				},
+			}
+
+			t.Log("Its Deployment has already scaled to the DCD's replicas")
+			deployment := &appsv1.Deployment{
+				Name:       "old-worker",
+				Namespace:  "default",
+				Generation: 2,
+				Spec:       appsv1.DeploymentSpec{Replicas: new(tt.replicas)},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 2,
+					Replicas:           tt.replicas,
+					UpdatedReplicas:    tt.replicas,
+					ReadyReplicas:      tt.replicas,
+					AvailableReplicas:  tt.replicas,
+				},
+			}
+			deployment.OwnerReferences = []metav1.OwnerReference{
+				*metav1.NewControllerRef(dcd, v1beta1.GroupVersion.WithKind("DynamoComponentDeployment")),
+			}
+			reconciler := &DynamoComponentDeploymentReconciler{
+				Client: fake.NewClientBuilder().
+					WithIndex(&corev1.Pod{}, podcontroller.SelectorIndex, podcontroller.SelectorIndexValues).
+					WithScheme(s).
+					WithObjects(dcd, deployment).
+					WithStatusSubresource(dcd, deployment).
+					Build(),
+				Recorder:      events.NewFakeRecorder(100),
+				Config:        &configv1alpha1.OperatorConfiguration{},
+				RuntimeConfig: &controller_common.RuntimeConfig{},
+				DockerSecretRetriever: &mockDockerSecretRetriever{
+					GetSecretsFunc: func(namespace, imageName string) ([]string, error) {
+						return nil, nil
+					},
+				},
+			}
+
+			t.Log("Reconcile the Deployment and check the reported replicas")
+			result, err := reconciler.reconcileDeploymentResources(t.Context(), dcd)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Nil(t, result.gpuShape)
+			require.NotNil(t, result.serviceReplicaStatus)
+			assert.Equal(t, int32(0), result.serviceReplicaStatus.Replicas)
+			assert.Equal(t, int32(0), *result.serviceReplicaStatus.ReadyReplicas)
+		})
+	}
+}
+
 func Test_reconcileDeploymentResources_DoesNotRecycleFailedRestorePods(t *testing.T) {
 	ctx := context.Background()
 	g := gomega.NewGomegaWithT(t)
