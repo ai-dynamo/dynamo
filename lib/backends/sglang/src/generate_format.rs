@@ -7,6 +7,7 @@ pub mod generate;
 pub use inspect::{Inspected, inspect};
 mod inspect;
 pub mod merge;
+mod migrate;
 
 pub use merge::{ClientCodec, Encoded, Native, SglangFormat, rules};
 
