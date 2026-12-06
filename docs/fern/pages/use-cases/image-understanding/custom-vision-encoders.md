@@ -60,6 +60,8 @@ After `forward_batch()` returns ordered artifacts, Dynamo uses the adapter selec
 | `TokensPrompt` | The running model is a supported VLM with a native external-multimodal contract. Currently, this path supports Qwen3-VL and Qwen3.5. | One `Qwen3VLImageEncoding(embeddings, grid_thw)` per image | Preserves the model's token IDs and passes projected image features and grid metadata to vLLM, which retains its native multimodal placeholder and position handling. Enable `--enable-mm-embeds`. |
 | `EmbedsPrompt` | The running model is a text-only LLM without a native multimodal input contract. | One CPU tensor shaped `(visual_tokens, hidden_size)` per image | Uses `image_token_id` to locate each image placeholder and replace it with the returned embedding rows. vLLM embeds the remaining text-token positions. Enable `--enable-prompt-embeds`. |
 
+Each row of `embeddings` must be `out_hidden_size` × (1 + `len(deepstack_visual_indexes)`) wide: the merger output, then one deepstack merger output for each level (8192 for Qwen3-VL-2B; Qwen3.5 has no levels). The adapter rejects any other width.
+
 `image_token_id` is specific to the `EmbedsPrompt` path and is not part of the universal backend contract. The `TokensPrompt` path does not read it. Unsupported multimodal decoder architectures fail during adapter setup rather than falling back to `EmbedsPrompt`.
 
 ## Enable Custom Encoder
