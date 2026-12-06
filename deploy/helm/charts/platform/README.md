@@ -19,7 +19,7 @@ limitations under the License.
 
 A Helm chart for NVIDIA Dynamo Platform.
 
-![Version: 1.8.0](https://img.shields.io/badge/Version-1.8.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square)
+![Version: 1.9.0](https://img.shields.io/badge/Version-1.9.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square)
 
 ## 🚀 Overview
 
@@ -274,6 +274,29 @@ when that value is empty. v1beta1 Requests that set `spec.image` keep that image
 
 ### v1.8.0
 
+#### CRD and admission breaking changes
+
+##### Backend framework resolution failures rejected on admission
+
+**Change:** Admission resolves `spec.backendFramework` the same way rendering does and rejects a
+DGD or DCD that rendering cannot resolve. Previously, admission accepted the resource and the
+failure appeared later as a failed status. The error is reported on `spec.backendFramework`.
+
+**Affected:** DGDs and standalone DCDs in one of these states:
+
+- `spec.backendFramework` names a different framework than the Dynamo launcher
+  (`python -m dynamo.<backend>`) in a worker's `main` container.
+- `spec.backendFramework` is omitted and one worker command contains more than one Dynamo launcher.
+- The Pod templates of one component detect different frameworks.
+- `spec.backendFramework` is omitted and the workers of one DGD detect different frameworks.
+
+**Action:** Make `spec.backendFramework` and the worker commands name one framework. A DGD has one
+backend framework; deploy workers of different frameworks as separate DGDs.
+
+**Existing deployments:** A stored resource in one of these states already fails to render. After
+the upgrade, admission also rejects updates to it until the update corrects the field or the
+command. Deletion is not affected.
+
 #### Operator behavior breaking changes
 
 ##### Live Retune uses explicit component wiring
@@ -402,6 +425,22 @@ each consuming `main` and `runtime` container's `env`, including role templates,
 container-specific overrides. Remove root `spec.env` and verify the resulting workloads before
 downgrading. Also remove dependencies on the new ordering contract: 1.7 sorts and de-duplicates
 environment lists. Do not edit graph-generated child DCDs; configure their parent DGD instead.
+
+#### New behavior
+
+##### Opt-in backend framework change
+
+**Change:** A DGD can change `spec.backendFramework` after creation when it carries the annotation
+`nvidia.com/enable-backend-framework-change: "true"`. A change that selects a different backend
+framework rolls the workers out as a new worker generation. This is experimental.
+
+**Affected:** DGDs that set the annotation. Without it, `spec.backendFramework` stays immutable.
+Admission rejects the change for a DGD with a Planner component, a multinode component, a worker
+with `experimental.checkpoint` enabled, or a worker with `experimental.failover` or
+`experimental.gpuMemoryService`.
+
+**Action:** None. To change the backend framework of a DGD, set the annotation and change
+`spec.backendFramework` together with the worker launcher command.
 
 ### v1.7.0
 
@@ -1007,7 +1046,7 @@ Kubernetes: `>=1.30.0-0`
 
 | Repository | Name | Version |
 |------------|------|---------|
-| file://components/operator | dynamo-operator | 1.8.0 |
+| file://components/operator | dynamo-operator | 1.9.0 |
 | https://charts.bitnami.com/bitnami | etcd | 12.0.18 |
 | https://nats-io.github.io/k8s/helm/charts/ | nats | 1.3.2 |
 | oci://ghcr.io/ai-dynamo/grove | grove(grove-charts) | v0.2.0-beta1 |
