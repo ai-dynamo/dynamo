@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/aisimulate"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -56,12 +57,19 @@ func TestKnownSKU(t *testing.T) {
 	}{
 		{"discovered system wins", &GPUInfo{System: "h100_sxm", Model: "NVIDIA H200"}, "h100_sxm"},
 		{"inferred from the model", &GPUInfo{Model: "NVIDIA H200"}, "h200_sxm"},
+		{"RTX PRO 6000 inferred from the model", &GPUInfo{Model: "NVIDIA RTX PRO 6000 Blackwell Server Edition"}, nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server},
 		{"unknown model is not passed through", &GPUInfo{Model: "NVIDIA RTX 6000 Ada"}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Log("resolving the catalog SKU from the discovered GPU")
 			if got := KnownSKU(tc.info); got != tc.want {
 				t.Fatalf("got %q want %q", got, tc.want)
+			}
+
+			t.Log("checking that a resolved SKU is an AISimulate catalog name")
+			if tc.want != "" && !aisimulate.IsKnownHardwareSKU(string(tc.want)) {
+				t.Fatalf("%q is not in the AISimulate catalog", tc.want)
 			}
 		})
 	}
