@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use tracing::level_filters::LevelFilter;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::Targets;
+use tracing_subscriber::filter::{FilterExt, Targets, filter_fn};
 use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::fmt::time::LocalTime;
 use tracing_subscriber::fmt::time::SystemTime;
@@ -107,6 +107,7 @@ use crate::telemetry::{LIFECYCLE_TARGET, lifecycle_tracing_enabled};
 
 /// Default log level
 const DEFAULT_FILTER_LEVEL: &str = "info";
+const REQUEST_SPAN_TARGET: &str = "request_span";
 
 /// Once instance to ensure the logger is only initialized once
 static INIT: Once = Once::new();
@@ -657,9 +658,8 @@ impl TraceParent {
 
 /// Create a span for inference request endpoints (completions, chat, embeddings, etc.).
 ///
-/// Uses `target: "request_span"` which is always allowed through the DYN_LOG filter
-/// (via `request_span=trace` directive in `filters()`). This ensures request context
-/// (request_id, model, trace_id) is always available on log events.
+/// The logging layers always enable spans with the `request_span` target so
+/// log events can include request context (request_id, model, trace_id).
 pub fn make_inference_request_span<B>(req: &Request<B>) -> Span {
     let method = req.method();
     let uri = req.uri();
@@ -736,8 +736,8 @@ pub fn current_span_request_id() -> Option<String> {
 ///
 /// Same structure as `make_inference_request_span` but uses `target: "system_span"`
 /// which follows normal DYN_LOG filtering (debug level by default). The inference
-/// span target `request_span` is always-on via a `request_span=trace` directive;
-/// system spans are not, keeping high-frequency polling endpoints quiet.
+/// spans are always enabled for request context. Filtering system spans
+/// keeps high-frequency polling endpoints quiet.
 pub fn make_system_request_span<B>(req: &Request<B>) -> Span {
     let method = req.method();
     let uri = req.uri();
@@ -1287,15 +1287,15 @@ pub fn init() {
 }
 
 /// Filter for the NVTX mirror layer: `Some` only when the `nvtx` feature is compiled in and
-/// `DYN_NVTX` is on. It is the console logger's filter, so the mirror sees exactly the spans
-/// the rest of the stack creates and never changes a callsite's cached interest.
+/// `DYN_NVTX` is on. It admits the same spans as the console logger, including
+/// the request context spans.
 ///
 /// This runs before `nvtx::init` (runtime startup), so the layer starts ranges directly
 /// instead of consulting the runtime flag: installing it already implies the switch is on.
 fn nvtx_layer_filter() -> Option<LoggingFilter> {
     #[cfg(feature = "nvtx")]
     {
-        crate::nvtx::switch_from_env().then(|| filters(load_config()))
+        crate::nvtx::switch_from_env().then(|| telemetry_filters(load_config()))
     }
     #[cfg(not(feature = "nvtx"))]
     {
@@ -1358,9 +1358,9 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(not(feature = "tokio-console"))]
 fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
     let fmt_filter_layer = filters(load_config());
-    let trace_filter_layer = filters(load_config());
+    let trace_filter_layer = telemetry_filters(load_config());
     let otel_filter_layer = otel_filters(load_config(), lifecycle_tracing_enabled());
-    let otel_logs_filter_layer = filters(load_config());
+    let otel_logs_filter_layer = telemetry_filters(load_config());
     let console_format = console_log_format();
     let legacy_jsonl_enabled = legacy_jsonl_logging_enabled();
     warn_unsupported_signal_exporter(env_logging::otlp::OTEL_TRACES_EXPORTER);
@@ -1555,7 +1555,15 @@ where
         .with_span_events(span_events)
         .event_format(ConsoleEventFormatter::new(format))
         .with_writer(std::io::stderr)
-        .with_filter(filter_layer)
+        .with_filter(console_filter(filter_layer))
+}
+
+fn console_filter<S>(filter: LoggingFilter) -> impl Filter<S> {
+    let request_spans = filter_fn(|metadata| {
+        metadata.is_span() && metadata.target().starts_with(REQUEST_SPAN_TARGET)
+    })
+    .with_max_level_hint(LevelFilter::TRACE);
+    request_spans.or(filter)
 }
 
 type ReadableEventFormatter = tracing_subscriber::fmt::format::Format<
@@ -1694,12 +1702,24 @@ fn otel_filters(mut config: LoggingConfig, lifecycle_enabled: bool) -> LoggingFi
             .log_filters
             .insert(LIFECYCLE_TARGET.to_string(), "info".to_string());
     }
-    filters(config)
+    telemetry_filters(config)
+}
+
+fn telemetry_filters(config: LoggingConfig) -> LoggingFilter {
+    match filters(config) {
+        LoggingFilter::Targets(filter) => {
+            LoggingFilter::Targets(filter.with_target(REQUEST_SPAN_TARGET, LevelFilter::TRACE))
+        }
+        LoggingFilter::Env(filter) => {
+            LoggingFilter::Env(filter.add_directive("request_span=trace".parse().unwrap()))
+        }
+    }
 }
 
 fn filters(config: LoggingConfig) -> LoggingFilter {
-    let targets = match std::env::var(env_logging::DYN_LOG) {
-        Ok(value) => targets_filter(&config, Some(&value)),
+    let dyn_log = std::env::var(env_logging::DYN_LOG);
+    let targets = match &dyn_log {
+        Ok(value) => targets_filter(&config, Some(value)),
         Err(std::env::VarError::NotPresent) => targets_filter(&config, None),
         Err(std::env::VarError::NotUnicode(_)) => Err(TargetsFilterFallback::Other),
     };
@@ -1719,9 +1739,11 @@ fn filters(config: LoggingConfig) -> LoggingFilter {
                  !!! re-enable the fast target/level filter.\n\
                  !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
             );
-            LoggingFilter::Env(env_filter(&config))
+            LoggingFilter::Env(env_filter(&config, dyn_log.as_deref().unwrap_or_default()))
         }
-        Err(TargetsFilterFallback::Other) => LoggingFilter::Env(env_filter(&config)),
+        Err(TargetsFilterFallback::Other) => {
+            LoggingFilter::Env(env_filter(&config, dyn_log.as_deref().unwrap_or_default()))
+        }
     }
 }
 
@@ -1776,7 +1798,6 @@ fn targets_filter(
         directives.push("span_event=trace".to_string());
     }
 
-    directives.push("request_span=trace".to_string());
     directives
         .join(",")
         .parse::<Targets>()
@@ -1797,11 +1818,10 @@ fn targets_compatible(directive: &str) -> Result<(), TargetsFilterFallback> {
     }
 }
 
-fn env_filter(config: &LoggingConfig) -> EnvFilter {
+fn env_filter(config: &LoggingConfig, dyn_log: &str) -> EnvFilter {
     let mut filter_layer = EnvFilter::builder()
         .with_default_directive(config.log_level.parse().unwrap())
-        .with_env_var(env_logging::DYN_LOG)
-        .from_env_lossy();
+        .parse_lossy(dyn_log);
 
     for (module, level) in &config.log_filters {
         match format!("{module}={level}").parse::<Directive>() {
@@ -1819,12 +1839,6 @@ fn env_filter(config: &LoggingConfig) -> EnvFilter {
     if span_events_enabled() {
         filter_layer = filter_layer.add_directive("span_event=trace".parse().unwrap());
     }
-
-    // Always allow infrastructure request spans regardless of DYN_LOG level.
-    // This ensures request context (request_id, model, trace_id) is always
-    // available on log events, even when DYN_LOG=error or DYN_LOG=warn.
-    // Can be overridden via DYN_LOG=request_span=<level> if needed.
-    filter_layer = filter_layer.add_directive("request_span=trace".parse().unwrap());
 
     filter_layer
 }
@@ -2217,6 +2231,60 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn console_filters_request_events_and_keeps_request_span_context() {
+        let config = LoggingConfig::default();
+        for (directives, show_info) in [
+            ("warn", false),
+            ("info", true),
+            ("warn,request_span=info", true),
+            ("warn,[console_request]=info", true),
+            ("warn,[unrelated_span]=info", false),
+        ] {
+            let filter = match targets_filter(&config, Some(directives)) {
+                Ok(filter) => LoggingFilter::Targets(filter),
+                Err(TargetsFilterFallback::Dynamic) => {
+                    LoggingFilter::Env(env_filter(&config, directives))
+                }
+                Err(error) => panic!("invalid directives {directives:?}: {error:?}"),
+            };
+            let output = NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::registry().with(
+                fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(output.reopen().unwrap()))
+                    .with_filter(console_filter(filter)),
+            );
+
+            tracing::subscriber::with_default(subscriber, || {
+                let span = tracing::trace_span!(
+                    target: "request_span",
+                    "console_request",
+                    request_id = "console-filter-test",
+                );
+                span.in_scope(|| {
+                    tracing::info!(target: "request_span", "route request completed");
+                    tracing::warn!(target: "request_span", "route request warning");
+                });
+            });
+
+            let output = std::fs::read_to_string(output.path()).unwrap();
+            assert_eq!(
+                output.contains("route request completed"),
+                show_info,
+                "{directives}: {output}"
+            );
+            assert!(
+                output.contains("route request warning"),
+                "{directives}: {output}"
+            );
+            assert!(
+                output.contains("console-filter-test"),
+                "{directives}: {output}"
+            );
+        }
+    }
+
     fn default_console_filter() -> LoggingFilter {
         LoggingFilter::Targets(
             targets_filter(&LoggingConfig::default(), None).expect("default config uses Targets"),
@@ -2269,7 +2337,6 @@ pub mod tests {
         let filter = targets_filter(&LoggingConfig::default(), None)
             .expect("an unset DYN_LOG should use Targets");
 
-        assert!(filter.would_enable("request_span", &tracing::Level::TRACE));
         assert!(filter.would_enable("unlisted_target", &tracing::Level::INFO));
         assert!(!filter.would_enable("unlisted_target", &tracing::Level::DEBUG));
         assert!(!filter.would_enable("tower", &tracing::Level::WARN));
@@ -2281,7 +2348,6 @@ pub mod tests {
             let filter = targets_filter(&LoggingConfig::default(), Some(dyn_log))
                 .expect("an empty DYN_LOG should use Targets");
 
-            assert!(filter.would_enable("request_span", &tracing::Level::TRACE));
             assert!(filter.would_enable("unlisted_target", &tracing::Level::INFO));
             assert!(!filter.would_enable("unlisted_target", &tracing::Level::DEBUG));
             assert!(!filter.would_enable("tower", &tracing::Level::WARN));
@@ -2296,7 +2362,6 @@ pub mod tests {
         )
         .expect("target/level directives should use Targets");
 
-        assert!(filter.would_enable("request_span", &tracing::Level::TRACE));
         assert!(!filter.would_enable("unlisted_target", &tracing::Level::INFO));
         assert!(!filter.would_enable("unlisted_target", &tracing::Level::DEBUG));
         assert!(filter.would_enable("dynamo_runtime::logging::child", &tracing::Level::DEBUG));
