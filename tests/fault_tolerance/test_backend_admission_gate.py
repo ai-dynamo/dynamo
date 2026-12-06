@@ -33,8 +33,9 @@ records both as structured `routing_event` log records, which the shared
 `worker_inhibited` one. For the length of that overload lease (one second) the
 frontend refuses new work for the worker itself, so a scenario that sends new
 requests after such a refusal waits the lease out first. A refusal limited to
-the request's DP rank, while the worker could still take other work, marks
-nothing, so the worker's other ranks keep receiving work at once.
+the request's DP rank, while the worker could still take other work, creates a
+short router-local lease for only that rank, so sibling ranks keep receiving
+work at once.
 
 The gate has two engine limits, applied per rank and across the worker. A
 request holds engine request capacity from admission until it finishes, and
@@ -583,8 +584,9 @@ async def _shed(
     """Submit one request the gate must reject rather than queue, and check the
     client sees the frontend's overload status for it, and that the frontend
     never reported the worker down. A whole-worker refusal must also make the
-    frontend mark the worker overloaded; a refusal limited to `rank` marks
-    nothing, which the caller checks once later traffic has been logged."""
+    frontend mark the worker overloaded; a refusal limited to `rank` must not
+    mark the whole worker, which the caller checks once later traffic has been logged.
+    """
     marks = len(_routing_events(gate, "worker_overloaded"))
     # Read before the request exists: a scrape awaits, and the request could
     # otherwise be rejected first and leave no further rejection to wait for.
@@ -665,6 +667,7 @@ def _deployment(
     dp_size: int = 1,
     num_workers: int = 1,
     worker_env: dict[str, str] | None = None,
+    router_mode: str = "round-robin",
 ) -> Iterator["Deployment"]:
     """One mocker process, running `num_workers` workers, and one frontend,
     sized for this scenario.
@@ -713,7 +716,7 @@ def _deployment(
             mockers.namespace,
             store_backend=DISCOVERY_BACKEND,
             request_plane=request_plane,
-            router_mode="round-robin",
+            router_mode=router_mode,
             extra_env={"DYN_SYSTEM_PORT": None, **FRONTEND_LOG_ENV},
         ) as frontend:
             asyncio.run(_ready(ports.frontend_port, mockers, request_plane))
@@ -1298,9 +1301,9 @@ def test_a_full_rank_refuses_for_itself_and_its_idle_sibling_is_admitted_at_once
 
     With rank 0's engine and queue full and rank 1 idle, the worker refuses the
     next rank 0 request for rank 0 alone: the client still sees an overload,
-    but the frontend marks nothing. So a rank 1 request sent at once — without
-    waiting out an overload lease, retrying or another client — is admitted
-    and runs on rank 1's engine while rank 0 stays full.
+    and the frontend temporarily excludes only rank 0. An exact rank-0 pin is
+    then rejected by the router without reaching the backend, while an
+    unpinned request is admitted on rank 1 immediately.
     """
 
     async def scenario(
@@ -1324,9 +1327,17 @@ def test_a_full_rank_refuses_for_itself_and_its_idle_sibling_is_admitted_at_once
         assert await gate.occupancy("1") == (0, 0, 0)
 
         await _shed(gate, session, url, "0", on_rank[0], whole_worker=False)
-        hold_1 = await _start_running(
-            gate, session, url, (1, 0, 0), "rank-1", "1", on_rank[1]
+
+        hold_1_task = asyncio.create_task(
+            _start_running(
+                gate, session, url, (1, 0, 0), "unbound request on rank 1", "1"
+            )
         )
+        status, body = await _unary(session, url, on_rank[0])
+        assert (
+            status == OVERLOADED
+        ), f"an exact pin to an excluded rank must remain overloaded, got {status}: {body}"
+        hold_1 = await hold_1_task
         await gate.await_engine_agreement("rank 1's request to run on its engine")
         assert await gate.occupancy("0") == (1, 0, 1), "rank 0 stays full"
 
@@ -1359,6 +1370,7 @@ def test_a_full_rank_refuses_for_itself_and_its_idle_sibling_is_admitted_at_once
         settings,
         max_num_seqs=2,
         dp_size=2,
+        router_mode="kv",
     ) as deployment:
         _run(dynamo_dynamic_ports.frontend_port, deployment, scenario, dp_size=2)
 

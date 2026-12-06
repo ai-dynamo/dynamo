@@ -25,9 +25,10 @@ use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_scheduler::host::{
     CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostHints, HostLoad, HostReplication,
     HostTelemetry, KvEventIngress, KvIndexSource, NonMaxOverlapSelectionObserver,
-    OverloadedWorkerProvider, PrefillLoadEstimator, RejectThresholdsProvider, SelectionHost,
-    SelectionOperation, SelectionOutcome, SelectionPartition, SelectionRun, SelectionScheduler,
-    WorkerAvailabilityProvider, WorkerCatalogSource, WorkerConfigLike, WorkerRequest,
+    OverloadedRankProvider, OverloadedWorkerProvider, PrefillLoadEstimator,
+    RejectThresholdsProvider, SelectionHost, SelectionOperation, SelectionOutcome,
+    SelectionPartition, SelectionRun, SelectionScheduler, WorkerAvailabilityProvider,
+    WorkerCatalogSource, WorkerConfigLike, WorkerRequest,
 };
 use dynamo_slot_tracker::host::{LocalWorkerLoad, ReplicaWorkerPolicy};
 use tokio_util::sync::CancellationToken;
@@ -50,6 +51,7 @@ pub(crate) struct EmbeddedSelectionArgs {
     pub is_eagle: bool,
     pub prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     pub overloaded_worker_provider: OverloadedWorkerProvider,
+    pub overloaded_rank_provider: OverloadedRankProvider,
     /// Live busy thresholds the queue applies at selection.
     pub reject_thresholds: Option<RejectThresholdsProvider>,
     pub available_worker_provider: WorkerAvailabilityProvider,
@@ -275,6 +277,7 @@ impl EmbeddedSelection {
             load: HostLoad {
                 prefill_estimator: args.prefill_load_estimator,
                 overloaded_workers: Some(args.overloaded_worker_provider),
+                overloaded_ranks: Some(args.overloaded_rank_provider),
                 available_workers: Some(args.available_worker_provider),
                 reject_thresholds: args.reject_thresholds,
             },
