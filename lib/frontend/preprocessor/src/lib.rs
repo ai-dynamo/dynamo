@@ -2098,6 +2098,15 @@ impl EmbeddingTokenizerState {
     }
 }
 
+/// How the response transform recognizes a standalone `<think>` as the first token of a chunk.
+enum ThinkOpener {
+    /// The vocabulary ID of a literal `<think>` entry.
+    Id(TokenIdType),
+    /// The vocabulary has no literal `<think>` entry, but a piece may decode to it, such as
+    /// `[THINK]`. Decode the first ID alone: per-token text exists only with logprobs.
+    Decode(Arc<dyn Tokenizer>),
+}
+
 pub struct OpenAIPreprocessor {
     envelope: RequestEnvelope,
     /// Vocabulary ID of a standalone reasoning opener, when the model has one.
@@ -6551,7 +6560,7 @@ impl OpenAIPreprocessor {
         >,
         mm_counts: MultimodalCounts,
         image_tokens: Option<usize>,
-        think_opener_id: Option<TokenIdType>,
+        think_opener: Option<ThinkOpener>,
         runtime_lora: bool,
     ) -> impl Stream<Item = Annotated<Resp>> + Send
     where
@@ -6603,7 +6612,7 @@ impl OpenAIPreprocessor {
                 Option<dynamo_telemetry::request_trace::SharedFinishReasonMetadata>,
             mm_counts: MultimodalCounts,
             image_tokens: Option<usize>,
-            think_opener_id: Option<TokenIdType>,
+            think_opener: Option<ThinkOpener>,
             runtime_lora: bool,
         }
 
@@ -6624,7 +6633,7 @@ impl OpenAIPreprocessor {
             trace_finish_reason_metadata,
             mm_counts,
             image_tokens,
-            think_opener_id,
+            think_opener,
             runtime_lora,
         };
 
@@ -6748,9 +6757,16 @@ impl OpenAIPreprocessor {
                             return None;
                         }
                         let tail = output.text.as_deref()?.strip_prefix("<think>")?;
-                        // Per-token text is optional when logprobs are disabled.
-                        let starts_with_opener = match self.think_opener_id {
-                            Some(id) => output.token_ids.first() == Some(&id),
+                        let starts_with_opener = match self.think_opener.as_ref() {
+                            Some(ThinkOpener::Id(id)) => output.token_ids.first() == Some(id),
+                            Some(ThinkOpener::Decode(tokenizer)) => {
+                                let first_id = *output.token_ids.first()?;
+                                tokenizer
+                                    .decode(&[first_id], false)
+                                    .is_ok_and(|text| String::from(text) == "<think>")
+                            }
+                            // With no opener configured, use per-token text, which exists only
+                            // when logprobs are requested.
                             None => output.tokens.first()?.as_deref() == Some("<think>"),
                         };
                         starts_with_opener.then(|| Box::from(tail))
@@ -9121,7 +9137,10 @@ impl
             trace_finish_reason_metadata,
             mm_counts,
             image_tokens,
-            self.think_opener_id,
+            Some(match self.think_opener_id {
+                Some(id) => ThinkOpener::Id(id),
+                None => ThinkOpener::Decode(self.tokenizer.clone()),
+            }),
             runtime_lora.is_some(),
         );
 
