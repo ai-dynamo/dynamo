@@ -2417,7 +2417,9 @@ dependencies = [
  "dynamo-mocker",
  "dynamo-router-policies",
  "dynamo-router-protocol",
+ "dynamo-runtime",
  "dynamo-scheduler",
+ "dynamo-shadow",
  "dynamo-slot-tracker",
  "dynamo-tokens",
  "flate2",
@@ -2576,6 +2578,7 @@ dependencies = [
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-scheduler",
+ "dynamo-shadow",
  "dynamo-slot-tracker",
  "dynamo-state-sync",
  "dynamo-tokenizers",
@@ -3162,6 +3165,7 @@ dependencies = [
  "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-scheduler",
+ "dynamo-shadow",
  "dynamo-slot-tracker",
  "dynamo-state-sync",
  "dynamo-telemetry",
@@ -4000,6 +4004,28 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-sglang",
  "dynamo-sidecar-common",
+]
+
+[[package]]
+name = "dynamo-shadow"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "bitflags 2.13.2",
+ "dynamo-frontend-protocols",
+ "dynamo-metrics",
+ "dynamo-router-host",
+ "dynamo-runtime",
+ "futures",
+ "prometheus",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

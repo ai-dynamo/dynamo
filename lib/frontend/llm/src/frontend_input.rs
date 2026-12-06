@@ -375,11 +375,20 @@ async fn start_models(
             let chat_pipeline = pipeline::build_pipeline::<
                 NvCreateChatCompletionRequest,
                 NvCreateChatCompletionStreamResponse,
-            >(model.card(), engine.clone(), tokenizer.clone())
+            >(
+                model.card(),
+                engine.clone(),
+                tokenizer.clone(),
+                dynamo_shadow::taps(runtime).await?,
+            )
             .await?;
             catalog.add_chat_completions_model(&name, checksum, chat_pipeline)?;
-            let cmpl_pipeline =
-                pipeline::build_completions_pipeline(model.card(), engine.clone(), tokenizer)?;
+            let cmpl_pipeline = pipeline::build_completions_pipeline(
+                model.card(),
+                engine.clone(),
+                tokenizer,
+                dynamo_shadow::taps(runtime).await?,
+            )?;
             catalog.add_completions_model(&name, checksum, cmpl_pipeline)?;
         }
     }
@@ -450,6 +459,13 @@ pub(crate) async fn run_frontend_input(
     } else {
         None
     };
+
+    // Unlike the trace sinks below, a bad shadow tap config stops the frontend
+    // before anything starts: a mistyped filter must not mirror more than was
+    // intended. A dynamic engine builds its pipelines in the background watcher,
+    // where the error would leave models unregistered behind a running server.
+    reject_shadow_taps_for_text_engine(&engine_config)?;
+    dynamo_shadow::taps(&runtime).await?;
 
     let active_input = dynamo_telemetry::request_trace::ActiveInput::register();
     initialize_trace_sinks(&runtime, &engine_config).await;
@@ -640,6 +656,21 @@ async fn host_and_run(
     finish_ctrl.start_stopping();
     frontend.cancel_token().cancel();
     result
+}
+
+/// A text engine takes the public request and has no `PreprocessedRequest`,
+/// so there is nothing for a shadow tap to mirror. A config that is set and
+/// does nothing would look like a working tap, so it is an error.
+fn reject_shadow_taps_for_text_engine(engine_config: &EngineConfig) -> anyhow::Result<()> {
+    if matches!(engine_config, EngineConfig::InProcessText { .. }) && dynamo_shadow::is_configured()
+    {
+        anyhow::bail!(
+            "shadow taps mirror tokenized requests and do not support an in-process text engine; \
+             unset {}",
+            dynamo_runtime::config::environment_names::llm::shadow::DYN_SHADOW_TAP_CONFIG
+        );
+    }
+    Ok(())
 }
 
 /// Starts the request trace sinks and tool event ingest. A failure is logged,
