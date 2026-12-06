@@ -56,6 +56,12 @@ GENERATED_SOURCE_COMMENT_PREFIXES = (
     GENERATED_TEMPLATE_PREFIX,
 )
 
+# Tests load this module by file path, so its own directory may not be on
+# sys.path.
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.append(str(REPO_ROOT / "scripts"))
+import generated_output  # noqa: E402
+
 
 @dataclass(frozen=True)
 class TemplateSelection:
@@ -897,17 +903,6 @@ def remove_generated_template_kustomization(kustomization: Path) -> None:
             return
 
 
-def generated_content_matches(path: Path, content: str) -> bool:
-    if not path.exists():
-        return False
-    return path.read_text(encoding="utf-8") == content
-
-
-def write_generated_content(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-
-
 def unfold_matrix(
     config: MatrixConfig, *, check: bool, clean: bool = False
 ) -> list[Path]:
@@ -975,10 +970,10 @@ def unfold_matrix(
                 remove_generated_template_kustomization(kustomization)
 
     for path, content in expected.items():
-        if not generated_content_matches(path, content):
+        if not path.exists() or not generated_output.is_current(path, content):
             stale.append(path)
             if not check:
-                write_generated_content(path, content)
+                generated_output.write(path, content, parents=True)
 
     for component_dir, expected_paths in expected_template_assets.items():
         kustomization = component_dir / KUSTOMIZATION_FILE
@@ -1337,13 +1332,12 @@ def render_matrix(
     for variant in variants:
         output_path = config.recipe_root / f"deploy-{variant.name}.yaml"
         rendered = render_overlay(config, overlay_path(config, variant))
-        current = (
-            output_path.read_text(encoding="utf-8") if output_path.exists() else None
-        )
-        if current != rendered:
+        if not output_path.exists() or not generated_output.is_current(
+            output_path, rendered
+        ):
             stale.append(output_path)
             if not check:
-                output_path.write_text(rendered, encoding="utf-8")
+                generated_output.write(output_path, rendered)
 
     for output_path in generated_manifest_paths(config) - expected_outputs:
         stale.append(output_path)
