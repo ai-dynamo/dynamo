@@ -18,7 +18,7 @@ use dynamo_frontend_protocols::{
     request_state::{migration::MigrationState, tracker::RequestPhase},
     worker::{
         llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
-        preprocessor::MultimodalData,
+        preprocessor::{MultimodalData, MultimodalDataMap},
     },
 };
 use dynamo_metrics::request::Metrics;
@@ -775,8 +775,15 @@ where
             if let Some(link) = self.last_worker_link.as_ref() {
                 self.request.migration_link = Some(link.clone());
             }
+            // The final attempt takes the media instead of copying it. Inline media can be
+            // megabytes per request, and nothing replays it once no attempt remains.
+            let final_media = self.take_media_if_final();
+            let mut attempt_request = self.request.clone();
+            if final_media.is_some() {
+                attempt_request.multi_modal_data = final_media;
+            }
             let mut request = Context::with_id_and_metadata(
-                self.request.clone(),
+                attempt_request,
                 self.context.id().to_string(),
                 self.metadata.clone(),
             );
@@ -1052,6 +1059,27 @@ where
         if !self.attempts.has_remaining() && !self.request.token_ids.is_empty() {
             self.request.token_ids = Arc::default();
         }
+        drop(self.take_media_if_final());
+    }
+
+    /// Once no further attempt can be dispatched, URL and inline `data:` media is only replay
+    /// state, like the prompt. Hand it to the caller so a multi-megabyte inline video is not
+    /// pinned for the rest of the response stream. Frontend-decoded media stays: its
+    /// descriptors own registered memory, and this change does not alter that lifetime.
+    fn take_media_if_final(&mut self) -> Option<MultimodalDataMap> {
+        if self.attempts.has_remaining() {
+            return None;
+        }
+        let holds_decoded = self.request.multi_modal_data.as_ref().is_some_and(|media| {
+            media
+                .values()
+                .flatten()
+                .any(|item| matches!(item, MultimodalData::Decoded(_)))
+        });
+        if holds_decoded {
+            return None;
+        }
+        self.request.multi_modal_data.take()
     }
 
     /// Delivered tokens the next dispatch carries in its prompt. A prompt-embedding request is
@@ -2399,6 +2427,174 @@ mod tests {
             responses += 1;
         }
         assert_eq!(responses, 10);
+    }
+
+    const INLINE_VIDEO: &str = "data:video/mp4;base64,AAAAIGZ0eXBpc29t";
+
+    /// Wraps `MockEngine` and records the media each dispatched attempt carried.
+    struct MediaRecordingEngine {
+        inner: MockEngine,
+        seen: Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
+    }
+
+    #[async_trait]
+    impl
+        AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, anyhow::Error>
+        for MediaRecordingEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<BackendOutput>>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(request.multi_modal_data.clone());
+            self.inner.generate(request).await
+        }
+    }
+
+    fn inline_video_media() -> MultimodalDataMap {
+        MultimodalDataMap::from([(
+            "video_url".to_string(),
+            vec![MultimodalData::RawUrl(INLINE_VIDEO.to_string())],
+        )])
+    }
+
+    fn assert_inline_video(media: &Option<MultimodalDataMap>, what: &str) {
+        let items = media
+            .as_ref()
+            .and_then(|media| media.get("video_url"))
+            .unwrap_or_else(|| panic!("{what} carried no video"));
+        assert!(
+            matches!(items.as_slice(), [MultimodalData::RawUrl(url)] if url == INLINE_VIDEO),
+            "{what} carried unexpected media: {items:?}"
+        );
+    }
+
+    async fn build_with_media(
+        behavior: MockBehavior,
+        migration_limit: u32,
+        media: MultimodalDataMap,
+    ) -> (
+        RetryManager<BackendOutput>,
+        Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
+    ) {
+        let context_id = uuid::Uuid::new_v4().to_string();
+        let mut request = create_mock_request(10);
+        request.multi_modal_data = Some(media);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let next_generate: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> =
+            Arc::new(MediaRecordingEngine {
+                inner: MockEngine::new(behavior, 10, 100, context_id.clone()),
+                seen: seen.clone(),
+            });
+        let retry_manager = RetryManager::build(
+            Arc::new(Controller::new(context_id)),
+            BTreeMap::new(),
+            request,
+            next_generate,
+            migration_limit,
+            None,
+            Arc::new(TEST_MODEL.to_string()),
+            Arc::new(Metrics::new()),
+            None,
+        )
+        .await
+        .expect("Failed to build RetryManager");
+        (retry_manager, seen)
+    }
+
+    /// Without retries left, the RetryManager must not pin inline media for the whole stream:
+    /// the final attempt carries it and the RetryManager keeps no copy.
+    #[tokio::test]
+    async fn test_retry_manager_releases_media_after_final_dispatch() {
+        let (mut retry_manager, seen) =
+            build_with_media(MockBehavior::Success, 0, inline_video_media()).await;
+        assert!(
+            retry_manager.request.multi_modal_data.is_none(),
+            "media pinned with no retries left"
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_inline_video(&seen[0], "the only attempt");
+        }
+        let mut responses = 0;
+        while let Some(response) = retry_manager.next().await {
+            assert!(response.err().is_none());
+            responses += 1;
+        }
+        assert_eq!(responses, 10);
+    }
+
+    #[tokio::test]
+    async fn test_retry_manager_keeps_media_while_retries_remain() {
+        let (retry_manager, seen) =
+            build_with_media(MockBehavior::Success, 1, inline_video_media()).await;
+        assert_inline_video(
+            &retry_manager.request.multi_modal_data,
+            "the retained request",
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_inline_video(&seen[0], "the first attempt");
+    }
+
+    /// A retry must still replay the media; only after the last retry is it released.
+    #[tokio::test]
+    async fn test_retry_manager_replays_media_then_releases_after_last_retry() {
+        let (mut retry_manager, seen) =
+            build_with_media(MockBehavior::FailThenSuccess, 1, inline_video_media()).await;
+        assert!(
+            retry_manager.request.multi_modal_data.is_none(),
+            "media pinned after the last retry"
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_inline_video(&seen[0], "the failed attempt");
+            assert_inline_video(&seen[1], "the retry");
+        }
+        let mut responses = 0;
+        while let Some(response) = retry_manager.next().await {
+            assert!(response.err().is_none());
+            responses += 1;
+        }
+        assert_eq!(responses, 10);
+    }
+
+    /// Frontend-decoded media keeps its current lifetime: the descriptor owns registered
+    /// memory, so the RetryManager does not give it up early.
+    #[tokio::test]
+    async fn test_retry_manager_keeps_decoded_media_after_final_dispatch() {
+        let descriptor: dynamo_frontend_protocols::worker::decoded_media::DecodedMediaDescriptor =
+            serde_json::from_value(serde_json::json!({
+                "nixl_metadata": "",
+                "nixl_descriptor": {"addr": 0, "size": 1, "mem_type": "Dram", "device_id": 0},
+                "shape": [1],
+                "dtype": "UINT8",
+                "metadata": null,
+            }))
+            .expect("descriptor");
+        let media = MultimodalDataMap::from([(
+            "image_url".to_string(),
+            vec![MultimodalData::Decoded(descriptor)],
+        )]);
+        let (retry_manager, seen) = build_with_media(MockBehavior::Success, 0, media).await;
+        let is_decoded = |media: &Option<MultimodalDataMap>| {
+            media
+                .as_ref()
+                .and_then(|media| media.get("image_url"))
+                .is_some_and(|items| matches!(items.as_slice(), [MultimodalData::Decoded(_)]))
+        };
+        assert!(
+            is_decoded(&retry_manager.request.multi_modal_data),
+            "decoded media released early"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(is_decoded(&seen[0]), "the attempt lost its decoded media");
     }
 
     #[tokio::test]
