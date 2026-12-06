@@ -65,7 +65,7 @@ A pod can also stay at `1/2` while the engine loads: the example manifests give 
 The DynamoGraphDeployment "<dgd-name>" is invalid: spec.backendFramework: Invalid value: "vllm": is immutable and cannot be changed after creation
 ```
 
-The operator rejects any change to `spec.backendFramework`, including adding it to a DGD that did not set it. Sidecar DGDs set it, because the operator cannot infer the engine from a native engine command, so moving an in-process DGD to a sidecar, or changing the engine of a DGD that sets the field, needs a new DGD. Create it under a new name, verify it, then delete the old one. See [Move an Engine to a Sidecar](move-to-a-sidecar.mdx).
+By default the operator rejects any change to `spec.backendFramework`, including adding it to a DGD that did not set it. Sidecar DGDs set it, because the operator cannot infer the engine from a native engine command, so moving an in-process DGD to a sidecar, or changing the engine of a DGD that sets the field, needs a new DGD: create it under a new name, verify it, then delete the old one. See [Move an Engine to a Sidecar](move-to-a-sidecar.mdx). From operator v1.8.0, the `nvidia.com/enable-backend-framework-change: "true"` annotation allows the change in place for most DGDs; see [Change the backend framework](../../../../reference/kubernetes-api/dynamo-graph-deployment.mdx#change-the-backend-framework).
 
 </Accordion>
 </AccordionGroup>

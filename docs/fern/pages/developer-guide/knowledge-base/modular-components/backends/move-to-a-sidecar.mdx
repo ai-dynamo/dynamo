@@ -73,7 +73,9 @@ Move the settings from the in-process worker's `--extra-engine-args` YAML into `
 
 ## Move a Kubernetes Deployment
 
-`spec.backendFramework` is immutable once a DynamoGraphDeployment (DGD) exists, so the sidecar worker goes into a new DGD. Run it beside the old one, check it, then remove the old one.
+Setting `spec.backendFramework` on an existing DynamoGraphDeployment (DGD) counts as changing it, and the field is immutable by default. The steps below put the sidecar worker in a new DGD, run it beside the old one, check it, then remove the old one. This works with every operator version and keeps the old deployment serving until the new one is ready.
+
+From operator v1.8.0, you can instead change the field in place by adding the `nvidia.com/enable-backend-framework-change: "true"` annotation (**Experimental.**). The workers roll out as a new generation. Admission still rejects the change for a DGD with a Planner, a multinode component, checkpoint, failover, or GPU Memory Service; see [Change the backend framework](../../../../reference/kubernetes-api/dynamo-graph-deployment.mdx#change-the-backend-framework).
 
 <Steps>
 <Step title="Write the new DGD">

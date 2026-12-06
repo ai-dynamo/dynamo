@@ -258,6 +258,9 @@ navigation:
                 slug: generate-a-dgd-with-aisim
               - page: Dynamo Profiler
                 path: pages/kubernetes/auto-deployment/dynamo-profiler.md
+              - page: Get Started with Planner
+                path: pages/kubernetes/auto-deployment/planner-get-started.mdx
+                slug: get-started-with-planner
               - page: Tune the Planner
                 path: pages/kubernetes/auto-deployment/dynamo-planner.mdx
                 slug: dynamo-planner
@@ -403,6 +406,9 @@ navigation:
             skip-slug: true
             collapsed: true
             contents:
+              - page: Qwen4-35B-A3B
+                path: pages/recipes/model-recipes/qwen4-35b-a3b.mdx
+                slug: qwen4-35b-a3b
               - page: Qwen3.8-Flash-Next
                 path: pages/recipes/model-recipes/qwen-3-8-flash-next.mdx
                 slug: qwen-3-8-flash-next
@@ -491,6 +497,13 @@ navigation:
               - page: Solar Open2 250B
                 path: pages/recipes/model-recipes/solar-open2-250b.mdx
                 slug: solar-open2-250b
+          - section: Amazon
+            skip-slug: true
+            collapsed: true
+            contents:
+              - page: Ergo
+                path: pages/recipes/model-recipes/ergo.mdx
+                slug: ergo
           - section: Meta
             skip-slug: true
             collapsed: true
@@ -983,9 +996,6 @@ navigation:
               - page: Request Classifier and Queue
                 path: pages/developer-guide/knowledge-base/modular-components/router/request-classifier-and-queue.mdx
                 slug: request-classifier-and-queue
-              - page: Write a KV Hint Plugin
-                path: pages/developer-guide/knowledge-base/modular-components/router/hint-policies.md
-                slug: write-a-kv-hint-plugin
               - page: Router Examples
                 path: pages/developer-guide/knowledge-base/modular-components/router/router-examples.md
                 slug: router-examples
@@ -1289,27 +1299,30 @@ navigation:
               - page: Choose a Planner Mode
                 path: pages/developer-guide/knowledge-base/modular-components/planner/choose-planner-mode.md
                 slug: choose-a-planner-mode
-              - page: Planner Design
-                path: pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md
-                slug: planner-design
-              - page: Planner Guide
+              - page: Global Planner Guide
+                path: pages/developer-guide/knowledge-base/modular-components/planner/global-planner-guide.md
+                slug: global-planner-guide
+              - page: Configure Planner
                 path: pages/developer-guide/knowledge-base/modular-components/planner/planner-guide.md
                 slug: planner-guide
+              - page: Planner Operations
+                path: pages/developer-guide/knowledge-base/modular-components/planner/planner-operations.md
+                slug: planner-operations
               - page: Verify and Monitor the Planner
                 path: pages/developer-guide/knowledge-base/modular-components/planner/verify-and-monitor-the-planner.mdx
                 slug: verify-and-monitor-the-planner
               - page: Troubleshoot the Planner
                 path: pages/developer-guide/knowledge-base/modular-components/planner/troubleshoot-the-planner.mdx
                 slug: troubleshoot-the-planner
-              - page: Planner Examples
-                path: pages/developer-guide/knowledge-base/modular-components/planner/planner-examples.md
-                slug: planner-examples
-              - page: Global Planner Guide
-                path: pages/developer-guide/knowledge-base/modular-components/planner/global-planner-guide.md
-                slug: global-planner-guide
               - page: Simulate Planner Decisions with AISim
                 path: pages/developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx
                 slug: aisimulate-planner-replay
+              - page: Planner Examples
+                path: pages/developer-guide/knowledge-base/modular-components/planner/planner-examples.md
+                slug: planner-examples
+              - page: Planner Design
+                path: pages/developer-guide/knowledge-base/modular-components/planner/planner-design.md
+                slug: planner-design
               - page: Write a Planner Plugin
                 path: pages/developer-guide/knowledge-base/modular-components/planner/write-a-planner-plugin.mdx
                 slug: write-a-planner-plugin

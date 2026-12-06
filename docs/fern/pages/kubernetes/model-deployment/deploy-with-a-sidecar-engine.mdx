@@ -47,7 +47,7 @@ The TensorRT-LLM manifests pin nightly images. Replace them with the release ima
 - Sidecar in `agg.yaml` and `disagg.yaml`: these run the sidecar as `python3 -m dynamo.trtllm.sidecar`, so the `runtime` container needs an image with the Dynamo Python package, `nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<version>`.
 - Sidecar in `agg_kv_router.yaml`, `disagg_kv_router.yaml` and the multinode manifests: these run the `dynamo-trtllm-sidecar` binary, so use `nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<version>`.
 
-The engine is `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4.dev202611130009`.
+The engine is `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007`.
 
 </Tab>
 </Tabs>

@@ -38,7 +38,7 @@ This example uses Kubernetes discovery; it does not need etcd.
 
    | Variable | Value |
    |---|---|
-   | `DYNAMO_VERSION` | The Dynamo version in the image, for example `1.7.0`. The operator reads it from `runtimeVersionOverride`, because the image tag is not a Dynamo version. |
+   | `DYNAMO_VERSION` | The Dynamo version in the image, for example `1.7.1`. The operator reads it from `runtimeVersionOverride`, because the image tag is not a Dynamo version. |
    | `DYNAMO_UCX_NET_DEVICES` | The example requires it. NIXL picks network devices on its own, but on nodes with several RDMA NICs, workers that see every NIC can stall at startup, so pin the NIC attached directly to the worker's GPU (marked `PIX` for that GPU in `nvidia-smi topo -m`), for example `mlx5_5:1`. On a multi-GPU node the right NIC depends on which GPU the Pod gets. |
    | `DYNAMO_RDMA_RESOURCE` | The RDMA extended resource your cluster exposes. |
 

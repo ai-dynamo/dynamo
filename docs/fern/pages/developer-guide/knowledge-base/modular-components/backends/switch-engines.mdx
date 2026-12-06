@@ -19,7 +19,7 @@ To choose an engine first, see [Choose an Engine](choose-an-engine.mdx). To move
 | Worker image | Changes to the new engine's runtime image. |
 | Worker command | Changes: `python3 -m dynamo.vllm`, `dynamo.sglang`, or `dynamo.trtllm`. |
 | Engine arguments | Change to the new engine's names for the same settings (table below). |
-| `spec.backendFramework` | Must not change: the field is immutable after the DGD is created. A DGD that sets it needs a new DGD to change engines. |
+| `spec.backendFramework` | Immutable by default. A DGD that sets it needs a new DGD to change engines, or, from operator v1.8.0, the opt-in annotation described in [Change the backend framework](../../../../reference/kubernetes-api/dynamo-graph-deployment.mdx#change-the-backend-framework). |
 
 The worker passes engine arguments straight to the engine, so the names follow the engine:
 

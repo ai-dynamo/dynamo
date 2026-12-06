@@ -29,7 +29,7 @@ For how the frontend fits with the other components, see [How Components Connect
 | OpenAI Models API (`/v1/models`) | ✅ Supported |
 | Image Generation (`/v1/images/generations`) | ✅ Supported |
 | Video Generation (`/v1/videos/generations`) | ✅ Supported |
-| Anthropic Messages API (`/v1/messages`) | 🧪 Experimental |
+| Anthropic Messages API (`/v1/messages`) | ✅ Supported |
 | KServe gRPC v2 API | ✅ Supported |
 | Streaming responses (SSE) | ✅ Supported |
 | Multi-model serving | ✅ Supported |
@@ -85,7 +85,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
           command:
           - python3
           - -m

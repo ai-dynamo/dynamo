@@ -52,7 +52,7 @@ Every page in this section, by group:
 | Configure and Operate | [Configuration and Tuning](configuration-and-tuning.md), [Router Operations](router-operations.md), [KV Event Replay Comparison](kv-event-replay-comparison.md), [Verify and Monitor the Router](verify-and-monitor-the-router.mdx), [Troubleshoot Routing](troubleshoot-routing.mdx) |
 | Distributed Deployments | [Disaggregated Serving](disaggregated-serving.md), [Topology-Aware KV Transfer](topology-aware-kv-transfer.md), [Offloading Support Matrix](offloading-support-matrix.md), [Pool Relay Concepts](multi-dc-kv-routing.md) |
 | Standalone Services | [Standalone Indexer](standalone-indexer.md), [Standalone Slot Tracker](standalone-slot-tracker.md), [Standalone Selection](standalone-selection.md) |
-| Develop the Router | [Write Custom Routing Strategies](custom-worker-selection.mdx), [Write an Admission Control Plugin](custom-admission-control.md), [Request Classifier and Queue](request-classifier-and-queue.mdx), [Write a KV Hint Plugin](hint-policies.md), [Router Examples](router-examples.md), [Router Design](router-design.md) |
+| Develop the Router | [Write Custom Routing Strategies](custom-worker-selection.mdx), [Write an Admission Control Plugin](custom-admission-control.md), [Request Classifier and Queue](request-classifier-and-queue.mdx), [Router Examples](router-examples.md), [Router Design](router-design.md) |
 
 The [Frontend Configuration Reference](../../../../reference/components/frontend-configuration.mdx#router) is the canonical source for embedded-router flags, environment variables, defaults, and boolean forms.
 

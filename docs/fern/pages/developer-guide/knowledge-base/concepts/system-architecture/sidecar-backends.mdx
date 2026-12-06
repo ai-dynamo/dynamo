@@ -55,8 +55,8 @@ To run one, see [Deploy with a Sidecar Engine on Kubernetes](../../../../kuberne
 | Tool calling through the Dynamo frontend | Supported | Supported | Supported |
 | Disaggregated prefill/decode serving | Supported | Supported | Supported |
 | KV-aware routing | Supported | Supported | Supported |
-| Multimodal input | Supported: image, video, audio | Supported: image, video, audio | Limited: images and video |
-| Separate multimodal encoder workers | Supported | No | No |
+| Multimodal input | Supported: image, video, audio | Supported: image, video, audio | Images, video, and engine-advertised audio |
+| Separate multimodal encoder workers | Supported | No | Experimental: images, requires a compatible native encoder build |
 | LoRA adapters | Supported | No | No |
 | Structured output and logprobs | Supported | Supported | Supported: no prompt logprobs |
 | Embedding endpoints | No | No | No |
@@ -112,9 +112,10 @@ gRPC server.
 
 Nightly builds are the `nvcr.io/nvidia/tensorrt-llm/release:<version>.dev<date>` tags on
 [NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/-).
-The Dynamo manifests pin
-`nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4.dev202611130009`, which includes
-native KVCM2 event streaming and OpenEngine routing load support.
+The standalone sidecar examples use
+`nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007` for the native engine.
+For image encoder disaggregation (E+PD and E+P+D), see the
+[EPD launch guide](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/trtllm/launch/epd.md).
 
 </Tab>
 </Tabs>

@@ -5,7 +5,7 @@ title: NIXL Configuration Reference
 subtitle: NIXL, UCX, engine, and Dynamo settings that change how transfers run
 ---
 
-This page lists every setting that affects NIXL transfers in a Dynamo deployment, grouped by where it is read. Defaults are for NIXL 1.5, vLLM 0.34.0, SGLang 0.5.23, and TensorRT-LLM 1.4.0rc4, the versions Dynamo's `main` branch pins. Settings that belong to the engine are documented by the engine; the links point to the authoritative source. For the telemetry variables and their operator presets, the canonical entries are in [Environment Variables](../../../../reference/observability/environment-variables.mdx#system-and-metrics).
+This page lists every setting that affects NIXL transfers in a Dynamo deployment, grouped by where it is read. Defaults were checked against NIXL 1.5, vLLM 0.34.0, SGLang 0.5.23, and TensorRT-LLM 1.4.0rc4. For the versions each Dynamo release pins, see [Compatibility](../../../../reference/general/compatibility.mdx). Settings that belong to the engine are documented by the engine; the links point to the authoritative source. For the telemetry variables and their operator presets, the canonical entries are in [Environment Variables](../../../../reference/observability/environment-variables.mdx#system-and-metrics).
 
 ## NIXL
 

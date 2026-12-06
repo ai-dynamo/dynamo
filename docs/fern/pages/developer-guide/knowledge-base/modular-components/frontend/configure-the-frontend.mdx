@@ -17,12 +17,12 @@ The frontend starts with working defaults: plain HTTP on port 8000, the OpenAI-c
 Every frontend flag has an environment variable, and a few settings exist only as environment variables. The flag wins when both are set. These two commands start the same frontend:
 
 ```bash
-python3 -m dynamo.frontend --discovery-backend file --http-port 8030 --enable-anthropic-api
+python3 -m dynamo.frontend --discovery-backend file --http-port 8030 --router-mode least-loaded
 ```
 
 ```bash
 export DYN_HTTP_PORT=8030
-export DYN_ENABLE_ANTHROPIC_API=true
+export DYN_ROUTER_MODE=least-loaded
 python3 -m dynamo.frontend --discovery-backend file
 ```
 
@@ -72,11 +72,10 @@ The port then serves HTTPS only; a plain `http://` request gets no response. To 
 </Step>
 <Step title="Choose the APIs the frontend serves">
 
-The OpenAI-compatible routes turn on by themselves: a route such as `/v1/chat/completions` or `/v1/embeddings` goes live when a worker registers a model that supports it. The other APIs are opt-in:
+The OpenAI-compatible routes and the Anthropic Messages routes (`/v1/messages`, `/v1/messages/count_tokens`) turn on by themselves: a route such as `/v1/chat/completions`, `/v1/embeddings` or `/v1/messages` goes live when a worker registers a model that supports it. The other APIs are opt-in:
 
 | API | How to turn it on |
 |---|---|
-| Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) | **Experimental.** `--enable-anthropic-api` (`DYN_ENABLE_ANTHROPIC_API`). Without it, `/v1/messages` returns `404`. |
 | KServe gRPC v2 | `--kserve-grpc-server`. See [KServe gRPC Frontend](frontend-guide.md). |
 | Your own HTTP routes | `--frontend-route-extension`. See [Python Route Extensions](python-route-extensions.md). |
 
