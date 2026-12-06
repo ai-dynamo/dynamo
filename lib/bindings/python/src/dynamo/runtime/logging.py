@@ -18,12 +18,38 @@ import json
 import logging
 import logging.config
 import os
+import queue
+import select
 import tempfile
+import threading
+import time
 from datetime import datetime, timezone
+from typing import IO
 
 from dynamo._core import log_message
 
 _DEFAULT_DYNAMO_LOGGING_CONFIG_PATH = "/opt/dynamo/etc/logging.toml"
+
+# Same variable and default as the Rust console writer.
+_CONSOLE_QUEUE_LINES_ENV = "DYN_LOGGING_CONSOLE_QUEUE_LINES"
+_DEFAULT_CONSOLE_QUEUE_LINES = 65536
+_DROP_REPORT_INTERVAL_S = 10.0
+_EXIT_FLUSH_TIMEOUT_S = 2.0
+# Most lines the writer thread joins into one write.
+_WRITE_BATCH_LINES = 256
+
+# Incremented in the child of every fork(): the writer thread stays in the
+# parent, so a handler created before the fork must write directly.
+_fork_generation = 0
+
+
+def _count_fork_in_child() -> None:
+    global _fork_generation
+    _fork_generation += 1
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_count_fork_in_child)
 
 
 class LogHandler(logging.Handler):
@@ -101,6 +127,193 @@ class VllmColorFormatter(logging.Formatter):
         if record.exc_info and record.exc_info[0] is not None:
             result += "\n" + self.formatException(record.exc_info)
         return result
+
+
+class NonBlockingStreamHandler(logging.StreamHandler):
+    """StreamHandler whose writes happen on a background thread.
+
+    A pipe holds about 64 KiB, so a synchronous write to stderr blocks as soon
+    as whatever reads it falls behind, and vLLM logs from the worker's event
+    loop. Records are formatted on the calling thread and the line is handed to
+    a bounded queue drained by a daemon writer thread. When the queue is full
+    the line is dropped and counted; the writer thread reports the count with a
+    WARNING line written straight to the stream (through the full queue it would
+    be dropped too), at the first drop it sees and then at most once per
+    ``report_interval`` seconds. ``flush()``, which the ``logging.shutdown``
+    atexit hook calls, waits at most 2 s for queued lines, so a stalled reader
+    cannot hang process exit. A forked child has no writer thread and writes
+    directly.
+    """
+
+    _STOP = object()
+
+    def __init__(
+        self,
+        stream: IO[str] | None = None,
+        queue_lines: int = _DEFAULT_CONSOLE_QUEUE_LINES,
+        report_interval: float = _DROP_REPORT_INTERVAL_S,
+    ) -> None:
+        super().__init__(stream)
+        self._queue: queue.Queue = queue.Queue(maxsize=queue_lines)
+        self._report_interval = report_interval
+        self._dropped = 0
+        self._closed = False
+        self._fork_generation = _fork_generation
+        self._thread: threading.Thread | None = threading.Thread(
+            target=self._drain, name="dynamo-vllm-log", daemon=True
+        )
+        try:
+            self._thread.start()
+        except RuntimeError:
+            self._thread = None
+
+    def _forked(self) -> bool:
+        return self._fork_generation != _fork_generation
+
+    def _writes_directly(self) -> bool:
+        return self._thread is None or self._closed or self._forked()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            if self._forked():
+                self._write(msg + self.terminator)
+            elif self._thread is None or self._closed:
+                self.stream.write(msg + self.terminator)
+                self.stream.flush()
+            else:
+                try:
+                    self._queue.put_nowait(msg)
+                except queue.Full:
+                    # handle() holds self.lock, so the increment does not race.
+                    self._dropped += 1
+        except RecursionError:
+            raise
+        except Exception:
+            self.handleError(record)
+
+    def _write(self, data: str) -> None:
+        """Write to the stream's file descriptor when it has one.
+
+        Writing through the stream's buffer would hold its lock for as long as
+        the reader stalls. A forked child inherits that lock held and could
+        never take it, and interpreter shutdown aborts the process when a daemon
+        thread holds the stderr buffer lock.
+        """
+        try:
+            fd = self.stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            self.stream.write(data)
+            self.stream.flush()
+            return
+        encoded = memoryview(
+            data.encode(
+                getattr(self.stream, "encoding", None) or "utf-8",
+                getattr(self.stream, "errors", None) or "backslashreplace",
+            )
+        )
+        while encoded:
+            try:
+                encoded = encoded[os.write(fd, encoded) :]
+            except BlockingIOError:
+                select.select([], [fd], [])
+
+    def _drain(self) -> None:
+        reported = 0
+        last_report: float | None = None
+        while True:
+            try:
+                item = self._queue.get(timeout=self._report_interval or None)
+            except queue.Empty:
+                item = None
+            lines: list[str] = []
+            flushes: list[threading.Event] = []
+            stop = False
+            while item is not None:
+                if item is self._STOP:
+                    stop = True
+                    break
+                if isinstance(item, threading.Event):
+                    flushes.append(item)
+                else:
+                    lines.append(item + self.terminator)
+                if len(lines) >= _WRITE_BATCH_LINES:
+                    break
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    item = None
+            dropped = self._dropped
+            now = time.monotonic()
+            if dropped > reported and (
+                last_report is None or now - last_report >= self._report_interval
+            ):
+                lines.append(self._drop_notice(dropped - reported))
+                reported = dropped
+                last_report = now
+            if lines:
+                try:
+                    self._write("".join(lines))
+                except Exception:
+                    # Nothing useful can be done if the stream itself fails.
+                    pass
+            for done in flushes:
+                done.set()
+            if stop or (self._closed and self._queue.empty()):
+                return
+
+    def _drop_notice(self, dropped_lines: int) -> str:
+        record = logging.LogRecord(
+            name=__name__,
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=0,
+            msg="Dropped console log lines because stderr was not being read "
+            "fast enough dropped_lines=%d",
+            args=(dropped_lines,),
+            exc_info=None,
+        )
+        try:
+            return self.format(record) + self.terminator
+        except Exception:
+            return record.getMessage() + self.terminator
+
+    def flush(self, timeout: float | None = None) -> None:
+        """Wait until lines queued so far are written, at most ``timeout`` s."""
+        if self._writes_directly():
+            return
+        if timeout is None:
+            timeout = _EXIT_FLUSH_TIMEOUT_S
+        deadline = time.monotonic() + timeout
+        done = threading.Event()
+        while True:
+            try:
+                self._queue.put_nowait(done)
+                break
+            except queue.Full:
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.001)
+        done.wait(max(0.0, deadline - time.monotonic()))
+
+    def close(self) -> None:
+        if not self._writes_directly():
+            try:
+                self._queue.put_nowait(self._STOP)
+            except queue.Full:
+                # The writer exits once it has drained the queue.
+                pass
+        self._closed = True
+        super().close()
+
+
+def _console_queue_lines() -> int:
+    """Queue size from DYN_LOGGING_CONSOLE_QUEUE_LINES; 0 = synchronous writes."""
+    try:
+        value = int(os.environ.get(_CONSOLE_QUEUE_LINES_ENV, "").strip())
+    except ValueError:
+        return _DEFAULT_CONSOLE_QUEUE_LINES
+    return value if value >= 0 else _DEFAULT_CONSOLE_QUEUE_LINES
 
 
 # Configure the Python logger to use the NimLogHandler
@@ -278,10 +491,16 @@ def configure_vllm_logging(dyn_level: int) -> None:
     """
     Configure vLLM logging for the main process and subprocesses.
 
-    Main process: replaces vLLM's StreamHandler with a new StreamHandler that
-    uses VllmColorFormatter and writes directly to stderr.  This bypasses the
-    Rust LogHandler bridge so that VLLM_LOGGING_LEVEL is respected independently
-    of DYN_LOG (the Rust bridge filters based on DYN_LOG).
+    Main process: replaces vLLM's StreamHandler with a NonBlockingStreamHandler
+    that uses VllmColorFormatter and writes to stderr.  This bypasses the Rust
+    LogHandler bridge so that VLLM_LOGGING_LEVEL is respected independently of
+    DYN_LOG (the Rust bridge filters based on DYN_LOG).  Like Dynamo's own
+    console output, lines are formatted on the logging thread and written by a
+    background thread through a bounded queue, so a slow stderr reader does not
+    block the worker's event loop; when the queue is full, lines are dropped
+    and a WARNING line reports how many.  DYN_LOGGING_CONSOLE_QUEUE_LINES sets
+    the queue size (default 65536); 0 restores a plain synchronous
+    StreamHandler.
 
     Subprocesses (EngineCore, workers): use vLLM's DEFAULT_LOGGING_CONFIG
     (StreamHandler to stderr) since the Rust runtime is not initialized there.
@@ -300,19 +519,23 @@ def configure_vllm_logging(dyn_level: int) -> None:
     # Use a StreamHandler to stderr with VllmColorFormatter (colored output
     # matching Rust tracing style).  This bypasses the Rust env_filter so
     # VLLM_LOGGING_LEVEL is fully independent of DYN_LOG.
+    queue_lines = _console_queue_lines()
+    vllm_stderr: dict[str, object] = {
+        "formatter": "vllm",
+        "stream": "ext://sys.stderr",
+    }
+    if queue_lines == 0:
+        vllm_stderr["class"] = "logging.StreamHandler"
+    else:
+        vllm_stderr["()"] = "dynamo.runtime.logging.NonBlockingStreamHandler"
+        vllm_stderr["queue_lines"] = queue_lines
     main_config = {
         "formatters": {
             "vllm": {
                 "()": "dynamo.runtime.logging.VllmColorFormatter",
             }
         },
-        "handlers": {
-            "vllm_stderr": {
-                "class": "logging.StreamHandler",
-                "formatter": "vllm",
-                "stream": "ext://sys.stderr",
-            }
-        },
+        "handlers": {"vllm_stderr": vllm_stderr},
         "loggers": {
             "vllm": {
                 "handlers": ["vllm_stderr"],
