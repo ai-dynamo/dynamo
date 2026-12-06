@@ -17,6 +17,10 @@
 mod selector;
 
 #[cfg(feature = "integration")]
+#[path = "common/fresh_process.rs"]
+mod fresh_process;
+
+#[cfg(feature = "integration")]
 mod integration {
 
     pub const DEFAULT_NAMESPACE: &str = "dynamo";
@@ -42,8 +46,13 @@ mod integration {
     };
     use tokio::time::Instant;
 
+    /// `Worker::from_settings` sets the process runtime once per process, so the body runs in a
+    /// fresh child process.
     #[test]
     fn main() -> Result<()> {
+        if !crate::fresh_process::in_fresh_child("integration::main") {
+            return Ok(());
+        }
         logging::init();
         let worker = Worker::from_settings()?;
         worker.execute(app)
