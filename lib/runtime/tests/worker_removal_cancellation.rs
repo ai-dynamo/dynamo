@@ -8,6 +8,8 @@
 
 #[path = "common/selector.rs"]
 mod selector;
+#[path = "common/shared_runtime.rs"]
+mod shared_runtime;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -232,8 +234,12 @@ async fn assert_removal_drains_established_response_stream(
         .unwrap();
 }
 
-#[tokio::test]
-async fn worker_removal_cancels_pending_handshakes_but_drains_established_streams() {
+#[test]
+fn worker_removal_cancels_pending_handshakes_but_drains_established_streams() {
+    shared_runtime::run_twice(removal_scenarios);
+}
+
+async fn removal_scenarios() {
     // The runtime's explicit response plane must also govern worker ingress,
     // even when the process environment selects a different transport.
     temp_env::async_with_vars(

@@ -3,6 +3,8 @@
 
 #[path = "common/selector.rs"]
 mod selector;
+#[path = "common/shared_runtime.rs"]
+mod shared_runtime;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -474,11 +476,15 @@ async fn assert_local_admission_wait_is_not_bounded(distributed: &DistributedRun
         .unwrap();
 }
 
+#[test]
+fn response_stream_establish_timeout_starts_at_ack() {
+    shared_runtime::run_twice(establish_timeout_cases);
+}
+
 // All cases share one runtime: the TCP request-plane server is process-wide
 // and does not outlive the tokio runtime that started it. One request-plane
 // connection with one admission permit lets a held ACK saturate local admission.
-#[tokio::test]
-async fn response_stream_establish_timeout_starts_at_ack() {
+async fn establish_timeout_cases() {
     let establish_secs = ESTABLISH_TIMEOUT.as_secs().to_string();
     temp_env::async_with_vars(
         [

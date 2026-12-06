@@ -18,6 +18,9 @@
 //! first starts it, so the scenario runs under one test, and its own `tests/`
 //! binary keeps the gate settings below its own.
 
+#[path = "../../../runtime/tests/common/shared_runtime.rs"]
+mod shared_runtime;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -200,8 +203,12 @@ fn release(stream: ManyOut<Output>) {
     drop(stream);
 }
 
-#[tokio::test]
-async fn a_full_rank_refuses_for_itself_and_the_same_router_reaches_its_sibling_at_once() {
+#[test]
+fn a_full_rank_refuses_for_itself_and_the_same_router_reaches_its_sibling_at_once() {
+    shared_runtime::run_twice(admission_scenarios);
+}
+
+async fn admission_scenarios() {
     // Per rank: one engine request, one waiting, one queued.
     unsafe {
         std::env::set_var("DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT", "1");
