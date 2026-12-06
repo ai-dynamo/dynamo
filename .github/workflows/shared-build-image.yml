@@ -513,6 +513,18 @@ jobs:
             EPP_IMAGE=${{ steps.build-epp-image.outputs.epp_image_uri || '' }}
             ENABLE_SOURCE_ARCHIVAL=${{ inputs.archive_sources }}
             ${{ inputs.extra_build_args }}
+      # Docker's classic image store cannot pull an image with more than 125
+      # layers. Count the pushed image per platform. The step only warns, so
+      # the image is still tested: the test image carries the counts, and
+      # tests/dependencies/test_image_layer_count.py fails over the limit.
+      - name: Count image layers
+        id: layer-count
+        if: ${{ !inputs.compliance_only && inputs.push_image }}
+        continue-on-error: true
+        shell: bash
+        env:
+          IMAGE_URI: ${{ steps.calculate-target-tag.outputs.image_uri }}
+        run: python3 .github/scripts/count_image_layers.py --github "${IMAGE_URI}"
       # Compliance extract + verify. Runs as a step INSIDE the build job
       # (inline_compliance), right after "Build and Push Image", so it reuses
       # the SAME warm builder — the licenses stage the runtime build already ran
@@ -650,6 +662,7 @@ jobs:
           # shell metacharacters can't be interpreted as script rather than data.
           IMAGE_URI: ${{ steps.calculate-target-tag.outputs.image_uri }}
           TEST_IMAGE_URI: ${{ steps.calculate-target-tag.outputs.test_image_uri }}
+          RUNTIME_IMAGE_LAYERS: ${{ steps.layer-count.outputs.layers }}
         run: |
           set -euo pipefail
           PUSH_ARGS=""
@@ -700,6 +713,7 @@ jobs:
             --target ${TEST_TARGET} \
             -f container/Dockerfile.test \
             --build-arg BASE_IMAGE="${IMAGE_URI}" \
+            --build-arg RUNTIME_IMAGE_LAYERS="${RUNTIME_IMAGE_LAYERS}" \
             "${TEST_TAG_ARGS[@]}" .
       - name: Show summary
         shell: bash
