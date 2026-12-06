@@ -53,13 +53,9 @@ For how the frontend fits with the other components, see [How Components Connect
 python -m dynamo.frontend --http-port 8000
 ```
 
-This starts an OpenAI-compatible HTTP server with integrated pre/post processing and routing. Backends are auto-discovered when they call `register_model`.
+This starts an OpenAI-compatible HTTP server with integrated pre- and post-processing and routing. It finds workers when they call `register_model`.
 
-The frontend does the pre and post processing. To do this it will need access to the model configuration files: `config.json`, `tokenizer.json`, `tokenizer_config.json`, etc. It does not need the weights.
-
-A worker with a system port (`DYN_SYSTEM_PORT`, which the operator sets on Kubernetes) serves these files to the frontend from that port, for Hugging Face models and private or customized models alike, so no setup is required on the frontend. To download each model only once across the whole cluster, we recommend setting up [modelexpress-server](https://github.com/ai-dynamo/modelexpress) and a shared folder such as a Kubernetes PVC for the workers.
-
-If the worker has no system port, or sets `DYN_SELF_HOST_METADATA=0`, the frontend downloads a Hugging Face model's files from Hugging Face itself. A model that is not on Hugging Face, such as a private or customized model, must then be available on the frontend at the same file path as on the backend: the backend's `--model-path <here>` will need to exist on the frontend and contain at least the configuration (JSON) files, or be passed to the frontend's own `--model-path`. See [Troubleshoot the Frontend](troubleshoot-the-frontend.mdx).
+The frontend needs each model's configuration and tokenizer files, not its weights. A worker with a system port (`DYN_SYSTEM_PORT`, set by the operator on Kubernetes) serves those files to the frontend, so no setup is needed. Without one, see [Troubleshoot the Frontend](troubleshoot-the-frontend.mdx). To download each model only once across a cluster, use [Model Express](../model-express/overview.mdx).
 
 ### KServe gRPC Frontend
 
@@ -96,13 +92,7 @@ spec:
 
 ## Configuration
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `--http-port` | 8000 | HTTP server port |
-| `--kserve-grpc-server` | false | Enable KServe gRPC server |
-| `--router-mode` | `round-robin` | Routing strategy: `round-robin`, `random`, `kv`, `direct`, `least-loaded`, `device-aware-weighted` (`least-loaded` uses synchronous prefill fallback in disaggregated prefill mode) |
-
-See the [KServe gRPC Frontend](frontend-guide.md) page for KServe configuration options.
+The settings most deployments change are on [Configure the Frontend](configure-the-frontend.mdx). Every flag and environment variable is in the [Configuration Reference](../../../../reference/components/frontend-configuration.mdx).
 
 ## Next Steps
 

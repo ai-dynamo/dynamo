@@ -178,22 +178,29 @@ navigation:
               - page: Deploy with a Sidecar Engine
                 path: pages/kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx
                 slug: deploy-with-a-sidecar-engine
-                icon: link
               - page: Expose the Frontend
                 path: pages/kubernetes/model-deployment/expose-the-frontend.md
                 slug: expose-the-frontend
               - page: Deploy on Intel GPUs
                 path: pages/kubernetes/model-deployment/deploy-on-intel-gpus.mdx
                 slug: deploy-on-intel-gp-us
-              - page: Fast Model Loading
-                path: pages/kubernetes/model-deployment/model-loading/fast-model-loading.mdx
-                slug: model-loading/fast-model-loading
-              - page: Dynamo Snapshot
-                path: pages/kubernetes/model-deployment/model-loading/snapshot.mdx
-                slug: model-loading/dynamo-snapshot-experimental
-              - page: MatrixHub
-                path: pages/kubernetes/model-deployment/model-loading/matrixhub.md
-                slug: model-loading/matrix-hub
+              - section: Model Loading
+                slug: model-loading
+                path: pages/kubernetes/model-deployment/model-loading/overview.mdx
+                collapsed: true
+                contents:
+                  - page: Deploy Model Express
+                    path: pages/developer-guide/knowledge-base/modular-components/model-express/deploy-model-express-kubernetes.mdx
+                    slug: model-express
+                  - page: Load Weights Fast from Shared Storage
+                    path: pages/kubernetes/model-deployment/model-loading/fast-model-loading.mdx
+                    slug: fast-model-loading
+                  - page: Dynamo Snapshot
+                    path: pages/kubernetes/model-deployment/model-loading/snapshot.mdx
+                    slug: dynamo-snapshot-experimental
+                  - page: MatrixHub
+                    path: pages/kubernetes/model-deployment/model-loading/matrixhub.md
+                    slug: matrix-hub
               - page: LoRA Adapters
                 path: pages/kubernetes/operations/lora-adapters.md
                 slug: lo-ra-adapters
@@ -236,6 +243,18 @@ navigation:
                 icon: memory
                 collapsed: true
                 contents:
+                  - page: Deploy KVCR with vLLM
+                    path: pages/developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-vllm.md
+                    slug: kvcr-v-llm
+                  - page: Deploy KVCR Guard with vLLM
+                    path: pages/developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-vllm.md
+                    slug: kvcr-guard-v-llm
+                  - page: Deploy KVCR with SGLang
+                    path: pages/developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-sglang.md
+                    slug: kvcr-sg-lang
+                  - page: Deploy KVCR Guard with SGLang
+                    path: pages/developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-sglang.md
+                    slug: kvcr-guard-sg-lang
                   - page: LMCache, FlexKV, or HiCache
                     path: pages/kubernetes/kv-cache-offloading/other-integrations.mdx
                     slug: other-integrations
@@ -312,6 +331,9 @@ navigation:
               - page: Deploy with a Sidecar Engine
                 path: pages/cli/model-deployment/deploy-with-a-sidecar-engine.mdx
                 slug: deploy-with-a-sidecar-engine
+              - page: Run Model Express
+                path: pages/developer-guide/knowledge-base/modular-components/model-express/run-model-express-locally.mdx
+                slug: run-model-express
               - page: LoRA Adapters
                 path: pages/cli/operations/lora-adapters.md
                 slug: lo-ra-adapters
@@ -1184,12 +1206,6 @@ navigation:
               - page: Configure KVCR for vLLM
                 path: pages/developer-guide/knowledge-base/kv-offload/configure-kvcr-vllm.md
                 slug: configure-kvcr-for-v-llm
-              - page: Run KVCR on Kubernetes with vLLM
-                path: pages/developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-vllm.md
-                slug: run-kvcr-on-kubernetes-with-v-llm
-              - page: Run KVCR Guard on Kubernetes with vLLM
-                path: pages/developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-vllm.md
-                slug: run-kvcr-guard-on-kubernetes-with-v-llm
               - page: Verify and Monitor KVCR with vLLM
                 path: pages/developer-guide/knowledge-base/kv-offload/kvcr-testing-monitoring-vllm.md
                 slug: verify-and-monitor-kvcr-with-v-llm
@@ -1203,12 +1219,6 @@ navigation:
               - page: Configure KVCR Linker Mode for SGLang
                 path: pages/developer-guide/knowledge-base/kv-offload/configure-kvcr-sglang-linker.md
                 slug: configure-kvcr-linker-mode-for-sg-lang
-              - page: Run KVCR on Kubernetes with SGLang
-                path: pages/developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-sglang.md
-                slug: run-kvcr-on-kubernetes-with-sg-lang
-              - page: Run KVCR Guard on Kubernetes with SGLang
-                path: pages/developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-sglang.md
-                slug: run-kvcr-guard-on-kubernetes-with-sg-lang
           - page: Integrations
             path: pages/developer-guide/knowledge-base/kv-offload/integrations/overview.md
             slug: integrations
@@ -1255,12 +1265,6 @@ navigation:
               - page: Model Express Overview
                 path: pages/developer-guide/knowledge-base/modular-components/model-express/overview.mdx
                 slug: overview
-              - page: Deploy Model Express on Kubernetes
-                path: pages/developer-guide/knowledge-base/modular-components/model-express/deploy-model-express-kubernetes.mdx
-                slug: deploy-model-express-on-kubernetes
-              - page: Run Model Express Locally
-                path: pages/developer-guide/knowledge-base/modular-components/model-express/run-model-express-locally.mdx
-                slug: run-model-express-locally
               - page: How Model Express Works
                 path: pages/developer-guide/knowledge-base/modular-components/model-express/how-model-express-works.md
                 slug: how-model-express-works

@@ -44,7 +44,7 @@ type Path = "kubernetes" | "local";
 
 const OPTIONS: { key: Path; slug: string; label: string; note: string }[] = [
   { key: "kubernetes", slug: "kubernetes", label: "Kubernetes", note: "Recommended" },
-  { key: "local", slug: "cli", label: "Local", note: "One machine" },
+  { key: "local", slug: "cli", label: "Local", note: "No Kubernetes" },
 ];
 
 // Pages that exist under both paths at the same slug.

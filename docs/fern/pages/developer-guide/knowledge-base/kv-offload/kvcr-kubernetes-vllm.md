@@ -5,6 +5,10 @@ title: Run KVCR on Kubernetes with vLLM
 subtitle: Deploy vLLM workers with an in-process KVCR pool
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 The [`agg.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/kvcr/agg.yaml) example deploys a frontend with the KV router and two vLLM workers on two nodes. Each worker runs KVCR in-process with its own KVCR pool (`secondary_g2_slots: 1024`). The cache is lost when a worker restarts; for crash recovery, see [Run KVCR Guard on Kubernetes with vLLM](kvcr-guard-kubernetes-vllm.md).
 
 This example uses etcd discovery.

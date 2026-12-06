@@ -5,6 +5,10 @@ title: Deploy Model Express on Kubernetes
 subtitle: Install the Model Express server with Helm and have every Dynamo pod fetch models through it
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 These steps install a Model Express server in the namespace where your DynamoGraphDeployments (DGDs) run, give it a `ReadWriteMany` volume as its model cache, and mount that volume in the Dynamo frontend and workers. The server then downloads each model once, and every pod reads it from the volume. If your cluster has no `ReadWriteMany` storage, follow the steps and then apply [Without Shared Storage](#without-shared-storage).
 
 For which path fits your cluster, see [Choose a Model Loading Path](choose-a-model-loading-path.md).

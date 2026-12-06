@@ -5,6 +5,10 @@ title: Run KVCR Guard on Kubernetes with vLLM
 subtitle: Deploy vLLM workers whose KVCR cache survives an engine crash
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 The [`agg-memory-service.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/kvcr/agg-memory-service.yaml) example deploys a frontend and two vLLM workers on two nodes. Each worker Pod has two containers:
 
 - `main` runs `dynamo.vllm`.

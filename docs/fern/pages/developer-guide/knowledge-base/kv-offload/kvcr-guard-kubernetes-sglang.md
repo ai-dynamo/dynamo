@@ -5,6 +5,10 @@ title: Run KVCR Guard on Kubernetes with SGLang
 subtitle: Deploy SGLang Linker-mode workers whose KVCR cache survives an engine crash
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 > [!WARNING]
 > Preview: needs SGLang with the KVCR Linker ([#45650](https://github.com/sgl-project/sglang/pull/45650), not merged) and KVCR v0.2.0. The Dynamo side is merged ([#17655](https://github.com/ai-dynamo/dynamo/pull/17655)).
 

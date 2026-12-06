@@ -45,6 +45,7 @@ Each offloading backend uses the same `--kv-transfer-config` hook with a differe
 
 | Backend | `kv_connector` | Sizing | Best for |
 |---|---|---|---|
+| **[KVCR](./overview.mdx#deploy-with-kvcr)** (recommended) | `OffloadingConnector` with `spec_name: TieringOffloadingSpec` (vLLM); SGLang uses its own flags | `cpu_bytes_to_use` in `kv_connector_extra_config` | A cache shared across workers and nodes, directed by the KV router. Deploy it from [KV Cache Offloading](./overview.mdx#deploy-with-kvcr), not from this page |
 | **LMCache** | `LMCacheConnectorV1` | `lmcache.max_local_cpu_size` in `kv_connector_extra_config` | vLLM host-memory offloading |
 | **[LMCache MP](./lmcache.mdx)** | `LMCacheMPConnector` | LMCache server config | Prefill-once / reuse-everywhere across a fleet |
 | **FlexKV** | `FlexKVConnectorV1` | `DYNAMO_USE_FLEXKV=1`, `FLEXKV_CPU_CACHE_GB` (env) | Distributed KV offloading runtime |

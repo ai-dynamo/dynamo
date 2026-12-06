@@ -5,6 +5,10 @@ title: Run KVCR on Kubernetes with SGLang
 subtitle: Deploy SGLang workers that share KV cache through KVCR in HiCache mode
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 > [!WARNING]
 > Preview. Needs SGLang with the KVCR HiCache backend ([#45647](https://github.com/sgl-project/sglang/pull/45647), not merged) and KVCR v0.2.0. The Dynamo side is merged ([#16117](https://github.com/ai-dynamo/dynamo/pull/16117)).
 

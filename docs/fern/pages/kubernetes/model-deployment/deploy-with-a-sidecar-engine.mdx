@@ -115,19 +115,10 @@ The vLLM directory has no KV routing manifest; make three changes to `agg.yaml`:
 
 1. On the frontend's `main` container, add the environment variable `DYN_ROUTER_MODE=kv`.
 2. Set the worker's `replicas` to `2`.
-3. Turn on KV events in the engine. Arguments after `--` go to the vLLM engine:
+3. Turn on KV events in the engine. At the end of the worker's `vllm-rs serve` command, after `--reasoning-parser none`, add these arguments. Everything after `--` goes to the vLLM engine:
 
-```yaml
-          command:
-          - /bin/sh
-          - -c
-          args:
-          - |
-            VLLM_RS="$(python3 -c 'import os,vllm; print(os.path.join(os.path.dirname(vllm.__file__), "vllm-rs"))')"
-            exec "$VLLM_RS" serve Qwen/Qwen3-0.6B \
-              --host 0.0.0.0 --grpc-port 30001 --reasoning-parser none \
-              -- --block-size 64 \
-              --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","replay_endpoint":"tcp://*:20180","enable_kv_cache_events":true}'
+```text
+-- --block-size 64 --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","replay_endpoint":"tcp://*:20180","enable_kv_cache_events":true}'
 ```
 
 </Tab>

@@ -5,6 +5,10 @@ title: Run Model Express Locally
 subtitle: Run the Model Express server in Docker and have a local Dynamo frontend and worker fetch the model through it
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 These commands run a Model Express server and a Redis metadata backend in Docker on one machine, then start a Dynamo frontend and vLLM worker that fetch their model through the server. Use this to try the model-file path before deploying it on Kubernetes, or to share one model cache between several local Dynamo processes. Peer-to-peer weight transfer needs RDMA between GPUs and is covered in [Load Weights with Model Express](load-weights-with-model-express.mdx).
 
 ## Before You Begin
