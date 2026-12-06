@@ -195,7 +195,7 @@ kubectl get pods -n $NAMESPACE
 
 <Step title="Install Optional Components">
 
-The Dynamo install command above includes commented flags for each optional component. Install the component first, then uncomment the corresponding flag before running `helm install` in Step 2 (or run `helm upgrade --reuse-values` with the flag if you've already installed Dynamo).
+The Dynamo install command above includes commented flags for each optional component. Install the component first, then uncomment the corresponding flag before running `helm install` in Step 2 (or run `helm upgrade --reset-then-reuse-values` with the flag if you've already installed Dynamo; it needs Helm v3.14 or later).
 
 ### Multinode:
 
