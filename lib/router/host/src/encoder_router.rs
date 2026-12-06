@@ -689,6 +689,8 @@ mod tests {
                 .env("DYN_TCP_RPC_PORT", "0")
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
+                // Datadog reruns would reuse the stopped listener here; the parent owns reruns.
+                .env("DD_CIVISIBILITY_ENABLED", "false")
                 .kill_on_drop(true);
             let output = tokio::time::timeout(Duration::from_secs(30), child.output())
                 .await
