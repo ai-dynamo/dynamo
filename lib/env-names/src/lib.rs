@@ -389,6 +389,13 @@ pub mod llm {
     /// varies per session and per release, wasting tokens and breaking prompt caching.
     pub const DYN_STRIP_ANTHROPIC_PREAMBLE: &str = "DYN_STRIP_ANTHROPIC_PREAMBLE";
 
+    /// Serve `/v1/messages` requests that carry parts this frontend cannot honor
+    /// instead of failing them. When truthy, Anthropic server tools (`web_search_*`,
+    /// `code_execution_*`, ...) are dropped from `tools` and message content blocks
+    /// of an unknown type are degraded to text, each with a warning. A `tool_choice`
+    /// naming a dropped server tool is still rejected. Off by default.
+    pub const DYN_ANTHROPIC_LENIENT_REQUESTS: &str = "DYN_ANTHROPIC_LENIENT_REQUESTS";
+
     /// When truthy, refuse chat requests that carry image, video, or audio
     /// content in any message before they are routed. For frontends serving
     /// text-only models.
@@ -1134,6 +1141,7 @@ mod tests {
             llm::DYN_FRONTEND_ADMIN_HOST,
             llm::DYN_FRONTEND_ADMIN_PORT,
             llm::DYN_STRIP_ANTHROPIC_PREAMBLE,
+            llm::DYN_ANTHROPIC_LENIENT_REQUESTS,
             llm::DYN_REJECT_MEDIA,
             llm::DYN_REJECT_MEDIA_STATUS_CODE,
             llm::DYN_ENABLE_FORCE_INCLUDE_USAGE,

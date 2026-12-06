@@ -714,6 +714,12 @@ impl State {
         self.frontend_api_config.anthropic().strip_preamble()
     }
 
+    /// Returns true if `/v1/messages` serves requests with unsupported parts
+    /// (server tools, unknown content blocks) in degraded form instead of rejecting them.
+    pub fn anthropic_lenient_requests_enabled(&self) -> bool {
+        self.frontend_api_config.anthropic().lenient_requests()
+    }
+
     /// Returns true if streaming tool call dispatch is enabled.
     ///
     /// When enabled, the chat completions streaming path emits `event: tool_call_dispatch`
