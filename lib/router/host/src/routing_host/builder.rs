@@ -337,9 +337,10 @@ fn assemble(
             kv_router,
             load_context,
         } => {
-            // Eagerly register router request metrics (as zeros) so they are
-            // scrapeable before any requests arrive. Both the frontend pipeline
-            // and the standalone router create RoutingHost, so this covers both.
+            // Eagerly register router request metrics before any requests arrive.
+            // Labelled families such as `input_sequence_tokens` and the KV token
+            // counters have no series until first observed. Both the frontend
+            // pipeline and the standalone router create RoutingHost, so this covers both.
             let request_metrics =
                 RouterRequestMetrics::from_component(kv_router.client().endpoint.component());
             Ok(RoutingHost {
