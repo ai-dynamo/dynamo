@@ -542,6 +542,8 @@ rust:
   # changes.
   - 'lib/bindings/python/codegen/templates/prometheus_names.py.template'
   - 'lib/bindings/python/src/dynamo/prometheus_names.py'
+  # Pinned protoc installer used by rust-tests and rust-clippy.
+  - '.github/actions/setup-protoc/**'
   # Compiled into the sidecar testkit's schema-release parity test
   # (lib/sidecar/testkit/tests/trtllm_encoder.rs).
   - 'lib/sidecar/trtllm/launch/disagg_multimodal_e_pd.sh'
