@@ -28,6 +28,8 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gpu"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -102,6 +104,88 @@ func TestDynamoGraphDeploymentRequestValidator_Validate(t *testing.T) {
 			gpuDiscovery: true,
 			wantWebhook: []string{
 				"spec.runtimeVersionOverride: Required value: is required when spec.image has no parseable semantic-version tag",
+			},
+		},
+		{
+			name: "credential opt-in rejects a pinned older profiler image",
+			request: betaDGDRForAdmission(func(request *nvidiacomv1beta1.DynamoGraphDeploymentRequest) {
+				request.Spec.Image = "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.5.0"
+				request.Spec.RuntimeVersionOverride = ""
+				request.Spec.Overrides = &nvidiacomv1beta1.OverridesSpec{OmitHuggingFaceTokenSecretRefs: true}
+			}),
+			gpuDiscovery: true,
+			wantWebhook: []string{
+				`spec.overrides.omitHuggingFaceTokenSecretRefs: Invalid value: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.5.0": requires a profiler image with Dynamo version 1.6.0 or newer; image resolves to version 1.5.0`,
+			},
+		},
+		{
+			name: "credential opt-in rejects an older profiler image pinned through the profiling job override",
+			request: betaDGDRForAdmission(func(request *nvidiacomv1beta1.DynamoGraphDeploymentRequest) {
+				request.Spec.Image = "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.0"
+				request.Spec.RuntimeVersionOverride = ""
+				request.Spec.Overrides = &nvidiacomv1beta1.OverridesSpec{
+					OmitHuggingFaceTokenSecretRefs: true,
+					ProfilingJob: &batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{
+									{Name: consts.ProfilerContainerName, Image: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.5.0"},
+								},
+							},
+						},
+					},
+				}
+			}),
+			gpuDiscovery: true,
+			wantWebhook: []string{
+				`spec.overrides.omitHuggingFaceTokenSecretRefs: Invalid value: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.5.0": requires a profiler image with Dynamo version 1.6.0 or newer; image resolves to version 1.5.0`,
+			},
+		},
+		{
+			name: "credential opt-in rejects an unversioned profiler image without a version source",
+			request: betaDGDRForAdmission(func(request *nvidiacomv1beta1.DynamoGraphDeploymentRequest) {
+				request.Spec.Image = "registry.example.com/profiler:latest"
+				request.Spec.RuntimeVersionOverride = ""
+				request.Spec.Overrides = &nvidiacomv1beta1.OverridesSpec{OmitHuggingFaceTokenSecretRefs: true}
+			}),
+			gpuDiscovery: true,
+			wantWebhook: []string{
+				"spec.runtimeVersionOverride: Required value: is required when spec.image has no parseable semantic-version tag",
+				`spec.overrides.omitHuggingFaceTokenSecretRefs: Invalid value: "registry.example.com/profiler:latest": requires a profiler image with a parseable semantic-version tag, or spec.runtimeVersionOverride, to verify profiler support: could not resolve a Dynamo version from image "registry.example.com/profiler:latest"`,
+			},
+		},
+		{
+			name: "credential opt-in admits an unversioned profiler image with an explicit runtime version override",
+			request: betaDGDRForAdmission(func(request *nvidiacomv1beta1.DynamoGraphDeploymentRequest) {
+				request.Spec.RuntimeVersionOverride = "1.6.0"
+				request.Spec.Overrides = &nvidiacomv1beta1.OverridesSpec{OmitHuggingFaceTokenSecretRefs: true}
+			}),
+			gpuDiscovery: true,
+		},
+		{
+			name: "credential opt-in admits a current profiler image",
+			request: betaDGDRForAdmission(func(request *nvidiacomv1beta1.DynamoGraphDeploymentRequest) {
+				request.Spec.Image = "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.6.0"
+				request.Spec.RuntimeVersionOverride = ""
+				request.Spec.Overrides = &nvidiacomv1beta1.OverridesSpec{OmitHuggingFaceTokenSecretRefs: true}
+			}),
+			gpuDiscovery: true,
+		},
+		{
+			name: "credential opt-in revalidates when an update pins an older profiler image",
+			oldRequest: betaDGDRForAdmission(func(request *nvidiacomv1beta1.DynamoGraphDeploymentRequest) {
+				request.Spec.Image = "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.7.0"
+				request.Spec.RuntimeVersionOverride = ""
+				request.Spec.Overrides = &nvidiacomv1beta1.OverridesSpec{OmitHuggingFaceTokenSecretRefs: true}
+			}),
+			request: betaDGDRForAdmission(func(request *nvidiacomv1beta1.DynamoGraphDeploymentRequest) {
+				request.Spec.Image = "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.5.0"
+				request.Spec.RuntimeVersionOverride = ""
+				request.Spec.Overrides = &nvidiacomv1beta1.OverridesSpec{OmitHuggingFaceTokenSecretRefs: true}
+			}),
+			gpuDiscovery: true,
+			wantWebhook: []string{
+				`spec.overrides.omitHuggingFaceTokenSecretRefs: Invalid value: "nvcr.io/nvidia/ai-dynamo/dynamo-planner:1.5.0": requires a profiler image with Dynamo version 1.6.0 or newer; image resolves to version 1.5.0`,
 			},
 		},
 		{
