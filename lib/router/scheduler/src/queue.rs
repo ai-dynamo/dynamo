@@ -279,13 +279,10 @@ impl QueueEligibility {
         } else {
             None
         };
-        let overloaded_ranks = if selection || exclusive {
-            self.overloaded_ranks
-                .as_ref()
-                .and_then(|provider| provider())
-        } else {
-            None
-        };
+        let overloaded_ranks = self
+            .overloaded_ranks
+            .as_ref()
+            .and_then(|provider| provider());
         let workers = workers.borrow();
         let base = request
             .eligibility()
@@ -4526,6 +4523,23 @@ mod tests {
         .await;
         assert_eq!(response.selected_raw_cached_tokens, Some(16));
         assert_eq!(response.max_raw_cached_tokens, Some(16));
+
+        let overloaded_rank_provider: OverloadedRankProvider =
+            Arc::new(move || Some(Arc::new(FxHashSet::from_iter([worker0]))));
+        let (queue, _slots) =
+            make_queue_with_providers(2, 16, 64, None, Some(overloaded_rank_provider), None);
+        let (mut request, response_rx) = make_request("affinity-pin-overloaded-best", 64);
+        request
+            .overlap
+            .tier_overlap_blocks
+            .device
+            .extend([(worker0, 4), (worker1, 1)]);
+        request.pinned_worker = Some(worker1);
+        request.affinity_target = Some(worker1.into());
+        queue.enqueue(request).await;
+        let response = response_rx.await.unwrap().unwrap();
+        assert_eq!(response.selected_raw_cached_tokens, Some(16));
+        assert_eq!(response.max_raw_cached_tokens, Some(16));
     }
 
     #[tokio::test]
@@ -5879,6 +5893,45 @@ mod tests {
             pinned_rx.await.unwrap(),
             Err(KvSchedulerError::PinnedWorkerOverloaded { worker_id: 0 })
         ));
+    }
+
+    #[tokio::test]
+    async fn overloaded_rank_does_not_make_a_busy_alternative_look_ready() {
+        let (queue, slots) = make_queue(2, 16, 64, Some(0.0));
+        let mut actor = actor_for_test(&queue, &slots);
+        actor.eligibility.overloaded_ranks = Some(Arc::new(|| {
+            Some(Arc::new(FxHashSet::from_iter([
+                WorkerWithDpRank::from_worker_id(0),
+            ])))
+        }));
+
+        let busy = WorkerWithDpRank::from_worker_id(1);
+        let (mut active, mut active_rx) = make_request("busy-sibling", 64);
+        active.pinned_worker = Some(busy);
+        assert!(enqueue_request_into_actor(
+            &queue, &mut actor, active, None, None
+        ));
+        actor.handle_update(None);
+        assert_eq!(active_rx.try_recv().unwrap().unwrap().best_worker, busy);
+
+        let (request, mut response_rx) = make_request("wait-for-sibling", 64);
+        assert!(enqueue_request_into_actor(
+            &queue, &mut actor, request, None, None
+        ));
+        actor.handle_update(None);
+        assert!(response_rx.try_recv().is_err());
+        assert_eq!(actor.pending.pending_count(), 1);
+
+        slots
+            .free(&"busy-sibling".to_string(), decay_now())
+            .unwrap();
+        actor.capacity_updates.record(Some(busy));
+        actor.handle_update(None);
+        assert_eq!(response_rx.try_recv().unwrap().unwrap().best_worker, busy);
+        slots
+            .free(&"wait-for-sibling".to_string(), decay_now())
+            .unwrap();
+        slots.assert_completely_drained(decay_now());
     }
 
     #[tokio::test(flavor = "multi_thread")]

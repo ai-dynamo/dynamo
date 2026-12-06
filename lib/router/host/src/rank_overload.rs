@@ -24,6 +24,7 @@ struct LeaseSnapshot {
 #[derive(Default)]
 struct LeaseState {
     deadlines: HashMap<WorkerWithDpRank, Instant>,
+    valid_ranks: OverloadedRankSet,
 }
 
 /// A copy-on-write rank set for the per-request selection path.
@@ -40,8 +41,12 @@ impl RankOverloadTracker {
         mut workers: RuntimeConfigWatch,
         cancellation_token: CancellationToken,
     ) -> Arc<Self> {
+        let valid_ranks = configured_ranks(&workers.borrow());
         let tracker = Arc::new(Self {
-            state: Mutex::new(LeaseState::default()),
+            state: Mutex::new(LeaseState {
+                deadlines: HashMap::new(),
+                valid_ranks,
+            }),
             snapshot: ArcSwapOption::empty(),
         });
         let weak = Arc::downgrade(&tracker);
@@ -57,13 +62,9 @@ impl RankOverloadTracker {
                             break;
                         };
                         let configs = workers.borrow_and_update();
-                        tracker.retain_valid(|worker| {
-                            configs.get(&worker.worker_id).is_some_and(|config| {
-                                let start = config.data_parallel_start_rank();
-                                let end = start.saturating_add(config.data_parallel_size());
-                                (start..end).contains(&worker.dp_rank)
-                            })
-                        });
+                        let valid_ranks = configured_ranks(&configs);
+                        drop(configs);
+                        tracker.replace_valid_ranks(valid_ranks);
                     }
                 }
             }
@@ -79,6 +80,9 @@ impl RankOverloadTracker {
     pub(crate) fn mark(&self, worker: WorkerWithDpRank) {
         let deadline = Instant::now() + RANK_OVERLOAD_COOLDOWN;
         let mut state = self.state.lock();
+        if !state.valid_ranks.contains(&worker) {
+            return;
+        }
         let membership_changed = state.deadlines.insert(worker, deadline).is_none();
         self.publish(&state, membership_changed);
     }
@@ -99,10 +103,15 @@ impl RankOverloadTracker {
             .map(|snapshot| Arc::clone(&snapshot.ranks))
     }
 
-    fn retain_valid(&self, mut valid: impl FnMut(WorkerWithDpRank) -> bool) {
+    fn replace_valid_ranks(&self, valid_ranks: OverloadedRankSet) {
         let mut state = self.state.lock();
+        state.valid_ranks = valid_ranks;
         let before = state.deadlines.len();
-        state.deadlines.retain(|worker, _| valid(*worker));
+        let LeaseState {
+            deadlines,
+            valid_ranks,
+        } = &mut *state;
+        deadlines.retain(|worker, _| valid_ranks.contains(worker));
         if state.deadlines.len() != before {
             self.publish(&state, true);
         }
@@ -126,15 +135,29 @@ impl RankOverloadTracker {
     }
 }
 
+fn configured_ranks<C: WorkerConfigLike>(configs: &HashMap<u64, C>) -> OverloadedRankSet {
+    configs
+        .iter()
+        .flat_map(|(&worker_id, config)| {
+            let start = config.data_parallel_start_rank();
+            let end = start.saturating_add(config.data_parallel_size());
+            (start..end).map(move |dp_rank| WorkerWithDpRank::new(worker_id, dp_rank))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
     use tokio::sync::watch;
 
-    fn tracker() -> RankOverloadTracker {
+    fn tracker(valid_ranks: impl IntoIterator<Item = WorkerWithDpRank>) -> RankOverloadTracker {
         RankOverloadTracker {
-            state: Mutex::new(LeaseState::default()),
+            state: Mutex::new(LeaseState {
+                deadlines: HashMap::new(),
+                valid_ranks: valid_ranks.into_iter().collect(),
+            }),
             snapshot: ArcSwapOption::empty(),
         }
     }
@@ -142,9 +165,9 @@ mod tests {
     #[tokio::test]
     async fn a_rank_lease_excludes_only_its_pair_and_expires() {
         tokio::time::pause();
-        let tracker = tracker();
         let rejected = WorkerWithDpRank::new(7, 4);
         let sibling = WorkerWithDpRank::new(7, 5);
+        let tracker = tracker([rejected, sibling]);
 
         tracker.mark(rejected);
         let ranks = tracker.current().expect("rank is leased");
@@ -155,8 +178,8 @@ mod tests {
         assert!(tracker.current().is_none());
     }
 
-    #[tokio::test]
-    async fn topology_updates_remove_stale_ranks() {
+    #[tokio::test(start_paused = true)]
+    async fn topology_updates_remove_stale_ranks_and_reject_late_marks() {
         let cancellation = CancellationToken::new();
         let (configs_tx, configs_rx) = watch::channel(HashMap::from([
             (7, ModelRuntimeConfig::default()),
@@ -172,19 +195,23 @@ mod tests {
             .send(HashMap::from([(7, ModelRuntimeConfig::default())]))
             .expect("tracker still holds the config receiver");
 
-        let ranks = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let ranks = tracker.current().expect("one rank remains leased");
-                if ranks.as_ref() == &OverloadedRankSet::from_iter([kept]) {
-                    break ranks;
-                }
-                tokio::task::yield_now().await;
+        for _ in 0..10 {
+            if tracker.current().as_deref() == Some(&OverloadedRankSet::from_iter([kept])) {
+                break;
             }
-        })
-        .await
-        .expect("topology watcher removes the stale rank");
+            tokio::task::yield_now().await;
+        }
 
-        assert_eq!(ranks.as_ref(), &OverloadedRankSet::from_iter([kept]));
+        assert_eq!(
+            tracker.current().as_deref(),
+            Some(&OverloadedRankSet::from_iter([kept]))
+        );
+        tracker.mark(removed);
+        assert_eq!(
+            tracker.current().as_deref(),
+            Some(&OverloadedRankSet::from_iter([kept])),
+            "a refusal arriving after topology removal must stay retired"
+        );
         cancellation.cancel();
     }
 }
