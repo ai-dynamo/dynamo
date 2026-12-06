@@ -284,6 +284,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	if dgd.HasLPXComponent() && !grovePathway {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "components"), grovePathwayRequirement))
 	}
+	allErrs = append(allErrs, validateGroveMultinodeRestartAnnotation(dgd, grovePathway, grovePathwayRequirement)...)
 
 	return allErrs
 }
@@ -1215,6 +1216,49 @@ func (v *dynamoGraphDeploymentValidation) validateDGDComponentPowerAnnotation(
 				consts.KubeAnnotationGPUPowerLimit,
 			),
 		))
+	}
+	return allErrs
+}
+
+func validateGroveMultinodeRestartAnnotation(
+	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
+	grovePathway bool,
+	grovePathwayRequirement string,
+) field.ErrorList {
+	value, exists := dgd.Annotations[consts.KubeAnnotationGroveRecreateGroupOnPodRestart]
+	if !exists || value == consts.KubeLabelValueFalse {
+		return nil
+	}
+	annotationPath := field.NewPath("metadata", "annotations").Key(consts.KubeAnnotationGroveRecreateGroupOnPodRestart)
+	if value != consts.KubeLabelValueTrue {
+		return field.ErrorList{field.NotSupported(
+			annotationPath,
+			value,
+			[]string{consts.KubeLabelValueTrue, consts.KubeLabelValueFalse},
+		)}
+	}
+	var allErrs field.ErrorList
+	if !grovePathway {
+		allErrs = append(allErrs, field.Invalid(annotationPath, value, grovePathwayRequirement))
+	}
+	hasMultinode := false
+	for i := range dgd.Spec.Components {
+		comp := &dgd.Spec.Components[i]
+		if comp.GetNumberOfNodes() <= 1 {
+			continue
+		}
+		hasMultinode = true
+		if reason := dynamo.GroveMultinodeRestartUnsupportedReason(comp); reason != "" {
+			allErrs = append(allErrs, field.Invalid(
+				field.NewPath("spec", "components").Index(i),
+				comp.ComponentName,
+				fmt.Sprintf("component %q uses %s, which is not supported with annotation %q",
+					comp.ComponentName, reason, consts.KubeAnnotationGroveRecreateGroupOnPodRestart),
+			))
+		}
+	}
+	if !hasMultinode {
+		allErrs = append(allErrs, field.Invalid(annotationPath, value, "requires at least one multinode component"))
 	}
 	return allErrs
 }
