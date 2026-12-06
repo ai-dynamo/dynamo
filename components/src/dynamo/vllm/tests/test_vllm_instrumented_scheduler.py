@@ -1669,6 +1669,8 @@ def test_fpm_publisher_drops_benchmark_metrics_until_resumed():
         False,
     )
     publisher._queue = instrumented_scheduler_module.queue.Queue()
+    publisher._decode_only_passes = 0
+    publisher._mixed_passes = 0
     metrics = instrumented_scheduler_module.ForwardPassMetrics()
 
     publisher.publish(metrics)
@@ -1676,7 +1678,7 @@ def test_fpm_publisher_drops_benchmark_metrics_until_resumed():
 
     publisher.resume()
     publisher.publish(metrics)
-    assert publisher._queue.get_nowait() is metrics
+    assert publisher._queue.get_nowait()[0] is metrics
 
 
 def _recv_fpm_until(sub, predicate, timeout_s: float = 10.0):
@@ -1752,6 +1754,9 @@ def heartbeat_scheduler(monkeypatch):
     )
     publisher._queue = instrumented_scheduler_module.queue.Queue()
     publisher._seq = count()
+    publisher._decode_only_passes = 0
+    publisher._mixed_passes = 0
+    publisher._sent_totals = (0, 0)
     publisher._worker_id = "w"
     publisher._dp_rank = 0
     publisher._pub = MagicMock()
@@ -1855,6 +1860,99 @@ def heartbeat_scheduler(monkeypatch):
         return frames
 
     return stub, clock, heartbeat
+
+
+def test_fpm_frames_carry_cumulative_passes_by_kind(heartbeat_scheduler):
+    """Count decode passes by kind and repeat the totals on heartbeats."""
+    stub, _, heartbeat = heartbeat_scheduler
+    scheduled = instrumented_scheduler_module.ScheduledRequestMetrics
+    decode_only = scheduled(num_decode_requests=4)
+    mixed = scheduled(
+        num_prefill_requests=1, sum_prefill_tokens=512, num_decode_requests=3
+    )
+    prefill_only = scheduled(num_prefill_requests=1, sum_prefill_tokens=512)
+    for kind in (decode_only, mixed, prefill_only, decode_only):
+        stub._publisher.publish(
+            instrumented_scheduler_module.ForwardPassMetrics(
+                worker_id="w", wall_time=0.01, scheduled_requests=kind
+            )
+        )
+
+    frames = heartbeat()
+
+    assert [(f.num_decode_only_passes, f.num_mixed_passes) for f in frames] == [
+        (1, 0),
+        (1, 1),
+        (1, 1),
+        (2, 1),
+        (2, 1),
+    ]
+    assert frames[-1].wall_time == 0.0
+
+
+def test_fpm_pass_dropped_on_a_full_queue_is_in_the_next_totals(
+    heartbeat_scheduler,
+):
+    """A pass whose frame a full queue drops still counts in later frames."""
+    stub, _, heartbeat = heartbeat_scheduler
+    publisher = stub._publisher
+    publisher._queue = instrumented_scheduler_module.queue.Queue(maxsize=1)
+    scheduled = instrumented_scheduler_module.ScheduledRequestMetrics
+    mixed = instrumented_scheduler_module.ForwardPassMetrics(
+        worker_id="w",
+        wall_time=0.01,
+        scheduled_requests=scheduled(sum_prefill_tokens=512, num_decode_requests=3),
+    )
+    decode_only = instrumented_scheduler_module.ForwardPassMetrics(
+        worker_id="w",
+        wall_time=0.01,
+        scheduled_requests=scheduled(num_decode_requests=4),
+    )
+
+    publisher.publish(decode_only)
+    publisher.publish(mixed)  # dropped: the queue is full
+
+    # The heartbeat after the last frame reports the dropped pass.
+    frames = heartbeat()
+    assert [(f.num_decode_only_passes, f.num_mixed_passes) for f in frames] == [
+        (1, 0),
+        (1, 1),
+    ]
+
+    publisher.publish(decode_only)
+    frames = heartbeat()
+    assert [(f.num_decode_only_passes, f.num_mixed_passes) for f in frames] == [
+        (2, 1),
+        (2, 1),
+    ]
+
+
+def test_fpm_frame_never_reports_lower_totals_than_a_sent_heartbeat(
+    heartbeat_scheduler,
+):
+    """A frame queued before a heartbeat read the counters is sent with them."""
+    stub, _, heartbeat = heartbeat_scheduler
+    publisher = stub._publisher
+    decode_only = instrumented_scheduler_module.ForwardPassMetrics(
+        worker_id="w",
+        wall_time=0.01,
+        scheduled_requests=instrumented_scheduler_module.ScheduledRequestMetrics(
+            num_decode_requests=4
+        ),
+    )
+    publisher.publish(decode_only)
+    queued = publisher._queue.get_nowait()
+    publisher.publish(decode_only)
+    publisher._queue.get_nowait()
+
+    heartbeat()  # reads totals (2, 0) while the first frame is still unsent
+    publisher._queue.put(queued)
+    frames = heartbeat()
+
+    assert [(f.num_decode_only_passes, f.num_mixed_passes) for f in frames] == [
+        (2, 0),
+        (2, 0),
+    ]
 
 
 def test_long_pass_without_waiting_never_emits_idle(heartbeat_scheduler):
