@@ -49,7 +49,7 @@ fn minimum_viable_request() {
         .build()
         .expect("error building request");
 
-    insta::assert_json_snapshot!(request);
+    insta::assert_json_snapshot!("minimum_viable_request", request);
 }
 
 #[test]
@@ -61,11 +61,17 @@ fn valid_samples() {
     let samples = build_samples().expect("error building samples");
 
     // iteration on all sample and call validate and expect it to be ok
-    for sample in &samples {
+    for (i, sample) in samples.iter().enumerate() {
+        // Explicit names: insta's auto-numbering uses a process-wide counter,
+        // so an in-process rerun (e.g. Datadog retries) would shift the names.
+        let name = match i {
+            0 => "valid_samples".to_string(),
+            _ => format!("valid_samples-{}", i + 1),
+        };
         insta::with_settings!({
             description => &sample.description,
         }, {
-        insta::assert_json_snapshot!(sample.request);
+        insta::assert_json_snapshot!(name, sample.request);
         });
     }
 }
