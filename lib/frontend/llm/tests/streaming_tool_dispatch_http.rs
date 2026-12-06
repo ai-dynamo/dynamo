@@ -568,3 +568,16 @@ async fn single_tool_call_merges_fragments_buffered_before_identity() {
     .await;
     assert_eq!(calls, [r#"0:call_1:get_weather:{"city":"SF"}"#]);
 }
+
+/// Fragments whose ids conflict are not merged into one valid-looking call, so
+/// the dispatch assembler still sees the conflict and fails closed.
+#[tokio::test]
+async fn single_tool_call_keeps_an_identity_conflict_visible() {
+    let calls = single_tool_wire_calls(vec![
+        tool_call(0, Some("call_a"), None, Some("{")),
+        tool_call(0, Some("call_b"), Some("get_time"), Some("}")),
+        finish(FinishReason::ToolCalls),
+    ])
+    .await;
+    assert_eq!(calls, ["0:call_a:-:{", "0:call_b:get_time:}"]);
+}

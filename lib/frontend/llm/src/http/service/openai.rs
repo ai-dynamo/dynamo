@@ -4465,19 +4465,27 @@ fn finalize_choice_assemblies(
     }
 }
 
-/// One entry at index 0 for the selected call's fragments: a client that adopts
-/// a delta's `tool_calls` array without merging its entries sees one call.
+/// The selected call's fragments at index 0, merged into one entry so a client
+/// that adopts a delta's `tool_calls` array without merging its entries sees one
+/// call. On an identity conflict they stay unmerged, so the dispatch assembler
+/// still sees the conflict and fails closed.
 fn merge_selected_fragments(
-    fragments: Vec<ChatCompletionMessageToolCallChunk>,
-) -> Option<ChatCompletionMessageToolCallChunk> {
-    let mut fragments = fragments.into_iter();
-    let mut call = fragments.next()?;
-    for fragment in fragments {
-        // The candidate's identity was settled before selection; first-wins is enough here.
-        let _ = merge_tool_call_chunk(&mut call, fragment);
+    mut fragments: Vec<ChatCompletionMessageToolCallChunk>,
+) -> Vec<ChatCompletionMessageToolCallChunk> {
+    for fragment in &mut fragments {
+        fragment.index = 0;
     }
-    call.index = 0;
-    Some(call)
+    let Some(mut call) = fragments.first().cloned() else {
+        return fragments;
+    };
+    for fragment in &fragments[1..] {
+        if let ToolCallMergeOutcome::IdentityConflict { .. } =
+            merge_tool_call_chunk(&mut call, fragment.clone())
+        {
+            return fragments;
+        }
+    }
+    vec![call]
 }
 
 /// Streaming form of the `parallel_tool_calls: false` cap.
@@ -4569,7 +4577,8 @@ impl SingleToolCallFilter {
                 state.candidates.clear();
             }
 
-            choice.delta.tool_calls = merge_selected_fragments(forwarded).map(|call| vec![call]);
+            let forwarded = merge_selected_fragments(forwarded);
+            choice.delta.tool_calls = (!forwarded.is_empty()).then_some(forwarded);
         }
 
         if self.template.is_none()
@@ -4597,7 +4606,7 @@ impl SingleToolCallFilter {
                 let fragments = state.candidates.remove(&selected)?.fragments;
                 state.selected = Some(selected);
                 state.candidates.clear();
-                let call = merge_selected_fragments(fragments)?;
+                let fragments = merge_selected_fragments(fragments);
                 let mut response = template.clone();
                 #[allow(deprecated)]
                 let choice = ChatChoiceStream {
@@ -4605,7 +4614,7 @@ impl SingleToolCallFilter {
                     delta: ChatCompletionStreamResponseDelta {
                         role: None,
                         content: None,
-                        tool_calls: Some(vec![call]),
+                        tool_calls: Some(fragments),
                         function_call: None,
                         refusal: None,
                         reasoning_content: None,
