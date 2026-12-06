@@ -30,6 +30,7 @@ impl std::ops::Deref for ManagedKvRouter {
 }
 
 impl ManagedKvRouter {
+    /// Pair `router` with the load context that owns its load tasks.
     pub fn new(load_context: Arc<RoutingLoadContext>, router: Arc<KvRouter>) -> Self {
         Self {
             load_context,
@@ -37,10 +38,12 @@ impl ManagedKvRouter {
         }
     }
 
+    /// The load context that owns this router's load tasks.
     pub fn load_context(&self) -> &Arc<RoutingLoadContext> {
         &self.load_context
     }
 
+    /// The wrapped router.
     pub fn router(&self) -> &Arc<KvRouter> {
         &self.router
     }

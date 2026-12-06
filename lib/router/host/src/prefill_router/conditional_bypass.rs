@@ -18,9 +18,9 @@ use dynamo_frontend_protocols::{
 /// An admitted decode route selected by `RoutingHost` together with the
 /// conditional-disagg policy's diagnostic signals.
 pub(super) struct ConditionalDisaggDecodeDecision {
-    pub plan: RoutePlan,
-    pub overlap_tokens: usize,
-    pub net_new_tokens: usize,
+    pub(crate) plan: RoutePlan,
+    pub(crate) overlap_tokens: usize,
+    pub(crate) net_new_tokens: usize,
     pub(super) encoder_binding: Option<Arc<super::PrefillBinding>>,
 }
 
