@@ -339,14 +339,14 @@ async def test_data_url_rejects_oversized_input_before_decode(
 # --- HTTP error contract ---
 
 
-async def test_http_timeout_raises_408(loader: ImageLoader) -> None:
-    """A timeout on a user-supplied URL is a client error, so the
-    frontend must surface 408 instead of an opaque 500."""
+async def test_http_timeout_raises_400(loader: ImageLoader) -> None:
+    """A timeout on a user-supplied URL is a client error. It is a 400, as in
+    the Rust frontend loader: a 408 reads as the API request timing out."""
     mock_fetch = _mock_fetch_bytes(side_effect=HttpTimeoutError("timed out"))
     with patch(_FETCH_BYTES_PATH, mock_fetch):
         with pytest.raises(HttpStatusError) as exc_info:
             await loader.load_image("https://example.com/img.png")
-        assert exc_info.value.status == 408
+        assert exc_info.value.status == 400
         assert "Timeout loading image" in exc_info.value.message
         assert "https://example.com/img.png" in exc_info.value.url
 
@@ -393,8 +393,15 @@ async def test_http_connection_error_raises_400(loader: ImageLoader) -> None:
         assert "https://example.com/img.png" in exc_info.value.url
 
 
-@pytest.mark.parametrize("status", [403, 404, 503])
-async def test_http_status_error_propagated(loader: ImageLoader, status: int) -> None:
+@pytest.mark.parametrize("status", [401, 403, 404, 410, 429, 500, 502, 503])
+async def test_image_server_status_becomes_400(
+    loader: ImageLoader, status: int
+) -> None:
+    """The image server's status describes the client's URL, not the request.
+
+    Passed through, a 404 reads as an unknown model, a 401 as a bad API key,
+    and a 429 or 503 as an overloaded deployment.
+    """
     url = "https://example.com/img.png?signature=SECRET"
     error = HttpStatusError(status, "private origin details: SECRET", url)
     mock_fetch = _mock_fetch_bytes(side_effect=error)
@@ -402,16 +409,23 @@ async def test_http_status_error_propagated(loader: ImageLoader, status: int) ->
         with pytest.raises(HttpStatusError) as exc_info:
             await loader.load_image(url)
     raised = exc_info.value
-    if status == 503:
-        assert raised.status == status
-        assert raised is error
-    else:
-        assert raised.status == 400
-        assert raised.__cause__ is error
-        assert raised.url == url
-        assert raised.message.startswith(f"Image download returned HTTP {status}.")
-        assert "resend the image data before retrying" in raised.message
-        assert "SECRET" not in raised.message
+    assert raised.status == 400
+    assert raised.__cause__ is error
+    assert raised.url == url
+    assert raised.message.startswith(f"Image download returned HTTP {status}.")
+    assert "resend the image data before retrying" in raised.message
+    assert "SECRET" not in raised.message
+
+
+async def test_loader_own_statuses_are_kept(
+    loader: ImageLoader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the image server's status becomes 400: the loader's own 413 stays."""
+    monkeypatch.setattr(loader, "_max_pixels", 1)
+    with patch(_FETCH_BYTES_PATH, _mock_fetch_bytes()):
+        with pytest.raises(HttpStatusError) as exc_info:
+            await loader.load_image("https://example.com/big.png")
+    assert exc_info.value.status == 413
 
 
 @pytest.mark.parametrize(
@@ -443,8 +457,8 @@ async def test_http_failure_logs_redact_reference(
     }
     expected_type = type(errors[failure]) if failure in errors else ValueError
     expected_status = {
-        "status": 503,
-        "timeout": 408,
+        "status": 400,
+        "timeout": 400,
         "connection": 400,
         "decode": 400,
         "unsupported": 415,
@@ -462,8 +476,16 @@ async def test_http_failure_logs_redact_reference(
 
     if expected_status is not None:
         assert exc_info.value.status == expected_status
-    if failure in errors and failure not in ("timeout", "connection", "decode"):
+    if failure in errors and failure not in (
+        "status",
+        "timeout",
+        "connection",
+        "decode",
+    ):
         assert exc_info.value is errors[failure]
+    if failure == "status":
+        # The log keeps the image server's own status.
+        assert "HTTP 503 loading image" in caplog.text
     fetch.assert_awaited_once()
     assert fetch.await_args.args[0] == url
     assert caplog.records
@@ -487,7 +509,8 @@ async def test_http_batch_logs_redact_reference(
             await loader.load_image_batch([{URL_VARIANT_KEY: url}])
 
     if error_type is HttpStatusError:
-        assert exc_info.value is error
+        assert exc_info.value.status == 400
+        assert exc_info.value.__cause__ is error
     else:
         assert not isinstance(exc_info.value, ValueError)
         assert "Decode failed" in str(exc_info.value)

@@ -16,7 +16,11 @@ from PIL import Image
 
 from dynamo._core import Context
 from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES
-from dynamo.common.http.base import HttpStatusError
+from dynamo.common.http.base import (
+    HttpConnectionError,
+    HttpStatusError,
+    HttpTimeoutError,
+)
 from dynamo.common.http.media_reference import local_media_reference
 from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
 from dynamo.common.protocols.image_protocol import ImageData, NvImagesResponse
@@ -236,16 +240,17 @@ class ImageDiffusionWorkerHandler(BaseGenerativeHandler):
                     # site rather than relying on that fallback.
                     raise InvalidArgument(str(exc)) from exc
                 except HttpStatusError as exc:
-                    if not 400 <= exc.status < 500:
-                        raise
-                    # The origin the client picked answered 4xx. image_loader
-                    # takes the same line for an unreachable user-supplied URL
-                    # ("a client error (400) rather than an internal server
-                    # fault"). The URL is not echoed back: the client sent it,
-                    # and it has no length limit.
+                    # Whatever the origin the client picked answered, it is
+                    # about the client's URL, as in image_loader. The URL is
+                    # not echoed back: the client sent it, and it has no
+                    # length limit.
                     raise InvalidArgument(
                         IMAGE_FETCH_ERROR_MESSAGES.get(exc.status)
                         or f"input_reference could not be fetched (HTTP {exc.status})"
+                    ) from exc
+                except (HttpTimeoutError, HttpConnectionError) as exc:
+                    raise InvalidArgument(
+                        "input_reference could not be fetched"
                     ) from exc
 
             result = await asyncio.to_thread(

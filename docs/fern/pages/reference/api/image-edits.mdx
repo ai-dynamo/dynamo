@@ -83,14 +83,14 @@ These statuses cover request validation, reference loading, and admission:
 
 | HTTP status | Cause | Client action |
 |---|---|---|
-| 400 | Malformed fields, missing inputs, mixed sources, unsupported input count, or an unavailable URL connection. | Correct the request, check the URL, or use a model and deployment that support the input count. |
-| 408 | A reference-image download timed out. | Check that the worker can fetch the URL within its timeout, or upload the image. |
+| 400 | Malformed fields, missing inputs, mixed sources, unsupported input count, or a reference-image download that failed: the connection failed, it timed out, or the image server returned an HTTP error. | Correct the request, check that the worker can fetch the URL within its timeout, or upload the image. |
 | 413 | An image, body, text, part-count, pixel, or serialized-request budget was exceeded. | Reduce the input size or count; ask the deployment operator about the relevant limit. |
 | 415 | Unsupported request content type or image format. | Use JSON references or multipart PNG, JPEG, or WebP uploads. |
 | 503 | No ready serving capacity, or worker membership changed before dispatch. | Retry after capacity stabilizes. |
 
-Remote image servers can return other HTTP errors, which retain their status.
-A failing reference stops the edit before generation; Dynamo does not return a
+An image server's HTTP error is a 400, whatever its status, so a 404 or 503
+from the image server is not mistaken for a missing model or an overloaded
+deployment. A failing reference stops the edit before generation; Dynamo does not return a
 successful edit using only the earlier references. Client disconnects cancel
 pending upload and reference-fetch work.
 
