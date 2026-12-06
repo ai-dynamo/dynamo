@@ -378,6 +378,7 @@ areas:
   - .github/codeowners/areas.yaml
   - .github/codeowners/external_contributors.yaml
   - AGENTS.md
+  - APPROVAL_POLICY.md
   - CLAUDE.md
   - CODEOWNERS
   - CODE_OF_CONDUCT.md
