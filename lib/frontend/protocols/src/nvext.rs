@@ -635,6 +635,7 @@ pub struct NvExtResponseFieldSelection {
 #[derive(Debug, Default)]
 pub struct NvExtResponseInput<'a> {
     pub tracker: Option<&'a RequestTracker>,
+    pub choice_worker_id: Option<&'a WorkerIdInfo>,
     pub finish_reason: Option<&'a FinishReason>,
     pub engine_data: Option<serde_json::Value>,
     pub stop_reason: Option<StopReason>,
@@ -723,7 +724,10 @@ impl NvExtResponseFieldSelection {
         let finish_reason_present = input.finish_reason.is_some();
 
         let worker_id = if self.worker_id {
-            input.tracker.and_then(RequestTracker::get_worker_info)
+            input
+                .choice_worker_id
+                .cloned()
+                .or_else(|| input.tracker.and_then(RequestTracker::get_worker_info))
         } else {
             None
         };
