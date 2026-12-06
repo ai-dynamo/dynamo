@@ -146,8 +146,14 @@ impl PreparedRequest {
             _ => Uuid::new_v4().to_string(),
         };
         let uuid = stable_request_uuid(config.seed, &request_id);
-        let mut output_token_ids =
-            deterministic_output_tokens(config.seed, &request_id, max_output_tokens);
+        let token_key = sampling
+            .sampling_seed
+            .map(|seed| seeded_prompt_key(seed, &prompt_tokens));
+        let mut output_token_ids = deterministic_output_tokens(
+            config.seed,
+            token_key.as_deref().unwrap_or(&request_id),
+            max_output_tokens,
+        );
         let stop_token_ids = sampling
             .stop_token_ids
             .map(|ids| ids.items)
@@ -377,4 +383,22 @@ fn validate_role(
             Ok(true)
         }
     }
+}
+
+fn seeded_prompt_key(seed: i64, prompt_tokens: &[u32]) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    mix(&seed.to_le_bytes());
+    mix(&(prompt_tokens.len() as u64).to_le_bytes());
+    for &token in prompt_tokens {
+        mix(&token.to_le_bytes());
+    }
+    format!("seed:{seed}:{hash:016x}")
 }

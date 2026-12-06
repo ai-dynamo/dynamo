@@ -460,3 +460,38 @@ async fn failed_kv_publisher_is_not_advertised() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn seeded_generation_depends_on_seed_and_prompt() {
+    let service = SglangMockerService::new(MockerServerConfig::default(), engine_args()).unwrap();
+    let collect_tokens = |rid: &str, prompt: Vec<i64>, seed: i64| {
+        let mut req = request(rid);
+        req.input_ids = Some(pb::TokenIdsOrList {
+            value: Some(pb::token_ids_or_list::Value::One(pb::TokenIds {
+                ids: prompt,
+            })),
+        });
+        let params = sampling(&mut req);
+        params.max_new_tokens = Some(4);
+        params.sampling_seed = Some(seed);
+        let svc = service.clone();
+        async move {
+            let mut stream = svc.generate(Request::new(req)).await.unwrap().into_inner();
+            let mut out = Vec::new();
+            while let Some(item) = stream.next().await {
+                if let Some(Item::Frame(frame)) = item.unwrap().item
+                    && let Some(ids) = frame.output_ids
+                {
+                    out.extend(ids.ids);
+                }
+            }
+            out
+        }
+    };
+
+    let first = collect_tokens("rid-a", vec![11, 22, 33, 44], 0).await;
+    let same_prompt_other_rid = collect_tokens("rid-b", vec![11, 22, 33, 44], 0).await;
+    let other_prompt_same_seed = collect_tokens("rid-c", vec![55, 66, 77, 88], 0).await;
+    assert_eq!(first, same_prompt_other_rid);
+    assert_ne!(first, other_prompt_same_seed);
+}
