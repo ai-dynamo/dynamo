@@ -3973,6 +3973,7 @@ impl OpenAIPreprocessor {
         }
         builder.routing(routing);
         builder.request_timestamp_ms(request.nvext().and_then(|nvext| nvext.request_timestamp_ms));
+        builder.disable_caching(request.nvext().and_then(|nvext| nvext.disable_caching));
 
         if let Some(extra_args) = Self::backend_extra_args(
             request,
