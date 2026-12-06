@@ -114,13 +114,19 @@ impl<
             &self.full_ranks,
             true,
             eligibility_refresh,
-            |workers, eligibility, _, available_worker_ids, overloaded_worker_ids| {
+            |workers,
+             eligibility,
+             _,
+             available_worker_ids,
+             overloaded_worker_ids,
+             overloaded_ranks| {
                 let prepared = self.adopt_prepared_rows(
                     prepared,
                     request,
                     workers,
                     available_worker_ids,
                     overloaded_worker_ids,
+                    overloaded_ranks,
                 );
                 let trace = if admitted {
                     self.selection_trace.get().copied()

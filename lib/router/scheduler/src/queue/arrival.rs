@@ -83,7 +83,7 @@ impl<
                         &self.gate_full_ranks,
                         false,
                         context.eligibility_refresh.as_ref(),
-                        |configs, eligibility, _, _, _| {
+                        |configs, eligibility, _, _, _, _| {
                             all_eligible_workers_full(
                                 &self.slots.worker_load_reader(decay_now),
                                 configs,

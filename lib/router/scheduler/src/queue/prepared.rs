@@ -34,6 +34,7 @@ pub(super) struct PreparedAdmission {
     workers_generation: u64,
     available_worker_ids: Option<Arc<WorkerIdSet>>,
     overloaded_worker_ids: Option<Arc<HashSet<WorkerId>>>,
+    overloaded_ranks: Option<Arc<FxHashSet<WorkerWithDpRank>>>,
     /// The request's affinity target then. Under an exclusive selector the rows hold its
     /// ranks alone, and the dispatch gate can replace it.
     affinity_target: Option<WorkerAffinityTarget>,
@@ -153,7 +154,7 @@ impl<
         // Load before reading the configuration: a change after this load
         // advances the generation before the actor selects with these rows.
         let workers_generation = self.workers_generation.load(AtomicOrdering::Acquire);
-        let (mut candidates, available_worker_ids, overloaded_worker_ids) =
+        let (mut candidates, available_worker_ids, overloaded_worker_ids, overloaded_ranks) =
             self.eligibility.with_refresh(
                 request,
                 request.affinity_target,
@@ -161,14 +162,19 @@ impl<
                 &FullRankCounts::default(),
                 true,
                 eligibility_refresh,
-                |workers, eligibility, _, available, overloaded| {
+                |workers, eligibility, _, available, overloaded, overloaded_ranks| {
                     let candidates = preparer.prepare(WorkerSelectionInput::configured(
                         workers,
                         request,
                         eligibility,
                         self.block_size,
                     ))?;
-                    Some((candidates, available.cloned(), overloaded.cloned()))
+                    Some((
+                        candidates,
+                        available.cloned(),
+                        overloaded.cloned(),
+                        overloaded_ranks.cloned(),
+                    ))
                 },
             )?;
         let load = self.prepare_load(request, preparer.inputs().contains(WorkerInputs::LOAD));
@@ -178,6 +184,7 @@ impl<
             workers_generation,
             available_worker_ids,
             overloaded_worker_ids,
+            overloaded_ranks,
             affinity_target: request.affinity_target,
             load: Some(load),
         }))
@@ -321,6 +328,7 @@ impl<
         workers: &watch::Ref<'_, HashMap<WorkerId, C>>,
         available_worker_ids: Option<&Arc<WorkerIdSet>>,
         overloaded_worker_ids: Option<&Arc<HashSet<WorkerId>>>,
+        overloaded_ranks: Option<&Arc<FxHashSet<WorkerWithDpRank>>>,
     ) -> Option<PreparedCandidates> {
         let full_ranks_keep_rows = self.full_ranks.is_empty()
             || (!(self.eligibility.exclusive && request.affinity_target.is_some())
@@ -333,6 +341,7 @@ impl<
             && prepared.workers_generation == self.workers_generation.load(AtomicOrdering::Relaxed)
             && prepared.available_worker_ids.as_ref() == available_worker_ids
             && prepared.overloaded_worker_ids.as_ref() == overloaded_worker_ids
+            && prepared.overloaded_ranks.as_ref() == overloaded_ranks
             && (!self.eligibility.exclusive || prepared.affinity_target == request.affinity_target))
             .then_some(prepared.candidates)
     }

@@ -7,6 +7,16 @@ use crate::{
     routing_host::{kv_selection::SelectionOutcome, request_guard::RouteObservation},
 };
 
+fn rejected_dp_rank(error: &Error) -> Option<u32> {
+    error.chain().find_map(|cause| {
+        let error = cause.downcast_ref::<DynamoError>()?;
+        match error.error_type() {
+            ErrorType::WorkerRankOverloaded(dp_rank) => Some(dp_rank),
+            _ => None,
+        }
+    })
+}
+
 impl RoutingHost {
     #[allow(clippy::too_many_arguments)]
     async fn select_request_outcome(
@@ -603,6 +613,24 @@ impl RoutingHost {
             Ok(stream) => stream,
             Err(error) => {
                 record_route_error(&route_span, error.as_ref());
+                if let Some(dp_rank) = rejected_dp_rank(&error) {
+                    if dp_rank == worker.dp_rank {
+                        self.kv_router().mark_rank_overloaded(worker);
+                        tracing::debug!(
+                            worker_id = worker.worker_id,
+                            dp_rank,
+                            routing_event = "worker_rank_overloaded",
+                            "marking worker rank overloaded with a bounded backpressure lease"
+                        );
+                    } else {
+                        tracing::warn!(
+                            worker_id = worker.worker_id,
+                            selected_dp_rank = worker.dp_rank,
+                            rejected_dp_rank = dp_rank,
+                            "worker overload refusal named a different DP rank than the selected target"
+                        );
+                    }
+                }
                 if self.session_affinity_mode == SessionAffinityMode::Hard
                     && !self.affinity_target_is_valid(route_target(worker))
                     && let Some(hold) = affinity

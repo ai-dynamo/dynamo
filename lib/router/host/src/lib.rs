@@ -50,8 +50,8 @@ use dynamo_runtime::{
 };
 use dynamo_scheduler::host::{
     BookingHandle, CacheHitEstimates, CacheHitWeights, KvSchedulerError, OverlapAnalysis,
-    OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator, PromptView,
-    RejectThresholdsProvider, RouterConfigOverride, RoutingConstraints, Selected,
+    OverloadedRankProvider, OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator,
+    PromptView, RejectThresholdsProvider, RouterConfigOverride, RoutingConstraints, Selected,
     SelectionAdmission, SelectionError, SelectionOperation, SelectionOutcome, SelectionRun,
     SessionBinding, SharedKvCache, TrackingHashAlgorithm, TrackingHashContext, TrackingHashScope,
     WorkerAvailabilityProvider, WorkerConfigLike, WorkerInfoExt,
@@ -71,6 +71,7 @@ mod managed;
 pub mod metrics;
 pub mod plugins;
 pub mod prefill_router;
+mod rank_overload;
 mod request_lease;
 pub mod role_routing;
 mod routing_host;
@@ -821,6 +822,7 @@ pub struct KvRouter {
     tracking_model_name: String,
     approximate_lru_ranks: ApproximateLruRanks,
     request_leases: request_lease::RequestLeaseManager,
+    rank_overloads: Arc<rank_overload::RankOverloadTracker>,
     /// Optional external shared KV cache pool. When present, `find_best_match`
     /// queries it in parallel with the indexer and factors shared hits into scoring.
     shared_cache: Option<Arc<dyn SharedKvCache>>,
@@ -1098,6 +1100,11 @@ impl KvRouter {
         let client_for_overload = client.clone();
         let overloaded_worker_provider: OverloadedWorkerProvider =
             Arc::new(move || client_for_overload.overloaded_instance_ids());
+        let rank_overloads = rank_overload::RankOverloadTracker::start(
+            workers_with_configs.clone(),
+            cancellation_token.child_token(),
+        );
+        let overloaded_rank_provider: OverloadedRankProvider = rank_overloads.provider();
 
         // The queue checks the live busy thresholds against its own booked load at
         // selection; the worker monitor keeps only the decode check on the engine-reported
@@ -1126,6 +1133,7 @@ impl KvRouter {
                 is_eagle,
                 prefill_load_estimator: prefill_load_estimator.clone(),
                 overloaded_worker_provider,
+                overloaded_rank_provider,
                 reject_thresholds,
                 available_worker_provider,
                 registration_availability_provider,
@@ -1175,10 +1183,15 @@ impl KvRouter {
             tracking_model_name,
             approximate_lru_ranks,
             request_leases,
+            rank_overloads,
             shared_cache,
             teardown_task_guard: None,
             session_prefix_index,
         })
+    }
+
+    pub(crate) fn mark_rank_overloaded(&self, worker: WorkerWithDpRank) {
+        self.rank_overloads.mark(worker);
     }
 
     /// Attach a request classifier before placing this router into service.

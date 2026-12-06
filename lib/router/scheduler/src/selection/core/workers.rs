@@ -380,6 +380,7 @@ impl SelectionCore {
                     // Standalone selection has no router Client snapshot, so
                     // these stay `None` unless an embedding host injects them.
                     self.host.load.overloaded_workers.clone(),
+                    self.host.load.overloaded_ranks.clone(),
                     self.host.load.available_workers.clone(),
                     self.host.load.reject_thresholds.clone(),
                     self.config.queue_recheck_interval,

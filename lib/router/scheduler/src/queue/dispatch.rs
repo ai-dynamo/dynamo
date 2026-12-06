@@ -102,7 +102,7 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             self.full_ranks,
             false,
             queued.eligibility_refresh.as_ref(),
-            |configs, routing, _, _, _| {
+            |configs, routing, _, _, _, _| {
                 if !all_eligible_workers_full(
                     &self.slots.worker_load_reader(self.decay_now),
                     configs,
