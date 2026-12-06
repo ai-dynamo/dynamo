@@ -10,6 +10,7 @@ import torch
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm import handlers
 from dynamo.vllm.args import Config
+from dynamo.vllm.constants import DisaggregationMode
 from dynamo.vllm.handlers import DecodeWorkerHandler
 from dynamo.vllm.multimodal_utils.custom_encoder import (
     Qwen3VLImageEncoding,
@@ -72,6 +73,7 @@ def test_multimodal_handler_loads_model_source_and_preserves_identity(
 ):
     """NGC consumers load resolved files while HF and public names stay unchanged."""
     config = Config()
+    config.disaggregation_mode = DisaggregationMode.AGGREGATED
     config.model = model
     config.engine_args = SimpleNamespace(
         model=str(tmp_path),
