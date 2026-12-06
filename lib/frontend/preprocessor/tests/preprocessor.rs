@@ -1711,6 +1711,84 @@ mod embedding_without_chat_template {
         .await;
     }
 
+    /// A copy of the TinyLlama model whose tokenizer also appends `</s>` after the text,
+    /// like BERT's `[CLS] ... [SEP]` or the trailing EOS that last-token pooling reads.
+    fn parity_model_copy_with_trailing_eos() -> TempDir {
+        let temp_dir = tempfile::tempdir().unwrap();
+        for filename in [
+            "config.json",
+            "generation_config.json",
+            "special_tokens_map.json",
+            "tokenizer_config.json",
+            "tokenizer.json",
+        ] {
+            std::fs::copy(
+                std::path::Path::new(PARITY_MODEL_PATH).join(filename),
+                temp_dir.path().join(filename),
+            )
+            .unwrap();
+        }
+        let tokenizer_path = temp_dir.path().join("tokenizer.json");
+        let mut tokenizer: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tokenizer_path).unwrap()).unwrap();
+        let template = &mut tokenizer["post_processor"];
+        assert_eq!(template["type"], "TemplateProcessing");
+        template["single"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"SpecialToken": {"id": "</s>", "type_id": 0}}));
+        template["special_tokens"]["</s>"] = json!({"id": "</s>", "ids": [2], "tokens": ["</s>"]});
+        std::fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+        temp_dir
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn frontend_right_truncation_keeps_trailing_special_tokens() {
+        temp_env::async_with_vars([(ADD_SPECIAL_TOKENS_ENV, None::<&str>)], async {
+            let model_dir = parity_model_copy_with_trailing_eos();
+            let mut mdc = embedding_mdc(model_dir.path());
+            mdc.prompt_formatter = None;
+            mdc.chat_template_file = None;
+            let preprocessor = OpenAIPreprocessor::new_for_embeddings(mdc).unwrap();
+            let text = "Hello world from Dynamo";
+            let (bos, eos) = (1, 2);
+            let input = json!([text, text]);
+            let full = preprocess_embedding(&preprocessor, input.clone(), None)
+                .await
+                .unwrap()
+                .token_ids;
+            assert_eq!(full[0], vec![bos, 15043, 3186, 515, 22554, 29877, eos]);
+
+            // Hugging Face truncation (and so vLLM) keeps both special tokens and drops
+            // text tokens from the end.
+            let truncated = preprocess_embedding(&preprocessor, input, Some(5))
+                .await
+                .unwrap()
+                .token_ids;
+            let expected = vec![bos, 15043, 3186, 515, eos];
+            assert_eq!(truncated, vec![expected.clone(), expected]);
+
+            // A limit that does not cut the text leaves it unchanged.
+            let untouched = preprocess_embedding(&preprocessor, json!(text), Some(7))
+                .await
+                .unwrap()
+                .token_ids;
+            assert_eq!(untouched[0], full[0]);
+
+            // Without special tokens there is nothing to keep.
+            let request = embedding_request_with_options(json!(text), Some(false), Some(3));
+            let plain = preprocessor
+                .preprocess_embedding_request(&request)
+                .await
+                .unwrap()
+                .0
+                .token_ids;
+            assert_eq!(plain[0], vec![15043, 3186, 515]);
+        })
+        .await;
+    }
+
     #[tokio::test]
     #[serial]
     async fn frontend_truncation_handles_batches_and_preserves_token_inputs() {
