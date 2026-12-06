@@ -140,12 +140,12 @@ Use the `_count` series of `dynamo_frontend_model_migration_duration_seconds` to
 
 ### Cancellation and Rejection
 
-Counters for requests that end early: [cancellations](../../developer-guide/knowledge-base/concepts/fault-tolerance/request-cancellation-architecture.md) (the client or frontend aborts an in-flight request) and [rejections](../../kubernetes/fault-tolerance/request-rejection.md) (the Frontend sheds load with HTTP 529 by default when all workers are busy). Both carry `model` and `endpoint` labels. The worker-side counterparts are under [Component metrics](#component-metrics).
+Counters for requests that end early: [cancellations](../../developer-guide/knowledge-base/concepts/fault-tolerance/request-cancellation-architecture.md) (the client or frontend aborts an in-flight request) and [rejections](../../kubernetes/fault-tolerance/request-rejection.md) (the Frontend sheds load with HTTP 429 when the router refuses admission; worker and engine overload stays HTTP 529 by default). Both carry `model` and `endpoint` labels. The worker-side counterparts are under [Component metrics](#component-metrics).
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_frontend_model_cancellation_total` | counter | [`request_type`](metric-labels.mdx#metric-specific-labels) | Request cancellations detected by the frontend: client disconnect or stream close. `endpoint` is the API route (`chat_completions`, `completions`, `embeddings`, …); `request_type` is `unary` or `stream`. | |
-| `dynamo_frontend_model_rejection_total` | counter | — | Overload responses surfaced to the client as HTTP 529 by default, for worker-scoped `WorkerOverloaded` and pool-scoped `ResourceExhausted` errors. Router queue rejections also return HTTP 529 but are not counted here; see `dynamo_frontend_router_admission_rejected_total`. | |
+| `dynamo_frontend_model_rejection_total` | counter | — | Overload responses for worker-scoped `WorkerOverloaded` and pool-scoped `ResourceExhausted` errors. A router admission refusal is HTTP 429; worker and engine overload uses the configured status, HTTP 529 by default. Router queue rejections also return HTTP 429 but are not counted here; see `dynamo_frontend_router_admission_rejected_total`. | |
 
 ### Per-Worker Load and Timing Gauges
 

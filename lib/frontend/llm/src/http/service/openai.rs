@@ -633,6 +633,32 @@ fn find_queue_rejection_in_chain<'a>(
     None
 }
 
+/// A terminal router refusal: a policy-class [`QueueRejection`](dynamo_admission::host::QueueRejection),
+/// a pool exhaustion stamped `router.admission_rejected`, or an overloaded pinned
+/// worker stamped `router.pinned_worker_overloaded`.
+///
+/// Checked before semantic classification. That reason is a valid
+/// `CapacityExhausted`, so the generic overload policy would otherwise answer
+/// with the configured overload status.
+pub(super) fn router_admission_rejected(err: &(dyn std::error::Error + 'static)) -> bool {
+    if find_queue_rejection_in_chain(err).is_some() {
+        return true;
+    }
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<DynamoError>()
+            && matches!(
+                error.reason().as_str(),
+                "router.admission_rejected" | "router.pinned_worker_overloaded"
+            )
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
 impl ErrorMessage {
     /// Not Found Error
     pub fn model_not_found() -> ErrorResponse {
@@ -1013,22 +1039,6 @@ impl ErrorMessage {
     /// If successful, it will return the [`HttpError`] as an [`ErrorMessage::internal_server_error`]
     /// with the details of the error.
     pub fn from_anyhow(err: anyhow::Error, alt_msg: &str) -> ErrorResponse {
-        if let Some(rejection) = find_queue_rejection_in_chain(err.as_ref()) {
-            let code = overload_status_code();
-            record_local_failure(ErrorClass::CapacityExhausted);
-            return (
-                code,
-                Json(ErrorMessage {
-                    message: rejection.to_string(),
-                    error_type: map_error_code_to_error_type(code),
-                    code: code.as_u16(),
-                    details: serde_json::to_value(rejection).ok().map(Box::new),
-                    context_length: None,
-                    metric_error_type: None,
-                }),
-            );
-        }
-
         if let Some(error) = dynamo_error::queue_deadline_error(err.as_ref()) {
             dynamo_metrics::request::record_failure(error);
             let code = StatusCode::TOO_MANY_REQUESTS;
@@ -1041,6 +1051,31 @@ impl ErrorMessage {
                     details: None,
                     context_length: None,
                     metric_error_type: Some(ErrorType::Cancelled),
+                }),
+            );
+        }
+
+        if router_admission_rejected(err.as_ref()) {
+            record_local_failure(ErrorClass::CapacityExhausted);
+            let code = StatusCode::TOO_MANY_REQUESTS;
+            let (message, details) = match find_queue_rejection_in_chain(err.as_ref()) {
+                Some(rejection) => (
+                    rejection.to_string(),
+                    serde_json::to_value(rejection).ok().map(Box::new),
+                ),
+                None => ("Service temporarily overloaded".to_string(), None),
+            };
+            return (
+                code,
+                Json(ErrorMessage {
+                    message,
+                    // Not map_error_code_to_error_type: when the configured
+                    // overload status is also 429, that helper returns "Overloaded".
+                    error_type: "Too Many Requests".to_string(),
+                    code: code.as_u16(),
+                    details,
+                    context_length: None,
+                    metric_error_type: None,
                 }),
             );
         }
@@ -1060,7 +1095,7 @@ impl ErrorMessage {
             return response;
         }
 
-        // Check for ResourceExhausted anywhere in the error chain → HTTP 529
+        // Worker or engine overload. Router admission refusals returned above.
         if dynamo_error::request_was_rejected(err.as_ref()) {
             return ErrorMessage::sanitized_with_details(
                 SanitizedError::Overloaded,
@@ -1455,7 +1490,7 @@ fn runtime_lora_selection(
 
 fn engine_error_response(error: anyhow::Error, runtime_lora: bool, message: &str) -> ErrorResponse {
     if !runtime_lora
-        || find_queue_rejection_in_chain(error.as_ref()).is_some()
+        || router_admission_rejected(error.as_ref())
         || dynamo_error::queue_deadline_error(error.as_ref()).is_some()
     {
         return ErrorMessage::from_anyhow(error, message);
@@ -8970,7 +9005,7 @@ mod tests {
 
         // A rank's refusal as the last failure recorded, as the routing host
         // records it, for a request migration has no untried worker left for:
-        // the exhaustion error is an overload too.
+        // the exhaustion error is a pool refusal, so it is 429.
         let migration =
             dynamo_frontend_protocols::request_state::migration::MigrationState::default();
         migration.record_failure(
@@ -8982,8 +9017,8 @@ mod tests {
         let exhausted = migration.exhausted_error().expect("a failure was recorded");
         assert_eq!(exhausted.error_type(), ErrorType::ResourceExhausted);
         let response = ErrorMessage::from_anyhow(anyhow::anyhow!(exhausted), BACKUP_ERROR_MESSAGE);
-        assert_eq!(response.0.as_u16(), 529);
-        assert_eq!(response.1.error_type, "Overloaded");
+        assert_eq!(response.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.1.error_type, "Too Many Requests");
     }
 
     #[test]
@@ -10056,7 +10091,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_rejection_maps_to_structured_http_529() {
+    fn queue_rejection_maps_to_structured_http_429() {
         use dynamo_admission::host::{QueueLimitKind, QueueRejection};
 
         let rejection = QueueRejection {
@@ -10068,9 +10103,9 @@ mod tests {
         let response =
             ErrorMessage::from_anyhow(anyhow::Error::new(rejection), BACKUP_ERROR_MESSAGE);
 
-        assert_eq!(response.0.as_u16(), 529);
-        assert_eq!(response.1.code, 529);
-        assert_eq!(response.1.error_type, "Overloaded");
+        assert_eq!(response.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.1.code, 429);
+        assert_eq!(response.1.error_type, "Too Many Requests");
         assert_eq!(
             response.1.details.as_deref(),
             Some(&serde_json::json!({
@@ -10080,6 +10115,36 @@ mod tests {
                 "limit": 1024,
             }))
         );
+    }
+
+    #[test]
+    fn router_admission_reasons_map_to_http_429() {
+        use dynamo_runtime::error::{ErrorReason, ErrorType as DynamoErrorType};
+
+        for (error_type, reason) in [
+            (
+                DynamoErrorType::ResourceExhausted,
+                "router.admission_rejected",
+            ),
+            (
+                DynamoErrorType::WorkerOverloaded,
+                "router.pinned_worker_overloaded",
+            ),
+        ] {
+            let error: anyhow::Error = DynamoError::builder()
+                .error_type(error_type)
+                .reason(ErrorReason::new(reason).unwrap())
+                .message("internal detail")
+                .build()
+                .into();
+            assert!(router_admission_rejected(error.as_ref()), "{reason}");
+
+            let response = ErrorMessage::from_anyhow(error, BACKUP_ERROR_MESSAGE);
+            assert_eq!(response.0, StatusCode::TOO_MANY_REQUESTS, "{reason}");
+            assert_eq!(response.1.code, 429);
+            assert_eq!(response.1.error_type, "Too Many Requests");
+            assert_eq!(response.1.message, "Service temporarily overloaded");
+        }
     }
 
     #[test]
@@ -10107,7 +10172,7 @@ mod tests {
         };
         let error = anyhow::Error::new(rejection).context("opaque:///private?token=secret");
         let response = engine_error_response(error, true, "failed");
-        assert_eq!(response.0, overload_status_code());
+        assert_eq!(response.0, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(
             response.1.details.as_deref(),
             Some(&serde_json::json!({

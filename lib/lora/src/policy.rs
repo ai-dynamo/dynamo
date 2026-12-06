@@ -141,6 +141,10 @@ impl RequestPolicy {
         if candidates.is_empty() {
             return Err(DynamoError::builder()
                 .error_type(ErrorType::ResourceExhausted)
+                .reason(
+                    dynamo_error::ErrorReason::new("router.admission_rejected")
+                        .expect("registered router admission reason"),
+                )
                 .message(format!(
                     "All eligible LoRA workers are overloaded (lora={name})"
                 ))

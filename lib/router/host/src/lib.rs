@@ -589,6 +589,19 @@ fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyho
             dynamo_runtime::error::ErrorReason::new("router.queue_deadline_exceeded")
                 .expect("registered queue deadline reason"),
         )
+    } else if error_type == ErrorType::ResourceExhausted {
+        error.reason(
+            dynamo_runtime::error::ErrorReason::new("router.admission_rejected")
+                .expect("registered router admission reason"),
+        )
+    } else if error_type == ErrorType::WorkerOverloaded {
+        // A router refusal too, so the client gets 429 if it is not migrated.
+        // Unlike router.admission_rejected this stays migratable: a session
+        // affinity pin can still move to another worker.
+        error.reason(
+            dynamo_runtime::error::ErrorReason::new("router.pinned_worker_overloaded")
+                .expect("registered pinned worker overload reason"),
+        )
     } else {
         error
     };
@@ -2073,6 +2086,22 @@ mod tests {
             .expect("overloaded workers should produce a DynamoError");
 
         assert_eq!(dynamo_error.error_type(), ErrorType::ResourceExhausted);
+    }
+
+    #[test]
+    fn router_overload_refusals_carry_admission_reasons() {
+        let error = map_scheduler_error(KvSchedulerError::AllEligibleWorkersOverloaded);
+        let dynamo_error = error.downcast_ref::<DynamoError>().unwrap();
+        assert_eq!(dynamo_error.reason().as_str(), "router.admission_rejected");
+        assert!(!crate::migration::is_migratable(error.as_ref()));
+
+        let error = map_scheduler_error(KvSchedulerError::PinnedWorkerOverloaded { worker_id: 7 });
+        let dynamo_error = error.downcast_ref::<DynamoError>().unwrap();
+        assert_eq!(
+            dynamo_error.reason().as_str(),
+            "router.pinned_worker_overloaded"
+        );
+        assert!(crate::migration::is_migratable(error.as_ref()));
     }
 
     #[test]
