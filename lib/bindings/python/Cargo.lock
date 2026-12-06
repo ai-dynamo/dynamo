@@ -3566,6 +3566,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dynamo-backend-common",
+ "dynamo-runtime",
  "dynamo-sidecar-common",
  "dynamo-vllm",
 ]
