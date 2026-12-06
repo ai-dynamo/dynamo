@@ -15,7 +15,7 @@ import tempfile
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, nullcontext
 from dataclasses import replace
@@ -126,6 +126,12 @@ from .engine_generate import (
     response_mm_placeholders,
 )
 from .engine_monitor import VllmEngineMonitor
+from .lora_lifecycle import (
+    AdminLoRALoadTransaction,
+    run_admin_lora_discovery_mutation,
+    run_admin_lora_engine_mutation,
+    run_lora_mutation,
+)
 from .lora_state import LoRAState
 from .multimodal_utils.custom_encoder import (
     AsyncVisionEncoder,
@@ -770,9 +776,11 @@ def build_sampling_params(
         sampling_params.prompt_logprobs = prompt_logprobs
         explicit_cache_setting = sampling_options.get(
             "skip_reading_prefix_cache",
-            extra_args.get("skip_reading_prefix_cache")
-            if isinstance(extra_args, dict)
-            else None,
+            (
+                extra_args.get("skip_reading_prefix_cache")
+                if isinstance(extra_args, dict)
+                else None
+            ),
         )
         sampling_params.skip_reading_prefix_cache = (
             True if explicit_cache_setting is None else explicit_cache_setting
@@ -1178,6 +1186,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             config.artifact_router_profile
         )
         self._lora_state = LoRAState()
+        self._lora_capacity: int | None = None
         # Adapters known to have been handed to vLLM. Prefill registration is
         # metadata-only, but vLLM activates a prefill adapter lazily when an
         # inference request supplies its LoRARequest.
@@ -2428,93 +2437,96 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         message = str(error).lower()
         return "not loaded" in message or "not found" in message
 
-    async def _restore_lora(
-        self, lora_name: str, old_info: LoRAInfo, in_place: bool
-    ) -> None:
-        """Reload the previous checkpoint after a failed swap, or forget the adapter."""
-        try:
-            async with self._pause_lock:
-                # vLLM loads the old checkpoint before replacing whatever the
-                # failed swap left under the ID.
-                await self.engine_client.add_lora(
-                    LoRARequest(
-                        lora_name=lora_name,
-                        lora_int_id=old_info.id,
-                        lora_path=old_info.path,
-                        load_inplace=True,
-                    )
+    async def _restore_in_place_lora(self, lora_name: str, old_info: LoRAInfo) -> None:
+        """Restore the original path only after a positive engine acknowledgement."""
+        _, restored, error = await run_admin_lora_engine_mutation(
+            self._pause_lock,
+            lambda: self.engine_client.add_lora(
+                LoRARequest(
+                    lora_name=lora_name,
+                    lora_int_id=old_info.id,
+                    lora_path=old_info.path,
+                    load_inplace=True,
                 )
+            ),
+            finish_on_cancel=True,
+        )
+        if error is None and restored is True:
             self._engine_loaded_loras.add(lora_name)
             return
-        except Exception as e:
-            logger.exception(f"Rollback failed for LoRA {lora_name}: {e}")
-        try:
-            async with self._pause_lock:
-                # vLLM rejects most bad checkpoints before touching the old one.
-                if in_place and old_info.id in await self.engine_client.list_loras():
-                    return
-                await self.engine_client.remove_lora(old_info.id)
-        except Exception as e:
-            logger.exception(f"Failed to clear LoRA {lora_name} from the engine: {e}")
-        self._lora_state.loaded_loras.pop(lora_name, None)
-        self._engine_loaded_loras.discard(lora_name)
+        await self._withdraw_quarantined_lora(lora_name, old_info.id)
 
     def _max_cpu_loras(self) -> int:
         """Return how many adapters vLLM caches before evicting one."""
         engine_args = self.config.engine_args
         return getattr(engine_args, "max_cpu_loras", None) or engine_args.max_loras
 
-    async def _swap_lora_in_place(
-        self, lora_name: str, lora_uri: str, old_info: LoRAInfo
+    def _in_place_capacity_error(self, lora_name: str) -> dict[str, Any] | None:
+        max_cpu_loras = self._max_cpu_loras()
+        if len(self._lora_state.loaded_loras) <= max_cpu_loras:
+            return None
+        return {
+            "status": "error",
+            "message": (
+                "load_inplace requires every LoRA adapter to fit "
+                f"in vLLM's CPU LoRA cache (--max-cpu-loras {max_cpu_loras})"
+            ),
+            "lora_name": lora_name,
+        }
+
+    async def _apply_lora_in_place(
+        self, lora_name: str, lora_path: str, old_info: LoRAInfo
     ) -> dict[str, Any]:
-        """Replace a loaded adapter's weights under its in-flight requests.
+        lora_id = old_info.id
 
-        Keeps the prefix cache: vLLM keys it by checkpoint path, and callers
-        salt the KV router's cache per version.
-        """
-        # vLLM reloads an evicted adapter from the running request's path,
-        # which is still the old one: swap only if nothing can be evicted.
-        async with self._lora_capacity_guard:
-            max_cpu_loras = self._max_cpu_loras()
-            if len(self._lora_state.loaded_loras) > max_cpu_loras:
-                return {
-                    "status": "error",
-                    "message": (
-                        "load_inplace requires every LoRA adapter to fit "
-                        f"in vLLM's CPU LoRA cache (--max-cpu-loras {max_cpu_loras})"
-                    ),
-                    "lora_name": lora_name,
-                }
+        async def apply():
+            # No await before submitting the RPC: reserve the current paths
+            # against concurrent admissions once pause has been acquired.
+            if capacity_error := self._in_place_capacity_error(lora_name):
+                return capacity_error
             self._lora_state.mark_stale_path_requests(lora_name)
-
-        logger.info(f"Downloading LoRA adapter: {lora_name} from {lora_uri}")
-        path_ok, lora_path_or_error = await self._resolve_lora_source_path(lora_uri)
-        if not path_ok:
-            return {"status": "error", "message": lora_path_or_error}
-        lora_path = lora_path_or_error
-        lora_id = lora_name_to_id(lora_name)
-
-        # A metadata-only prefill registration has no engine weights to replace.
-        if lora_name in self._engine_loaded_loras:
-            try:
-                async with self._pause_lock:
-                    await self.engine_client.add_lora(
-                        LoRARequest(
-                            lora_name=lora_name,
-                            lora_int_id=lora_id,
-                            lora_path=lora_path,
-                            load_inplace=True,
-                        )
+            # A metadata-only prefill registration has no weights to replace.
+            if lora_name in self._engine_loaded_loras:
+                added = await self.engine_client.add_lora(
+                    LoRARequest(
+                        lora_name=lora_name,
+                        lora_int_id=lora_id,
+                        lora_path=lora_path,
+                        load_inplace=True,
                     )
-            except Exception as e:
-                await self._restore_lora(lora_name, old_info, in_place=True)
-                return {
-                    "status": "error",
-                    "message": f"Failed to add LoRA '{lora_name}': {e}",
-                    "lora_name": lora_name,
-                }
+                )
+                if added is not True:
+                    raise RuntimeError("vLLM rejected the in-place LoRA swap")
+            return True
+
+        cancelled, applied, error = await run_admin_lora_engine_mutation(
+            self._pause_lock, apply
+        )
+        if error is not None:
+            if isinstance(error, TimeoutError):
+                await self._withdraw_quarantined_lora(lora_name, lora_id)
+            else:
+                restore_cancelled, _, restore_error = await run_lora_mutation(
+                    self._restore_in_place_lora(lora_name, old_info)
+                )
+                cancelled = cancelled or restore_cancelled
+                if restore_error is not None:
+                    raise restore_error
+            if cancelled:
+                raise asyncio.CancelledError
+            return {
+                "status": "error",
+                "message": f"Failed to add LoRA '{lora_name}': {error}",
+                "lora_name": lora_name,
+            }
+        if applied is not True:
+            if cancelled:
+                raise asyncio.CancelledError
+            return cast(dict[str, Any], applied)
 
         self._lora_state.loaded_loras[lora_name] = LoRAInfo(id=lora_id, path=lora_path)
+        if cancelled:
+            raise asyncio.CancelledError
         logger.info(
             f"Successfully hot-swapped LoRA adapter in place: {lora_name} "
             f"with ID {lora_id}"
@@ -2526,6 +2538,164 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             "lora_id": lora_id,
             "hot_swap": True,
         }
+
+    def _quarantine_admin_lora(self, lora_name: str, lora_id: int) -> None:
+        # A late RPC can still change this ID. A list result cannot verify the
+        # checkpoint path or residency on every data-parallel engine.
+        self._lora_state.rollback_reserved_ids.add(lora_id)
+        self._lora_state.uncertain_engine_lora_ids.add(lora_id)
+        self._lora_state.loaded_loras.pop(lora_name, None)
+        self._engine_loaded_loras.discard(lora_name)
+        # A different ID for the same name could still reuse its cached KV.
+        self._lora_state.admin_quarantined_loras[lora_name] = lora_id
+        logger.error(
+            "Quarantining LoRA engine ID %s after an uncertain mutation", lora_id
+        )
+
+    async def _withdraw_quarantined_lora(self, lora_name: str, lora_id: int) -> None:
+        self._quarantine_admin_lora(lora_name, lora_id)
+        self._lora_state.discovery_uncertain_loras.add(lora_name)
+        cancelled, error = await self._reconcile_uncertain_lora_discovery(
+            lora_name, None
+        )
+        if cancelled:
+            raise asyncio.CancelledError
+        if error is not None:
+            logger.warning("Failed to withdraw quarantined LoRA %s", lora_name)
+
+    async def _rollback_admin_lora_engine(
+        self,
+        lora_name: str,
+        old_info: LoRAInfo | None,
+        *,
+        old_engine_loaded: bool,
+        remove_lora_id: int | None,
+    ) -> tuple[bool, BaseException | None]:
+        """Remove a candidate adapter and restore the previous engine state."""
+        cancellation_requested = False
+        failure: BaseException | None = None
+        remove_failed = False
+        if remove_lora_id is not None:
+            cancelled, _removed, error = await run_admin_lora_engine_mutation(
+                self._pause_lock,
+                lambda: self.engine_client.remove_lora(remove_lora_id),
+                finish_on_cancel=True,
+            )
+            cancellation_requested = cancellation_requested or cancelled
+            if error is not None and not (
+                isinstance(error, Exception) and self._is_lora_not_loaded_error(error)
+            ):
+                failure = error
+                remove_failed = True
+                self._lora_state.rollback_reserved_ids.add(remove_lora_id)
+                self._lora_state.uncertain_engine_lora_ids.add(remove_lora_id)
+                if isinstance(error, TimeoutError):
+                    self._quarantine_admin_lora(lora_name, remove_lora_id)
+                logger.error(
+                    "Quarantining LoRA engine ID %s after failed rollback removal",
+                    remove_lora_id,
+                )
+            else:
+                self._lora_state.rollback_reserved_ids.discard(remove_lora_id)
+                self._lora_state.uncertain_engine_lora_ids.discard(remove_lora_id)
+            self._engine_loaded_loras.discard(lora_name)
+
+        if (
+            old_engine_loaded
+            and old_info is not None
+            and not (remove_failed and remove_lora_id == old_info.id)
+        ):
+            cancelled, restored, error = await run_admin_lora_engine_mutation(
+                self._pause_lock,
+                lambda: self.engine_client.add_lora(
+                    LoRARequest(
+                        lora_name=lora_name,
+                        lora_int_id=old_info.id,
+                        lora_path=old_info.path,
+                    )
+                ),
+                finish_on_cancel=True,
+            )
+            cancellation_requested = cancellation_requested or cancelled
+            if error is not None:
+                failure = error
+                self._lora_state.rollback_reserved_ids.add(old_info.id)
+                self._lora_state.uncertain_engine_lora_ids.add(old_info.id)
+                if isinstance(error, TimeoutError):
+                    self._quarantine_admin_lora(lora_name, old_info.id)
+                logger.error(
+                    "Quarantining LoRA engine ID %s after failed rollback restore",
+                    old_info.id,
+                )
+                self._engine_loaded_loras.discard(lora_name)
+            elif restored is not True:
+                failure = RuntimeError("vLLM rejected the rollback adapter")
+                self._lora_state.rollback_reserved_ids.add(old_info.id)
+                self._lora_state.uncertain_engine_lora_ids.add(old_info.id)
+                logger.error(
+                    "Quarantining LoRA engine ID %s after rejected rollback restore",
+                    old_info.id,
+                )
+                self._engine_loaded_loras.discard(lora_name)
+            else:
+                self._engine_loaded_loras.add(lora_name)
+                self._lora_state.rollback_reserved_ids.discard(old_info.id)
+                self._lora_state.uncertain_engine_lora_ids.discard(old_info.id)
+
+        if failure is None and old_info is not None:
+            self._lora_state.loaded_loras[lora_name] = old_info
+        else:
+            self._lora_state.loaded_loras.pop(lora_name, None)
+
+        return cancellation_requested, failure
+
+    async def _reconcile_uncertain_lora_discovery(
+        self, lora_name: str, old_info: LoRAInfo | None
+    ) -> tuple[bool, BaseException | None]:
+        """Make an ambiguous prior discovery mutation definitive before loading."""
+        if lora_name not in self._lora_state.discovery_uncertain_loras:
+            return False, None
+
+        async def operation():
+            if old_info is None:
+                await self._unregister_lora_discovery(lora_name)
+            else:
+                await self._register_lora_discovery(lora_name, old_info.id)
+
+        cancelled, _result, error = await self._mutate_admin_discovery(
+            lora_name, operation
+        )
+        if error is None:
+            self._lora_state.discovery_uncertain_loras.discard(lora_name)
+        return cancelled, error
+
+    async def _mutate_admin_discovery(
+        self, lora_name: str, operation: Callable[[], Awaitable[Any]]
+    ) -> tuple[bool, Any | None, BaseException | None]:
+        return await run_admin_lora_discovery_mutation(
+            self._lora_state.pending_admin_discovery, lora_name, operation
+        )
+
+    async def _reserve_admin_lora_slot(
+        self, lora_name: str, lora_capacity: int | None
+    ) -> int | None:
+        """Reserve a bounded engine ID and placeholder for a new admin adapter."""
+        async with self._lora_capacity_guard:
+            if lora_capacity is None and self._lora_state.has_stale_path_requests():
+                lora_capacity = self._max_cpu_loras()
+            occupied_slots = len(self._lora_state.loaded_loras) + len(
+                self._lora_state.uncertain_engine_lora_ids.union(
+                    self._lora_state.admin_quarantined_loras.values()
+                )
+            )
+            if lora_capacity is not None and occupied_slots >= lora_capacity:
+                return None
+            lora_id = self._lora_state.allocate_lora_id(
+                lora_name, lora_name_to_id(lora_name)
+            )
+            self._lora_state.admin_reserved_ids[lora_name] = lora_id
+            self._lora_state.loaded_loras[lora_name] = LoRAInfo(id=-1, path="")
+            return lora_id
 
     def _get_lora_lock(self, lora_name: str) -> asyncio.Lock:
         """Get/create the per-LoRA lock without eagerly allocating a new lock each call."""
@@ -2709,17 +2879,46 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             self._track_lora_request_activation(admitted_lora_request)
             self._lora_state.begin_request(admitted_lora_request.lora_name)
 
-        engine_generator = create_generator(admitted_lora_request)
+        engine_generator = None
+        generation_cancelled = False
+        generation_failed = False
         try:
+            engine_generator = create_generator(admitted_lora_request)
             async for result in engine_generator:
                 yield result
+        except asyncio.CancelledError:
+            generation_cancelled = True
+            raise
+        except BaseException:
+            generation_failed = True
+            raise
         finally:
-            try:
-                close = getattr(engine_generator, "aclose", None)
-                if close is not None:
-                    await close()
-            finally:
-                self._lora_state.end_request(admitted_lora_request.lora_name)
+
+            async def finish_admission():
+                try:
+                    close = getattr(engine_generator, "aclose", None)
+                    if close is not None:
+                        await close()
+                finally:
+                    self._lora_state.end_request(admitted_lora_request.lora_name)
+
+            release_cancelled, _released, release_error = await run_lora_mutation(
+                finish_admission()
+            )
+            if generation_cancelled or release_cancelled:
+                if release_error is not None:
+                    logger.error(
+                        "Failed to release active LoRA lease during cancellation: %s",
+                        release_error,
+                    )
+                raise asyncio.CancelledError
+            if release_error is not None and generation_failed:
+                logger.error(
+                    "Failed to release active LoRA lease after generation failure (%s)",
+                    type(release_error).__name__,
+                )
+            elif release_error is not None:
+                raise release_error
 
     def _preload_lora_into_engine(self) -> bool:
         """Whether lifecycle registration should eagerly activate the adapter.
@@ -2749,308 +2948,83 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         a new URI. With ``load_inplace``, the swap reloads the weights under
         in-flight requests instead of waiting for them to drain, and keeps the
         prefix cache (callers isolate it, e.g. with ``cache_salt``).
+        Other hot swaps reset the prefix cache only when the checkpoint path
+        stays the same. KV blocks held by other requests can prevent a reset.
+        Pause generation with ``mode=abort`` or drain the worker before retrying.
         """
         try:
             try:
                 load_request = require_lora_load_request(request)
-            except RLAdminValidationError as e:
-                yield {"status": "error", "message": str(e)}
+            except RLAdminValidationError as error:
+                yield {"status": "error", "message": str(error)}
                 return
             lora_name, lora_uri = load_request.lora_name, load_request.uri
 
-            # Debug: Log the incoming request
-            logger.debug(f"load_lora request keys: {list(request.keys())}")
-            logger.debug(f"load_lora request: {request}")
+            logger.debug("load_lora request keys: %s", list(request.keys()))
+            logger.debug("load_lora request: %s", request)
 
-            # Serialize load/unload operations per lora_name.
-            lock = self._get_lora_lock(lora_name)
+            response = await self._load_admin_lora(
+                lora_name, lora_uri, load_inplace=load_request.load_inplace
+            )
+            yield response
+        except Exception as error:
+            logger.exception("Failed to load LoRA adapter: %s", error)
+            yield {"status": "error", "message": str(error)}
+
+    async def _load_admin_lora(
+        self, lora_name: str, lora_uri: str, *, load_inplace: bool
+    ) -> dict[str, Any]:
+        lock = self._get_lora_lock(lora_name)
+        resolved_source = None
+        while True:
             async with lock:
-                capacity_reserved = False
-                committed_lora_info = False
-                try:
-                    old_info = self._lora_state.loaded_loras.get(lora_name)
-                    hot_swap_enabled = env_bool("DYN_LORA_HOTSWAP_ENABLED")
-                    is_hot_swap = old_info is not None and hot_swap_enabled
-                    old_engine_loaded = lora_name in self._engine_loaded_loras
-
-                    if old_info is not None and not hot_swap_enabled:
-                        logger.info(
-                            f"LoRA adapter already loaded: {lora_name} "
-                            f"with ID {old_info.id}"
-                        )
-                        yield {
-                            "status": "success",
-                            "message": f"LoRA adapter '{lora_name}' already loaded",
-                            "lora_name": lora_name,
-                            "lora_id": old_info.id,
-                            "hot_swap": False,
-                        }
-                        return
-
-                    if old_info is not None and load_request.load_inplace:
-                        yield await self._swap_lora_in_place(
-                            lora_name, lora_uri, old_info
-                        )
-                        return
-
-                    # Guard capacity check: serialize new adapter loads to prevent two
-                    # concurrent loads from both observing capacity below limit and proceeding.
-                    if old_info is None:
-                        async with self._lora_capacity_guard:
-                            lora_capacity = getattr(self, "_lora_capacity", None)
-                            if (
-                                lora_capacity is None
-                                and self._lora_state.has_stale_path_requests()
-                            ):
-                                lora_capacity = self._max_cpu_loras()
-                            if (
-                                lora_capacity is not None
-                                and len(self._lora_state.loaded_loras) >= lora_capacity
-                            ):
-                                yield {
-                                    "status": "error",
-                                    "message": (
-                                        "LoRA capacity exceeded: "
-                                        f"at most {lora_capacity} adapter(s) may be loaded"
-                                    ),
-                                    "lora_name": lora_name,
-                                }
-                                return
-                            # Reserve a capacity slot with placeholder (will be replaced below).
-                            self._lora_state.loaded_loras[lora_name] = LoRAInfo(
-                                id=-1, path=""
+                old_info = self._lora_state.loaded_loras.get(lora_name)
+                if (
+                    old_info is not None
+                    and env_bool("DYN_LORA_HOTSWAP_ENABLED")
+                    and not self._lora_state.is_runtime_managed(lora_name)
+                ):
+                    if load_inplace:
+                        if capacity_error := self._in_place_capacity_error(lora_name):
+                            return capacity_error
+                        if resolved_source is not None:
+                            path_ok, path = resolved_source
+                            if not path_ok:
+                                return {"status": "error", "message": path}
+                            (
+                                cancelled,
+                                error,
+                            ) = await self._reconcile_uncertain_lora_discovery(
+                                lora_name, old_info
                             )
-                            capacity_reserved = True
-
-                    logger.info(
-                        f"Downloading LoRA adapter: {lora_name} from {lora_uri}"
-                    )
-                    path_ok, lora_path_or_error = await self._resolve_lora_source_path(
-                        lora_uri
-                    )
-                    if not path_ok:
-                        if capacity_reserved:
-                            self._lora_state.loaded_loras.pop(lora_name, None)
-                        yield {
-                            "status": "error",
-                            "message": lora_path_or_error,
-                        }
-                        return
-
-                    lora_path = lora_path_or_error
-                    logger.debug(f"LoRA downloaded to: {lora_path}")
-
-                    # Generate deterministic ID from lora_name before using it
-                    lora_id = lora_name_to_id(lora_name)
-
-                    if is_hot_swap and old_info is not None and old_engine_loaded:
-                        try:
-                            async with self._pause_lock:
-                                if getattr(
-                                    self, "_paused", False
-                                ) and self._lora_state.active_requests.get(
-                                    lora_name, 0
-                                ):
-                                    raise RuntimeError(
-                                        f"Cannot hot-swap LoRA '{lora_name}' while generation "
-                                        "is paused with active requests; resume generation or "
-                                        "abort the requests first"
-                                    )
-                            await self._lora_state.wait_until_idle(lora_name)
-                            async with self._pause_lock:
-                                await self.engine_client.remove_lora(old_info.id)
-                            self._engine_loaded_loras.discard(lora_name)
-                        except Exception as e:
-                            if capacity_reserved:
-                                self._lora_state.loaded_loras.pop(lora_name, None)
-                            logger.error(
-                                f"Failed to remove existing LoRA '{lora_name}' "
-                                f"before hot-swap: {e}"
+                            if cancelled:
+                                raise asyncio.CancelledError
+                            if error is not None:
+                                raise error
+                            return await self._apply_lora_in_place(
+                                lora_name, path, old_info
                             )
-                            yield {
-                                "status": "error",
-                                "message": (
-                                    f"Failed to remove existing LoRA '{lora_name}' "
-                                    f"before hot-swap: {e}"
-                                ),
-                                "lora_name": lora_name,
-                            }
-                            return
+                    needs_download = resolved_source is None
+                else:
+                    needs_download = False
+                if not needs_download:
+                    result = await AdminLoRALoadTransaction(
+                        self, lora_name, lora_uri
+                    ).run(resolved_source)
+                    break
 
-                    # Initial prefill registration is metadata-only. A hot
-                    # swap must still replace any lazily activated old adapter
-                    # atomically before the prefix cache is reset.
-                    preload_into_engine = (
-                        self._preload_lora_into_engine() or is_hot_swap
-                    )
-                    if preload_into_engine:
-                        try:
-                            async with self._pause_lock:
-                                await self.engine_client.add_lora(
-                                    LoRARequest(
-                                        lora_name=lora_name,
-                                        lora_int_id=lora_id,
-                                        lora_path=lora_path,
-                                    )
-                                )
-                            self._engine_loaded_loras.add(lora_name)
-                        except Exception as e:
-                            if (
-                                is_hot_swap
-                                and old_info is not None
-                                and old_engine_loaded
-                            ):
-                                await self._restore_lora(
-                                    lora_name, old_info, in_place=False
-                                )
-                            else:
-                                # For new loads that weren't hot-swap, clean up reservation
-                                if capacity_reserved:
-                                    self._lora_state.loaded_loras.pop(lora_name, None)
-                            yield {
-                                "status": "error",
-                                "message": f"Failed to add LoRA '{lora_name}': {e}",
-                                "lora_name": lora_name,
-                            }
-                            return
+            # Keep serving the current LoRA while the replacement downloads.
+            logger.info("Downloading LoRA adapter: %s", lora_name)
+            resolved_source = await self._resolve_lora_source_path(lora_uri)
 
-                    # Insert or update the real LoRA info (replaces placeholder if reserved).
-                    self._lora_state.loaded_loras[lora_name] = LoRAInfo(
-                        id=lora_id, path=lora_path
-                    )
-                    committed_lora_info = True
-                    logger.info(
-                        f"Successfully {'hot-swapped' if is_hot_swap else 'loaded'} "
-                        f"LoRA adapter: {lora_name} with ID {lora_id}"
-                    )
-
-                    if is_hot_swap:
-                        try:
-                            async with self._pause_lock:
-                                await self.engine_client.reset_prefix_cache()
-                        except Exception as e:
-                            # The new adapter is already active in the engine, but
-                            # the prefix cache still holds entries computed under
-                            # the old adapter and could be reused incorrectly.
-                            # Roll the ENGINE back to old_info (remove new, re-add
-                            # old) so engine state and our tracking stay consistent
-                            # — a metadata-only rollback would leave the new adapter
-                            # live while we report/route the old one (codex).
-                            rolled_back = "tracking only"
-                            if old_info is not None:
-                                try:
-                                    if preload_into_engine:
-                                        async with self._pause_lock:
-                                            await self.engine_client.remove_lora(
-                                                lora_id
-                                            )
-                                        self._engine_loaded_loras.discard(lora_name)
-                                    if old_engine_loaded:
-                                        async with self._pause_lock:
-                                            await self.engine_client.add_lora(
-                                                LoRARequest(
-                                                    lora_name=lora_name,
-                                                    lora_int_id=old_info.id,
-                                                    lora_path=old_info.path,
-                                                )
-                                            )
-                                        self._engine_loaded_loras.add(lora_name)
-                                    self._lora_state.loaded_loras[lora_name] = old_info
-                                    rolled_back = (
-                                        "engine+tracking"
-                                        if old_engine_loaded
-                                        else "tracking only"
-                                    )
-                                except Exception as rollback_error:
-                                    # Engine is in an indeterminate adapter state;
-                                    # drop tracking so we never claim a clean swap.
-                                    self._lora_state.loaded_loras.pop(lora_name, None)
-                                    logger.exception(
-                                        f"LoRA '{lora_name}' hot-swap engine "
-                                        f"rollback failed: {rollback_error}"
-                                    )
-                            else:
-                                self._lora_state.loaded_loras.pop(lora_name, None)
-                            logger.error(
-                                f"LoRA '{lora_name}' hot-swap rolled back "
-                                f"({rolled_back}): prefix cache reset failed: {e}"
-                            )
-                            yield {
-                                "status": "error",
-                                "message": (
-                                    f"LoRA '{lora_name}' hot-swap aborted; prefix "
-                                    f"cache reset failed: {e}"
-                                ),
-                                "lora_name": lora_name,
-                                "lora_id": lora_id,
-                            }
-                            return
-
-                    if not is_hot_swap:
-                        try:
-                            await self._register_lora_discovery(lora_name, lora_id)
-                            logger.info(
-                                f"Successfully published LoRA '{lora_name}' ModelDeploymentCard"
-                            )
-                        except Exception as e:
-                            logger.exception(
-                                f"Failed to publish LoRA {lora_name} ModelDeploymentCard: {e}"
-                            )
-
-                            # Roll back engine state when this worker preloaded;
-                            # prefill only needs to discard the cached metadata.
-                            try:
-                                if preload_into_engine:
-                                    logger.debug(
-                                        f"Rolling back: removing LoRA '{lora_name}' from engine"
-                                    )
-                                    async with self._pause_lock:
-                                        await self.engine_client.remove_lora(lora_id)
-                                    self._engine_loaded_loras.discard(lora_name)
-                                self._lora_state.loaded_loras.pop(lora_name, None)
-                                logger.debug(
-                                    f"Successfully rolled back LoRA '{lora_name}'"
-                                )
-                            except Exception as rollback_error:
-                                logger.exception(
-                                    f"Failed to rollback LoRA {lora_name}: {rollback_error}"
-                                )
-
-                            # Return error status since registration failed
-                            yield {
-                                "status": "error",
-                                "message": f"Failed to register LoRA '{lora_name}' in discovery registry: {str(e)}",
-                                "lora_name": lora_name,
-                            }
-                            return
-
-                    yield {
-                        "status": "success",
-                        "message": (
-                            f"LoRA adapter '{lora_name}' "
-                            f"{'hot-swapped' if is_hot_swap else 'loaded'} successfully"
-                        ),
-                        "lora_name": lora_name,
-                        "lora_id": lora_id,
-                        "hot_swap": is_hot_swap,
-                    }
-                except Exception as e:
-                    # Catch unexpected exceptions (e.g., from lora_name_to_id, engine calls)
-                    # and clean up the capacity reservation to prevent ghost entries.
-                    if capacity_reserved:
-                        self._lora_state.loaded_loras.pop(lora_name, None)
-                    logger.exception(f"Failed to load LoRA adapter: {e}")
-                    yield {"status": "error", "message": str(e)}
-                finally:
-                    # Always release placeholder reservations even when the
-                    # coroutine exits via cancellation/BaseException.
-                    if capacity_reserved and not committed_lora_info:
-                        existing = self._lora_state.loaded_loras.get(lora_name)
-                        if existing is not None and existing.id == -1:
-                            self._lora_state.loaded_loras.pop(lora_name, None)
-        except Exception as e:
-            logger.exception(f"Failed to load LoRA adapter: {e}")
-            yield {"status": "error", "message": str(e)}
+        response: dict[str, Any] = {"status": result.status, "message": result.message}
+        if result.lora_name is not None:
+            response["lora_name"] = result.lora_name
+        if result.lora_id is not None:
+            response["lora_id"] = result.lora_id
+        if result.hot_swap is not None:
+            response["hot_swap"] = result.hot_swap
+        return response
 
     async def unload_lora(self, request=None):
         """
@@ -3071,12 +3045,22 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             lock = self._get_lora_lock(lora_name)
             async with lock:
                 try:
+                    if self._lora_state.is_runtime_managed(lora_name):
+                        yield {
+                            "status": "error",
+                            "message": (
+                                "Request-time LoRA adapters cannot be unloaded through "
+                                "the admin endpoint"
+                            ),
+                        }
+                        return
+
                     # Check if the LoRA exists *after* waiting for any in-progress load.
                     lora = self._lora_state.loaded_loras.get(lora_name)
                     if lora is None:
                         yield {
                             "status": "error",
-                            "message": f"LoRA adapter '{lora_name}' not found. Available LoRAs: {list(self._lora_state.loaded_loras.keys())}",
+                            "message": f"LoRA adapter '{lora_name}' not found. Available LoRAs: {list(self._lora_state.list_lora_ids())}",
                         }
                         return
 
@@ -3104,22 +3088,62 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     # tracking state. Otherwise requests can still route here
                     # after _resolve_lora_request has forgotten the adapter and
                     # silently execute against the base model.
+                    unregister_cancelled = False
                     if self.generate_endpoint is not None:
                         logger.debug(
                             f"Unregistering LoRA '{lora_name}' ModelDeploymentCard"
                         )
-                        try:
-                            await self._unregister_lora_discovery(lora_name)
+                        (
+                            unregister_cancelled,
+                            _unregistered,
+                            unregister_error,
+                        ) = await self._mutate_admin_discovery(
+                            lora_name,
+                            lambda: self._unregister_lora_discovery(lora_name),
+                        )
+                        if unregister_error is None:
+                            self._lora_state.discovery_uncertain_loras.discard(
+                                lora_name
+                            )
                             logger.info(
                                 f"Successfully unregistered LoRA '{lora_name}' ModelDeploymentCard"
                             )
-                        except Exception as e:
-                            logger.exception(
-                                f"Failed to unregister LoRA {lora_name} ModelDeploymentCard: {e}"
+                        else:
+                            logger.error(
+                                f"Failed to unregister LoRA {lora_name} "
+                                f"ModelDeploymentCard: {unregister_error}"
                             )
+                            (
+                                register_cancelled,
+                                _registered,
+                                register_error,
+                            ) = await self._mutate_admin_discovery(
+                                lora_name,
+                                lambda: self._register_lora_discovery(
+                                    lora_name, lora_id
+                                ),
+                            )
+                            if register_error is not None:
+                                self._lora_state.discovery_uncertain_loras.add(
+                                    lora_name
+                                )
+                                logger.error(
+                                    "Failed to restore discovery for LoRA %s: %s",
+                                    lora_name,
+                                    register_error,
+                                )
+                            else:
+                                self._lora_state.discovery_uncertain_loras.discard(
+                                    lora_name
+                                )
+                            if unregister_cancelled or register_cancelled:
+                                raise asyncio.CancelledError
                             yield {
                                 "status": "error",
-                                "message": f"Failed to unregister LoRA '{lora_name}' from discovery registry: {str(e)}",
+                                "message": (
+                                    f"Failed to unregister LoRA '{lora_name}' from "
+                                    f"discovery registry: {unregister_error}"
+                                ),
                                 "lora_name": lora_name,
                             }
                             return
@@ -3132,15 +3156,89 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     # vLLM may have activated the adapter lazily for an
                     # inference request. Remove only adapters known to have
                     # reached vLLM.
+                    remove_cancelled = False
                     if lora_name in self._engine_loaded_loras:
-                        try:
-                            async with self._pause_lock:
-                                await self.engine_client.remove_lora(lora_id)
-                        except Exception as e:
-                            if not self._is_lora_not_loaded_error(e):
-                                raise
+                        (
+                            remove_cancelled,
+                            removed,
+                            remove_error,
+                        ) = await run_admin_lora_engine_mutation(
+                            self._pause_lock,
+                            lambda: self.engine_client.remove_lora(lora_id),
+                        )
+                        if isinstance(remove_error, TimeoutError):
+                            self._quarantine_admin_lora(lora_name, lora_id)
+                            if unregister_cancelled or remove_cancelled:
+                                raise asyncio.CancelledError
+                            raise remove_error
+                        if (
+                            remove_cancelled
+                            and removed is None
+                            and remove_error is None
+                        ):
+                            if self.generate_endpoint is not None:
+                                self._lora_state.discovery_uncertain_loras.add(
+                                    lora_name
+                                )
+                                await self._reconcile_uncertain_lora_discovery(
+                                    lora_name, lora
+                                )
+                            raise asyncio.CancelledError
+                        if remove_error is not None and not (
+                            isinstance(remove_error, Exception)
+                            and self._is_lora_not_loaded_error(remove_error)
+                        ):
+                            (
+                                rollback_cancelled,
+                                rollback_error,
+                            ) = await self._rollback_admin_lora_engine(
+                                lora_name,
+                                lora,
+                                old_engine_loaded=True,
+                                remove_lora_id=lora_id,
+                            )
+                            register_cancelled = False
+                            register_error = None
+                            if (
+                                rollback_error is None
+                                and self.generate_endpoint is not None
+                            ):
+                                (
+                                    register_cancelled,
+                                    _registered,
+                                    register_error,
+                                ) = await self._mutate_admin_discovery(
+                                    lora_name,
+                                    lambda: self._register_lora_discovery(
+                                        lora_name, lora_id
+                                    ),
+                                )
+                                if register_error is None:
+                                    self._lora_state.discovery_uncertain_loras.discard(
+                                        lora_name
+                                    )
+                                else:
+                                    self._lora_state.discovery_uncertain_loras.add(
+                                        lora_name
+                                    )
+                            if rollback_error is not None:
+                                self._lora_state.loaded_loras.pop(lora_name, None)
+                            if (
+                                unregister_cancelled
+                                or remove_cancelled
+                                or rollback_cancelled
+                                or register_cancelled
+                            ):
+                                raise asyncio.CancelledError
+                            failure = rollback_error or register_error or remove_error
+                            raise RuntimeError(
+                                f"Failed to remove LoRA '{lora_name}': {failure}"
+                            )
                         self._engine_loaded_loras.discard(lora_name)
                     del self._lora_state.loaded_loras[lora_name]
+                    self._lora_state.discovery_uncertain_loras.discard(lora_name)
+                    if unregister_cancelled or remove_cancelled:
+                        raise asyncio.CancelledError
 
                     logger.info(
                         f"Successfully unloaded LoRA adapter: {lora_name} with ID {lora_id}"
@@ -3770,9 +3868,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         first_token = True
         first_token_output_seen = False
         nvtx_stages = _nvtx.handler_stages(
-            "decode"
-            if self.config.disaggregation_mode == DisaggregationMode.DECODE
-            else "aggregated",
+            (
+                "decode"
+                if self.config.disaggregation_mode == DisaggregationMode.DECODE
+                else "aggregated"
+            ),
             request_id,
         )
         try:
