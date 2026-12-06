@@ -92,6 +92,7 @@ pub mod testing;
 mod thread_pool;
 mod traits;
 mod types;
+mod worker_receiver;
 
 #[cfg(test)]
 mod local_tests;
@@ -210,3 +211,4 @@ pub use types::{
     RoutingDecisionHashes, WireLowerTierMatchDetails, WireOverlapScores, WireTieredMatchDetails,
     WorkerLookupStats, WorkerTask,
 };
+pub use worker_receiver::WorkerTaskReceiver;

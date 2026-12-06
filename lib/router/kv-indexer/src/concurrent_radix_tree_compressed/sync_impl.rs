@@ -28,6 +28,14 @@ impl SyncIndexer for ConcurrentRadixTreeCompressed {
         event_receiver: flume::Receiver<WorkerTask>,
         metrics: Option<Arc<KvIndexerMetrics>>,
     ) -> anyhow::Result<()> {
+        self.worker_with_retention(event_receiver.into(), metrics)
+    }
+
+    fn worker_with_retention(
+        &self,
+        mut event_receiver: crate::WorkerTaskReceiver,
+        metrics: Option<Arc<KvIndexerMetrics>>,
+    ) -> anyhow::Result<()> {
         let mut lookup = LaneLookup::default();
         let counters = metrics.as_ref().map(|m| m.prebind());
         let mut approximate_lru = ApproximateLruLane::default();
@@ -35,18 +43,22 @@ impl SyncIndexer for ConcurrentRadixTreeCompressed {
         #[cfg(feature = "bench")]
         let mut observation = WorkerObservationState::default();
 
-        while let Ok(task) = event_receiver.recv() {
+        while let Ok((task, ttl_store)) = event_receiver.recv_for_backend() {
             match task {
                 WorkerTask::Event(event) => {
                     let kind = EventKind::of(&event.event.data);
                     let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
                     let result = self.apply_event(&mut lookup, event, counters.as_ref());
                     track(&mut resident_blocks, &lookup, worker);
+                    let applied = result.is_ok();
                     if result.is_err() {
                         tracing::warn!("Failed to apply event: {:?}", result.as_ref().err());
                     }
                     if let Some(ref c) = counters {
                         c.inc(kind, result);
+                    }
+                    if let Some(store) = ttl_store {
+                        store.complete(applied);
                     }
                 }
                 WorkerTask::EventWithAck { event, resp } => {
@@ -197,7 +209,7 @@ impl SyncIndexer for ConcurrentRadixTreeCompressed {
             }
             // Dead leaves this lane queued are unlinked while it has nothing else to do, in
             // bounded drains, so a drain never holds up the next event for long.
-            while !lookup.pending_unlinks.is_empty() && event_receiver.is_empty() {
+            while !lookup.pending_unlinks.is_empty() && event_receiver.ready_for_maintenance()? {
                 self.drain_pending_unlinks(&mut lookup, Some(IDLE_UNLINK_LIMIT));
             }
         }

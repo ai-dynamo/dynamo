@@ -212,21 +212,33 @@ impl SyncIndexer for PositionalIndexer {
         event_receiver: flume::Receiver<WorkerTask>,
         metrics: Option<Arc<KvIndexerMetrics>>,
     ) -> anyhow::Result<()> {
+        self.worker_with_retention(event_receiver.into(), metrics)
+    }
+
+    fn worker_with_retention(
+        &self,
+        mut event_receiver: crate::WorkerTaskReceiver,
+        metrics: Option<Arc<KvIndexerMetrics>>,
+    ) -> anyhow::Result<()> {
         let mut worker_blocks = FxHashMap::default();
         let counters = metrics.as_ref().map(|m| m.prebind());
         #[cfg(feature = "bench")]
         let mut observation = WorkerObservationState::default();
 
-        while let Ok(task) = event_receiver.recv() {
+        while let Ok((task, ttl_store)) = event_receiver.recv_for_backend() {
             match task {
                 WorkerTask::Event(event) => {
                     let kind = EventKind::of(&event.event.data);
                     let result = self.apply_event(&mut worker_blocks, event, counters.as_ref());
+                    let applied = result.is_ok();
                     if result.is_err() {
                         tracing::warn!("Failed to apply event: {:?}", result.as_ref().err());
                     }
                     if let Some(ref c) = counters {
                         c.inc(kind, result);
+                    }
+                    if let Some(store) = ttl_store {
+                        store.complete(applied);
                     }
                 }
                 WorkerTask::EventWithAck { event, resp } => {
