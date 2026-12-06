@@ -873,6 +873,7 @@ _EGRESS_ENV = (
     "ALL_PROXY",
     "NO_PROXY",
     "DYN_MM_ALLOW_INTERNAL",
+    "DYN_MM_ALLOW_REMOTE_URLS",
     "DYN_MM_TRUST_EGRESS_PROXY",
     "DYN_HTTP_TIMEOUT",
 )
@@ -880,7 +881,7 @@ _EGRESS_ENV = (
 
 @pytest.fixture
 def clean_egress_env(monkeypatch):
-    """No ambient proxy, internal-access opt-in, or timeout override."""
+    """No ambient proxy, URL-policy setting, or timeout override."""
     for name in _EGRESS_ENV:
         monkeypatch.delenv(name, raising=False)
 

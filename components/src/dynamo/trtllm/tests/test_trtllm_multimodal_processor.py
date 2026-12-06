@@ -410,6 +410,7 @@ async def test_client_errors_propagate(error, monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_internal_video_uses_dynamo_fetcher_when_allowed(monkeypatch) -> None:
     monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
+    monkeypatch.setenv("DYN_MM_ALLOW_REMOTE_URLS", "1")
     processor = MultimodalRequestProcessor(
         model_type="multimodal",
         model_dir="unused",
@@ -492,6 +493,7 @@ async def test_h264_video_routes_through_nvdec(monkeypatch) -> None:
     async_load_video is bypassed. Other codecs fall back to it (covered by
     test_internal_video_uses_dynamo_fetcher_when_allowed)."""
     monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
+    monkeypatch.setenv("DYN_MM_ALLOW_REMOTE_URLS", "1")
     processor = MultimodalRequestProcessor(
         model_type="multimodal",
         model_dir="unused",
@@ -1128,6 +1130,7 @@ async def test_vp9_video_reports_an_unsupported_codec_error(monkeypatch) -> None
     exact phrasing, which any version bump may reword.
     """
     monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
+    monkeypatch.setenv("DYN_MM_ALLOW_REMOTE_URLS", "1")
     processor = MultimodalRequestProcessor(
         model_type="multimodal",
         model_dir="unused",
@@ -1237,6 +1240,7 @@ async def test_video_missing_decoder_error_is_actionable(monkeypatch) -> None:
     from dynamo.common.utils.install_media_decoders import VALIDATED_SPECS
 
     monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
+    monkeypatch.setenv("DYN_MM_ALLOW_REMOTE_URLS", "1")
     processor = MultimodalRequestProcessor(
         model_type="multimodal",
         model_dir="unused",
@@ -1295,6 +1299,7 @@ async def test_video_through_an_untrusted_proxy_is_not_a_client_error(
         "ALL_PROXY",
         "NO_PROXY",
         "DYN_MM_ALLOW_INTERNAL",
+        "DYN_MM_ALLOW_REMOTE_URLS",
         "DYN_MM_TRUST_EGRESS_PROXY",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -1654,6 +1659,7 @@ _EGRESS_ENV = (
     "ALL_PROXY",
     "NO_PROXY",
     "DYN_MM_ALLOW_INTERNAL",
+    "DYN_MM_ALLOW_REMOTE_URLS",
     "DYN_MM_TRUST_EGRESS_PROXY",
     "DYN_HTTP_TIMEOUT",
 )
@@ -1678,7 +1684,7 @@ def _embedding_request(url: str) -> dict:
 
 @pytest.fixture
 def clean_egress_env(monkeypatch):
-    """No ambient proxy, internal-access opt-in, or timeout override."""
+    """No ambient proxy, URL-policy setting, or timeout override."""
     for name in _EGRESS_ENV:
         monkeypatch.delenv(name, raising=False)
 
