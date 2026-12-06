@@ -182,6 +182,7 @@ impl NvCreateChatCompletionRequest {
     /// Runs once at the HTTP boundary, so every render path reads one answer.
     /// Model-specific overrides still apply later in the default preprocessor.
     pub fn normalize_reasoning_template_args(&mut self) -> anyhow::Result<()> {
+        self.adopt_reasoning_dialects()?;
         let thinking_mode = self
             .thinking
             .as_ref()
@@ -261,6 +262,97 @@ impl NvCreateChatCompletionRequest {
         // drop it so it isn't double-shipped downstream (and so it can't be
         // re-interpreted with different precedence by the worker preprocessor).
         self.thinking = None;
+        Ok(())
+    }
+}
+
+impl NvCreateChatCompletionRequest {
+    /// Accept two top-level thinking dialects that would otherwise be rejected as
+    /// unsupported parameters: Qwen-style `enable_thinking: bool` and OpenRouter-style
+    /// `reasoning: {effort, max_tokens, enabled}`. They are folded into the standard
+    /// fields (`chat_template_args`, `thinking_token_budget`) before the thinking
+    /// controls are normalized. A standard field set by the client always wins, and a
+    /// malformed dialect value is an error rather than being dropped. Other keys of the
+    /// OpenRouter `reasoning` object (such as `exclude`) are ignored.
+    fn adopt_reasoning_dialects(&mut self) -> anyhow::Result<()> {
+        // `null` means the client set nothing, as for the standard fields.
+        let enable_thinking = self
+            .unsupported_fields
+            .remove("enable_thinking")
+            .filter(|v| !v.is_null());
+        let reasoning = self
+            .unsupported_fields
+            .remove("reasoning")
+            .filter(|v| !v.is_null());
+
+        let mut dialect_toggle = None;
+        if let Some(value) = enable_thinking {
+            let Some(on) = value.as_bool() else {
+                anyhow::bail!("`enable_thinking` must be a boolean");
+            };
+            dialect_toggle = Some(on);
+        }
+
+        let mut dialect_effort = None;
+        let mut dialect_budget = None;
+        if let Some(value) = reasoning {
+            let Some(object) = value.as_object() else {
+                anyhow::bail!(
+                    "`reasoning` must be an object with optional `effort`, `max_tokens` and `enabled`"
+                );
+            };
+            if let Some(effort) = object.get("effort").filter(|v| !v.is_null()) {
+                let Some(effort) = effort.as_str() else {
+                    anyhow::bail!("`reasoning.effort` must be a string");
+                };
+                dialect_effort = Some(effort.to_string());
+            }
+            if let Some(budget) = object.get("max_tokens").filter(|v| !v.is_null()) {
+                let Some(budget) = budget.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+                    anyhow::bail!("`reasoning.max_tokens` must be a non-negative 32-bit integer");
+                };
+                dialect_budget = Some(budget);
+            }
+            if let Some(enabled) = object.get("enabled").filter(|v| !v.is_null()) {
+                let Some(enabled) = enabled.as_bool() else {
+                    anyhow::bail!("`reasoning.enabled` must be a boolean");
+                };
+                // `enable_thinking` is the more specific spelling of the same decision.
+                // Only `enabled: false` is acted on: `true` is the default.
+                if dialect_toggle.is_none() && !enabled {
+                    dialect_toggle = Some(false);
+                }
+            }
+        }
+
+        let has_standard_toggle = self.thinking.is_some()
+            || self
+                .chat_template_args
+                .as_ref()
+                .is_some_and(|args| THINKING_KEYS.iter().any(|key| args.contains_key(*key)));
+        if let Some(on) = dialect_toggle
+            && !has_standard_toggle
+        {
+            self.chat_template_args
+                .get_or_insert_with(HashMap::new)
+                .insert("enable_thinking".to_string(), serde_json::Value::Bool(on));
+        }
+        if let Some(effort) = dialect_effort
+            && self.inner.reasoning_effort.is_none()
+        {
+            self.chat_template_args
+                .get_or_insert_with(HashMap::new)
+                .entry("reasoning_effort".to_string())
+                .and_modify(|existing| {
+                    if existing.is_null() {
+                        *existing = serde_json::Value::String(effort.clone());
+                    }
+                })
+                .or_insert(serde_json::Value::String(effort));
+        }
+        if self.thinking_token_budget.is_none() {
+            self.thinking_token_budget = dialect_budget;
+        }
         Ok(())
     }
 }
@@ -2562,6 +2654,239 @@ mod tests {
             .extract_stop_conditions()
             .expect("Failed to extract stop conditions");
         assert_eq!(stop_conditions.max_thinking_tokens, Some(16));
+    }
+
+    fn dialect_request(extra: serde_json::Value) -> NvCreateChatCompletionRequest {
+        let mut body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(body).expect("request should deserialize")
+    }
+
+    #[test]
+    fn test_dialect_requests_are_unsupported_before_normalization() {
+        // Documents why normalization must run before validation.
+        let request = dialect_request(json!({"enable_thinking": false}));
+        assert!(ValidateRequest::validate(&request).is_err());
+        let request = dialect_request(json!({"reasoning": {"effort": "low"}}));
+        assert!(ValidateRequest::validate(&request).is_err());
+    }
+
+    #[test]
+    fn test_enable_thinking_dialect_is_adopted() {
+        for on in [true, false] {
+            let mut request = dialect_request(json!({"enable_thinking": on}));
+            request.normalize_reasoning_template_args().unwrap();
+            ValidateRequest::validate(&request).expect("dialect must be accepted");
+            let args = request.chat_template_args.as_ref().unwrap();
+            assert_eq!(args.get("enable_thinking"), Some(&json!(on)));
+            assert_eq!(args.get("thinking"), Some(&json!(on)));
+            assert_eq!(
+                args.get("thinking_mode"),
+                Some(&json!(if on { "enabled" } else { "disabled" }))
+            );
+            assert!(request.unsupported_fields.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_enable_thinking_dialect_loses_to_standard_fields() {
+        let mut request = dialect_request(json!({
+            "enable_thinking": false,
+            "chat_template_args": {"enable_thinking": true}
+        }));
+        request.normalize_reasoning_template_args().unwrap();
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&json!(true)));
+        assert_eq!(args.get("thinking_mode"), Some(&json!("enabled")));
+
+        let mut request = dialect_request(json!({
+            "enable_thinking": false,
+            "chat_template_args": {"thinking": true}
+        }));
+        request.normalize_reasoning_template_args().unwrap();
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&json!(true)));
+
+        let mut request = dialect_request(json!({
+            "enable_thinking": true,
+            "thinking": {"type": "disabled"}
+        }));
+        request.normalize_reasoning_template_args().unwrap();
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn test_reasoning_effort_dialect_is_adopted() {
+        let mut request = dialect_request(json!({"reasoning": {"effort": "high"}}));
+        request.normalize_reasoning_template_args().unwrap();
+        ValidateRequest::validate(&request).expect("dialect must be accepted");
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("reasoning_effort"), Some(&json!("high")));
+        assert_eq!(args.get("enable_thinking"), Some(&json!(true)));
+
+        let mut request = dialect_request(json!({"reasoning": {"effort": "none"}}));
+        request.normalize_reasoning_template_args().unwrap();
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn test_reasoning_max_tokens_dialect_sets_thinking_budget() {
+        let mut request = dialect_request(json!({"reasoning": {"max_tokens": 512}}));
+        request.normalize_reasoning_template_args().unwrap();
+        ValidateRequest::validate(&request).expect("dialect must be accepted");
+        assert_eq!(request.thinking_token_budget, Some(512));
+        // A budget alone decides nothing about whether thinking is on.
+        assert!(request.chat_template_args.is_none());
+    }
+
+    #[test]
+    fn test_reasoning_enabled_dialect() {
+        let mut request = dialect_request(json!({"reasoning": {"enabled": false}}));
+        request.normalize_reasoning_template_args().unwrap();
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&json!(false)));
+        assert_eq!(args.get("thinking_mode"), Some(&json!("disabled")));
+
+        // `enabled: true` is the default and changes nothing.
+        let mut request = dialect_request(json!({"reasoning": {"enabled": true}}));
+        request.normalize_reasoning_template_args().unwrap();
+        assert!(request.chat_template_args.is_none());
+
+        // `enabled: false` wins over an effort in the same object.
+        let mut request =
+            dialect_request(json!({"reasoning": {"enabled": false, "effort": "high"}}));
+        request.normalize_reasoning_template_args().unwrap();
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn test_enable_thinking_outranks_reasoning_enabled() {
+        let mut request = dialect_request(json!({
+            "enable_thinking": true,
+            "reasoning": {"enabled": false}
+        }));
+        request.normalize_reasoning_template_args().unwrap();
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn test_reasoning_dialect_loses_to_standard_fields() {
+        let mut request = dialect_request(json!({
+            "reasoning_effort": "low",
+            "thinking_token_budget": 64,
+            "chat_template_args": {"enable_thinking": true},
+            "reasoning": {"effort": "high", "max_tokens": 512, "enabled": false}
+        }));
+        request.normalize_reasoning_template_args().unwrap();
+        ValidateRequest::validate(&request).unwrap();
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&json!(true)));
+        assert_eq!(args.get("reasoning_effort"), Some(&json!("low")));
+        assert_eq!(request.thinking_token_budget, Some(64));
+
+        // A nested grade in `chat_template_args` is standard too.
+        let mut request = dialect_request(json!({
+            "chat_template_args": {"reasoning_effort": "medium"},
+            "reasoning": {"effort": "high"}
+        }));
+        request.normalize_reasoning_template_args().unwrap();
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("reasoning_effort"), Some(&json!("medium")));
+
+        // A null nested grade means the client set nothing.
+        let mut request = dialect_request(json!({
+            "chat_template_args": {"reasoning_effort": null},
+            "reasoning": {"effort": "high"}
+        }));
+        request.normalize_reasoning_template_args().unwrap();
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("reasoning_effort"), Some(&json!("high")));
+    }
+
+    #[test]
+    fn test_reasoning_dialect_keeps_unrelated_template_args_and_ignores_other_keys() {
+        let mut request = dialect_request(json!({
+            "chat_template_args": {"custom": 1},
+            "reasoning": {"effort": "low", "exclude": true}
+        }));
+        request.normalize_reasoning_template_args().unwrap();
+        ValidateRequest::validate(&request).expect("other reasoning keys are ignored");
+        let args = request.chat_template_args.as_ref().unwrap();
+        assert_eq!(args.get("custom"), Some(&json!(1)));
+        assert_eq!(args.get("reasoning_effort"), Some(&json!("low")));
+    }
+
+    #[test]
+    fn test_requests_without_dialects_are_unchanged() {
+        let mut request = dialect_request(json!({}));
+        request.normalize_reasoning_template_args().unwrap();
+        assert!(request.chat_template_args.is_none());
+        assert!(request.thinking_token_budget.is_none());
+        assert!(request.thinking.is_none());
+        ValidateRequest::validate(&request).unwrap();
+
+        // `null` dialects are treated as omitted.
+        let mut request = dialect_request(json!({"enable_thinking": null, "reasoning": null}));
+        request.normalize_reasoning_template_args().unwrap();
+        assert!(request.chat_template_args.is_none());
+        ValidateRequest::validate(&request).unwrap();
+
+        // Unrelated unknown fields are still rejected.
+        let mut request = dialect_request(json!({"enable_thinking": true, "bogus": 1}));
+        request.normalize_reasoning_template_args().unwrap();
+        assert!(ValidateRequest::validate(&request).is_err());
+    }
+
+    #[test]
+    fn test_invalid_reasoning_dialect_values_are_rejected() {
+        for (extra, message) in [
+            (json!({"enable_thinking": "yes"}), "`enable_thinking`"),
+            (
+                json!({"reasoning": "high"}),
+                "`reasoning` must be an object",
+            ),
+            (json!({"reasoning": {"effort": 3}}), "`reasoning.effort`"),
+            (
+                json!({"reasoning": {"max_tokens": -1}}),
+                "`reasoning.max_tokens`",
+            ),
+            (
+                json!({"reasoning": {"max_tokens": "8"}}),
+                "`reasoning.max_tokens`",
+            ),
+            (
+                json!({"reasoning": {"max_tokens": 4294967296u64}}),
+                "`reasoning.max_tokens`",
+            ),
+            (
+                json!({"reasoning": {"enabled": "no"}}),
+                "`reasoning.enabled`",
+            ),
+        ] {
+            let mut request = dialect_request(extra.clone());
+            let error = request
+                .normalize_reasoning_template_args()
+                .expect_err(&format!("{extra} must be rejected"));
+            assert!(error.to_string().contains(message), "{extra}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_invalid_reasoning_dialect_is_a_400_even_when_standard_fields_win() {
+        let mut request = dialect_request(json!({
+            "reasoning_effort": "low",
+            "reasoning": {"effort": 3}
+        }));
+        assert!(request.normalize_reasoning_template_args().is_err());
     }
 
     #[test]

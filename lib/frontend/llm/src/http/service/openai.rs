@@ -11078,6 +11078,23 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_chat_reasoning_dialect_invalid_value_error_response() {
+        let mut request: NvCreateChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "reasoning": {"effort": 3}
+            }))
+            .unwrap();
+        let (status, body) = normalize_chat_reasoning_template_args(&mut request).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body.message,
+            format!("{VALIDATION_PREFIX}`reasoning.effort` must be a string")
+        );
+    }
+
+    #[test]
     fn test_normalize_chat_reasoning_template_args_error_response() {
         let mut request: NvCreateChatCompletionRequest =
             serde_json::from_value(serde_json::json!({
