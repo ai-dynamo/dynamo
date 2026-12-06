@@ -341,8 +341,8 @@ sglang_configs = {
             pytest.mark.core,
             pytest.mark.gpu_1,
             pytest.mark.profiled_vram_gib(
-                13.0
-            ),  # observed ~12.1 GiB with kv-tokens; rounded up
+                14.0
+            ),  # actual nvidia-smi peak with kv-tokens
             pytest.mark.requested_sglang_kv_tokens(
                 37472
             ),  # KV cache cap (2x safety over min=18736)
@@ -609,7 +609,7 @@ sglang_configs = {
         marks=[
             pytest.mark.multimodal,
             pytest.mark.gpu_1,
-            pytest.mark.profiled_vram_gib(4.7),  # parity with vLLM Qwen3.5-0.8B
+            pytest.mark.profiled_vram_gib(6.5),  # 5.9 GiB peak with the mamba cap
             # 4096 covers the b64 PNG image-token expansion (~2198 tokens
             # for our 1999x1125 LFS test asset under Qwen3.5-0.8B's vision
             # processor) + 100-token max response + headroom.
@@ -1216,7 +1216,6 @@ sglang_configs = {
             # TODO: profile once DYN-2261 is fixed (uses agg.sh, profiler works)
         ],
         model="Qwen/Qwen3-0.6B",
-        env={"DYN_ENABLE_ANTHROPIC_API": "1"},
         frontend_port=DefaultPort.FRONTEND.value,
         request_payloads=[
             anthropic_messages_payload_default(),
