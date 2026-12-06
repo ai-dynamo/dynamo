@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+from collections import deque
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -27,6 +28,7 @@ from dynamo.common.ais_perf_model import engine_perf_config
 from dynamo.common.forward_pass_metrics import (
     FPM_VERSION,
     ForwardPassMetrics,
+    PrefillRequestTotals,
     QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
@@ -143,6 +145,10 @@ class PlannerEnginePerfModel:
         self._pending_iterations: list[list[ForwardPassMetrics]] = []
         self._retained_iterations: list[list[ForwardPassMetrics]] = []
         self._avg_isl = _MovingAverage(config.max_num_fpm_samples)
+        self._prefill_request_totals: dict[tuple[str, int], PrefillRequestTotals] = {}
+        self._prefill_isl_samples: deque[tuple[int, int]] = deque(
+            maxlen=max(1, config.max_num_fpm_samples)
+        )
         self._avg_decode_length = _MovingAverage(config.max_num_fpm_samples)
         # Keep live workload state across AIS estimator rebuilds.
         self._agg_prefill_workload = (
@@ -414,6 +420,7 @@ class PlannerEnginePerfModel:
                 self._observe_for_next_request(fpm)
         if not valid:
             return
+        self._observe_prefill_request_totals(valid)
         iterations = self._iteration_groups(valid, for_query=False)
         if self._agg_prefill_workload is not None:
             self._agg_prefill_workload.observe_iterations(
@@ -445,6 +452,53 @@ class PlannerEnginePerfModel:
         else:
             self._avg_isl.add_after_first_nonzero(0.0)
         self._observe_decode_length(scheduled)
+
+    def _observe_prefill_request_totals(
+        self, fpms: dict[tuple[str, int], ForwardPassMetrics]
+    ) -> None:
+        previous = self._prefill_request_totals
+        current = {}
+        requests = 0
+        prompt_tokens = 0
+        for key, fpm in fpms.items():
+            totals = fpm.prefill_request_totals
+            if totals is None:
+                continue
+            current[key] = totals
+            last = previous.get(key)
+            if last is not None and totals.generation < last.generation:
+                current[key] = last
+                continue
+            if last is None or last.generation != totals.generation:
+                # Bootstrap an empty pool or a restarted scheduler. A rank
+                # joining an observed pool starts with a baseline so its
+                # lifetime traffic is not counted again.
+                if not previous or last is not None:
+                    requests += totals.requests
+                    prompt_tokens += totals.prompt_tokens
+                continue
+
+            request_delta = totals.requests - last.requests
+            token_delta = totals.prompt_tokens - last.prompt_tokens
+            if request_delta < 0 or token_delta < 0:
+                current[key] = last
+                continue
+            requests += request_delta
+            prompt_tokens += token_delta
+
+        self._prefill_request_totals = current
+        if not current:
+            self._prefill_isl_samples.clear()
+        elif requests:
+            self._prefill_isl_samples.append((prompt_tokens, requests))
+        elif self._prefill_isl_samples and all(
+            fpm.scheduled_requests.num_prefill_requests == 0
+            and fpm.queued_requests.num_prefill_requests == 0
+            for fpm in fpms.values()
+        ):
+            # Retain idle decay without treating chunk continuations or
+            # repeated snapshots of a busy rank as short requests.
+            self._prefill_isl_samples.append((0, 1))
 
     def _observe_decode_length(self, scheduled: ScheduledRequestMetrics) -> None:
         if scheduled.num_decode_requests > 0:
@@ -596,6 +650,7 @@ class PlannerEnginePerfModel:
             return None
 
         scale = 1.0 - _clamp_kv_hit_rate(kv_hit_rate)
+        next_prefill_tokens = self.avg_isl if add_next_request else 0.0
         fpms = [
             self._synthetic_prefill_fpm(
                 fpm,
@@ -603,7 +658,7 @@ class PlannerEnginePerfModel:
                 decode_scale=decode_scale,
                 include_queued_decode=include_queued_decode,
                 prefill_scale=scale,
-                add_next_request=add_next_request,
+                next_prefill_tokens=next_prefill_tokens,
             )
             for fpm in metrics_by_rank
         ]
@@ -734,10 +789,14 @@ class PlannerEnginePerfModel:
     @property
     def has_live_prefill(self) -> bool:
         """Whether live FPMs have supplied a next-request prefill estimate."""
-        return self._avg_isl.has_samples
+        return bool(self._prefill_isl_samples) or self._avg_isl.has_samples
 
     @property
     def avg_isl(self) -> float:
+        if self._prefill_isl_samples:
+            return sum(tokens for tokens, _ in self._prefill_isl_samples) / sum(
+                requests for _, requests in self._prefill_isl_samples
+            )
         return self._avg_isl.value
 
     @property
@@ -756,14 +815,14 @@ class PlannerEnginePerfModel:
         decode_scale: float,
         include_queued_decode: bool,
         prefill_scale: float,
-        add_next_request: bool,
+        next_prefill_tokens: float,
     ) -> ForwardPassMetrics:
         queued = fpm.queued_requests
         scheduled = fpm.scheduled_requests
         queued_tokens = float(queued.sum_prefill_tokens) * queue_scale
         queued_requests = float(queued.num_prefill_requests) * queue_scale
-        if add_next_request and self.avg_isl > 0:
-            queued_tokens += self.avg_isl
+        if next_prefill_tokens > 0:
+            queued_tokens += next_prefill_tokens
             queued_requests += 1.0
         queued_tokens *= prefill_scale
 

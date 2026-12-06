@@ -148,6 +148,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from dynamo.common.forward_pass_metrics import (
     ForwardPassMetrics,
+    PrefillRequestTotals,
     QueuedRequestMetrics,
     ScheduledRequestMetrics,
     WelfordAccumulator,
@@ -2583,7 +2584,9 @@ class _FpmPublisherThread:
         if not start_paused:
             self._publishing.set()
         self._heartbeat_lock = threading.Lock()
-        self._heartbeat_state = (QueuedRequestMetrics(), False)
+        self._heartbeat_state: tuple[
+            QueuedRequestMetrics, bool, PrefillRequestTotals | None
+        ] = (QueuedRequestMetrics(), False, None)
 
         self._ctx = zmq.Context.instance()
         self._pub = self._ctx.socket(zmq.PUB)
@@ -2608,12 +2611,18 @@ class _FpmPublisherThread:
     def set_activity(self, active: bool) -> None:
         """Hand off scheduler activity without scanning its mutable queues."""
         with self._heartbeat_lock:
-            self._heartbeat_state = (self._heartbeat_state[0], active)
+            queued, _, prefill_request_totals = self._heartbeat_state
+            self._heartbeat_state = (queued, active, prefill_request_totals)
 
-    def set_heartbeat_state(self, queued: QueuedRequestMetrics, active: bool) -> None:
+    def set_heartbeat_state(
+        self,
+        queued: QueuedRequestMetrics,
+        active: bool,
+        prefill_request_totals: PrefillRequestTotals | None = None,
+    ) -> None:
         """Replace the immutable queue snapshot and activity state together."""
         with self._heartbeat_lock:
-            self._heartbeat_state = (queued, active)
+            self._heartbeat_state = (queued, active, prefill_request_totals)
 
     def resume(self) -> None:
         """Enable live publishing after startup self-benchmarking finishes."""
@@ -2650,11 +2659,12 @@ class _FpmPublisherThread:
                 # Keep the activity handoff and heartbeat send ordered. The
                 # socket is nonblocking; mutable queues stay on the scheduler.
                 with self._heartbeat_lock:
-                    queued, active = self._heartbeat_state
+                    queued, active, prefill_request_totals = self._heartbeat_state
                     metrics = ForwardPassMetrics(
                         worker_id=self._worker_id,
                         dp_rank=self._dp_rank,
                         queued_requests=queued,
+                        prefill_request_totals=prefill_request_totals,
                     )
                     if active and metrics.is_idle():
                         continue
@@ -2695,6 +2705,7 @@ _HAS_V1_RESUME_FIELDS = (
 
 class InstrumentedScheduler(AsyncScheduler):
     running: list[Request]
+    _prefill_request_totals: PrefillRequestTotals | None = None
 
     def __init__(
         self,
@@ -2937,7 +2948,9 @@ class InstrumentedScheduler(AsyncScheduler):
             or bool(self._inflight_outputs)
             or super().has_requests()
         )
-        self._publisher.set_heartbeat_state(queued, active)
+        self._publisher.set_heartbeat_state(
+            queued, active, self._prefill_request_totals
+        )
 
     def shutdown(self) -> None:
         if self._bench_active and self._bench_active_req_ids:
@@ -3107,6 +3120,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 scheduled if scheduled is not None else self._extract_scheduled(output)
             ),
             queued_requests=queued or QueuedRequestMetrics(),
+            prefill_request_totals=self._prefill_request_totals,
         )
 
     def _iteration_wall_time(
@@ -3132,6 +3146,8 @@ class InstrumentedScheduler(AsyncScheduler):
         prefill_lengths = WelfordAccumulator()
         sum_prefill_kv_tokens = 0
         decode_kv = WelfordAccumulator()
+        new_prefill_requests = 0
+        new_prefill_prompt_tokens = 0
 
         for req in new_reqs:
             if self._bench_new_request_counts_as_decode(req.req_id):
@@ -3142,7 +3158,25 @@ class InstrumentedScheduler(AsyncScheduler):
             prompt_len = len(req.prompt_token_ids) if req.prompt_token_ids else 0
             prefill_lengths.add(prompt_len)
             sum_prefill_kv_tokens += req.num_computed_tokens
+            # Some runners can present a resumed request as new. Reuse the
+            # prompt-length cache to count it only once over its lifetime.
+            if (
+                prompt_len > 0
+                and not self._bench_active
+                and req.req_id not in self._prompt_len_per_req
+            ):
+                new_prefill_requests += 1
+                new_prefill_prompt_tokens += prompt_len
             self._prompt_len_per_req[req.req_id] = prompt_len
+
+        if new_prefill_requests:
+            totals = self._prefill_request_totals
+            self._prefill_request_totals = PrefillRequestTotals(
+                generation=totals.generation if totals else time.monotonic_ns(),
+                requests=(totals.requests if totals else 0) + new_prefill_requests,
+                prompt_tokens=(totals.prompt_tokens if totals else 0)
+                + new_prefill_prompt_tokens,
+            )
 
         for i, req_id in enumerate(cached.req_ids):
             if cached.is_context_phase(req_id):

@@ -3,13 +3,20 @@
 
 """Unit tests for Planner's AISimulate performance-model adapter."""
 
+from dataclasses import replace
+from unittest.mock import Mock
+
+import msgspec
 import pytest
 
 try:
     from dynamo.common.forward_pass_metrics import (
         ForwardPassMetrics,
+        PrefillRequestTotals,
         QueuedRequestMetrics,
         ScheduledRequestMetrics,
+        decode,
+        encode,
     )
 except ImportError:
     pytest.skip("forward_pass_metrics not available", allow_module_level=True)
@@ -193,6 +200,112 @@ def test_benchmark_tunes_ais_without_seeding_next_prefill(fake_engine_factory):
     assert model.estimate_queued_prefill_time(
         queued, max_num_batched_tokens=1024, queue_scale=0.0
     ) == pytest.approx(0.125)
+
+
+@pytest.mark.parametrize(
+    "chunk_tokens",
+    [
+        pytest.param(8192, id="unchunked"),
+        pytest.param(2048, id="four-chunks"),
+    ],
+)
+@pytest.mark.parametrize("kv_hit_rate", [0.0, 0.5])
+def test_next_request_isl_is_independent_of_chunk_size(
+    fake_engine_factory, monkeypatch, chunk_tokens, kv_hit_rate
+):
+    prompt_tokens = 8192
+    fake = _FakeEngineModel(diagnostics={"source": "aic", "readiness": "ready"})
+    estimate = Mock(return_value=0.125)
+    monkeypatch.setattr(fake, "get_queued_prefill_time", estimate)
+    _install_fake_engine(fake_engine_factory, fake)
+    model = PlannerEnginePerfModel(
+        worker_type="prefill",
+        config=_config(),
+        capabilities=replace(_caps(), max_num_batched_tokens=chunk_tokens),
+    )
+
+    for step, computed_tokens in enumerate(range(0, prompt_tokens, chunk_tokens), 1):
+        fpm = ForwardPassMetrics(
+            worker_id="w0",
+            counter_id=step,
+            wall_time=0.01,
+            scheduled_requests=ScheduledRequestMetrics(
+                num_prefill_requests=1,
+                sum_prefill_tokens=chunk_tokens,
+                sum_prefill_kv_tokens=computed_tokens,
+            ),
+            prefill_request_totals=PrefillRequestTotals(
+                generation=1, requests=1, prompt_tokens=prompt_tokens
+            ),
+        )
+        observation = decode(encode(fpm))
+        assert observation is not None
+        model.add_observations({("w0", 0): observation})
+
+    model.estimate_queued_prefill_time(
+        [fpm],
+        max_num_batched_tokens=chunk_tokens,
+        kv_hit_rate=kv_hit_rate,
+        queue_scale=0.0,
+    )
+
+    (observed,), _ = estimate.call_args
+    assert observed[0].queued_requests.sum_prefill_tokens == prompt_tokens * (
+        1 - kv_hit_rate
+    )
+    assert observed[0].queued_requests.num_prefill_requests == 1
+
+
+def test_request_isl_uses_cumulative_deltas_across_snapshots(fake_engine_factory):
+    fake = _FakeEngineModel(diagnostics={"source": "aic", "readiness": "ready"})
+    _install_fake_engine(fake_engine_factory, fake)
+    model = PlannerEnginePerfModel(
+        worker_type="prefill", config=_config(), capabilities=_caps()
+    )
+    for generation, requests, prompt_tokens, expected_isl in [
+        (1, 1, 8192, 8192),
+        (1, 1, 8192, 8192),  # Same counters, as on a continuation.
+        (1, 3, 12288, 4096),  # Two requests since the previous sample.
+        (1, 2, 10240, 4096),  # Out-of-order sample.
+        (2, 1, 8192, 5120),  # New scheduler with reset counters.
+        (1, 3, 12288, 5120),  # Delayed frame from the previous scheduler.
+    ]:
+        model.add_observations(
+            {
+                ("w0", 0): ForwardPassMetrics(
+                    worker_id="w0",
+                    scheduled_requests=ScheduledRequestMetrics(
+                        num_prefill_requests=1, sum_prefill_tokens=2048
+                    ),
+                    prefill_request_totals=PrefillRequestTotals(
+                        generation, requests, prompt_tokens
+                    ),
+                )
+            }
+        )
+        assert model.avg_isl == expected_isl
+
+
+def test_legacy_fpm_without_request_totals(fake_engine_factory, monkeypatch):
+    fake = _FakeEngineModel(diagnostics={"source": "aic", "readiness": "ready"})
+    estimate = Mock(return_value=0.125)
+    monkeypatch.setattr(fake, "get_queued_prefill_time", estimate)
+    _install_fake_engine(fake_engine_factory, fake)
+    model = PlannerEnginePerfModel(
+        worker_type="prefill", config=_config(), capabilities=_caps()
+    )
+    payload = msgspec.to_builtins(
+        _prefill_fpm(scheduled_tokens=2048, queued_tokens=8192)
+    )
+    del payload["prefill_request_totals"]
+    fpm = decode(msgspec.msgpack.encode(payload))
+    assert fpm is not None
+    model.add_observations({("w0", 0): fpm})
+    model.estimate_queued_prefill_time(
+        [fpm], max_num_batched_tokens=1024, kv_hit_rate=0.5
+    )
+    (observed,), _ = estimate.call_args
+    assert observed[0].queued_requests.sum_prefill_tokens == (8192 + 2048) * 0.5
 
 
 @pytest.mark.parametrize("mode", ["prefill", "agg"])
