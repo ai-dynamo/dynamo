@@ -755,9 +755,10 @@ impl<P: EndpointPicker> ExtProcServer<P> {
             );
             ctx.resp_body_resp =
                 envoy_helpers::build_response_body_responses(&rewritten, end_of_stream, None);
-        } else if end_of_stream {
+        } else {
             ctx.response_complete = true;
-            // Non-streaming: `chunk` is the fully buffered JSON body.
+            // Unary callers supply the complete buffered body. Trailers can
+            // complete it without setting EOS on the outgoing body frame.
             if let Some(usage) = parse_unary_usage(chunk) {
                 ctx.parsed_usage = Some(usage);
             }
@@ -767,7 +768,7 @@ impl<P: EndpointPicker> ExtProcServer<P> {
                 &ctx.incoming_model_name,
             );
             ctx.resp_body_resp =
-                envoy_helpers::build_response_body_responses(&rewritten, true, None);
+                envoy_helpers::build_response_body_responses(&rewritten, end_of_stream, None);
         }
     }
 }
@@ -1129,7 +1130,7 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                                     let full_body = std::mem::take(&mut resp_body_buf);
                                     let synthetic = ext_proc::HttpBody {
                                         body: full_body,
-                                        end_of_stream: true,
+                                        end_of_stream: false,
                                     };
                                     ExtProcServer::<P>::handle_response_body(&mut ctx, &synthetic);
                                 }
@@ -1995,6 +1996,57 @@ mod tests {
             if trailers {
                 assert!(matches!(responses[2], Response::RequestTrailers(_)));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unary_response_trailers_keep_body_open() {
+        use crate::proto::envoy::service::ext_proc::v3::{
+            body_mutation::Mutation, processing_response::Response,
+        };
+
+        for trailers in [false, true] {
+            let mut frames = stream();
+            if trailers {
+                let Some(ProcReq::ResponseBody(last)) = &mut frames.last_mut().unwrap().request
+                else {
+                    panic!("expected a final response chunk");
+                };
+                last.end_of_stream = false;
+                frames.push(ProcessingRequest {
+                    request: Some(ProcReq::ResponseTrailers(Default::default())),
+                    ..Default::default()
+                });
+            }
+
+            let mut replies = connect(Arc::new(Tracker::agg()))
+                .await
+                .process(tokio_stream::iter(frames))
+                .await
+                .unwrap()
+                .into_inner();
+            let mut bodies = 0;
+            let mut acknowledgments = 0;
+            while let Some(reply) = replies.message().await.unwrap() {
+                match reply.response.unwrap() {
+                    Response::ResponseBody(body) => {
+                        let mutation = body.response.unwrap().body_mutation.unwrap();
+                        let Some(Mutation::StreamedResponse(chunk)) = mutation.mutation else {
+                            panic!("expected a streamed body");
+                        };
+                        assert_eq!(chunk.body, b"{}");
+                        assert_eq!(chunk.end_of_stream, !trailers);
+                        bodies += 1;
+                    }
+                    Response::ResponseTrailers(_) => {
+                        assert_eq!(bodies, 1);
+                        acknowledgments += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(bodies, 1);
+            assert_eq!(acknowledgments, usize::from(trailers));
         }
     }
 
