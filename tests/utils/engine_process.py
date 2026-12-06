@@ -70,6 +70,11 @@ class EngineConfig:
     # health check must not probe beyond this count.
     health_check_worker_count: int = 2
     health_check_funcs: List[Any] = field(default_factory=list)
+    # max_tokens and per-attempt timeout (seconds, also bounded by the
+    # remaining readiness deadline) of the completions readiness request that
+    # run_serve_deployment adds.
+    completions_health_check_max_tokens: int = 8
+    completions_health_check_request_timeout: float = 5.0
     env: Dict[str, str] = field(default_factory=dict)
     stragglers: list[str] = field(default_factory=list)
 

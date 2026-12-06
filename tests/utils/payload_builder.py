@@ -679,12 +679,14 @@ def make_chat_health_check(port: int, model: str):
     return _check_chat_endpoint
 
 
-def make_completions_health_check(port: int, model: str):
+def make_completions_health_check(
+    port: int, model: str, max_tokens: int = 8, request_timeout: float = 5.0
+):
     def _check_completions_endpoint(remaining_timeout: float = 30.0) -> bool:
         payload = completion_payload_default(
             repeat_count=1,
             expected_response=[],
-            max_tokens=8,
+            max_tokens=max_tokens,
             temperature=0.0,
             stream=False,
         ).with_model(model)
@@ -694,7 +696,7 @@ def make_completions_health_check(port: int, model: str):
         resp = send_request(
             payload.url(),
             payload.body,
-            timeout=min(max(1.0, remaining_timeout), 5.0),
+            timeout=min(max(1.0, remaining_timeout), request_timeout),
             method=payload.method,
             log_level=10,
         )

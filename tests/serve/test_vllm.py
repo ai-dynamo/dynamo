@@ -688,12 +688,17 @@ vllm_configs = {
             pytest.mark.requested_vllm_kv_cache_bytes(
                 530_432_000
             ),  # KV cache cap (2x safety over profiled min=265_216_000)
-            pytest.mark.timeout(
-                300
-            ),  # 1.1B loads quickly; margin covers CI model download
+            # 1.1B loads quickly; margin covers CI model download and a cold
+            # FA2 JIT during readiness (see completions_health_check_max_tokens).
+            pytest.mark.timeout(360),
             pytest.mark.post_merge,
         ],
         model="TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T",
+        # No sm_120 FA2 SASS: Blackwell JIT-compiles a kernel at 256 KV tokens, too slow
+        # for the 60 s timed request, so readiness (which retries) decodes past 256.
+        completions_health_check_max_tokens=256,
+        # 256 tokens take about 3.5 s on an A100; leave room for a slower GPU.
+        completions_health_check_request_timeout=30.0,
         # TinyLlama-1.1B caps at 2048 positions; agg.sh defaults to 4096.
         env={"MAX_MODEL_LEN": "2048"},
         script_args=[
