@@ -267,6 +267,11 @@ class DynamoWorkerProcess(ManagedProcess):
         self.master_port = allocate_port(DynamoPortRange.BOOTSTRAP.value)
         allocated_ports.append(self.master_port)
 
+        # Each worker publishes forward-pass metrics on its own port; unset means
+        # the host-wide default 20380, which collides when workers share a host.
+        self.fpm_port = allocate_port(DynamoPortRange.FPM.value)
+        allocated_ports.append(self.fpm_port)
+
         env = os.environ.copy()
         if "_PROFILE_OVERRIDE_VLLM_KV_CACHE_BYTES" not in env:
             kv_mark = request.node.get_closest_marker("requested_vllm_kv_cache_bytes")
@@ -344,6 +349,7 @@ class DynamoWorkerProcess(ManagedProcess):
         env["DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS"] = '["generate"]'
         env["DYN_SYSTEM_PORT"] = str(self.system_port)
         env["DYN_HTTP_PORT"] = str(frontend_port)
+        env["DYN_FORWARDPASS_METRIC_PORT"] = str(self.fpm_port)
 
         # Disable backend shutdown grace period for all migration tests
         env["DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS"] = "0"

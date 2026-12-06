@@ -159,6 +159,11 @@ class DynamoWorkerProcess(ManagedProcess):
         env["DYN_SYSTEM_PORT"] = str(self.system_port)
         env["DYN_HTTP_PORT"] = str(frontend_port)
 
+        # Each worker publishes forward-pass metrics on its own port; unset means
+        # the host-wide default 20380, which collides when workers share a host.
+        self.fpm_port = allocate_port(DynamoPortRange.FPM.value)
+        env["DYN_FORWARDPASS_METRIC_PORT"] = str(self.fpm_port)
+
         # Every worker launched with --kv-transfer-config opens a NIXL listener,
         # so each needs its own port; unset means vLLM's host-wide default 5600.
         if mode != WorkerMode.AGGREGATED:
@@ -219,6 +224,7 @@ class DynamoWorkerProcess(ManagedProcess):
             "system_port",
             "kv_event_port",
             "nixl_side_channel_port",
+            "fpm_port",
         ):
             port = getattr(self, port_attr, None)
             if port is None:
