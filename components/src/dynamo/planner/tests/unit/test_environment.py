@@ -390,6 +390,36 @@ async def test_replica_expected_count_tracks_only_stable_observations():
     assert environment.deployment_state().decode.replicas.scaling is True
 
 
+@pytest.mark.asyncio
+async def test_cutover_retries_worker_capacity_and_keeps_same_generation_cached():
+    controller = _controller()
+    environment = _agg_environment(controller)
+    namespace = MagicMock()
+    namespace.refresh_runtime_namespace = AsyncMock(
+        side_effect=[False, True, False, False]
+    )
+    environment.runtime_namespace_source = namespace
+    state = environment.deployment_state()
+    old = WorkerInfo(k8s_name="decode", max_num_batched_tokens=8192, max_num_seqs=64)
+    fresh = WorkerInfo(k8s_name="decode", max_num_batched_tokens=4096)
+    controller.get_worker_info.side_effect = [
+        old,
+        RuntimeError("registration pending"),
+        None,
+        fresh,
+    ]
+
+    await environment.refresh()
+    assert state.decode.info.max_num_batched_tokens == 8192
+    await environment.refresh()
+    assert state.decode.info is None
+    await environment.refresh()
+    assert state.decode.info.max_num_batched_tokens == 4096
+    assert state.decode.info.max_num_seqs is None
+    await environment.refresh()
+    assert controller.get_worker_info.call_count == 4
+
+
 @pytest.mark.parametrize(
     "fresh_capacity,expected_endpoint",
     [({"total_kv_blocks": 1024}, "infer"), ({}, "generate")],
