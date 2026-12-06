@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bytes::Bytes;
-use dynamo_llm::http::service::metadata::MetadataHeaderError;
+use dynamo_frontend_protocols::metadata::MetadataHeaderError;
 
 use dynamo_frontend_protocols::nvext::{HEADER_TENANT_ID, last_non_empty_trimmed_value};
 

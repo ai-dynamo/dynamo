@@ -82,9 +82,3 @@ ignored = ["prost"]
 
 [build-dependencies]
 tonic-build = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-dynamo-llm = { workspace = true, default-features = true }
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-dynamo-llm = { workspace = true }
