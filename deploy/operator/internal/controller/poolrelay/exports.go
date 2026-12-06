@@ -12,7 +12,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
@@ -78,11 +77,8 @@ const (
 	reasonExportFailed       = "ExportFailed"
 )
 
-// Limits of the API server: an event's note, and a condition's message.
-const (
-	maxEventNote        = 1024
-	maxConditionMessage = 32768
-)
+// maxConditionMessage is the API server's limit on a condition's message.
+const maxConditionMessage = 32768
 
 // relayGroupKind is the kind that controls a pool's exports.
 var relayGroupKind = v1alpha1.GroupVersion.WithKind("DynamoPoolRelay").GroupKind()
@@ -238,7 +234,7 @@ func (r *reconciler) setExported(
 		condition.Reason = problems[0].reason
 		condition.Message = strings.Join(messages, "; ")
 	}
-	condition.Message = truncate(condition.Message, maxConditionMessage)
+	condition.Message = commoncontroller.TruncateUTF8(condition.Message, maxConditionMessage)
 	condition.ObservedGeneration = relay.Generation
 
 	previous := meta.FindStatusCondition(relay.Status.Conditions, conditionExported)
@@ -254,7 +250,7 @@ func (r *reconciler) setExported(
 	if changed {
 		for _, problem := range problems {
 			r.exports.recorder.Eventf(relay, problem.related, corev1.EventTypeWarning, problem.reason, "Export",
-				"%s", truncate(problem.message, maxEventNote))
+				"%s", commoncontroller.EventNote(problem.message))
 		}
 	}
 	return nil
@@ -566,18 +562,6 @@ func serviceList(names []string) string {
 		return "Service " + names[0]
 	}
 	return "Services " + strings.Join(names, ", ")
-}
-
-// truncate shortens s to at most limit bytes without splitting a character.
-func truncate(s string, limit int) string {
-	if len(s) <= limit {
-		return s
-	}
-	end := limit
-	for end > 0 && !utf8.RuneStart(s[end]) {
-		end--
-	}
-	return s[:end]
 }
 
 // unexportedNames returns the names of the services with problem, and the first

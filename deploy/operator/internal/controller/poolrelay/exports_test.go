@@ -1448,14 +1448,6 @@ func TestMapServiceToRelays(t *testing.T) {
 	g.Expect(serviceControllerChanged.Update(event.UpdateEvent{ObjectOld: controlled, ObjectNew: service})).To(gomega.BeTrue())
 }
 
-func TestTruncateKeepsWholeCharacters(t *testing.T) {
-	g := gomega.NewGomegaWithT(t)
-	g.Expect(truncate("short", 10)).To(gomega.Equal("short"))
-	g.Expect(truncate("ab€cd", 4)).To(gomega.Equal("ab"))
-	g.Expect(truncate("ab€cd", 5)).To(gomega.Equal("ab€"))
-	g.Expect(truncate(strings.Repeat("x", 2000), maxEventNote)).To(gomega.HaveLen(maxEventNote))
-}
-
 func TestMapServiceExportToRelays(t *testing.T) {
 	g := gomega.NewGomegaWithT(t)
 	ctx := context.Background()
