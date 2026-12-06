@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -21,8 +22,8 @@ use dynamo_kv_router::plugins::{WorkerCapacity, WorkerInfo};
 use dynamo_kv_router::protocols::WorkerWithDpRank;
 use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
 use dynamo_kv_router::scheduling::{
-    AdmittedSchedulingResponse, KvSchedulerError, PolicyProfile, RequestLifecycle, ScheduleMode,
-    ScheduleRequest, SessionContext,
+    AdmittedSchedulingResponse, BusyThresholds, KvSchedulerError, PolicyClassConfig, PolicyProfile,
+    RequestLifecycle, ScheduleMode, ScheduleRequest, SessionContext,
 };
 use dynamo_kv_router::test_utils::{
     SimpleWorkerConfig, TestScheduler as Scheduler, local_test_scheduler, test_schedule_request,
@@ -51,16 +52,17 @@ fn scheduler_with_threshold(
 ) -> (Arc<Scheduler>, CancellationToken) {
     scheduler_with_policy(
         kv_blocks,
-        busy_threshold,
+        PolicyProfile::synthetic(busy_threshold, RouterQueuePolicy::Fcfs),
         r#"
     buffer_per_program: 100
     resume_timeout_seconds: 600"#,
     )
 }
 
+/// As [`scheduler`], with the policy `profile` and the full ThunderAgent parameter YAML.
 fn scheduler_with_policy(
     kv_blocks: u64,
-    busy_threshold: Option<f64>,
+    profile: PolicyProfile,
     parameters_yaml: &str,
 ) -> (Arc<Scheduler>, CancellationToken) {
     let config = SimpleWorkerConfig {
@@ -71,7 +73,7 @@ fn scheduler_with_policy(
     let cancel = CancellationToken::new();
     let (scheduler, configs) = local_test_scheduler(
         HashMap::from([(0, config)]),
-        PolicyProfile::synthetic(busy_threshold, RouterQueuePolicy::Fcfs),
+        profile,
         BLOCK_SIZE,
         cancel.clone(),
     );
@@ -287,13 +289,84 @@ async fn the_gate_holds_turns_without_a_queue_threshold() {
     cancel.cancel();
 }
 
+/// `priority` listed before `standard`, so it ranks first: EDF with a controlled-delay budget,
+/// which rejects a turn still queued at its deadline. `standard` is the default class.
+fn priority_profile() -> PolicyProfile {
+    let class = |name: &str, slo_ttft_ms: Option<NonZeroU32>| PolicyClassConfig {
+        name: name.into(),
+        queue_policy: RouterQueuePolicy::Edf,
+        quantum: 100,
+        slo_ttft_ms,
+        controlled_delay: slo_ttft_ms.is_some(),
+        busy_thresholds: BusyThresholds::default(),
+        request_queue_limit_per_worker: None,
+        raw_isl_token_queue_limit_per_worker: None,
+        cached_token_queue_limit_per_worker: None,
+    };
+    PolicyProfile::from_classes(
+        vec![
+            class("priority", NonZeroU32::new(60_000)),
+            class("standard", None),
+        ],
+        Some("standard"),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn class_aware_gate_lets_a_priority_turn_take_an_idle_standard_seat() {
+    for class_aware in [false, true] {
+        // 8 blocks of 64 tokens: one 300-token program and its buffer leave 112 free.
+        let (scheduler, cancel) = scheduler_with_policy(
+            8,
+            priority_profile(),
+            &format!(
+                r#"
+    buffer_per_program: 100
+    resume_timeout_seconds: 600
+    class_aware: {class_aware}"#
+            ),
+        );
+        let mut harness = Harness {
+            scheduler,
+            lifecycles: HashMap::new(),
+        };
+
+        // A standard session takes the worker and finishes its turn: it is idle at a tool
+        // boundary and keeps its 400 tokens.
+        let mut s1 = harness.submit(turn("s1", "s", 300, false)).await;
+        assert_eq!(harness.admitted(&mut s1, 1).await, worker());
+        harness.finish("s1");
+
+        // A priority session's first turn needs 300.
+        let priority = ScheduleRequest {
+            policy_class: Some("priority".into()),
+            ..turn("p1", "p", 200, false)
+        };
+        let mut p1 = harness.submit(priority).await;
+        if class_aware {
+            // The gate pauses the idle standard program and admits the priority turn.
+            assert_eq!(harness.admitted(&mut p1, 64).await, worker());
+            harness.finish("p1");
+        } else {
+            // The class-blind gate holds it until room comes or its budget runs out.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+                assert!(harness.still_held(&mut p1).await);
+            }
+            assert_eq!(harness.scheduler.pending_count(), 1);
+        }
+        cancel.cancel();
+    }
+}
+
 #[tokio::test]
 async fn output_token_growth_pauses_smaller_program_until_final_turn() {
     // 32 blocks * 64 = 2048 tokens -> pause threshold 1228 (0.6), pause target & resume
     // ceiling 1024 (0.5), buffer 0.
     let (scheduler, cancel) = scheduler_with_policy(
         32,
-        None,
+        PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
         r#"
     pause_threshold: 0.6
     pause_target: 0.5

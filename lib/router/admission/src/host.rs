@@ -46,13 +46,15 @@ pub fn request_progress(
 }
 
 /// The view of one queue head a dispatch gate reads, over the facts of the queued request.
-/// The queue builds one per head it asks the gate about.
+/// The queue builds one per head it asks the gate about. `class_rank` is the class's position
+/// in the policy profile.
 pub fn dispatch_head<'a>(
     info: RequestInfo<'a>,
     policy_class: &'a str,
+    class_rank: usize,
     queued_at: Instant,
 ) -> DispatchHead<'a> {
-    DispatchHead::from_info(info, policy_class, queued_at)
+    DispatchHead::from_info(info, policy_class, class_rank, queued_at)
 }
 
 /// How the kernel builds the request a classifier reads, and what it reads back. A plugin
