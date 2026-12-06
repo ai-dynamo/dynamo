@@ -3,7 +3,7 @@
 
 //! Host engines this process does not run, for a frontend that dials them directly.
 //!
-//! In sidecar mode a worker process beside the engine runs an [`LLMEngine`]: it
+//! In sidecar mode a worker process beside the engine runs an [`LLMEngine`](crate::LLMEngine): it
 //! registers the engine with discovery and serves the request plane through
 //! [`EngineAdapter`]. In direct mode the frontend runs that same engine
 //! implementation and adapter itself. It registers each engine in its own
@@ -13,10 +13,16 @@
 //! hand each request for those workers to it, and it calls the engine's
 //! adapter in-process.
 //!
-//! An engine that stops serving ([`LLMEngine::engine_lost`]) leaves discovery and
-//! is probed again until it serves, then registered again. An engine whose
-//! configuration this frontend rejects is logged as an error and not probed
-//! again.
+//! The host drives any [`EngineKind`] it can dispatch to: an [`LLMEngine`](crate::LLMEngine)
+//! through the token pipeline, and an experimental
+//! [`ActionEngine`](crate::experimental::action_engine::ActionEngine) through
+//! one bidirectional stream of opaque frames per session. A [`RawEngine`](crate::RawEngine)
+//! is not served in direct mode yet.
+//!
+//! An engine that stops serving ([`EngineKind`]'s `engine_lost`) leaves
+//! discovery and is probed again until it serves, then registered again. An
+//! engine whose configuration this frontend rejects is logged as an error and
+//! not probed again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -29,6 +35,9 @@ use dynamo_model_card::local_model::model_card_instance;
 use dynamo_model_card::local_model::runtime_config::{
     DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY, DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY,
 };
+use dynamo_model_card::model_type::{ModelInput, ModelType};
+use dynamo_model_card::router_config::RouterConfig;
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::component::{Instance, TransportType};
 use dynamo_runtime::discovery::DiscoveryInstance;
@@ -36,7 +45,7 @@ use dynamo_runtime::pipeline::network::StreamPrologueError;
 use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 use dynamo_runtime::pipeline::{
     AddressedRequest, AsyncEngine, AsyncEngineContextProvider, Context, Error, ManyIn, ManyOut,
-    ResponseStream, SingleIn, StreamingDispatch,
+    ResponseStream, RouterMode, SingleIn, StreamingDispatch,
 };
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::future::BoxFuture;
@@ -45,10 +54,12 @@ use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
 use crate::adapter::EngineAdapter;
-use crate::engine::{EngineConfig, KvEventSource, LLMEngine};
+use crate::disagg::DisaggregationMode;
+use crate::engine::{EngineConfig, KvEventSource};
 use crate::error::{BackendError, DynamoError, ErrorType};
+use crate::experimental::action_engine::{ActionEngine, ActionFrame, ActionResponse};
 use crate::worker::{
-    WorkerConfig, build_local_model, resolve_model_type, resolve_worker_type_and_needs,
+    EngineKind, WorkerConfig, build_local_model, resolve_model_type, resolve_worker_type_and_needs,
     validate_llm_model_input,
 };
 
@@ -78,14 +89,12 @@ pub struct DirectEngineSpec {
 /// either: a caller that wants a malformed one to fail startup checks it
 /// first, as the Python entry point does.
 ///
-/// The host never cancels or times out the build or `LLMEngine::start`, as
+/// The host never cancels or times out the build or the engine's `start`, as
 /// `Worker` does not: the engine must bound them itself (the sidecar
 /// transports return `startup_timeout` errors). One that never returns leaves
 /// its engine unregistered and never probed again.
 pub type DirectEngineFactory = Arc<
-    dyn Fn(
-            &DirectEngineSpec,
-        ) -> BoxFuture<'static, Result<(Arc<dyn LLMEngine>, WorkerConfig), DynamoError>>
+    dyn Fn(&DirectEngineSpec) -> BoxFuture<'static, Result<(EngineKind, WorkerConfig), DynamoError>>
         + Send
         + Sync,
 >;
@@ -124,6 +133,8 @@ impl DirectEngineOptions {
 #[derive(Default)]
 pub struct DirectDispatch {
     adapters: parking_lot::RwLock<HashMap<u64, Arc<EngineAdapter>>>,
+    /// Action engines, which serve their sessions without an adapter.
+    actions: parking_lot::RwLock<HashMap<u64, Arc<dyn ActionEngine>>>,
     /// One supervisor per engine. Nothing waits for them on shutdown: an
     /// engine's cleanup releases only this process's client, not the engine,
     /// which runs elsewhere.
@@ -221,6 +232,55 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
     }
 }
 
+#[async_trait]
+impl StreamingDispatch<ActionFrame, ActionResponse> for DirectDispatch {
+    async fn generate(
+        &self,
+        _request: SingleIn<AddressedRequest<ActionFrame>>,
+    ) -> Result<ManyOut<ActionResponse>, Error> {
+        Err(error(
+            ErrorType::Backend(BackendError::InvalidArgument),
+            "action engines serve bidirectional sessions only",
+        )
+        .into())
+    }
+
+    async fn generate_bidirectional(
+        &self,
+        instance: Instance,
+        _address: String,
+        input: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, Error> {
+        let instance_id = instance.id();
+        let engine = self
+            .actions
+            .read()
+            .get(&instance_id)
+            .cloned()
+            .ok_or_else(|| {
+                error(
+                    ErrorType::CannotConnect,
+                    format!("engine {instance_id} is not serving"),
+                )
+            })?;
+        // As for an `LLMEngine` above: a session the engine fails to open
+        // reports the engine down, unless the client went away first.
+        let session = input.context();
+        match engine.generate(input).await {
+            Ok(stream) => Ok(stream),
+            Err(_) if session.is_stopped() || session.is_killed() => Ok(ResponseStream::new(
+                Box::pin(futures::stream::empty()),
+                session,
+            )),
+            Err(setup_error) => Err(pre_stream_failure_error(StreamPrologueError::new(
+                setup_error.to_string(),
+                setup_error,
+            ))
+            .into()),
+        }
+    }
+}
+
 /// Host every listed engine, each on its own as a sidecar would: probe it until
 /// it serves, register it, and keep it registered while it serves. Returns once
 /// every engine's supervisor runs, without waiting for any engine to serve; an
@@ -297,6 +357,7 @@ async fn serve_engines(
     drt.register_direct_dispatch::<PreprocessedRequest, Annotated<LLMEngineOutput>>(
         dispatch.clone(),
     )
+    .and_then(|()| drt.register_direct_dispatch::<ActionFrame, ActionResponse>(dispatch.clone()))
     .map_err(|register_error| {
         error(
             ErrorType::Backend(BackendError::InvalidArgument),
@@ -343,26 +404,26 @@ struct DirectEngineHost {
 
 /// An engine that serves and the discovery records that publish it.
 struct HostedEngine {
-    engine: Arc<dyn LLMEngine>,
+    engine: EngineKind,
     registered: Vec<DiscoveryInstance>,
     /// Cancelled as `engine.cleanup()` starts, so the adapter reports requests
     /// the engine ends during cleanup as `EngineShutdown`, which the frontend
-    /// migrates; see `EngineAdapter::with_engine_cleanup`.
+    /// migrates; see `EngineAdapter::with_engine_cleanup`. Nothing observes it
+    /// for an action engine: its `cleanup` ends its sessions, which do not
+    /// migrate.
     engine_cleanup: CancellationToken,
 }
 
 impl DirectEngineHost {
     /// Start the engine, make it dispatchable, then publish it. Nothing cancels
-    /// `engine.start()`: the `LLMEngine` contract makes `cleanup` safe only once
+    /// `engine.start()`: the engine contracts make `cleanup` safe only once
     /// `start` has returned, and `Worker` never cancels it either.
     async fn start(
         &self,
-        engine: Arc<dyn LLMEngine>,
+        engine: EngineKind,
         config: &WorkerConfig,
     ) -> Result<HostedEngine, ProbeError> {
-        // As the sidecar `Worker` checks: the engines are `LLMEngine`s, and only
-        // the token pipeline's requests have a direct dispatch to reach them.
-        validate_llm_model_input(config.model_input).map_err(ProbeError::NotRegistered)?;
+        validate_direct_engine(&engine, config).map_err(ProbeError::NotRegistered)?;
         let records = match engine.start(self.instance_id).await {
             Ok(engine_config) => self
                 .discovery_records(&engine, config, &engine_config)
@@ -379,14 +440,26 @@ impl DirectEngineHost {
         };
 
         let engine_cleanup = CancellationToken::new();
-        let adapter = Arc::new(
-            EngineAdapter::new(engine.clone(), config.disaggregation_mode)
-                .with_engine_cleanup(engine_cleanup.clone()),
-        );
-        self.dispatch
-            .adapters
-            .write()
-            .insert(self.instance_id, adapter);
+        match &engine {
+            EngineKind::Llm(llm) => {
+                let adapter = Arc::new(
+                    EngineAdapter::new(llm.clone(), config.disaggregation_mode)
+                        .with_engine_cleanup(engine_cleanup.clone()),
+                );
+                self.dispatch
+                    .adapters
+                    .write()
+                    .insert(self.instance_id, adapter);
+            }
+            EngineKind::Action(action) => {
+                self.dispatch
+                    .actions
+                    .write()
+                    .insert(self.instance_id, action.clone());
+            }
+            // `validate_direct_engine` rejected it before `start`.
+            EngineKind::Raw(_) => {}
+        }
         let mut hosted = HostedEngine {
             engine,
             registered: Vec::with_capacity(2),
@@ -422,12 +495,22 @@ impl DirectEngineHost {
                 tracing::warn!(url = %self.spec.url, %unregister_error, "engine unregistration failed");
             }
         }
-        self.dispatch.adapters.write().remove(&self.instance_id);
+        // Only the map `start` put this engine in: every LLM request reads
+        // `adapters`, and every session open reads `actions`.
+        match &hosted.engine {
+            EngineKind::Llm(_) => {
+                self.dispatch.adapters.write().remove(&self.instance_id);
+            }
+            EngineKind::Action(_) => {
+                self.dispatch.actions.write().remove(&self.instance_id);
+            }
+            EngineKind::Raw(_) => {}
+        }
         hosted.engine_cleanup.cancel();
         self.cleanup(&hosted.engine).await;
     }
 
-    async fn cleanup(&self, engine: &Arc<dyn LLMEngine>) {
+    async fn cleanup(&self, engine: &EngineKind) {
         if let Err(cleanup_error) = engine.cleanup().await {
             tracing::warn!(url = %self.spec.url, %cleanup_error, "engine cleanup failed");
         }
@@ -486,7 +569,7 @@ impl DirectEngineHost {
             let serving_since = tokio::time::Instant::now();
             let serving = hosted.engine.clone();
             // One `engine_lost` future per hosted engine, as the trait describes.
-            let mut engine_lost = serving.engine_lost();
+            let mut engine_lost = std::pin::pin!(serving.engine_lost());
             let lost = tokio::select! {
                 _ = shutdown.cancelled() => None,
                 lost = &mut engine_lost => Some(lost),
@@ -526,7 +609,7 @@ impl DirectEngineHost {
     /// publish, under the engine's own instance id.
     async fn discovery_records(
         &self,
-        engine: &Arc<dyn LLMEngine>,
+        engine: &EngineKind,
         config: &WorkerConfig,
         engine_config: &EngineConfig,
     ) -> Result<(DiscoveryInstance, DiscoveryInstance), DynamoError> {
@@ -534,26 +617,50 @@ impl DirectEngineHost {
         if config.model_name.is_empty() {
             config.model_name = engine_config.model.clone();
         }
-        let model_type = resolve_model_type(&config)?;
-        let (worker_type, needs) = resolve_worker_type_and_needs(&config);
+        let card = match engine {
+            EngineKind::Action(_) => {
+                // An action policy has no LLM artifacts for Dynamo to fetch,
+                // and serves its sessions as one aggregated worker.
+                let local_model = build_local_model(&config, engine_config, true, None).await?;
+                let mut card = local_model.into_card();
+                card.model_type = ModelType::Actions;
+                card.model_input = ModelInput::Text;
+                card.worker_type = Some(WorkerType::Aggregated);
+                // Discovery rejects an action card under any router mode but
+                // round-robin and random, and a card with no routing of its
+                // own inherits the frontend's. This frontend built the engine,
+                // so its mode for LLM workers must not leave the policy
+                // started and unroutable.
+                card.router_config = Some(RouterConfig {
+                    router_mode: RouterMode::RoundRobin,
+                    ..RouterConfig::default()
+                });
+                card
+            }
+            EngineKind::Llm(_) | EngineKind::Raw(_) => {
+                let model_type = resolve_model_type(&config)?;
+                let (worker_type, needs) = resolve_worker_type_and_needs(&config);
 
-        let mut engine_config = engine_config.clone();
-        // As `Worker::setup_publishing`: with KV routing off, the engine is
-        // not asked for its KV event sources, so one this frontend could not
-        // subscribe to does not keep the engine from serving.
-        if config.enable_kv_routing {
-            record_kv_event_sources(
-                &mut engine_config.runtime_data,
-                engine.kv_event_sources().await?,
-                &self.spec.url,
-            )?;
-        }
-        let local_model = build_local_model(&config, &engine_config, false, None).await?;
-        let mut card = local_model.into_card();
-        card.model_type = model_type;
-        card.model_input = config.model_input;
-        card.worker_type = Some(worker_type);
-        card.needs = needs;
+                let mut engine_config = engine_config.clone();
+                // As `Worker::setup_publishing`: with KV routing off, the engine is
+                // not asked for its KV event sources, so one this frontend could not
+                // subscribe to does not keep the engine from serving.
+                if config.enable_kv_routing {
+                    record_kv_event_sources(
+                        &mut engine_config.runtime_data,
+                        engine.kv_event_sources().await?,
+                        &self.spec.url,
+                    )?;
+                }
+                let local_model = build_local_model(&config, &engine_config, false, None).await?;
+                let mut card = local_model.into_card();
+                card.model_type = model_type;
+                card.model_input = config.model_input;
+                card.worker_type = Some(worker_type);
+                card.needs = needs;
+                card
+            }
+        };
 
         let component = config
             .disaggregation_mode
@@ -593,6 +700,30 @@ enum ProbeError {
     NotServing(DynamoError),
     /// The engine was built, but this frontend could not register it.
     NotRegistered(DynamoError),
+}
+
+/// Check an engine this frontend built before starting it. As the sidecar
+/// `Worker` checks, an `LLMEngine` needs token input, since only the token
+/// pipeline's requests have a direct dispatch to reach it. An action engine
+/// serves its sessions as one aggregated worker.
+fn validate_direct_engine(engine: &EngineKind, config: &WorkerConfig) -> Result<(), DynamoError> {
+    match engine {
+        EngineKind::Llm(_) => validate_llm_model_input(config.model_input),
+        EngineKind::Action(_) if config.disaggregation_mode != DisaggregationMode::Aggregated => {
+            Err(error(
+                ErrorType::Backend(BackendError::InvalidArgument),
+                format!(
+                    "an action engine serves aggregated only; got {:?}",
+                    config.disaggregation_mode
+                ),
+            ))
+        }
+        EngineKind::Action(_) => Ok(()),
+        EngineKind::Raw(_) => Err(error(
+            ErrorType::Backend(BackendError::InvalidArgument),
+            "a RawEngine is not served in direct mode",
+        )),
+    }
 }
 
 /// Whether this frontend rejects the configuration of an engine it has built.
@@ -753,7 +884,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::engine::{GenerateContext, LlmRegistration, chunk};
+    use crate::engine::{GenerateContext, LLMEngine, LlmRegistration, chunk};
 
     const MODEL: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -796,7 +927,7 @@ mod tests {
             let engine: Arc<dyn LLMEngine> = Arc::new(FakeEngine {
                 state: state.clone(),
             });
-            futures::future::ready(Ok((engine, config.clone()))).boxed()
+            futures::future::ready(Ok((EngineKind::Llm(engine), config.clone()))).boxed()
         })
     }
 
@@ -1381,5 +1512,286 @@ mod tests {
             instance_id_for_url("http://engine:30001"),
             instance_id_for_url("http://engine:30002")
         );
+    }
+
+    struct FakeActionEngine {
+        state: Arc<EngineState>,
+    }
+
+    #[async_trait]
+    impl ActionEngine for FakeActionEngine {
+        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+            if !self.state.up.load(Ordering::SeqCst) {
+                return Err(error(
+                    ErrorType::Backend(BackendError::CannotConnect),
+                    "policy is down",
+                ));
+            }
+            Ok(EngineConfig {
+                model: "policy".to_string(),
+                ..EngineConfig::default()
+            })
+        }
+
+        async fn generate(
+            &self,
+            frames: ManyIn<ActionFrame>,
+        ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+            if self.state.refuses.load(Ordering::SeqCst) {
+                return Err(error(
+                    ErrorType::Backend(BackendError::CannotConnect),
+                    "policy is unreachable",
+                ));
+            }
+            let context = frames.context();
+            let (frames, _) = frames.into_parts();
+            let frames = frames.take().expect("a session's frames are taken once");
+            Ok(ResponseStream::new(
+                Box::pin(frames.map(ActionResponse::from_data)),
+                context,
+            ))
+        }
+
+        async fn engine_lost(&self) -> DynamoError {
+            self.state.lost.notified().await;
+            error(
+                ErrorType::Backend(BackendError::EngineShutdown),
+                "policy stopped",
+            )
+        }
+
+        async fn cleanup(&self) -> Result<(), DynamoError> {
+            self.state.cleanups.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn action_frames(frames: Vec<ActionFrame>) -> ManyIn<ActionFrame> {
+        Context::new(dynamo_runtime::pipeline::RequestStream::new(Box::pin(
+            futures::stream::iter(frames),
+        )))
+    }
+
+    async fn open_action_session(
+        dispatch: &DirectDispatch,
+        input: ManyIn<ActionFrame>,
+    ) -> Result<ManyOut<ActionResponse>, Error> {
+        let config = WorkerConfig::default();
+        let instance = Instance {
+            namespace: config.namespace,
+            component: config.component,
+            endpoint: config.endpoint,
+            instance_id: instance_id_for_url(A),
+            transport: TransportType::Direct(A.to_string()),
+            device_type: None,
+            request_plane_codec: None,
+        };
+        StreamingDispatch::<ActionFrame, ActionResponse>::generate_bidirectional(
+            dispatch,
+            instance,
+            String::new(),
+            input,
+        )
+        .await
+    }
+
+    async fn action_session(
+        dispatch: &DirectDispatch,
+        frames: Vec<ActionFrame>,
+    ) -> Result<Vec<ActionFrame>, Error> {
+        let responses = open_action_session(dispatch, action_frames(frames)).await?;
+        Ok(responses
+            .map(|response| response.0.data.expect("an echoed frame"))
+            .collect()
+            .await)
+    }
+
+    fn dispatch_to_refusing_action_engine() -> DirectDispatch {
+        let dispatch = DirectDispatch::default();
+        dispatch.actions.write().insert(
+            instance_id_for_url(A),
+            Arc::new(FakeActionEngine {
+                state: Arc::new(EngineState {
+                    refuses: AtomicBool::new(true),
+                    ..EngineState::default()
+                }),
+            }),
+        );
+        dispatch
+    }
+
+    #[tokio::test]
+    async fn an_action_session_that_fails_to_open_reports_the_engine_down() {
+        let dispatch = dispatch_to_refusing_action_engine();
+        let Err(setup_error) = open_action_session(&dispatch, action_frames(Vec::new())).await
+        else {
+            panic!("the engine refuses the session");
+        };
+        // As for an `LLMEngine`: the outer `CannotConnect` is what the router
+        // reports an instance down for; the engine's own error is its cause.
+        assert_eq!(
+            setup_error
+                .downcast_ref::<DynamoError>()
+                .map(DynamoError::error_type),
+            Some(ErrorType::CannotConnect),
+            "{setup_error}"
+        );
+        assert!(
+            dynamo_runtime::error::match_error_chain(
+                setup_error.as_ref(),
+                &[ErrorType::Backend(BackendError::CannotConnect)],
+                &[],
+            ),
+            "{setup_error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_action_session_that_fails_to_open_ends_without_an_error() {
+        let dispatch = dispatch_to_refusing_action_engine();
+        // The client goes away, and the engine fails the session for it. That
+        // is not the engine's fault: an error here would report it down.
+        let input = action_frames(Vec::new());
+        input.context().stop_generating();
+        let Ok(stream) = open_action_session(&dispatch, input).await else {
+            panic!("a closed session must not fail as a pre-stream failure");
+        };
+        assert_eq!(stream.count().await, 0);
+    }
+
+    /// An action policy registers as an aggregated, text-input Actions model
+    /// that is routed round-robin, serves its sessions through the direct
+    /// dispatch, and leaves discovery and dispatch when it is lost.
+    ///
+    /// The clock is paused: once the policy is lost the host probes it again
+    /// after `REPROBE_INITIAL_DELAY`, and each failed probe cleans up the
+    /// engine it built, on the counter this test reads. Paused, no probe is
+    /// due before the test reads the counter, whether or not its check
+    /// yields. On a real clock that holds only while the check does not
+    /// yield between its sleep and its read.
+    #[tokio::test(start_paused = true)]
+    async fn an_action_engine_serves_sessions_until_it_is_lost() {
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(EngineState {
+            up: AtomicBool::new(true),
+            ..EngineState::default()
+        });
+        let factory_state = state.clone();
+        let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
+            let engine = Arc::new(FakeActionEngine {
+                state: factory_state.clone(),
+            });
+            futures::future::ready(Ok((EngineKind::Action(engine), WorkerConfig::default())))
+                .boxed()
+        });
+        let dispatch =
+            serve_direct_engines(&drt, vec![DirectEngineSpec { url: A.to_string() }], factory)
+                .await
+                .unwrap();
+        let card = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let cards = drt.discovery().list(DiscoveryQuery::AllModels).await;
+                if let Some(card) = cards.unwrap().first() {
+                    break card.deserialize_model::<ModelDeploymentCard>().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the policy must register its model card");
+        assert_eq!(card.name(), "policy");
+        assert_eq!(card.model_type, ModelType::Actions);
+        assert_eq!(card.model_input, ModelInput::Text);
+        assert_eq!(card.worker_type, Some(WorkerType::Aggregated));
+        assert_eq!(
+            card.router_config.map(|routing| routing.router_mode),
+            Some(RouterMode::RoundRobin)
+        );
+
+        let frames = vec![
+            ActionFrame::binary(vec![0xc1, 0xff]),
+            ActionFrame::text("observation"),
+        ];
+        assert_eq!(
+            action_session(&dispatch, frames.clone()).await.unwrap(),
+            frames
+        );
+
+        state.up.store(false, Ordering::SeqCst);
+        state.lost.notify_one();
+        // The host withdraws the card first and cleans the engine up last, with
+        // the dispatch entry removed in between, so wait for the cleanup too.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !drt
+                .discovery()
+                .list(DiscoveryQuery::AllModels)
+                .await
+                .unwrap()
+                .is_empty()
+                || state.cleanups.load(Ordering::SeqCst) == 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a lost policy must leave discovery and be cleaned up");
+        assert_eq!(state.cleanups.load(Ordering::SeqCst), 1);
+        let Err(rejected) = action_session(&dispatch, frames).await else {
+            panic!("a lost policy must not serve");
+        };
+        assert_eq!(
+            rejected
+                .downcast_ref::<DynamoError>()
+                .map(DynamoError::error_type),
+            Some(ErrorType::CannotConnect)
+        );
+        drt.shutdown();
+    }
+
+    #[test]
+    fn direct_mode_serves_llm_and_aggregated_action_engines_only() {
+        struct NoRaw;
+
+        #[async_trait]
+        impl crate::RawEngine for NoRaw {
+            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+                unreachable!("a rejected engine is not started")
+            }
+
+            async fn generate(
+                &self,
+                _request: serde_json::Value,
+                _ctx: GenerateContext,
+            ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError>
+            {
+                unreachable!("a rejected engine serves nothing")
+            }
+
+            async fn cleanup(&self) -> Result<(), DynamoError> {
+                Ok(())
+            }
+        }
+
+        let config = WorkerConfig::default();
+        let action = EngineKind::Action(Arc::new(FakeActionEngine {
+            state: Arc::default(),
+        }));
+        validate_direct_engine(&action, &config).unwrap();
+        let prefill = WorkerConfig {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..WorkerConfig::default()
+        };
+        for (engine, config) in [
+            (action, &prefill),
+            (EngineKind::Raw(Arc::new(NoRaw)), &config),
+        ] {
+            let rejected = validate_direct_engine(&engine, config).unwrap_err();
+            assert!(is_configuration_error(&rejected), "{rejected}");
+        }
     }
 }
