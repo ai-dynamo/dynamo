@@ -216,6 +216,9 @@ pub struct SchedulingResponse {
     /// Fields the routing task logs the selection with; see
     /// [`crate::protocols::WorkerSelectionResult::log_fields`].
     pub log_fields: Option<SelectionLogFields>,
+    /// Optional dispatch-time backend priority set by [`dynamo_admission::DispatchDecision::Go`],
+    /// overriding any ingress classifier priority when `Some`.
+    pub backend_priority: Option<i32>,
 }
 
 /// A scheduling response paired with its admission attempt. Hosts that track request

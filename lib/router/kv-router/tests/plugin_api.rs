@@ -98,6 +98,10 @@ impl RequestClassifier for ContractClassifier {
         Ok(request)
     }
 
+    fn wants_work_steps(&self) -> bool {
+        true
+    }
+
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
         struct Open;
         impl DispatchGate for Open {
@@ -107,10 +111,29 @@ impl RequestClassifier for ContractClassifier {
                 let _: Option<u32> = info.expected_output_tokens();
                 let _: f64 = info.priority_jump();
                 let _: u32 = info.strict_priority();
-                DispatchDecision::Go { target: None }
+                DispatchDecision::Go {
+                    target: None,
+                    backend_priority: Some(10),
+                }
             }
         }
         Some(Arc::new(Open))
+    }
+}
+
+fn _assert_work_step_types_reexported(event: ClassifyEvent) {
+    match event {
+        ClassifyEvent::Completed { cached_tokens, .. } => {
+            let _: Option<usize> = cached_tokens;
+        }
+        ClassifyEvent::WorkStep(step) => {
+            let _: WorkStepEvent = step;
+            let _: WorkStepPhase = step.phase;
+        }
+        ClassifyEvent::WorkStepGap { dropped, .. } => {
+            let _: u64 = dropped;
+        }
+        _ => {}
     }
 }
 

@@ -256,6 +256,31 @@ pub type AbortCause = dyn Error + Send + Sync + 'static;
 /// plugin keying state by request id observes each lifecycle's `classify` and
 /// events in order and never receives a stale terminal event after the id's
 /// next `classify`.
+/// Phase of one engine scheduler iteration reported for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkStepPhase {
+    Prefill,
+    Decode,
+}
+
+/// One per-request work record emitted by an engine scheduler iteration.
+///
+/// Delivered only when the classifier opts in via [`RequestClassifier::wants_work_steps`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkStepEvent {
+    pub request_id: String,
+    pub worker: WorkerWithDpRank,
+    pub phase: WorkStepPhase,
+    /// Tokens scheduled in this iteration (`p`).
+    pub scheduled_tokens: usize,
+    /// Prefix tokens already computed/cached before this iteration (`d`).
+    pub computed_tokens: usize,
+    /// Whether the engine accepted the iteration's work (false if preempted/rejected).
+    pub accepted: bool,
+    /// Wall-clock duration of the engine iteration in nanoseconds (0 if unavailable).
+    pub wall_time_ns: u64,
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ClassifyEvent {
@@ -271,11 +296,20 @@ pub enum ClassifyEvent {
         request_id: String,
         worker: WorkerWithDpRank,
         context_tokens: Option<usize>,
+        /// Engine-reported prompt tokens served from prefix cache, when available.
+        cached_tokens: Option<usize>,
     },
     Aborted {
         request_id: String,
         worker: Option<WorkerWithDpRank>,
         error: Option<Arc<AbortCause>>,
+    },
+    /// Opt-in per-iteration engine work telemetry for an in-flight request.
+    WorkStep(WorkStepEvent),
+    /// Signals that one or more work-step batches from `worker` were dropped.
+    WorkStepGap {
+        worker: WorkerWithDpRank,
+        dropped: u64,
     },
 }
 
@@ -325,6 +359,15 @@ pub trait RequestClassifier: Send + 'static {
     }
 
     async fn on_event(&mut self, _event: ClassifyEvent) {}
+
+    /// Opt-in capability flag for per-iteration engine work-step telemetry
+    /// ([`ClassifyEvent::WorkStep`] and [`ClassifyEvent::WorkStepGap`]).
+    ///
+    /// Read once at install. Defaults to `false` so deployments pay zero overhead
+    /// when the active classifier does not consume step-level engine telemetry.
+    fn wants_work_steps(&self) -> bool {
+        false
+    }
 
     /// The classifier's dispatch gate, read once at install. With a gate installed, the router
     /// asks it about each queue head before dispatch and keeps a held head queued. Key the lane
@@ -409,14 +452,28 @@ impl<'a> DispatchHead<'a> {
 pub enum DispatchDecision {
     /// Dispatch now. `target` replaces the request's soft affinity target unless the request
     /// carries a hard pin; a custom selector may still pick another eligible worker, and
-    /// `Sent` reports the result.
-    Go { target: Option<WorkerWithDpRank> },
+    /// `Sent` reports the result. `backend_priority`, when `Some`, overrides the request's
+    /// engine-facing priority at dispatch time (after queue wait).
+    Go {
+        target: Option<WorkerWithDpRank>,
+        backend_priority: Option<i32>,
+    },
     /// Keep the head queued. The host asks again when [`DispatchRecheck::notify`] is called,
     /// when the worker set changes, and no later than `until` when it is set. A worker freeing
     /// capacity does not re-ask a held head: the gate knows what it waits for and must `notify`
     /// when that happens. An `until` that is not in the future arms no timer: the head waits for
     /// a `notify`.
     Hold { until: Option<Instant> },
+}
+
+impl DispatchDecision {
+    /// Convenience constructor for a `Go` decision without a dispatch-time backend priority.
+    pub const fn go(target: Option<WorkerWithDpRank>) -> Self {
+        Self::Go {
+            target,
+            backend_priority: None,
+        }
+    }
 }
 
 /// Wakes the router queue to ask the gate about its held heads again. Cheap to clone and to
