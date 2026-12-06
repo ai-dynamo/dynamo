@@ -1288,6 +1288,67 @@ def _compile_marker_strip_re(strippable: tuple[str, ...]) -> "re.Pattern[str] | 
     return re.compile("|".join(re.escape(m) for m in ordered))
 
 
+class _StructuredJsonDocument:
+    """Finds the end of a structured response's leading JSON document.
+
+    A port of the Rust unified parser's `StructuredJsonDocument::scan`, with the
+    same root and boundary rules; offsets are `str` indices. Unlike Rust, a lone
+    leading `[` is not held: this path only strips, and a special token such as
+    Mistral's `[THINK]` arrives whole in one delta, where it is rejected.
+    """
+
+    __slots__ = ("opener", "started", "depth", "in_string", "escaped")
+
+    def __init__(self) -> None:
+        self.opener: str | None = None
+        self.started = False
+        self.depth = 0
+        self.in_string = False
+        self.escaped = False
+
+    def scan(self, text: str) -> tuple[int, bool]:
+        """Return how many leading characters of `text` belong to the document,
+        and whether the document has ended (closed, cut off by unquoted markup,
+        or never JSON)."""
+        for at, character in enumerate(text):
+            if not self.started:
+                if character in " \r\n\t":
+                    continue
+                if self.opener is None and character in "{[":
+                    self.opener = character
+                    continue
+                if self.opener is None and character == '"':
+                    pass
+                elif (self.opener == "{" and character in '"}') or (
+                    self.opener == "["
+                    and (character in ']{["-tfn' or "0" <= character <= "9")
+                ):
+                    self.depth = 1
+                else:
+                    # Not JSON (`42`, `[THINK]`, `{ <tool_call>`): own nothing.
+                    return 0, True
+                self.started = True
+            if self.in_string:
+                if self.escaped:
+                    self.escaped = False
+                elif character == "\\":
+                    self.escaped = True
+                elif character == '"':
+                    self.in_string = False
+            elif character == "<":
+                # Unquoted markup cannot be JSON; the rest is not the document's.
+                return at, True
+            elif character == '"':
+                self.in_string = True
+            elif character in "{[":
+                self.depth += 1
+            elif character in "}]":
+                self.depth -= 1
+            if self.depth == 0 and not self.in_string:
+                return at + 1, True
+        return len(text), False
+
+
 class StreamingPostProcessor:
     def __init__(
         self,
@@ -1391,6 +1452,19 @@ class StreamingPostProcessor:
             self._marker_strip_re = _compile_marker_strip_re(
                 tuple(m for m in self._control_markers if m not in owned)
             )
+        # A marker inside a string of a structured response's leading JSON document
+        # is literal data; the gate mirrors the Rust parser's `owns_structured_json`.
+        response_format = request_for_sampling.response_format
+        self._structured_json: _StructuredJsonDocument | None = (
+            _StructuredJsonDocument()
+            if self._marker_strip_re is not None
+            and response_format is not None
+            and response_format.type != "text"
+            and not _is_forced_tool_choice(request_for_sampling.tool_choice)
+            and (self.reasoning_parser is None or self.reasoning_is_done)
+            and not uses_dynamo_json_tool_call_fallback
+            else None
+        )
 
         self.previous_text = ""
         self.previous_token_ids: list[int] = []
@@ -1763,7 +1837,16 @@ class StreamingPostProcessor:
         # enforced once at the funnel rather than at each producer -- stripping at
         # the producers as well only re-scans text that is about to be scanned.
         if isinstance(delta.get("content"), str):
-            stripped = self._strip_control_markers(delta["content"])
+            content = delta["content"]
+            if self._structured_json is None or not content:
+                stripped = self._strip_control_markers(content)
+            else:
+                owned, ended = self._structured_json.scan(content)
+                if ended:
+                    self._structured_json = None
+                stripped = content[:owned] + (
+                    self._strip_control_markers(content[owned:]) or ""
+                )
             if stripped:
                 delta["content"] = stripped
             else:
