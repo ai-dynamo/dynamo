@@ -45,6 +45,7 @@ impl Args {
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
             structural_tag: common.dyn_structural_tag.take(),
+            discover_disaggregation_mode: false,
             worker: common.worker_config(),
         }
     }
@@ -121,6 +122,7 @@ mod tests {
         assert_eq!(options.rl_world_size, NonZeroU32::new(4));
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
+        assert!(!options.discover_disaggregation_mode);
 
         let worker = options.worker;
         assert_eq!(worker.runtime.request_plane.as_deref(), Some("tcp"));

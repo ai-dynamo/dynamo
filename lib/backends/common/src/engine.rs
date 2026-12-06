@@ -43,6 +43,7 @@ pub struct GenerateContext {
     inner: Arc<dyn AsyncEngineContext>,
     first_token: Option<FirstTokenNotifier>,
     metadata: BTreeMap<String, String>,
+    disaggregation_mode: Option<crate::DisaggregationMode>,
 }
 
 impl GenerateContext {
@@ -54,6 +55,7 @@ impl GenerateContext {
             inner,
             first_token: FirstTokenNotifier::for_request(first_token, None, "", None),
             metadata: BTreeMap::new(),
+            disaggregation_mode: None,
         }
     }
 
@@ -66,6 +68,7 @@ impl GenerateContext {
             inner,
             first_token: FirstTokenNotifier::for_request(first_token, None, "", None),
             metadata,
+            disaggregation_mode: None,
         }
     }
 
@@ -79,7 +82,18 @@ impl GenerateContext {
             inner,
             first_token,
             metadata,
+            disaggregation_mode: None,
         }
+    }
+
+    pub(crate) fn with_disaggregation_mode(mut self, mode: crate::DisaggregationMode) -> Self {
+        self.disaggregation_mode = Some(mode);
+        self
+    }
+
+    /// Logical worker role selected by the adapter for this request.
+    pub fn disaggregation_mode(&self) -> Option<crate::DisaggregationMode> {
+        self.disaggregation_mode
     }
 
     /// Clone the underlying runtime context Arc — for spawned tasks

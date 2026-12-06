@@ -909,7 +909,10 @@ async fn serve_direct_engines(
     };
     let factory = match direct.backend.as_str() {
         "sglang" => dynamo_sglang::direct::direct_engine_factory(options),
-        other => anyhow::bail!("--direct-backend {other} is not supported; expected sglang"),
+        "vllm" => dynamo_vllm::direct::direct_engine_factory(options),
+        other => anyhow::bail!(
+            "--direct-backend {other} is not supported; expected sglang or vllm"
+        ),
     };
     let specs = direct_engine_specs(&direct.urls)?;
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;

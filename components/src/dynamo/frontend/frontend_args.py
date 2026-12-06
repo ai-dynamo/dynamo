@@ -819,11 +819,11 @@ class FrontendArgGroup(ArgGroup):
             flag_name="--direct-backend",
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
-            choices=["sglang"],
+            choices=["sglang", "vllm"],
             help=(
                 "Engine family behind --engine-url in --direct mode: SGLang's Rust "
-                "server (SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
-                "--incremental-streaming-output."
+                "server (SGLANG_RUST_SERVER=1, v0.5.23 or later), or vLLM's Rust "
+                "frontend with vllm-proto 0.8.0 or later."
             ),
             env=self.env,
         )
@@ -837,8 +837,8 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "Engine gRPC endpoint to route to in --direct mode, as host:port, "
                 "http://host:port or grpc://host:port. May be repeated; list one URL "
-                "per SGLang node. Each engine reports its own role "
-                "(aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
+                "per engine. Each engine reports its own role "
+                "(aggregated, prefill, decode or both). DYN_ENGINE_URLS accepts "
                 "whitespace-separated values, and is ignored when --engine-url is given."
             ),
             env=self.env,
