@@ -238,6 +238,8 @@ pub trait MediaFetcherPolicy {
     /// across every outbound HTTP request in the frontend should reuse this
     /// — the connection pool stays warm and SSRF policy can't be bypassed.
     fn build_http_client(&self) -> Result<reqwest::Client>;
+
+    fn build_bounded_fetcher(&self) -> Result<dynamo_multimodal::fetch::MediaFetcher>;
 }
 
 impl MediaFetcherPolicy for MediaFetcher {
@@ -365,6 +367,19 @@ impl MediaFetcherPolicy for MediaFetcher {
 
         Ok(builder.build()?)
     }
+
+    fn build_bounded_fetcher(&self) -> Result<dynamo_multimodal::fetch::MediaFetcher> {
+        let mut policy = dynamo_multimodal::fetch::FetchPolicy::default();
+        policy.user_agent.clone_from(&self.user_agent);
+        policy.allow_direct_ip = self.allow_direct_ip;
+        policy.allow_direct_port = self.allow_direct_port;
+        policy.allow_private_ips = self.allow_private_ips;
+        policy
+            .allowed_media_domains
+            .clone_from(&self.allowed_media_domains);
+        policy.timeout = self.timeout;
+        Ok(dynamo_multimodal::fetch::MediaFetcher::new(policy)?)
+    }
 }
 
 /// DNS resolver that filters out blocked IP ranges before reqwest sees them.
@@ -467,7 +482,7 @@ pub struct MediaLoader {
     #[allow(dead_code)]
     media_decoder: MediaDecoder,
     #[allow(dead_code)]
-    http_client: reqwest::Client,
+    http_fetcher: dynamo_multimodal::fetch::MediaFetcher,
     #[allow(dead_code)]
     media_fetcher: MediaFetcher,
     nixl_agent: NixlAgent,
@@ -513,7 +528,7 @@ impl MediaLoader {
         // Fall back to env-aware defaults so `DYN_MM_ALLOW_INTERNAL=1` is
         // honored even when the caller doesn't pass an explicit fetcher.
         let media_fetcher = media_fetcher.unwrap_or_else(MediaFetcher::from_env);
-        let http_client = media_fetcher.build_http_client()?;
+        let http_fetcher = media_fetcher.build_bounded_fetcher()?;
 
         let nixl_agent = get_nixl_agent()?;
 
@@ -535,7 +550,7 @@ impl MediaLoader {
 
         Ok(Self {
             media_decoder,
-            http_client,
+            http_fetcher,
             media_fetcher,
             nixl_agent,
             cache,
@@ -619,10 +634,9 @@ impl MediaLoader {
 
                 let url = require_image_url(image_part)?;
                 self.media_fetcher
-                    .check_if_url_allowed_with_dns(url)
-                    .await
+                    .check_if_url_allowed(url)
                     .map_err(|e| media_input_error(IMAGE_FETCH_FAILED, e))?;
-                let data = EncodedMediaData::from_url(url, &self.http_client)
+                let data = EncodedMediaData::from_url(url, &self.http_fetcher)
                     .await
                     .map_err(map_fetch_error)
                     .map_err(image_fetch_error)?;
@@ -662,10 +676,9 @@ impl MediaLoader {
                             anyhow::anyhow!("Cannot decode a video content part without a URL")
                         })?;
                     self.media_fetcher
-                        .check_if_url_allowed_with_dns(url)
-                        .await
+                        .check_if_url_allowed(url)
                         .map_err(|e| media_input_error(VIDEO_FETCH_FAILED, e))?;
-                    let data = EncodedMediaData::from_url(url, &self.http_client)
+                    let data = EncodedMediaData::from_url(url, &self.http_fetcher)
                         .await
                         .map_err(map_fetch_error)
                         .map_err(|e| media_input_error(VIDEO_FETCH_FAILED, e))?;
@@ -1191,10 +1204,19 @@ mod tests_non_nixl {
     #[tokio::test]
     async fn image_fetch_errors_are_bad_requests_with_safe_recovery_message() {
         let mut server = mockito::Server::new_async().await;
-        let client = reqwest::Client::new();
+        let client = MediaFetcher {
+            user_agent: "media-loader-test".to_string(),
+            allow_direct_ip: true,
+            allow_direct_port: true,
+            allow_private_ips: true,
+            ..Default::default()
+        }
+        .build_bounded_fetcher()
+        .unwrap();
         for status in [403, 404] {
             let origin = server
                 .mock("GET", "/image?token=SECRET")
+                .match_header("user-agent", "media-loader-test")
                 .with_status(status)
                 .with_body("private origin response")
                 .create_async()
@@ -1245,11 +1267,14 @@ mod tests_non_nixl {
             .dns_resolver(Arc::new(FailingResolver(errno)))
             .build()
             .unwrap();
-        let url = "http://media.invalid/image?token=secret".parse().unwrap();
-        let error = EncodedMediaData::from_url(&url, &client)
+        let url = "http://media.invalid/image?token=secret";
+        let error = client
+            .get(url)
+            .send()
             .await
             .expect_err("injected resolver error must prevent the fetch");
-        let error = media_input_error(IMAGE_FETCH_FAILED, map_fetch_error(error));
+        let error = dynamo_multimodal::MmError::internal_with_source("media request failed", error);
+        let error = media_input_error(IMAGE_FETCH_FAILED, map_fetch_error(error.into()));
         let classified = error.downcast_ref::<DynamoError>().unwrap();
         assert_eq!(classified.error_type(), expected);
         assert!(!classified.public_message().unwrap().contains("secret"));
@@ -1716,7 +1741,7 @@ mod tests_non_nixl {
         let media_fetcher = MediaFetcher::default();
         let loader = MediaLoader {
             media_decoder,
-            http_client: media_fetcher.build_http_client().unwrap(),
+            http_fetcher: media_fetcher.build_bounded_fetcher().unwrap(),
             media_fetcher,
             nixl_agent,
             cache: None,

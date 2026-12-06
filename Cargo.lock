@@ -3479,17 +3479,22 @@ dependencies = [
 
 [[package]]
 name = "dynamo-multimodal"
-version = "0.2.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4359b2852dfeab3f718e8f2ec88df9f75df88eb3456fb332d6aca141a580c3ce"
+version = "0.2.32"
+source = "git+https://github.com/ai-dynamo/frontend-crates?rev=10118146a8be2fada3ca79e9905a02d637dc4f44#10118146a8be2fada3ca79e9905a02d637dc4f44"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "gif",
  "image",
+ "ipnet",
+ "libwebp-sys",
  "png",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tokio",
  "turbojpeg",
+ "url",
  "xxhash-rust",
 ]
 
@@ -6595,6 +6600,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f02ab6bace2054fb888a3c16f990117b579d14a3088e472d63c6011fa185c9d3"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "libwebp-sys"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9f5fb44f18054c7f3ceaab5c75ee33077edc79a25de3420eb8d7efda7b3de0e"
+dependencies = [
+ "cc",
+ "glob",
+ "pkg-config",
 ]
 
 [[package]]
