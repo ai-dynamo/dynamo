@@ -326,7 +326,7 @@ fn python_adapter_preserves_native_catalog_and_engine_identities() {
     ]);
     let chat: NvCreateChatCompletionRequest = request(namespace(true), input).try_into().unwrap();
     let python = chat
-        .python_chat_processor_request_json(&Default::default())
+        .python_chat_processor_request_json(Default::default())
         .unwrap();
     assert!(python.get("positional_tool_history").is_none());
     let native = &python["responses_native_tools"];
@@ -345,7 +345,7 @@ fn python_adapter_preserves_native_catalog_and_engine_identities() {
     let decoded: NvCreateChatCompletionRequest = serde_json::from_value(spoofed).unwrap();
     assert!(
         decoded
-            .python_chat_processor_request_json(&Default::default())
+            .python_chat_processor_request_json(Default::default())
             .unwrap()
             .get("responses_native_tools")
             .is_none()
@@ -365,7 +365,7 @@ fn python_adapter_merges_split_tool_results_for_kimi_k3_alias() {
     .unwrap();
     let chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
     let python = chat
-        .python_chat_processor_request_json(&Default::default())
+        .python_chat_processor_request_json(Default::default())
         .unwrap();
     let history = python["positional_tool_history"].as_array().unwrap();
     assert_eq!(history.len(), 2);

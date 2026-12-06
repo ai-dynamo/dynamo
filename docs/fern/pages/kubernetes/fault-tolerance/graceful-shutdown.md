@@ -49,8 +49,8 @@ Four environment variables control Dynamo's internal draining. Set the HTTP valu
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `DYN_FRONTEND_PROPAGATION_DELAY_SECS` | `5` | How long the Frontend remains available after readiness fails, allowing Kubernetes EndpointSlice, kube-proxy, and external load balancers to stop sending traffic. |
-| `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `5` | How long the Frontend waits for admitted HTTP and WebSocket inference requests to finish before releasing its graceful task. |
+| `DYN_FRONTEND_PROPAGATION_DELAY_SECS` | `5` | How long the HTTP Frontend still admits inference after readiness fails, allowing Kubernetes EndpointSlice, kube-proxy, and external load balancers to stop sending traffic. |
+| `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `5` | How long the Frontend waits for admitted HTTP, WebSocket, and KServe gRPC inference requests to finish before it cancels runtime state. |
 | `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS` | `5` | How long workers keep serving after endpoints unregister from discovery, before endpoints are invalidated. |
 | `DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `900` | Upper bound on waiting for in-flight requests to finish. If draining exceeds this, Dynamo logs the remaining endpoint count and tears down anyway. |
 

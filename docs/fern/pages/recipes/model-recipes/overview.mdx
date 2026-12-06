@@ -185,6 +185,15 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
     <div className="dynamo-model-tags"><span>vLLM</span><span>4–28x B200/H200</span><span>Agentic</span></div>
   <a className="dynamo-card-link" href="deepseek-v4-flash.mdx" aria-label="Open the DeepSeek-V4-Flash recipe">Open recipe</a>
   </div>
+  <div className="dynamo-model-card" data-recipe-card data-provider="qwen" data-runtime="vllm" data-hardware="b200" data-technique="aggregated kv-routing" data-workload="chat" data-targets="vllm-agg-b200">
+    <div className="dynamo-model-card-top">
+      <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/qwen.webp" alt="" />
+      <div><h3>Qwen4-35B-A3B</h3><p>Qwen</p></div>
+    </div>
+    <p className="dynamo-model-summary">A 35B MoE with about 3B active parameters and text, image and video input. A functional vLLM recipe serves it aggregated on 2 B200 GPUs with KV-aware routing, reasoning and tool calling.</p>
+    <div className="dynamo-model-tags"><span>vLLM</span><span>2x B200</span><span>Functional</span><span>Text + image + video</span></div>
+  <a className="dynamo-card-link" href="qwen4-35b-a3b.mdx" aria-label="Open the Qwen4-35B-A3B recipe">Open recipe</a>
+  </div>
   <div className="dynamo-model-card" data-recipe-card data-provider="qwen" data-runtime="vllm" data-hardware="b200" data-technique="aggregated disaggregated kv-routing spec-decoding expert-parallel" data-workload="agentic long-context-reuse" data-targets="vllm-agg-b200-agentic vllm-agg-b200-agentic-8gpu vllm-agg-b200-agentic-12gpu vllm-disagg-b200-agentic vllm-disagg-b200-agentic-2p1d">
     <div className="dynamo-model-card-top">
       <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/qwen.webp" alt="" />

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_model_card::local_model::{
     LocalModel, register_model_card, update_model_taints as update_model_taints_rs,
 };
@@ -2512,23 +2513,16 @@ impl Client {
 
 async fn process_stream(
     stream: EngineStream<RsAnnotated<rmpv::Value>>,
-    tx: tokio::sync::mpsc::Sender<RsAnnotated<Py<PyAny>>>,
+    tx: tokio::sync::mpsc::Sender<RsAnnotated<PendingPy>>,
 ) {
     let mut stream = stream;
     while let Some(response) = stream.next().await {
-        // Convert the response to a Py<PyAny> using Python's GIL
-        let annotated: RsAnnotated<rmpv::Value> = response;
-        let annotated: RsAnnotated<Py<PyAny>> = annotated.map_data(|data| {
-            Python::attach(|py| match pythonize::pythonize(py, &data) {
-                Ok(pyobj) => Ok(pyobj.into()),
-                Err(e) => Err(e.to_string()),
-            })
-        });
+        let is_error = response.is_error();
 
-        let is_error = annotated.is_error();
-
-        // Send the Py<PyAny> through the channel or log an error
-        if let Err(e) = tx.send(annotated).await {
+        if let Err(e) = tx
+            .send(response.map_data(|data| Ok(PendingPy::Value(data))))
+            .await
+        {
             tracing::error!("Failed to send response: {:?}", e);
             break;
         }
@@ -2539,9 +2533,74 @@ async fn process_stream(
     }
 }
 
+/// A response that becomes a Python object only when it is handed to Python.
+///
+/// A response stream's `__anext__` future returns it. pyo3-async-runtimes converts a future's
+/// result on a blocking task, so the conversion takes the GIL there and not on a runtime
+/// worker, which must not wait for it (see `engine::invoke_generator`).
+// Boxing the larger variant would cost an allocation per streamed item.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum PendingPy {
+    Value(rmpv::Value),
+    EngineOutput(LLMEngineOutput),
+}
+
+impl<'py> IntoPyObject<'py> for PendingPy {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        match self {
+            Self::Value(value) => pythonize::pythonize(py, &value),
+            Self::EngineOutput(output) => pythonize::pythonize(py, &output),
+        }
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+}
+
+/// What [`AsyncResponseStream`] yields: the response's data, or the whole response as an
+/// [`Annotated`].
+enum StreamItem {
+    Data(PendingPy),
+    Annotated(RsAnnotated<PendingPy>),
+}
+
+impl<'py> IntoPyObject<'py> for StreamItem {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        match self {
+            Self::Data(data) => data.into_pyobject(py),
+            Self::Annotated(response) => {
+                let RsAnnotated {
+                    data,
+                    id,
+                    event,
+                    comment,
+                    error,
+                } = response;
+                let data = data
+                    .map(|data| data.into_pyobject(py).map(Bound::unbind))
+                    .transpose()?;
+                let inner = RsAnnotated {
+                    data,
+                    id,
+                    event,
+                    comment,
+                    error,
+                };
+                Ok(Bound::new(py, Annotated { inner })?.into_any())
+            }
+        }
+    }
+}
+
 #[pyclass]
 pub(crate) struct AsyncResponseStream {
-    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>>>,
+    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<RsAnnotated<PendingPy>>>>,
     annotated: bool,
     /// The stream of a `RoutedEngine`, whose errors raise `RoutedEngineError`.
     routed_engine: bool,
@@ -2549,7 +2608,7 @@ pub(crate) struct AsyncResponseStream {
 
 impl AsyncResponseStream {
     pub(crate) fn new(
-        rx: tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>,
+        rx: tokio::sync::mpsc::Receiver<RsAnnotated<PendingPy>>,
         annotated: bool,
     ) -> Self {
         Self {
@@ -2560,7 +2619,7 @@ impl AsyncResponseStream {
     }
 
     /// The annotated response stream of a `RoutedEngine`.
-    pub(crate) fn routed_engine(rx: tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>) -> Self {
+    pub(crate) fn routed_engine(rx: tokio::sync::mpsc::Receiver<RsAnnotated<PendingPy>>) -> Self {
         Self {
             routed_engine: true,
             ..Self::new(rx, true)
@@ -2586,16 +2645,15 @@ impl AsyncResponseStream {
             loop {
                 let value = rx.lock().await.recv().await;
                 match value {
-                    Some(pyobj) => {
-                        let pyobj = crate::errors::check_response_error(pyobj, routed_engine)?;
+                    Some(response) => {
+                        let response =
+                            crate::errors::check_response_error(response, routed_engine)?;
 
                         if annotated {
-                            let object = Annotated { inner: pyobj };
-                            let object = Python::attach(|py| object.into_py_any(py))?;
-                            return Ok(object);
+                            return Ok(StreamItem::Annotated(response));
                         } else {
-                            match pyobj.data {
-                                Some(data) => return Ok(data),
+                            match response.data {
+                                Some(data) => return Ok(StreamItem::Data(data)),
                                 None => continue,
                             }
                         }

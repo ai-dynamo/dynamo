@@ -97,6 +97,11 @@ The HTTP Frontend holds a graceful task in the runtime until its listener finish
 
 A second signal calls `runtime.force_shutdown()` and interrupts either the propagation window or the drain.
 
+The KServe gRPC frontend uses the same drain timeout and starts draining without the HTTP propagation window. While it drains it reports not ready, rejects new inference RPCs with `UNAVAILABLE`, and ends open streams that are idle. It waits for the RPCs in flight, and cancels the ones still running when the timeout expires.
+
+This separates readiness from liveness so an intentional drain does not trigger a restart.
+
+
 ### Migration Integration
 
 Backend workers always use `graceful_shutdown=True`, meaning they wait for in-flight requests to complete until the engine is stopped. Request migration is configured at the **frontend** level via `--migration-limit`:
