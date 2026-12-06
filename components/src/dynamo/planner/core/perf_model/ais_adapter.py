@@ -23,6 +23,7 @@ from typing import Any, Optional
 from aisim_core.datasets import prepare_execution_profile
 from aisim_core.sdk import ForwardPassPerfModelConfig
 
+from dynamo._internal.ais import resolve_speculative_nextn
 from dynamo.common.ais_perf_model import engine_perf_config
 from dynamo.common.forward_pass_metrics import (
     FPM_VERSION,
@@ -350,7 +351,7 @@ class PlannerEnginePerfModel:
         if self._worker_type != "prefill" and nextn > 0:
             speculation = config.get("speculation")
             if speculation is not None:
-                if speculation["params"]["num_speculative_tokens"] != nextn:
+                if resolve_speculative_nextn(speculation) != nextn:
                     raise ValueError(
                         "AIS speculation depth conflicts with worker capabilities"
                     )

@@ -223,10 +223,24 @@ def _ais_perf_config_from_prediction(
         config["kv_block_size"] = cache["block_size"]
     speculation = engine.get("speculation")
     if isinstance(speculation, Mapping):
-        config["speculation"] = {
-            "kind": speculation["kind"],
-            "params": {"num_speculative_tokens": speculation["num_speculative_tokens"]},
-        }
+        if "params" in speculation:
+            spec_config: dict[str, JSONValue] = {
+                "kind": speculation["kind"],
+                "params": deepcopy(speculation["params"]),
+            }
+            for field_name in ("draft_model_path", "draft_config"):
+                if speculation.get(field_name) is not None:
+                    spec_config[field_name] = deepcopy(speculation[field_name])
+            config["speculation"] = spec_config
+        elif speculation.get("kind") == "ngram":
+            config["speculation"] = {
+                "kind": "ngram",
+                "params": {
+                    "num_speculative_tokens": speculation["num_speculative_tokens"]
+                },
+            }
+        else:
+            config["speculation"] = {"kind": speculation["kind"], "params": {}}
     return ForwardPassPerfModelConfig(**config).to_dict()
 
 

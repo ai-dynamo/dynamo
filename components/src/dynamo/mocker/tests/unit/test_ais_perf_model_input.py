@@ -127,7 +127,7 @@ def test_value_as_inline_json(mode, worker_type):
     result = CONFIG.build_mocker_engine_args(args)
 
     assert_perf_config(result, {**ENTRIES[worker_type], "worker_type": worker_type})
-    assert result["engine"]["timing_model"]["provider"] == "ais"
+    assert result["engine"]["timing_model"]["provider"] == "aic"
 
 
 def test_value_from_env(monkeypatch):
@@ -455,3 +455,38 @@ async def test_worker_entry_rejects_planner_profile_data_before_model_lookup(
     message = capsys.readouterr().err.rsplit(": error: ", 1)[1].strip()
     assert message == f"{source} cannot be combined with --planner-profile-data"
     assert fetched == []
+
+
+@pytest.mark.parametrize("from_file", [False, True], ids=["flags", "engine-args"])
+def test_canonical_mtp_with_host_offload(from_file, tmp_path):
+    config = {**ENTRY, "speculation": {"kind": "mtp", "params": {"depth": 3}}}
+    argv = ["--ais-perf-model", json.dumps(config)]
+    if from_file:
+        argv += [
+            "--extra-engine-args",
+            engine_args_file(
+                tmp_path,
+                {
+                    "num_gpu_blocks": 128,
+                    "aic_nextn_accept_rates": "0.8,0.6,0.4",
+                    "kv_cache_bytes_per_token": 4096,
+                    "native_host_offload": {"num_host_blocks": 64},
+                },
+            ),
+        ]
+    else:
+        argv += [
+            "--num-gpu-blocks",
+            "128",
+            "--num-host-blocks",
+            "64",
+            "--ais-nextn-accept-rates",
+            "0.8,0.6,0.4",
+            "--kv-bytes-per-token",
+            "4096",
+        ]
+
+    result = CONFIG.load_mocker_engine_args(parse_args(argv))
+
+    assert result["engine"]["native_host_offload"]["num_host_blocks"] == 64
+    assert CONFIG.performance_config(result)["speculation"] == config["speculation"]

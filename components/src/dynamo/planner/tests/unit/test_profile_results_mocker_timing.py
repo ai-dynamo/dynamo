@@ -93,7 +93,7 @@ def test_mocker_tunes_an_ais_perf_model_with_a_directory(mode, worker_type):
 
     engine = started(argv)[0]["engine"]
 
-    assert engine["timing_model"]["provider"] == "ais"
+    assert engine["timing_model"]["provider"] == "aic"
     config = engine["timing_model"]["config"]
     recorded = {
         "model": MODEL,

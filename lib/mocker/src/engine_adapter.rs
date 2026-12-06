@@ -57,10 +57,20 @@ pub(crate) fn engine_components(
             None
         }
         PerfModel::Interpolated { .. } | PerfModel::Ais { .. } => {
-            rank.timing_model = TimingModelConfig::External {
-                provider: "dynamo_perf_model".to_string(),
-                config: Value::Null,
-            };
+            // Preserve canonical AIS/AIC timing identity on `rank` so downstream
+            // `EngineConfig::validate()` checks (such as canonical MTP + host_offload)
+            // still see it while `EngineFactory::with_timing_model` prices passes via
+            // `DynamoPerfTimingModel`.
+            if !matches!(
+                &rank.timing_model,
+                TimingModelConfig::External { provider, .. }
+                    if matches!(provider.as_str(), "aic" | "ais")
+            ) {
+                rank.timing_model = TimingModelConfig::External {
+                    provider: "dynamo_perf_model".to_string(),
+                    config: Value::Null,
+                };
+            }
             Some(Arc::new(DynamoPerfTimingModel {
                 inner: Arc::clone(&args.perf_model),
             }) as Arc<dyn TimingModel>)
@@ -772,5 +782,42 @@ mod tests {
             missing_iteration_stores(&complete, aggregated, &BackendKind::Vllm, 2),
             ["cross_rank_aggregated (untrained_forest_store)"]
         );
+    }
+
+    #[test]
+    fn external_ais_timing_identity_survives_dynamo_perf_timing() {
+        // Canonical MTP with host offload is validated against this identity;
+        // test_simulation.py replays that case through the bindings, since its
+        // depth resolves through the AISimulate Python registry.
+        let mut args = MockerConfig::from_value(serde_json::json!({
+            "num_gpu_blocks_is_explicit": true,
+            "engine": {
+                "backend": "vllm",
+                "worker_type": "prefill",
+                "num_gpu_blocks": 128,
+                "block_size": 64,
+                "enable_prefix_caching": true,
+                "async_scheduling": false,
+                "timing_model": {
+                    "type": "external",
+                    "provider": "aic",
+                    "config": {
+                        "model": "test/model",
+                        "system": "h200_sxm",
+                        "backend": "vllm",
+                        "worker_type": "prefill"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        args.perf_model = Arc::new(PerfModel::from_ais_callback(Arc::new(EchoAis)));
+
+        let components = engine_components(args, false, false).unwrap();
+        assert!(matches!(
+            components.rank.timing_model,
+            TimingModelConfig::External { ref provider, .. } if provider == "aic"
+        ));
+        assert!(components.timing.is_some());
     }
 }

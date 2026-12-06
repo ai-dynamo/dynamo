@@ -6,10 +6,12 @@ import pytest
 from dynamo._internal.ais import (
     _DEFAULT_NEXTN_ACCEPT_RATES,
     _NEXTN_ACCEPT_RATES_LEN,
+    AisSession,
     _normalize_quant_mode,
     _pad_nextn_accept_rates,
     _resolve_quant_mode,
     resolve_backend_version,
+    resolve_speculative_nextn,
 )
 
 pytestmark = [
@@ -266,3 +268,44 @@ def test_canonical_capacity_forwards_scheduler_options(monkeypatch):
             },
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("speculation", "nextn", "expected"),
+    [
+        (None, 0, 0),
+        (None, 3, 3),
+        ({"kind": "none"}, 3, 0),
+        ({"kind": "ngram", "params": {"num_speculative_tokens": 0}}, 0, 0),
+        ({"kind": "ngram", "params": {"num_speculative_tokens": 2}}, 0, 2),
+        ({"kind": "mtp", "params": {"depth": 3}}, 0, 3),
+    ],
+)
+def test_resolve_speculative_nextn_reads_each_kind(speculation, nextn, expected):
+    assert resolve_speculative_nextn(speculation, nextn) == expected
+
+
+@pytest.mark.parametrize(
+    ("speculation", "message"),
+    [
+        ({"kind": "ngram"}, "ngram num_speculative_tokens"),
+        ({"kind": "ngram", "params": {"num_speculative_tokens": -1}}, "ngram"),
+        ({"kind": "ngram", "params": {"num_speculative_tokens": 2.0}}, "ngram"),
+        ({"kind": "ngram", "params": {"num_speculative_tokens": True}}, "ngram"),
+        ({"kind": "mtp"}, "mtp depth must be a positive u32"),
+        ({"kind": "mtp", "params": {"depth": 0}}, "mtp depth"),
+        ({"kind": "mtp", "params": {"depth": 2**32}}, "mtp depth"),
+        ({"kind": "mtp", "params": [3]}, "params must be a mapping"),
+    ],
+)
+def test_resolve_speculative_nextn_rejects_missing_or_invalid_depth(
+    speculation, message
+):
+    with pytest.raises(ValueError, match=message):
+        resolve_speculative_nextn(speculation)
+
+
+def test_ais_session_rejects_mtp_without_depth():
+    pytest.importorskip("aisim_core")
+    with pytest.raises(ValueError, match="mtp depth must be a positive u32"):
+        AisSession({"speculation": {"kind": "mtp", "params": {}}})
