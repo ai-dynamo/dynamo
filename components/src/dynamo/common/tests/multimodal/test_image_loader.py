@@ -420,7 +420,6 @@ async def test_image_server_status_becomes_400(
 async def test_loader_own_statuses_are_kept(
     loader: ImageLoader, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only the image server's status becomes 400: the loader's own 413 stays."""
     monkeypatch.setattr(loader, "_max_pixels", 1)
     with patch(_FETCH_BYTES_PATH, _mock_fetch_bytes()):
         with pytest.raises(HttpStatusError) as exc_info:
