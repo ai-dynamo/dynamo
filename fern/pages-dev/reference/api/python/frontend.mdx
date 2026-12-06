@@ -437,7 +437,7 @@ from dynamo.frontend.sglang_prepost import SglangPreprocessResult
 SglangPreprocessResult(prompt_token_ids: list[int], tool_call_parser: ToolCallParserType | None, reasoning_parser: ReasoningParser | None, guided_decoding: dict[str, Any] | None, request: dict[str, Any], force_reasoning: bool = False, named_zero_arg_tool: str | None = None, rendered_image_urls: list[str] | None = None, positional_tool_history: list[dict[str, Any]] | None = None) -> None
 ```
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L65`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L65)
+[`components/src/dynamo/frontend/sglang_prepost.py#L66`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L66)
 
 **Public methods**
 
@@ -530,7 +530,7 @@ Handles:
 - Reasoning content extraction via SGLang ReasoningParser
 - Tool call parsing via SGLang FunctionCallParser or JsonArrayParser
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L1095`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L1095)
+[`components/src/dynamo/frontend/sglang_prepost.py#L1100`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L1100)
 
 **Public methods**
 
@@ -542,7 +542,7 @@ __init__(*, tokenizer, tool_call_parser: ToolCallParserType | None, reasoning_pa
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L1104)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L1109)
 
 <h4 id="api-dynamo-frontend-sglang-prepost-sglangstreamingpostprocessor-post-stop-token-count">post_stop_token_count</h4>
 
@@ -555,7 +555,7 @@ Count the latest generated IDs that follow a local stop string.
 The token completing the stop is kept. The count spans IDs withheld by
 incremental decoding and is computed on demand by re-decoding them.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L1483)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L1488)
 
 <h4 id="api-dynamo-frontend-sglang-prepost-sglangstreamingpostprocessor-process-output">process_output</h4>
 
@@ -575,7 +575,7 @@ Dict with ``token_ids`` and optional ``finish_reason``.
 
 - `dict[str, Any] | None` — OpenAI choice dict or ``None`` if nothing to emit yet.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L1654)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L1659)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-prepost-streamingpostprocessor" title="StreamingPostProcessor (class)">
@@ -784,7 +784,7 @@ from dynamo.frontend.sglang_prepost import build_response_format_guided_decoding
 build_response_format_guided_decoding(request: dict[str, Any]) -> dict[str, Any] | None
 ```
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L718`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L718)
+[`components/src/dynamo/frontend/sglang_prepost.py#L723`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L723)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-prepost-build-tool-call-guided-decoding" title="build_tool_call_guided_decoding (function)">
@@ -817,7 +817,7 @@ from dynamo.frontend.sglang_prepost import build_tool_call_guided_decoding
 build_tool_call_guided_decoding(request: dict[str, Any], *, tool_call_parser_name: str | None, tokenizer: Any | None = None, sglang_tools: list[SglangTool] | None, structural_tag_mode: str = 'off', structural_tag_scope: str = 'auto', structural_tag_schema: str = 'auto') -> dict[str, Any] | None
 ```
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L548`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L548)
+[`components/src/dynamo/frontend/sglang_prepost.py#L551`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L551)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-prepost-convert-tools" title="convert_tools (function)">
@@ -834,7 +834,7 @@ convert_tools(tools: list[dict[str, Any]] | None, *, structural_tag_schema: str 
 ``structural_tag_schema`` is set only for the guidance copy. Prompt and
 parser copies retain SGLang's existing omitted-strict representation.
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L232`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L232)
+[`components/src/dynamo/frontend/sglang_prepost.py#L233`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L233)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-prepost-create-parsers" title="create_parsers (function)">
@@ -859,7 +859,7 @@ Required and named choices use the model-specific `FunctionCallParser`
 when the effective guidance is a structural tag. Their JSON fallback keeps
 `JsonArrayParser`. Automatic choices use `FunctionCallParser`.
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L330`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L330)
+[`components/src/dynamo/frontend/sglang_prepost.py#L331`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L331)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-deepseek-create-recipe-output-parser" title="create_recipe_output_parser (function)">
@@ -890,7 +890,7 @@ detect_force_reasoning_from_template(chat_template: str | None) -> bool
 Intended to be called once at processor startup with
 ``tokenizer.chat_template`` and cached on the processor.
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L104`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L104)
+[`components/src/dynamo/frontend/sglang_prepost.py#L105`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L105)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-structural-tag-policy-effective-tool-strict" title="effective_tool_strict (function)">
@@ -1169,7 +1169,7 @@ from dynamo.frontend.sglang_prepost import named_closed_zero_arg_tool
 named_closed_zero_arg_tool(request: dict[str, Any]) -> str | None
 ```
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L398`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L398)
+[`components/src/dynamo/frontend/sglang_prepost.py#L401`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L401)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-utils-nvext-extra-field-requested" title="nvext_extra_field_requested (function)">
@@ -1237,7 +1237,7 @@ request-level thinking controls.
 
 Synchronous -- suitable for both main-process and worker-process execution.
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L758`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L758)
+[`components/src/dynamo/frontend/sglang_prepost.py#L763`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L763)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-utils-random-call-id" title="random_call_id (function)">
@@ -1382,7 +1382,7 @@ explicitly ``"disabled"``.
 enabled by ``chat_template_kwargs.{thinking,enable_thinking}=True``.
 * anything else: follow the statically-detected template default.
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L132`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L132)
+[`components/src/dynamo/frontend/sglang_prepost.py#L133`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L133)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-prepost-resolve-skip-special-tokens" title="resolve_skip_special_tokens (function)">
@@ -1396,7 +1396,7 @@ from dynamo.frontend.sglang_prepost import resolve_skip_special_tokens
 resolve_skip_special_tokens(requested: bool | None, *, has_parser: bool) -> bool
 ```
 
-[`components/src/dynamo/frontend/sglang_prepost.py#L1088`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L1088)
+[`components/src/dynamo/frontend/sglang_prepost.py#L1093`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_prepost.py#L1093)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-usage-response-usage" title="response_usage (function)">
@@ -1625,7 +1625,7 @@ construction would name delimiters the model never emits. Surrounding
 whitespace is dropped (``qwen25`` declares ``<tool_call>\n``); detectors
 with an empty delimiter on either side return ``None``.
 
-[`components/src/dynamo/frontend/sglang_tool_call_markers.py#L84`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_tool_call_markers.py#L84)
+[`components/src/dynamo/frontend/sglang_tool_call_markers.py#L100`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_tool_call_markers.py#L100)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-sglang-tool-call-markers-tool-call-marker-token-ids" title="tool_call_marker_token_ids (function)">
@@ -1644,7 +1644,7 @@ Both delimiters must encode to exactly one token; otherwise the result is
 ``encode_chat_prompt_isolating_markers`` rejects requests instead of
 encoding them unprotected.
 
-[`components/src/dynamo/frontend/sglang_tool_call_markers.py#L136`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_tool_call_markers.py#L136)
+[`components/src/dynamo/frontend/sglang_tool_call_markers.py#L152`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/sglang_tool_call_markers.py#L152)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-structural-tag-policy-unsupported-regex-construct" title="unsupported_regex_construct (function)">
