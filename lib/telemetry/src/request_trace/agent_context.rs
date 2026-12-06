@@ -898,6 +898,7 @@ mod tests {
 
         let responses = vec![
             Annotated::from_data(NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "chatcmpl-1".to_string(),
@@ -937,6 +938,7 @@ mod tests {
                 model_eos: Vec::new(),
             }),
             Annotated::from_data(NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "chatcmpl-1".to_string(),
@@ -1038,6 +1040,7 @@ mod tests {
         };
 
         let responses = vec![Annotated::from_data(NvCreateCompletionResponse {
+            weight_versions: Default::default(),
             inner: CreateCompletionResponse {
                 id: "cmpl-1".to_string(),
                 object: "text_completion".to_string(),

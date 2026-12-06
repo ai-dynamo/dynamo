@@ -1062,6 +1062,19 @@ The frontend exposes the following HTTP endpoints.
 with HTTP 400 before dispatching generation. Send each field once, including
 fields inside nested objects.
 
+### Weight version attribution
+
+Set `"return_weight_versions": true` at the top level of a `/v1/chat/completions` or `/v1/completions` request to return weight version spans. Each choice includes a `weight_versions` array with a version label and zero-based offsets over its generated tokens. The start offset is inclusive and the end offset is exclusive. For example, the following choice generated two tokens under `step-7` and three under `step-8`.
+
+```json
+[
+  {"version": "step-7", "start": 0, "end": 2},
+  {"version": "step-8", "start": 2, "end": 5}
+]
+```
+
+For streaming requests, the complete list appears on each choice's final chunk. A supported choice with zero generated tokens can return an empty list. The frontend returns HTTP 400 when the model has no generation transport that supports attribution. Dynamo disables request migration for attributed generation because a new worker would number its spans from the start of its own output.
+
 ### Log-probability limits
 
 `top_logprobs` on `/v1/chat/completions` and `/v1/responses`, and `logprobs` on

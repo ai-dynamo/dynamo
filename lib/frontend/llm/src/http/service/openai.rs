@@ -58,6 +58,7 @@ use super::{
     service_v2::{self, BackendErrorCheck},
 };
 use dynamo_discovery::types::Annotated;
+use dynamo_discovery::types::openai::completions::OpenAICompletionsStreamingEngine;
 use dynamo_discovery::{CommittedCatalog, WorkerSet, lora::catalog};
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
@@ -80,6 +81,7 @@ use dynamo_frontend_protocols::openai::{
         NvCreateChatCompletionStreamResponse,
     },
     classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
+    common_ext::CommonExtProvider,
     completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
     delta_common,
     embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse},
@@ -94,6 +96,7 @@ use dynamo_frontend_protocols::openai::{
         chat_completion_to_response,
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
+    weight_versions::WithChoiceWeightVersions,
 };
 use dynamo_frontend_protocols::unified::UnifiedRequest;
 use dynamo_frontend_protocols::worker::lora_errors;
@@ -1695,6 +1698,38 @@ async fn completions(
     .await
 }
 
+fn weight_version_transport_error() -> ErrorResponse {
+    let message = "return_weight_versions is unsupported by this model's generation transport";
+    ErrorMessage::from_anyhow(invalid_argument(message).into(), message)
+}
+
+fn lookup_completions_engine(
+    state: &service_v2::State,
+    model: &str,
+    return_weight_versions: bool,
+    runtime_catalog: Option<&CommittedCatalog>,
+) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ErrorResponse> {
+    use dynamo_model_card::local_model::runtime_config::WEIGHT_VERSION_SPANS_CAPABILITY;
+
+    match (runtime_catalog, return_weight_versions) {
+        (Some(catalog), true) => catalog::completions_selection_for_capability(
+            catalog,
+            model,
+            WEIGHT_VERSION_SPANS_CAPABILITY,
+        ),
+        (Some(catalog), false) => catalog::completions_selection(catalog, model).map(Some),
+        (None, true) => state
+            .manager()
+            .get_completions_engine_for_capability(model, WEIGHT_VERSION_SPANS_CAPABILITY),
+        (None, false) => state
+            .manager()
+            .get_completions_engine_with_parsing(model)
+            .map(Some),
+    }
+    .map_err(|error| model_engine_error_response(&error, runtime_catalog.is_some()))?
+    .ok_or_else(weight_version_transport_error)
+}
+
 /// Handle single prompt completions (original logic)
 #[tracing::instrument(skip_all)]
 async fn completions_single(
@@ -1747,18 +1782,16 @@ async fn completions_single(
 
     // todo - error handling should be more robust
     let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
-    let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
-        .as_deref()
-        .filter(|_| runtime_lora.is_some())
-    {
-        catalog::completions_selection(catalog, &model)
-    } else {
-        state.manager().get_completions_engine_with_parsing(&model)
-    }
-    .map_err(|e| {
-        let err_response = model_engine_error_response(&e, runtime_lora.is_some());
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-        err_response
+    let (engine, parsing_options) = lookup_completions_engine(
+        &state,
+        &model,
+        request.return_weight_versions(),
+        runtime_catalog
+            .as_deref()
+            .filter(|_| runtime_lora.is_some()),
+    )
+    .inspect_err(|response| {
+        inflight_guard.mark_error(extract_error_type_from_response(response));
     })?;
     drop(nvtx_lookup);
 
@@ -1837,7 +1870,9 @@ async fn completions_single(
                 );
                 // Calls observe_response() on each token
                 let result = process_response_using_event_converter_and_observe_metrics(
-                    EventConverter::from(response),
+                    EventConverter::from(
+                        response.map_data(|data| Ok(WithChoiceWeightVersions(data))),
+                    ),
                     &mut response_collector,
                     &mut http_queue_guard,
                 );
@@ -1916,7 +1951,7 @@ async fn completions_single(
         if ctx.is_killed() {
             inflight_guard.mark_error(ErrorType::Cancelled);
         }
-        Ok(Json(response).into_response())
+        Ok(Json(WithChoiceWeightVersions(response)).into_response())
     }
 }
 
@@ -2071,18 +2106,16 @@ async fn completions_batch(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
-    let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
-        .as_deref()
-        .filter(|_| runtime_lora.is_some())
-    {
-        catalog::completions_selection(catalog, &model)
-    } else {
-        state.manager().get_completions_engine_with_parsing(&model)
-    }
-    .map_err(|e| {
-        let err_response = model_engine_error_response(&e, runtime_lora.is_some());
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-        err_response
+    let (engine, parsing_options) = lookup_completions_engine(
+        &state,
+        &model,
+        request.return_weight_versions(),
+        runtime_catalog
+            .as_deref()
+            .filter(|_| runtime_lora.is_some()),
+    )
+    .inspect_err(|response| {
+        inflight_guard.mark_error(extract_error_type_from_response(response));
     })?;
     drop(nvtx_lookup);
 
@@ -2151,12 +2184,14 @@ async fn completions_batch(
         let n_u32 = n as u32;
         let remapped_stream = stream.map(move |mut response| {
             if let Some(ref mut data) = response.data {
+                let offset = prompt_idx_u32 * n_u32;
+                data.weight_versions.offset_indices(offset);
                 for choice in &mut data.inner.choices {
-                    choice.index += prompt_idx_u32 * n_u32;
+                    choice.index += offset;
                 }
                 // The echo names its choice by index too; keep them together.
                 if let Some(echo) = data.echo.as_mut() {
-                    echo.choice_index += prompt_idx_u32 * n_u32;
+                    echo.choice_index += offset;
                 }
             }
             response
@@ -2228,7 +2263,9 @@ async fn completions_batch(
                 );
                 // Calls observe_response() on each token
                 let result = process_response_using_event_converter_and_observe_metrics(
-                    EventConverter::from(response),
+                    EventConverter::from(
+                        response.map_data(|data| Ok(WithChoiceWeightVersions(data))),
+                    ),
                     &mut response_collector,
                     &mut http_queue_guard,
                 );
@@ -2293,7 +2330,7 @@ async fn completions_batch(
         if ctx.is_killed() {
             inflight_guard.mark_error(ErrorType::Cancelled);
         }
-        Ok(Json(response).into_response())
+        Ok(Json(WithChoiceWeightVersions(response)).into_response())
     }
 }
 
@@ -4030,7 +4067,7 @@ fn carries_generated_token(resp: &NvCreateChatCompletionStreamResponse) -> bool 
 
 /// Empty stream chunk produced by multi-byte token assembly (e.g. emoji).
 fn is_empty_stream_response(resp: &NvCreateChatCompletionStreamResponse) -> bool {
-    if resp.nvext.is_some() {
+    if resp.nvext.is_some() || !resp.weight_versions.is_empty() {
         return false;
     }
     resp.inner.usage.is_none()
@@ -4075,7 +4112,7 @@ fn deduplicate_stream_roles(
 
 /// Completions variant of [`is_empty_stream_response`].
 fn is_empty_completion_stream_response(resp: &NvCreateCompletionResponse) -> bool {
-    if resp.nvext.is_some() || resp.echo.is_some() {
+    if resp.nvext.is_some() || resp.echo.is_some() || !resp.weight_versions.is_empty() {
         return false;
     }
     resp.inner.usage.is_none()
@@ -4715,26 +4752,37 @@ async fn chat_completions(
     // Text-input WorkerSets never run the preprocessor gate, so admit custom
     // content only where a WorkerSet advertises it. Image omission follows the
     // same selection.
-    let capability = dynamo_preprocessor::has_custom_content(request.content())
-        .then_some(dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY);
+    use dynamo_model_card::local_model::runtime_config::{
+        JSON_MULTIMODAL_CAPABILITY, WEIGHT_VERSION_SPANS_CAPABILITY,
+    };
+    let has_custom_content = dynamo_preprocessor::has_custom_content(request.content());
+    let capabilities: &[&str] = match (has_custom_content, request.return_weight_versions()) {
+        (false, false) => &[],
+        (true, false) => &[JSON_MULTIMODAL_CAPABILITY],
+        (false, true) => &[WEIGHT_VERSION_SPANS_CAPABILITY],
+        (true, true) => &[JSON_MULTIMODAL_CAPABILITY, WEIGHT_VERSION_SPANS_CAPABILITY],
+    };
     let (model, engine_selection) = if let Some(catalog) = runtime_catalog
         .as_deref()
         .filter(|_| runtime_lora.is_some())
     {
-        catalog::chat_selection(catalog, &model, capability)
-    } else if let Some(capability) = capability {
-        state
-            .manager()
-            .get_chat_completions_selection_for_capability(&model, capability)
-    } else {
+        catalog::chat_selection_for_capabilities(catalog, &model, capabilities)
+    } else if capabilities.is_empty() {
         state
             .manager()
             .get_chat_completions_selection(&model)
             .map(Some)
+    } else {
+        state
+            .manager()
+            .get_chat_completions_selection_for_capabilities(&model, capabilities)
     }
     .map_err(|e| model_engine_error_response(&e, runtime_lora.is_some()))
     .and_then(|selected| {
         selected.ok_or_else(|| {
+            if request.return_weight_versions() {
+                return weight_version_transport_error();
+            }
             ErrorMessage::from_anyhow(
                 invalid_argument(dynamo_preprocessor::CUSTOM_CONTENT_UNSUPPORTED).into(),
                 dynamo_preprocessor::CUSTOM_CONTENT_UNSUPPORTED,
@@ -5136,7 +5184,7 @@ async fn chat_completions(
         }
         Ok(
             Json(dynamo_model_card::reasoning_field::RoutedReasoning::new(
-                response,
+                WithChoiceWeightVersions(response),
                 state.reasoning_field(),
             ))
             .into_response(),
@@ -11594,6 +11642,7 @@ mod tests {
 
         let normal_event = Annotated {
             data: Some(NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test-id".to_string(),
@@ -12474,6 +12523,7 @@ mod tests {
         .expect("annotation construction should succeed");
         let normal_event = Annotated::<NvCreateChatCompletionStreamResponse> {
             data: Some(NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test-id".to_string(),
@@ -12596,6 +12646,7 @@ mod tests {
         // Create a normal data event
         let normal_event = Annotated::<NvCreateChatCompletionStreamResponse> {
             data: Some(NvCreateChatCompletionStreamResponse {
+                weight_versions: Default::default(),
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test-id".to_string(),
@@ -13212,6 +13263,7 @@ mod tests {
         choices: Vec<ChatChoiceStream>,
     ) -> Annotated<NvCreateChatCompletionStreamResponse> {
         let response = NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test-id".to_string(),
@@ -14363,6 +14415,7 @@ mod tests {
             logprobs: None,
         };
         NvCreateChatCompletionStreamResponse {
+            weight_versions: Default::default(),
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
@@ -14813,6 +14866,7 @@ mod tests {
             finish_reason: finish,
         };
         NvCreateCompletionResponse {
+            weight_versions: Default::default(),
             inner: CreateCompletionResponse {
                 id: "test".to_string(),
                 choices: vec![choice],
@@ -14870,6 +14924,7 @@ mod tests {
         usage: dynamo_protocols::types::CompletionUsage,
     ) -> NvCreateCompletionResponse {
         NvCreateCompletionResponse {
+            weight_versions: Default::default(),
             inner: CreateCompletionResponse {
                 id: id.to_string(),
                 choices: vec![],

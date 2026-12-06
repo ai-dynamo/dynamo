@@ -18,6 +18,7 @@ use crate::{
 
 /// Aggregates a stream of `CompletionResponse`s into a single `CompletionResponse`.
 pub struct DeltaAggregator {
+    weight_versions: crate::openai::weight_versions::ChoiceWeightVersions,
     id: String,
     model: String,
     created: u32,
@@ -57,6 +58,7 @@ impl Default for DeltaAggregator {
 impl DeltaAggregator {
     pub fn new() -> Self {
         Self {
+            weight_versions: Default::default(),
             id: "".to_string(),
             model: "".to_string(),
             created: 0,
@@ -90,6 +92,7 @@ impl DeltaAggregator {
                         aggregator.system_fingerprint = Some(system_fingerprint);
                     }
                     merge_response_nvext(&mut aggregator.nvext, delta.nvext);
+                    aggregator.weight_versions.extend(delta.weight_versions);
                     if let Some(echo) = delta.echo {
                         let index = echo.choice_index;
                         let state_choice = aggregator
@@ -170,6 +173,7 @@ impl DeltaAggregator {
         };
 
         let response = NvCreateCompletionResponse {
+            weight_versions: aggregator.weight_versions,
             inner,
             nvext: aggregator.nvext,
             echo: None,
@@ -266,6 +270,7 @@ mod tests {
         };
 
         let response = NvCreateCompletionResponse {
+            weight_versions: Default::default(),
             inner,
             nvext: None,
             echo: None,
@@ -429,6 +434,7 @@ mod tests {
         };
 
         let response = NvCreateCompletionResponse {
+            weight_versions: Default::default(),
             inner,
             nvext: None,
             echo: None,
