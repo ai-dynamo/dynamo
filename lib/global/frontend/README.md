@@ -54,7 +54,9 @@ session or a request without a session ID, to the least full pool in the
 nearest region. It goes elsewhere only when another pool has more than
 `--headroom-factor` (default 2) times that pool's spare capacity, choosing the
 nearest such pool, or when that pool is full, choosing the nearest pool with any
-room. The session's pin moves with it. Pins expire after
+room. Ties among equally full pools in the same region break by fewer active
+prefill tokens (preferring pools with a complete prefill report over unknown).
+The session's pin moves with it. Pins expire after
 `--session-idle-secs` (default 1800) without a request, and are held in this
 process unless `--affinity-store dynamodb` shares them (see
 [Session affinity storage](#session-affinity-storage)).

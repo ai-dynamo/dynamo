@@ -353,8 +353,12 @@ fn place<'a>(candidates: &[&'a Pool], region: &str, signals: &PoolSignals) -> Ve
     placed.sort_by(|left, right| {
         let distance = |candidate: &Candidate<'_>| candidate.distance.unwrap_or(Duration::MAX);
         let load = |candidate: &Candidate<'_>| candidate.load.unwrap_or(f64::INFINITY);
-        let prefill =
-            |candidate: &Candidate<'_>| candidate.active_prefill_tokens.unwrap_or(u64::MAX);
+        let prefill = |candidate: &Candidate<'_>| {
+            (
+                candidate.active_prefill_tokens.is_none(),
+                candidate.active_prefill_tokens,
+            )
+        };
         distance(left)
             .cmp(&distance(right))
             .then_with(|| load(left).total_cmp(&load(right)))
@@ -484,12 +488,22 @@ mod tests {
             names(&place(&candidates, OHIO, &signals)),
             ["ohio-b", "ohio-a", "oregon-a", "tokyo-a"]
         );
-        // Known prefill backlog comes before unknown.
+        // Known prefill backlog comes before unknown, even at saturated u64::MAX.
         set_occupancy_with_prefill(
             &pools,
             &signals,
             [0.375, 0.375, 0.1, 0.0],
             [None, Some(288_000), None, None],
+        );
+        assert_eq!(
+            names(&place(&candidates, OHIO, &signals)),
+            ["ohio-b", "ohio-a", "oregon-a", "tokyo-a"]
+        );
+        set_occupancy_with_prefill(
+            &pools,
+            &signals,
+            [0.375, 0.375, 0.1, 0.0],
+            [None, Some(u64::MAX), None, None],
         );
         assert_eq!(
             names(&place(&candidates, OHIO, &signals)),
@@ -657,5 +671,42 @@ mod tests {
         // Without prefill reports on either pool, equal load falls back to catalog order.
         set_occupancy(&pools, &signals, [0.375, 0.375, 0.5, 0.5]);
         assert_eq!(pick(&selector, &pools, None).await, "ohio-a");
+    }
+
+    #[tokio::test]
+    async fn pinned_session_ignores_prefill_tie_break_until_failover() {
+        let (pools, signals) = fleet();
+        let selector = selector(&signals, Duration::from_secs(60));
+
+        // Pin session "s" to ohio-a.
+        set_occupancy_with_prefill(
+            &pools,
+            &signals,
+            [0.375, 0.375, 0.5, 0.5],
+            [Some(1_000), Some(100_000), None, None],
+        );
+        assert_eq!(pick(&selector, &pools, Some("s")).await, "ohio-a");
+
+        // Higher prefill backlog at equal load does not churn the pinned session.
+        set_occupancy_with_prefill(
+            &pools,
+            &signals,
+            [0.375, 0.375, 0.5, 0.5],
+            [Some(500_000), Some(0), None, None],
+        );
+        assert_eq!(pick(&selector, &pools, Some("s")).await, "ohio-a");
+
+        // Pin session "f" to oregon-a, then force failover across two equally loaded Ohio pools:
+        // failover breaks the equal-load tie by lower active prefill tokens.
+        set_occupancy(&pools, &signals, [0.9, 0.9, 0.2, 0.9]);
+        assert_eq!(pick(&selector, &pools, Some("f")).await, "oregon-a");
+
+        set_occupancy_with_prefill(
+            &pools,
+            &signals,
+            [0.375, 0.375, 1.0, 0.5],
+            [Some(288_000), Some(4_000), None, None],
+        );
+        assert_eq!(pick(&selector, &pools, Some("f")).await, "ohio-b");
     }
 }

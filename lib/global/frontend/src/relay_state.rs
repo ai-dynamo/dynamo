@@ -7,8 +7,8 @@ use std::sync::Arc;
 use dynamo_global_common::PoolId;
 use dynamo_global_router::{LoadReport, PoolSignals, RelaySource, ReportReceipt};
 use dynamo_pool_relay::wan::grpc::protocol::{
-    KvPoolCatalogUpdate, KvPoolLoadUpdate, ProducerKey, ServingLoadUpdate, ServingReadinessState,
-    ServingReadinessUpdate, validate_protocol_envelope,
+    DataStatus, KvPoolCatalogUpdate, KvPoolLoadUpdate, ProducerKey, ServingLoadUpdate,
+    ServingReadinessState, ServingReadinessUpdate, validate_protocol_envelope,
 };
 use std::time::Duration;
 
@@ -246,6 +246,24 @@ fn pool_kv(update: &KvPoolLoadUpdate) -> Option<(u64, u64)> {
         })
 }
 
+/// The uncached prompt tokens waiting for or undergoing prefill across the
+/// pool's producers. `None` unless every producer reports a `Complete` load
+/// view with `active_prefill_tokens` set: non-`Complete` views are degraded or
+/// unavailable, and missing data is not zero backlog.
+fn pool_active_prefill_tokens(update: &ServingLoadUpdate) -> Option<u64> {
+    if update.pools.is_empty() {
+        return None;
+    }
+    update.pools.iter().try_fold(0_u64, |total, pool| {
+        let load = pool.load.as_ref()?;
+        if load.status != DataStatus::Complete as i32 {
+            return None;
+        }
+        let tokens = load.tokens.as_ref()?.active_prefill_tokens?;
+        Some(total.saturating_add(tokens))
+    })
+}
+
 /// The pool's requests in flight (waiting for a first token or generating)
 /// for `model`, those generating, how many its workers can run at once, and
 /// the uncached prompt tokens waiting for or undergoing prefill. `None` unless
@@ -279,14 +297,7 @@ fn pool_report(update: &ServingLoadUpdate, model: &str) -> Option<LoadReport> {
         .iter()
         .map(|pool| pool.deployment.as_ref()?.max_concurrency)
         .sum::<Option<u64>>();
-    let active_prefill_tokens = (!update.pools.is_empty())
-        .then(|| {
-            update.pools.iter().try_fold(0_u64, |total, pool| {
-                let tokens = pool.load.as_ref()?.tokens.as_ref()?.active_prefill_tokens?;
-                Some(total.saturating_add(tokens))
-            })
-        })
-        .flatten();
+    let active_prefill_tokens = pool_active_prefill_tokens(update);
     Some(LoadReport {
         in_flight,
         generating,
@@ -366,8 +377,9 @@ mod tests {
 
     #[test]
     fn active_prefill_tokens_sums_pools_and_is_unknown_when_incomplete() {
-        let pool_entry = |tokens: Option<u64>| PoolServingLoad {
+        let pool_entry_with_status = |status: DataStatus, tokens: Option<u64>| PoolServingLoad {
             load: Some(LoadView {
+                status: status as i32,
                 tokens: Some(TokenLoadStats {
                     active_prefill_tokens: tokens,
                     ..Default::default()
@@ -380,6 +392,7 @@ mod tests {
             }),
             ..Default::default()
         };
+        let pool_entry = |tokens: Option<u64>| pool_entry_with_status(DataStatus::Complete, tokens);
         let mut msg = update(Some(64), &[("qwen", Some(2), Some(8))]);
 
         msg.pools = vec![pool_entry(Some(0))];
@@ -395,6 +408,28 @@ mod tests {
 
         // Partial scheduler coverage leaves prefill tokens unknown without dropping request load.
         msg.pools = vec![pool_entry(Some(12_000)), pool_entry(None)];
+        let report = pool_report(&msg, "qwen").unwrap();
+        assert_eq!(report.active_prefill_tokens, None);
+        assert_eq!(report.in_flight, 10);
+
+        // Non-Complete load views are ignored even when active_prefill_tokens is set,
+        // without dropping request load.
+        for status in [
+            DataStatus::Unspecified,
+            DataStatus::Degraded,
+            DataStatus::Unavailable,
+        ] {
+            msg.pools = vec![pool_entry_with_status(status, Some(12_000))];
+            let report = pool_report(&msg, "qwen").unwrap();
+            assert_eq!(report.active_prefill_tokens, None);
+            assert_eq!(report.in_flight, 10);
+        }
+
+        // Mixed Complete and non-Complete producers also yield None.
+        msg.pools = vec![
+            pool_entry_with_status(DataStatus::Complete, Some(12_000)),
+            pool_entry_with_status(DataStatus::Degraded, Some(4_000)),
+        ];
         let report = pool_report(&msg, "qwen").unwrap();
         assert_eq!(report.active_prefill_tokens, None);
         assert_eq!(report.in_flight, 10);
