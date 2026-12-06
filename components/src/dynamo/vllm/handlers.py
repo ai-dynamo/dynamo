@@ -246,15 +246,34 @@ def _rl_init_weights_timeout_s() -> float:
     )
 
 
+_CHECKPOINT_STATE_POLL_INTERVAL_SEC = 0.1
+_CHECKPOINT_PREPARE_TIMEOUT_SEC = 300.0
+
+
 class VllmEnginePauseController:
     def __init__(
         self,
         engine_client: Any,
         *,
         prepare_for_process_checkpoint: bool = False,
+        checkpoint_lifecycle: bool = False,
     ):
+        """
+        Args:
+            prepare_for_process_checkpoint: Prepare the engine for a process
+                checkpoint on pause and restore it on resume (Dynamo Snapshot).
+            checkpoint_lifecycle: Leave the whole pause and resume to vLLM's
+                process checkpoint lifecycle (vLLM 0.34 and later). Its
+                ``checkpoint_prepare`` drains the engine, releases the KV cache
+                and refuses an engine that sleeps; its ``checkpoint_restore``
+                wakes the KV cache and resumes scheduling. The controller then
+                neither pauses generation nor sleeps or wakes the engine.
+        """
         self._engine_client = engine_client
         self._prepare_for_process_checkpoint = prepare_for_process_checkpoint
+        self._checkpoint_lifecycle = (
+            prepare_for_process_checkpoint and checkpoint_lifecycle
+        )
         self._is_paused = False
         self._generation_paused = False
 
@@ -269,6 +288,11 @@ class VllmEnginePauseController:
     async def pause(self, *args: object) -> bool:
         if self._is_paused or self._generation_paused:
             return False
+
+        if self._checkpoint_lifecycle:
+            await self._prepare_checkpoint()
+            self._is_paused = True
+            return True
 
         level = args[0] if args else None
         await self._engine_client.pause_generation()
@@ -295,11 +319,51 @@ class VllmEnginePauseController:
         self._is_paused = True
         return True
 
+    async def _prepare_checkpoint(self) -> None:
+        # Generation is not paused first: that would abort requests and clear
+        # the caches before vLLM can refuse, and a refusal changes nothing in
+        # the engine. Once vLLM accepts, it keeps the engine paused until a
+        # restore, also when the prepare fails. One deadline covers the prepare
+        # call and the wait for the drain, including engine calls that stall.
+        try:
+            async with asyncio.timeout(_CHECKPOINT_PREPARE_TIMEOUT_SEC) as deadline:
+                refusal = await self._engine_client.checkpoint_prepare()
+                if refusal:
+                    raise RuntimeError(
+                        f"vLLM refused to prepare for a process checkpoint: {refusal}"
+                    )
+                while True:
+                    state, error = await self._engine_client.checkpoint_state()
+                    if state == "prepared":
+                        return
+                    if state != "preparing":
+                        raise RuntimeError(
+                            f"vLLM checkpoint prepare ended in state {state}: {error}"
+                        )
+                    await asyncio.sleep(_CHECKPOINT_STATE_POLL_INTERVAL_SEC)
+        except TimeoutError:
+            if not deadline.expired():
+                # The engine call itself timed out; keep its message.
+                raise
+            raise TimeoutError(
+                "vLLM checkpoint prepare did not finish within "
+                f"{_CHECKPOINT_PREPARE_TIMEOUT_SEC} s"
+            ) from None
+
     async def resume(self, tags: list[str] | None = None) -> bool:
         if not self._is_paused and not self._generation_paused:
             return False
 
-        if self._is_paused:
+        if self._is_paused and self._checkpoint_lifecycle:
+            # vLLM's restore wakes the KV cache that preparing released and
+            # resumes scheduling once all memory is back.
+            await self._engine_client.checkpoint_restore()
+            state, error = await self._engine_client.checkpoint_state()
+            if state != "running":
+                raise RuntimeError(
+                    f"vLLM checkpoint restore ended in state {state}: {error}"
+                )
+        elif self._is_paused:
             if self._prepare_for_process_checkpoint:
                 await self._engine_client.checkpoint_restore()
             if tags is None:
