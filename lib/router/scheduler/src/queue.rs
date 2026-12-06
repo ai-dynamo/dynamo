@@ -2451,9 +2451,108 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::expired(true)]
+    #[case::cancelled(false)]
+    #[tokio::test(start_paused = true)]
+    async fn pending_cleanup_cannot_remove_a_reused_request_id(#[case] expired: bool) {
+        let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
+        let (active, active_rx) = make_request("active", 64);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+
+        let old_lease = queue.new_request_lifecycle_lease(Some("reused")).unwrap();
+        let (mut old, old_rx) = make_request("reused", 64);
+        old.mode = ScheduleMode::TrackedWithLifecycle {
+            request_id: "reused".to_owned(),
+        };
+        let mut old_rx = Some(old_rx);
+        let ingress_at = Instant::now();
+        let (mut classified, _) =
+            queue.build_classify_request(&old, ingress_at, WorkerInputs::NONE);
+        if expired {
+            classified.set_due_at(ingress_at + Duration::from_secs(1));
+        }
+        let old_lease = queue
+            .enqueue_admitted_with_block_hashes_and_lease(
+                old,
+                None,
+                Some(old_lease),
+                None,
+                Some(classified),
+                ingress_at,
+            )
+            .await
+            .unwrap();
+        assert_eq!(queue.pending_count(), 1);
+        if expired {
+            assert!(matches!(
+                old_rx.take().unwrap().await.unwrap(),
+                Err(KvSchedulerError::DeadlineExceeded)
+            ));
+            assert_eq!(queue.pending_count(), 0);
+        }
+
+        // A full admission channel makes destructor cleanup use the side
+        // queue. Its lifecycle has ended before the replacement is enqueued.
+        let mut permits = queue
+            .admission_tx
+            .reserve_many(queue.admission_tx.max_capacity())
+            .await
+            .unwrap();
+        drop(old_rx);
+        drop(old_lease);
+        let new_lease = queue.new_request_lifecycle_lease(Some("reused")).unwrap();
+        let (mut new, mut new_rx) = make_request("reused", 64);
+        new.mode = ScheduleMode::TrackedWithLifecycle {
+            request_id: "reused".to_owned(),
+        };
+        let queue_metadata = queue.default_queue_metadata(&new, Instant::now()).unwrap();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        permits.next().unwrap().send(AdmissionCommand::Enqueue {
+            request: new,
+            attempt_tx: None,
+            block_hashes: None,
+            prepared: None,
+            queue_metadata,
+            lease: Some(new_lease),
+            ack_tx,
+        });
+        // Keep a second command queued so the actor does not drain the side
+        // queue until after accepting the replacement pending lifecycle.
+        let (probe, _probe_rx) = make_request("probe", 64);
+        let (resp_tx, resp_rx) = oneshot::channel();
+        permits
+            .next()
+            .unwrap()
+            .send(AdmissionCommand::SelectWithoutAdmission {
+                request: probe,
+                resp_tx,
+            });
+        drop(permits);
+        let new_lease = ack_rx.await.unwrap().unwrap();
+        resp_rx.await.unwrap().unwrap();
+        assert_eq!(queue.pending_count(), 1);
+        assert_eq!(queue.pending_isl_tokens(), 64);
+        let stats = queue.class_queue_stats(0).unwrap();
+        assert_eq!(stats.pending_count, 1);
+        assert_eq!(stats.pending_isl_tokens, 64);
+        assert_eq!(stats.rejected_due_time_passed_total, u64::from(expired));
+        assert!(matches!(
+            new_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        slots.free(&"active".to_owned(), Instant::now()).unwrap();
+        queue.update().await;
+        new_rx.await.unwrap().unwrap();
+        let booking = new_lease.commit().unwrap();
+        slots.free(&booking.request_id, Instant::now()).unwrap();
+        slots.assert_completely_drained(Instant::now());
+    }
+
     #[test]
     fn admission_lifecycle_cleanup_upgrades_to_the_exact_booking() {
-        let transfer = AdmissionLifecycleTransfer::new("retryable-request".to_string());
+        let transfer = AdmissionLifecycleTransfer::new();
         transfer.arm_pending();
         let booking = SchedulerBookingDescriptor {
             request_id: "retryable-request".to_string(),
@@ -3440,7 +3539,7 @@ mod tests {
         };
 
         // Session a's lane is held with no deadline: nothing is armed.
-        let head_transfer = Arc::new(AdmissionLifecycleTransfer::new("head".to_string()));
+        let head_transfer = Arc::new(AdmissionLifecycleTransfer::new());
         let (mut head, _head_rx) = make_request("head", 64);
         in_session(&mut head, "a");
         let mut head_metadata = metadata(&head);
@@ -3613,7 +3712,7 @@ mod tests {
         assert!(prepared.is_some());
 
         // A lease dropped after the actor booked its request is the release the actor applies.
-        let transfer = Arc::new(AdmissionLifecycleTransfer::new("held".to_string()));
+        let transfer = Arc::new(AdmissionLifecycleTransfer::new());
         transfer.arm_booking(held);
         actor.cleanup.enqueue(transfer);
         actor.drain_cleanup();
@@ -7431,7 +7530,7 @@ mod tests {
         active_rx.try_recv().unwrap().unwrap();
         assert_eq!(actor.pending.next_due_at(0), None);
 
-        let head_transfer = Arc::new(AdmissionLifecycleTransfer::new("head".to_string()));
+        let head_transfer = Arc::new(AdmissionLifecycleTransfer::new());
         let (head, mut head_rx) = make_request("head", 64);
         let head_metadata = metadata(&head);
         assert!(actor.handle_enqueue(
@@ -8336,7 +8435,7 @@ mod tests {
         let (mut first, mut first_rx) = make_request("first", 64);
         in_session(&mut first, "first");
         enqueue_refreshable(&queue, &mut actor, first);
-        let cancelled_transfer = Arc::new(AdmissionLifecycleTransfer::new("cancelled".to_string()));
+        let cancelled_transfer = Arc::new(AdmissionLifecycleTransfer::new());
         let (mut cancelled, _cancelled_rx) = make_request("cancelled", 64);
         in_session(&mut cancelled, "cancelled");
         let mut metadata = queue
@@ -8612,7 +8711,7 @@ mod tests {
             None,
             at(200)
         ));
-        let leaving_transfer = Arc::new(AdmissionLifecycleTransfer::new("leaving".to_string()));
+        let leaving_transfer = Arc::new(AdmissionLifecycleTransfer::new());
         let (leaving, mut leaving_rx) = request("leaving", "omitted");
         assert!(enqueue_request_into_actor(
             &queue,
@@ -9595,7 +9694,7 @@ mod tests {
 
         // Two queued requests fill the limit. One receiver is closed, and its lease cleanup is
         // still waiting when the due time passes; the other receiver stays open.
-        let transfer = Arc::new(AdmissionLifecycleTransfer::new("left-queued".to_string()));
+        let transfer = Arc::new(AdmissionLifecycleTransfer::new());
         let left = left_caller("left-queued");
         assert!(enqueue_request_into_actor(
             &queue,
