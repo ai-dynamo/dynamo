@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import fcntl
 import logging
 import os
 from dataclasses import dataclass, field
@@ -62,7 +63,13 @@ from tests.utils.payloads import (
     SGLangSpecDecodeMetricsPayload,
     VideoGenerationPayload,
 )
-from tests.utils.port_utils import allocate_contiguous_ports, deallocate_ports
+from tests.utils.port_utils import (
+    _PORT_LOCK_FILE,
+    _load_port_registry,
+    allocate_contiguous_ports,
+    deallocate_ports,
+    reserved_ports,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1258,13 +1265,28 @@ def sglang_config_with_dist_ports(sglang_config_test):
         deallocate_ports(ports)
 
 
+@pytest.fixture
+def sglang_config_with_nccl_port(sglang_config_with_dist_ports):
+    """Reserve the aggregated worker's rendezvous port until teardown."""
+    config = sglang_config_with_dist_ports
+    if config.name != "aggregated":
+        yield config
+        return
+
+    with reserved_ports(1, DynamoPortRange.NCCL.value) as ports:
+        yield dataclasses.replace(
+            config,
+            script_args=[*(config.script_args or []), "--nccl-port", str(ports[0])],
+        )
+
+
 @pytest.mark.e2e
 @pytest.mark.sglang
 # Allocate 4 system ports: disaggregated_router runs 4 workers, while the
 # two-GPU DP-attention config uses ports 1/2 for metrics and 3/4 for NCCL.
 @pytest.mark.parametrize("num_system_ports", [4], indirect=True)
 def test_sglang_deployment(
-    sglang_config_with_dist_ports,
+    sglang_config_with_nccl_port,
     request,
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports,
@@ -1277,9 +1299,14 @@ def test_sglang_deployment(
         num_system_ports >= 2
     ), "serve tests require at least SYSTEM_PORT1 + SYSTEM_PORT2"
     config = dataclasses.replace(
-        sglang_config_with_dist_ports,
+        sglang_config_with_nccl_port,
         frontend_port=dynamo_dynamic_ports.frontend_port,
     )
+    if config.name == "aggregated":
+        nccl_port = config.script_args[config.script_args.index("--nccl-port") + 1]
+        with _PORT_LOCK_FILE.open() as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
+            assert nccl_port in _load_port_registry(), "NCCL port must remain reserved"
     run_serve_deployment(config, request, ports=dynamo_dynamic_ports)
 
 
