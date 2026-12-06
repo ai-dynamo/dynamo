@@ -58,6 +58,17 @@ def _is_host_resource_error(e: OSError) -> bool:
     return e.errno is None and _PILLOW_CODEC_OOM_MESSAGE in str(e)
 
 
+def _image_server_refused(error: HttpStatusError, image_url: str) -> HttpStatusError:
+    """A 400 for the image server's refusal: its status describes the client's
+    URL, not the API request, and a passed-through 404, 429 or 503 misleads
+    clients and routers. The Rust frontend loader also returns 400."""
+    message = IMAGE_FETCH_ERROR_MESSAGES.get(error.status) or (
+        f"Image download returned HTTP {error.status}. Verify the image URL or "
+        "resend the image data before retrying."
+    )
+    return HttpStatusError(400, message, image_url)
+
+
 def image_cache_scope_from_request(request: Mapping[str, Any]) -> str | None:
     """Return a non-empty frontend-derived image-cache scope, if present."""
     scope = request.get(IMAGE_CACHE_SCOPE_KEY)
@@ -345,12 +356,15 @@ class ImageLoader:
                         await self._shared_image_cache.delete(key)
 
             with _nvtx.annotate("mm:img:http_fetch", color="lime"):
-                content = await fetch_bytes(
-                    image_url,
-                    self._http_timeout,
-                    policy=self._url_policy,
-                    max_bytes=self._max_bytes(),
-                )
+                try:
+                    content = await fetch_bytes(
+                        image_url,
+                        self._http_timeout,
+                        policy=self._url_policy,
+                        max_bytes=self._max_bytes(),
+                    )
+                except HttpStatusError as e:
+                    raise _image_server_refused(e, image_url) from e
                 if not content:
                     raise ValueError("Empty response content from image URL")
                 image_data = BytesIO(content)
@@ -382,13 +396,13 @@ class ImageLoader:
             return image
 
         except HttpStatusError as e:
+            # Log the image server's own status, not the 400 it became.
+            origin = e.__cause__ if isinstance(e.__cause__, HttpStatusError) else e
             logger.error(
                 "HTTP %s loading image: '%s'",
-                e.status,
+                origin.status,
                 describe_media_source(image_url),
             )
-            if message := IMAGE_FETCH_ERROR_MESSAGES.get(e.status):
-                raise HttpStatusError(400, message, image_url) from e
             raise
         except HttpTimeoutError as e:
             logger.error(
@@ -397,8 +411,11 @@ class ImageLoader:
                 describe_media_source(image_url),
                 self._http_timeout,
             )
+            # Like any other failure to download the client's URL, a 400, as in
+            # the Rust frontend loader: a 408 reads as the API request itself
+            # timing out, and clients retry it.
             raise HttpStatusError(
-                408,
+                400,
                 f"Timeout loading image: '{describe_media_source(image_url)}' "
                 f"(timeout={self._http_timeout}s)",
                 image_url,
@@ -643,10 +660,10 @@ class ImageLoader:
 
         Raises:
             HttpStatusError: If any image fails with an HTTP status error
-                (e.g. 415 Unsupported Media Type), or with a transport error
-                (timeout mapped to 408, connection error mapped to 400); the
-                status is preserved so the frontend returns the correct
-                client-error code instead of 500.
+                (e.g. 415 Unsupported Media Type), or 400 when the image
+                server refuses the URL, the download times out, or the
+                connection fails; the status is preserved so the frontend
+                returns the correct client-error code instead of 500.
             UrlValidationError: If a media URL is rejected by the SSRF policy;
                 preserved as a ValueError so the frontend returns a 4xx, not 500.
             ValueError: If any image fails client-side input validation (e.g.
