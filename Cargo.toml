@@ -60,6 +60,7 @@ members = [
     "examples/router/custom-policy-example/epp",
     "examples/router/custom-policy-example/simple-stacked-score-pick",
     "examples/router/custom-policy-example/adaptive-imbalance",
+    "examples/router/custom-policy-example/lmetric",
     "lib/memory",
     "lib/bench",
     "lib/backends/common",

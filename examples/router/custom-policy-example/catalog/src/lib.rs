@@ -13,7 +13,8 @@ pub fn register(
     simple_filter_score_pick_policy::register(registry)?;
     disagg_filter_score_pick_policy::register(registry)?;
     simple_stacked_score_pick_policy::register(registry)?;
-    adaptive_imbalance_policy::register(registry)
+    adaptive_imbalance_policy::register(registry)?;
+    lmetric_policy::register(registry)
 }
 
 #[cfg(test)]
@@ -44,6 +45,10 @@ mod tests {
         assert!(matches!(
             adaptive_imbalance_policy::register(&mut registry),
             Err(WorkerSelectionPolicyRegistryError::Duplicate { name }) if name == "adaptive-imbalance"
+        ));
+        assert!(matches!(
+            lmetric_policy::register(&mut registry),
+            Err(WorkerSelectionPolicyRegistryError::Duplicate { name }) if name == "lmetric"
         ));
     }
 }

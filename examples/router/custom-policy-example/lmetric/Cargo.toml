@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-custom-policy-example-lmetric"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "LMetric product-score worker-selection policy example for Dynamo"
+
+[dependencies]
+dynamo-kv-router = { workspace = true }
+parking_lot.workspace = true
+serde.workspace = true
+tracing.workspace = true

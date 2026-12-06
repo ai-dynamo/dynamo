@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+worker_selection:
+  aggregated:
+    type: lmetric
+    # An empty `parameters` mapping gives the plain product score. Every key below is optional.
+    parameters:
+      # Guard against KV hotspots (the paper's section 5.2). Off by default.
+      hotspot_detector: false
+      # A worker owns a request's prefix when it holds at least
+      # max(hotspot_min_prefix_blocks, hotspot_min_hit_ratio * request blocks) blocks of it.
+      hotspot_min_prefix_blocks: 16
+      hotspot_min_hit_ratio: 0.8
+      # Popularity window, in selections, and the selections it needs before it can alarm.
+      hotspot_window_requests: 1024
+      hotspot_min_samples: 32
