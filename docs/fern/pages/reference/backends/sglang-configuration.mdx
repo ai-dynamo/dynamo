@@ -118,6 +118,12 @@ The SGLang wrapper selects a worker role from these flags and the native `--disa
   Environment variable: `DYN_SGL_DISAGG_CONFIG_KEY`
 </ParamField>
 
+<ParamField path="--late-bind-decode" type="boolean" default="false">
+  On a `--disaggregation-mode=prefill` worker, do not publish the SGLang bootstrap endpoint to discovery. The prefill router then sends the prefill request without bootstrap details and chooses the decode worker when the prefill worker's first response arrives; that response carries `bootstrap_host`, `bootstrap_port`, and `bootstrap_room` in `disaggregated_params`. With stock SGLang, the first response is sent as soon as the engine accepts the request, so the decode worker is chosen almost as early as without this flag. The decode worker is chosen after prefill finishes only when the SGLang engine delays that first response until then.
+
+  Environment variable: `DYN_SGL_LATE_BIND_DECODE`
+</ParamField>
+
 ## Multimodal decoding
 
 <ParamField path="--frontend-decoding" type="boolean" default="false">
