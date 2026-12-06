@@ -31,6 +31,7 @@ server. See the [sidecar overview](../README.md) for installation.
 | Attention DP (`--attn-dp-size N`) | Yes, one sidecar per node |
 | Replica DP (`--dp-size N`) | Aggregated and decode; SGLang's Rust server rejects it for prefill |
 | Image, video, and audio input | Yes, as URLs |
+| Native encoder disaggregation (E/PD, `--language-only`) | No; the sidecar refuses to start when the engine's native HTTP port is ready (see [support notes](../SUPPORT_NOTES.md#sglang)) |
 
 SGLang's Rust server runs one listener per DP rank: listener `k` on a node
 binds `--port + k` and `--grpc-port + k`, so keep the two ports at least the
