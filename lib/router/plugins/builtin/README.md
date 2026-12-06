@@ -14,6 +14,7 @@ SPDX-License-Identifier: Apache-2.0
 | Worker selection | `dynamo-two-tier-cost-fn` | `src/two_tier_cost_fn.rs` |
 | Worker selection | `random`, `round-robin`, `least-loaded` | `src/router_modes/` |
 | Worker selection and request classifier | `thunderagent` | `src/thunderagent/` |
+| Worker selection and request classifier | `duru` | `src/duru/` |
 | Request classifier | `output_length_prediction` | `src/output_length/` |
 
 Hosts link the crate directly. `default_registry` gives the default policy and the routing modes; `register` adds the named policies to a catalog.
