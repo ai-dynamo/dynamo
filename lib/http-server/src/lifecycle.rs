@@ -33,10 +33,13 @@ pub async fn echo_request_id_header(
 pub enum ServiceStage {
     /// The frontend is ready to admit new inference requests.
     Ready = 0,
+    /// Readiness is disabled while inference traffic is still admitted, giving
+    /// upstream endpoint propagation time to remove this frontend.
+    Propagating = 1,
     /// The frontend is rejecting new requests while admitted responses drain.
-    Draining = 1,
+    Draining = 2,
     /// The frontend is cancelling runtime state and shutting down.
-    Stopping = 2,
+    Stopping = 3,
 }
 
 impl ServiceStage {
@@ -47,7 +50,8 @@ impl ServiceStage {
     fn from_u8(value: u8) -> Self {
         match value {
             0 => Self::Ready,
-            1 => Self::Draining,
+            1 => Self::Propagating,
+            2 => Self::Draining,
             _ => Self::Stopping,
         }
     }
@@ -57,6 +61,7 @@ impl std::fmt::Display for ServiceStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ready => f.write_str("ready"),
+            Self::Propagating => f.write_str("propagating"),
             Self::Draining => f.write_str("draining"),
             Self::Stopping => f.write_str("stopping"),
         }
@@ -92,9 +97,37 @@ impl ServiceObserver {
         ServiceStage::from_u8(self.stage.load(Ordering::Acquire))
     }
 
-    /// Return true when the frontend should admit new inference requests.
+    /// Return true when the frontend should report readiness.
     pub fn is_ready(&self) -> bool {
         self.stage() == ServiceStage::Ready
+    }
+
+    /// Return true while new inference requests may still be admitted.
+    pub fn accepts_inference(&self) -> bool {
+        matches!(
+            self.stage(),
+            ServiceStage::Ready | ServiceStage::Propagating
+        )
+    }
+
+    fn advance_to(&self, next: ServiceStage) -> Option<ServiceStage> {
+        self.stage
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
+                (stage < next.as_u8()).then_some(next.as_u8())
+            })
+            .ok()
+            .map(ServiceStage::from_u8)
+    }
+
+    /// Fail readiness while continuing to admit traffic during endpoint removal.
+    pub fn start_propagating(&self) {
+        if let Some(previous) = self.advance_to(ServiceStage::Propagating) {
+            tracing::info!(
+                previous_stage = ?previous,
+                inflight_requests = self.inflight_count(),
+                "frontend service entering propagating stage"
+            );
+        }
     }
 
     /// Mark the frontend as draining.
@@ -103,15 +136,9 @@ impl ServiceObserver {
     /// reject new inference requests while existing response bodies continue.
     /// Once entered, the stage cannot move back to `Ready`.
     pub fn start_draining(&self) {
-        let moved = self
-            .stage
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
-                (ServiceStage::from_u8(stage) == ServiceStage::Ready)
-                    .then_some(ServiceStage::Draining.as_u8())
-            });
-        if let Ok(previous) = moved {
+        if let Some(previous) = self.advance_to(ServiceStage::Draining) {
             tracing::info!(
-                previous_stage = ?ServiceStage::from_u8(previous),
+                previous_stage = ?previous,
                 inflight_requests = self.inflight_count(),
                 "frontend service entering draining stage"
             );
@@ -123,15 +150,9 @@ impl ServiceObserver {
     /// Stopping is entered after inflight requests drain or the graceful
     /// shutdown timeout expires.
     pub fn start_stopping(&self) {
-        let moved = self
-            .stage
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
-                (ServiceStage::from_u8(stage) != ServiceStage::Stopping)
-                    .then_some(ServiceStage::Stopping.as_u8())
-            });
-        if let Ok(previous) = moved {
+        if let Some(previous) = self.advance_to(ServiceStage::Stopping) {
             tracing::info!(
-                previous_stage = ?ServiceStage::from_u8(previous),
+                previous_stage = ?previous,
                 inflight_requests = self.inflight_count(),
                 "frontend service entering stopping stage"
             );

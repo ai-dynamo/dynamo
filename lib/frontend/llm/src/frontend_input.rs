@@ -101,6 +101,7 @@ pub(crate) struct InputSetup {
     systemone_enabled: bool,
     chat_engine_factory: bool,
     graceful_shutdown: bool,
+    propagation_delay: Duration,
     publish_frontend_load: bool,
     rl_worker_discovery: bool,
     in_process_model_name: InProcessModelName,
@@ -114,6 +115,7 @@ impl Default for InputSetup {
             systemone_enabled: false,
             chat_engine_factory: false,
             graceful_shutdown: true,
+            propagation_delay: Duration::ZERO,
             publish_frontend_load: true,
             rl_worker_discovery: true,
             in_process_model_name: InProcessModelName::Display,
@@ -143,6 +145,11 @@ impl InputSetup {
 
     pub(crate) fn disable_graceful_shutdown(&mut self) -> &mut Self {
         self.graceful_shutdown = false;
+        self
+    }
+
+    pub(crate) fn propagation_delay(&mut self, delay: Duration) -> &mut Self {
+        self.propagation_delay = delay;
         self
     }
 
@@ -582,33 +589,37 @@ async fn host_and_run(
     let _drain_abort_guard = drain_abort.clone().drop_guard();
     let drain_ctrl = core.lifecycle_controller().clone();
     let graceful_shutdown = setup.graceful_shutdown;
+    let propagation_delay = setup.propagation_delay;
     let input_name = input.name();
     let abort_for_task = drain_abort.clone();
     tokio::spawn(async move {
-        tokio::select! {
-            _ = abort_for_task.cancelled() => return,
-            _ = drain_trigger.cancelled() => {}
-        }
-        drain_ctrl.start_draining();
-        tracing::info!(input = input_name, "Frontend shutdown requested");
-        let remaining = if graceful_shutdown {
-            let shutdown_timeout = dynamo_runtime::config::http_graceful_shutdown_timeout();
-            let drain_started = tokio::time::Instant::now();
-            if !drain_ctrl
-                .wait_inflight_zero_or_timeout(shutdown_timeout)
-                .await
-            {
-                tracing::warn!(
-                    input = input_name,
-                    inflight_requests = drain_ctrl.inflight_count(),
-                    "Timed out waiting for inflight inference requests to drain"
-                );
-            }
-            shutdown_timeout.saturating_sub(drain_started.elapsed())
-        } else {
-            Duration::ZERO
-        };
-        drain_ctrl.finish_drain(remaining);
+        abort_for_task
+            .run_until_cancelled(async {
+                drain_trigger.cancelled().await;
+                if graceful_shutdown && !propagation_delay.is_zero() {
+                    drain_ctrl.start_propagating();
+                    tracing::info!(input = input_name, delay = ?propagation_delay, "Waiting for frontend endpoint propagation");
+                    tokio::time::sleep(propagation_delay).await;
+                }
+                drain_ctrl.start_draining();
+                tracing::info!(input = input_name, "Frontend shutdown requested");
+                let remaining = if graceful_shutdown {
+                    let shutdown_timeout = dynamo_runtime::config::http_graceful_shutdown_timeout();
+                    let drain_started = tokio::time::Instant::now();
+                    if !drain_ctrl.wait_inflight_zero_or_timeout(shutdown_timeout).await {
+                        tracing::warn!(
+                            input = input_name,
+                            inflight_requests = drain_ctrl.inflight_count(),
+                            "Timed out waiting for inflight inference requests to drain"
+                        );
+                    }
+                    shutdown_timeout.saturating_sub(drain_started.elapsed())
+                } else {
+                    Duration::ZERO
+                };
+                drain_ctrl.finish_drain(remaining);
+            })
+            .await;
     });
 
     tracing::debug!(input = input_name, "Starting frontend input");
@@ -621,22 +632,35 @@ async fn host_and_run(
     };
 
     let finish_ctrl = core.lifecycle_controller().clone();
-    let result = match host_system_server {
-        None => input.run(host).await,
-        Some(server) => {
-            let system_lifecycle = frontend.lifecycle().clone();
-            let input_ctrl = finish_ctrl.clone();
-            let input_fut = async move {
-                let res = input.run(host).await;
-                // If the input exits on its own, stop the companion system server too.
-                input_ctrl.finish_drain(Duration::ZERO);
-                res
-            };
-            let system_fut = server.serve_with_shutdown(system_lifecycle.wait_for_drain_complete());
-            tokio::try_join!(input_fut, system_fut).map(|((), ())| ())
+    let serving = async {
+        match host_system_server {
+            None => input.run(host).await,
+            Some(server) => {
+                let system_lifecycle = frontend.lifecycle().clone();
+                let input_ctrl = finish_ctrl.clone();
+                let input_fut = async move {
+                    let res = input.run(host).await;
+                    // If the input exits on its own, stop the companion system server too.
+                    input_ctrl.finish_drain(Duration::ZERO);
+                    res
+                };
+                let system_fut =
+                    server.serve_with_shutdown(system_lifecycle.wait_for_drain_complete());
+                tokio::try_join!(input_fut, system_fut).map(|((), ())| ())
+            }
         }
     };
+    let force = runtime.force_shutdown_token();
+    let result = tokio::select! {
+        biased;
+        _ = force.cancelled() => {
+            tracing::warn!(input = input_name, "Forcing frontend shutdown");
+            Ok(())
+        }
+        result = serving => result,
+    };
 
+    drain_abort.cancel();
     finish_ctrl.start_stopping();
     frontend.cancel_token().cancel();
     result
@@ -966,11 +990,11 @@ mod tests {
     }
 
     /// An input that holds one in-flight permit until `release` fires, then waits
-    /// for the host to stop it. It hands the host's drain and shutdown tokens to
-    /// the test.
+    /// for the host to stop it. It hands the host's lifecycle to the test.
     struct BusyInput {
-        tokens: tokio::sync::oneshot::Sender<(CancellationToken, CancellationToken)>,
+        lifecycle: tokio::sync::oneshot::Sender<InputLifecycle>,
         release: tokio::sync::oneshot::Receiver<()>,
+        propagation_delay: Duration,
     }
 
     #[async_trait]
@@ -982,7 +1006,8 @@ mod tests {
         fn configure(&self, _config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
             setup
                 .disable_frontend_load_publishing()
-                .disable_rl_worker_discovery();
+                .disable_rl_worker_discovery()
+                .propagation_delay(self.propagation_delay);
             Ok(())
         }
 
@@ -990,7 +1015,7 @@ mod tests {
             let lifecycle = host.lifecycle();
             let permit = lifecycle.acquire_inflight();
             let stop = lifecycle.shutdown_token();
-            let _ = self.tokens.send((lifecycle.drain_token(), stop.clone()));
+            let _ = self.lifecycle.send(lifecycle.clone());
             let _ = self.release.await;
             drop(permit);
             stop.cancelled().await;
@@ -1018,12 +1043,13 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let (tokens, started) = tokio::sync::oneshot::channel();
+                let (lifecycle, started) = tokio::sync::oneshot::channel();
                 let (release, released) = tokio::sync::oneshot::channel();
                 let frontend = tokio::spawn(run_frontend_input(
                     BusyInput {
-                        tokens,
+                        lifecycle,
                         release: released,
+                        propagation_delay: Duration::ZERO,
                     },
                     drt.clone(),
                     EngineConfig::InProcessText {
@@ -1033,10 +1059,12 @@ mod tests {
                     RouterPlugins::default(),
                     Vec::new(),
                 ));
-                let (drain, stop) = tokio::time::timeout(Duration::from_secs(5), started)
+                let lifecycle = tokio::time::timeout(Duration::from_secs(5), started)
                     .await
                     .expect("the input must start")
                     .unwrap();
+                let drain = lifecycle.drain_token();
+                let stop = lifecycle.shutdown_token();
 
                 drt.shutdown();
                 tokio::time::timeout(Duration::from_secs(5), drain.cancelled())
@@ -1063,6 +1091,65 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn hosted_frontend_can_force_shutdown_during_propagation() {
+        use dynamo_http_server::lifecycle::ServiceStage;
+
+        let model = LocalModelBuilder::default()
+            .model_name(Some("busy".to_string()))
+            .build()
+            .await
+            .unwrap();
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let (lifecycle, started) = tokio::sync::oneshot::channel();
+        let (_release, released) = tokio::sync::oneshot::channel();
+        let frontend = tokio::spawn(run_frontend_input(
+            BusyInput {
+                lifecycle,
+                release: released,
+                propagation_delay: Duration::from_secs(60),
+            },
+            drt.clone(),
+            EngineConfig::InProcessText {
+                engine: make_echo_engine(),
+                model: Box::new(model),
+            },
+            RouterPlugins::default(),
+            Vec::new(),
+        ));
+        let lifecycle = tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+
+        drt.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lifecycle.observer().stage() != ServiceStage::Propagating {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("runtime shutdown must enter propagation");
+        assert!(!lifecycle.observer().is_ready());
+        assert!(lifecycle.observer().accepts_inference());
+        assert!(!lifecycle.drain_token().is_cancelled());
+
+        drt.force_shutdown();
+        tokio::time::timeout(Duration::from_secs(5), frontend)
+            .await
+            .expect("force must interrupt the propagation delay and held permit")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lifecycle.observer().stage(), ServiceStage::Stopping);
+        assert!(lifecycle.shutdown_token().is_cancelled());
     }
 
     #[tokio::test]
