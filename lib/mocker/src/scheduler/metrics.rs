@@ -15,6 +15,9 @@ pub struct MockerMetrics {
     pub vllm_preemptions_total: u64,
     pub sglang_cache_hit_tokens: u64,
     pub sglang_cache_total_tokens: u64,
+    /// SGLang full-pool token usage, with evictable radix-cache tokens counted as free.
+    /// Other engines report zero.
+    pub sglang_token_usage: f64,
 }
 
 impl MockerMetrics {
@@ -52,6 +55,7 @@ impl MockerMetrics {
             vllm_preemptions_total,
             sglang_cache_hit_tokens,
             sglang_cache_total_tokens,
+            sglang_token_usage: 0.0,
         }
     }
 }
