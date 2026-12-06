@@ -7,6 +7,10 @@
 //! out-of-process SGLang engine: it parses the sidecar's command line into
 //! [`dynamo_sglang::SglangEngineOptions`] and connects the engine once the
 //! shared sidecar runner has started probes and connected the runtime.
+//!
+//! With `--disaggregation-mode encode` the sidecar instead fronts SGLang's
+//! native HTTP encoder (`--encoder-only`) as a Dynamo encode worker, and
+//! `--grpc-endpoint` names the encoder's HTTP listener.
 
 use clap::{CommandFactory, FromArgMatches};
 use dynamo_sglang::SglangEngine;

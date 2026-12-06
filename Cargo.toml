@@ -280,7 +280,9 @@ prost-types-v14 = { package = "prost-types", version = "0.14.3" }
 tonic-v14 = { package = "tonic", version = "0.14.6" }
 tonic-health-v14 = { package = "tonic-health", version = "0.14.6" }
 vllm-proto = { version = "=0.6.0" }
-sglang-api-types = { version = "=0.1.1" }
+# Temporary: 0.2.0 (GenerateRequest.encoder_handoff, sgl-project/sglang#51754) is not on crates.io yet.
+# It comes from the commit that merged that PR. Once 0.2.0 is published, drop `git` and `rev`.
+sglang-api-types = { version = "=0.2.0", git = "https://github.com/sgl-project/sglang", rev = "7f06fbbb1e95f97d8e2afb7ffb263b63e217726b" }
 openengine = { version = "=0.2.2" }
 kube = { version = "2.0.1", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs", "runtime"] }
 k8s-openapi = { version = "0.26.0", features = ["v1_32"] }

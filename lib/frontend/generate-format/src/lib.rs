@@ -131,6 +131,9 @@ pub struct Worker<'a> {
     pub tower_connector_lora_enabled: bool,
     /// The workers advertise `VLLM_GENERATE_CONTENT_PARTS_CAPABILITY`.
     pub supports_content_parts: bool,
+    /// The workers advertise `REQUIRES_ENCODER_RESULT`: they take media only
+    /// as the result of the worker set's encoder.
+    pub requires_encoder_result: bool,
 }
 
 /// A started client request.

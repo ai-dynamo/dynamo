@@ -65,6 +65,18 @@ pub(crate) fn request(
         ));
     }
 
+    if body.remove("encoder_handoff").is_some() {
+        return Err(client::invalid_request(
+            "encoder_handoff is supplied by Dynamo's EncoderRouter",
+        ));
+    }
+    if let Some(result) = &request.encoder_result {
+        // SGLang refuses source media beside a handoff.
+        for key in ["image_data", "video_data", "audio_data"] {
+            body.remove(key);
+        }
+        body.insert("encoder_handoff".into(), crate::encoder::handoff(result)?);
+    }
     let rid = rid.to_string();
     body.insert("input_ids".into(), serde_json::json!(request.token_ids));
     body.insert("rid".into(), Value::String(rid.clone()));
@@ -234,7 +246,7 @@ impl Drop for AbortGuard<'_> {
     }
 }
 
-fn build_http_client(connect_timeout: Duration) -> Result<reqwest::Client, DynamoError> {
+pub(crate) fn build_http_client(connect_timeout: Duration) -> Result<reqwest::Client, DynamoError> {
     reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         // Retire idle connections before SGLang's default 5s keep-alive closes them.
@@ -277,9 +289,20 @@ impl NativeHttp {
         retry_interval: Duration,
     ) -> Result<(), DynamoError> {
         let endpoint = self.endpoint.with_path("/health");
+        Self::await_health(&self.client, endpoint, deadline, retry_interval).await
+    }
+
+    /// Poll `endpoint`, the `/health` of an SGLang HTTP server, until it
+    /// answers 2xx.
+    pub(crate) async fn await_health(
+        client: &reqwest::Client,
+        endpoint: url::Url,
+        deadline: Instant,
+        retry_interval: Duration,
+    ) -> Result<(), DynamoError> {
         loop {
             let response =
-                tokio::time::timeout_at(deadline, self.client.get(endpoint.clone()).send()).await;
+                tokio::time::timeout_at(deadline, client.get(endpoint.clone()).send()).await;
             let failure = match response {
                 Ok(Ok(response)) if response.status().is_success() => return Ok(()),
                 Ok(Ok(response)) => {
@@ -833,6 +856,50 @@ mod tests {
         assert!(native.body.get("priority").is_none());
         assert!(native.body.get("routed_dp_rank").is_none());
         assert_eq!(native.body["lora_path"], "old-adapter");
+    }
+
+    #[test]
+    fn native_request_names_the_selected_encoder_instead_of_source_media() {
+        let mut canonical = canonical_request();
+        canonical.extra_args = Some(json!({"sglang_tito": {
+            "image_data": ["https://example.test/a.png"], "video_data": null,
+            "sampling_params": {"max_new_tokens": 9}
+        }}));
+        let parts = json!([{"modality": "image", "items": 1}]);
+        canonical.encoder_result = Some(json!({
+            "encoder_url": "http://e:30000", "request_id": "public", "token": 0, "parts": parts
+        }));
+        let native = request(
+            &canonical,
+            "public",
+            DisaggregationMode::Aggregated,
+            target(None, None),
+        )
+        .unwrap()
+        .unwrap();
+        // The rid is the ID the encoder's parts were sent under.
+        assert_eq!(native.body["rid"], "public");
+        assert_eq!(
+            native.body["encoder_handoff"],
+            json!({"encoder_url": "http://e:30000", "parts": parts})
+        );
+        for key in ["image_data", "video_data", "audio_data"] {
+            assert!(native.body.get(key).is_none(), "{key}");
+        }
+        assert_eq!(native.body["sampling_params"]["max_new_tokens"], 9);
+
+        // A client cannot name an encoder itself.
+        canonical.encoder_result = None;
+        canonical.extra_args = Some(json!({"sglang_tito": {"encoder_handoff": {}}}));
+        assert!(
+            request(
+                &canonical,
+                "public",
+                DisaggregationMode::Aggregated,
+                target(None, None),
+            )
+            .is_err()
+        );
     }
 
     #[test]
