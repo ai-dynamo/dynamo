@@ -1154,6 +1154,8 @@ Before conversion, the frontend validates these
 
 For `system`, `metadata`, `tool_choice`, `thinking`, and `thread`, `null` is treated as omission.
 
+Set `DYN_ANTHROPIC_LENIENT_REQUESTS=1` to serve `/v1/messages` requests that carry parts this frontend cannot honor instead of failing them: Anthropic server tools (`web_search_*`, `code_execution_*`, ...) are dropped from `tools`, and message content blocks of an unknown type are degraded to text, each with a warning. A `tool_choice` naming a dropped server tool is still rejected. `/v1/messages/count_tokens` degrades unknown content blocks the same way. It is off by default, which keeps the strict 400/501 behavior.
+
 ### Infrastructure
 
 | Method | Path | Description |

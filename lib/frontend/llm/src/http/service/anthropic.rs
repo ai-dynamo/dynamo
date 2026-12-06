@@ -44,7 +44,8 @@ use dynamo_frontend_protocols::anthropic::stream_converter::AnthropicStreamConve
 use dynamo_frontend_protocols::anthropic::types::{
     AnthropicContentBlock, AnthropicCountTokensRequest, AnthropicCountTokensResponse,
     AnthropicCreateMessageRequest, AnthropicErrorBody, AnthropicErrorResponse, AnthropicMessage,
-    AnthropicMessageContent, AnthropicTool, SystemContent, chat_completion_to_anthropic_response,
+    AnthropicMessageContent, AnthropicTool, AnthropicToolChoice, AnthropicToolChoiceMode,
+    SystemContent, chat_completion_to_anthropic_response,
 };
 use dynamo_frontend_protocols::nvext::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
@@ -372,6 +373,90 @@ fn thread_unsupported_response() -> Response {
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
+/// Turn message content blocks of an unknown type into text blocks (the block's own
+/// `text`, or a one-line placeholder) with a warning. Clients add block types faster
+/// than this endpoint learns them; a block without a string `type` is left for
+/// validation to report. Only used when `DYN_ANTHROPIC_LENIENT_REQUESTS` is truthy.
+fn degrade_unknown_blocks(messages: &mut [AnthropicMessage]) {
+    for (message_index, message) in messages.iter_mut().enumerate() {
+        let AnthropicMessageContent::Blocks { content } = &mut message.content else {
+            continue;
+        };
+        for (block_index, block) in content.iter_mut().enumerate() {
+            let AnthropicContentBlock::Other(value) = block else {
+                continue;
+            };
+            let Some(block_type) = value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let text = match value.get("text").and_then(serde_json::Value::as_str) {
+                Some(text) => text.to_owned(),
+                None => format!(
+                    "[content block of type '{block_type}' omitted: not supported by this endpoint]"
+                ),
+            };
+            tracing::warn!(
+                block_type = %block_type,
+                "messages[{message_index}].content[{block_index}]: unsupported content block degraded to text"
+            );
+            *block = AnthropicContentBlock::Text {
+                text,
+                citations: None,
+                cache_control: None,
+            };
+        }
+    }
+}
+
+/// Drop Anthropic server tools (`web_search_*`, `web_fetch_*`, `code_execution_*`, ...)
+/// from `tools`; they run inside Anthropic's API and cannot run here. A `tool_choice`
+/// naming a dropped tool still fails, since the client asked for exactly that tool.
+/// When no tool is left, `tool_choice` `auto`/`any` is cleared (nothing to choose).
+/// Only used when `DYN_ANTHROPIC_LENIENT_REQUESTS` is truthy.
+fn drop_server_tools(
+    request: &mut AnthropicCreateMessageRequest,
+) -> Result<(), AnthropicRequestValidationError> {
+    let Some(tools) = request.tools.as_mut() else {
+        return Ok(());
+    };
+    let mut dropped: Vec<String> = Vec::new();
+    tools.retain(|tool| match tool.tool_type.as_deref() {
+        None | Some("custom") | Some("") => true,
+        Some(tool_type) => {
+            tracing::warn!(tool_type, name = %tool.name, "dropped unsupported server tool");
+            dropped.push(tool.name.clone());
+            false
+        }
+    });
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    if let Some(AnthropicToolChoice::Named(named)) = request.tool_choice.as_ref()
+        && dropped.contains(&named.name)
+    {
+        return Err(AnthropicRequestValidationError::NotImplemented(format!(
+            "tool_choice: tool \"{}\" is an Anthropic server tool, which this endpoint cannot run",
+            named.name
+        )));
+    }
+    if tools.is_empty() {
+        request.tools = None;
+        if matches!(
+            request.tool_choice.as_ref(),
+            Some(AnthropicToolChoice::Simple(simple))
+                if !matches!(simple.choice_type, AnthropicToolChoiceMode::None)
+        ) {
+            request.tool_choice = None;
+        }
+    }
+    Ok(())
+}
+
 fn validate_anthropic_messages(
     messages: &[AnthropicMessage],
 ) -> Result<(), AnthropicRequestValidationError> {
@@ -499,6 +584,13 @@ async fn handler_anthropic_messages(
         super::image_omission::log_image_omission(&canonical_model, replaced_images);
     }
 
+    if state.anthropic_lenient_requests_enabled() {
+        degrade_unknown_blocks(&mut request.messages);
+        drop_server_tools(&mut request).map_err(|error| {
+            AnthropicHandlerError::from_request_validation(error)
+                .into_marked_response(&mut inflight_guard)
+        })?;
+    }
     validate_anthropic_messages(&request.messages).map_err(|error| {
         AnthropicHandlerError::from_request_validation(error)
             .into_marked_response(&mut inflight_guard)
@@ -1093,6 +1185,9 @@ async fn handler_count_tokens(
     let mut request = request
         .into_request(&headers)
         .map_err(|error| AnthropicHandlerError::validation(error).into_response())?;
+    if state.anthropic_lenient_requests_enabled() {
+        degrade_unknown_blocks(&mut request.messages);
+    }
     if let Err(error) = validate_anthropic_messages(&request.messages) {
         return Err(AnthropicHandlerError::from_request_validation(error).into_response());
     }
@@ -1615,6 +1710,93 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> Response {
 mod tests {
     use super::*;
     use dynamo_frontend_protocols::nvext::parse_nvext;
+
+    fn parse_request(body: serde_json::Value) -> AnthropicCreateMessageRequest {
+        serde_json::from_value(body).expect("request parses")
+    }
+
+    #[test]
+    fn unknown_blocks_are_degraded_to_text() {
+        let mut request = parse_request(serde_json::json!({
+            "model": "m", "max_tokens": 16,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "tool_addition", "tools": [{"name": "x"}]},
+                {"type": "new_kind", "text": "keep me"}
+            ]}]
+        }));
+        assert!(validate_anthropic_messages(&request.messages).is_err());
+        degrade_unknown_blocks(&mut request.messages);
+        validate_anthropic_messages(&request.messages).expect("valid after degrade");
+        let AnthropicMessageContent::Blocks { content } = &request.messages[0].content else {
+            panic!("blocks expected");
+        };
+        let texts: Vec<&str> = content
+            .iter()
+            .map(|b| match b {
+                AnthropicContentBlock::Text { text, .. } => text.as_str(),
+                _ => panic!("text expected"),
+            })
+            .collect();
+        assert_eq!(texts[0], "hi");
+        assert!(texts[1].contains("'tool_addition' omitted"));
+        assert_eq!(texts[2], "keep me");
+    }
+
+    #[test]
+    fn block_without_type_is_still_rejected_after_degrade() {
+        let mut request = parse_request(serde_json::json!({
+            "model": "m", "max_tokens": 16,
+            "messages": [{"role": "user", "content": [{"foo": "bar"}]}]
+        }));
+        degrade_unknown_blocks(&mut request.messages);
+        assert!(validate_anthropic_messages(&request.messages).is_err());
+    }
+
+    #[test]
+    fn server_tools_are_dropped_and_client_tools_kept() {
+        let mut request = parse_request(serde_json::json!({
+            "model": "m", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "web_search_20250305", "name": "web_search", "max_uses": 5},
+                {"name": "get_weather", "input_schema": {"type": "object"}}
+            ]
+        }));
+        assert!(validate_anthropic_tools(request.tools.as_deref()).is_err());
+        drop_server_tools(&mut request).expect("dropped");
+        let tools = request.tools.as_ref().expect("client tool kept");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "get_weather");
+        validate_anthropic_tools(request.tools.as_deref()).expect("valid after drop");
+    }
+
+    #[test]
+    fn only_server_tools_with_any_choice_becomes_plain_request() {
+        let mut request = parse_request(serde_json::json!({
+            "model": "m", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "search for x"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "tool_choice": {"type": "any"}
+        }));
+        drop_server_tools(&mut request).expect("dropped");
+        assert!(request.tools.is_none());
+        assert!(request.tool_choice.is_none());
+    }
+
+    #[test]
+    fn tool_choice_naming_a_server_tool_still_fails() {
+        let mut request = parse_request(serde_json::json!({
+            "model": "m", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "search for x"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "tool_choice": {"type": "tool", "name": "web_search"}
+        }));
+        let err = drop_server_tools(&mut request).unwrap_err();
+        assert!(
+            matches!(err, AnthropicRequestValidationError::NotImplemented(m) if m.contains("server tool"))
+        );
+    }
 
     #[tokio::test]
     async fn anthropic_selection_keeps_canonical_model_after_alias_reassignment() {
