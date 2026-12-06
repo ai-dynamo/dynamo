@@ -74,6 +74,12 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 </Tabs>
 </Card>
 
+## Frontend parsing
+
+<ParamField path="DYN_KIMI_K3_TOOL_CALL_STREAMING" type="boolean" default="false">
+  Streams native Kimi K3 tool-call fragments as they arrive, before the parser confirms the call is complete. This can expose a partial call that is later abandoned. Because emitted fragments cannot be retracted, a retry may appear beside the abandoned call and the final `finish_reason` can vary with chunk boundaries. With `parallel_tool_calls: false`, the retry can be dropped; requests using `allowed_tools` can reject the provisional call. Leave unset for the default behavior, which buffers each call until completion and drops abandoned calls. Accepts `1`, `true`, `on`, or `yes` to enable; values are trimmed and case-insensitive.
+</ParamField>
+
 ## System and metrics
 
 <ParamField path="DYN_SYSTEM_PORT" type="integer" default="-1 (disabled)">

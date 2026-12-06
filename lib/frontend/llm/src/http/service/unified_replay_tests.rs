@@ -562,6 +562,41 @@ async fn kimi_k3_abandoned_call_is_hidden_and_retry_is_emitted_once_over_http_ss
 }
 
 #[tokio::test]
+#[ignore = "Run with DYN_PARSER_VERSION=2 and DYN_KIMI_K3_TOOL_CALL_STREAMING=true"]
+async fn kimi_k3_streamed_abandoned_call_retry_finishes_as_tool_calls_over_http_sse() {
+    use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+    assert!(unified_parser::parsers_v2_selected());
+
+    let first = concat!(
+        "<|open|>response<|sep|>Visible text<|close|>response<|sep|>",
+        "<|open|>tools<|sep|>",
+        "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+        "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo first",
+    );
+    let rest = concat!(
+        "<|close|>response<|sep|><|open|>tools<|sep|>",
+        "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+        "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
+        "<|close|>argument<|sep|><|close|>call<|sep|>",
+        "<|close|>tools<|sep|><|close|>message<|sep|>",
+    );
+    let body = replay_http_sse(
+        "kimi_k3",
+        format!("{first}{rest}"),
+        "bash",
+        Some(vec![first.len(), rest.len()]),
+    )
+    .await;
+    let calls = replay_tool_calls(&body);
+    assert_eq!(
+        calls.get(&1),
+        Some(&("bash".into(), r#"{"command":"echo retry"}"#.into()))
+    );
+    assert!(body.contains("\"finish_reason\":\"tool_calls\""));
+    println!("Captured opted-in Kimi K3 retry Chat Completions SSE:\n{body}");
+}
+
+#[tokio::test]
 #[ignore = "Run explicitly with DYN_PARSER_VERSION=2; verifies complete-only native Kimi K3 delivery"]
 async fn kimi_k3_http_keeps_completed_sibling_and_drops_abandoned_multifield_attempt() {
     let native = concat!(
