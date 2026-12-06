@@ -3,10 +3,16 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
+from dynamo.common.constants import MAX_LOGPROBS_RUNTIME_KEY
 from dynamo.common.native_offloading import native_offloading_capacity
+
+# Default `max_top_logprobs_num` of SGLang's disaggregation `MetadataBuffers`;
+# the prefill leg raises `RuntimeError` above it.
+SGLANG_DISAGG_MAX_TOP_LOGPROBS = 128
 
 
 @dataclass(frozen=True)
@@ -194,6 +200,21 @@ def get_spec_decode_runtime_data(server_args: Any) -> dict[str, Any] | None:
     if method:
         data["method"] = str(method)
     return data
+
+
+def publish_sglang_max_logprobs(
+    runtime_config: Any, engine: Any, server_args: Any
+) -> None:
+    """Publish the most alternatives per token SGLang can return.
+
+    Aggregated SGLang has no cap and takes the top-k over the vocabulary.
+    """
+    max_logprobs = engine.tokenizer_manager.model_config.vocab_size
+    if server_args.disaggregation_mode in ("prefill", "decode"):
+        max_logprobs = min(max_logprobs, SGLANG_DISAGG_MAX_TOP_LOGPROBS)
+    runtime_config.set_engine_specific(
+        MAX_LOGPROBS_RUNTIME_KEY, json.dumps(max_logprobs)
+    )
 
 
 def get_hicache_native_offloading_capacity(

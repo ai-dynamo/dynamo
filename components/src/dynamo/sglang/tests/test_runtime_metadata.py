@@ -2,17 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import inspect
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from dynamo.common.constants import MAX_LOGPROBS_RUNTIME_KEY
 from dynamo.common.token_budget import TOKEN_BUDGET_RUNTIME_KEY, TokenBudget
 from dynamo.sglang.capacity import (
+    SGLANG_DISAGG_MAX_TOP_LOGPROBS,
     get_hicache_native_offloading_capacity,
     get_spec_decode_runtime_data,
     kv_event_block_size,
+    publish_sglang_max_logprobs,
 )
 
 # SGLang may be absent or partially stubbed during marker-only collection.
@@ -219,6 +223,31 @@ def test_token_budget_matches_sglang_policy(
     assert _get_token_budget(engine, server_args) == expected
 
 
+def test_sglang_disagg_max_logprobs_keeps_vocab_below_cap():
+    runtime_config = SimpleNamespace(set_engine_specific=Mock())
+    engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(model_config=SimpleNamespace(vocab_size=100))
+    )
+    server_args = SimpleNamespace(disaggregation_mode="prefill")
+
+    publish_sglang_max_logprobs(runtime_config, engine, server_args)
+
+    runtime_config.set_engine_specific.assert_called_once_with(
+        MAX_LOGPROBS_RUNTIME_KEY, json.dumps(100)
+    )
+
+
+def test_disagg_max_logprobs_matches_sglang_metadata_buffer():
+    disagg_utils = pytest.importorskip("sglang.srt.disaggregation.utils")
+    default = (
+        inspect.signature(disagg_utils.MetadataBuffers.__init__)
+        .parameters["max_top_logprobs_num"]
+        .default
+    )
+
+    assert default == SGLANG_DISAGG_MAX_TOP_LOGPROBS
+
+
 @pytest.mark.parametrize(
     "disaggregation_mode, runtime_supported, worker_flags, capability_expected, reasoning_gate_expected",
     [
@@ -323,6 +352,7 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
                 validate_total_tokens=True,
                 num_reserved_tokens=0,
                 rid_to_state={},
+                model_config=SimpleNamespace(vocab_size=151936),
             ),
             _scheduler_init_result=SimpleNamespace(scheduler_infos=[{}]),
         )
@@ -342,6 +372,20 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
     assert (reasoning_gate in runtime_config.runtime_data) is reasoning_gate_expected
     if reasoning_gate in runtime_config.runtime_data:
         assert json.loads(runtime_config.runtime_data[reasoning_gate]) is True
+    # Encode workers have no engine and publish no limit.
+    assert (
+        MAX_LOGPROBS_RUNTIME_KEY in runtime_config.runtime_data
+    ) is runtime_supported
+    if runtime_supported:
+        expected_max_logprobs = (
+            SGLANG_DISAGG_MAX_TOP_LOGPROBS
+            if disaggregation_mode in ("prefill", "decode")
+            else 151936
+        )
+        assert (
+            json.loads(runtime_config.runtime_data[MAX_LOGPROBS_RUNTIME_KEY])
+            == expected_max_logprobs
+        )
     assert "Failed to get runtime config" not in caplog.text
 
 
@@ -433,6 +477,7 @@ async def test_hicache_publish_failure_preserves_core_capacity(
             context_len=4096,
             validate_total_tokens=True,
             num_reserved_tokens=4,
+            model_config=SimpleNamespace(vocab_size=151936),
         ),
     )
     capacity = SimpleNamespace(

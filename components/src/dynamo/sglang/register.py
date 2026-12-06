@@ -55,6 +55,7 @@ from dynamo.sglang.capacity import (
     kv_event_block_size,
     model_card_dp_rank_bounds,
     per_rank_max_running_requests,
+    publish_sglang_max_logprobs,
     runtime_capacity,
     sglang_attention_tp_size,
     sglang_dp_layout,
@@ -663,6 +664,7 @@ async def get_runtime_config(
     # generation overflow handling to their downstream backend.
     if engine is not None:
         publish_token_budget(runtime_config, _get_token_budget(engine, server_args))
+        publish_sglang_max_logprobs(runtime_config, engine, server_args)
         # Hash forwarding currently exists on SGLang's aggregated generation
         # path. Do not advertise exact video routing to disaggregated workers,
         # whose prefill/decode handlers would otherwise publish incompatible
