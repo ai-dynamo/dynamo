@@ -232,6 +232,52 @@ async def test_valid_sla_consolidation_hold_replaces_previous_growth(mode, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("queued_rank, target", [(1, 1), (0, 2)])
+async def test_decode_consolidation_checks_scheduled_and_queued_kv_on_same_rank(
+    queued_rank, target, monkeypatch
+):
+    config = _config()
+    config.optimization_target = "sla"
+    config.itl_ms = 50
+    caps = _caps()
+    caps.decode.max_kv_tokens = 100
+    caps.decode.data_parallel_size = 2
+    regression = MagicMock()
+    regression.has_valid_engine_limits.return_value = True
+    regression.has_sufficient_data.return_value = True
+    regression.estimate_scheduled_decode_itl.return_value = 0.01
+    regression.query_groups.side_effect = lambda stats: [
+        (worker, [stats[(worker, 0)], stats[(worker, 1)]]) for worker in ("d0", "d1")
+    ]
+    monkeypatch.setattr(
+        "dynamo.planner.core.state_machine.PlannerEnginePerfModel",
+        lambda *args, **kwargs: regression,
+    )
+    adapter = OrchestratorEngineAdapter(config, caps, clock=VirtualClock())
+    observations = FpmObservations(
+        decode={
+            (worker, rank): ForwardPassMetrics(
+                worker_id=worker,
+                dp_rank=rank,
+                scheduled_requests=ScheduledRequestMetrics(
+                    sum_decode_kv_tokens=40 if rank == 0 else 0
+                ),
+                queued_requests=QueuedRequestMetrics(
+                    sum_decode_kv_tokens=40 if rank == queued_rank else 0
+                ),
+            )
+            for worker in ("d0", "d1")
+            for rank in (0, 1)
+        }
+    )
+
+    effects = await _load_tick(adapter, "decode", fpm=observations)
+
+    assert effects.scale_to is not None
+    assert effects.scale_to.num_decode == target
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["prefill", "decode", "agg", "disagg"])
 @pytest.mark.parametrize(
     "invalid", ["missing_fpm", "scaling", "startup", "missing_metadata"]
