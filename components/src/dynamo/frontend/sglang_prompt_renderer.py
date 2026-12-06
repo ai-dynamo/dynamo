@@ -15,12 +15,15 @@ from sglang.srt.parser.jinja_template_utils import (
     process_content_for_template_format,
 )
 
+from dynamo._core import _is_kimi_k3_prompt_hint
+
 from .sglang_deepseek import (
     RecipeRequestError,
     recipe_renderer,
     render_recipe_prompt,
     resolve_deepseek_spec,
 )
+from .sglang_prompt_types import RenderedPrompt
 from .sglang_tool_call_markers import (
     _marker_free_encoder,
     tool_call_marker_strings,
@@ -39,7 +42,7 @@ class PromptRenderer(Protocol):
         messages: list[dict[str, Any]],
         template_tools: list[dict[str, Any]] | None,
         resolved_responses_template: str | None,
-    ) -> list[int]:
+    ) -> RenderedPrompt:
         ...
 
 
@@ -62,7 +65,7 @@ class JinjaPromptRenderer:
         messages: list[dict[str, Any]],
         template_tools: list[dict[str, Any]] | None,
         resolved_responses_template: str | None,
-    ) -> list[int]:
+    ) -> RenderedPrompt:
         # Build template kwargs -- single call for rendering + tokenization
         template_kwargs: dict[str, Any] = {
             "add_generation_prompt": True,
@@ -90,11 +93,13 @@ class JinjaPromptRenderer:
 
         try:
             if self._isolate_tool_call_markers:
-                return encode_chat_prompt_isolating_markers(
-                    self._tokenizer,
-                    template_messages,
-                    template_kwargs,
-                    self._tool_call_parser_name,
+                return RenderedPrompt(
+                    encode_chat_prompt_isolating_markers(
+                        self._tokenizer,
+                        template_messages,
+                        template_kwargs,
+                        self._tool_call_parser_name,
+                    )
                 )
             rendered = self._tokenizer.apply_chat_template(
                 template_messages, **template_kwargs
@@ -102,14 +107,10 @@ class JinjaPromptRenderer:
         except (TemplateError, TypeError) as exc:
             # Jinja filters such as tojson can raise TypeError for invalid inputs.
             raise PreprocessError(str(exc)) from exc
-        return _normalize_prompt_token_ids(rendered)
+        return RenderedPrompt(_normalize_prompt_token_ids(rendered))
 
 
 _KIMI_K3_THINKING_EFFORTS = frozenset({"low", "high", "max"})
-
-
-def _normalize_kimi_k3_hint(value: Any) -> str:
-    return str(value or "").lower().replace("-", "").replace("_", "")
 
 
 def _should_use_kimi_k3_prompt_bridge(
@@ -130,12 +131,13 @@ def _should_use_kimi_k3_prompt_bridge(
         return False
 
     return any(
-        "kimik3" in _normalize_kimi_k3_hint(hint)
+        _is_kimi_k3_prompt_hint(str(hint))
         for hint in (
             request.get("model"),
             tool_call_parser_name,
             reasoning_parser_name,
         )
+        if hint
     )
 
 
@@ -243,7 +245,7 @@ class KimiK3PromptRenderer:
         messages: list[dict[str, Any]],
         template_tools: list[dict[str, Any]] | None,
         resolved_responses_template: str | None,
-    ) -> list[int]:
+    ) -> RenderedPrompt:
         if self._isolate_tool_call_markers:
             # The K3 encoder renders content itself; until it can isolate
             # delimiters, reject rather than encode them unprotected.
@@ -284,10 +286,14 @@ class KimiK3PromptRenderer:
             )
         except (TemplateError, TypeError) as exc:
             raise PreprocessError(str(exc)) from exc
-        return _normalize_prompt_token_ids(rendered)
+        return RenderedPrompt(_normalize_prompt_token_ids(rendered))
 
 
 class DeepSeekPromptRenderer:
+    @property
+    def recipe_spec(self) -> str | None:
+        return self._spec
+
     def __init__(
         self,
         tokenizer: Any,
@@ -315,7 +321,7 @@ class DeepSeekPromptRenderer:
         messages: list[dict[str, Any]],
         template_tools: list[dict[str, Any]] | None,
         resolved_responses_template: str | None,
-    ) -> list[int]:
+    ) -> RenderedPrompt:
         if self._spec is None and not _should_use_deepseek_v4_encoding(
             request,
             tokenizer=self._tokenizer,
@@ -335,7 +341,7 @@ class DeepSeekPromptRenderer:
                 "--isolate-tool-call-markers is not supported with the "
                 "DeepSeek-V4 prompt encoder"
             )
-        return _render_deepseek_v4_prompt_token_ids(
+        return _render_deepseek_prompt(
             request,
             messages=messages,
             tokenizer=self._tokenizer,
@@ -386,7 +392,7 @@ class _NativePromptRenderer:
         messages: list[dict[str, Any]],
         template_tools: list[dict[str, Any]] | None,
         resolved_responses_template: str | None,
-    ) -> list[int]:
+    ) -> RenderedPrompt:
         return self.select(request).render(
             request,
             messages=messages,
@@ -504,14 +510,14 @@ def _flatten_message_content(content: Any) -> Any:
     return " ".join(text_parts)
 
 
-def _render_deepseek_v4_prompt_token_ids(
+def _render_deepseek_prompt(
     request: dict[str, Any],
     *,
     messages: list[dict[str, Any]],
     tokenizer,
     template_tools: list[dict[str, Any]] | None,
     spec: str = "dsv4",
-) -> list[int]:
+) -> RenderedPrompt:
     """Use SGLang's recipe adapter or its legacy V4 checkpoint encoder."""
     if recipe_renderer is not None:
         try:
@@ -593,7 +599,7 @@ def _render_deepseek_v4_prompt_token_ids(
         thinking_mode=thinking_mode,
         reasoning_effort=reasoning_effort,
     )
-    return _normalize_prompt_token_ids(tokenizer.encode(prompt))
+    return RenderedPrompt(_normalize_prompt_token_ids(tokenizer.encode(prompt)))
 
 
 def _normalize_prompt_token_ids(prompt_token_ids: Any) -> list[int]:

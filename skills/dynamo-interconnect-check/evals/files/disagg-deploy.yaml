@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: nvidia.com/v1alpha1
+kind: DynamoGraphDeployment
+metadata:
+  name: qwen-vllm-disagg-demo
+  namespace: dynamo-demo
+spec:
+  services:
+    PrefillWorker:
+      componentType: worker
+      subComponentType: prefill
+      replicas: 1
+      envs:
+        - name: UCX_TLS
+          value: rc,cuda_ipc,cuda_copy
+        - name: NCCL_IB_DISABLE
+          value: "0"
+    DecodeWorker:
+      componentType: worker
+      subComponentType: decode
+      replicas: 1
+      envs:
+        - name: UCX_TLS
+          value: rc,cuda_ipc,cuda_copy
+        - name: NCCL_IB_DISABLE
+          value: "0"

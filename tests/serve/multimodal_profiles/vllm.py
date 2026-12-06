@@ -349,11 +349,10 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
     # Rust-frontend VLM coverage on `agg_router` (
     # MM-aware routing path). Each profile below adds the same smoke test
     # as Qwen3-VL-2B's agg_router (pre_merge), but on post_merge with the
-    # corresponding family (Qwen2.5-VL, Qwen2-VL). The LLaVA-1.5/NeXT profiles
-    # below are skip-marked, so this is Qwen-family coverage, not the full
-    # FAMILIES list. SINGLE_GPU=true packs both workers onto GPU 0 to match
-    # the gpu_1 single-GPU box. Initial VRAM profiles are estimates; the
-    # first post_merge run will surface real peaks and we'll tighten.
+    # corresponding family (Qwen2.5-VL, Qwen2-VL). SINGLE_GPU=true packs
+    # both workers onto GPU 0 to match the gpu_1 single-GPU box. Initial
+    # VRAM profiles are estimates; the first post_merge run will surface
+    # real peaks and we'll tighten.
     MultimodalModelProfile(
         name="Qwen/Qwen2.5-VL-3B-Instruct",
         short_name="qwen2.5-vl-3b",
@@ -572,44 +571,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
         name="llava-hf/llava-1.5-7b-hf",
         short_name="llava-1.5-7b",
         topologies={
-            # Rust-frontend MM-aware routing for the LLaVA family. Two
-            # workers, one per GPU on the gpu_2 runner (no SINGLE_GPU
-            # packing — 7B × 2 would exceed 24 GiB on a single card). Each
-            # worker peaks ~19 GiB; the 24 GiB L4 tier has headroom.
-            #
-            # Skipped: LLaVA-1.5 on vLLM 0.20 is flaky — the model
-            # degenerates into "No." / newline-padded output even at
-            # temperature=0 (see PR #9336 for the e_pd manifestation
-            # and the comment block above on color-naming variance).
-            # The agg_router routing path is already covered by the
-            # Qwen3-VL-2B / Qwen2.5-VL-3B / Qwen2-VL-2B
-            # profiles above without the LLaVA flake.
-            "agg_router": TopologyConfig(
-                marks=[
-                    pytest.mark.skip(
-                        reason="LLaVA-1.5 flake on vLLM 0.20 (see PR #9336); "
-                        "agg_router routing path is covered by Qwen profiles"
-                    ),
-                    pytest.mark.post_merge,
-                ],
-                timeout_s=600,
-                gpu_marker="gpu_2",
-                # No profiled_vram_gib: multi-GPU scheduling is not supported
-                # in the VRAM-parallel stage yet, so this runs sequentially
-                # if the skip is removed.
-                requested_vllm_kv_cache_bytes=4_318_854_000,
-                # cached_tokens-asserting payload proves MM-aware routing
-                # engaged for LLaVA-1.5 (placeholder-template `<image>` path).
-                tests=[
-                    MmCase(
-                        payload=make_image_payload_cached_tokens(
-                            ["green"],
-                            require_rust_processor_init=True,
-                            min_avg_kv_hit_rate=0.9,
-                        )
-                    )
-                ],
-            ),
             "agg": TopologyConfig(
                 # nightly-only: 7B 1-GPU footprint is tight (vram=19.2 GiB).
                 # Exercises a different image (coco bus) + a string-content
@@ -691,46 +652,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                         payload=make_image_payload(
                             _LLAVA_EXPECTED_COLORS,
                             max_attempts=5,
-                        )
-                    )
-                ],
-            ),
-        },
-    ),
-    # LLaVA-NeXT covers a separate image processor (LlavaNextProcessor,
-    # anyres multi-crop) vs LLaVA-1.5's plain LlavaProcessor. Same gpu_2
-    # multi-GPU layout as LLaVA-1.5 agg_router above; ~14 GiB / GPU.
-    #
-    # Skipped: LLaVA-NeXT inherits the same LLaVA-on-vLLM-0.20 output
-    # flake as LLaVA-1.5 (see PR #9336); the agg_router routing path is
-    # covered by the Qwen profiles above.
-    MultimodalModelProfile(
-        name="llava-hf/llava-v1.6-mistral-7b-hf",
-        short_name="llava-next-mistral-7b",
-        topologies={
-            "agg_router": TopologyConfig(
-                marks=[
-                    pytest.mark.skip(
-                        reason="LLaVA-NeXT inherits LLaVA-1.5 flake on vLLM 0.20 "
-                        "(see PR #9336); agg_router routing path is covered by "
-                        "Qwen profiles"
-                    ),
-                    pytest.mark.post_merge,
-                ],
-                timeout_s=600,
-                gpu_marker="gpu_2",
-                # No profiled_vram_gib: multi-GPU scheduling is not supported
-                # in the VRAM-parallel stage yet, so this runs sequentially
-                # if the skip is removed.
-                requested_vllm_kv_cache_bytes=4_318_854_000,
-                # cached_tokens-asserting payload proves MM-aware routing
-                # engaged for LLaVA-NeXT (anyres multi-crop processor).
-                tests=[
-                    MmCase(
-                        payload=make_image_payload_cached_tokens(
-                            ["green"],
-                            require_rust_processor_init=True,
-                            min_avg_kv_hit_rate=0.9,
                         )
                     )
                 ],

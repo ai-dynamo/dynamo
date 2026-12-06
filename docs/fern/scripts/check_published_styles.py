@@ -36,7 +36,7 @@ still lacks the rule is the page recorded as a failure.
 The regex helpers are the release gate's core assertion, so `--test` exercises
 them against a small table of matching-minified, class-only, adjacent-name,
 and both-rule-and-markup cases -- boundary or escaping changes cannot silently
-invert the result.
+invert the result. It also asserts, offline, that the fetch sends USER_AGENT.
 
 Usage:
     python3 check_published_styles.py [--base URL] [--retries N] [--delay SEC]
@@ -54,6 +54,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from unittest import mock
 
 DEFAULT_BASE = "https://docs.nvidia.com/dynamo/dev/"
 
@@ -61,6 +62,10 @@ DEFAULT_BASE = "https://docs.nvidia.com/dynamo/dev/"
 # rejected by url_from_base(), giving urlopen() below an explicit HTTPS trust
 # boundary so Ruff's S310 warning has something concrete to point at.
 ALLOWED_ORIGINS: frozenset[str] = frozenset({"https://docs.nvidia.com"})
+
+# The CDN in front of docs.nvidia.com answers urllib's default User-Agent,
+# "Python-urllib/3.x", with HTTP 403 ("error code: 1010").
+USER_AGENT = "dynamo-docs-ci (+https://github.com/ai-dynamo/dynamo)"
 
 # (page path, selector that must exist as a CSS rule, component that owns it)
 CHECKS: list[tuple[str, str, str]] = [
@@ -111,7 +116,8 @@ def fetch_once(url: str) -> str:
     # url_from_base() has confined url to ALLOWED_ORIGINS above, so the raw
     # urlopen() below has an explicit HTTPS trust boundary rather than trusting
     # its input.
-    with urllib.request.urlopen(url, timeout=60) as response:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=60) as response:
         return response.read().decode("utf-8", "ignore")
 
 
@@ -173,8 +179,28 @@ CSS_RULE_CASES: list[tuple[str, str, str, int, int]] = [
 ]
 
 
+def sent_user_agent() -> str | None:
+    """Return the User-Agent that fetch_once() sends, without network access."""
+    with mock.patch("urllib.request.urlopen") as urlopen:
+        urlopen.return_value.__enter__.return_value.read.return_value = b""
+        fetch_once(DEFAULT_BASE)
+    request = urlopen.call_args.args[0]
+    if isinstance(request, urllib.request.Request):
+        return request.get_header("User-agent")
+    return None
+
+
 def run_tests() -> int:
     failed = 0
+    user_agent = sent_user_agent()
+    if user_agent == USER_AGENT:
+        print("  PASS: fetch sends USER_AGENT")
+    else:
+        failed += 1
+        print(
+            f"  FAIL: fetch sends USER_AGENT\n"
+            f"    expected {USER_AGENT!r}, got {user_agent!r}"
+        )
     for name, selector, html, want_rule, want_markup in CSS_RULE_CASES:
         rule = as_rule_count(selector, html)
         markup = in_markup_count(selector, html)
@@ -187,7 +213,7 @@ def run_tests() -> int:
             f"    as_rule_count:   expected {want_rule}, got {rule}\n"
             f"    in_markup_count: expected {want_markup}, got {markup}"
         )
-    total = len(CSS_RULE_CASES)
+    total = len(CSS_RULE_CASES) + 1
     print(f"\n{total - failed}/{total} passed")
     return 1 if failed else 0
 
