@@ -1,0 +1,131 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: Set Up Dynamic Resource Allocation
+sidebar-title: Dynamic Resource Allocation
+subtitle: Prepare a cluster so Dynamo workloads can request GPUs through Kubernetes Dynamic Resource Allocation.
+---
+
+Kubernetes Dynamic Resource Allocation (DRA) lets a pod request devices through a `ResourceClaim`
+instead of an extended resource such as `nvidia.com/gpu`. A vendor resource driver publishes the
+devices on each node, and the scheduler allocates matching devices when it places the pod.
+
+You need DRA in a Dynamo cluster when you:
+
+- Enable the GPU Memory Service (GMS) or inter-pod GMS failover on a component. The operator
+  creates the `ResourceClaimTemplate` objects for these features and reports an error on the
+  deployment if DRA is unavailable.
+- Deploy on Intel GPUs with the repository's XPU DRA examples.
+- Want to request GPUs, or other devices, through your own `ResourceClaimTemplate`.
+
+NVIDIA GPU deployments that request `nvidia.com/gpu` and use none of these features don't need
+DRA. To write claims for a DynamoGraphDeployment (DGD) after you finish this setup, see
+[Request GPUs with DRA](../model-deployment/request-gpus-with-dra.mdx).
+
+## Prerequisites
+
+- A Kubernetes 1.34 or later cluster. Dynamo uses the stable `resource.k8s.io/v1` API, which earlier
+  versions don't serve.
+- `kubectl` matching the cluster's Kubernetes minor version.
+- Vendor GPU drivers on the GPU nodes. For NVIDIA GPUs, the
+  [NVIDIA GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/getting-started.html)
+  can install them.
+
+<Steps toc={true} tocDepth={2}>
+
+<Step title="Verify the DRA API">
+
+Confirm that the API server serves the DRA v1 resources:
+
+```bash
+kubectl api-resources --api-group=resource.k8s.io
+```
+
+The output must list `deviceclasses`, `resourceclaims`, `resourceclaimtemplates`, and
+`resourceslices` with the `resource.k8s.io/v1` API version. If they are missing, upgrade the
+cluster to Kubernetes 1.34 or later.
+
+</Step>
+
+<Step title="Install a DRA resource driver">
+
+The Dynamo Platform Helm chart doesn't install a resource driver. Install the driver for your
+accelerator by following its documentation:
+
+<Tabs>
+<Tab title="NVIDIA GPU">
+
+Install the [NVIDIA DRA Driver for GPUs](https://github.com/NVIDIA/k8s-dra-driver-gpu). It
+publishes the `gpu.nvidia.com` `DeviceClass`, which is the default class the Dynamo operator uses
+for the claims it creates.
+
+</Tab>
+<Tab title="Intel GPU">
+
+Install the [Intel resource drivers for Kubernetes](https://github.com/intel/intel-resource-drivers-for-kubernetes).
+The GPU driver publishes the `gpu.intel.com` `DeviceClass` that the Dynamo XPU examples request.
+
+</Tab>
+</Tabs>
+
+</Step>
+
+<Step title="Verify the device class and devices">
+
+Confirm that the driver registered its `DeviceClass` and published a `ResourceSlice` for each GPU
+node. Use `gpu.intel.com` instead of `gpu.nvidia.com` on Intel GPU clusters:
+
+```bash
+kubectl get deviceclass gpu.nvidia.com
+kubectl get resourceslices
+```
+
+Don't continue until the class exists and the `ResourceSlice` list includes your GPU nodes. A
+`ResourceClaim` that references a missing class, or a class with no matching devices, stays
+unallocated and its pod stays `Pending`.
+
+</Step>
+
+<Step title="Install Dynamo">
+
+Install the Dynamo Platform as described in [Install Dynamo](install-dynamo.md). No Helm value is
+needed to enable DRA: the operator checks for the `resource.k8s.io/v1` API when it starts and
+enables its DRA support when the API is present.
+
+</Step>
+
+<Step title="Verify that the operator enabled DRA">
+
+The operator logs its resolved feature gates at startup. Set `NAMESPACE` to the namespace where
+you installed the Dynamo Platform, then confirm that `dra` is `true`:
+
+```bash
+export NAMESPACE=dynamo-system
+kubectl logs --namespace ${NAMESPACE} \
+  -l app.kubernetes.io/name=dynamo-operator \
+  --tail=-1 | grep "Resolved operator feature gates"
+```
+
+If `dra` is `false`, the API wasn't available when the operator started, for example because the
+cluster was upgraded to Kubernetes 1.34 after you installed Dynamo. Restart the operator so it
+checks again:
+
+```bash
+kubectl rollout restart deployment --namespace ${NAMESPACE} \
+  -l app.kubernetes.io/name=dynamo-operator
+```
+
+</Step>
+
+</Steps>
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| A DGD with `experimental.gpuMemoryService` or inter-pod failover reports that the feature "requires DRA" | The operator started without the `resource.k8s.io/v1` API | Upgrade to Kubernetes 1.34 or later, then restart the operator |
+| The operator reports `DeviceClass "gpu.nvidia.com" not found` | The DRA driver isn't installed, or it uses a different class name | Install the driver, or set `experimental.gpuMemoryService.deviceClassName` to the class your driver publishes |
+| Pods stay `Pending` with an unallocated `ResourceClaim` | No `ResourceSlice` offers a device that matches the request | Check `kubectl get resourceslices` and the driver's pods on the GPU nodes |
+
+For claim-level problems in a running deployment, see
+[Request GPUs with DRA](../model-deployment/request-gpus-with-dra.mdx#troubleshooting).
