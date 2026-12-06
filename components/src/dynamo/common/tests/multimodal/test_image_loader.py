@@ -484,7 +484,6 @@ async def test_http_failure_logs_redact_reference(
     ):
         assert exc_info.value is errors[failure]
     if failure == "status":
-        # The log keeps the image server's own status.
         assert "HTTP 503 loading image" in caplog.text
     fetch.assert_awaited_once()
     assert fetch.await_args.args[0] == url

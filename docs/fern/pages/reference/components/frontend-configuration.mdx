@@ -145,8 +145,9 @@ failures arrive as error events in the stream, even when the HTTP status is 200.
 Clients must check these events rather than treating HTTP 200 as successful completion.
 An error ends the current stream; any retry is a new request.
 
-Image-fetch failures return API HTTP 400 before headers are committed, whatever
-status the image server returned, and so do download timeouts. In OpenAI chat-completion and completion streams,
+An image server's HTTP error returns API HTTP 400 before headers are committed,
+whatever its status, and so does an image download timeout. Other image-fetch
+failures, such as a download over the byte limit, keep their own status. In OpenAI chat-completion and completion streams,
 late failures carry error code 400 under HTTP 200; other streaming APIs use their
 own error-event formats. For an origin 403 or 404, the fixed public message identifies the origin status
 and gives recovery advice without exposing the origin response or URL credentials.
