@@ -43,6 +43,10 @@ impl CompletionSample {
 
 #[test]
 fn minimum_viable_request() {
+    assert_minimum_viable_request();
+}
+
+fn assert_minimum_viable_request() {
     let request = CreateCompletionRequestArgs::default()
         .prompt("What is the meaning of life?")
         .model("gpt-3.5-turbo")
@@ -54,6 +58,20 @@ fn minimum_viable_request() {
 
 #[test]
 fn valid_samples() {
+    assert_valid_samples();
+}
+
+/// Datadog Test Optimization retries a failed test inside the same test
+/// binary, so every snapshot must keep its file name on a second run.
+#[test]
+fn snapshots_match_when_rerun_in_same_process() {
+    for _ in 0..2 {
+        assert_minimum_viable_request();
+        assert_valid_samples();
+    }
+}
+
+fn assert_valid_samples() {
     let mut settings = insta::Settings::clone_current();
     settings.set_sort_maps(true);
     let _guard = settings.bind_to_scope();

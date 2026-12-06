@@ -314,6 +314,8 @@ impl Request {
     }
 }
 
+// Snapshot names are explicit: insta numbers unnamed snapshots with a
+// process-wide counter, so an in-process retry would look for other files.
 #[tokio::test]
 async fn test_single_turn() {
     if let Err(e) = get_hf_token() {
@@ -341,7 +343,7 @@ async fn test_single_turn() {
             (r"Today Date: .*", "Today Date: <redacted>"),
           ]
         }, {
-          insta::assert_snapshot!(formatted_prompt);
+          insta::assert_snapshot!("single_turn", formatted_prompt);
         });
     }
 }
@@ -378,7 +380,7 @@ async fn test_single_turn_with_tools() {
             (r"Today Date: .*", "Today Date: <redacted>"),
           ]
         }, {
-          insta::assert_snapshot!(formatted_prompt);
+          insta::assert_snapshot!("single_turn_with_tools", formatted_prompt);
         });
     }
 }
@@ -410,7 +412,7 @@ async fn test_mulit_turn_without_system() {
             (r"Today Date: .*", "Today Date: <redacted>"),
           ]
         }, {
-          insta::assert_snapshot!(formatted_prompt);
+          insta::assert_snapshot!("mulit_turn_without_system", formatted_prompt);
         });
     }
 }
@@ -447,7 +449,7 @@ async fn test_mulit_turn_with_system() {
             (r"Today Date: .*", "Today Date: <redacted>"),
           ]
         }, {
-          insta::assert_snapshot!(formatted_prompt);
+          insta::assert_snapshot!("mulit_turn_with_system", formatted_prompt);
         });
     }
 }
@@ -485,7 +487,7 @@ async fn test_multi_turn_with_system_with_tools() {
             (r"Today Date: .*", "Today Date: <redacted>"),
           ]
         }, {
-          insta::assert_snapshot!(formatted_prompt);
+          insta::assert_snapshot!("multi_turn_with_system_with_tools", formatted_prompt);
         });
     }
 }
@@ -528,7 +530,7 @@ async fn test_multi_turn_with_continuation() {
         (r"Today Date: .*", "Today Date: <redacted>"),
       ]
     }, {
-      insta::assert_snapshot!(formatted_prompt);
+      insta::assert_snapshot!("multi_turn_with_continuation", formatted_prompt);
     });
 }
 
