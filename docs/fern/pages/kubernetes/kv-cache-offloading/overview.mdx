@@ -42,7 +42,7 @@ Each deployment page lists its exact requirements.
 | SGLang | [Run KVCR on Kubernetes with SGLang](../../developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-sglang.md) | Two SGLang workers sharing KV cache through KVCR. **Preview**: needs a custom image built from unmerged changes |
 | SGLang, cache survives a worker crash | [Run KVCR Guard on Kubernetes with SGLang](../../developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-sglang.md) | The same, with Guard. **Preview**: needs unmerged changes |
 
-After deploying, [Verify and Monitor KVCR with vLLM](../../developer-guide/knowledge-base/kv-offload/kvcr-testing-monitoring-vllm.md) shows how to confirm that a transfer happened. By default the router credits only blocks a worker already holds; to make it choose a worker that could fetch a prefix, see [Tune Routing for KVCR](../../developer-guide/knowledge-base/kv-offload/kvcr-routing-tuning.md).
+After deploying, [Verify and Monitor KVCR](../../developer-guide/knowledge-base/kv-offload/kvcr-testing-monitoring-vllm.md) shows how to confirm that a transfer happened. By default the router credits only blocks a worker already holds; to make it choose a worker that could fetch a prefix, see [Tune Routing for KVCR](../../developer-guide/knowledge-base/kv-offload/kvcr-routing-tuning.md).
 
 ## Other Integrations
 

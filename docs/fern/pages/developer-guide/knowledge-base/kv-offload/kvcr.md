@@ -108,7 +108,8 @@ See the [KVCR framework support list](https://github.com/ai-dynamo/kvcr#framewor
 | Linker mode, with Guard | Not applicable | [Configure KVCR Linker Mode for SGLang](configure-kvcr-sglang-linker.md) |
 | Kubernetes | [Run KVCR on Kubernetes with vLLM](kvcr-kubernetes-vllm.md) | [Run KVCR on Kubernetes with SGLang](kvcr-kubernetes-sglang.md) |
 | Kubernetes with Guard | [Run KVCR Guard on Kubernetes with vLLM](kvcr-guard-kubernetes-vllm.md) | [Run KVCR Guard on Kubernetes with SGLang](kvcr-guard-kubernetes-sglang.md) |
-| Verify and monitor | [Verify and Monitor KVCR with vLLM](kvcr-testing-monitoring-vllm.md) | [Check It Works](configure-kvcr-sglang.md#check-it-works) |
+| Verify and monitor | [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md) | [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md) (SGLang tab) |
+| Troubleshoot | [Troubleshoot KVCR](troubleshoot-kvcr.mdx) | [Troubleshoot KVCR](troubleshoot-kvcr.mdx#sg-lang-preview) |
 
 Both engines: [How KV Hints Work](kv-hints.md), [Tune Routing for KVCR](kvcr-routing-tuning.md).
 

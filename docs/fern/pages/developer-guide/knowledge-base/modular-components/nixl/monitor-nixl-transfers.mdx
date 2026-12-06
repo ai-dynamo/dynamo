@@ -11,7 +11,7 @@ Three sources report on KV transfers, and they answer different questions:
 |---|---|---|
 | NIXL telemetry (`agent_*`) | NIXL's own Prometheus exporter, on a separate port per agent | Bytes, request counts, transfer time, and errors of every NIXL transfer, for any engine or component |
 | Engine metrics (`vllm:nixl_*`, `trtllm_kv_transfer_*`) | The worker's system port (`DYN_SYSTEM_PORT`), with the other engine metrics | KV transfers as the engine sees them, including lease expiry and failed loads |
-| KVCR metrics (`vllm:kvcr_*`) | The worker's system port | KVCR fetches; see [Verify and Monitor KVCR with vLLM](../../kv-offload/kvcr-testing-monitoring-vllm.md) |
+| KVCR metrics (`vllm:kvcr_*`) | The worker's system port | KVCR fetches; see [Verify and Monitor KVCR](../../kv-offload/kvcr-testing-monitoring-vllm.md) |
 
 Read them on the worker that posts the transfer: the decode worker for vLLM and the prefill worker for SGLang. On the other worker, NIXL reports registered memory but zero transfer bytes. See [Who Starts the Transfer](how-nixl-works.md#who-starts-the-transfer).
 

@@ -53,7 +53,7 @@ This example uses Kubernetes discovery; it does not need etcd.
    kubectl get pods -n "$NAMESPACE" -w
    ```
 
-3. Port-forward port 8000 of the frontend Pod, then confirm a cross-worker transfer with [Verify and Monitor KVCR with vLLM](kvcr-testing-monitoring-vllm.md), using the two worker IDs. Each worker serves its metrics on port 9090 of its Pod; reach a worker's metrics with `kubectl port-forward -n "$NAMESPACE" pod/<worker-pod> 9090` and read them at `localhost:9090/metrics`.
+3. Port-forward port 8000 of the frontend Pod, then confirm a cross-worker transfer with [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md), using the two worker IDs. Each worker serves its metrics on port 9090 of its Pod; reach a worker's metrics with `kubectl port-forward -n "$NAMESPACE" pod/<worker-pod> 9090` and read them at `localhost:9090/metrics`.
 
 ## Verify Recovery
 
@@ -87,5 +87,5 @@ Pin each request to a worker as in [Verify a Transfer](kvcr-testing-monitoring-v
 ## Related Topics
 
 - [Configure KVCR for vLLM](configure-kvcr-vllm.md)
-- [Verify and Monitor KVCR with vLLM](kvcr-testing-monitoring-vllm.md)
+- [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md)
 - [Run KVCR on Kubernetes with vLLM](kvcr-kubernetes-vllm.md)

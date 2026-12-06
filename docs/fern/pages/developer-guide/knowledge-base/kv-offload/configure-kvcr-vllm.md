@@ -70,7 +70,7 @@ CUDA_VISIBLE_DEVICES=0,1 DYN_SYSTEM_PORT=8081 python3 -m dynamo.vllm \
   --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20081","enable_kv_cache_events":true}'
 ```
 
-`--kv-events-config` publishes the worker's cache contents to the router; without it the router never sends hints. `DYN_SYSTEM_PORT` exposes the worker's `/metrics`. To confirm a transfer, see [Verify and Monitor KVCR with vLLM](kvcr-testing-monitoring-vllm.md).
+`--kv-events-config` publishes the worker's cache contents to the router; without it the router never sends hints. `DYN_SYSTEM_PORT` exposes the worker's `/metrics`. To confirm a transfer, see [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md).
 
 For a quick functional test you can remove `secondary_g2_slots` (peer-only): ranks then fetch from each other's vLLM CPU cache. Keep the pool for real use: it is faster, because KVCR registers it once at startup and transfers do not wait for vLLM to pin memory.
 
@@ -191,7 +191,7 @@ Fields of `kv_connector_extra_config` that KVCR depends on:
 
 ## Related Topics
 
-- [Verify and Monitor KVCR with vLLM](kvcr-testing-monitoring-vllm.md)
+- [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md)
 - [Run KVCR on Kubernetes with vLLM](kvcr-kubernetes-vllm.md)
 - [Run KVCR Guard on Kubernetes with vLLM](kvcr-guard-kubernetes-vllm.md)
 - [KV Cache Runner (KVCR)](kvcr.md)

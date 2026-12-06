@@ -1202,6 +1202,12 @@ navigation:
               - page: Tune Routing for KVCR
                 path: pages/developer-guide/knowledge-base/kv-offload/kvcr-routing-tuning.md
                 slug: tune-routing-for-kvcr
+              - page: Verify and Monitor KVCR
+                path: pages/developer-guide/knowledge-base/kv-offload/kvcr-testing-monitoring-vllm.md
+                slug: verify-and-monitor-kvcr-with-v-llm
+              - page: Troubleshoot KVCR
+                path: pages/developer-guide/knowledge-base/kv-offload/troubleshoot-kvcr.mdx
+                slug: troubleshoot-kvcr
           - section: KVCR with vLLM
             skip-slug: true
             collapsed: true
@@ -1209,9 +1215,6 @@ navigation:
               - page: Configure KVCR for vLLM
                 path: pages/developer-guide/knowledge-base/kv-offload/configure-kvcr-vllm.md
                 slug: configure-kvcr-for-v-llm
-              - page: Verify and Monitor KVCR with vLLM
-                path: pages/developer-guide/knowledge-base/kv-offload/kvcr-testing-monitoring-vllm.md
-                slug: verify-and-monitor-kvcr-with-v-llm
           - section: KVCR with SGLang
             skip-slug: true
             collapsed: true

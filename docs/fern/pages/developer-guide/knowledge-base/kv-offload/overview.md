@@ -94,7 +94,11 @@ Most deployments manage KV cache as part of the whole system: the router credits
 
 - [KV Cache Runner (KVCR)](kvcr.md)
 - [How KV Hints Work](kv-hints.md)
+- [Tune Routing for KVCR](kvcr-routing-tuning.md)
+- [Verify and Monitor KVCR](kvcr-testing-monitoring-vllm.md)
+- [Troubleshoot KVCR](troubleshoot-kvcr.mdx)
 - [Configure KVCR for vLLM](configure-kvcr-vllm.md)
+- [Configure KVCR for SGLang](configure-kvcr-sglang.md)
 - [KV-Aware Routing](../concepts/system-architecture/kv-aware-routing.md)
 - [Topology-Aware KV Transfer](../modular-components/router/topology-aware-kv-transfer.md)
 - [Offloading Support Matrix](../modular-components/router/offloading-support-matrix.md)
