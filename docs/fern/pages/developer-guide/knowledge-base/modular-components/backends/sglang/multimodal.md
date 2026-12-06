@@ -99,7 +99,7 @@ SGLang builds before [sgl-project/sglang#43043](https://github.com/sgl-project/s
 4. It forwards the original hash list through `GenerateReqInput.mm_hashes`.
 5. SGLang builds before that change derive their own `pad_value` from the
    supplied hash, so the router and RadixAttention cache keys match. Later
-   builds, including the pinned 0.5.23, use wide pads and require
+   builds use wide pads and require
    [routing labels](#routing-labels) to include media blocks in routing overlap.
 
 The frontend selects this routing token view automatically when the worker's `ModelDeploymentCard` reports `backend_framework="sglang"`.
@@ -144,9 +144,9 @@ The [SGLang sidecar](sidecar.md) cannot inspect the engine build and leaves the 
 
 ### Routing Labels
 
-**Experimental.** Media-aware routing with wide placeholders requires a Dynamo build that forwards `mm_routing_labels` and normalizes `mm_routing_spans`, plus a SGLang build containing [routing-label support](https://github.com/sgl-project/sglang/commit/3ff87c57f5bc3ef79f980dd6aa6414bc71bed60d). The pinned SGLang 0.5.23 image does not provide this interface; support for `mm_hashes` alone is insufficient. Label support does not establish GPU qualification for a model or serving topology.
+**Experimental.** Media-aware routing with wide placeholders requires a Dynamo build that forwards `mm_routing_labels` and normalizes `mm_routing_spans`, plus a SGLang build containing [routing-label support](https://github.com/sgl-project/sglang/commit/3ff87c57f5bc3ef79f980dd6aa6414bc71bed60d). Support for `mm_hashes` alone is insufficient. Label support does not establish GPU qualification for a model or serving topology.
 
-SGLang builds containing [media-scoped cache namespaces](https://github.com/sgl-project/sglang/pull/47120) also need [request-namespace metadata](https://github.com/sgl-project/sglang/pull/52712) in their `dynamo` events, and a Dynamo consumer of that metadata. Without it, the internal salt prevents routing matches even for the text before an image; routing labels alone cannot restore overlap.
+SGLang builds containing [media-scoped cache namespaces](https://github.com/sgl-project/sglang/pull/47120) also need [request-namespace metadata](https://github.com/sgl-project/sglang/pull/52712) in their `dynamo` events, and a Dynamo consumer of that metadata. The pinned CUDA image uses SGLang 1.0.0, which supplies routing labels but lacks this metadata; the XPU 0.5.23 image lacks routing labels. Neither image meets the complete interface requirements. Without request-namespace metadata, the internal salt prevents routing matches even for the text before an image; routing labels alone cannot restore overlap.
 
 The Dynamo worker detects the `mm_routing_labels` argument on `Engine.async_generate` and sends the frontend's ordered media hashes through that field on aggregated, disaggregated prefill, and disaggregated decode requests. These labels do not override engine identity through `mm_hashes`. Labels are sent only when the frontend can reconstruct the complete media token layout. Processor overrides, caller-provided UUIDs, or an unresolved layout can leave the request on text-prefix routing on older engines, or without predicted overlap on engines that scope the whole request by media. Labels describe Dynamo's routing view; SGLang retains its own cache identity.
 
@@ -168,7 +168,7 @@ The index retains native engine IDs separately from routing IDs. After choosing 
 
 Workers with labels, request-namespace metadata, the `dynamo` event format, and media hashing enabled automatically set `mm_request_cache_scope: true` on their event normalizer and advertise `kv_event_request_scope: sglang-routing-labels-v1` in their model-card identity. Leave `SGLANG_MM_SKIP_COMPUTE_HASH` unset (the default is `false`) or set it to `0` on every SGLang worker. Setting it to `1` gives media an uncached identity; Dynamo then omits the whole-request scope capability, so these workers do not advertise reusable media namespaces.
 
-Direct indexer and selector consumers must also set `mm_request_cache_scope: true` after verifying those prerequisites. The setting defaults to `false`, independently of wide-pad exclusion. With the pinned SGLang 0.5.23 build, Python workers leave it disabled: text blocks retain native IDs, the mapping limit does not apply, and the model-card identity remains unchanged.
+Direct indexer and selector consumers must also set `mm_request_cache_scope: true` after verifying those prerequisites. The setting defaults to `false`, independently of wide-pad exclusion. With builds that lack the complete interface, Python workers leave it disabled: text blocks retain native IDs, the mapping limit does not apply, and the model-card identity remains unchanged.
 
 For workers with this capability, the frontend derives an effective request namespace from the original caller namespace and the complete ordered list of media labels and modalities. It uses that namespace for lookup and forwards it as SGLang's `cache_salt`; the engine echoes it in `request_cache_salt`. Changing media therefore changes the routing hashes of every block, including leading text. Identical requests retain the same namespace, and text-only requests retain their original namespace.
 
@@ -222,11 +222,11 @@ and sets `--router-mode kv` with a matching frontend and worker block size.
 Legacy hash forwarding requires `GenerateReqInput.mm_hashes` (SGLang 0.5.13 or
 later). Custom installations on 0.5.12 or earlier need the change from
 [sgl-project/sglang#25300](https://github.com/sgl-project/sglang/pull/25300).
-Without caller-hash or routing-label support, requests still complete but fall
-back to text-prefix routing. Hash forwarding alone does not enable media-aware
-routing on wide-token builds.
+Without the required interfaces, requests still complete using the conservative
+fallback described under [Routing Labels](#routing-labels). Hash forwarding alone
+does not enable media-aware routing on wide-token builds.
 
-Enable `DYN_LOG=info,mm_routing=debug` to inspect media-token counts, multimodal hashes, the video processor contract, and the selected worker's overlap. With compatible legacy pads or usable routing labels, a repeated request can report overlap through its media blocks. Wide-placeholder events without usable labels predict only the text-prefix overlap described above. Worker selection also depends on the router's load policy.
+Enable `DYN_LOG=info,mm_routing=debug` to inspect media-token counts, multimodal hashes, the video processor contract, and the selected worker's overlap. With compatible legacy pads or the complete routing-label interface, a repeated request can report overlap through its media blocks. Wide-placeholder events without the required metadata exclude media overlap; media-scoped engines also lose leading-text overlap. Worker selection also depends on the router's load policy.
 
 For the user-facing workflow, see [Multimodal KV Routing](../../../../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md).
 

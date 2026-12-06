@@ -62,7 +62,7 @@ def qwen_preprocessor(monkeypatch):
         FPS_MAX_FRAMES=768,
     )
     monkeypatch.setattr(
-        video_routing, "get_qwen_video_preprocessor", lambda: preprocessor
+        video_routing, "import_qwen_vl_media_module", lambda: preprocessor
     )
     monkeypatch.setattr(
         video_routing,

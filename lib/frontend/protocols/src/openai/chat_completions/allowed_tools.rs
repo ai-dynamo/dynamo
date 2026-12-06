@@ -4,11 +4,11 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use anyhow::{Context, ensure};
+use dynamo_error::annotated::Annotated;
 use dynamo_protocols::types::{
     ChatCompletionMessageToolCallChunk, ChatCompletionToolChoiceOption, ChatCompletionToolType,
     FunctionType,
 };
-use dynamo_runtime::protocols::annotated::Annotated;
 use futures::{Stream, StreamExt};
 use serde::Deserialize;
 

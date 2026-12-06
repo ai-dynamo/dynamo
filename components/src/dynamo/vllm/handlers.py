@@ -64,6 +64,7 @@ from dynamo.common.multimodal.embedding_transfer import (
     NixlReadEmbeddingReceiver,
     NixlWriteEmbeddingReceiver,
 )
+from dynamo.common.output_token_limit import cap_output_tokens
 from dynamo.common.rl import (
     RLAdminValidationError,
     RLRouteRegistry,
@@ -119,6 +120,7 @@ from .constants import MX_LOAD_FORMATS, DisaggregationMode, EmbeddingTransferMod
 from .dp_topology import get_dp_range_for_worker
 from .engine_generate import (
     adapt_engine_generate_request,
+    explicit_generation_max_tokens,
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
     response_mm_placeholders,
@@ -625,6 +627,7 @@ def build_sampling_params(
     default_sampling_params: Dict[str, Any],
     model_max_len: int | None = None,
     enable_rl: bool = False,
+    max_output_tokens: int | None = None,
 ) -> SamplingParams:
     """
     Build SamplingParams from a PreprocessedRequest (internal protocol format).
@@ -783,6 +786,9 @@ def build_sampling_params(
     # Legacy completions use SamplingParams defaults; chat and Responses use
     # the remaining context when the model has no generation limit.
     provided_max_tokens = request.get("stop_conditions", {}).get("max_tokens", None)
+    if provided_max_tokens is not None:
+        # Clamp before validation so an oversized budget is capped, not rejected.
+        provided_max_tokens = cap_output_tokens(provided_max_tokens, max_output_tokens)
     token_ids = request.get("token_ids", [])
     input_length = len(token_ids)
     if model_max_len is not None:
@@ -800,13 +806,21 @@ def build_sampling_params(
         max_tokens = (
             sampling_params.max_tokens if use_sampling_default else provided_max_tokens
         )
-        if not use_sampling_default or max_tokens is not None:
+        if (
+            not use_sampling_default
+            or max_tokens is not None
+            or max_output_tokens is not None
+        ):
             sampling_params.max_tokens = get_max_tokens(
                 max_model_len=model_max_len,
                 max_tokens=max_tokens,
                 input_length=input_length,
                 default_sampling_params=default_sampling_params,
+                override_max_tokens=max_output_tokens,
             )
+    sampling_params.max_tokens = cap_output_tokens(
+        sampling_params.max_tokens, max_output_tokens, sampling_params.min_tokens
+    )
 
     # Dynamo's internal token path consumes disjoint token deltas. This mirrors
     # the SGLang integration and lets vLLM's stream_interval gate reduce backend
@@ -1091,6 +1105,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     """
 
     _benchmark_results: Optional[dict] = None
+    max_output_tokens: int | None = None
     _scale_ep_in_progress: bool = False
     # get_ep_capacity single-flight state; see the comment at its call site.
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
@@ -1145,6 +1160,15 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self.temp_dirs: list[tempfile.TemporaryDirectory] = []
         self.model_max_len = model_max_len
         self.model_config = model_config
+        self.max_output_tokens = config.max_output_tokens
+        if model_config is not None:
+            generation_limit = explicit_generation_max_tokens(
+                model_config, default_sampling_params
+            )
+            if generation_limit is not None:
+                self.max_output_tokens = cap_output_tokens(
+                    self.max_output_tokens, generation_limit
+                )
         # Default names used by base _resolve_lora_request(); specialized
         # handlers can override these fields after super().__init__.
         self._served_model_name = config.served_model_name or config.model
@@ -2404,6 +2428,105 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         message = str(error).lower()
         return "not loaded" in message or "not found" in message
 
+    async def _restore_lora(
+        self, lora_name: str, old_info: LoRAInfo, in_place: bool
+    ) -> None:
+        """Reload the previous checkpoint after a failed swap, or forget the adapter."""
+        try:
+            async with self._pause_lock:
+                # vLLM loads the old checkpoint before replacing whatever the
+                # failed swap left under the ID.
+                await self.engine_client.add_lora(
+                    LoRARequest(
+                        lora_name=lora_name,
+                        lora_int_id=old_info.id,
+                        lora_path=old_info.path,
+                        load_inplace=True,
+                    )
+                )
+            self._engine_loaded_loras.add(lora_name)
+            return
+        except Exception as e:
+            logger.exception(f"Rollback failed for LoRA {lora_name}: {e}")
+        try:
+            async with self._pause_lock:
+                # vLLM rejects most bad checkpoints before touching the old one.
+                if in_place and old_info.id in await self.engine_client.list_loras():
+                    return
+                await self.engine_client.remove_lora(old_info.id)
+        except Exception as e:
+            logger.exception(f"Failed to clear LoRA {lora_name} from the engine: {e}")
+        self._lora_state.loaded_loras.pop(lora_name, None)
+        self._engine_loaded_loras.discard(lora_name)
+
+    def _max_cpu_loras(self) -> int:
+        """Return how many adapters vLLM caches before evicting one."""
+        engine_args = self.config.engine_args
+        return getattr(engine_args, "max_cpu_loras", None) or engine_args.max_loras
+
+    async def _swap_lora_in_place(
+        self, lora_name: str, lora_uri: str, old_info: LoRAInfo
+    ) -> dict[str, Any]:
+        """Replace a loaded adapter's weights under its in-flight requests.
+
+        Keeps the prefix cache: vLLM keys it by checkpoint path, and callers
+        salt the KV router's cache per version.
+        """
+        # vLLM reloads an evicted adapter from the running request's path,
+        # which is still the old one: swap only if nothing can be evicted.
+        async with self._lora_capacity_guard:
+            max_cpu_loras = self._max_cpu_loras()
+            if len(self._lora_state.loaded_loras) > max_cpu_loras:
+                return {
+                    "status": "error",
+                    "message": (
+                        "load_inplace requires every LoRA adapter to fit "
+                        f"in vLLM's CPU LoRA cache (--max-cpu-loras {max_cpu_loras})"
+                    ),
+                    "lora_name": lora_name,
+                }
+            self._lora_state.mark_stale_path_requests(lora_name)
+
+        logger.info(f"Downloading LoRA adapter: {lora_name} from {lora_uri}")
+        path_ok, lora_path_or_error = await self._resolve_lora_source_path(lora_uri)
+        if not path_ok:
+            return {"status": "error", "message": lora_path_or_error}
+        lora_path = lora_path_or_error
+        lora_id = lora_name_to_id(lora_name)
+
+        # A metadata-only prefill registration has no engine weights to replace.
+        if lora_name in self._engine_loaded_loras:
+            try:
+                async with self._pause_lock:
+                    await self.engine_client.add_lora(
+                        LoRARequest(
+                            lora_name=lora_name,
+                            lora_int_id=lora_id,
+                            lora_path=lora_path,
+                            load_inplace=True,
+                        )
+                    )
+            except Exception as e:
+                await self._restore_lora(lora_name, old_info, in_place=True)
+                return {
+                    "status": "error",
+                    "message": f"Failed to add LoRA '{lora_name}': {e}",
+                    "lora_name": lora_name,
+                }
+
+        self._lora_state.loaded_loras[lora_name] = LoRAInfo(id=lora_id, path=lora_path)
+        logger.info(
+            f"Successfully hot-swapped LoRA adapter in place: {lora_name} "
+            f"with ID {lora_id}"
+        )
+        return {
+            "status": "success",
+            "message": f"LoRA adapter '{lora_name}' hot-swapped successfully",
+            "lora_name": lora_name,
+            "lora_id": lora_id,
+            "hot_swap": True,
+        }
+
     def _get_lora_lock(self, lora_name: str) -> asyncio.Lock:
         """Get/create the per-LoRA lock without eagerly allocating a new lock each call."""
         return self._lora_state.get_lock(lora_name)
@@ -2616,20 +2739,24 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             "lora_name": str,
             "source": {
                 "uri": str  # e.g., "s3://bucket/path" or "file:///path"
-            }
+            },
+            "load_inplace": bool  # optional
         }
 
         Concurrent calls for the same LoRA are serialized. Re-loading an already
         loaded LoRA is idempotent by default. Set
         ``DYN_LORA_HOTSWAP_ENABLED=true`` to replace an already loaded LoRA with
-        a new URI.
+        a new URI. With ``load_inplace``, the swap reloads the weights under
+        in-flight requests instead of waiting for them to drain, and keeps the
+        prefix cache (callers isolate it, e.g. with ``cache_salt``).
         """
         try:
             try:
-                lora_name, lora_uri = require_lora_load_request(request)
+                load_request = require_lora_load_request(request)
             except RLAdminValidationError as e:
                 yield {"status": "error", "message": str(e)}
                 return
+            lora_name, lora_uri = load_request.lora_name, load_request.uri
 
             # Debug: Log the incoming request
             logger.debug(f"load_lora request keys: {list(request.keys())}")
@@ -2660,13 +2787,26 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         }
                         return
 
-                    lora_capacity = getattr(self, "_lora_capacity", None)
+                    if old_info is not None and load_request.load_inplace:
+                        yield await self._swap_lora_in_place(
+                            lora_name, lora_uri, old_info
+                        )
+                        return
+
                     # Guard capacity check: serialize new adapter loads to prevent two
                     # concurrent loads from both observing capacity below limit and proceeding.
-                    if lora_capacity is not None and old_info is None:
+                    if old_info is None:
                         async with self._lora_capacity_guard:
-                            # Re-check under lock in case another load slipped in
-                            if len(self._lora_state.loaded_loras) >= lora_capacity:
+                            lora_capacity = getattr(self, "_lora_capacity", None)
+                            if (
+                                lora_capacity is None
+                                and self._lora_state.has_stale_path_requests()
+                            ):
+                                lora_capacity = self._max_cpu_loras()
+                            if (
+                                lora_capacity is not None
+                                and len(self._lora_state.loaded_loras) >= lora_capacity
+                            ):
                                 yield {
                                     "status": "error",
                                     "message": (
@@ -2760,22 +2900,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                                 and old_info is not None
                                 and old_engine_loaded
                             ):
-                                try:
-                                    async with self._pause_lock:
-                                        await self.engine_client.add_lora(
-                                            LoRARequest(
-                                                lora_name=lora_name,
-                                                lora_int_id=old_info.id,
-                                                lora_path=old_info.path,
-                                            )
-                                        )
-                                    self._engine_loaded_loras.add(lora_name)
-                                except Exception as rollback_error:
-                                    self._lora_state.loaded_loras.pop(lora_name, None)
-                                    logger.exception(
-                                        f"Rollback failed for LoRA {lora_name}: "
-                                        f"{rollback_error}"
-                                    )
+                                await self._restore_lora(
+                                    lora_name, old_info, in_place=False
+                                )
                             else:
                                 # For new loads that weren't hot-swap, clean up reservation
                                 if capacity_reserved:
@@ -3316,6 +3443,13 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             logger.info(formatted_message)
         else:
             logger.debug(formatted_message)
+
+    def _cap_sampling_params(self, sampling_params: SamplingParams) -> None:
+        sampling_params.max_tokens = cap_output_tokens(
+            sampling_params.max_tokens,
+            self.max_output_tokens,
+            sampling_params.min_tokens,
+        )
 
     async def generate_tokens(
         self,
@@ -3867,6 +4001,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 allow_multimodal_features=mode == DisaggregationMode.AGGREGATED,
                 vllm_config=self.engine_client.vllm_config,
                 default_sampling_params=self.default_sampling_params,
+                max_output_tokens=self.max_output_tokens,
             )
 
         if has_external_encoder_result:
@@ -3959,6 +4094,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 self.default_sampling_params,
                 self.model_max_len,
                 enable_rl=self.config.enable_rl,
+                max_output_tokens=self.max_output_tokens,
             )
         )
         self._validate_structural_tag_backend(sampling_params)
@@ -4213,6 +4349,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         sampling_params = build_sampling_params_openai(
             request, self.default_sampling_params
         )
+        self._cap_sampling_params(sampling_params)
 
         routing = request.get("routing") or {}
         dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
@@ -4450,6 +4587,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             self.default_sampling_params,
             self.model_max_len,
             enable_rl=self.config.enable_rl,
+            max_output_tokens=self.max_output_tokens,
         )
         self._validate_structural_tag_backend(sampling_params)
 

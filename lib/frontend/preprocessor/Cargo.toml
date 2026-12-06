@@ -50,6 +50,7 @@ required-features = ["media-ffmpeg"]
 dynamo-frontend-protocols = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
+dynamo-lora = { workspace = true }
 dynamo-memory = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }

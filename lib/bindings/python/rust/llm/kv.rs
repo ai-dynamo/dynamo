@@ -2405,7 +2405,7 @@ impl KvRouter {
                 .await
                 .map_err(to_pyerr)?;
             let (tx, rx) =
-                tokio::sync::mpsc::channel::<RsAnnotated<Py<PyAny>>>(response_buffer_size);
+                tokio::sync::mpsc::channel::<RsAnnotated<crate::PendingPy>>(response_buffer_size);
 
             tokio::spawn(async move {
                 let mut stream = stream;
@@ -2427,13 +2427,8 @@ impl KvRouter {
                         inject_timing_from_tracker(data, tracker);
                     }
 
-                    let response = response.map_data(|data| {
-                        Python::attach(|py| {
-                            pythonize(py, &data)
-                                .map(|obj| obj.unbind())
-                                .map_err(|error| error.to_string())
-                        })
-                    });
+                    let response =
+                        response.map_data(|data| Ok(crate::PendingPy::EngineOutput(data)));
                     let is_error = response.is_error();
 
                     if tx.send(response).await.is_err() {

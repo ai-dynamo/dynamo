@@ -81,7 +81,7 @@ docker run --gpus all -it --rm \
     --ulimit nofile=65536:65536 \
     --cap-add CAP_SYS_PTRACE --ipc host \
     -v $HOME/.cache/huggingface:/home/dynamo/.cache/huggingface \
-    nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0
+    nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1
 ```
 
 Mount the host Hugging Face cache (`-v $HOME/.cache/huggingface:/home/dynamo/.cache/huggingface`) so each container restart doesn't re-download model weights. The container runs as user `dynamo` (UID 1000), which is why the in-container path is `/home/dynamo/.cache/huggingface`.
@@ -159,7 +159,7 @@ SGLang is optimized for high-throughput serving with fast primitives, providing 
 | **Speculative Decoding** | ✅ | ✅ | — | — | ✅ | — | 🚧 | ✅ | — |
 
 > **Notes:**
-> 1. **Multimodal + KV-Aware Routing**: Media-aware routing requires matching legacy routing tokens or [routing-label support](multimodal.md#routing-labels). Wide-token builds without usable labels use text-prefix routing, even when the processor accepts caller hashes. Requests still run with this routing fallback. See [SGLang Multimodal KV Routing](multimodal.md#multimodal-kv-routing) for build requirements and supported models.
+> 1. **Multimodal + KV-Aware Routing**: Media-aware routing requires matching legacy routing tokens or the [routing-label and request-namespace prerequisites](multimodal.md#routing-labels). Wide-token builds lacking the complete interface exclude media blocks from predicted overlap; on engines that scope the whole request by media, the leading text cannot match either. Requests still run with this routing fallback. See [SGLang Multimodal KV Routing](multimodal.md#multimodal-kv-routing) for build requirements and supported models.
 > 2. **Multimodal Patterns**: Supports simple Aggregated **EPD**, **E/PD**, and **E/P/D** patterns. Traditional Disagg **EP/D** is not supported. ([Source](multimodal.md))
 > 3. **Request Cancellation**: Cancellation during the remote prefill phase is not supported in disaggregated mode. ([Source](../../../concepts/fault-tolerance/request-cancellation-architecture.md))
 > 4. **LoRA**: Dynamic adapter loading, discovery, and aggregated inference have pre-merge end-to-end coverage. Unloading is implemented but not exercised by an end-to-end test. Prefill/decode registration has unit coverage, but disaggregated LoRA and feature pairings such as KV-aware routing have not been validated end to end. ([Source](../../../../../cli/operations/lora-adapters.md))
