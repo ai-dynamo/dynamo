@@ -1,0 +1,819 @@
+{
+  "schema_version": 1,
+  "description": "Dynamo planner_config for each case, merged into backend.planner_config by scripts/prepare_comparison.py. An empty mapping keeps the gym's defaults for Dynamo (those of match_runner._sim_planner_config, not PlannerConfig's own). Each mapping is the case's planner_config in leaderboards/60traces/per-case-planner-config/per-case-planner-config.json without the keys that PlannerConfig does not define.",
+  "cases": {
+    "A-HT-L01": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scale_down_hold_share_ticks": 1.0,
+      "load_scaling_down_sensitivity": 50
+    },
+    "A-HT-L02": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_agg_itl_estimate": "expected",
+      "load_scaling_down_sensitivity": 40
+    },
+    "A-HT-L03": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scale_down_hold_share_ticks": 1.0,
+      "load_scaling_down_sensitivity": 50
+    },
+    "A-HT-L04": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scale_cooldown_seconds": 300,
+      "load_scaling_down_sensitivity": 100
+    },
+    "A-HT-L05": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_agg_itl_estimate": "expected",
+      "load_scale_cooldown_seconds": 600,
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-HT-S01": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      }
+    },
+    "A-HT-S02": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_agg_itl_estimate": "expected",
+      "load_scale_cooldown_seconds": 120,
+      "load_scaling_down_sensitivity": 40
+    },
+    "A-HT-S03": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_agg_itl_estimate": "expected",
+      "load_scale_cooldown_seconds": 120,
+      "load_scaling_down_sensitivity": 40
+    },
+    "A-HT-S04": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_agg_itl_estimate": "expected",
+      "load_scale_down_hold_share_ticks": 1.0,
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-HT-S05": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_agg_itl_estimate": "expected",
+      "load_scale_cooldown_seconds": 120,
+      "load_scaling_down_sensitivity": 40
+    },
+    "A-HT-S06": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_agg_itl_estimate": "expected",
+      "load_scale_cooldown_seconds": 120,
+      "load_scaling_down_sensitivity": 20
+    },
+    "A-HT-S07": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 60,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 2.0
+    },
+    "A-HT-S08": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_agg_itl_estimate": "expected",
+      "load_scale_down_hold_share_ticks": 1.0,
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-HT-S09": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 60,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.7
+    },
+    "A-HT-S10": {
+      "ais_perf_model": {
+        "roles": {
+          "aggregated": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 60,
+      "throughput_target_utilization": 1.3
+    },
+    "A-LC-L01": {
+      "load_scale_down_hold_share_ticks": 1.0,
+      "load_scaling_down_sensitivity": 50
+    },
+    "A-LC-L02": {
+      "load_agg_itl_estimate": "expected",
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scale_down_min_completion_ratio": 0.7,
+      "load_scale_down_spacing_request_factor": 1.0,
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-LC-L03": {
+      "load_scale_cooldown_seconds": 120,
+      "load_scaling_down_sensitivity": 100
+    },
+    "A-LC-L04": {
+      "load_agg_itl_estimate": "expected",
+      "load_scale_cooldown_seconds": 600,
+      "load_scaling_down_sensitivity": 100
+    },
+    "A-LC-L05": {
+      "load_agg_itl_estimate": "expected",
+      "load_scale_cooldown_seconds": 600,
+      "load_scaling_down_sensitivity": 100
+    },
+    "A-LC-S01": {
+      "load_agg_itl_estimate": "expected",
+      "load_scale_down_hold_share_ticks": 1.0,
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-LC-S02": {
+      "load_agg_itl_estimate": "expected",
+      "load_scale_down_hold_share_ticks": 4.0,
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-LC-S03": {
+      "load_agg_itl_estimate": "expected",
+      "load_scale_down_hold_share_ticks": 2.0,
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-LC-S04": {
+      "load_scale_down_hold_share_ticks": 1.0,
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-LC-S05": {
+      "load_agg_itl_estimate": "expected",
+      "load_scale_down_hold_share_ticks": 1.0,
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-LC-S06": {
+      "load_agg_itl_estimate": "expected",
+      "load_scale_down_hold_share_ticks": 1.0,
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-LC-S07": {
+      "load_agg_itl_estimate": "expected",
+      "load_scaling_down_sensitivity": 80
+    },
+    "A-LC-S08": {
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "arima",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 60,
+      "throughput_target_utilization": 0.7
+    },
+    "A-LC-S09": {
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 60,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.7
+    },
+    "A-LC-S10": {
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "arima",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 10,
+      "throughput_target_utilization": 2.0
+    },
+    "D-HT-L01": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.5
+    },
+    "D-HT-L02": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.85
+    },
+    "D-HT-L03": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scale_down_min_completion_ratio": 0.7,
+      "load_scale_down_spacing_request_factor": 1.0,
+      "load_scaling_down_sensitivity": 50
+    },
+    "D-HT-L04": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-HT-L05": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scale_down_hold_share_ticks": 2.0,
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-HT-S01": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scale_down_min_completion_ratio": 0.7,
+      "load_scale_down_spacing_request_factor": 1.0,
+      "load_scaling_down_sensitivity": 100,
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 1.0
+    },
+    "D-HT-S02": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "kalman",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.8
+    },
+    "D-HT-S03": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 1.15
+    },
+    "D-HT-S04": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scale_down_min_completion_ratio": 0.7,
+      "load_scale_down_spacing_request_factor": 1.0,
+      "load_scaling_down_sensitivity": 100,
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 1.0
+    },
+    "D-HT-S05": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scale_down_min_completion_ratio": 0.7,
+      "load_scale_down_spacing_request_factor": 1.0,
+      "load_scaling_down_sensitivity": 100,
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 1.2
+    },
+    "D-HT-S06": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-HT-S07": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scale_down_min_completion_ratio": 0.7,
+      "load_scale_down_spacing_request_factor": 1.0,
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-HT-S08": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-HT-S09": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-HT-S10": {
+      "ais_perf_model": {
+        "roles": {
+          "decode": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          },
+          "prefill": {
+            "attention_dp": 8,
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+            "model": "dynamo-planner:dynamo",
+            "system": "unprofiled"
+          }
+        }
+      },
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-LC-L01": {
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.6
+    },
+    "D-LC-L02": {
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.75
+    },
+    "D-LC-L03": {
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scale_down_min_completion_ratio": 0.7,
+      "load_scale_down_spacing_request_factor": 1.0,
+      "load_scaling_down_sensitivity": 100,
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 1.5
+    },
+    "D-LC-L04": {
+      "enable_throughput_scaling": true,
+      "load_predictor": "kalman",
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scale_down_min_completion_ratio": 0.7,
+      "load_scale_down_spacing_request_factor": 1.0,
+      "load_scaling_down_sensitivity": 100,
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_mode": "feedforward",
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.7
+    },
+    "D-LC-L05": {
+      "load_scale_down_hold_share_ticks": 2.0,
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-LC-S01": {
+      "load_scaling_down_sensitivity": 80
+    },
+    "D-LC-S02": {
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 60,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.65
+    },
+    "D-LC-S03": {
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scale_down_min_completion_ratio": 0.7,
+      "load_scale_down_spacing_request_factor": 1.0,
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-LC-S04": {
+      "load_scale_down_hold_share_ticks": 2.0,
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-LC-S05": {
+      "enable_throughput_scaling": true,
+      "load_predictor": "kalman",
+      "load_scale_down_hold_share_ticks": 0.5,
+      "load_scale_down_min_completion_ratio": 0.7,
+      "load_scale_down_spacing_request_factor": 1.0,
+      "load_scaling_down_sensitivity": 100,
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_mode": "feedforward",
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.7
+    },
+    "D-LC-S06": {
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "load_scaling_down_sensitivity": 100,
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 15,
+      "throughput_mode": "feedforward",
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 0.7
+    },
+    "D-LC-S07": {
+      "load_scale_down_hold_share_ticks": 1.0,
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-LC-S08": {
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-LC-S09": {
+      "load_scaling_down_sensitivity": 100
+    },
+    "D-LC-S10": {
+      "enable_load_scaling": false,
+      "enable_throughput_scaling": true,
+      "load_predictor": "constant",
+      "max_throughput_scaling_replicas": 64,
+      "throughput_adjustment_interval_seconds": 60,
+      "throughput_require_eligible_capacity": true,
+      "throughput_target_utilization": 2.0
+    }
+  }
+}
