@@ -547,20 +547,36 @@ def test_waiting_new_requests_count_as_queued_prefill():
 def test_waiting_preempted_requests_count_as_queued_decode():
     q = _run_compute_queued(
         waiting=[
-            _make_request(
-                RequestStatus.PREEMPTED, num_tokens=512, num_computed_tokens=480
-            ),
-            _make_request(
-                RequestStatus.PREEMPTED, num_tokens=256, num_computed_tokens=240
-            ),
+            # vLLM resets num_computed_tokens to 0 when it preempts a request.
+            _make_request(RequestStatus.PREEMPTED, num_tokens=480),
+            _make_request(RequestStatus.PREEMPTED, num_tokens=240),
         ],
         kv_holding_waiting=[],
     )
     assert q.num_prefill_requests == 0
     assert q.sum_prefill_tokens == 0
     assert q.num_decode_requests == 2
-    # sum_decode_kv_tokens = sum of num_computed_tokens
     assert q.sum_decode_kv_tokens == 720
+
+
+def test_preempted_request_reports_the_kv_context_it_must_rebuild():
+    """A preempted request's queued decode KV is its prompt plus generated
+    tokens: vLLM's ``Scheduler._preempt_request`` sets
+    ``num_computed_tokens`` to 0, so that count would read as no pressure."""
+    request = Request(
+        request_id="preempted",
+        prompt_token_ids=[1] * 200,
+        sampling_params=SamplingParams(max_tokens=100),
+        pooling_params=None,
+    )
+    request.append_output_token_ids([17] * 74)
+    # The state _preempt_request leaves the request in.
+    request.status = RequestStatus.PREEMPTED
+    request.num_computed_tokens = 0
+
+    q = _run_compute_queued(waiting=[request], kv_holding_waiting=[])
+    assert q.num_decode_requests == 1
+    assert q.sum_decode_kv_tokens == 274
 
 
 # ---------------------------------------------------------------------------
@@ -636,7 +652,7 @@ def test_mixed_disagg_decode_engine_snapshot():
     q = _run_compute_queued(
         waiting=[
             _make_request(
-                RequestStatus.PREEMPTED, num_tokens=800, num_computed_tokens=780
+                RequestStatus.PREEMPTED, num_tokens=780, num_computed_tokens=0
             ),
         ],
         kv_holding_waiting=[
@@ -698,7 +714,7 @@ def test_kv_holding_waiting_counts_each_request_once():
         _make_request(STRUCTURED_OUTPUT_WAITING_STATUS, num_tokens=128),
     ]
     stub.kv_holding_waiting = [
-        _make_request(RequestStatus.PREEMPTED, num_tokens=512, num_computed_tokens=480),
+        _make_request(RequestStatus.PREEMPTED, num_tokens=480, num_computed_tokens=0),
         _make_request(
             RequestStatus.WAITING_FOR_REMOTE_KVS,
             num_tokens=1024,
@@ -2190,7 +2206,7 @@ def test_decode_variance_spans_both_queues():
     q = _run_compute_queued(
         waiting=[
             _make_request(
-                RequestStatus.PREEMPTED, num_tokens=520, num_computed_tokens=500
+                RequestStatus.PREEMPTED, num_tokens=500, num_computed_tokens=0
             ),
         ],
         kv_holding_waiting=[
