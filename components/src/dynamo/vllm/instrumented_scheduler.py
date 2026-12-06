@@ -6605,7 +6605,8 @@ class InstrumentedScheduler(AsyncScheduler):
         if texts is not None:
             return texts
         path = self._kvwarm_resolve_dataset()
-        data = json.loads(open(path, encoding="utf-8").read())
+        with open(path, encoding="utf-8") as dataset_file:
+            data = json.load(dataset_file)
         texts = []
         for item in data:
             convs = item.get("conversations") or []
