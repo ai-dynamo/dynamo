@@ -10,11 +10,11 @@ use tokio_stream::StreamExt;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use dynamo_discovery::PrefillRoutedEngine;
 use dynamo_frontend_protocols::nvext::SESSION_AFFINITY_CONTEXT_KEY;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
-use dynamo_llm::entrypoint::PrefillRoutedEngine;
-use dynamo_llm::preprocessor::request_envelope::RequestEnvelope;
+use dynamo_preprocessor::request_envelope::RequestEnvelope;
 use dynamo_runtime::logging::{DistributedTraceContext, otel_parent_context_from_distributed};
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, SingleIn};
 use dynamo_runtime::protocols::annotated::Annotated as RsAnnotated;
@@ -152,7 +152,7 @@ impl RoutedEngine {
                     .await
                     .map_err(routed_error_to_pyerr)?;
                 let task_context = stream.context();
-                let (tx, rx) = tokio::sync::mpsc::channel::<RsAnnotated<Py<PyAny>>>(32);
+                let (tx, rx) = tokio::sync::mpsc::channel::<RsAnnotated<crate::PendingPy>>(32);
 
                 tokio::spawn(async move {
                     loop {
@@ -168,15 +168,10 @@ impl RoutedEngine {
                             break;
                         };
 
-                        let py_response = Python::attach(|py| {
-                            response.map_data(|data| {
-                                pythonize(py, &data)
-                                    .map(|obj| obj.unbind())
-                                    .map_err(|e| format!("pythonize failed: {e}"))
-                            })
-                        });
+                        let response =
+                            response.map_data(|data| Ok(crate::PendingPy::EngineOutput(data)));
 
-                        if tx.send(py_response).await.is_err() {
+                        if tx.send(response).await.is_err() {
                             task_context.stop_generating();
                             break;
                         }
