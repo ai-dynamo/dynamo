@@ -232,9 +232,8 @@ async fn assert_removal_drains_established_response_stream(
         .unwrap();
 }
 
-// The process-wide request-plane listener does not outlive the tokio runtime
-// that started it, so every execution of the test in this process, including
-// a test runner's in-process retry, must run on the same runtime.
+// The process-wide request-plane listener dies with the runtime that started it,
+// so every run in this process, including in-process retries, shares this one.
 static TOKIO_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
