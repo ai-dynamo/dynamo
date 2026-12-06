@@ -1386,6 +1386,25 @@ fn frontend_router_metadata_rejects_non_array_fields() {
 }
 
 #[test]
+fn watermarking_policy_reaches_generate_request() {
+    for (value, expected) in [
+        (None, None),
+        (Some(false), Some(false)),
+        (Some(true), Some(true)),
+    ] {
+        for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Prefill] {
+            let mut request = minimal_request();
+            request.sampling_options = SamplingOptions {
+                watermarking: value,
+                ..Default::default()
+            };
+            let wire = build_generate_request(request, "id".into(), mode).unwrap();
+            assert_eq!(wire.watermarking, expected, "{mode:?}");
+        }
+    }
+}
+
+#[test]
 fn the_prompt_codec_writes_the_message_prost_writes() {
     use dynamo_backend_common::transport::v14::encode_prompt_request;
     use pb::generate_request::Prompt;

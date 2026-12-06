@@ -413,6 +413,7 @@ impl RequestScope {
                 sampling_options,
                 sampling,
                 SamplingOptions {
+                    watermarking,
                     n,
                     best_of,
                     presence_penalty,
@@ -643,6 +644,25 @@ mod tests {
                 "reasoning_ended": true,
             })
         );
+    }
+
+    /// The client's watermark policy reaches the worker unless the processor set one.
+    #[test]
+    fn watermarking_is_filled_from_the_client() {
+        for (client, processor, expected) in [
+            (None, None, None),
+            (Some(false), None, Some(false)),
+            (Some(true), None, Some(true)),
+            (Some(false), Some(true), Some(true)),
+        ] {
+            let scope = envelope(None).begin_chat(&chat_request(serde_json::json!({
+                "watermarking": client,
+            })));
+            let mut rendered = rendered_request();
+            rendered.sampling_options.watermarking = processor;
+            scope.complete_request(&mut rendered);
+            assert_eq!(rendered.sampling_options.watermarking, expected);
+        }
     }
 
     /// The budget is checked against the output limit the worker will get: the
