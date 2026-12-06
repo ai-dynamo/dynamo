@@ -52,6 +52,11 @@ pub(crate) const DEFAULT_TCP_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
 /// Both ends must use this constant.
 pub(crate) const ACK_UNAVAILABLE_PREFIX: &str = "Server unavailable:";
 
+/// Prefix a request-plane server writes on the request connection when a request frame
+/// exceeds its `DYN_TCP_MAX_MESSAGE_SIZE`. Unlike [`ACK_UNAVAILABLE_PREFIX`], the client
+/// must not retry it on another worker.
+pub(crate) const ACK_REQUEST_TOO_LARGE_PREFIX: &str = "Request too large:";
+
 static REQUEST_PLANE_PAYLOAD_CODEC: OnceLock<RequestPlanePayloadCodec> = OnceLock::new();
 static RESPONSE_PLANE_MODE: OnceLock<ResponsePlaneMode> = OnceLock::new();
 

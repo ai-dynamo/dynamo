@@ -589,9 +589,17 @@ impl SharedTcpServer {
                 }
                 Err(e) => {
                     tracing::warn!("Failed to read TCP request: {e}");
-                    // Send error response
-                    let error_response =
-                        TcpResponseMessage::new(Bytes::from(format!("Read error: {}", e)));
+                    // Reject an oversized frame rather than ACK it, so the client does not
+                    // wait for a response stream. Other read errors keep the generic reply.
+                    let reply = if crate::pipeline::network::codec::is_message_too_large(&e) {
+                        format!(
+                            "{} {e}",
+                            crate::pipeline::network::ACK_REQUEST_TOO_LARGE_PREFIX
+                        )
+                    } else {
+                        format!("Read error: {e}")
+                    };
+                    let error_response = TcpResponseMessage::new(Bytes::from(reply));
                     if let Ok(encoded) = error_response.encode() {
                         let _ = response_tx.send(encoded);
                     }
@@ -939,6 +947,68 @@ mod tests {
             .expect("unregister_endpoint should succeed");
 
         tracing::info!("Test passed: unregister_endpoint properly waited for inflight TCP request");
+    }
+
+    async fn raw_reply(read_half: BoxRead) -> Bytes {
+        let (mut client_r, server_w) = tokio::io::duplex(1024);
+        let (work_tx, _work_rx) = tokio::sync::mpsc::channel(1);
+        let _conn = tokio::spawn(SharedTcpServer::handle_connection(
+            read_half,
+            Box::new(server_w),
+            Arc::new(DashMap::new()),
+            work_tx,
+            Arc::new(Semaphore::new(1)),
+            1,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let len = client_r.read_u32().await.unwrap() as usize;
+            let mut data = vec![0u8; len];
+            client_r.read_exact(&mut data).await.unwrap();
+            Bytes::from(data)
+        })
+        .await
+        .expect("worker should reply")
+    }
+
+    /// Frame header: endpoint path, `{}` headers, then the declared payload length.
+    fn request_frame(path: &[u8], payload_len: u32) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        frame.extend_from_slice(path);
+        frame.extend_from_slice(&2u16.to_be_bytes());
+        frame.extend_from_slice(b"{}");
+        frame.extend_from_slice(&payload_len.to_be_bytes());
+        frame
+    }
+
+    #[tokio::test]
+    async fn oversized_requests_are_rejected_not_acked() {
+        let prefix = crate::pipeline::network::ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes();
+        let frame = request_frame(b"x", u32::MAX);
+        let reply = raw_reply(Box::new(std::io::Cursor::new(frame))).await;
+        assert!(reply.starts_with(prefix), "oversized frame: {reply:?}");
+    }
+
+    /// Fails every read with `InvalidData`, as a TLS record error does.
+    struct InvalidDataReader;
+
+    impl tokio::io::AsyncRead for InvalidDataReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bad record",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn other_invalid_data_read_errors_are_not_reported_as_too_large() {
+        let reply = raw_reply(Box::new(InvalidDataReader)).await;
+        assert_eq!(&reply[..], b"Read error: bad record");
     }
 
     async fn send_ack(client: &TcpRequestClient, address: &str) -> Bytes {

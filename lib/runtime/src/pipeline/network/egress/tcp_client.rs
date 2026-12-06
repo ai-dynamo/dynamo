@@ -18,7 +18,7 @@ use crate::metrics::transport_metrics::{
 use crate::pipeline::network::codec::{
     TcpRequestFrame, TcpRequestMessage, check_tcp_request_max_message_size,
 };
-use crate::pipeline::network::get_tcp_max_message_size;
+use crate::pipeline::network::{ACK_REQUEST_TOO_LARGE_PREFIX, get_tcp_max_message_size};
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
@@ -47,7 +47,11 @@ use tokio_util::codec::FramedRead;
 /// Default timeout for TCP request acknowledgment
 const DEFAULT_TCP_REQUEST_TIMEOUT_SECS: u64 = 5;
 
-const MAX_MESSAGE_SIZE_USER_MESSAGE: &str = "Request payload is too large for this deployment. Reduce the input size or metadata size and retry.";
+/// Size rejection sent by workers that predate [`ACK_REQUEST_TOO_LARGE_PREFIX`].
+/// `message too large:` is only produced by the frame size check in `codec.rs`.
+const LEGACY_ACK_REQUEST_TOO_LARGE_PREFIX: &str = "Read error: message too large:";
+
+pub(crate) const MAX_MESSAGE_SIZE_USER_MESSAGE: &str = "Request payload is too large for this deployment. Reduce the input size or metadata size and retry.";
 const INVALID_REQUEST_USER_MESSAGE: &str = "Request cannot be encoded for this deployment. Reduce the endpoint path, metadata, or payload size and retry.";
 
 /// Default connection pool size per host.
@@ -1012,18 +1016,20 @@ fn cannot_connect_error(addr: SocketAddr, error: anyhow::Error) -> anyhow::Error
     )
 }
 
-fn validate_request_frame_size(frame_len: usize, max_message_size: usize) -> Result<()> {
-    if let Err(cause) = check_tcp_request_max_message_size(frame_len, max_message_size) {
-        return Err(anyhow::anyhow!(
-            DynamoError::builder()
-                .error_type(ErrorType::InvalidArgument)
-                .message(MAX_MESSAGE_SIZE_USER_MESSAGE)
-                .cause(cause)
-                .build()
-        ));
-    }
+/// A request over a TCP size limit, whether the frontend's own or the worker's.
+fn max_message_size_error(cause: io::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .message(MAX_MESSAGE_SIZE_USER_MESSAGE)
+            .public_message(MAX_MESSAGE_SIZE_USER_MESSAGE)
+            .cause(cause)
+            .build()
+    )
+}
 
-    Ok(())
+fn validate_request_frame_size(frame_len: usize, max_message_size: usize) -> Result<()> {
+    check_tcp_request_max_message_size(frame_len, max_message_size).map_err(max_message_size_error)
 }
 
 fn invalid_request_error(cause: std::io::Error) -> anyhow::Error {
@@ -1713,12 +1719,22 @@ impl RequestPlaneClient for TcpRequestClient {
         match result {
             Ok(Ok(response)) => {
                 self.stats
-                    .responses_received
-                    .fetch_add(1, Ordering::Relaxed);
-                self.stats
                     .bytes_received
                     .fetch_add(response.len() as u64, Ordering::Relaxed);
                 TCP_BYTES_RECEIVED_TOTAL.inc_by(response.len() as f64);
+                // Same error as the local size check, so the policy stays in this client.
+                if response.starts_with(ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
+                    || response.starts_with(LEGACY_ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
+                {
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    TCP_ERRORS_TOTAL.inc();
+                    let reply = String::from_utf8_lossy(&response).into_owned();
+                    tracing::warn!(%addr, worker_response = %reply, "Request rejected by worker");
+                    return Err(max_message_size_error(io::Error::other(reply)));
+                }
+                self.stats
+                    .responses_received
+                    .fetch_add(1, Ordering::Relaxed);
                 // conn (Arc) dropped here -- connection stays in pool
                 Ok(response)
             }
@@ -1911,7 +1927,62 @@ mod tests {
         ));
         let typed = err.downcast_ref::<DynamoError>().unwrap();
         assert_eq!(typed.message(), MAX_MESSAGE_SIZE_USER_MESSAGE);
+        assert_eq!(typed.public_message(), Some(MAX_MESSAGE_SIZE_USER_MESSAGE));
         assert!(err.chain().any(|cause| cause.to_string().contains("1025")));
+    }
+
+    #[tokio::test]
+    async fn test_worker_size_rejection_maps_to_invalid_argument() {
+        let size = "message too large: 67108874 bytes (max: 33554432 bytes)";
+        // Current workers, and workers that predate ACK_REQUEST_TOO_LARGE_PREFIX.
+        for reply in [
+            format!("{ACK_REQUEST_TOO_LARGE_PREFIX} {size}"),
+            format!("Read error: {size}"),
+        ] {
+            assert_worker_size_rejection_maps_to_invalid_argument(reply).await;
+        }
+    }
+
+    async fn assert_worker_size_rejection_maps_to_invalid_argument(reply: String) {
+        use crate::pipeline::network::codec::TcpResponseMessage;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let encoded = TcpResponseMessage::new(Bytes::from(reply))
+                .encode()
+                .unwrap();
+            stream.write_all(&encoded).await.unwrap();
+        });
+
+        let client = TcpRequestClient::new().unwrap();
+        let err = client
+            .send_request(
+                format!("{addr}/generate"),
+                Bytes::from_static(b"payload"),
+                Headers::new(),
+            )
+            .await
+            .unwrap_err();
+
+        // Not migratable: every worker with the same limits would reject it too.
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::InvalidArgument],
+            &[]
+        ));
+        let typed = err.downcast_ref::<DynamoError>().unwrap();
+        assert_eq!(typed.public_message(), Some(MAX_MESSAGE_SIZE_USER_MESSAGE));
+        assert!(
+            err.chain()
+                .any(|cause| cause.to_string().contains("67108874"))
+        );
+        let stats = client.stats();
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.responses_received, 0);
     }
 
     #[tokio::test]

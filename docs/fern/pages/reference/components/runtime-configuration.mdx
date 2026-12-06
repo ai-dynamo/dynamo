@@ -151,6 +151,17 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
   `multi_modal_data`; raise this value when operators must accept larger
   inline-media worker frames.
 
+  Set the same value on every frontend and worker. If the frontend's limit is
+  larger than a worker's, a request between the two limits passes the
+  frontend's check but is rejected by the worker. The frontend returns HTTP
+  400 when it receives the worker's size rejection. If the connection fails
+  before the rejection arrives, either while the frontend is still sending the
+  request or while it waits for the reply, the frontend returns a 5xx server
+  error instead. In both cases the worker closes that
+  connection, which the frontend shares across requests to the worker, so other
+  requests still waiting on it fail with a connection error, and the frontend
+  can stop routing to that worker.
+
   See [Frontend Configuration](frontend-configuration.mdx) for `DYN_HTTP_BODY_LIMIT_MB`.
 </ParamField>
 

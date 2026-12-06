@@ -17,7 +17,9 @@ from typing import Any, Dict
 import pytest
 import requests
 
+from tests.frontend.conftest import MockerWorkerProcess, wait_for_http_completions_ready
 from tests.utils.constants import QWEN
+from tests.utils.managed_process import DynamoFrontendProcess
 
 logger = logging.getLogger(__name__)
 
@@ -125,3 +127,57 @@ def test_completion_multi_element_array_prompt(start_services_with_mocker) -> No
     assert (
         expected_choices == choices
     ), f"Expected {expected_choices} choices, got {choices}"
+
+
+@pytest.fixture(scope="function")
+def start_services_with_small_worker_limit(
+    request,
+    runtime_services_dynamic_ports,
+    dynamo_dynamic_ports,
+    predownload_tokenizers,
+):
+    """Frontend and mocker worker on TCP; only the worker has a 4 KiB frame limit."""
+    ports = dynamo_dynamic_ports
+    with DynamoFrontendProcess(
+        request,
+        frontend_port=ports.frontend_port,
+        extra_env={
+            "DYN_REQUEST_PLANE": "tcp",
+            "DYN_TCP_MAX_MESSAGE_SIZE": "33554432",
+            "DYN_RESPONSE_STREAM_ESTABLISH_TIMEOUT_SECS": "5",
+        },
+    ):
+        with MockerWorkerProcess(
+            request,
+            TEST_MODEL,
+            ports.frontend_port,
+            ports.system_ports[0],
+            extra_env={"DYN_REQUEST_PLANE": "tcp", "DYN_TCP_MAX_MESSAGE_SIZE": "4096"},
+        ):
+            wait_for_http_completions_ready(
+                frontend_port=ports.frontend_port, model=TEST_MODEL
+            )
+            yield ports.frontend_port
+
+
+@pytest.mark.pre_merge
+def test_completion_over_worker_frame_limit_returns_400(
+    start_services_with_small_worker_limit,
+) -> None:
+    frontend_port = start_services_with_small_worker_limit
+    oversized: Dict[str, Any] = {
+        "model": TEST_MODEL,
+        "prompt": "hello " * 2000,
+        "max_tokens": 4,
+    }
+
+    response = _send_completion_request(oversized, frontend_port, timeout=30)
+
+    assert response.status_code == 400, response.text
+    assert "Request payload is too large" in response.text
+
+    # The rejection must not take the sole worker out of rotation.
+    small: Dict[str, Any] = {"model": TEST_MODEL, "prompt": "hello", "max_tokens": 4}
+    response = _send_completion_request(small, frontend_port, timeout=30)
+
+    assert response.status_code == 200, response.text
