@@ -89,11 +89,55 @@ and Relay identity environment variables; leave those out of the template. Reser
 names are `DYN_NAMESPACE`, `DYN_DISCOVERY_BACKEND`, `DYN_KUBE_DISCOVERY_MODE`, `DYN_SYSTEM_PORT`,
 `DYN_TCP_RESPONSE_STREAM_HOST`, `DYN_TCP_RESPONSE_STREAM_PORT`, `DYN_CLUSTER_ID`, `DYN_RELAY_BIND`,
 `DYN_RELAY_CONNECTION_REVISION`, `DYN_RELAY_NAMESPACES`, `DYN_RELAY_WATCH_ALL`,
-`DYN_RELAY_ENDPOINT_PREFIXES`, `POD_NAME`, `POD_NAMESPACE`, and `POD_UID`. The main container
-cannot use `envFrom` because it could override those values.
+`DYN_RELAY_ENDPOINT_PREFIXES`, `POD_NAME`, `POD_NAMESPACE`, and `POD_UID`, plus four registration
+names when `globalDiscovery` is set (see
+[Register the Pool with Global Discovery](#register-the-pool-with-global-discovery)). The main
+container cannot use `envFrom` because it could override those values.
 
 The manual manifest below runs one Relay replica and is not an HA deployment. Use it when the
 operator does not manage your Relay.
+
+### Register the Pool with Global Discovery
+
+To let Global Routers send requests to the pool, set `globalDiscovery` on the `DynamoPoolRelay`.
+The Relay then registers the pool with the Global Discovery Service as
+`<clusterId>/<namespace>/<name>`.
+
+```yaml
+spec:
+  clusterId: example-cluster
+  globalDiscovery:
+    url: http://global-discovery.global-router.svc:8080/
+    region: us-east-1
+    frontends:
+      - http://green.example.com:8000
+```
+
+- `url` is the root of the Global Discovery Service, and is required. The API server accepts only
+  an absolute `http` or `https` URL with a host. The Relay parses the URL again when it starts, and
+  does not start with one that it cannot parse, such as a URL with a port above 65535.
+- `region` is the region that the pool registers in, and is optional. Only a Global Discovery
+  Service run with `--pool-discovery registrations` reads it; with MCS, it finds each pool's region
+  through MCS. When set, it cannot be empty or start or end with white space. This version of the
+  Relay still needs a region to register, and does not start without one.
+- `frontends` are the HTTP(S) URLs that Global Routers send the pool's requests to. Only a Global
+  Discovery Service run with `--pool-discovery registrations` needs them; with MCS, it finds the
+  frontends through the imported frontend Services. The API server accepts only absolute `http` and
+  `https` URLs with a host, and rejects a frontend that is listed twice, contains a comma, or starts
+  or ends with white space: the operator joins the frontends with commas, and the Relay splits them
+  there and strips white space. Like `url`, the Relay parses each frontend again when it starts, and
+  does not start with one that it cannot parse, such as a URL with a port above 65535.
+- With `globalDiscovery` set, `clusterId` cannot contain `/` or control characters, because it
+  becomes the first part of the pool name. The API server rejects a relay that breaks this rule.
+- With `globalDiscovery` set, `DYN_RELAY_GLOBAL_DISCOVERY_URL`, `DYN_RELAY_ROUTING_POOL`,
+  `DYN_RELAY_ROUTING_POOL_REGION`, and `DYN_RELAY_ROUTING_POOL_FRONTENDS` are reserved. Without it,
+  the operator sets none of them, so a relay that sets them in its `podTemplate` keeps working. To
+  move such a relay to `globalDiscovery`, remove those entries from its `podTemplate` in the same
+  change, or the relay is invalid and its Deployment and Service are removed.
+- Adding, changing, or removing `globalDiscovery` restarts the Relay's Pods.
+- `Ready` reports the Relay's listeners, not its registration. The Relay's health field
+  `routing_pool_unregistered_reason` says why the pool is not registered; see
+  [Pool Relay Configuration](../../reference/components/pool-relay-configuration.md).
 
 ## Discovery Scope
 
